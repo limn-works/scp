@@ -18,7 +18,7 @@
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use super::{Event, EventLog, EventLogError, EventType};
+use super::{Event, EventLog, EventLogError, EventType, LeafForm};
 use scp_crypto::verify_ed25519_signature;
 use scp_did::extract_public_key_from_did;
 
@@ -41,8 +41,7 @@ pub const GENESIS_PREV_HASH: [u8; 32] = [0u8; 32];
 ///    (RFC 6962 Section 2.1 leaf domain separation).
 /// 5. Appends the leaf hash and incrementally updates affected interior
 ///    nodes — O(log n) per append.
-/// 6. Inserts into the sorted leaf index.
-/// 7. Returns the leaf index (position in the log).
+/// 6. Returns the leaf index (position in the log).
 ///
 /// # Errors
 ///
@@ -53,6 +52,7 @@ pub const GENESIS_PREV_HASH: [u8; 32] = [0u8; 32];
 ///
 /// See ADR-011 acceptance criterion 2.
 pub fn append(log: &mut EventLog, event: &Event) -> Result<u64, EventLogError> {
+    require_retired_form(log)?;
     let expected_sequence = event_count(log);
 
     // 1. Verify sequence.
@@ -88,10 +88,7 @@ pub fn append(log: &mut EventLog, event: &Event) -> Result<u64, EventLogError> {
     log.leaves.push(leaf_hash);
     incremental_update(log);
 
-    // 6. Insert into sorted index.
-    log.sorted_leaves.insert((leaf_hash, leaf_index));
-
-    // 7. Store the full event payload for retrieval (#303, #330).
+    // 6. Store the full event payload for retrieval (#303, #330).
     log.push_event(event.clone());
 
     Ok(leaf_index)
@@ -162,6 +159,7 @@ pub fn append(log: &mut EventLog, event: &Event) -> Result<u64, EventLogError> {
 /// Returns [`EventLogError::PrevHashMismatch`] if the hash chain is broken.
 /// Returns [`EventLogError::SerializationFailed`] if serialization fails.
 pub fn append_unsigned_event(log: &mut EventLog, event: &Event) -> Result<u64, EventLogError> {
+    require_retired_form(log)?;
     let expected_sequence = event_count(log);
 
     // 1. Verify sequence.
@@ -193,12 +191,60 @@ pub fn append_unsigned_event(log: &mut EventLog, event: &Event) -> Result<u64, E
     log.leaves.push(leaf_hash);
     incremental_update(log);
 
-    // 5. Insert into sorted index.
-    log.sorted_leaves.insert((leaf_hash, leaf_index));
-
-    // 6. Store the full event payload for retrieval (#303, #330).
+    // 5. Store the full event payload for retrieval (#303, #330).
     log.push_event(event.clone());
 
+    Ok(leaf_index)
+}
+
+/// Refuses a crate-root [`Event`] append to a log that holds another form.
+// Stub — see SCP-336
+const fn require_retired_form(log: &EventLog) -> Result<(), EventLogError> {
+    match log.leaf_form() {
+        LeafForm::Retired => Ok(()),
+        LeafForm::Current => Err(EventLogError::LeafFormMismatch {
+            offered: LeafForm::Retired,
+            log: LeafForm::Current,
+        }),
+    }
+}
+
+/// Appends a [`crate::leaf::Event`] to a log of the [`LeafForm::Current`]
+/// form.
+///
+/// It checks the leaf's `sequence` and `prev_hash` against the log as
+/// [`append`] does. A context leaf's and a member's leaf are accepted by derivation or
+/// signature before they reach the log (`09-security-model.md` §9.5.2), so
+/// this append checks the chain only.
+///
+/// # Errors
+///
+/// Returns [`EventLogError::LeafFormMismatch`] if the log holds the retired
+/// form, [`EventLogError::SequenceMismatch`] if the sequence is wrong, and
+/// [`EventLogError::PrevHashMismatch`] if the hash chain is broken.
+pub fn append_leaf(log: &mut EventLog, leaf: &crate::leaf::Event) -> Result<u64, EventLogError> {
+    if log.leaf_form() != LeafForm::Current {
+        return Err(EventLogError::LeafFormMismatch {
+            offered: LeafForm::Current,
+            log: log.leaf_form(),
+        });
+    }
+    let expected_sequence = event_count(log);
+    if leaf.sequence() != expected_sequence {
+        return Err(EventLogError::SequenceMismatch {
+            expected: expected_sequence,
+            actual: leaf.sequence(),
+        });
+    }
+    let expected_prev_hash = log.leaves.last().copied().unwrap_or(GENESIS_PREV_HASH);
+    if !bool::from(leaf.prev_hash().ct_eq(&expected_prev_hash)) {
+        return Err(EventLogError::PrevHashMismatch {
+            sequence: leaf.sequence(),
+        });
+    }
+    let leaf_index = log.leaves.len() as u64;
+    log.leaves.push(leaf.leaf_hash());
+    incremental_update(log);
     Ok(leaf_index)
 }
 
@@ -424,7 +470,8 @@ pub const fn event_type_tag(event_type: &EventType) -> u16 {
         EventType::OutletInterfaceEstablished => 13,
         EventType::GovernanceAction => 14,
         EventType::ConsistencyCheckpoint => 15,
-        EventType::AbsenceProofRequested => 16,
+        // 16 retired: AbsenceProofRequested, withdrawn with the rate limit it
+        // recorded (ADR-011 amendment 2026-12-27).
         EventType::MemberBlocked => 17,
         EventType::KeyEpochAdvance => 18,
         EventType::MediaSessionStarted => 19,
@@ -717,9 +764,6 @@ mod tests {
         let leaf1_hash = leaf_hash_from_event(&event1);
         let expected_root = hash_pair(&leaf0_hash, &leaf1_hash);
         assert_eq!(root(&log), expected_root);
-
-        // Verify sorted index has both leaves.
-        assert_eq!(log.sorted_leaves().len(), 2);
     }
 
     // -----------------------------------------------------------------------
@@ -942,47 +986,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // sorted leaf index is maintained
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn sorted_leaf_index_maintained() {
-        let (verifying_key, signing_key) = test_keypair();
-        let did = did_from_pubkey(&verifying_key);
-        let mut log = EventLog::new("ctx-test".to_owned());
-
-        let mut prev_hash = GENESIS_PREV_HASH;
-        for i in 0..5u64 {
-            let event = sign_event(
-                EventType::MessageSent,
-                &did,
-                1_000_000 + i,
-                i,
-                format!("msg {i}").into_bytes(),
-                prev_hash,
-                &signing_key,
-            );
-
-            append(&mut log, &event).unwrap();
-
-            let leaf_hash = leaf_hash_from_event(&event);
-            prev_hash = leaf_hash;
-        }
-
-        // Sorted index should have 5 entries.
-        assert_eq!(log.sorted_leaves().len(), 5);
-
-        // Verify entries are sorted by hash.
-        let entries: Vec<_> = log.sorted_leaves().iter().copied().collect();
-        for i in 1..entries.len() {
-            assert!(
-                entries[i - 1].0 <= entries[i].0,
-                "sorted index is not sorted"
-            );
-        }
-    }
-
-    // -----------------------------------------------------------------------
     // all 21 event types are valid
     // -----------------------------------------------------------------------
 
@@ -1009,7 +1012,6 @@ mod tests {
             EventType::OutletInterfaceEstablished,
             EventType::GovernanceAction,
             EventType::ConsistencyCheckpoint,
-            EventType::AbsenceProofRequested,
             EventType::MemberBlocked,
             EventType::KeyEpochAdvance,
             EventType::MediaSessionStarted,
@@ -1040,7 +1042,7 @@ mod tests {
             prev_hash = leaf_hash;
         }
 
-        assert_eq!(event_count(&log), 26);
+        assert_eq!(event_count(&log), event_types.len() as u64);
     }
 
     // -----------------------------------------------------------------------
@@ -1325,12 +1327,14 @@ mod tests {
     //   - the 2 ADR-011 Amendment §6 cross-context-saga variants occupy 76..=77;
     //   - `PseudonymRotationPolicyModified` (ADR-031 amendment) occupies 78;
     //   - `Checkpoint` and `KeyPositionRecorded` (ADR-066) occupy 79 and 80;
-    //   - all 80 tags are distinct.
+    //   - tag 16 is retired (`AbsenceProofRequested`, ADR-011 amendment
+    //     2026-12-27);
+    //   - all 79 tags are distinct.
     // -----------------------------------------------------------------------
 
     /// The complete `EventType` taxonomy in ADR declaration order, used to
     /// cross-check against `event_type_tag`.
-    const ALL_EVENT_TYPES: [EventType; 80] = [
+    const ALL_EVENT_TYPES: [EventType; 79] = [
         EventType::ContextCreated,
         EventType::ContextClosing,
         EventType::ContextClosed,
@@ -1347,7 +1351,6 @@ mod tests {
         EventType::OutletInterfaceEstablished,
         EventType::GovernanceAction,
         EventType::ConsistencyCheckpoint,
-        EventType::AbsenceProofRequested,
         EventType::MemberBlocked,
         EventType::KeyEpochAdvance,
         EventType::MediaSessionStarted,
@@ -1416,19 +1419,24 @@ mod tests {
     #[test]
     fn all_event_type_tags_are_distinct() {
         let mut tags: Vec<u16> = ALL_EVENT_TYPES.iter().map(event_type_tag).collect();
-        assert_eq!(tags.len(), 80, "taxonomy must enumerate all 80 variants");
+        assert_eq!(tags.len(), 79, "taxonomy must enumerate all 79 variants");
         tags.sort_unstable();
         tags.dedup();
         assert_eq!(
             tags.len(),
-            80,
-            "all 80 EventType tags must be distinct (no two variants share a tag)"
+            79,
+            "all 79 EventType tags must be distinct (no two variants share a tag)"
         );
-        // Tag 59 is intentionally retired (PseudonymAnnounced removed); the tag
-        // space is therefore 0..=80 minus {59}. This is the only gap.
+        // Tags 16 (AbsenceProofRequested removed) and 59 (PseudonymAnnounced
+        // removed) are retired; the tag space is therefore 0..=80 minus
+        // {16, 59}. These are the only gaps.
         assert!(
             !tags.contains(&59),
             "tag 59 is retired and must not be reused (PseudonymAnnounced removal)"
+        );
+        assert!(
+            !tags.contains(&16),
+            "tag 16 is retired and must not be reused (AbsenceProofRequested removal)"
         );
     }
 
@@ -1454,7 +1462,6 @@ mod tests {
         assert_eq!(event_type_tag(&EventType::OutletInterfaceEstablished), 13);
         assert_eq!(event_type_tag(&EventType::GovernanceAction), 14);
         assert_eq!(event_type_tag(&EventType::ConsistencyCheckpoint), 15);
-        assert_eq!(event_type_tag(&EventType::AbsenceProofRequested), 16);
         assert_eq!(event_type_tag(&EventType::MemberBlocked), 17);
         assert_eq!(event_type_tag(&EventType::KeyEpochAdvance), 18);
         assert_eq!(event_type_tag(&EventType::MediaSessionStarted), 19);

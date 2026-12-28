@@ -258,7 +258,6 @@ pub const fn classify_leaf(leaf: &Event) -> LeafOwner<'_> {
         | EventType::OutletVerified
         | EventType::GovernanceAction
         | EventType::ConsistencyCheckpoint
-        | EventType::AbsenceProofRequested
         | EventType::KeyEpochAdvance
         | EventType::MediaSessionStarted
         | EventType::MediaSessionEnded

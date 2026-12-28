@@ -173,9 +173,10 @@ pub trait ColdTierProvider: Send + Sync {
 /// # Wire format
 ///
 /// Cold proof blobs are serialized via [`serialize_cold_proof`] and
-/// deserialized via [`deserialize_cold_proof`]. The format is `MessagePack`
-/// with domain separation: a 4-byte magic prefix (`b"SCP1"`) followed by the
-/// serialized [`InclusionProof`].
+/// deserialized via [`deserialize_cold_proof`]. The format is a fixed layout,
+/// `b"SCP2"` ‖ BE64(`leaf_index`) ‖ BE64(`tree_size`) ‖ `leaf_hash` ‖ BE8(m)
+/// ‖ m path hashes, with m at most [`MAX_COLD_PROOF_PATH`], so each proof has
+/// exactly one encoding.
 ///
 /// # Example
 ///
@@ -264,55 +265,105 @@ impl ColdTierProvider for RelayBlobColdProvider {
 // Cold proof wire format
 // ---------------------------------------------------------------------------
 
-/// Magic prefix for cold proof blobs: `b"SCP1"`.
+/// Magic prefix for cold proof blobs: `b"SCP2"`, the fixed layout that
+/// replaced the `MessagePack` form of `b"SCP1"`.
 ///
 /// Provides domain separation to prevent cross-protocol deserialization
 /// confusion. All cold proof blobs start with this prefix.
-const COLD_PROOF_MAGIC: &[u8; 4] = b"SCP1";
+const COLD_PROOF_MAGIC: &[u8; 4] = b"SCP2";
 
-/// Serializes an [`InclusionProof`] into the cold proof wire format.
-///
-/// Format: 4-byte magic prefix (`b"SCP1"`) followed by `MessagePack`-encoded
-/// [`InclusionProof`]. The magic prefix enables early rejection of blobs that
-/// are not cold proofs (e.g., event payloads stored under the same routing ID).
+/// The most path hashes a cold proof carries: a tree of at most `2^64`
+/// leaves has an audit path of at most 64 hashes.
+pub const MAX_COLD_PROOF_PATH: usize = 64;
+
+/// Bytes before the path: magic, `leaf_index`, `tree_size`, `leaf_hash` and
+/// the path count.
+const COLD_PROOF_HEADER: usize = 4 + 8 + 8 + 32 + 1;
+
+/// Serializes an [`InclusionProof`] into the cold proof wire format:
+/// `b"SCP2"` ‖ BE64(`leaf_index`) ‖ BE64(`tree_size`) ‖ `leaf_hash` ‖ BE8(m)
+/// ‖ m path hashes.
 ///
 /// # Errors
 ///
-/// Returns an error string if `MessagePack` serialization fails (should never
-/// happen for well-formed proofs).
+/// Returns an error string if the path holds more than
+/// [`MAX_COLD_PROOF_PATH`] hashes.
 pub fn serialize_cold_proof(proof: &InclusionProof) -> Result<Vec<u8>, String> {
-    let encoded =
-        rmp_serde::to_vec(proof).map_err(|e| format!("MessagePack encode failed: {e}"))?;
-    let mut buf = Vec::with_capacity(COLD_PROOF_MAGIC.len() + encoded.len());
+    let count = u8::try_from(proof.path.len())
+        .ok()
+        .filter(|&m| usize::from(m) <= MAX_COLD_PROOF_PATH)
+        .ok_or_else(|| {
+            format!(
+                "cold proof path holds {} hashes, more than {MAX_COLD_PROOF_PATH}",
+                proof.path.len()
+            )
+        })?;
+    let mut buf = Vec::with_capacity(COLD_PROOF_HEADER + 32 * proof.path.len());
     buf.extend_from_slice(COLD_PROOF_MAGIC);
-    buf.extend_from_slice(&encoded);
+    buf.extend_from_slice(&proof.leaf_index.to_be_bytes());
+    buf.extend_from_slice(&proof.tree_size.to_be_bytes());
+    buf.extend_from_slice(&proof.leaf_hash);
+    buf.push(count);
+    for node in &proof.path {
+        buf.extend_from_slice(node);
+    }
     Ok(buf)
 }
 
 /// Deserializes an [`InclusionProof`] from the cold proof wire format.
 ///
-/// Validates the 4-byte magic prefix (`b"SCP1"`) before attempting
-/// `MessagePack` deserialization.
+/// The layout is fixed, so each proof has one encoding: the blob must start
+/// with `b"SCP2"`, carry a path count of at most [`MAX_COLD_PROOF_PATH`], and
+/// be exactly 53 bytes plus 32 per path hash, with no byte after the path.
 ///
 /// # Errors
 ///
-/// Returns an error string if the magic prefix is missing or incorrect,
-/// or if `MessagePack` deserialization fails.
+/// Returns an error string naming the refusal: a blob shorter than the
+/// header, another magic prefix, a path count above
+/// [`MAX_COLD_PROOF_PATH`], or a length other than the count fixes.
 pub fn deserialize_cold_proof(data: &[u8]) -> Result<InclusionProof, String> {
-    if data.len() < COLD_PROOF_MAGIC.len() {
+    let Some((header, path_bytes)) = data.split_at_checked(COLD_PROOF_HEADER) else {
         return Err(format!(
-            "cold proof blob too short: expected at least {} bytes, got {}",
-            COLD_PROOF_MAGIC.len(),
+            "cold proof blob too short: expected at least {COLD_PROOF_HEADER} bytes, got {}",
             data.len()
         ));
+    };
+    let (magic, rest) = header.split_at(4);
+    if magic != COLD_PROOF_MAGIC {
+        return Err("cold proof blob missing magic prefix (expected b\"SCP2\")".to_owned());
     }
-
-    if &data[..COLD_PROOF_MAGIC.len()] != COLD_PROOF_MAGIC {
-        return Err("cold proof blob missing magic prefix (expected b\"SCP1\")".to_owned());
+    let (index_bytes, rest) = rest.split_at(8);
+    let (size_bytes, rest) = rest.split_at(8);
+    let (hash_bytes, count_byte) = rest.split_at(32);
+    let count = usize::from(count_byte[0]);
+    if count > MAX_COLD_PROOF_PATH {
+        return Err(format!(
+            "cold proof path count {count} exceeds {MAX_COLD_PROOF_PATH}"
+        ));
     }
-
-    rmp_serde::from_slice(&data[COLD_PROOF_MAGIC.len()..])
-        .map_err(|e| format!("MessagePack decode failed: {e}"))
+    if path_bytes.len() != 32 * count {
+        return Err(format!(
+            "cold proof blob length mismatch: {count} path hashes need {} bytes after the header, got {}",
+            32 * count,
+            path_bytes.len()
+        ));
+    }
+    let array32 = |bytes: &[u8]| -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(bytes);
+        out
+    };
+    let array8 = |bytes: &[u8]| -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out.copy_from_slice(bytes);
+        out
+    };
+    Ok(InclusionProof {
+        leaf_index: u64::from_be_bytes(array8(index_bytes)),
+        tree_size: u64::from_be_bytes(array8(size_bytes)),
+        leaf_hash: array32(hash_bytes),
+        path: path_bytes.as_chunks::<32>().0.to_vec(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -423,6 +474,10 @@ pub struct TieredEventLog {
     /// When no migration has occurred, this is `[0u8; 32]` (the hot tier
     /// root is authoritative).
     checkpoint_root: [u8; 32],
+    /// The number of leaves `checkpoint_root` covers: the length of
+    /// `all_leaf_hashes` at the last migration. A cold proof verifies at this
+    /// tree size (ADR-011 criterion 5).
+    checkpoint_size: u64,
     /// Ghost collection of ALL leaf hashes in global append order (cold +
     /// hot). Maintained across migrations so the checkpoint root can always
     /// be recomputed from the full log state.
@@ -448,6 +503,7 @@ impl TieredEventLog {
             cold_entries: Vec::new(),
             config,
             checkpoint_root: [0u8; 32],
+            checkpoint_size: 0,
             all_leaf_hashes: Vec::new(),
             global_index_offset: 0,
             hot_timestamps: Vec::new(),
@@ -630,6 +686,7 @@ impl TieredEventLog {
         // ever appended, both cold and hot). This ensures the root is valid
         // for ALL cold entries across every migration cycle.
         self.checkpoint_root = compute_root_from_leaves(&self.all_leaf_hashes);
+        self.checkpoint_size = self.all_leaf_hashes.len() as u64;
 
         let hot_leaves = self.hot.leaves();
 
@@ -709,7 +766,7 @@ impl TieredEventLog {
 
         // Fetch the proof from the relay using the global sequence as the
         // leaf index (this is the position in the full log).
-        let mut proof = provider.fetch_inclusion_proof(
+        let proof = provider.fetch_inclusion_proof(
             self.hot.context_id(),
             entry.sequence,
             entry.leaf_hash,
@@ -726,12 +783,12 @@ impl TieredEventLog {
             });
         }
 
-        // The proof must verify against our locally stored checkpoint root.
-        // Override the proof's stated root with our checkpoint root for
-        // verification -- we trust our local root, not the relay's claim.
-        proof.root = self.checkpoint_root;
-
-        if !proof::verify_inclusion(&proof) {
+        // The proof must name this entry's index and the checkpoint's tree
+        // size, and verify against our locally stored checkpoint root: we
+        // trust our local head, never the relay's (ADR-011 criterion 5).
+        if proof.leaf_index != entry.sequence
+            || !proof::verify_inclusion(&proof, self.checkpoint_size, &self.checkpoint_root)
+        {
             return Err(TieredStorageError::ColdProofVerificationFailed {
                 leaf_index: entry.sequence,
             });
@@ -815,7 +872,7 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::*;
-    use crate::proof::{Direction, InclusionProof, ProofStep};
+    use crate::proof::{InclusionProof, TreeNodes};
     use crate::tree::{self, GENESIS_PREV_HASH};
     use crate::{Event, EventPayload, EventType};
 
@@ -982,11 +1039,8 @@ mod tests {
             Ok(InclusionProof {
                 leaf_index,
                 leaf_hash,
-                path: vec![ProofStep {
-                    sibling_hash: [0xFF; 32],
-                    direction: Direction::Right,
-                }],
-                root: [0xAA; 32], // Wrong root -- will be overridden anyway
+                path: vec![[0xFF; 32]],
+                tree_size: 64,
             })
         }
     }
@@ -1019,73 +1073,15 @@ mod tests {
             }
 
             // Build a proof from the ghost tree.
-            let root = compute_root_from_leaves(&self.all_leaves);
-            let path = build_ghost_proof_path(idx, &self.all_leaves);
+            let path = TreeNodes::new(&self.all_leaves, &[]).audit_path(idx, self.all_leaves.len());
 
             Ok(InclusionProof {
                 leaf_index,
+                tree_size: self.all_leaves.len() as u64,
                 leaf_hash,
                 path,
-                root,
             })
         }
-    }
-
-    /// Build a Merkle proof path from a leaf to the root using the full
-    /// leaf set (ghost tree).
-    fn build_ghost_proof_path(leaf_idx: usize, leaves: &[[u8; 32]]) -> Vec<ProofStep> {
-        if leaves.len() <= 1 {
-            return Vec::new();
-        }
-
-        let mut path = Vec::new();
-        let mut idx = leaf_idx;
-        let mut current_layer: Vec<[u8; 32]> = leaves.to_vec();
-
-        loop {
-            if current_layer.len() <= 1 {
-                break;
-            }
-
-            let sibling_idx = idx ^ 1;
-            if sibling_idx < current_layer.len() {
-                let direction = if idx.is_multiple_of(2) {
-                    Direction::Right
-                } else {
-                    Direction::Left
-                };
-                path.push(ProofStep {
-                    sibling_hash: current_layer[sibling_idx],
-                    direction,
-                });
-            }
-            // Odd node: no sibling step needed -- node is promoted directly
-            // per RFC 6962. The verifier will see the parent is the node
-            // itself (no hash_pair involved).
-
-            // Compute the next layer.
-            let parent_count = current_layer.len().div_ceil(2);
-            let mut parents = Vec::with_capacity(parent_count);
-            let mut i = 0;
-            while i < current_layer.len() {
-                if i + 1 < current_layer.len() {
-                    let mut hasher = Sha256::new();
-                    hasher.update([0x01]);
-                    hasher.update(current_layer[i]);
-                    hasher.update(current_layer[i + 1]);
-                    parents.push(hasher.finalize().into());
-                } else {
-                    // Odd node: promote directly per RFC 6962.
-                    parents.push(current_layer[i]);
-                }
-                i += 2;
-            }
-
-            idx /= 2;
-            current_layer = parents;
-        }
-
-        path
     }
 
     // -------------------------------------------------------------------
@@ -1664,23 +1660,15 @@ mod tests {
         let proof = InclusionProof {
             leaf_index: 42,
             leaf_hash: [0xAA; 32],
-            path: vec![
-                ProofStep {
-                    sibling_hash: [0xBB; 32],
-                    direction: Direction::Right,
-                },
-                ProofStep {
-                    sibling_hash: [0xCC; 32],
-                    direction: Direction::Left,
-                },
-            ],
-            root: [0xDD; 32],
+            path: vec![[0xBB; 32], [0xCC; 32]],
+            tree_size: 64,
         };
 
         let serialized = serialize_cold_proof(&proof).unwrap();
 
-        // Verify magic prefix.
-        assert_eq!(&serialized[..4], b"SCP1");
+        // Verify magic prefix and the fixed length.
+        assert_eq!(&serialized[..4], b"SCP2");
+        assert_eq!(serialized.len(), 53 + 2 * 32);
 
         // Roundtrip.
         let deserialized = deserialize_cold_proof(&serialized).unwrap();
@@ -1697,7 +1685,7 @@ mod tests {
     #[test]
     fn deserialize_cold_proof_rejects_bad_magic() {
         let mut data = vec![b'X', b'Y', b'Z', b'W'];
-        data.extend_from_slice(&[0x00; 20]);
+        data.extend_from_slice(&[0x00; 49]);
         let result = deserialize_cold_proof(&data);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("magic prefix"));
@@ -1705,11 +1693,65 @@ mod tests {
 
     #[test]
     fn deserialize_cold_proof_rejects_corrupt_payload() {
-        let mut data = Vec::from(b"SCP1" as &[u8]);
-        data.extend_from_slice(&[0xFF, 0xFE, 0xFD]); // Invalid MessagePack.
+        let mut data = Vec::from(b"SCP2" as &[u8]);
+        data.extend_from_slice(&[0xFF, 0xFE, 0xFD]);
         let result = deserialize_cold_proof(&data);
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("decode failed"));
+        assert!(result.unwrap_err().contains("too short"));
+    }
+
+    /// The decoder is strict (spec 07 §7.3.1 proofs; ADR-011 criterion 5):
+    /// the retired `b"SCP1"` `MessagePack` form, a path count above 64, a
+    /// trailing byte and a missing path byte are each refused, and every
+    /// accepted blob is the serializer's output.
+    #[test]
+    fn deserialize_cold_proof_is_strict() {
+        let proof = InclusionProof {
+            leaf_index: 3,
+            leaf_hash: [0xAA; 32],
+            path: vec![[0xBB; 32], [0xCC; 32], [0xDD; 32]],
+            tree_size: 7,
+        };
+        let blob = serialize_cold_proof(&proof).unwrap();
+        assert_eq!(deserialize_cold_proof(&blob).unwrap(), proof);
+
+        let mut old = Vec::from(b"SCP1" as &[u8]);
+        old.extend_from_slice(&rmp_serde::to_vec(&proof).unwrap());
+        assert!(
+            deserialize_cold_proof(&old)
+                .unwrap_err()
+                .contains("magic prefix")
+        );
+
+        let mut too_many = blob[..53].to_vec();
+        too_many[52] = 65;
+        too_many.extend(std::iter::repeat_n(0u8, 65 * 32));
+        assert!(
+            deserialize_cold_proof(&too_many)
+                .unwrap_err()
+                .contains("exceeds")
+        );
+
+        let mut trailing = blob.clone();
+        trailing.push(0);
+        assert!(
+            deserialize_cold_proof(&trailing)
+                .unwrap_err()
+                .contains("length mismatch")
+        );
+
+        let truncated = &blob[..blob.len() - 1];
+        assert!(
+            deserialize_cold_proof(truncated)
+                .unwrap_err()
+                .contains("length mismatch")
+        );
+
+        let long_path = InclusionProof {
+            path: vec![[0; 32]; MAX_COLD_PROOF_PATH + 1],
+            ..proof
+        };
+        assert!(serialize_cold_proof(&long_path).is_err());
     }
 
     #[test]
@@ -1718,7 +1760,7 @@ mod tests {
             leaf_index: 0,
             leaf_hash: [0x00; 32],
             path: vec![],
-            root: [0x11; 32],
+            tree_size: 64,
         };
 
         let serialized = serialize_cold_proof(&proof).unwrap();
@@ -1739,11 +1781,8 @@ mod tests {
         let proof = InclusionProof {
             leaf_index: 7,
             leaf_hash: [0xAA; 32],
-            path: vec![ProofStep {
-                sibling_hash: [0xBB; 32],
-                direction: Direction::Right,
-            }],
-            root: [0xCC; 32],
+            path: vec![[0xBB; 32]],
+            tree_size: 64,
         };
         let blob = serialize_cold_proof(&proof).unwrap();
 
@@ -1817,11 +1856,8 @@ mod tests {
         let proof = InclusionProof {
             leaf_index: 3,
             leaf_hash: wrong_leaf_hash,
-            path: vec![ProofStep {
-                sibling_hash: [0xCC; 32],
-                direction: Direction::Right,
-            }],
-            root: [0xDD; 32],
+            path: vec![[0xCC; 32]],
+            tree_size: 64,
         };
         let blob = serialize_cold_proof(&proof).unwrap();
 
@@ -1850,11 +1886,8 @@ mod tests {
         let proof = InclusionProof {
             leaf_index: 5,
             leaf_hash: matching_hash,
-            path: vec![ProofStep {
-                sibling_hash: [0xBB; 32],
-                direction: Direction::Right,
-            }],
-            root: [0xCC; 32],
+            path: vec![[0xBB; 32]],
+            tree_size: 64,
         };
         let blob = serialize_cold_proof(&proof).unwrap();
 
@@ -1886,11 +1919,8 @@ mod tests {
                 Ok(InclusionProof {
                     leaf_index,
                     leaf_hash: self.wrong_hash,
-                    path: vec![ProofStep {
-                        sibling_hash: [0xFF; 32],
-                        direction: Direction::Right,
-                    }],
-                    root: [0xEE; 32],
+                    path: vec![[0xFF; 32]],
+                    tree_size: 64,
                 })
             }
         }

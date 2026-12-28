@@ -78,7 +78,7 @@ fn make_signing_key(seed: u8) -> ed25519_dalek::SigningKey {
 // ===========================================================================
 
 /// CONF-001: DID Creation with Required Verification Methods
-/// Layer: Identity | Tier: Core | Spec: §3.1, §3.2, ADR-039
+/// Layer: Identity | Tier: Core | Spec: §3.1, §3.2, ADR-063
 #[tokio::test]
 async fn conf_001_did_creation_with_verification_methods() {
     println!("=== CONF-001: DID Creation with Required Verification Methods ===");
@@ -93,12 +93,8 @@ async fn conf_001_did_creation_with_verification_methods() {
         .generate_keypair(KeyType::Ed25519)
         .await
         .expect("generate active key");
-    let agent_key = custody
-        .generate_keypair(KeyType::Ed25519)
-        .await
-        .expect("generate agent key");
 
-    print_step(2, "Verify all three keys generated");
+    print_step(2, "Verify both keys generated");
     let id_pub = custody
         .public_key(&identity_key)
         .await
@@ -107,10 +103,8 @@ async fn conf_001_did_creation_with_verification_methods() {
         .public_key(&active_key)
         .await
         .expect("active pubkey");
-    let agent_pub = custody.public_key(&agent_key).await.expect("agent pubkey");
     assert_eq!(id_pub.as_bytes().len(), 32, "Ed25519 key must be 32 bytes");
     assert_eq!(active_pub.as_bytes().len(), 32);
-    assert_eq!(agent_pub.as_bytes().len(), 32);
 
     print_step(3, "Verify keys are distinct");
     assert_ne!(
@@ -118,18 +112,8 @@ async fn conf_001_did_creation_with_verification_methods() {
         active_pub.as_bytes(),
         "identity and active keys must differ"
     );
-    assert_ne!(
-        id_pub.as_bytes(),
-        agent_pub.as_bytes(),
-        "identity and agent keys must differ"
-    );
-    assert_ne!(
-        active_pub.as_bytes(),
-        agent_pub.as_bytes(),
-        "active and agent keys must differ"
-    );
 
-    println!("  PASS: 3 distinct Ed25519 verification methods generated");
+    println!("  PASS: 2 distinct Ed25519 verification methods generated");
 }
 
 /// CONF-002: DID Resolution and Self-Certification

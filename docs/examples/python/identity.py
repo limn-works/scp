@@ -58,15 +58,6 @@ async def main() -> None:
             print(f"    - {vm['id']} (type: {vm.get('type', 'unknown')})")
         print(f"  Services: {len(doc.services)}")
         print(f"  Also known as: {doc.also_known_as}")
-        print()
-
-        # 3. Create an identity with an agent signing key (ADR-039).
-        #    Agent keys enable human+agent shared DID patterns.
-        agent_identity = await scp.identity_create_with_agent_key(
-            CustodyType.ENCRYPTED_FILE
-        )
-        print(f"Agent identity DID: {agent_identity.did}")
-        print(f"  Agent public key: {agent_identity.agent_public_key_multibase}")
 
     print()
     print("Identity operations complete.")

@@ -29,7 +29,6 @@ use scp_runtime_core::context::actor::commands::{
 use scp_runtime_core::context::actor::handle::ContextActorHandle;
 use scp_runtime_core::context::actor::signer::CommandSigner;
 use scp_runtime_core::context::actor::state::PerContextState;
-use scp_runtime_core::context::builder::ContextEventLogProvider;
 use scp_runtime_core::context::builder::{
     ContextTransportProvider, NotConfiguredTransportProvider,
 };
@@ -2107,6 +2106,14 @@ impl scp_runtime_core::context::builder::ContextEventLogProvider for TestEventLo
         Ok(None)
     }
 
+    fn event_log_numbering(
+        &self,
+        _context_id: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+        // This log is never pruned, so no prune renumbered it.
+        Ok(scp_event_log::LogNumbering::Original)
+    }
+
     async fn init_event_log(
         &self,
         _context_id: &[u8; 32],
@@ -2199,6 +2206,14 @@ impl scp_runtime_core::context::builder::ContextEventLogProvider for SeededEvent
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
         ))
+    }
+
+    fn event_log_numbering(
+        &self,
+        _context_id: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, ContextError> {
+        // This log is never pruned, so no prune renumbered it.
+        Ok(scp_event_log::LogNumbering::Original)
     }
 }
 
@@ -3879,6 +3894,14 @@ impl scp_runtime_core::context::builder::ContextEventLogProvider for FailFirstTh
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
         ))
+    }
+
+    fn event_log_numbering(
+        &self,
+        _context_id: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, ContextError> {
+        // This log is never pruned, so no prune renumbered it.
+        Ok(scp_event_log::LogNumbering::Original)
     }
 }
 
@@ -8085,6 +8108,14 @@ impl scp_runtime_core::context::builder::ContextEventLogProvider for EventLogHyd
         Ok(None)
     }
 
+    fn event_log_numbering(
+        &self,
+        _context_id: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+        // This log is never pruned, so no prune renumbered it.
+        Ok(scp_event_log::LogNumbering::Original)
+    }
+
     async fn init_event_log(
         &self,
         _id: &[u8; 32],
@@ -8132,6 +8163,14 @@ impl scp_runtime_core::context::builder::ContextEventLogProvider for FailingEven
         _context_id: &[u8; 32],
     ) -> Result<Option<Vec<scp_event_log::Event>>, scp_protocol::context::ContextError> {
         Ok(None)
+    }
+
+    fn event_log_numbering(
+        &self,
+        _context_id: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+        // This log is never pruned, so no prune renumbered it.
+        Ok(scp_event_log::LogNumbering::Original)
     }
 
     async fn init_event_log(
@@ -9036,6 +9075,14 @@ impl scp_runtime_core::context::builder::ContextEventLogProvider for ContextExpi
         _context_id: &[u8; 32],
     ) -> Result<Option<Vec<scp_event_log::Event>>, scp_protocol::context::ContextError> {
         Ok(None)
+    }
+
+    fn event_log_numbering(
+        &self,
+        _context_id: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+        // This log is never pruned, so no prune renumbered it.
+        Ok(scp_event_log::LogNumbering::Original)
     }
 
     async fn init_event_log(
@@ -11784,7 +11831,9 @@ async fn a_removed_senders_past_epoch_key_response_installs_nothing() {
 /// A supervisor with a clock and `persistence` whose wrapping keys come
 /// from `wrapping_custody`. Its event log is a `MerkleEventLogProvider`,
 /// because a context export fails closed on a provider that cannot export
-/// its log, and an import needs a provider that takes the log.
+/// its log, and an import needs a provider that takes the log. The log is
+/// stored, so a restored context keeps the log that begins with its
+/// `ContextCreated` event and an export of it imports.
 fn supervisor_with_persistence_and_custody_source(
     persistence: Box<dyn ContextPersistence>,
     wrapping_custody: WrappingCustodySource,
@@ -11799,7 +11848,17 @@ fn supervisor_with_persistence_and_custody_source(
     Supervisor::with_providers_and_wrapping_custody(
         crypto,
         Box::new(NotConfiguredTransportProvider),
-        Box::new(scp_runtime_core::context::providers::event_log::MerkleEventLogProvider::new()),
+        Box::new(
+            scp_runtime_core::context::providers::event_log::MerkleEventLogProvider::with_persistence(
+                Arc::new(
+                    scp_runtime_core::store::context::ProtocolRepositoryEventLogBridge::new(
+                        Arc::new(scp_runtime_core::store::ProtocolRepository::new_for_testing(
+                            Arc::new(scp_platform::in_memory::InMemoryStorage::new()),
+                        )),
+                    ),
+                ),
+            ),
+        ),
         Arc::new(|_: &DID, _: scp_did::SigningKeyId| None),
         Some(persistence),
         None,
@@ -16777,83 +16836,6 @@ async fn send_path_spending_nonce_persist_is_fail_closed() {
     );
 }
 
-/// §9.9.3 + ADR-039: a checkpoint is stamped `#active`, so an agent-persona
-/// send that makes one due builds none (no agent-key signature under the
-/// `#active` stamp), and the next `#active` send builds one that verifies
-/// against the `#active` key, as a peer checks it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn agent_send_leaves_the_due_checkpoint_to_the_next_active_send() {
-    let sup = supervisor_with_providers();
-    let mut deps = test_actor_deps(&sup).await;
-    let ctx_id_bytes = [0xC7u8; 32];
-    // A real Merkle log: the checkpoint signs the log's count and root.
-    let event_log =
-        Arc::new(scp_runtime_core::context::providers::event_log::MerkleEventLogProvider::new());
-    event_log.init_event_log(&ctx_id_bytes).await.unwrap();
-    deps.event_log = event_log;
-    let ctx_key = hex::encode(ctx_id_bytes);
-    let sender = DID("did:example:checkpoint-persona".to_owned());
-    let state =
-        PerContextState::new_for_test_encrypted(ctx_id_bytes, 1_700_000_000, sender.clone());
-    state
-        .handle
-        .transition_to(&scp_protocol::context::ContextState::Active)
-        .unwrap();
-    let active_key = ed25519_dalek::SigningKey::from_bytes(&[0x11u8; 32]);
-    let active = CommandSigner::local_ed25519(active_key.clone());
-    let agent = CommandSigner::local_ed25519(ed25519_dalek::SigningKey::from_bytes(&[0x22u8; 32]));
-    let mut cell = ClassSCell::new_for_test(state);
-    // One more send reaches the 50-event threshold.
-    *cell.class_c_view().checkpoint_events_since_mut() = 49;
-
-    scp_runtime_messaging::testing_access::finalize_send(
-        &mut cell,
-        &deps,
-        &ctx_key,
-        &ctx_id_bytes,
-        &sender,
-        0,
-        b"agent",
-        MessageSigner::Agent(&agent),
-        None,
-        false,
-    )
-    .await
-    .unwrap();
-    assert!(
-        cell.class_c_view().checkpoints_mut_for_test().is_empty(),
-        "an agent-persona send must not build a checkpoint"
-    );
-    assert_eq!(*cell.class_c_view().checkpoint_events_since_mut(), 50);
-
-    scp_runtime_messaging::testing_access::finalize_send(
-        &mut cell,
-        &deps,
-        &ctx_key,
-        &ctx_id_bytes,
-        &sender,
-        1,
-        b"active",
-        MessageSigner::Active(&active),
-        None,
-        false,
-    )
-    .await
-    .unwrap();
-    let checkpoints = cell.class_c_view().checkpoints_mut_for_test().clone();
-    assert_eq!(
-        checkpoints.len(),
-        1,
-        "the #active send builds the due checkpoint"
-    );
-    scp_event_log::checkpoint::verify_checkpoint_signature(
-        &checkpoints[0],
-        &active_key.verifying_key(),
-    )
-    .unwrap();
-    assert_eq!(*cell.class_c_view().checkpoint_events_since_mut(), 0);
-}
-
 /// Build an Active broadcast `PerContextState` with `author` registered as
 /// a broadcast author (§5.14.8 test scaffold).
 fn broadcast_state_with_author(ctx_id_bytes: [u8; 32], author: &DID) -> PerContextState {
@@ -18083,6 +18065,14 @@ impl scp_runtime_core::context::builder::ContextEventLogProvider for RecordingEv
         _context_id: &[u8; 32],
     ) -> Result<Option<Vec<scp_event_log::Event>>, scp_protocol::context::ContextError> {
         Ok(None)
+    }
+
+    fn event_log_numbering(
+        &self,
+        _context_id: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+        // This log is never pruned, so no prune renumbered it.
+        Ok(scp_event_log::LogNumbering::Original)
     }
 
     async fn init_event_log(

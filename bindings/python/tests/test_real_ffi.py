@@ -48,7 +48,6 @@ from scp_sdk.governance import ChildContextOperator, ChildContextProposal, Child
 from scp_sdk.outlets import OutletRegistrationPolicy
 from tests.harness_custody import (
     create_in_memory_identity,
-    create_in_memory_identity_with_agent_key,
     create_in_memory_native_identity,
 )
 
@@ -345,23 +344,6 @@ class TestIdentity:
         b = await create_in_memory_identity(scp)
         assert a.did != b.did
 
-    async def test_agent_key_lifecycle(self, scp: SCP):
-        identity = await create_in_memory_identity(scp)
-        assert not identity._raw_handle.has_agent_key
-
-        with_agent = await scp.identity_add_agent_key(identity)
-        assert with_agent._raw_handle.has_agent_key
-        pk1 = with_agent._raw_handle.get_agent_public_key()
-        assert pk1 is not None
-
-        rotated = await scp.identity_rotate_agent_key(with_agent)
-        assert rotated._raw_handle.has_agent_key
-        pk2 = rotated._raw_handle.get_agent_public_key()
-        assert pk2 != pk1
-
-        removed = await scp.identity_remove_agent_key(rotated)
-        assert not removed._raw_handle.has_agent_key
-
     async def test_remove_existing_identity(self, scp: SCP):
         identity = await create_in_memory_identity(scp)
         # The DID is in the registry, so removal succeeds. `identity_remove`
@@ -398,11 +380,6 @@ class TestIdentity:
             await scp.identity_remove(bad)
         with pytest.raises(ValidationError):
             await scp.identity_remove_if_present(bad)
-
-    async def test_create_with_agent_key(self, scp: SCP):
-        identity = await create_in_memory_identity_with_agent_key(scp)
-        assert identity._raw_handle.has_agent_key
-        assert identity._raw_handle.get_agent_public_key() is not None
 
     async def test_attest_device(self, scp: SCP):
         identity = await create_in_memory_identity(scp)
@@ -444,7 +421,7 @@ class TestIdentity:
         # cross-bridge symmetric with NAPI/UniFFI, not just the generic
         # IDENT_1001 bucket (#2240 review).
         with pytest.raises(Exception, match="SCP-IDENT-1022"):
-            await scp.identity_execute_recovery(identity.did, "agent", [])
+            await scp.identity_execute_recovery(identity.did, "active_signing", [])
 
     async def test_execute_recovery_invalid_tier(self, scp: SCP):
         identity = await create_in_memory_identity(scp)
@@ -465,7 +442,9 @@ class TestIdentity:
         # recovery bookkeeping — a realm-local caller cannot drive recovery
         # against arbitrary DIDs.
         with pytest.raises(Exception, match="SCP-IDENT-1020"):
-            await scp.identity_execute_recovery("did:dht:unowned-attacker-did", "agent", [])
+            await scp.identity_execute_recovery(
+                "did:dht:unowned-attacker-did", "active_signing", []
+            )
 
     async def test_migrate(self, scp: SCP):
         import json

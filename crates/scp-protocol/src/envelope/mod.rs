@@ -185,10 +185,6 @@ pub enum EnvelopeError {
         version: u16,
     },
 
-    /// Category A violation.
-    #[error("Category A violation: {0}")]
-    CategoryAViolation(String),
-
     /// Inner signature mismatch.
     #[error("inner signature mismatch: message rejected")]
     InnerSignatureMismatch,

@@ -27,13 +27,11 @@
 //!
 //! See ADR-030 in `.docs/adrs/phase-6.md`.
 
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
-
 use super::checkpoint::{ConsistencyCheckpoint, TruncatedEventLog};
-use super::proof::{Direction, ProofStep};
+use super::proof::{self, InclusionProof};
 use super::{Event, EventLog, EventLogError, EventType};
 use crate::tree;
+use subtle::ConstantTimeEq;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -125,8 +123,9 @@ pub struct CompactProof {
     pub leaf_hash: [u8; 32],
     /// The leaf index in the original log.
     pub leaf_index: u64,
-    /// Merkle proof path (sibling hashes + directions).
-    pub path: Vec<ProofStep>,
+    /// The RFC 6962 audit path of the leaf in the tree of `checkpoint_seq`
+    /// leaves (ADR-011 criterion 3).
+    pub path: Vec<[u8; 32]>,
     /// The checkpoint Merkle root this proof verifies against.
     pub checkpoint_merkle_root: [u8; 32],
     /// The checkpoint sequence number (event count at checkpoint time).
@@ -337,27 +336,36 @@ pub fn compact_proof_for_pruned_event(
 // verify_compact_proof
 // ---------------------------------------------------------------------------
 
-/// Verifies a compact proof against a checkpoint's Merkle root.
+/// Verifies a compact proof against the caller's checkpoint head.
 ///
-/// Recomputes the root from the leaf hash and proof path. Returns `true`
-/// if the computed root matches the proof's `checkpoint_merkle_root`.
+/// The head is `checkpoint_seq` leaves and Merkle root
+/// `checkpoint_merkle_root`, which the caller takes from a checkpoint it
+/// trusts, never from the proof. Refuses a proof whose carried size or root differs from the head, then
+/// verifies the path under RFC 9162 §2.1.3.2 at the proof's leaf index and
+/// the caller's size, so each step's side comes from the index and that size
+/// (ADR-011 criterion 5; `07-trust-validation-and-capabilities.md` §7.3.1).
 ///
 /// This is a **pure function** -- no access to the event log is needed.
 ///
 /// See ADR-030 section 4b.
 #[must_use]
-pub fn verify_compact_proof(proof: &CompactProof) -> bool {
-    let mut current_hash = proof.leaf_hash;
-
-    for step in &proof.path {
-        current_hash = match step.direction {
-            Direction::Left => hash_pair(&step.sibling_hash, &current_hash),
-            Direction::Right => hash_pair(&current_hash, &step.sibling_hash),
-        };
-    }
-
-    // Constant-time comparison to prevent timing side-channels.
-    current_hash.ct_eq(&proof.checkpoint_merkle_root).into()
+pub fn verify_compact_proof(
+    proof: &CompactProof,
+    checkpoint_seq: u64,
+    checkpoint_merkle_root: &[u8; 32],
+) -> bool {
+    proof.checkpoint_seq == checkpoint_seq
+        && bool::from(proof.checkpoint_merkle_root.ct_eq(checkpoint_merkle_root))
+        && proof::verify_inclusion(
+            &InclusionProof {
+                leaf_index: proof.leaf_index,
+                tree_size: proof.checkpoint_seq,
+                leaf_hash: proof.leaf_hash,
+                path: proof.path.clone(),
+            },
+            checkpoint_seq,
+            checkpoint_merkle_root,
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -483,7 +491,6 @@ pub const fn is_structural_event(event_type: &EventType) -> bool {
         | EventType::OutletInvoked
         | EventType::OutletVerified
         | EventType::OutletInterfaceEstablished
-        | EventType::AbsenceProofRequested
         | EventType::KeyEpochAdvance
         | EventType::MediaSessionStarted
         | EventType::MediaSessionEnded
@@ -572,15 +579,6 @@ fn estimated_event_size(event: &Event) -> u64 {
     let actor_size = event.actor_did.len() as u64;
     let fixed_overhead: u64 = 32 + 64 + 8 + 8 + 2; // prev_hash + sig + timestamp + seq + type
     payload_size + actor_size + fixed_overhead
-}
-
-/// Computes `SHA-256(0x01 || left || right)` for an interior node (RFC 6962 section 2.1).
-fn hash_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update([0x01]);
-    hasher.update(left);
-    hasher.update(right);
-    hasher.finalize().into()
 }
 
 // ---------------------------------------------------------------------------
@@ -1036,7 +1034,7 @@ mod tests {
         for i in 0..10u64 {
             let proof = compact_proof_for_pruned_event(&truncated, i).unwrap();
             assert!(
-                verify_compact_proof(&proof),
+                verify_compact_proof(&proof, proof.checkpoint_seq, &proof.checkpoint_merkle_root),
                 "compact proof failed for pruned event {i}"
             );
         }
@@ -1059,7 +1057,11 @@ mod tests {
         let mut proof = compact_proof_for_pruned_event(&truncated, 3).unwrap();
         proof.leaf_hash = [0xFF; 32]; // Tamper.
 
-        assert!(!verify_compact_proof(&proof));
+        assert!(!verify_compact_proof(
+            &proof,
+            proof.checkpoint_seq,
+            &proof.checkpoint_merkle_root
+        ));
     }
 
     #[test]
@@ -1078,10 +1080,14 @@ mod tests {
 
         let mut proof = compact_proof_for_pruned_event(&truncated, 5).unwrap();
         if !proof.path.is_empty() {
-            proof.path[0].sibling_hash = [0xAA; 32]; // Tamper.
+            proof.path[0] = [0xAA; 32]; // Tamper.
         }
 
-        assert!(!verify_compact_proof(&proof));
+        assert!(!verify_compact_proof(
+            &proof,
+            proof.checkpoint_seq,
+            &proof.checkpoint_merkle_root
+        ));
     }
 
     #[test]
@@ -1101,7 +1107,11 @@ mod tests {
         let mut proof = compact_proof_for_pruned_event(&truncated, 2).unwrap();
         proof.checkpoint_merkle_root = [0xBB; 32]; // Tamper.
 
-        assert!(!verify_compact_proof(&proof));
+        assert!(!verify_compact_proof(
+            &proof,
+            proof.checkpoint_seq,
+            &proof.checkpoint_merkle_root
+        ));
     }
 
     // ===================================================================
@@ -1152,14 +1162,14 @@ mod tests {
 
     #[test]
     fn structural_events_classified_correctly() {
-        // The full closed `EventType` taxonomy (80 variants) paired with its
+        // The full closed `EventType` taxonomy (79 variants) paired with its
         // EXPECTED structural/operational classification. `true` = structural
         // (retained longer per ADR-030 §2c); `false` = operational. This pins
         // the CORRECT decision for every variant — not merely that a decision
         // exists — so a future re-classification of any variant must update this
         // table deliberately. The expected values mirror the cryptographer-
         // confirmed classification in `is_structural_event`.
-        const EXPECTED: [(EventType, bool); 80] = [
+        const EXPECTED: [(EventType, bool); 79] = [
             // --- Base variants ---
             (EventType::ContextCreated, true),
             (EventType::ContextClosing, true),
@@ -1177,7 +1187,6 @@ mod tests {
             (EventType::OutletInterfaceEstablished, false),
             (EventType::GovernanceAction, true),
             (EventType::ConsistencyCheckpoint, true),
-            (EventType::AbsenceProofRequested, false),
             (EventType::MemberBlocked, true),
             (EventType::KeyEpochAdvance, false),
             (EventType::MediaSessionStarted, false),
@@ -1248,12 +1257,12 @@ mod tests {
         ];
 
         // Exhaustiveness guard: the table must cover the full closed taxonomy
-        // (exactly 80 variants). Adding a variant to `EventType` without adding
+        // (exactly 79 variants). Adding a variant to `EventType` without adding
         // it here leaves it unclassified-by-test, so this count is pinned.
         assert_eq!(
             EXPECTED.len(),
-            80,
-            "classification table must cover all 80 EventType variants"
+            79,
+            "classification table must cover all 79 EventType variants"
         );
 
         for (event_type, expected_structural) in &EXPECTED {
@@ -1441,7 +1450,11 @@ mod tests {
         assert_eq!(result.events_pruned, 1);
 
         let proof = compact_proof_for_pruned_event(&truncated, 0).unwrap();
-        assert!(verify_compact_proof(&proof));
+        assert!(verify_compact_proof(
+            &proof,
+            proof.checkpoint_seq,
+            &proof.checkpoint_merkle_root
+        ));
     }
 
     #[test]
@@ -1462,7 +1475,7 @@ mod tests {
         for i in 0..40u64 {
             let proof = compact_proof_for_pruned_event(&truncated, i).unwrap();
             assert!(
-                verify_compact_proof(&proof),
+                verify_compact_proof(&proof, proof.checkpoint_seq, &proof.checkpoint_merkle_root),
                 "compact proof failed for event {i} in large pruned region"
             );
         }

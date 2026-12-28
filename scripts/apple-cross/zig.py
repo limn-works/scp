@@ -2,7 +2,9 @@
 """Compile a C file for Apple silicon on a Linux x64 machine: `cc` and `ar` for cargo build scripts.
 
 bindings/swift/build-xcframework.sh points CC, AR and the linker for aarch64-apple-darwin at
-the links beside this file, and each does what its name says. The C code of `ring` and
+the scripts beside this file, which pass their own name as the first argument. They are
+files and not symbolic links, because scripts/ci-crate-snapshot.py compiles every crate of
+every job again when a link in the checkout is new or changed. The C code of `ring` and
 SQLCipher is all they compile, and only in a job that restored neither, so the first call
 fetches zig and no other job pays for it.
 zig carries the open-source headers of macOS. The `include` directory beside this file
@@ -74,8 +76,9 @@ def command(tool: str, arguments: list[str]) -> list[str]:
 
 
 def main() -> int:
-    if Path(sys.argv[0]).name == "no-linker":
-        output = Path(sys.argv[sys.argv.index("-o") + 1])
+    tool, arguments = sys.argv[1], sys.argv[2:]
+    if tool == "no-linker":
+        output = Path(arguments[arguments.index("-o") + 1])
         output.write_text("scripts/apple-cross/zig.py links nothing, so this is no library.\n")
         return 0
     try:
@@ -83,7 +86,7 @@ def main() -> int:
     except InstallError as problem:
         print(f"::error::{problem}", file=sys.stderr)
         return 1
-    os.execv(program, [str(program), *command(Path(sys.argv[0]).name, sys.argv[1:])])
+    os.execv(program, [str(program), *command(tool, arguments)])
 
 
 if __name__ == "__main__":

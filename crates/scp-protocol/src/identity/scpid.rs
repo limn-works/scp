@@ -60,7 +60,7 @@ pub enum ScpIdError {
     #[error("DID resolution failed (SCP-IDENT-1033): {0}")]
     DidResolutionFailed(String),
 
-    /// `signing_key_id` not `#active`/`#agent` or not in `authentication`.
+    /// `signing_key_id` not `#active` or not in `authentication`.
     #[error("signing key not authorized (SCP-IDENT-1034)")]
     KeyNotAuthorized,
 
@@ -197,7 +197,7 @@ pub struct ScpIdResponse {
     /// The signer's DID (e.g., `"did:dht:z6Mk..."`).
     pub did: String,
 
-    /// Which verification method signed: `#active` (human) or `#agent` (agent).
+    /// Which verification method signed: `#active`.
     pub signing_key_id: SigningKeyId,
 
     /// Echo of the challenge nonce (hex-encoded on wire).

@@ -773,22 +773,6 @@ mod tests {
         });
     }
 
-    /// The agent-key create path refuses on a shipped build with
-    /// `SCP-IDENT-1100`, before the key directory exists.
-    #[cfg(not(feature = "testing"))]
-    #[test]
-    fn identity_create_with_agent_key_fails_closed_with_ident_1100() {
-        let tmp = encrypted_file_env();
-        Python::with_gil(|py| {
-            let scp = PyScp::new_in_memory_for_test();
-            assert_refused_with_ident_1100(
-                "identity_create_with_agent_key",
-                scp.identity_create_with_agent_key(py, "encrypted_file"),
-                tmp.path(),
-            );
-        });
-    }
-
     /// The callback-custody create path refuses on a shipped build with
     /// `SCP-IDENT-1100` before it calls the provider: every provider method
     /// raises, so a call would surface a custody error in place of 1100. The

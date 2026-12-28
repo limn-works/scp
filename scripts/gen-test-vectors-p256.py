@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import functools
 import hashlib
 import hmac
 import json
@@ -114,6 +115,7 @@ def _jac_to_affine(pt: tuple[int, int, int]) -> Point:
     return ((x * zinv2) % P, (y * zinv2 * zinv) % P)
 
 
+@functools.lru_cache(maxsize=None)
 def scalar_mult_jacobian(k: int, point: Point) -> Point:
     """Scalar multiplication in Jacobian coordinates (implementation A)."""
     if point is None or k % N == 0:
@@ -135,6 +137,8 @@ def scalar_mult_jacobian(k: int, point: Point) -> Point:
 # ---------------------------------------------------------------------------
 
 
+# Most multiplications start from G and so repeat its doublings.
+@functools.lru_cache(maxsize=None)
 def _affine_add(p1: Point, p2: Point) -> Point:
     if p1 is None:
         return p2
@@ -916,6 +920,7 @@ def emit_merkle() -> None:
     emit_hex("vector_19.root", merkle_root(abcd))
 
     emit_compact_range()
+    emit_inclusion_paths()
 
 
 # ---------------------------------------------------------------------------
@@ -976,6 +981,66 @@ def emit_compact_range() -> None:
         for start, size, digest in after:
             emit_hex(f"vector_89.p{p}.after_append[{start},{start + size})", digest)
         emit_hex(f"vector_89.p{p}.root_{p + 1}", root_next)
+
+
+# ---------------------------------------------------------------------------
+# §25.8 Vector 162 — index-bound inclusion paths (RFC 9162 §2.1.3)
+#
+# The audit path of leaf m in the tree of n leaves is RFC 9162 §2.1.3.1's
+# PATH(m, D[n]). The reference verifier below is §2.1.3.2's: it derives each
+# step's side from the leaf index and the tree size and never from the path.
+# The generator asserts that it accepts every path, and that it rejects the
+# path of each index relabelled as any other index of the same tree.
+# ---------------------------------------------------------------------------
+
+
+def audit_path(m: int, leaves: list[bytes]) -> list[bytes]:
+    n = len(leaves)
+    if n == 1:
+        return []
+    k = 1
+    while k * 2 < n:
+        k *= 2
+    if m < k:
+        return audit_path(m, leaves[:k]) + [merkle_root(leaves[k:])]
+    return audit_path(m - k, leaves[k:]) + [merkle_root(leaves[:k])]
+
+
+def verify_inclusion_rfc9162(
+    index: int, size: int, leaf: bytes, path: list[bytes], root: bytes
+) -> bool:
+    if index >= size:
+        return False
+    fn, sn, r = index, size - 1, leaf
+    for p in path:
+        if sn == 0:
+            return False
+        if fn & 1 or fn == sn:
+            r = interior_hash(p, r)
+            if not fn & 1:
+                while fn and not fn & 1:
+                    fn >>= 1
+                    sn >>= 1
+        else:
+            r = interior_hash(r, p)
+        fn >>= 1
+        sn >>= 1
+    return sn == 0 and r == root
+
+
+def emit_inclusion_paths() -> None:
+    leaves = [leaf_hash(bytes([c])) for c in b"ABCDEFGH"]
+    for n in range(1, 9):
+        root = merkle_root(leaves[:n])
+        emit_hex(f"vector_162.n{n}.root", root)
+        for i in range(n):
+            path = audit_path(i, leaves[:n])
+            assert verify_inclusion_rfc9162(i, n, leaves[i], path, root), (n, i)
+            for j in range(n):
+                if j != i:
+                    assert not verify_inclusion_rfc9162(j, n, leaves[i], path, root), (n, i, j)
+            for k, node in enumerate(path):
+                emit_hex(f"vector_162.n{n}.i{i}.path[{k}]", node)
 
 
 # ---------------------------------------------------------------------------
@@ -2744,13 +2809,28 @@ def aes128_encrypt_block(round_keys: list[list[int]], block: bytes) -> bytes:
     return (int.from_bytes(last, "big") ^ keys[-1]).to_bytes(16, "big")
 
 
-def _gf128_mul(x: int, y: int) -> int:
+def _gf128_table(h: int) -> list[list[int]]:
+    """h times every value of each byte of a block, for _gf128_mul."""
     r = 0xE1 << 120
+    shifted = []
+    for _ in range(128):
+        shifted.append(h)
+        h = (h >> 1) ^ r if h & 1 else h >> 1
+    table = []
+    for byte in range(16):
+        products = [0]
+        # The top bit of a byte is its lowest power of x, so it comes last.
+        for bit in reversed(shifted[8 * byte : 8 * byte + 8]):
+            products += [product ^ bit for product in products]
+        table.append(products)
+    return table
+
+
+def _gf128_mul(table: list[list[int]], y: int) -> int:
+    """y times the h of _gf128_table(h)."""
     z = 0
-    for i in range(127, -1, -1):
-        if (y >> i) & 1:
-            z ^= x
-        x = (x >> 1) ^ r if x & 1 else x >> 1
+    for products, byte in zip(table, y.to_bytes(16, "big")):
+        z ^= products[byte]
     return z
 
 
@@ -2761,7 +2841,7 @@ def _aes_gcm_core(
     the counter-mode output and the tag over the ciphertext."""
     assert len(nonce) == 12
     rk = _aes128_expand(key) if len(key) == 16 else _aes256_expand(key)
-    h = int.from_bytes(aes128_encrypt_block(rk, bytes(16)), "big")
+    h = _gf128_table(int.from_bytes(aes128_encrypt_block(rk, bytes(16)), "big"))
     j0 = nonce + b"\x00\x00\x00\x01"
     out = bytearray()
     for i in range(0, len(data), 16):
@@ -2777,11 +2857,11 @@ def _aes_gcm_core(
         + bytes(-len(ciphertext) % 16)
     )
     for i in range(0, len(padded), 16):
-        ghash = _gf128_mul(ghash ^ int.from_bytes(padded[i : i + 16], "big"), h)
+        ghash = _gf128_mul(h, ghash ^ int.from_bytes(padded[i : i + 16], "big"))
     lengths = (8 * len(aad)).to_bytes(8, "big") + (8 * len(ciphertext)).to_bytes(
         8, "big"
     )
-    ghash = _gf128_mul(ghash ^ int.from_bytes(lengths, "big"), h)
+    ghash = _gf128_mul(h, ghash ^ int.from_bytes(lengths, "big"))
     tag = bytes(
         a ^ b for a, b in zip(aes128_encrypt_block(rk, j0), ghash.to_bytes(16, "big"))
     )
@@ -7474,6 +7554,7 @@ def mldsa87_public_key(xi):
 # ---------------------------------------------------------------- SLH-DSA-SHA2-192s (FIPS 205)
 SLH_N, SLH_H, SLH_D, SLH_HP, SLH_A, SLH_K, SLH_LGW, SLH_M = 24, 63, 7, 9, 14, 17, 4, 39
 SLH_W = 16
+SLH_LINKS = [link.to_bytes(4, "big") for link in range(SLH_W)]
 SLH_LEN1 = 2 * SLH_N
 SLH_LEN2 = 3
 SLH_LEN = SLH_LEN1 + SLH_LEN2
@@ -7565,9 +7646,17 @@ def base_2b(x, b, out_len):
 
 
 def slh_chain(x, i, s, pk_seed, adrs):
+    # slh_f written out: the chains call it four million times. Every link hashes the same
+    # first block, and the compressed address differs only in its last four bytes, the link.
+    if s == 0:
+        return x
+    adrs.hash(i + s - 1)
+    first_block = hashlib.sha256(pk_seed + bytes(64 - SLH_N))
+    address = adrs.compressed()[:-4]
     for j in range(i, i + s):
-        adrs.hash(j)
-        x = slh_f(pk_seed, adrs, x)
+        link = first_block.copy()
+        link.update(address + SLH_LINKS[j] + x)
+        x = link.digest()[:SLH_N]
     return x
 
 
@@ -8466,6 +8555,67 @@ def emit_recovery_and_seed_vectors() -> None:
     emit_hex("vector_161.field_sha256", hashlib.sha256(field).digest())
 
 
+# ---------------------------------------------------------------------------
+# §25.8 Vector 163 — proof of absence by position
+# (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of absence")
+#
+# A 7-leaf log of unsigned `MessageSent` events, sequences 0 to 6, each
+# `prev_hash` the leaf hash before it. E1 is leaf 3 with `timestamp` + 1: its
+# proof is the audit path of index 3 in the tree of 7. E2 has `sequence` 9:
+# its proof is empty. E3 is leaf 3 with its `timestamp` written in the
+# 9-byte 0xcf form, which is not `rmp_serde` of the `Event` it decodes to.
+# ---------------------------------------------------------------------------
+
+
+def absence_log_event(sequence: int, timestamp: int, prev: bytes) -> bytes:
+    return event_bytes(
+        "MessageSent",
+        KAT_ACTOR_DID,
+        timestamp,
+        sequence,
+        f"message {sequence}".encode(),
+        prev,
+        b"",
+    )
+
+
+def emit_absence_proof() -> None:
+    section("§25.8 Vector 163 — proof of absence")
+    events: list[bytes] = []
+    leaves: list[bytes] = []
+    prev = b"\x00" * 32
+    for seq in range(7):
+        raw = absence_log_event(seq, 1_700_000_000 + seq, prev)
+        events.append(raw)
+        leaves.append(leaf_hash(raw))
+        prev = leaves[-1]
+    root = merkle_root(leaves)
+    emit("vector_163.actor_did", KAT_ACTOR_DID)
+    for seq, leaf in enumerate(leaves):
+        emit_hex(f"vector_163.leaf_{seq}", leaf)
+    emit_hex("vector_163.root_7", root)
+    emit_hex("vector_163.leaf_3_event", events[3])
+
+    e1 = absence_log_event(3, 1_700_000_004, leaves[2])
+    path = audit_path(3, leaves)
+    assert verify_inclusion_rfc9162(3, 7, leaves[3], path, root)
+    assert leaf_hash(e1) != leaves[3]
+    emit_hex("vector_163.e1_event", e1)
+    emit_hex("vector_163.e1_leaf_hash", leaf_hash(e1))
+    for k, node in enumerate(path):
+        emit_hex(f"vector_163.e1_occupant_path[{k}]", node)
+
+    e2 = absence_log_event(9, 1_700_000_009, leaves[6])
+    emit_hex("vector_163.e2_event", e2)
+
+    canonical_ts = mp_uint(1_700_000_003)
+    wide_ts = b"\xcf" + (1_700_000_003).to_bytes(8, "big")
+    assert events[3].count(canonical_ts) == 1
+    e3 = events[3].replace(canonical_ts, wide_ts)
+    assert e3 != events[3]
+    emit_hex("vector_163.e3_event", e3)
+
+
 def main() -> int:
     self_test()
     _LINES.append("SCP §25 test vectors — ECDSA on NIST P-256, RFC 6979, SHA-256")
@@ -8521,6 +8671,7 @@ def main() -> int:
     emit_broadcast_epoch_advance()
     emit_post_quantum()
     emit_recovery_and_seed_vectors()
+    emit_absence_proof()
     print("\n".join(_LINES))
     return 0
 

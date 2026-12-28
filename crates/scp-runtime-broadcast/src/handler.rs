@@ -707,6 +707,14 @@ mod tests {
             Ok(None)
         }
 
+        fn event_log_numbering(
+            &self,
+            _context_id: &[u8; 32],
+        ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+            // This log is never pruned, so no prune renumbered it.
+            Ok(scp_event_log::LogNumbering::Original)
+        }
+
         async fn init_event_log(
             &self,
             _id: &[u8; 32],
@@ -1806,6 +1814,14 @@ mod tests {
         ) -> Result<Option<Vec<scp_event_log::Event>>, scp_protocol::context::ContextError>
         {
             Ok(None)
+        }
+
+        fn event_log_numbering(
+            &self,
+            _context_id: &[u8; 32],
+        ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+            // This log is never pruned, so no prune renumbered it.
+            Ok(scp_event_log::LogNumbering::Original)
         }
 
         async fn init_event_log(
@@ -4027,14 +4043,17 @@ mod tests {
             &self,
             _context_id: &str,
             _entries: &[scp_event_log::Event],
+            _numbering: scp_event_log::LogNumbering,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
         }
         async fn load_entries(
             &self,
             _context_id: &str,
-        ) -> Result<Option<Vec<scp_event_log::Event>>, Box<dyn std::error::Error + Send + Sync>>
-        {
+        ) -> Result<
+            Option<scp_runtime_core::context::providers::event_log::StoredEventLog>,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
             Ok(None)
         }
         async fn delete_entries(
@@ -4108,6 +4127,14 @@ mod tests {
                 return Ok(None);
             }
             self.inner.event_log_entries(id)
+        }
+
+        fn event_log_numbering(
+            &self,
+            _context_id: &[u8; 32],
+        ) -> Result<scp_event_log::LogNumbering, ContextError> {
+            // This log is never pruned, so no prune renumbered it.
+            Ok(scp_event_log::LogNumbering::Original)
         }
     }
 

@@ -34,8 +34,9 @@ the structured `ucan_evaluate` op pins the six-boolean
 every bridge; `outlet_capability_parse` replays the §5.4.2.1 parse
 fixture `tests/conformance/vectors/outlet_capability_parse.json` through
 every bridge's scoped-capability check; `event_log_verify_parity_real_lifecycle_event`
-pins the event-log verify answer for an inclusion claim and for an
-absence claim on a present leaf.
+pins the event-log verify answers for inclusion and absence claims at a
+head the runner computes, against a foreign root, past the log, on a
+present event, and on non-canonical event bytes.
 Crypto outputs compare byte-exactly: `identity_create_deterministic`
 pins DID + identity-key verifying bytes under a fixed seed, and
 `sign_message` pins the SCPID signature byte-exactly under the
@@ -86,6 +87,7 @@ docstrings on each OpSpec carry the rationale.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Callable
@@ -1291,24 +1293,94 @@ OP_OUTLET_CAPABILITY_PARSE = OpSpec(
 #
 # Every bridge creates a context, which appends a `ContextCreated` leaf to
 # the context's event log (07-trust-validation-and-capabilities.md §7.3.1),
-# and answers two claims about that leaf through its `event_log_verify`
-# export: PyO3 `SCP.event_log_verify`, NAPI `eventLogVerify`, UniFFI
-# `eventLogVerify` from Kotlin and Swift.
+# and answers seven claims through its `event_log_verify` export: PyO3
+# `SCP.event_log_verify`, NAPI `eventLogVerify`, UniFFI `eventLogVerify` from
+# Kotlin and Swift. Each claim carries a head the runner computed itself
+# (ADR-011 criteria 3 to 5): `tree_size` is the log's event count from the
+# bridge's own event-log query, and `root` is the RFC 6962 root the runner
+# computes over the queried leaf hashes.
 #
-# 1. Inclusion at the leaf index of the `ContextCreated` event, read from
-#    the bridge's own event-log query. Every bridge must report a verified
-#    inclusion proof of the same shape: the same leaf index and path length
-#    and a 32-byte leaf hash and root. Hashes are not compared, because each
-#    run creates a different context.
-# 2. Absence of the leaf hash that the inclusion proof names, a leaf the
-#    log holds. Every bridge must refuse the claim with SCP-CTX-2150, the
-#    code the native registry (`CTX_2150`) defines as an absence claim
-#    refused because the event log holds the claimed hash. Every bridge takes
-#    it from `scp_protocol::error_codes::classify_event_log_error`.
+# The runner also encodes the `ContextCreated` event as `rmp_serde(Event)`
+# from its queried fields (an empty payload, `sequence` 0, a zero
+# `prev_hash`, an empty signature) and checks that the bytes hash to the
+# queried leaf hash, so the absence claims name exact event bytes.
+#
+# 1. Inclusion of the `ContextCreated` leaf at the head: verified, with the
+#    details field set {leaf_index, tree_size, leaf_hash, path}.
+# 2. The same claim against a root of 32 0xab bytes: not verified.
+# 3. The same claim at `tree_size` + 1: SCP-VALID-7022.
+# 4. Absence of the `ContextCreated` event itself: SCP-CTX-2150.
+# 5. Absence of that event with its timestamp + 1, at the head: verified,
+#    with the occupant at leaf index 0.
+# 6. The same absence claim against the foreign root: not verified.
+# 7. Absence of the `ContextCreated` bytes with `sequence` 0 encoded as
+#    `0xcc 0x00` in place of `0x00`, the same Event in non-canonical bytes:
+#    SCP-VALID-7022.
+# Hashes are not compared, because each run creates a different context.
 # ---------------------------------------------------------------------------
 
 
 EXPECTED_ABSENCE_OF_PRESENT_LEAF_CODE = "SCP-CTX-2150"
+EXPECTED_MALFORMED_CLAIM_CODE = "SCP-VALID-7022"
+_FOREIGN_ROOT = "ab" * 32
+
+
+def _mp_uint(value: int) -> bytes:
+    """The most compact MessagePack encoding of a non-negative integer."""
+    if value < 0x80:
+        return bytes([value])
+    if value < 0x100:
+        return b"\xcc" + value.to_bytes(1, "big")
+    if value < 0x10000:
+        return b"\xcd" + value.to_bytes(2, "big")
+    if value < 0x100000000:
+        return b"\xce" + value.to_bytes(4, "big")
+    return b"\xcf" + value.to_bytes(8, "big")
+
+
+def _mp_str(text: str) -> bytes:
+    raw = text.encode()
+    if len(raw) < 32:
+        return bytes([0xA0 | len(raw)]) + raw
+    if len(raw) < 0x100:
+        return b"\xd9" + bytes([len(raw)]) + raw
+    return b"\xda" + len(raw).to_bytes(2, "big") + raw
+
+
+def _context_created_bytes(actor_did: str, timestamp: int, sequence: bytes = b"\x00") -> bytes:
+    """`rmp_serde(Event)` of a `ContextCreated` event at `sequence` 0."""
+    return (
+        b"\x97"
+        + _mp_str("ContextCreated")
+        + _mp_str(actor_did)
+        + _mp_uint(timestamp)
+        + sequence
+        + b"\x91\xc4\x00"
+        + b"\xdc\x00\x20"
+        + b"\x00" * 32
+        + b"\xc4\x00"
+    )
+
+
+def _rfc6962_root(leaves: list[bytes]) -> bytes:
+    """The RFC 6962 Merkle tree hash of `leaves` (leaf hashes)."""
+    if not leaves:
+        return hashlib.sha256(b"").digest()
+    if len(leaves) == 1:
+        return leaves[0]
+    split = 1 << ((len(leaves) - 1).bit_length() - 1)
+    return hashlib.sha256(
+        b"\x01" + _rfc6962_root(leaves[:split]) + _rfc6962_root(leaves[split:])
+    ).digest()
+
+
+def _py_verify_error(scp: Any, context_id: str, claim: dict[str, Any]) -> dict[str, Any]:
+    try:
+        scp.event_log_verify(context_id, claim)
+    except Exception as err:
+        code = getattr(err, "code", None) or _extract_code(str(err))
+        return {"error": {"type": type(err).__name__, "code": code or "UNKNOWN"}}
+    return {"error": {"type": "none", "code": "NONE"}}
 
 
 def _py_event_log_verify(ctx: OpContext) -> dict[str, Any]:
@@ -1323,29 +1395,72 @@ def _py_event_log_verify(ctx: OpContext) -> dict[str, Any]:
             "ceiling": _PARITY_CEILING,
         },
     )
-    created = scp.event_log_query(handle.context_id, {"event_type": "ContextCreated"})
+    context_id = handle.context_id
+    events = sorted(scp.event_log_query(context_id, None), key=lambda e: int(e.sequence))
+    created = [e for e in events if str(e.event_type) == "ContextCreated"]
     if len(created) != 1:
         raise AssertionError(f"expected one ContextCreated event, got {len(created)}")
+    tree_size = len(events)
+    root = _rfc6962_root([bytes.fromhex(str(dict(e.payload)["hash"])) for e in events]).hex()
     leaf_index = int(created[0].sequence)
-    proof = scp.event_log_verify(handle.context_id, {"type": "inclusion", "leaf_index": leaf_index})
+    actor_did = str(created[0].actor_did)
+    timestamp = int(created[0].timestamp)
+    present = _context_created_bytes(actor_did, timestamp)
+    present_hash = str(dict(created[0].payload)["hash"])
+
+    def inclusion_claim(size: int, claim_root: str) -> dict[str, Any]:
+        return {
+            "type": "inclusion",
+            "leaf_index": leaf_index,
+            "tree_size": size,
+            "root": claim_root,
+        }
+
+    def absence_claim(event: bytes, claim_root: str) -> dict[str, Any]:
+        return {"type": "absence", "event": event.hex(), "tree_size": tree_size, "root": claim_root}
+
+    proof = scp.event_log_verify(context_id, inclusion_claim(tree_size, root))
     details = dict(proof.details)
-    leaf_hash = str(details["leaf_hash"])
     inclusion = {
         "proof_type": str(proof.proof_type),
         "verified": bool(proof.verified),
         "leaf_index": int(details["leaf_index"]),
-        "path_length": int(details["path_length"]),
-        "leaf_hash_hex_length": len(leaf_hash),
-        "root_hex_length": len(str(details["root"])),
+        "tree_size": int(details["tree_size"]),
+        "path_length": len(list(details["path"])),
+        "leaf_hash_hex_length": len(str(details["leaf_hash"])),
+        "detail_keys": sorted(details),
     }
-    try:
-        scp.event_log_verify(handle.context_id, {"type": "absence", "event_hash": leaf_hash})
-    except Exception as err:
-        code = getattr(err, "code", None) or _extract_code(str(err))
-        absence = {"error": {"type": type(err).__name__, "code": code or "UNKNOWN"}}
-    else:
-        absence = {"error": {"type": "none", "code": "NONE"}}
-    return {"leaf_index_claimed": leaf_index, "inclusion": inclusion, "absence": absence}
+    foreign = scp.event_log_verify(context_id, inclusion_claim(tree_size, _FOREIGN_ROOT))
+    absent = _context_created_bytes(actor_did, timestamp + 1)
+    honest = scp.event_log_verify(context_id, absence_claim(absent, root))
+    honest_details = dict(honest.details)
+    occupant = dict(honest_details["occupant"])
+    absence_foreign = scp.event_log_verify(context_id, absence_claim(absent, _FOREIGN_ROOT))
+    return {
+        "leaf_index_claimed": leaf_index,
+        "tree_size": tree_size,
+        "event_bytes_match_leaf": hashlib.sha256(b"\x00" + present).hexdigest() == present_hash,
+        "inclusion": inclusion,
+        "inclusion_foreign_root_verified": bool(foreign.verified),
+        "inclusion_beyond_log": _py_verify_error(
+            scp, context_id, inclusion_claim(tree_size + 1, root)
+        ),
+        "absence_present": _py_verify_error(scp, context_id, absence_claim(present, root)),
+        "absence_honest": {
+            "proof_type": str(honest.proof_type),
+            "verified": bool(honest.verified),
+            "sequence": int(honest_details["sequence"]),
+            "tree_size": int(honest_details["tree_size"]),
+            "occupant_leaf_index": int(occupant["leaf_index"]),
+            "detail_keys": sorted(honest_details),
+        },
+        "absence_foreign_root_verified": bool(absence_foreign.verified),
+        "absence_non_canonical": _py_verify_error(
+            scp,
+            context_id,
+            absence_claim(_context_created_bytes(actor_did, timestamp, b"\xcc\x00"), root),
+        ),
+    }
 
 
 OP_EVENT_LOG_VERIFY = OpSpec(
@@ -1355,22 +1470,47 @@ OP_EVENT_LOG_VERIFY = OpSpec(
     schema=OpSchema(
         fields=(
             FieldSpec("leaf_index_claimed", "exact"),
+            FieldSpec("tree_size", "exact"),
+            FieldSpec("event_bytes_match_leaf", "exact"),
             FieldSpec("inclusion.proof_type", "exact"),
             FieldSpec("inclusion.verified", "exact"),
             FieldSpec("inclusion.leaf_index", "exact"),
+            FieldSpec("inclusion.tree_size", "exact"),
             FieldSpec("inclusion.path_length", "exact"),
             FieldSpec("inclusion.leaf_hash_hex_length", "exact"),
-            FieldSpec("inclusion.root_hex_length", "exact"),
-            FieldSpec("absence.error.type", "ignore"),
-            FieldSpec("absence.error.code", "exact"),
+            FieldSpec("inclusion.detail_keys", "exact"),
+            FieldSpec("inclusion_foreign_root_verified", "exact"),
+            FieldSpec("inclusion_beyond_log.error.type", "ignore"),
+            FieldSpec("inclusion_beyond_log.error.code", "exact"),
+            FieldSpec("absence_present.error.type", "ignore"),
+            FieldSpec("absence_present.error.code", "exact"),
+            FieldSpec("absence_honest.proof_type", "exact"),
+            FieldSpec("absence_honest.verified", "exact"),
+            FieldSpec("absence_honest.sequence", "exact"),
+            FieldSpec("absence_honest.tree_size", "exact"),
+            FieldSpec("absence_honest.occupant_leaf_index", "exact"),
+            FieldSpec("absence_honest.detail_keys", "exact"),
+            FieldSpec("absence_foreign_root_verified", "exact"),
+            FieldSpec("absence_non_canonical.error.type", "ignore"),
+            FieldSpec("absence_non_canonical.error.code", "exact"),
         )
     ),
     expected_values=(
+        ("event_bytes_match_leaf", True),
         ("inclusion.proof_type", "inclusion"),
         ("inclusion.verified", True),
         ("inclusion.leaf_hash_hex_length", 64),
-        ("inclusion.root_hex_length", 64),
-        ("absence.error.code", EXPECTED_ABSENCE_OF_PRESENT_LEAF_CODE),
+        ("inclusion.detail_keys", ["leaf_hash", "leaf_index", "path", "tree_size"]),
+        ("inclusion_foreign_root_verified", False),
+        ("inclusion_beyond_log.error.code", EXPECTED_MALFORMED_CLAIM_CODE),
+        ("absence_present.error.code", EXPECTED_ABSENCE_OF_PRESENT_LEAF_CODE),
+        ("absence_honest.proof_type", "absence"),
+        ("absence_honest.verified", True),
+        ("absence_honest.sequence", 0),
+        ("absence_honest.occupant_leaf_index", 0),
+        ("absence_honest.detail_keys", ["occupant", "sequence", "tree_size"]),
+        ("absence_foreign_root_verified", False),
+        ("absence_non_canonical.error.code", EXPECTED_MALFORMED_CLAIM_CODE),
     ),
 )
 

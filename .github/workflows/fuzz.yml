@@ -248,6 +248,20 @@ jobs:
           - target: fuzz_governance_leaf_block
             max_len: 65536
             time: 300
+          # 07-trust-validation-and-capabilities.md §7.3.1 "Proof of absence":
+          # no mutation of a proof or of the claimed event's bytes verifies
+          # the absence of a present event. No dictionary: the target builds
+          # a log of up to 16 events from 8 header bytes and 4 payload bytes
+          # per event, so 4,096 bytes covers every log it builds.
+          - target: fuzz_absence_proof
+            max_len: 4096
+            time: 300
+          # The cold-proof blob decoder (spec 07 §7.3.1 proofs, ADR-011
+          # criterion 5): a 53-byte header and at most 64 path hashes, so
+          # 2,200 bytes covers the longest blob and a byte past it.
+          - target: fuzz_cold_proof
+            max_len: 2200
+            time: 300
     steps:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL

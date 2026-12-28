@@ -27,7 +27,7 @@ const fn default_signing_key_id() -> SigningKeyId {
 /// payload inside an MLS `BasicCredential`. Every MLS `LeafNode` in an SCP
 /// context carries one of these credentials, binding the MLS group member to
 /// their decentralized identity and indicating which verification method
-/// (`#active` or `#agent`) signed the credential.
+/// (`#active`) signed the credential.
 ///
 /// # Fields
 ///
@@ -35,8 +35,8 @@ const fn default_signing_key_id() -> SigningKeyId {
 /// - `ucan_token`: An optional UCAN authorization token that scopes the
 ///   participant's capabilities within the context. `None` for the group
 ///   creator at creation time (the creator implicitly has full capabilities).
-/// - `signing_key_id`: Which DID document verification method (`#active` or
-///   `#agent`) signed this credential. Defaults to `Active` for backward
+/// - `signing_key_id`: Which DID document verification method (`#active`)
+///   signed this credential. Defaults to `Active` for backward
 ///   compatibility with credentials serialized before this field existed.
 ///
 /// # Serialization
@@ -48,11 +48,11 @@ const fn default_signing_key_id() -> SigningKeyId {
 ///
 /// Credentials serialized before the `signing_key_id` field was added will
 /// deserialize successfully with `signing_key_id` defaulting to
-/// `SigningKeyId::Active`. This is correct because all pre-ADR-039 credentials
-/// were signed by the active key (there was no agent key concept).
+/// `SigningKeyId::Active`, the one verification method ADR-063 leaves an
+/// identity.
 ///
 /// See ADR-001 for the MLS wrapper design, spec section 9.7.1 for the
-/// SCP-to-MLS concept mapping, and ADR-039 for the signing key model.
+/// SCP-to-MLS concept mapping, and ADR-063 for the signing key model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScpCredential {
     /// The participant's decentralized identifier (DID).
@@ -77,8 +77,8 @@ impl ScpCredential {
     ///
     /// * `did` - The participant's `did:dht` identifier (must start with `"did:dht:z"`).
     /// * `ucan_token` - An optional UCAN authorization token.
-    /// * `signing_key_id` - Which verification method (`#active` or `#agent`) signs
-    ///   this credential.
+    /// * `signing_key_id` - Which verification method (`#active`) signs this
+    ///   credential.
     ///
     /// # Errors
     ///
@@ -143,7 +143,6 @@ impl ScpCredential {
     /// this credential's [`signing_key_id`](Self::signing_key_id).
     ///
     /// - [`SigningKeyId::Active`] resolves the `#active` verification method.
-    /// - [`SigningKeyId::Agent`] resolves the `#agent` verification method.
     ///
     /// The returned bytes are the raw 32-byte Ed25519 public key, decoded
     /// from the verification method's `publicKeyMultibase` field.
@@ -152,7 +151,7 @@ impl ScpCredential {
     ///
     /// Returns [`MlsError::InvalidCredential`] if:
     /// - The DID document does not contain the required verification method
-    ///   (e.g., `#agent` is absent).
+    ///   (e.g., `#active` is absent).
     /// - The public key multibase encoding is invalid or not 32 bytes.
     pub fn resolve_signing_key(&self, did_doc: &DidDocument) -> Result<[u8; 32], MlsError> {
         let fragment = self.signing_key_id.fragment();
@@ -279,21 +278,6 @@ mod tests {
 
     #[test]
     #[allow(clippy::unwrap_used)]
-    fn credential_roundtrip_with_ucan_agent() {
-        let cred = ScpCredential::new(
-            "did:dht:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".to_string(),
-            Some("eyJhbGciOiJFZERTQSJ9.test-ucan-token".to_string()),
-            SigningKeyId::Agent,
-        )
-        .unwrap();
-        let bytes = cred.to_bytes().unwrap();
-        let decoded = ScpCredential::from_bytes(&bytes).unwrap();
-        assert_eq!(cred, decoded);
-        assert_eq!(decoded.signing_key_id, SigningKeyId::Agent);
-    }
-
-    #[test]
-    #[allow(clippy::unwrap_used)]
     fn credential_roundtrip_without_ucan() {
         let cred = ScpCredential::new(
             "did:dht:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".to_string(),
@@ -304,21 +288,6 @@ mod tests {
         let bytes = cred.to_bytes().unwrap();
         let decoded = ScpCredential::from_bytes(&bytes).unwrap();
         assert_eq!(cred, decoded);
-    }
-
-    #[test]
-    #[allow(clippy::unwrap_used)]
-    fn credential_roundtrip_agent_without_ucan() {
-        let cred = ScpCredential::new(
-            "did:dht:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".to_string(),
-            None,
-            SigningKeyId::Agent,
-        )
-        .unwrap();
-        let bytes = cred.to_bytes().unwrap();
-        let decoded = ScpCredential::from_bytes(&bytes).unwrap();
-        assert_eq!(cred, decoded);
-        assert_eq!(decoded.signing_key_id, SigningKeyId::Agent);
     }
 
     #[test]
@@ -425,17 +394,15 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn signing_key_id_preserved_in_roundtrip() {
-        for key_id in [SigningKeyId::Active, SigningKeyId::Agent] {
-            let cred = ScpCredential::new(
-                "did:dht:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".to_string(),
-                None,
-                key_id,
-            )
-            .unwrap();
-            let bytes = cred.to_bytes().unwrap();
-            let decoded = ScpCredential::from_bytes(&bytes).unwrap();
-            assert_eq!(decoded.signing_key_id, key_id);
-        }
+        let cred = ScpCredential::new(
+            "did:dht:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".to_string(),
+            None,
+            SigningKeyId::Active,
+        )
+        .unwrap();
+        let bytes = cred.to_bytes().unwrap();
+        let decoded = ScpCredential::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.signing_key_id, SigningKeyId::Active);
     }
 
     // -----------------------------------------------------------------------
@@ -454,82 +421,26 @@ mod tests {
             .to_bytes()
     }
 
-    /// Helper: creates a DID document with `#active` and optionally `#agent` VMs.
-    fn test_did_doc(active_key: &[u8; 32], agent_key: Option<&[u8; 32]>) -> DidDocument {
+    /// Helper: creates a DID document with an `#active` VM.
+    fn test_did_doc(active_key: &[u8; 32]) -> DidDocument {
         // Identity key must also decompress to a valid Ed25519 point so
         // any future caller that decodes #0 doesn't trip the curve-point
         // check. `commitment` is just a SHA-256-shaped opaque value, no
         // curve constraint.
         let identity_key = fresh_ed25519_pub();
         let commitment = [0u8; 32];
-        let mut doc = DidDocument::new(TEST_DID, &identity_key, active_key, &commitment);
-
-        if let Some(agent_pk) = agent_key {
-            let agent_vm = scp_did::VerificationMethod {
-                id: format!("{TEST_DID}#agent"),
-                method_type: "Ed25519VerificationKey2020".to_owned(),
-                controller: TEST_DID.to_owned(),
-                public_key_multibase: format!("z{}", bs58::encode(agent_pk).into_string()),
-            };
-            doc.verification_method.push(agent_vm);
-        }
-
-        doc
+        DidDocument::new(TEST_DID, &identity_key, active_key, &commitment)
     }
 
     #[test]
     #[allow(clippy::unwrap_used)]
     fn resolve_signing_key_active_returns_active_vm() {
         let active_key = fresh_ed25519_pub();
-        let doc = test_did_doc(&active_key, None);
+        let doc = test_did_doc(&active_key);
 
         let cred = ScpCredential::new(TEST_DID.to_string(), None, SigningKeyId::Active).unwrap();
         let resolved = cred.resolve_signing_key(&doc).unwrap();
         assert_eq!(resolved, active_key);
-    }
-
-    #[test]
-    #[allow(clippy::unwrap_used)]
-    fn resolve_signing_key_agent_returns_agent_vm() {
-        let active_key = fresh_ed25519_pub();
-        let agent_key = fresh_ed25519_pub();
-        let doc = test_did_doc(&active_key, Some(&agent_key));
-
-        let cred = ScpCredential::new(TEST_DID.to_string(), None, SigningKeyId::Agent).unwrap();
-        let resolved = cred.resolve_signing_key(&doc).unwrap();
-        assert_eq!(resolved, agent_key);
-    }
-
-    #[test]
-    #[allow(clippy::unwrap_used)]
-    fn resolve_signing_key_agent_missing_vm_returns_error() {
-        let active_key = fresh_ed25519_pub();
-        // No agent key in this document.
-        let doc = test_did_doc(&active_key, None);
-
-        let cred = ScpCredential::new(TEST_DID.to_string(), None, SigningKeyId::Agent).unwrap();
-        let result = cred.resolve_signing_key(&doc);
-        assert!(result.is_err(), "must error when #agent VM is absent");
-
-        let err_msg = format!("{result:?}");
-        assert!(
-            err_msg.contains("#agent"),
-            "error should mention #agent, got: {err_msg}"
-        );
-    }
-
-    #[test]
-    #[allow(clippy::unwrap_used)]
-    fn resolve_signing_key_active_with_agent_present_still_returns_active() {
-        let active_key = fresh_ed25519_pub();
-        let agent_key = fresh_ed25519_pub();
-        let doc = test_did_doc(&active_key, Some(&agent_key));
-
-        // Credential uses Active — should get the active key, not the agent key.
-        let cred = ScpCredential::new(TEST_DID.to_string(), None, SigningKeyId::Active).unwrap();
-        let resolved = cred.resolve_signing_key(&doc).unwrap();
-        assert_eq!(resolved, active_key);
-        assert_ne!(resolved, agent_key);
     }
 
     // -----------------------------------------------------------------------
@@ -568,7 +479,7 @@ mod tests {
         Ok(())
     }
 
-    /// A credential naming a DID, carrying a UCAN token, or naming `#agent`
+    /// A credential naming a DID, carrying a UCAN token, or naming another role
     /// is not a leaf credential.
     #[test]
     fn leaf_credential_refuses_a_did_a_token_and_another_role() -> Result<(), MlsError> {

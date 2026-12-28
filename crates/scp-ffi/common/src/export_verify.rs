@@ -10,8 +10,8 @@
 //!    verifying key from the custody signing key. This is what makes a
 //!    self-export → self-import round-trip work before any DID resolver is
 //!    configured (a fresh device importing its own exported context).
-//! 2. **DID resolver fallback.** Otherwise resolve the DID's `#active` (then
-//!    `#agent`, ADR-039 shared-DID model) verification-method key.
+//! 2. **DID resolver fallback.** Otherwise resolve the DID's `#active`
+//!    verification-method key.
 //!
 //! Fails closed: if the DID is neither local nor resolvable, resolution fails
 //! and the bridge MUST reject the import rather than proceed unverified.
@@ -42,12 +42,12 @@ pub enum ExportVerifyError {
         /// The `creator_did` whose key could not be resolved.
         did: String,
     },
-    /// A DID resolver was configured but resolution of both `#active` and
-    /// `#agent` verification methods failed.
+    /// A DID resolver was configured but resolution of the `#active`
+    /// verification method failed.
     ResolutionFailed {
         /// The `creator_did` whose key could not be resolved.
         did: String,
-        /// Resolver-supplied detail (the `#agent` fallback error).
+        /// Resolver-supplied detail.
         detail: String,
     },
     /// The resolved key bytes are not a valid Ed25519 verifying key.
@@ -70,7 +70,7 @@ impl core::fmt::Display for ExportVerifyError {
             Self::ResolutionFailed { did, detail } => write!(
                 f,
                 "failed to resolve creator '{did}' verification key \
-                 (#active/#agent): {detail}"
+                 (#active): {detail}"
             ),
             Self::InvalidKey { did, detail } => write!(
                 f,
@@ -120,15 +120,14 @@ where
         return Ok(key);
     }
 
-    // 2. Remote creator: resolve via the DID resolver (#active then #agent,
-    //    ADR-039). Fail closed if no resolver is configured.
+    // 2. Remote creator: resolve the creator's #active key via the DID
+    //    resolver. Fail closed if no resolver is configured.
     let resolver = resolver.ok_or_else(|| ExportVerifyError::NoResolver {
         did: did.to_owned(),
     })?;
 
     let key_bytes = resolver
-        .resolve_public_key_by_kid(did, "active")
-        .or_else(|_| resolver.resolve_public_key_by_kid(did, "agent"))
+        .resolve_public_key_by_kid(did, scp_did::SigningKeyId::Active)
         .map_err(|e| ExportVerifyError::ResolutionFailed {
             did: did.to_owned(),
             detail: e.to_string(),
@@ -174,21 +173,6 @@ mod tests {
         fn resolve_public_key(&self, did: &str) -> Result<[u8; 32], UcanError> {
             self.key
                 .ok_or_else(|| UcanError::MalformedToken(format!("no key for {did}")))
-        }
-
-        // The helper queries `kid` = "active" / "agent" (no leading '#'),
-        // mirroring the production `IdentityBackedDidResolver`, which strips a
-        // leading '#'. The default trait impl only recognizes the literal
-        // "#active", so the stub resolves the `active` fragment explicitly.
-        fn resolve_public_key_by_kid(&self, did: &str, kid: &str) -> Result<[u8; 32], UcanError> {
-            let fragment = kid.strip_prefix('#').unwrap_or(kid);
-            if fragment == "active" {
-                self.resolve_public_key(did)
-            } else {
-                Err(UcanError::MalformedToken(format!(
-                    "no '{fragment}' key for {did}"
-                )))
-            }
         }
     }
 

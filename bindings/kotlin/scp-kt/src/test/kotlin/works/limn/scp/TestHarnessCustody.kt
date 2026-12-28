@@ -35,11 +35,3 @@ internal const val IN_MEMORY_CUSTODY = "in_memory"
  */
 internal suspend fun SCP.identityCreateInMemory(testingSeed: ByteArray? = null): Identity =
     inner.identityCreate(custody = IN_MEMORY_CUSTODY, testingSeed = testingSeed)
-
-/**
- * Creates an identity carrying an `#agent` signing key (ADR-039) in the
- * test-only in-memory key store.
- */
-internal suspend fun SCP.identityCreateWithAgentKeyInMemory(): Identity {
-    return inner.identityCreateWithAgentKey(custody = IN_MEMORY_CUSTODY)
-}

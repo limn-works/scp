@@ -2016,8 +2016,8 @@ pub async fn import_context(
     //
     // Imports come from an UNTRUSTED source. The embedded snapshot's Ed25519
     // signature is verified against `verifying_key` — the snapshot
-    // `creator_did`'s resolved `#active`/`#agent` verification-method key
-    // (§23.16.8, ADR-039, ADR-050) — before any state is restored. The
+    // `creator_did`'s resolved `#active` verification-method key
+    // (§23.16.8, ADR-050) — before any state is restored. The
     // importer also enforces `exporter_did == creator_did`. A signature
     // failure (or signer-binding mismatch) rejects with
     // `ContextError::SnapshotSignatureInvalid`, distinct from the event-log
@@ -3515,6 +3515,14 @@ mod restore_reconcile_tests {
             Ok(None)
         }
 
+        fn event_log_numbering(
+            &self,
+            _context_id: &[u8; 32],
+        ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+            // This log is never pruned, so no prune renumbered it.
+            Ok(scp_event_log::LogNumbering::Original)
+        }
+
         async fn init_event_log(&self, _id: &[u8; 32]) -> Result<(), ContextCreationError> {
             Ok(())
         }
@@ -3547,6 +3555,14 @@ mod restore_reconcile_tests {
         ) -> Result<Option<Vec<scp_event_log::Event>>, scp_protocol::context::ContextError>
         {
             Ok(None)
+        }
+
+        fn event_log_numbering(
+            &self,
+            _context_id: &[u8; 32],
+        ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+            // This log is never pruned, so no prune renumbered it.
+            Ok(scp_event_log::LogNumbering::Original)
         }
 
         async fn init_event_log(&self, _id: &[u8; 32]) -> Result<(), ContextCreationError> {
@@ -4822,11 +4838,11 @@ mod restore_reconcile_tests {
         );
         fct.insert(
             "scp_key_scope".to_owned(),
-            serde_json::Value::String("#agent".to_owned()),
+            serde_json::Value::String("#active".to_owned()),
         );
 
         let now = scp_clock::Clock::now_secs(&scp_clock::SystemClock);
-        let header = UcanHeader::with_kid("#agent".to_owned());
+        let header = UcanHeader::with_kid("#active".to_owned());
         let payload = UcanPayload {
             iss: joiner.as_ref().to_owned(),
             aud: joiner.as_ref().to_owned(),

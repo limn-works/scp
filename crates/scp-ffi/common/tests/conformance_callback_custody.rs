@@ -272,57 +272,43 @@ mod create_unwind {
         }
     }
 
-    async fn minted(custody: &FakeHostCustody, with_agent_key: bool) -> (ScpIdentity, DidDocument) {
+    async fn minted(custody: &FakeHostCustody) -> (ScpIdentity, DidDocument) {
         let dht = scp_identity::DidDht::with_client(Arc::new(scp_dht::InMemoryDhtClient::new()));
         let pre_rotation = InMemoryPreRotationCustody::new();
-        let (identity, document, _) = if with_agent_key {
-            dht.create_with_agent_key(custody, &pre_rotation).await
-        } else {
-            dht.create(custody, &pre_rotation).await
-        }
-        .unwrap();
+        let (identity, document, _) = dht.create(custody, &pre_rotation).await.unwrap();
         (identity, document)
     }
 
     fn minted_keys(identity: &ScpIdentity) -> Vec<KeyHandle> {
-        [
-            Some(identity.identity_key),
-            Some(identity.active_signing_key),
-            identity.agent_signing_key,
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
+        vec![identity.identity_key, identity.active_signing_key]
     }
 
     /// A failed entry write destroys every key the create minted, on the
     /// host and in the custody records, and returns the write's error.
     #[tokio::test]
     async fn a_failed_entry_write_destroys_every_minted_key() {
-        for with_agent_key in [false, true] {
-            let custody = FakeHostCustody::new();
-            let (identity, document) = minted(&custody, with_agent_key).await;
-            let keys = minted_keys(&identity);
-            assert_eq!(keys.len(), if with_agent_key { 3 } else { 2 });
-            assert_eq!(custody.host.calls("destroy_key"), 0);
+        let custody = FakeHostCustody::new();
+        let (identity, document) = minted(&custody).await;
+        let keys = minted_keys(&identity);
+        assert_eq!(keys.len(), 2);
+        assert_eq!(custody.host.calls("destroy_key"), 0);
 
-            let e = write_created_entry(
-                Some(&RefusingStorage),
-                &custody,
-                [9; 16],
-                &identity,
-                &document,
-            )
-            .await
-            .unwrap_err();
-            assert!(matches!(e, CallbackIdentityError::Storage(_)), "{e:?}");
-            assert_eq!(custody.host.calls("destroy_key"), keys.len());
-            for key in keys {
-                assert!(matches!(
-                    custody.public_key(&key).await,
-                    Err(PlatformError::KeyNotFound)
-                ));
-            }
+        let e = write_created_entry(
+            Some(&RefusingStorage),
+            &custody,
+            [9; 16],
+            &identity,
+            &document,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, CallbackIdentityError::Storage(_)), "{e:?}");
+        assert_eq!(custody.host.calls("destroy_key"), keys.len());
+        for key in keys {
+            assert!(matches!(
+                custody.public_key(&key).await,
+                Err(PlatformError::KeyNotFound)
+            ));
         }
     }
 
@@ -331,7 +317,7 @@ mod create_unwind {
     #[tokio::test]
     async fn absent_storage_destroys_every_minted_key() {
         let custody = FakeHostCustody::new();
-        let (identity, document) = minted(&custody, false).await;
+        let (identity, document) = minted(&custody).await;
         let e = write_created_entry::<RefusingStorage, _>(
             None, &custody, [9; 16], &identity, &document,
         )
@@ -346,7 +332,7 @@ mod create_unwind {
     #[tokio::test]
     async fn a_failed_destroy_names_the_orphaned_keys() {
         let custody = FakeHostCustody::new();
-        let (identity, document) = minted(&custody, true).await;
+        let (identity, document) = minted(&custody).await;
         custody
             .refuse_destroy
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -381,7 +367,7 @@ mod create_unwind {
     #[tokio::test]
     async fn a_written_entry_destroys_nothing() {
         let custody = FakeHostCustody::new();
-        let (identity, document) = minted(&custody, true).await;
+        let (identity, document) = minted(&custody).await;
         write_created_entry(
             Some(&scp_platform::in_memory::InMemoryStorage::new()),
             &custody,

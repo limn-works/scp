@@ -51,12 +51,11 @@ use scp_core::envelope::{
     InnerEnvelopeParams, MessageType, SCP_PROTOCOL_VERSION, SequenceTracker, create_inner_envelope,
     derive_pseudonym,
 };
-use scp_core::trust::category_a::{ActionCategory, enforce_category_a};
 use scp_core::trust::{
     ParticipationFact, ParticipationInput, ParticipationThreshold, RequireParticipation,
     produce_participation_profile, verify_participation_requirements,
 };
-use scp_did::{DidDocument, DidError, SigningKeyId, VerificationMethod};
+use scp_did::SigningKeyId;
 use scp_event_log::{Event, EventPayload, EventType};
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::traits::{KeyCustody, KeyType};
@@ -314,92 +313,6 @@ async fn relay_deletion_noncompliant() {
 // ===========================================================================
 // Identity attacks
 // ===========================================================================
-
-// ---------------------------------------------------------------------------
-// 5. fabricated_did_document_agent_keys
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn fabricated_did_document_agent_keys() {
-    // Create a DID document with 2 #agent verification methods (invalid)
-    let did = "did:dht:zFabricated";
-    let identity_pk = [1u8; 32];
-    let active_pk = [2u8; 32];
-    let agent_pk_1 = [3u8; 32];
-    let commitment = [4u8; 32];
-
-    let mut doc = DidDocument::new_with_agent_key(
-        did,
-        &identity_pk,
-        &active_pk,
-        &commitment,
-        Some(&agent_pk_1),
-    );
-
-    // Manually inject a second #agent VM to simulate a fabricated document
-    doc.verification_method.push(VerificationMethod {
-        id: format!("{did}#agent-duplicate"),
-        method_type: "Ed25519VerificationKey2020".to_owned(),
-        controller: did.to_owned(),
-        public_key_multibase: "z11111111111111111111111111111111111111111111".to_owned(),
-    });
-
-    // validate_agent_keys should fail: more than one #agent VM
-    // Note: the check filters for VMs ending with "#agent", and our duplicate
-    // ends with "#agent-duplicate", so we need to use the exact suffix.
-    // Let's use the correct id format.
-    doc.verification_method.last_mut().unwrap().id = format!("{did}#agent");
-
-    // Now there are 2 VMs ending with "#agent"
-    let result = doc.validate_agent_keys();
-    assert!(
-        result.is_err(),
-        "multiple #agent VMs should fail validation"
-    );
-    let err = result.unwrap_err();
-    assert!(
-        matches!(err, DidError::MultipleAgentKeys { count: 2 }),
-        "expected MultipleAgentKeys with count=2, got: {err:?}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// 6. category_a_rejects_agent_key
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn category_a_rejects_agent_key() {
-    // enforce_category_a should reject agent keys for Category A actions
-    let result = enforce_category_a(
-        SigningKeyId::Agent,
-        ActionCategory::CategoryA,
-        "did:dht:zViolator",
-        "DID document modification",
-    );
-
-    assert!(
-        result.is_err(),
-        "agent key should be rejected for Category A actions"
-    );
-    let violation = result.unwrap_err();
-    assert!(
-        violation.to_string().contains("Category A"),
-        "error should mention Category A: {violation}"
-    );
-    assert_eq!(violation.signing_key_id, SigningKeyId::Agent);
-
-    // Active key should pass for the same action
-    let active_result = enforce_category_a(
-        SigningKeyId::Active,
-        ActionCategory::CategoryA,
-        "did:dht:zLegitimate",
-        "DID document modification",
-    );
-    assert!(
-        active_result.is_ok(),
-        "active key should be allowed for Category A actions"
-    );
-}
 
 // ===========================================================================
 // Cryptographic attacks
@@ -1531,7 +1444,7 @@ async fn self_delegation_without_key_scope_rejected() {
         not_before: None,
         proofs: vec![],
         facts: None,
-        key_scope: Some("#active".to_owned()),
+        key_scope: Some(SigningKeyId::Active),
         signing_key_id: None,
         ceiling: Some(ceiling.clone()),
         caveats: None,
@@ -1582,7 +1495,7 @@ async fn ucan_kid_scope_mismatch_rejected() {
         not_before: None,
         proofs: vec![],
         facts: None,
-        key_scope: Some("#active".to_owned()),
+        key_scope: Some(SigningKeyId::Active),
         signing_key_id: None,
         ceiling: Some(ceiling.clone()),
         caveats: None,
@@ -1650,8 +1563,8 @@ async fn ucan_kid_scope_mismatch_rejected() {
         ),
         "expected KeyScopeMismatch, SignatureInvalid, or MalformedToken, got: {err:?}"
     );
-    // Also verify the second defense layer: register #agent key so the
-    // resolver succeeds, then validate_key_scope catches the kid/scope mismatch.
+    // Also verify the second defense layer: register a key under #agent so a
+    // resolver that looked the raw fragment up would succeed.
     let mut resolver_keys_with_agent = HashMap::new();
     resolver_keys_with_agent.insert(issuer_did.clone(), issuer_pk);
     let did_resolver_2 = InMemoryDidResolver {
@@ -1699,13 +1612,12 @@ async fn ucan_kid_scope_mismatch_rejected() {
         "kid/scope mismatch must be rejected (layer 2)"
     );
     let err_2 = result_2.unwrap_err();
-    // With the #agent key registered (same key material), the signature verifies
-    // because verify_signature uses the original `encoded` string (not the
-    // tampered deserialized header). Then validate_key_scope catches the mismatch:
-    // kid="#agent" (from deserialized header) != fct.scp_key_scope="#active".
+    // Even with a key registered under #agent, the validator parses the kid
+    // into the closed typed set before any key lookup, so the resolver is
+    // never asked for #agent and the token is a malformed token.
     assert!(
-        matches!(err_2, UcanError::KeyScopeMismatch { .. }),
-        "expected KeyScopeMismatch (layer 2), got: {err_2:?}"
+        matches!(err_2, UcanError::MalformedToken(ref m) if m.contains("unrecognized signing key ID")),
+        "expected MalformedToken from the kid parse (layer 2), got: {err_2:?}"
     );
 }
 

@@ -4,6 +4,7 @@
 use std::time::{Duration, SystemTime};
 
 use scp_crypto::p256::sign_prehash_rfc6979;
+use scp_did::SigningKeyId;
 use scp_protocol::test_kel::{Identity, TestResult, incept, key};
 
 use super::*;
@@ -74,23 +75,6 @@ fn scpid_retired_key_rejected() -> TestResult {
             SystemTime::now()
         ),
         Err(ScpIdError::SignatureInvalid)
-    ));
-    Ok(())
-}
-
-#[test]
-fn scpid_agent_key_refused() -> TestResult {
-    let subject = subject()?;
-    let challenge = challenge()?;
-    let response = response(&subject, &challenge, SigningKeyId::Agent, 4)?;
-    assert!(matches!(
-        verify_scpid_response_p256(
-            &response,
-            &challenge,
-            &subject.resolved()?,
-            SystemTime::now()
-        ),
-        Err(ScpIdError::KeyNotAuthorized)
     ));
     Ok(())
 }

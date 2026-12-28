@@ -1166,8 +1166,6 @@ mod tests {
                 &scp.inner,
                 probe.to_owned(),
                 "in_memory".to_owned(),
-                false,
-                None,
                 None,
             );
             let raised = match scp.node_start(py, &json, &handle) {
@@ -1259,8 +1257,6 @@ mod tests {
                 &minting.inner,
                 did.to_owned(),
                 "in_memory".to_owned(),
-                false,
-                None,
                 None,
             );
             for json in [start_json(did, |_| {}), "{not json".to_owned()] {

@@ -45,6 +45,19 @@ import {
   stringField,
 } from "./participant";
 
+/** The RFC 6962 Merkle tree hash of `leaves` (leaf hashes). */
+function rfc6962Root(leaves: readonly Buffer[]): Buffer {
+  if (leaves.length === 0) return createHash("sha256").digest();
+  if (leaves.length === 1) return leaves[0] as Buffer;
+  let split = 1;
+  while (split * 2 < leaves.length) split *= 2;
+  return createHash("sha256")
+    .update(Buffer.from([0x01]))
+    .update(rfc6962Root(leaves.slice(0, split)))
+    .update(rfc6962Root(leaves.slice(split)))
+    .digest();
+}
+
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
@@ -115,8 +128,7 @@ export async function runWorkspace(
     // =======================================================================
     divider("1. Admin Identity");
 
-    const created = await scp.identityCreateWithCustody(custody);
-    const admin = await scp.identityAddAgentKey(created);
+    const admin = await scp.identityCreateWithCustody(custody);
     log("identity", `Admin DID: ${admin.did}`);
 
     // Attach the relay transport before the first context: the context
@@ -362,10 +374,23 @@ export async function runWorkspace(
     log("events", `Checkpoint root: ${stringField(checkpoint, "merkleRoot")}`);
 
     if (events.length > 0) {
-      const proof = await scp.eventLogVerify(
-        ctx,
-        JSON.stringify({ type: "inclusion", leaf_index: 0 }),
+      // A proof is checked against a head the caller trusts (spec 07
+      // §7.3.1). This template has no such head: the event count and the
+      // root below are computed from the events the same node returned, so
+      // the check proves the node's answers agree with each other and
+      // nothing about a dishonest node. SCP-334 carries the event-log head
+      // in the Welcome, which gives a member a head from outside the prover;
+      // until it lands, take the head from a checkpoint another member
+      // signed.
+      const leaves = (events as { payloadJson: string }[]).map((e) =>
+        Buffer.from(String((JSON.parse(e.payloadJson) as { hash: string }).hash), "hex"),
       );
+      const proof = await scp.eventLogVerify(ctx, {
+        type: "inclusion",
+        leafIndex: 0,
+        treeSize: leaves.length,
+        root: rfc6962Root(leaves).toString("hex"),
+      });
       log("events", `First event inclusion proof: ${JSON.stringify(proof)}`);
     }
 

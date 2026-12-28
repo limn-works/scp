@@ -93,6 +93,14 @@ impl ContextEventLogProvider for NoOpEventLog {
         Ok(None)
     }
 
+    fn event_log_numbering(
+        &self,
+        _context_id: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+        // This log is never pruned, so no prune renumbered it.
+        Ok(scp_event_log::LogNumbering::Original)
+    }
+
     async fn init_event_log(&self, _: &[u8; 32]) -> Result<(), ContextCreationError> {
         Ok(())
     }
@@ -322,7 +330,7 @@ fn signed_spending_ucan_for(actor_did: &DID) -> scp_core::crypto::ucan::UcanToke
     );
     fct.insert(
         "scp_key_scope".to_owned(),
-        serde_json::Value::String("#agent".to_owned()),
+        serde_json::Value::String("#active".to_owned()),
     );
 
     let now = std::time::SystemTime::now()
@@ -330,7 +338,7 @@ fn signed_spending_ucan_for(actor_did: &DID) -> scp_core::crypto::ucan::UcanToke
         .unwrap_or_default()
         .as_secs();
 
-    let header = UcanHeader::with_kid("#agent".to_owned());
+    let header = UcanHeader::with_kid("#active".to_owned());
     let payload = UcanPayload {
         iss: actor_did.as_ref().to_owned(),
         aud: actor_did.as_ref().to_owned(),

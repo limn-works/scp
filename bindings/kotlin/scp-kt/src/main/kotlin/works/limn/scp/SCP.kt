@@ -1108,14 +1108,27 @@ class SCP internal constructor(
             filterJson = filterJson,
         )
 
-    /** Forwards to [NativeScp.eventLogVerify] on [inner]. */
+    /**
+     * Proves [claim] from the bridge's log at the head the claim carries, and
+     * verifies the proof against that head, through [NativeScp.eventLogVerify]
+     * on [inner].
+     *
+     * The head comes from the caller, never from the prover: the bridge proves
+     * from its log at `treeSize` and verifies against `root`, and the returned
+     * `verified` is that check (spec 07 §7.3.1; ADR-011 criteria 3 to 5).
+     * Fails with `SCP-VALID-7022` if `treeSize` exceeds the log, `leafIndex`
+     * is `treeSize` or more, `root` is not 32 bytes of hex, or the event
+     * bytes are not canonical in the log's leaf form; with `SCP-CTX-2150` if
+     * an absence claim names an event the log holds; and with `SCP-CTX-2160`
+     * if a renumbering prune produced the log.
+     */
     suspend fun eventLogVerify(
         handle: ContextHandle,
-        claimJson: String,
+        claim: EventClaim,
     ): Proof =
         inner.eventLogVerify(
             handle = handle,
-            claimJson = claimJson,
+            claimJson = claim.toJson(),
         )
 
     /** Forwards to [NativeScp.finalizeClose] on [inner]. */
@@ -1369,32 +1382,6 @@ class SCP internal constructor(
             tags = tags,
         )
 
-    /**
-     * Adds an `#agent` signing key to [identity] (ADR-039).
-     *
-     * UniFFI exports `add_agent_key` as a method on the `Identity` object
-     * rather than on `Scp` (`crates/scp-ffi/uniffi/src/bridge.rs`, `pub async
-     * fn add_agent_key(self: Arc<Self>)`), so this forwarder calls
-     * [uniffi.scp.Identity.addAgentKey] on [identity] instead of routing
-     * through [inner]. ADR-048 §7 states that the Kotlin SDK surfaces a helper
-     * as a method on `SCP` whatever the underlying export's shape is, so the
-     * operation belongs here; [identityResolve] sits here on the same rule
-     * while calling a UniFFI free function. The operation rewrites
-     * [identity]'s own retained custody and DID document and takes no
-     * instance argument, so no handle-affinity check applies to it.
-     *
-     * The method name matches the Python SDK's `SCP.identity_add_agent_key`
-     * and the TypeScript SDK's `SCP.identityAddAgentKey`, and it matches the
-     * `Identity/add_agent_key` row of
-     * `.docs/standards/sdk-capability-matrix.json`.
-     *
-     * @param identity Identity handle from [identityCreate] or [identityLoad].
-     * @return A new identity handle carrying the agent key.
-     * @throws uniffi.scp.ScpException.Identity if [identity] already has an
-     *   agent key, retains no key custody, or the DHT publish fails.
-     */
-    suspend fun identityAddAgentKey(identity: Identity): Identity = identity.addAgentKey()
-
     /** Forwards to [NativeScp.identityAttestDevice] on [inner]. */
     suspend fun identityAttestDevice(identity: Identity): String = inner.identityAttestDevice(identity = identity)
 
@@ -1433,20 +1420,6 @@ class SCP internal constructor(
             proof = proof,
             verificationMethod = verificationMethod,
             platformId = platformId,
-        )
-
-    /**
-     * Forwards to [NativeScp.identityCreateWithAgentKey] on [inner], sending
-     * [CustodyType.rawValue].
-     *
-     * [custody] is required and typed: the caller names the key store, and
-     * the compiler rejects a string outside the custody request vocabulary
-     * (spec section 3.2.2). [CustodyType.OS_KEYSTORE] throws `SCP-IDENT-1003`,
-     * because only a `KeyCustodyProvider` reaches the host key store.
-     */
-    suspend fun identityCreateWithAgentKey(custody: CustodyType): Identity =
-        inner.identityCreateWithAgentKey(
-            custody = custody.rawValue,
         )
 
     /**
@@ -1520,22 +1493,6 @@ class SCP internal constructor(
     /** Forwards to [NativeScp.identityMigrate] on [inner]. */
     suspend fun identityMigrate(identity: Identity): Identity = inner.identityMigrate(identity = identity)
 
-    /**
-     * Removes the `#agent` signing key from [identity] (ADR-039).
-     *
-     * UniFFI exports `remove_agent_key` as a method on the `Identity` object
-     * rather than on `Scp`, so this forwarder calls
-     * [uniffi.scp.Identity.removeAgentKey] on [identity] instead of routing
-     * through [inner]. See [identityAddAgentKey] for why the operation carries
-     * no instance argument.
-     *
-     * @param identity Identity handle from [identityCreate] or [identityLoad].
-     * @return A new identity handle without an agent key.
-     * @throws uniffi.scp.ScpException.Identity if [identity] has no agent key,
-     *   retains no key custody, or the DHT publish fails.
-     */
-    suspend fun identityRemoveAgentKey(identity: Identity): Identity = identity.removeAgentKey()
-
     /** Forwards to [NativeScp.identityRemoveLinkAttestation] on [inner]. */
     fun identityRemoveLinkAttestation(
         did: String,
@@ -1567,22 +1524,6 @@ class SCP internal constructor(
      * [uniffi.scp.identityResolve]. ADR-048 §1 + §7 Kotlin bullet.
      */
     suspend fun identityResolve(did: String): DidDocument = uniffi.scp.identityResolve(did = did)
-
-    /**
-     * Rotates the `#agent` signing key on [identity] (ADR-039).
-     *
-     * UniFFI exports `rotate_agent_key` as a method on the `Identity` object
-     * rather than on `Scp`, so this forwarder calls
-     * [uniffi.scp.Identity.rotateAgentKey] on [identity] instead of routing
-     * through [inner]. See [identityAddAgentKey] for why the operation carries
-     * no instance argument.
-     *
-     * @param identity Identity handle from [identityCreate] or [identityLoad].
-     * @return A new identity handle carrying the replacement agent key.
-     * @throws uniffi.scp.ScpException.Identity if [identity] has no agent key
-     *   to rotate, retains no key custody, or the DHT publish fails.
-     */
-    suspend fun identityRotateAgentKey(identity: Identity): Identity = identity.rotateAgentKey()
 
     /**
      * Routes through the UniFFI-generated free function

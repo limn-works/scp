@@ -853,32 +853,17 @@ impl ContextProvider for FfiBridgeProvider {
     }
 
     fn send_message(&self, context_id: &str, content: &str) -> Result<(), String> {
-        // The send path of `context_send`: the persona source picks the
-        // persona, and one persona selects both the signing key and the
-        // persona stamped on the wire (ADR-039); the actor checks
-        // `messages:write`, encrypts and publishes.
+        // The send path of `context_send`: the agent identity signs with its
+        // `#active` key, the one operational role its key state names
+        // (ADR-063); the actor checks `messages:write`, encrypts and publishes.
         let bi = self.upgrade_bi()?;
         let sup = Arc::clone(bi.core.try_supervisor().ok_or_else(|| {
             format!("cannot send to context '{context_id}': no supervisor is attached")
         })?);
-        let persona = (bi.core.persona_source())();
-        let (custody, handle) =
-            crate::runtime::with_identity(&bi, &self.agent_did, |entry| {
-                let handle = match persona {
-                scp_did::SigningKeyId::Active => entry.identity.active_signing_key,
-                scp_did::SigningKeyId::Agent => entry.identity.agent_signing_key.ok_or_else(|| {
-                    ScpPyError::identity_with_code(
-                        format!(
-                            "identity '{}' has no agent signing key — cannot send under #agent",
-                            self.agent_did
-                        ),
-                        codes::IDENT_1023,
-                    )
-                })?,
-            };
-                Ok((entry.custody.clone(), handle))
-            })
-            .map_err(|e| e.to_string())?;
+        let (custody, handle) = crate::runtime::with_identity(&bi, &self.agent_did, |entry| {
+            Ok((entry.custody.clone(), entry.identity.active_signing_key))
+        })
+        .map_err(|e| e.to_string())?;
         drop(bi);
         let sender = scp_did::DID(self.agent_did.clone());
         let id = context_id.to_owned();
@@ -887,12 +872,11 @@ impl ContextProvider for FfiBridgeProvider {
             let signer = scp_ffi_common::signer::identity_command_signer(custody, handle)
                 .await
                 .map_err(|e| format!("cannot resolve the signing key: {e}"))?;
-            let resolved = scp_ffi_common::persona::ResolvedMessageSigner::new(signer, persona);
             sup.send_message(
                 &id,
                 &sender,
                 &payload,
-                resolved.message_signer(),
+                scp_core::context::supervisor::MessageSigner::Active(&signer),
                 None,
                 None,
             )

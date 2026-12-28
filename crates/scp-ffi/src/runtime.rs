@@ -2640,7 +2640,6 @@ pub(crate) fn register_host_custody_for_test(
                 did: did.to_owned(),
                 identity_key,
                 active_signing_key: identity_key,
-                agent_signing_key: None,
                 pre_rotation_commitment: [0u8; 32],
             },
             custody,
@@ -3417,7 +3416,6 @@ mod tests {
                 did: did.to_owned(),
                 identity_key: scp_platform::KeyHandle::new(0),
                 active_signing_key: scp_platform::KeyHandle::new(0),
-                agent_signing_key: None,
                 pre_rotation_commitment: [0u8; 32],
             },
             custody: Arc::new(crate::custody::FfiKeyCustody::InMemory(
@@ -3498,7 +3496,6 @@ mod tests {
                 did: did.to_owned(),
                 identity_key: scp_platform::KeyHandle::new(0),
                 active_signing_key: scp_platform::KeyHandle::new(0),
-                agent_signing_key: None,
                 pre_rotation_commitment: [0u8; 32],
             },
             custody: Arc::new(crate::custody::FfiKeyCustody::InMemory(
@@ -4276,7 +4273,6 @@ mod tests {
                     did: "did:dht:z6MkTest".to_owned(),
                     identity_key: scp_platform::KeyHandle::new(0),
                     active_signing_key: scp_platform::KeyHandle::new(0),
-                    agent_signing_key: None,
                     pre_rotation_commitment: [0u8; 32],
                 },
                 custody: Arc::new(crate::custody::FfiKeyCustody::InMemory(

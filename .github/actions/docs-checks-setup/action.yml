@@ -1,0 +1,43 @@
+name: Set up docs-checks
+description: Put Python 3.12, the packages docs-checks imports and the generated test vectors in place.
+
+# ci.yml job docs-checks decides how long a docs-only change waits, so it restores in one
+# download, under a second, what takes 14 s to make: the packages of
+# .github/requirements/docs-checks.txt, and what scripts/gen-test-vectors-p256.py prints,
+# which its source alone decides. scripts/check-test-vectors-p256.py reads the latter from
+# TEST_VECTORS_DIR, and runs the generator when it is absent.
+# .github/workflows/docs-checks-setup.yml saves both on `main`. A run that finds nothing
+# saved installs the packages itself.
+#
+# Python is the copy the runner image holds. ./.github/actions/toolcache-setup would find the
+# same one, but downloading its three actions and running them takes 2 to 3 s.
+
+outputs:
+  cache-hit:
+    description: "`true` when the packages and the test vectors were restored"
+    value: ${{ steps.restore.outputs.cache-hit }}
+  cache-key:
+    description: The key to save them under
+    value: ${{ steps.restore.outputs.cache-primary-key }}
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        python=$(find "$RUNNER_TOOL_CACHE/Python" -maxdepth 1 -name '3.12.*' | sort -V | tail -n 1)/x64
+        "$python/bin/python3.12" --version
+        echo "$python/bin" >> "$GITHUB_PATH"
+        {
+          echo "LD_LIBRARY_PATH=$python/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          echo "PYTHONPATH=$RUNNER_TEMP/docs-checks/packages"
+          echo "TEST_VECTORS_DIR=$RUNNER_TEMP/docs-checks/test-vectors"
+        } >> "$GITHUB_ENV"
+    - id: restore
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ${{ runner.temp }}/docs-checks
+        key: docs-checks-${{ hashFiles('.github/requirements/docs-checks.txt', 'scripts/gen-test-vectors-p256.py') }}
+    - if: steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      run: python3.12 -m pip install --require-hashes --target "$PYTHONPATH" -r .github/requirements/docs-checks.txt

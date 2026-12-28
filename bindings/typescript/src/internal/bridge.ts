@@ -521,10 +521,6 @@ export interface Bridge {
   };
 
   // Identity Advanced
-  identityCreateWithAgentKey(custody: string): Promise<BridgeIdentityHandle>;
-  identityAddAgentKey(handle: BridgeIdentityHandle): Promise<BridgeIdentityHandle>;
-  identityRotateAgentKey(handle: BridgeIdentityHandle): Promise<BridgeIdentityHandle>;
-  identityRemoveAgentKey(handle: BridgeIdentityHandle): Promise<BridgeIdentityHandle>;
   identityMigrate(handle: BridgeIdentityHandle): Promise<BridgeIdentityHandle>;
   identityAttestDevice(did: string): Promise<string>;
   identityVerifyDeviceAttestation(did: string, tokenBase64: string): Promise<boolean>;

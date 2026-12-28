@@ -54,8 +54,7 @@ const TS_SYNC: &str = include_str!("../../../../bindings/typescript/src/sync.ts"
 // the SDK's native backend implements and that SCP class methods
 // delegate to. Analogous to Swift's `ScpBindings.swift` (UniFFI-generated)
 // and Kotlin's `CoroutineBridge.kt`. Some NAPI-exposed operations
-// (`identityAddAgentKey`, `identityRotateAgentKey`,
-// `identityRemoveAgentKey`, `identityMigrate`) are currently reachable
+// (`identityMigrate`) are currently reachable
 // only via the Bridge interface rather than as SCP class methods — the
 // coverage matrix must see them there to mirror the Swift/Kotlin pattern.
 const TS_BRIDGE_INTERNAL: &str =
@@ -247,42 +246,6 @@ fn expected_operations() -> Vec<ExpectedOp> {
             ts_patterns: &["async rotateKey(", "identityRotateKey"],
             swift_patterns: &["rotateKey()", "rotate_key"],
             kt_patterns: &["rotateKey", "rotate_key"],
-        },
-        ExpectedOp {
-            category: "Identity",
-            name: "add_agent_key",
-            py_patterns: &[
-                "async def add_agent_key(",
-                "async def identity_add_agent_key(",
-                "py_identity_add_agent_key",
-            ],
-            ts_patterns: &["async addAgentKey(", "identityAddAgentKey"],
-            swift_patterns: &["func addAgentKeyToIdentity(", "addAgentKey"],
-            kt_patterns: &["fun addAgentKey(", "identityAddAgentKey"],
-        },
-        ExpectedOp {
-            category: "Identity",
-            name: "rotate_agent_key",
-            py_patterns: &[
-                "async def rotate_agent_key(",
-                "async def identity_rotate_agent_key(",
-                "py_identity_rotate_agent_key",
-            ],
-            ts_patterns: &["async rotateAgentKey(", "identityRotateAgentKey"],
-            swift_patterns: &["func rotateAgentKeyForIdentity(", "rotateAgentKey"],
-            kt_patterns: &["fun rotateAgentKey(", "identityRotateAgentKey"],
-        },
-        ExpectedOp {
-            category: "Identity",
-            name: "remove_agent_key",
-            py_patterns: &[
-                "async def remove_agent_key(",
-                "async def identity_remove_agent_key(",
-                "py_identity_remove_agent_key",
-            ],
-            ts_patterns: &["async removeAgentKey(", "identityRemoveAgentKey"],
-            swift_patterns: &["func removeAgentKeyFromIdentity(", "removeAgentKey"],
-            kt_patterns: &["fun removeAgentKey(", "identityRemoveAgentKey"],
         },
         ExpectedOp {
             category: "Identity",

@@ -435,7 +435,7 @@ impl AttestationEvidence {
 /// deterministically derived as `SHA-256(issuer || platform || platform_handle
 /// || issued_at)`, hex-encoded. The `signature` covers the canonical
 /// `MessagePack` serialization of all other fields (sorted-key encoding per
-/// §17.1), signed by the issuer's `#active` or `#agent` key.
+/// §17.1), signed by the issuer's `#active` key.
 ///
 /// # Verification
 ///
@@ -480,7 +480,7 @@ pub struct IdentityLinkAttestation {
     /// Ed25519 signature over the canonical `MessagePack` of all other fields.
     ///
     /// The signature is computed using the issuer's Active Signing Key
-    /// (`#active`) or Agent Signing Key (`#agent`).
+    /// (`#active`).
     #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
 }
@@ -566,7 +566,7 @@ impl IdentityLinkAttestation {
     ///
     /// # Arguments
     ///
-    /// * `public_key` — 32-byte Ed25519 public key (issuer's `#active` or `#agent` key).
+    /// * `public_key` — 32-byte Ed25519 public key (issuer's `#active` key).
     ///
     /// # Errors
     ///
@@ -732,12 +732,8 @@ pub enum AttestationSignatureError {
 // ---------------------------------------------------------------------------
 
 /// Fragment of a DID document verification method that may sign an identity
-/// link attestation (spec §3.5.2: "the issuer's `#active` or `#agent` key").
+/// link attestation (spec §3.5.2: "using issuer's #active key").
 pub const SIGNING_FRAGMENT_ACTIVE: &str = "active";
-
-/// Second admissible signing fragment (§3.5.2), used by an agent acting for
-/// its human under a shared DID (ADR-039 §agent key).
-pub const SIGNING_FRAGMENT_AGENT: &str = "agent";
 
 /// Clock-skew tolerance for an identity link attestation's own timestamps: 300
 /// seconds (5 minutes).
@@ -776,15 +772,14 @@ pub const SERVICE_TYPE_ATTESTATION_REVOCATIONS: &str = "AttestationRevocations";
 /// Collects every Ed25519 key an issuer's DID document publishes for signing an
 /// identity link attestation.
 ///
-/// Spec §3.5.2 admits two fragments — `#active` and `#agent` — and §18.2.2A
+/// Spec §3.5.2 admits one fragment, `#active`, and §18.2.2A
 /// binds a verification method to its `controller`, so a method some other DID
 /// controls does not authorize its key to speak for `issuer`. A method whose
 /// `publicKeyMultibase` does not decode to 32 Ed25519 bytes is skipped, because
 /// no such key can verify an Ed25519 signature.
 ///
-/// Returns pairs of a fragment name ([`SIGNING_FRAGMENT_ACTIVE`] or
-/// [`SIGNING_FRAGMENT_AGENT`]) and that fragment's 32-byte key, in that
-/// fragment order. An empty result means `document` publishes no key that may
+/// Returns pairs of a fragment name ([`SIGNING_FRAGMENT_ACTIVE`]) and that
+/// fragment's 32-byte key. An empty result means `document` publishes no key that may
 /// sign for `issuer`.
 ///
 /// [`verify_identity_link_attestation`] calls this function for §3.5.4 step 1,
@@ -795,8 +790,8 @@ pub fn published_signing_keys(
     document: &scp_did::DidDocument,
     issuer: &str,
 ) -> Vec<(&'static str, [u8; 32])> {
-    let mut keys: Vec<(&'static str, [u8; 32])> = Vec::with_capacity(2);
-    for fragment in [SIGNING_FRAGMENT_ACTIVE, SIGNING_FRAGMENT_AGENT] {
+    let mut keys: Vec<(&'static str, [u8; 32])> = Vec::with_capacity(1);
+    for fragment in [SIGNING_FRAGMENT_ACTIVE] {
         let Some(method) = document.verification_method_by_fragment(fragment) else {
             continue;
         };
@@ -865,8 +860,7 @@ pub enum IdentityLinkFreshness {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IdentityLinkVerified {
     /// Which fragment of an issuer's DID document published a key that
-    /// verified a signature: [`SIGNING_FRAGMENT_ACTIVE`] or
-    /// [`SIGNING_FRAGMENT_AGENT`].
+    /// verified a signature: [`SIGNING_FRAGMENT_ACTIVE`].
     pub signing_key_fragment: &'static str,
 
     /// Ed25519 public key bytes that verified a signature, taken from an
@@ -902,11 +896,11 @@ pub enum IdentityLinkVerifyError {
         issuer: String,
     },
 
-    /// An issuer's document publishes neither an `#active` nor an `#agent`
+    /// An issuer's document publishes no `#active`
     /// verification method whose key decodes to 32 Ed25519 bytes and whose
     /// `controller` is that issuer. §3.5.4 step 1 has no key to hand step 2.
     #[error(
-        "resolved DID document for {issuer} publishes no usable #active or #agent \
+        "resolved DID document for {issuer} publishes no usable #active \
          verification method"
     )]
     SigningKeyNotPublished {
@@ -1057,12 +1051,11 @@ pub struct IdentityLinkVerifyInput<'a> {
 /// 2. **Document binding** — `issuer_document.id` must equal
 ///    `attestation.issuer`. Without this comparison a caller could hand over
 ///    any document and satisfy step 3 with a key from an unrelated identity.
-/// 3. **Signing key (§3.5.4 step 1)** — collect `#active` and `#agent`
-///    verification methods whose `controller` is an issuer and whose
+/// 3. **Signing key (§3.5.4 step 1)** — collect the `#active`
+///    verification method whose `controller` is an issuer and whose
 ///    `publicKeyMultibase` decodes to 32 Ed25519 bytes.
 /// 4. **Signature (§3.5.4 step 2)** — an attestation's signature must verify
-///    under one of those keys. §3.5.2 admits either fragment, so both are
-///    tried and a fragment that verified is reported back.
+///    under that key, and the fragment that verified is reported back.
 /// 5. **Revocation (§3.5.4 step 3)** — `revocation_status` must read `Active`.
 /// 6. **Expiry (§3.5.4 step 4)** — `expires_at`, when present, must not have
 ///    passed.
@@ -2103,21 +2096,11 @@ mod tests {
     }
 
     /// Builds a DID document for `did_str` publishing `active_key` at
-    /// `#active`, and `agent_key` at `#agent` when supplied.
-    fn seam_document(
-        did_str: &str,
-        active_key: &[u8; 32],
-        agent_key: Option<&[u8; 32]>,
-    ) -> scp_did::DidDocument {
+    /// `#active`.
+    fn seam_document(did_str: &str, active_key: &[u8; 32]) -> scp_did::DidDocument {
         let identity_key = test_signing_key(0x11).verifying_key().to_bytes();
         let commitment = [0u8; 32];
-        scp_did::DidDocument::new_with_agent_key(
-            did_str,
-            &identity_key,
-            active_key,
-            &commitment,
-            agent_key.map(<[u8; 32]>::as_slice),
-        )
+        scp_did::DidDocument::new(did_str, &identity_key, active_key, &commitment)
     }
 
     /// Runs the seam with a Class 1 posture (no reference proof to fetch).
@@ -2141,7 +2124,6 @@ mod tests {
         let doc = seam_document(
             (*attestation.issuer).as_ref(),
             &sk.verifying_key().to_bytes(),
-            None,
         );
 
         let verified = run_seam(&attestation, &doc, SEAM_NOW).expect("seam must accept");
@@ -2164,7 +2146,6 @@ mod tests {
         let doc = seam_document(
             (*attestation.issuer).as_ref(),
             &honest.verifying_key().to_bytes(),
-            None,
         );
 
         assert_eq!(
@@ -2177,31 +2158,12 @@ mod tests {
     fn seam_rejects_a_document_that_identifies_a_different_did() {
         let sk = test_signing_key(0xAA);
         let attestation = make_signed_attestation(&sk);
-        let doc = seam_document(
-            "did:dht:z6MkSomebodyElse",
-            &sk.verifying_key().to_bytes(),
-            None,
-        );
+        let doc = seam_document("did:dht:z6MkSomebodyElse", &sk.verifying_key().to_bytes());
 
         assert!(matches!(
             run_seam(&attestation, &doc, SEAM_NOW),
             Err(IdentityLinkVerifyError::IssuerDocumentMismatch { .. })
         ));
-    }
-
-    #[test]
-    fn seam_accepts_a_signature_by_the_agent_key() {
-        let agent = test_signing_key(0xCD);
-        let attestation = make_signed_attestation(&agent);
-        let active = test_signing_key(0xAA);
-        let doc = seam_document(
-            (*attestation.issuer).as_ref(),
-            &active.verifying_key().to_bytes(),
-            Some(&agent.verifying_key().to_bytes()),
-        );
-
-        let verified = run_seam(&attestation, &doc, SEAM_NOW).expect("agent key must verify");
-        assert_eq!(verified.signing_key_fragment, SIGNING_FRAGMENT_AGENT);
     }
 
     #[test]
@@ -2211,7 +2173,6 @@ mod tests {
         let mut doc = seam_document(
             (*attestation.issuer).as_ref(),
             &sk.verifying_key().to_bytes(),
-            None,
         );
         for method in &mut doc.verification_method {
             if method.id.ends_with("#active") {
@@ -2242,7 +2203,6 @@ mod tests {
         let doc = seam_document(
             (*attestation.issuer).as_ref(),
             &sk.verifying_key().to_bytes(),
-            None,
         );
 
         assert_eq!(
@@ -2266,7 +2226,6 @@ mod tests {
         let doc = seam_document(
             (*attestation.issuer).as_ref(),
             &sk.verifying_key().to_bytes(),
-            None,
         );
 
         assert_eq!(
@@ -2286,7 +2245,6 @@ mod tests {
         let doc = seam_document(
             (*attestation.issuer).as_ref(),
             &sk.verifying_key().to_bytes(),
-            None,
         );
 
         assert_eq!(
@@ -2305,7 +2263,6 @@ mod tests {
         let doc = seam_document(
             (*attestation.issuer).as_ref(),
             &sk.verifying_key().to_bytes(),
-            None,
         );
 
         let verified = verify_identity_link_attestation(&IdentityLinkVerifyInput {
@@ -2327,7 +2284,6 @@ mod tests {
         let doc = seam_document(
             (*attestation.issuer).as_ref(),
             &sk.verifying_key().to_bytes(),
-            None,
         );
         verify_identity_link_attestation(&IdentityLinkVerifyInput {
             attestation,
@@ -2379,7 +2335,6 @@ mod tests {
         let doc = seam_document(
             (*attestation.issuer).as_ref(),
             &sk.verifying_key().to_bytes(),
-            None,
         );
         assert_eq!(
             run_seam(&attestation, &doc, SEAM_NOW),
@@ -2444,7 +2399,6 @@ mod tests {
         let doc = seam_document(
             (*attestation.issuer).as_ref(),
             &sk.verifying_key().to_bytes(),
-            None,
         );
 
         // OAuth's renewal interval is 30 days; step one second past it.
@@ -2468,7 +2422,6 @@ mod tests {
         let doc = seam_document(
             (*attestation.issuer).as_ref(),
             &sk.verifying_key().to_bytes(),
-            None,
         );
 
         assert!(matches!(
@@ -2497,7 +2450,6 @@ mod tests {
         let doc = seam_document(
             (*attestation.issuer).as_ref(),
             &sk.verifying_key().to_bytes(),
-            None,
         );
 
         // Move `issued_at` one second past the bound, and recompute `id`,
@@ -2535,7 +2487,6 @@ mod tests {
         let doc = seam_document(
             (*attestation.issuer).as_ref(),
             &sk.verifying_key().to_bytes(),
-            None,
         );
 
         let far_future = SEAM_NOW + 10 * 365 * 24 * 3600;
@@ -2570,7 +2521,6 @@ mod tests {
         let doc = seam_document(
             (*attestation.issuer).as_ref(),
             &sk.verifying_key().to_bytes(),
-            None,
         );
 
         attestation.evidence.verified_at = SEAM_NOW + MAX_IDENTITY_LINK_CLOCK_SKEW_SECS;
@@ -2585,20 +2535,16 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn published_signing_keys_reports_both_admissible_fragments() {
+    fn published_signing_keys_reports_the_active_fragment() {
         let active = test_signing_key(0xAA).verifying_key().to_bytes();
-        let agent = test_signing_key(0xBB).verifying_key().to_bytes();
         let did_str = "did:dht:z6MkPublishedKeys";
-        let doc = seam_document(did_str, &active, Some(&agent));
+        let doc = seam_document(did_str, &active);
 
         let keys = published_signing_keys(&doc, did_str);
         assert_eq!(
             keys,
-            vec![
-                (SIGNING_FRAGMENT_ACTIVE, active),
-                (SIGNING_FRAGMENT_AGENT, agent),
-            ],
-            "§3.5.2 admits both #active and #agent, in that order"
+            vec![(SIGNING_FRAGMENT_ACTIVE, active)],
+            "§3.5.2 admits #active"
         );
     }
 
@@ -2606,7 +2552,7 @@ mod tests {
     fn published_signing_keys_skips_a_method_another_did_controls() {
         let active = test_signing_key(0xAA).verifying_key().to_bytes();
         let did_str = "did:dht:z6MkControllerCheck";
-        let doc = seam_document(did_str, &active, None);
+        let doc = seam_document(did_str, &active);
 
         assert!(
             published_signing_keys(&doc, "did:dht:z6MkSomebodyElse").is_empty(),
