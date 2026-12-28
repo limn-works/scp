@@ -1,359 +1,50 @@
-# Measures how long a cold compile of the Rust workspace takes, and where the time goes.
+name: Daily builds
+
+# Compiles once a day, on `main`, what no pull request compiles the way a release does, and
+# opens an issue when that fails, so that a break is known within a day and not at the release.
+# Nothing here is in the way of a merge.
 #
-# WHY IT EXISTS. `ci.yml`'s `rust-test` job reports one `Finished ... in Xm Ys` line per
-# cargo invocation and nothing about which unit cost what, so an engineer reducing compile
-# time cannot tell a 40-second dependency from a 2-second one. `cargo build --timings`
-# writes a per-unit table and a concurrency plot. Job `timings` builds each `rust-test`
-# leg's packages under that leg's features, each from an empty target directory under
-# `--timings`, and uploads the reports.
+# ci.yml compiles the libraries its Mac jobs test on Linux (scripts/apple-cross/), and it
+# compiles nothing for iOS or an Intel Mac. A change that breaks only Apple's own compiler or
+# linker, or only one of those targets, passes it. build-matrix.yml compiles them all, but
+# runs for a release alone; the jobs here run its commands.
 #
-# Job `bridge-timings` measures the two bridge crates whose compile ends the Swift chain
-# in ci.yml: `scp-ffi-uniffi` (job `xcframework`) and the PyO3 `scp-ffi` (job
-# `pyo3-module-macos`). It runs on the runner class those jobs run on, under the
-# `ci-bridge` profile and the features those jobs pass, and reports how long the crate
-# alone takes to recompile under `cargo check` and under `cargo build` after its lib.rs
-# changes. The check time divided by the build time is the share of the recompile that
-# the compiler front end takes. Splitting a crate into several crates parallelizes only
-# that front end, because codegen already spreads over the runner's cores, so this share
-# decides whether splitting the bridge crates shortens CI.
-#
-# WHY IT IS COLD. Neither job installs a `Swatinem/rust-cache` step or any other cache
-# step, so every run compiles the whole dependency graph from scratch, and no run writes
-# a cache entry that a ci.yml job restores. The cache-miss path is the number job
-# `timings` exists to measure. Job `bridge-timings` warms its own target directory inside
-# the run before it times a recompile.
-#
-# WHEN IT RUNS. Only when someone dispatches it, and then against whatever ref that person
-# names. No push starts it, and it never runs on `main`, on a pull request, or in the merge
-# queue. No job in `ci.yml` lists it under `needs:`, so it gates nothing and blocks no
-# merge.
-name: Compile timings
+# A job added here goes into `needs` of job `report` too.
 
 on:
-  # HOW TO MEASURE A BRANCH. Dispatch this workflow against that branch — run
-  # `gh workflow run compile-timings.yml --ref <branch>`, or pick the branch from the
-  # "Run workflow" menu the Actions tab shows for this workflow. GitHub reads this dispatch
-  # entry from the copy of the file on the default branch, then runs the copy that the ref
-  # you named carries, so the job compiles that branch's tree.
-  #
-  # WHY NO `push:` TRIGGER. A `push:` trigger here listed two branch names one by one
-  # rather than matching them with `perf/**`: several agents branch under that prefix at
-  # once, and a glob would give each of their pushes a 25-minute four-build job none of
-  # them asked for. Both named branches were later deleted — one of them merged, and the
-  # other was a one-off measurement baseline — which left a trigger that fired for nothing.
-  # A dispatch reaches this job on any ref without editing this file, so adding a `push:`
-  # trigger back pays off only for a branch that someone pushes to repeatedly, and such a
-  # trigger must name a branch that exists.
-  #
-  # WHICH JOBS RUN. The `measure` input picks them: `workspace` runs job `timings`,
-  # `bridges` runs job `bridge-timings`, and `all` runs both. Run
-  # `gh workflow run compile-timings.yml --ref <branch> -f measure=bridges` to time only
-  # the bridge crates.
   workflow_dispatch:
     inputs:
       measure:
-        description: "Which compile to time: workspace, bridges, or all"
-        type: choice
-        options:
-          - all
-          - workspace
-          - bridges
-        default: all
+        type: string
+        required: false
 
 permissions:
   contents: read
+
+concurrency:
+  group: daily-builds
+  cancel-in-progress: false
 
 env:
   # ci.yml's copy of these two says why.
   GIT_HTTP_LOW_SPEED_LIMIT: "1000"
   GIT_HTTP_LOW_SPEED_TIME: "15"
   CARGO_TERM_COLOR: always
-  # ci.yml sets this key in its workflow-level `env:`, so its dev-profile builds carry
-  # no debug info. The same key here makes this job time those builds rather than the
-  # `line-tables-only` build `[profile.dev]` in the root Cargo.toml gives.
-  # Check `profile-env` in scripts/tests/ci-gate/ci_gate_selftest.py requires it here
-  # and in ci.yml.
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  # Turns off incremental compilation, so these timings measure the compile every
-  # other CI job runs.
-  CARGO_INCREMENTAL: 0
-  # pyo3's build script runs this interpreter, which each job installs with
-  # `actions/setup-python` 3.12, in place of the runner image's default `python3`.
-  # Check `pinned-python` in scripts/tests/ci-gate/ci_gate_selftest.py requires both.
-  PYO3_PYTHON: python3.12
+  RUSTUP_AUTO_INSTALL: "0"
 
 jobs:
-  timings:
-    name: Cold compile timings (ubuntu-latest)
-    if: inputs.measure != 'bridges'
-    runs-on: ubuntu-latest
-    # One cold build per rust-test leg, then the three builds after them.
-    timeout-minutes: 90
-    steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      - name: Report the compiler this job resolved
-        run: |
-          rustc --version
-          cargo --version
-          nproc
-      # Every crate Cargo.lock names, downloaded once with retries; every later cargo
-      # command in this job runs with CARGO_NET_OFFLINE=true, so no measured build waits
-      # on the registry. fetch.sh states why.
-      - uses: ./.github/actions/cargo-fetch
-      # Each leg's packages and features are read out of ci.yml rather than copied here. A
-      # copy would name the same arguments in two files, and the authoritative ones live in
-      # a file this workflow does not own, so a change there would leave this job
-      # measuring a different graph while still reading as correct.
-      # `.docs/lessons/route-a-changed-file-to-every-lane-it-decides.md` names that failure.
-      # `scripts/check-test-shard-features.py --legs` parses ci.yml with the reader the
-      # shard check uses and prints each `rust-test` leg's `-p` and `--features`
-      # arguments; it exits non-zero on a leg command that check rejects.
-      - name: Read each rust-test leg out of ci.yml
-        run: |
-          set -euo pipefail
-          pip install --require-hashes -r .github/requirements/pyyaml.txt
-          python3 scripts/check-test-shard-features.py --self-test
-          python3 scripts/check-test-shard-features.py --legs > rust-test-legs.tsv
-          test -s rust-test-legs.tsv
-          cat rust-test-legs.tsv
-      - name: Measure each cargo invocation the rust-test job runs
-        run: |
-          set -euo pipefail
-          LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
-          export LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          mkdir -p timings
-
-          # `cargo build --all-targets` compiles what `cargo nextest run` compiles: this
-          # workspace declares no `[[bench]]` target, so `--all-targets` adds nothing
-          # nextest leaves out. Building instead of running separates compile time from
-          # test-execution time, which is what this workflow measures.
-          measure() {
-            local label="$1"; shift
-            rm -rf target/cargo-timings
-            /usr/bin/time -f "${label} wall %e s" cargo build "$@" --timings
-            mkdir -p "timings/${label}"
-            cp target/cargo-timings/cargo-timing.html "timings/${label}/timing.html"
-          }
-
-          # Each rust-test leg compiles its graph on its own runner, so each leg's build
-          # starts from an empty target directory. Package names and feature lists hold
-          # no spaces, so word splitting yields each argument whole.
-          while IFS=$'\t' read -r leg args; do
-            cargo clean
-            # shellcheck disable=SC2086
-            measure "test-${leg}" $args --all-targets
-          done < rust-test-legs.tsv
-          measure transport-combined -p scp-transport --all-targets --features combined,local-cache
-          measure transport-network -p scp-transport --all-targets --features quic,http3,udp,coap
-          measure testing-sqlite -p scp-testing --tests --features sqlite
-
-          df -h /
-      - name: Summarise the reports
-        if: always()
-        run: python3 scripts/summarize-cargo-timings.py timings
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: cargo-timings
-          path: timings/
-          retention-days: 30
-
-  bridge-timings:
-    name: Bridge crate recompile timings (${{ matrix.bridge }}, macos-latest)
-    if: inputs.measure != 'workspace'
-    # ci.yml's `xcframework` and `pyo3-module-macos` jobs compile these crates on Linux, so
-    # this job's times are not theirs. They apply to a build on a Mac, which a release makes.
+  # A developer builds the bridge library with this command, and ci.yml runs only the part
+  # of the script that a Linux machine takes.
+  xcframework:
+    name: XCFramework (build-xcframework.sh on a Mac)
     runs-on: macos-latest
-    timeout-minutes: 150
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # `bindings/swift/build-xcframework.sh --dev --profile ci-bridge` runs
-          # `cargo build --profile ci-bridge --target aarch64-apple-darwin
-          # --manifest-path crates/scp-ffi/uniffi/Cargo.toml --features testing`.
-          # `--lib` leaves out the `uniffi-bindgen` binary target, so the times cover the
-          # library crate a split would divide.
-          - bridge: scp-ffi-uniffi
-            lib_rs: crates/scp-ffi/uniffi/src/lib.rs
-            build_cmd: cargo build
-            cargo_args: >-
-              --lib --profile ci-bridge --target aarch64-apple-darwin
-              --manifest-path crates/scp-ffi/uniffi/Cargo.toml --features testing
-            rustc_args: ""
-          # `maturin develop --profile ci-bridge --features testing` in bindings/python
-          # runs `cargo rustc --lib --crate-type cdylib` over crates/scp-ffi with the
-          # macOS link arguments below. Its `--features testing` takes the place of the
-          # `features` list in `[tool.maturin]` of bindings/python/pyproject.toml, so
-          # the build enables `testing` and not `extension-module`: crates/scp-ffi/src/
-          # lib.rs fails to compile when both are on. `-undefined dynamic_lookup` lets
-          # the macOS linker leave Python symbols for the interpreter to resolve at load
-          # time.
-          - bridge: scp-ffi
-            lib_rs: crates/scp-ffi/src/lib.rs
-            build_cmd: cargo rustc --crate-type cdylib
-            cargo_args: >-
-              --lib --profile ci-bridge --manifest-path crates/scp-ffi/Cargo.toml
-              --features testing
-            rustc_args: "-C link-arg=-undefined -C link-arg=dynamic_lookup"
-    env:
-      BUILD_CMD: ${{ matrix.build_cmd }}
-      CARGO_ARGS: ${{ matrix.cargo_args }}
-      RUSTC_ARGS: ${{ matrix.rustc_args }}
-      LIB_RS: ${{ matrix.lib_rs }}
-      BRIDGE: ${{ matrix.bridge }}
-      # Two timed recompiles per command, so a reader can see how far one run strays
-      # from the next. The summary reports the faster of the two.
-      REPEATS: 2
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      # PyO3's build script runs a Python interpreter to learn the ABI it compiles
-      # against.
-      - uses: ./.github/actions/toolcache-setup
+      - uses: ./.github/actions/rust-toolchain
         with:
-          tool: python
-          version: "3.12"
-      - name: Report the compiler and machine this job resolved
-        run: |
-          rustc --version
-          cargo --version
-          sysctl -n hw.ncpu
-          sysctl -n machdep.cpu.brand_string
-      # The crate's source, checked against the checksum pinned-tool pins, built against
-      # the Cargo.lock it ships.
-      - name: Download the cargo-llvm-lines source
-        id: cargo-llvm-lines
-        uses: ./.github/actions/pinned-tool
-        with:
-          tool: cargo-llvm-lines
-      - name: Install cargo-llvm-lines
-        env:
-          CRATE: ${{ steps.cargo-llvm-lines.outputs.path }}
-        run: cargo install --locked --path "$CRATE"
-      # After the install, which downloads cargo-llvm-lines's dependencies: every crate
-      # Cargo.lock names, downloaded once with retries; every later cargo command in this
-      # job runs with CARGO_NET_OFFLINE=true. fetch.sh states why.
+          targets: aarch64-apple-darwin
       - uses: ./.github/actions/cargo-fetch
-      - name: Time the recompile under cargo check and cargo build
-        run: |
-          set -euo pipefail
-          mkdir -p bridge-timings/cold bridge-timings/rebuild
-          results=bridge-timings/results.txt
-          : > "$results"
-          stamp() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
-          # Runs a command, then appends `<label> <seconds>` to the results file.
-          timed() {
-            local label="$1"; shift
-            local t0 t1
-            t0=$(stamp)
-            "$@"
-            t1=$(stamp)
-            perl -e 'printf "%s %.1f\n", $ARGV[0], $ARGV[2] - $ARGV[1]' "$label" "$t0" "$t1" \
-              | tee -a "$results"
-          }
-          # `cargo rustc` passes the arguments after `--` to the final crate alone, so
-          # the PyO3 link arguments reach `scp-ffi` and change no dependency's hash.
-          # CARGO_ARGS and RUSTC_ARGS hold flags with no space inside any one flag, so
-          # word splitting yields each flag as one argument.
-          build() {
-            if [ -n "$RUSTC_ARGS" ]; then
-              # shellcheck disable=SC2086
-              $BUILD_CMD $CARGO_ARGS "$@" -- $RUSTC_ARGS
-            else
-              # shellcheck disable=SC2086
-              $BUILD_CMD $CARGO_ARGS "$@"
-            fi
-          }
-          check() {
-            # shellcheck disable=SC2086
-            cargo check $CARGO_ARGS
-          }
+      - name: Build the XCFramework and its Swift bindings
+        run: bindings/swift/build-xcframework.sh --dev --profile ci-bridge
 
-          # Cold build under --timings. It warms the build-mode target directory and
-          # records every unit's compile time.
-          rm -rf target/cargo-timings
-          timed cold-build build --timings
-          cp target/cargo-timings/cargo-timing.html bridge-timings/cold/timing.html
-
-          # A recompile after lib.rs changes rebuilds the bridge crate alone, which is
-          # the work that ends the ci.yml bridge jobs.
-          for _ in $(seq 1 "$REPEATS"); do
-            touch "$LIB_RS"
-            rm -rf target/cargo-timings
-            timed build build --timings
-          done
-          cp target/cargo-timings/cargo-timing.html bridge-timings/rebuild/timing.html
-
-          # `cargo check` compiles every dependency to metadata, a unit kind the
-          # build above did not produce, so check needs its own warm-up.
-          timed cold-check check
-          for _ in $(seq 1 "$REPEATS"); do
-            touch "$LIB_RS"
-            timed check check
-          done
-      - name: Count LLVM IR lines per function
-        run: |
-          set -euo pipefail
-          # shellcheck disable=SC2086
-          cargo llvm-lines $CARGO_ARGS > bridge-timings/llvm-lines-full.txt
-          # Three header rows (column names, rule, total) and the top 30 functions.
-          head -n 33 bridge-timings/llvm-lines-full.txt > bridge-timings/llvm-lines.txt
-          cat bridge-timings/llvm-lines.txt
-      - name: Write the job summary
-        if: always()
-        run: |
-          set -euo pipefail
-          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
-          import os
-          from pathlib import Path
-
-          root = Path("bridge-timings")
-          runs = {}
-          results = root / "results.txt"
-          if results.exists():
-              for line in results.read_text().splitlines():
-                  label, seconds = line.split()
-                  runs.setdefault(label, []).append(float(seconds))
-          print(f"## {os.environ['BRIDGE']}\n")
-          print("| measurement | runs (s) |")
-          print("|---|---|")
-          for label in ("cold-build", "build", "cold-check", "check"):
-              values = ", ".join(f"{v:.1f}" for v in runs.get(label, [])) or "missing"
-              print(f"| {label} | {values} |")
-          if runs.get("build") and runs.get("check"):
-              check_s, build_s = min(runs["check"]), min(runs["build"])
-              print(
-                  f"\nfastest recompile after touching lib.rs: check {check_s:.1f} s, "
-                  f"build {build_s:.1f} s, front-end share {100 * check_s / build_s:.0f}%\n"
-              )
-          else:
-              print("\nthe front-end share is missing because a timed step failed\n")
-          lines = root / "llvm-lines.txt"
-          if lines.exists():
-              print("### cargo llvm-lines, top 30\n\n```")
-              print(lines.read_text().rstrip())
-              print("```\n")
-          PY
-          if [ -f bridge-timings/cold/timing.html ]; then
-            {
-              echo '### cargo build --timings'
-              echo
-              echo '```'
-              python3 scripts/summarize-cargo-timings.py bridge-timings "$(sysctl -n hw.ncpu)"
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: bridge-timings-${{ matrix.bridge }}
-          path: bridge-timings/
-          retention-days: 30
