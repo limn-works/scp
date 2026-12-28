@@ -869,7 +869,7 @@ impl<S: Storage> ProtocolRepository<S> {
     /// # Errors
     ///
     /// The errors of [`Self::load_merkle_event_log_entries`].
-    pub async fn load_merkle_event_log(
+    pub(crate) async fn load_merkle_event_log(
         &self,
         context_id: &str,
     ) -> Result<Option<crate::context::providers::event_log::StoredEventLog>, StoreError> {
