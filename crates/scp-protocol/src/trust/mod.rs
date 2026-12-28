@@ -11,6 +11,7 @@ pub mod capability_definition;
 pub mod capability_registry;
 pub mod capability_uri;
 pub mod category_a;
+pub mod caveat_counters;
 pub mod caveats;
 pub mod challenge;
 #[cfg(test)]

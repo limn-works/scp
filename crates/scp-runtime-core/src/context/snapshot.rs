@@ -536,7 +536,7 @@ pub(in crate::context) fn xctx_nonce_dedup_snapshot(
 
 /// Build the Class-S snapshot projection of the actor's §7.3.8 value-caveat counters (ADR-049 §9).
 ///
-/// The live [`CaveatCounters`](crate::trust::caveat_counters::CaveatCounters) is a plain `Clone`
+/// The live [`CaveatCounters`](scp_protocol::trust::caveat_counters::CaveatCounters) is a plain `Clone`
 /// serde value, so — like `xctx_committed_invocations_snapshot` — the snapshot stores the map
 /// directly. Exists so EVERY snapshot builder projects this Class-S field through ONE helper,
 /// exactly like its siblings — no Class-S field is centralized by convention alone. Without
@@ -544,7 +544,7 @@ pub(in crate::context) fn xctx_nonce_dedup_snapshot(
 /// the spend/rate window the counter closes.
 pub(in crate::context) fn caveat_counters_snapshot(
     state: &PerContextState,
-) -> std::collections::HashMap<String, crate::trust::caveat_counters::CaveatCounters> {
+) -> std::collections::HashMap<String, scp_protocol::trust::caveat_counters::CaveatCounters> {
     state.class_s.caveat_counters.clone()
 }
 

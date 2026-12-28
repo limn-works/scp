@@ -17,6 +17,7 @@
 
 use scp_crypto::CustodyFailure;
 use scp_protocol::context::builder::ContextCreationError;
+use scp_protocol::context::outlets::errors::DetailBody;
 use scp_protocol::context::{CeilingDeclaration, ContextError};
 
 use crate::error_codes as codes;
@@ -186,10 +187,28 @@ pub fn coded_creation_failure(
     }
 }
 
+/// The message an MCP tool call reports when the guarded invocation of
+/// `outlet_name` fails with `err`.
+///
+/// An execution timeout names the duration the supervisor bounded the handler
+/// by (the `elapsed_ms` of its §5.4.4
+/// `ExecutionTimeout` detail), so the caller sees the configured limit; every
+/// other failure keeps its `[<code>] <class>: <slug>` rendering.
+#[must_use]
+pub fn outlet_invocation_failure(outlet_name: &str, err: &ContextError) -> String {
+    if let ContextError::Outlet(surface) = err
+        && let Some(DetailBody::ExecutionTimeout { elapsed_ms }) = &surface.detail
+    {
+        return format!("outlet handler for '{outlet_name}' timed out after {elapsed_ms}ms: {err}");
+    }
+    format!("outlet '{outlet_name}' invocation failed: {err}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         ContextErrorClass, classify_context_error, coded_creation_failure, has_dedicated_code,
+        outlet_invocation_failure,
     };
     use crate::error_codes as codes;
     use scp_protocol::context::ContextError;
@@ -532,5 +551,35 @@ mod tests {
             classify_context_error(&ContextError::MemberNotFound("x".into())),
             ContextErrorClass::Generic
         );
+    }
+
+    /// A timed-out invocation names the duration its handler was bounded by;
+    /// another outlet failure keeps the surface's code and slug.
+    #[test]
+    fn an_outlet_timeout_names_its_configured_duration() {
+        use scp_protocol::context::outlets::error_codes::{
+            CODE_EXECUTION_FAULT, SLUG_EXECUTION_HANDLER_PANIC, SLUG_EXECUTION_TIMEOUT,
+        };
+        use scp_protocol::context::outlets::errors::{DetailBody, OutletErrorSurface};
+        let timeout = ContextError::Outlet(Box::new(OutletErrorSurface::from_code(
+            CODE_EXECUTION_FAULT,
+            SLUG_EXECUTION_TIMEOUT,
+            Some(DetailBody::ExecutionTimeout { elapsed_ms: 50 }),
+        )));
+        let message = outlet_invocation_failure("calc", &timeout);
+        assert!(
+            message.contains("timed out after 50ms"),
+            "the message names the duration: {message}"
+        );
+        assert!(message.contains(SLUG_EXECUTION_TIMEOUT), "{message}");
+
+        let fault = ContextError::Outlet(Box::new(OutletErrorSurface::from_code(
+            CODE_EXECUTION_FAULT,
+            SLUG_EXECUTION_HANDLER_PANIC,
+            None,
+        )));
+        let message = outlet_invocation_failure("calc", &fault);
+        assert!(!message.contains("timed out"), "{message}");
+        assert!(message.contains(CODE_EXECUTION_FAULT), "{message}");
     }
 }

@@ -1152,7 +1152,7 @@ pub struct ContextSnapshot {
     /// exactly like the budget tracker and the xctx witnesses).
     /// `#[serde(default)]` so legacy / stripped snapshots deserialize empty.
     #[serde(default)]
-    pub caveat_counters: HashMap<String, crate::trust::caveat_counters::CaveatCounters>,
+    pub caveat_counters: HashMap<String, scp_protocol::trust::caveat_counters::CaveatCounters>,
 
     /// Fix-D durable crash-recovery records for in-flight STREAMING
     /// reservations, keyed by the stream `request_id` (hex). The serialized

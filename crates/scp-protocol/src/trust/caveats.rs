@@ -2252,6 +2252,58 @@ pub enum CaveatSerError {
     Json(String),
 }
 
+impl InvocationCaveats {
+    /// Checks the §7.3.8 time-box caveats (`valid_from`, `valid_until`,
+    /// `hours_of_day`, `days_of_week`) at `now_secs` (Unix seconds, UTC).
+    ///
+    /// Absent caveats are unconstrained. No clock skew is applied: the
+    /// time-box fires at the moment of invocation (§7.3.8 Step 11b). This is
+    /// the one implementation of the check; the UCAN validator's Step 11b and
+    /// the invocation guard (`context::outlets::guard`) both call it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a slug-friendly reason naming the first caveat that fails.
+    pub fn check_time_box(&self, now_secs: u64) -> Result<(), String> {
+        let now = now_secs;
+        if let Some(valid_from) = self.valid_from
+            && now < valid_from
+        {
+            return Err(format!("valid_from: now={now} < valid_from={valid_from}"));
+        }
+        if let Some(valid_until) = self.valid_until
+            && now > valid_until
+        {
+            return Err(format!(
+                "valid_until: now={now} > valid_until={valid_until}"
+            ));
+        }
+        if let Some(hours_mask) = self.hours_of_day {
+            // UTC hour 0..=23 from `now` (Unix seconds): `(now / 3600) % 24`,
+            // the spec's "current_utc_hour", always below 24.
+            let current_hour = u8::try_from((now / 3600) % 24).unwrap_or(u8::MAX);
+            if !hours_mask.contains_hour(current_hour) {
+                return Err(format!(
+                    "hours_of_day: current_utc_hour={current_hour} not in mask 0x{:08x}",
+                    hours_mask.bits()
+                ));
+            }
+        }
+        if let Some(days_mask) = self.days_of_week {
+            // 1970-01-01 was a Thursday (weekday 4 with Sunday 0); each Unix
+            // day shifts the weekday forward by one. Always below 7.
+            let current_weekday = u8::try_from(((now / 86_400) + 4) % 7).unwrap_or(u8::MAX);
+            if !days_mask.contains_day(current_weekday) {
+                return Err(format!(
+                    "days_of_week: current_utc_weekday={current_weekday} not in mask 0x{:02x}",
+                    days_mask.bits()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CheckInvocationError — SCP-OUT-021
 // ---------------------------------------------------------------------------

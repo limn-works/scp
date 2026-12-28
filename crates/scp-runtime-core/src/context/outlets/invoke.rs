@@ -1,6 +1,6 @@
 //! Outlet invocation with full execution lifecycle.
 //!
-//! Implements [`invoke_outlet`]: the primary entry point for executing a
+//! Implements `invoke_outlet`: the primary entry point for executing a
 //! registered outlet within an SCP context. Handles context state validation,
 //! UCAN capability checking, input/output schema validation, timeout
 //! enforcement, cancellation, error propagation, and event log recording.
@@ -50,7 +50,7 @@ use scp_runtime_types::context::outlets::signer::{StreamSigner, StreamSignerErro
 // InvocationError
 // ---------------------------------------------------------------------------
 
-/// Errors produced by [`invoke_outlet`].
+/// Errors produced by `invoke_outlet`.
 ///
 /// These are protocol-level errors that prevent the invocation from being
 /// dispatched. Outlet execution errors are surfaced as the
@@ -135,7 +135,7 @@ pub enum InvocationError {
     /// local check ([`InvocationCaveats::check_invocation_local`](scp_protocol::trust::caveats::InvocationCaveats::check_invocation_local):
     /// `input_schema` / `amount_max_per_call` / `allowed_adapters` /
     /// `allowed_target_dids`) or a counter-bearing cap
-    /// ([`CaveatCounters::try_consume`](crate::trust::caveat_counters::CaveatCounters::try_consume):
+    /// ([`CaveatCounters::try_consume`](scp_protocol::trust::caveat_counters::CaveatCounters::try_consume):
     /// `max_calls` / `amount_max_cumulative` / `rate_window`).
     ///
     /// Every variant maps to the Authorization-class code
@@ -215,32 +215,6 @@ pub enum InvocationError {
         /// bytes at a UTF-8 boundary. `"<unknown panic payload>"` when the
         /// payload is neither `&'static str` nor `String`.
         panic_message: String,
-    },
-
-    /// A best-effort cross-context stream open
-    /// ([`invoke_outlet_cross_context`]) targeted a **paid** Action outlet
-    /// (`cost.is_some() && cost.amount > 0`).
-    ///
-    /// The best-effort cross-context bridge is **zero-escrow** (spec §5.4.5
-    /// "Cross-context economy (best-effort is zero-escrow)"): it serves Query
-    /// outlets and zero-cost (`cost == None || cost.amount == 0`) Action
-    /// outlets only, propagating the invoker's credit grants end-to-end as
-    /// backpressure — credit is flow-control, not payment — and performs **no
-    /// caller-side escrow settlement**. Per ADR-061 caller-side escrow
-    /// settlement is **saga-unique**, so a metered, paid cross-context stream
-    /// MUST use the **streaming saga** (§6.2.4 / §6.2.5; SCP-OUT-046).
-    ///
-    /// This is an **open-time economic/authorization-class rejection**
-    /// returned as `Err(InvocationError)` **before any stream or receiver is
-    /// created** — NOT a terminal chunk, and NOT a transport fault. It is
-    /// therefore never routed through the terminal-chunk path and must not be
-    /// mapped to the Transport code (`SCP-OUTLET-6160`).
-    #[error(
-        "outlet \"{outlet_id}\" is a paid Action outlet; the best-effort cross-context bridge is zero-escrow (§5.4.5) — a metered paid cross-context stream must use the streaming saga (SCP-OUT-046)"
-    )]
-    CrossContextPaidActionUnsupported {
-        /// The paid Action outlet the best-effort cross-context open rejected.
-        outlet_id: String,
     },
 }
 
@@ -366,208 +340,6 @@ pub struct OutletEconomyContext<'a, S: BuildHasher = std::hash::RandomState> {
 // invoke_outlet
 // ---------------------------------------------------------------------------
 
-/// Invokes a outlet within a context, performing full lifecycle validation.
-///
-/// Execution flow:
-/// 1. Validates context state is [`Active`](ContextState::Active).
-/// 2. Validates invoker has
-///    [`OutletCall(outlet_id)`](scp_protocol::context::roles::Capability::OutletCall)
-///    or [`OutletCallAll`](scp_protocol::context::roles::Capability::OutletCallAll)
-///    capability via UCAN.
-/// 3. Looks up the outlet in the registry.
-/// 4. Validates input against the outlet's input schema.
-///    - 4a. Economy: checks budget and UCAN composition (if economy context provided).
-/// 5. Calls the outlet implementation via the `executor` function.
-/// 6. Validates output against the outlet's output schema.
-///    - 6a. Post-invocation bookkeeping — participation + consequences.
-/// 7. Builds a [`OutletInvokedEvent`] for the caller to append to the event log.
-/// 8. Returns the outlet output and any triggered consequences.
-///
-/// # Timeout handling
-///
-/// The `timeout_ms` parameter specifies the maximum time to wait for the outlet
-/// to complete. If the outlet does not complete within the timeout, a
-/// [`InvocationError::Timeout`] is returned. The timeout is clamped to the
-/// hard protocol maximum of [`MAX_TIMEOUT_MS`] (300,000ms / 5 minutes).
-///
-/// # Cancellation
-///
-/// Cancellation is handled externally via [`OutletCancel`](scp_protocol::context::outlets::lifecycle::OutletCancel)
-/// messages. This function supports cancellation through a
-/// `cancellation_token` future that resolves when cancellation is requested.
-///
-/// # Errors
-///
-/// Returns [`InvocationError`] on protocol-level validation failures,
-/// budget exceeded, or UCAN composition failures.
-///
-/// See ADR-010 acceptance criterion 3 (`invoke_outlet`).
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // Full economy + escrow lifecycle
-pub async fn invoke_outlet_aggregating<F, Fut, S: BuildHasher>(
-    context: &ContextHandle,
-    registry: &OutletRegistry,
-    role_state: &ContextRoleState,
-    outlet_id: &OutletId,
-    input: serde_json::Value,
-    invoker_did: &DID,
-    timeout_ms: Option<u32>,
-    executor: F,
-    mut economy: Option<&mut OutletEconomyContext<'_, S>>,
-    handler_panic_sink: Option<&dyn HandlerPanicSink>,
-) -> Result<
-    (
-        serde_json::Value,
-        OutletInvokedEvent,
-        Vec<scp_protocol::trust::consequence::TriggeredConsequence>,
-        Option<scp_runtime_types::economy::adapter::PaymentReceipt>,
-    ),
-    InvocationError,
->
-where
-    F: FnOnce(serde_json::Value) -> Fut,
-    Fut: Future<Output = Result<serde_json::Value, String>>,
-{
-    // 1-4. Validate context state, capability, outlet registration, and input
-    // schema BEFORE deducting budget. The helper
-    // `invoke_outlet_execute_and_validate` runs the same checks again after the
-    // economy pre-check — this is intentional redundancy so direct callers
-    // get the pre-budget early bail path while the manager wrapper can share
-    // the helper directly without replicating the economy flow.
-    let state = context.state();
-    if state != ContextState::Active {
-        return Err(InvocationError::ContextNotActive {
-            current_state: state.to_string(),
-        });
-    }
-    // SCP-OUT-014: resolve the registration first so the capability check can
-    // branch on the outlet's registered kind — Query outlets require the
-    // `outlet_query` stem, Action outlets require `outlet_call`.
-    let registration = registry
-        .get(outlet_id)
-        .ok_or_else(|| InvocationError::OutletNotFound {
-            outlet_id: outlet_id.to_owned(),
-        })?;
-    if !has_outlet_invocation_capability(role_state, invoker_did, outlet_id, registration.kind) {
-        return Err(InvocationError::InvokerNotAuthorized {
-            did: invoker_did.to_string(),
-            outlet_id: outlet_id.to_owned(),
-        });
-    }
-    validate_value_against_schema(&input, &registration.schema.input_schema)
-        .map_err(|msg| InvocationError::InputValidationFailed { message: msg })?;
-
-    // 4a. Economy pre-check (#1537). Strategy B: `economy_pre_check` is pure
-    // compute — it does NOT deduct budget. We immediately call `record_spend`
-    // here so the behavior visible to direct callers of `invoke_outlet` is
-    // unchanged (budget is still debited before the executor runs). The
-    // manager wrapper `ContextManager::invoke_outlet_with_economy` bypasses
-    // this code path entirely so it can snapshot state under its own lock.
-    let action_cost = match economy.as_deref_mut() {
-        Some(econ) => {
-            let cost = economy_pre_check(econ, invoker_did)?;
-            if cost.0 > 0 {
-                econ.budget_tracker
-                    .record_spend(invoker_did, cost)
-                    .map_err(|_| InvocationError::BudgetExceeded {
-                        did: invoker_did.to_string(),
-                        cost: cost.0,
-                        remaining: econ.budget_tracker.remaining(invoker_did).0,
-                    })?;
-            }
-            Some(cost)
-        }
-        None => None,
-    };
-
-    // 4b. Payment escrow (#1537, #1596): authorize (escrow hold) BEFORE outlet execution.
-    let escrow_parts = extract_escrow_parts(&economy);
-    let mut escrow = if let Some((adapter, policy, metrics, ctx_id)) = &escrow_parts {
-        match authorize_outlet_payment(adapter.as_ref(), policy, ctx_id, invoker_did, metrics).await
-        {
-            Ok(prepared) => prepared,
-            Err(auth_err) => {
-                void_escrow_and_rollback(
-                    None,
-                    escrow_parts.as_ref(),
-                    action_cost,
-                    &mut economy,
-                    invoker_did,
-                )
-                .await;
-                return Err(auth_err);
-            }
-        }
-    } else {
-        None
-    };
-
-    // 5-6. Execute the outlet with timeout and validate the output. Delegates
-    // to the shared `invoke_outlet_execute_and_validate` helper so the manager
-    // wrapper can share the exact same execution path. SCP-OUT-028: the helper
-    // applies the `catch_unwind` panic guard internally and forwards
-    // `handler_panic_sink` for OutletVerified attribution.
-    let outcome = match invoke_outlet_execute_and_validate(
-        context,
-        registry,
-        role_state,
-        outlet_id,
-        input,
-        invoker_did,
-        timeout_ms,
-        executor,
-        handler_panic_sink,
-    )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(err) => {
-            void_escrow_and_rollback(
-                escrow.as_ref(),
-                escrow_parts.as_ref(),
-                action_cost,
-                &mut economy,
-                invoker_did,
-            )
-            .await;
-            return Err(err);
-        }
-    };
-    let InvokeExecuteOutcome {
-        output,
-        input_hash,
-        output_hash,
-        execution_time_ms,
-    } = outcome;
-
-    // 6a. Post-invocation bookkeeping (#1530, #1531) — participation +
-    // consequence evaluation.
-    let triggered = economy
-        .as_mut()
-        .map(|econ| economy_post_check(econ, invoker_did))
-        .unwrap_or_default();
-
-    // 6b. Complete (capture) the escrowed payment after successful execution.
-    let payment_receipt = finalize_outlet_escrow(
-        escrow.take(),
-        escrow_parts.as_ref(),
-        action_cost,
-        &mut economy,
-        invoker_did,
-    )
-    .await?;
-
-    // 7-8. Build event + return (#1596: receipt returned to caller).
-    let event = build_outlet_event(
-        outlet_id,
-        invoker_did,
-        execution_time_ms,
-        input_hash,
-        output_hash,
-        action_cost,
-    );
-    Ok((output, event, triggered, payment_receipt))
-}
-
 /// Outcome of [`invoke_outlet_execute_and_validate`] — the pure-execution half
 /// of outlet invocation shared between direct callers and the
 /// [`Supervisor::invoke_outlet_with_economy`](crate::context::supervisor::Supervisor::invoke_outlet_with_economy)
@@ -600,16 +372,10 @@ pub(crate) struct InvokeExecuteOutcome {
 /// [`Supervisor::invoke_outlet_with_economy`](crate::context::supervisor::Supervisor::invoke_outlet_with_economy)
 /// can call it with the `contexts` mutex dropped.
 ///
-/// The free [`invoke_outlet`] function also delegates to this helper after
-/// running economy pre-check / escrow authorization, so the execution
-/// path is shared between the two entry points.
-///
 /// # Errors
 ///
 /// Returns [`InvocationError`] on state, capability, schema validation,
-/// timeout, or executor failure. Cancellation is not supported by this
-/// variant — see the inline timeout-plus-select! path in
-/// [`invoke_outlet_with_cancellation_aggregating`](crate::context::outlets::invoke::invoke_outlet_with_cancellation_aggregating) instead.
+/// timeout, or executor failure. Cancellation is not supported.
 #[allow(clippy::too_many_arguments)] // 8 parameters mirror `invoke_outlet`; lower bound imposed by the execution contract.
 pub(crate) async fn invoke_outlet_execute_and_validate<F, Fut>(
     context: &ContextHandle,
@@ -715,36 +481,20 @@ where
     })
 }
 
-/// Runs economy pre-checks (pure compute — no state mutation).
-///
-/// Strategy B: this function is a PURE compute that returns the owned
-/// evaluated cost. It does NOT mutate `budget_tracker`. Callers are
-/// responsible for explicitly calling `budget_tracker.record_spend` after
-/// this function returns so that budget mutation is visible at the call
-/// site. Separating "compute cost" from "deduct budget" lets the
-/// `ContextManager::invoke_outlet_with_economy` wrapper snapshot state in
-/// Phase 1 under the locked contexts mutex, drop the lock, run the
-/// executor off-lock, and commit/rollback in Phase 3.
-///
-/// Uses real observable metrics from `OutletEconomyContext` (not zero metrics).
-/// Evaluates cost, applies per-DID escalation, checks spending UCAN
-/// AND-composition (§19.5), and checks `has_budget` for the invoker.
-///
-/// Returns the evaluated action cost for inclusion in the `OutletInvokedEvent`.
+/// Evaluates an outlet call's cost from the context's economic policy, with
+/// per-DID escalation (§19.7) applied. No economic policy means a free call.
 ///
 /// # Errors
 ///
-/// [`InvocationError::BudgetExceeded`] when the cost cannot be evaluated or exceeds the
-/// invoker's budget, and [`InvocationError::ExecutionFailed`] when the spending UCAN does not
-/// cover a paid action.
-pub fn economy_pre_check<S: BuildHasher>(
+/// [`InvocationError::BudgetExceeded`] (cost `u64::MAX`) when the policy
+/// cannot evaluate the cost: a cost that cannot be priced is refused.
+pub fn outlet_action_cost<S: BuildHasher>(
     economy: &OutletEconomyContext<'_, S>,
     invoker_did: &DID,
 ) -> Result<scp_protocol::economy::types::Amount, InvocationError> {
-    // Step 1: derive a base cost from the economic policy. Consistent with
-    // `enforce_economy` (messages/joins): no economic policy → free action.
-    // Anti-spam for free contexts is provided by the token-bucket hard rate
-    // limit, which runs independently of the cost layer.
+    // Consistent with `enforce_economy` (messages/joins): no economic policy →
+    // free action. Anti-spam for free contexts is provided by the token-bucket
+    // hard rate limit, which runs independently of the cost layer.
     let Some(policy) = economy.economic_policy else {
         return Ok(scp_protocol::economy::types::Amount::new(0));
     };
@@ -759,10 +509,9 @@ pub fn economy_pre_check<S: BuildHasher>(
         remaining: 0,
     })?;
 
-    // Step 2: apply per-DID escalation (§19.7) when both the velocity tracker
-    // and the pricing config are wired through. This mirrors `enforce_economy`
-    // for messages and joins.
-    let cost = match (economy.velocity_tracker, economy.message_pricing) {
+    // Per-DID escalation (§19.7) when both the velocity tracker and the
+    // pricing config are wired through, mirroring `enforce_economy`.
+    Ok(match (economy.velocity_tracker, economy.message_pricing) {
         (Some(tracker), Some(pricing)) => tracker.compute_escalated_cost(
             invoker_did,
             economy.now,
@@ -772,48 +521,62 @@ pub fn economy_pre_check<S: BuildHasher>(
             pricing.cap,
         ),
         _ => base_cost,
-    };
-
-    if cost.0 == 0 {
-        return Ok(cost);
-    }
-
-    // Spending UCAN check (§19.5): paid actions require a spending UCAN.
-    // The action capability was already verified at step 2 via the
-    // `OutletCall` / `OutletCallAll` `member_has_capability` check — that
-    // is the action side of AND-composition (see spec §19.5 layer split).
-    check_outlet_spending_capability(cost, economy.spending_ucan)?;
-
-    // Budget check — no auto-grant. Budget must be explicitly approved via
-    // ApproveSpend governance action. We deliberately do NOT call
-    // `record_spend` here; the caller performs the deduction after this
-    // function returns so the mutation point is visible and Strategy B
-    // keeps this function pure.
-    if !economy.budget_tracker.has_budget(invoker_did) {
-        return Err(InvocationError::BudgetExceeded {
-            did: invoker_did.to_string(),
-            cost: cost.0,
-            remaining: 0,
-        });
-    }
-
-    Ok(cost)
+    })
 }
 
-/// Runs post-invocation bookkeeping (participation + consequence evaluation).
-fn economy_post_check<S: BuildHasher>(
-    economy: &mut OutletEconomyContext<'_, S>,
+/// Maps an invocation-guard denial on the same-context path to the
+/// [`InvocationError`] that path has always returned for the denying check,
+/// so the §7.3.8 slugs and the economy codes are unchanged.
+#[must_use]
+pub fn guard_denial_to_invocation_error(
+    denial: scp_protocol::context::outlets::guard::GuardDenial,
     invoker_did: &DID,
-) -> Vec<scp_protocol::trust::consequence::TriggeredConsequence> {
-    post_outlet_invocation_bookkeeping(
-        economy.events,
-        invoker_did,
-        economy.context_id,
-        economy.now,
-        economy.convergent_now,
-        economy.participation_cache,
-        economy.consequence_rules,
-    )
+    cost: scp_protocol::economy::types::Amount,
+) -> InvocationError {
+    use scp_protocol::context::outlets::error_codes as slugs;
+    use scp_protocol::context::outlets::guard::GuardDetail;
+    use scp_protocol::trust::CaveatKind;
+
+    let caveat = |slug: &str, message: String| InvocationError::CaveatViolation {
+        slug: slug.to_owned(),
+        message,
+    };
+    let message = denial.to_string();
+    match denial.detail {
+        GuardDetail::Spending(e) => InvocationError::ExecutionFailed {
+            message: format!("UCAN spending capability check failed: {e}"),
+        },
+        GuardDetail::Budget(e) => InvocationError::BudgetExceeded {
+            did: invoker_did.to_string(),
+            cost: cost.0,
+            remaining: match e {
+                scp_protocol::economy::budget::BudgetError::BudgetExceeded {
+                    remaining, ..
+                } => remaining.0,
+                scp_protocol::economy::budget::BudgetError::NoBudget { .. } => 0,
+            },
+        },
+        GuardDetail::TimeBox(_) => caveat(slugs::SLUG_AUTHORIZATION_TIME_BOX_VIOLATION, message),
+        GuardDetail::Caveat(e) => caveat(e.slug(), message),
+        GuardDetail::CounterExhausted(kind) => caveat(
+            match kind {
+                CaveatKind::AmountCumulative => slugs::SLUG_AUTHORIZATION_CUMULATIVE_EXCEEDED,
+                CaveatKind::RateWindow => slugs::SLUG_AUTHORIZATION_RATE_EXCEEDED,
+                // No dedicated §5.4.4 slug for an invocation `max_calls` cap.
+                CaveatKind::MaxCalls => slugs::SLUG_AUTHORIZATION_DENIED,
+            },
+            message,
+        ),
+        GuardDetail::CallerNotAllowed
+        | GuardDetail::InterfaceRateLimited { .. }
+        | GuardDetail::CallerRateLimited { .. }
+        | GuardDetail::PayloadTooLarge { .. }
+        | GuardDetail::PayloadUnencodable(_)
+        | GuardDetail::SourceRoleNotAllowed { .. }
+        | GuardDetail::SpendingProofRequired
+        | GuardDetail::ResponseTooLarge { .. }
+        | GuardDetail::ProvenanceMissing => caveat(slugs::SLUG_AUTHORIZATION_DENIED, message),
+    }
 }
 
 /// Builds a [`OutletInvokedEvent`] from invocation metadata.
@@ -852,212 +615,6 @@ pub(crate) fn build_outlet_event(
         cancel_ack_seq: None,
         audit_anomaly: None,
     }
-}
-
-/// Invokes a outlet with cancellation support.
-///
-/// Same as [`invoke_outlet`] but accepts a cancellation future. If the
-/// cancellation future resolves before the outlet completes, the invocation
-/// returns [`InvocationError::Cancelled`].
-///
-/// Cancellation is best-effort: if the outlet completes before the cancel
-/// signal, the successful result is returned.
-///
-/// # Errors
-///
-/// Returns [`InvocationError`] on protocol-level validation failures,
-/// timeout, cancellation, budget exceeded, or UCAN composition failures.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // H6 escrow rollback on output validation adds lines; splitting would fragment the escrow lifecycle.
-pub async fn invoke_outlet_with_cancellation_aggregating<F, Fut, C, CFut, S: BuildHasher>(
-    context: &ContextHandle,
-    registry: &OutletRegistry,
-    role_state: &ContextRoleState,
-    outlet_id: &OutletId,
-    input: serde_json::Value,
-    invoker_did: &DID,
-    timeout_ms: Option<u32>,
-    executor: F,
-    cancellation: C,
-    mut economy: Option<&mut OutletEconomyContext<'_, S>>,
-) -> Result<
-    (
-        serde_json::Value,
-        OutletInvokedEvent,
-        Vec<scp_protocol::trust::consequence::TriggeredConsequence>,
-        Option<scp_runtime_types::economy::adapter::PaymentReceipt>,
-    ),
-    InvocationError,
->
-where
-    F: FnOnce(serde_json::Value) -> Fut,
-    Fut: Future<Output = Result<serde_json::Value, String>>,
-    C: FnOnce() -> CFut,
-    CFut: Future<Output = ()>,
-{
-    let start = std::time::Instant::now();
-
-    // 1-4: Validate context, capability, outlet, schema (same as invoke_outlet).
-    let state = context.state();
-    if state != ContextState::Active {
-        return Err(InvocationError::ContextNotActive {
-            current_state: state.to_string(),
-        });
-    }
-    // SCP-OUT-014: resolve the registration first so the capability check can
-    // branch on the outlet's registered kind — Query outlets require the
-    // `outlet_query` stem, Action outlets require `outlet_call`.
-    let registration = registry
-        .get(outlet_id)
-        .ok_or_else(|| InvocationError::OutletNotFound {
-            outlet_id: outlet_id.to_owned(),
-        })?;
-    if !has_outlet_invocation_capability(role_state, invoker_did, outlet_id, registration.kind) {
-        return Err(InvocationError::InvokerNotAuthorized {
-            did: invoker_did.to_string(),
-            outlet_id: outlet_id.to_owned(),
-        });
-    }
-    validate_value_against_schema(&input, &registration.schema.input_schema)
-        .map_err(|msg| InvocationError::InputValidationFailed { message: msg })?;
-    // The input hash is taken from the value the executor will see, so the
-    // `OutletInvokedEvent` records it verbatim although the cancellation path
-    // clones the input. It is taken here, before any economy state moves,
-    // because an input with no canonical form fails input validation.
-    let input_hash = sha256_json(&input).map_err(|e| InvocationError::InputValidationFailed {
-        message: e.to_string(),
-    })?;
-
-    // 4a. Economy pre-check (#1537). Strategy B: `economy_pre_check` is pure
-    // compute — it does NOT deduct budget. Callers record the spend
-    // explicitly so the mutation point is visible. See
-    // `invoke_outlet` for the matching comment on the non-cancellable path.
-    let action_cost = match economy.as_deref_mut() {
-        Some(econ) => {
-            let cost = economy_pre_check(econ, invoker_did)?;
-            if cost.0 > 0 {
-                econ.budget_tracker
-                    .record_spend(invoker_did, cost)
-                    .map_err(|_| InvocationError::BudgetExceeded {
-                        did: invoker_did.to_string(),
-                        cost: cost.0,
-                        remaining: econ.budget_tracker.remaining(invoker_did).0,
-                    })?;
-            }
-            Some(cost)
-        }
-        None => None,
-    };
-
-    // 4b. Payment escrow (#1537, #1596): authorize (escrow hold) BEFORE outlet execution.
-    let escrow_parts = extract_escrow_parts(&economy);
-    let mut escrow = if let Some((adapter, policy, metrics, ctx_id)) = &escrow_parts {
-        match authorize_outlet_payment(adapter.as_ref(), policy, ctx_id, invoker_did, metrics).await
-        {
-            Ok(prepared) => prepared,
-            Err(auth_err) => {
-                void_escrow_and_rollback(
-                    None,
-                    escrow_parts.as_ref(),
-                    action_cost,
-                    &mut economy,
-                    invoker_did,
-                )
-                .await;
-                return Err(auth_err);
-            }
-        }
-    } else {
-        None
-    };
-
-    // 5. Execute with timeout and cancellation. The cancellation variant
-    // keeps its own `tokio::select!` body because composing `tokio::select!`
-    // across a helper boundary cannot carry the pinned `&mut` futures out
-    // of scope — the cancellation-free path delegates to
-    // `invoke_outlet_execute_and_validate` instead.
-    let effective_timeout = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS);
-    let timeout_duration = Duration::from_millis(u64::from(effective_timeout));
-    let exec_fut = executor(input);
-    let cancel_fut = cancellation();
-    tokio::pin!(exec_fut);
-    tokio::pin!(cancel_fut);
-    let execution_result = tokio::time::timeout(timeout_duration, async {
-        tokio::select! {
-            result = &mut exec_fut => result,
-            () = &mut cancel_fut => Err("cancelled".to_owned()),
-        }
-    })
-    .await;
-    let exec_result = match execution_result {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(msg)) if msg == "cancelled" => Err(InvocationError::Cancelled),
-        Ok(Err(exec_err)) => Err(InvocationError::ExecutionFailed { message: exec_err }),
-        Err(_elapsed) => Err(InvocationError::Timeout {
-            timeout_ms: effective_timeout,
-        }),
-    };
-    let output = match exec_result {
-        Ok(output) => output,
-        Err(err) => {
-            void_escrow_and_rollback(
-                escrow.as_ref(),
-                escrow_parts.as_ref(),
-                action_cost,
-                &mut economy,
-                invoker_did,
-            )
-            .await;
-            return Err(err);
-        }
-    };
-
-    // 6. Validate output + post-invocation bookkeeping.
-    // H6: on output validation failure, void escrow and rollback budget
-    // before returning.
-    // An output with no canonical form has no hash, so it fails output
-    // validation through the same escrow rollback.
-    let validated = validate_value_against_schema(&output, &registration.schema.output_schema)
-        .and_then(|()| sha256_json(&output).map_err(|e| e.to_string()));
-    let output_hash = match validated {
-        Ok(hash) => hash,
-        Err(msg) => {
-            void_escrow_and_rollback(
-                escrow.as_ref(),
-                escrow_parts.as_ref(),
-                action_cost,
-                &mut economy,
-                invoker_did,
-            )
-            .await;
-            return Err(InvocationError::OutputValidationFailed { message: msg });
-        }
-    };
-    let execution_time_ms = elapsed_ms(start);
-    let triggered = economy
-        .as_mut()
-        .map(|econ| economy_post_check(econ, invoker_did))
-        .unwrap_or_default();
-
-    // 6b. Complete (capture) the escrowed payment after successful execution.
-    let payment_receipt = finalize_outlet_escrow(
-        escrow.take(),
-        escrow_parts.as_ref(),
-        action_cost,
-        &mut economy,
-        invoker_did,
-    )
-    .await?;
-
-    // 7. Build event + return (#1596: receipt returned to caller).
-    let event = build_outlet_event(
-        outlet_id,
-        invoker_did,
-        execution_time_ms,
-        input_hash,
-        output_hash,
-        action_cost,
-    );
-    Ok((output, event, triggered, payment_receipt))
 }
 
 /// Post-invocation bookkeeping: participation record update and consequence evaluation.
@@ -1133,81 +690,6 @@ pub fn check_outlet_spending_capability(
     .map_err(|e| InvocationError::ExecutionFailed {
         message: format!("UCAN spending capability check failed: {e}"),
     })
-}
-
-/// Extracts adapter/policy/metrics from economy context for escrow flow.
-///
-/// Returns owned copies to avoid holding a borrow of `economy` across the
-/// mutable post-check. Returns `None` when no adapter or policy is configured.
-fn extract_escrow_parts<S: BuildHasher>(
-    economy: &Option<&mut OutletEconomyContext<'_, S>>,
-) -> Option<EscrowParts> {
-    let econ = economy.as_ref()?;
-    let adapter = econ.payment_adapter.as_ref().map(std::sync::Arc::clone)?;
-    let policy = econ.economic_policy?.clone();
-    let metrics = econ.metrics.clone();
-    let context_id = econ.context_id.to_owned();
-    Some((adapter, policy, metrics, context_id))
-}
-
-/// Completes the escrow payment after successful outlet execution, or rolls back
-/// the budget on capture failure.
-///
-/// Returns the payment receipt (if any). On capture failure, rolls back budget
-/// and returns the error.
-async fn finalize_outlet_escrow<S: BuildHasher>(
-    escrow: Option<scp_runtime_types::economy::integration::PreparedAction>,
-    escrow_parts: Option<&EscrowParts>,
-    action_cost: Option<scp_protocol::economy::types::Amount>,
-    economy: &mut Option<&mut OutletEconomyContext<'_, S>>,
-    invoker_did: &DID,
-) -> Result<Option<scp_runtime_types::economy::adapter::PaymentReceipt>, InvocationError> {
-    if let (Some(prepared), Some((adapter, policy, metrics, _))) = (escrow, escrow_parts) {
-        match complete_outlet_payment(adapter.as_ref(), Some(policy), &prepared, metrics).await {
-            Ok(receipt) => Ok(receipt),
-            Err(capture_err) => {
-                // Budget rollback only — escrow is already consumed by the capture attempt.
-                // Use reverse_spend (not grant) to avoid inflating limits (#1606 M1).
-                if let Some(cost) = action_cost
-                    && let Some(econ) = economy
-                {
-                    econ.budget_tracker.reverse_spend(invoker_did, cost);
-                }
-                Err(capture_err)
-            }
-        }
-    } else {
-        Ok(None)
-    }
-}
-
-/// Extracted escrow context: adapter, policy, metrics, context ID.
-type EscrowParts = (
-    std::sync::Arc<dyn scp_runtime_types::economy::adapter::PaymentAdapterDyn>,
-    scp_protocol::economy::types::EconomicPolicy,
-    scp_protocol::economy::policy::ObservableMetrics,
-    String,
-);
-
-/// Voids the payment escrow and rolls back budget on outlet failure.
-///
-/// Combines the void + rollback pattern that appears in every failure branch
-/// of `invoke_outlet` and `invoke_outlet_with_cancellation`.
-async fn void_escrow_and_rollback<S: BuildHasher>(
-    escrow: Option<&scp_runtime_types::economy::integration::PreparedAction>,
-    escrow_parts: Option<&EscrowParts>,
-    action_cost: Option<scp_protocol::economy::types::Amount>,
-    economy: &mut Option<&mut OutletEconomyContext<'_, S>>,
-    invoker_did: &DID,
-) {
-    if let (Some(prepared), Some((adapter, _, _, _))) = (escrow, escrow_parts) {
-        void_outlet_escrow(adapter.as_ref(), prepared).await;
-    }
-    if let Some(cost) = action_cost
-        && let Some(econ) = economy
-    {
-        econ.budget_tracker.reverse_spend(invoker_did, cost);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1310,7 +792,7 @@ pub(crate) async fn complete_outlet_payment(
 /// Called when outlet execution fails (error, timeout, cancellation) to
 /// release the escrow hold. Best-effort — logs but does not propagate
 /// void failures.
-pub(crate) async fn void_outlet_escrow(
+pub async fn void_outlet_escrow(
     adapter: &dyn scp_runtime_types::economy::adapter::PaymentAdapterDyn,
     prepared: &scp_runtime_types::economy::integration::PreparedAction,
 ) {
@@ -1474,9 +956,8 @@ where
 ///
 /// Distinct from [`InvocationError`] because executor-level failures are an
 /// inner detail of the outlet implementation, not a protocol-level failure
-/// of the invocation pipeline. The [`OutletExecutor`] adapter
-/// ([`invoke_outlet_dispatch`]) maps these into the protocol-level
-/// taxonomy:
+/// of the invocation pipeline. The runtime maps these into the
+/// protocol-level taxonomy:
 ///
 /// | Variant                 | Maps to                                         |
 /// |-------------------------|-------------------------------------------------|
@@ -1930,8 +1411,7 @@ pub struct ReadOnlyInvocation<'a> {
 impl<'a> ReadOnlyInvocation<'a> {
     /// Constructs a read-only invocation handle.
     ///
-    /// Constructed by the runtime ([`invoke_outlet_dispatch`]) — outlets do
-    /// not build this themselves.
+    /// Constructed by the runtime — outlets do not build this themselves.
     #[allow(clippy::too_many_arguments)] // matches the read-side accessor surface; cheap to extend
     #[must_use]
     pub const fn new(
@@ -2097,8 +1577,7 @@ impl<'a> MutableInvocation<'a> {
     /// Constructs a mutable invocation handle.
     ///
     /// `kind` should always be [`OutletKind::Action`] in production —
-    /// [`invoke_outlet_dispatch`] only constructs `MutableInvocation` after
-    /// confirming the outlet's registered kind is `Action`. Test code may
+    /// the runtime only constructs `MutableInvocation` after confirming the outlet's registered kind is `Action`. Test code may
     /// construct the handle with `kind == Query` to exercise the
     /// defense-in-depth runtime deny-list (PRD AC7).
     ///
@@ -2881,290 +2360,6 @@ fn panic_to_invocation_error(
 }
 
 // ---------------------------------------------------------------------------
-// invoke_outlet_dispatch — trait-executor routing (SCP-OUT-013 AC5)
-// ---------------------------------------------------------------------------
-
-/// Outcome of a successful [`invoke_outlet_dispatch`] call.
-#[derive(Debug)]
-pub struct DispatchedOutletOutcome {
-    /// Outlet output (already schema-validated).
-    pub output: serde_json::Value,
-    /// Pending mutations from an Action outlet's [`MutableInvocation`]
-    /// handle — empty for Query outlets (which can never enqueue
-    /// mutations). The runtime's [`Supervisor`] is the canonical
-    /// applier; direct callers may also drain them for testing or for
-    /// custom mutation pipelines.
-    ///
-    /// [`Supervisor`]: crate::context::supervisor::Supervisor
-    pub pending_mutations: Vec<MutationIntent>,
-    /// `OutletInvokedEvent` ready to be appended to the event log.
-    pub event: OutletInvokedEvent,
-    /// Triggered consequences from the post-invocation bookkeeping pass.
-    pub consequences: Vec<scp_protocol::trust::consequence::TriggeredConsequence>,
-    /// Payment receipt when an adapter is configured for paid Action outlets.
-    pub payment_receipt: Option<scp_runtime_types::economy::adapter::PaymentReceipt>,
-}
-
-/// Dispatches an outlet invocation through an [`OutletExecutor`], routing
-/// to `exec_query` or `exec_action` based on the registered
-/// [`OutletKind`].
-///
-/// PRD SCP-OUT-013 AC5: "`ContextManager::invoke_outlet` dispatches to
-/// `exec_query` when `kind == Query` and `exec_action` when `kind ==
-/// Action`." This free function is the underlying dispatcher; the
-/// [`Supervisor::invoke_outlet_with_economy`](crate::context::supervisor::Supervisor::invoke_outlet_with_economy)
-/// wrapper layers the per-context economy/budget pipeline over the same
-/// dispatch.
-///
-/// # Misdeclaration handling
-///
-/// When a Query-registered outlet's `exec_query` returns
-/// [`OutletExecutorError::KindMismatch`] (the implementor failed to
-/// override the Query half), the dispatcher records an
-/// `OutletVerifiedEvent { integrity_ok: false, reason: QueryMisdeclaration }`
-/// signal through `misdeclaration_sink` per spec §5.4.2. The
-/// [`InvocationError::KindMismatch`] is then surfaced to the caller. The
-/// Action-side mirror does NOT emit a `QueryMisdeclaration` signal because
-/// the spec only attributes that signal to the Query path — Action
-/// misdeclarations surface as `KindMismatch` without the operator-side
-/// integrity-failure attribution.
-///
-/// # Errors
-///
-/// Returns the same [`InvocationError`] taxonomy as
-/// [`invoke_outlet_aggregating`]. Misdeclarations surface as
-/// [`InvocationError::KindMismatch`]; defense-in-depth runtime denies
-/// surface as [`InvocationError::QueryViolation`]; other failures (schema,
-/// timeout, capability) propagate verbatim from the underlying
-/// closure-based pipeline.
-///
-/// [`OutletKind`]: scp_protocol::context::outlets::OutletKind
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // mirrors the aggregating `invoke_outlet` arity so the dispatcher is interchangeable; SCP-OUT-028 adds the panic sink at the end of the parameter list.
-pub async fn invoke_outlet_dispatch<E, S>(
-    context: &ContextHandle,
-    registry: &OutletRegistry,
-    role_state: &ContextRoleState,
-    outlet_id: &OutletId,
-    input: serde_json::Value,
-    invoker_did: &DID,
-    timeout_ms: Option<u32>,
-    executor: &E,
-    misdeclaration_sink: Option<&dyn QueryMisdeclarationSink>,
-    economy: Option<&mut OutletEconomyContext<'_, S>>,
-    handler_panic_sink: Option<&dyn HandlerPanicSink>,
-) -> Result<DispatchedOutletOutcome, InvocationError>
-where
-    E: OutletExecutor + ?Sized,
-    S: BuildHasher,
-{
-    // Snapshot the registered kind once so the closure-based delegate sees
-    // a stable value even if the registry mutates between dispatch and
-    // execution (the registry is not `&mut` here, so it cannot, but the
-    // value is also borrowed by the executor closure below).
-    let registration = registry
-        .get(outlet_id)
-        .ok_or_else(|| InvocationError::OutletNotFound {
-            outlet_id: outlet_id.to_owned(),
-        })?;
-    let kind = registration.kind;
-
-    // Snapshot the events the read handle exposes. The free
-    // `invoke_outlet_aggregating` path does not have access to the
-    // manager's event log here — the dispatcher takes an empty slice when
-    // no economy context is supplied.
-    // `ContextManager::invoke_outlet_dispatch_with_economy` wires the real
-    // snapshot through.
-    let empty_events: &[scp_event_log::Event] = &[];
-    let events_snapshot: &[scp_event_log::Event] =
-        economy.as_deref().map_or(empty_events, |econ| econ.events);
-
-    // Build the read handle. Borrowing through the closure below carries
-    // its lifetime; we extend the borrow scope to cover the executor
-    // future.
-    let outlet_id_cloned = outlet_id.clone();
-    let invoker_did_cloned = invoker_did.clone();
-    let read = ReadOnlyInvocation::new(
-        context,
-        role_state,
-        registry,
-        invoker_did,
-        outlet_id,
-        events_snapshot,
-        // current_epoch is opaque at this layer; the
-        // `invoke_outlet_with_economy_dispatch` wrapper threads the real MLS
-        // epoch. Free callers see 0 — explicitly documented.
-        0,
-        economy.as_deref().and_then(|e| e.economic_policy),
-        None,
-    );
-
-    // The closure-based `invoke_outlet_aggregating` path expects
-    // `Fn(serde_json::Value) -> Future<Result<Value, String>>`. We adapt the
-    // trait-based dispatch into that shape via a single-shot move closure.
-    let mut pending_mutations: Vec<MutationIntent> = Vec::new();
-    let pending_ref = &mut pending_mutations;
-    let executor_ref: &E = executor;
-    let read_ref = &read;
-    let executor_kind = kind;
-    let dispatch_outlet_id = outlet_id_cloned.clone();
-
-    let dispatch = move |input: serde_json::Value| async move {
-        match executor_kind {
-            scp_protocol::context::outlets::OutletKind::Query => {
-                match executor_ref.exec_query(read_ref, input).await {
-                    Ok(value) => Ok(value),
-                    Err(OutletExecutorError::KindMismatch { .. }) => {
-                        // Spec §5.4.2 misdeclaration signal.
-                        if let Some(sink) = misdeclaration_sink {
-                            sink.record(
-                                scp_protocol::context::outlets::OutletVerifiedEvent {
-                                    outlet_id: dispatch_outlet_id.clone(),
-                                    passed: 0,
-                                    failed: 1,
-                                    integrity_ok: false,
-                                    reason: Some(
-                                        scp_protocol::context::outlets::OutletVerifiedReason::QueryMisdeclaration,
-                                    ),
-                                },
-                            );
-                        }
-                        Err(format!(
-                            "{}",
-                            OutletExecutorError::KindMismatch {
-                                expected: scp_protocol::context::outlets::OutletKind::Query,
-                            }
-                        ))
-                    }
-                    Err(OutletExecutorError::QueryViolation { operation }) => {
-                        // Should be impossible — `&ReadOnlyInvocation` has no
-                        // write methods. Surface verbatim if it occurs.
-                        Err(format!("query violation in exec_query: {operation}"))
-                    }
-                    Err(OutletExecutorError::Failed(msg)) => Err(msg),
-                }
-            }
-            scp_protocol::context::outlets::OutletKind::Action => {
-                let mut mutable = MutableInvocation::new(
-                    ReadOnlyInvocation::new(
-                        read_ref.context,
-                        read_ref.role_state,
-                        read_ref.registry,
-                        read_ref.invoker_did,
-                        read_ref.outlet_id,
-                        read_ref.events,
-                        read_ref.epoch,
-                        read_ref.economic_policy,
-                        read_ref.caveat_counters,
-                    ),
-                    scp_protocol::context::outlets::OutletKind::Action,
-                    misdeclaration_sink,
-                );
-                let result = executor_ref.exec_action(&mut mutable, input).await;
-                match result {
-                    Ok(value) => {
-                        pending_ref.extend(mutable.take_pending_mutations());
-                        Ok(value)
-                    }
-                    Err(OutletExecutorError::KindMismatch { .. }) => Err(format!(
-                        "{}",
-                        OutletExecutorError::KindMismatch {
-                            expected: scp_protocol::context::outlets::OutletKind::Action,
-                        }
-                    )),
-                    Err(OutletExecutorError::QueryViolation { operation }) => {
-                        Err(format!("query violation in exec_action: {operation}"))
-                    }
-                    Err(OutletExecutorError::Failed(msg)) => Err(msg),
-                }
-            }
-        }
-    };
-
-    // Delegate to the closure-based pipeline so capability checks, schema
-    // validation, escrow, budget, etc. all run as before. The closure
-    // converts the trait error into the existing `String` error surface.
-    // SCP-OUT-028: forward the handler-panic sink so panics inside
-    // `exec_query` / `exec_action` emit the §5.4.2 attribution event.
-    let result = invoke_outlet_aggregating(
-        context,
-        registry,
-        role_state,
-        outlet_id,
-        input,
-        invoker_did,
-        timeout_ms,
-        dispatch,
-        economy,
-        handler_panic_sink,
-    )
-    .await;
-
-    let (output, event, consequences, payment_receipt) = match result {
-        Ok(tuple) => tuple,
-        Err(InvocationError::ExecutionFailed { message }) => {
-            // Decode the structured error string back to the typed
-            // KindMismatch / QueryViolation taxonomy.
-            if message.starts_with("outlet executor kind mismatch") {
-                return Err(InvocationError::KindMismatch {
-                    outlet_id: outlet_id_cloned,
-                    kind,
-                });
-            }
-            if let Some(operation) = message.strip_prefix("query violation in exec_action: ") {
-                return Err(InvocationError::QueryViolation {
-                    outlet_id: outlet_id_cloned,
-                    operation: query_violation_op_static(operation),
-                });
-            }
-            if let Some(operation) = message.strip_prefix("query violation in exec_query: ") {
-                return Err(InvocationError::QueryViolation {
-                    outlet_id: outlet_id_cloned,
-                    operation: query_violation_op_static(operation),
-                });
-            }
-            return Err(InvocationError::ExecutionFailed { message });
-        }
-        Err(other) => return Err(other),
-    };
-
-    // Static suppression — the `_invoker_did_cloned` binding is only used
-    // when the dispatch closure captures by move; under some compiler
-    // configurations the `move` closure does not actually move it. Drop it
-    // explicitly so the borrow checker keeps the lifetime sane and clippy
-    // does not flag an unused variable.
-    drop(invoker_did_cloned);
-
-    Ok(DispatchedOutletOutcome {
-        output,
-        pending_mutations,
-        event,
-        consequences,
-        payment_receipt,
-    })
-}
-
-/// Coerces a runtime executor-supplied operation string back to one of the
-/// `&'static str` constants used by the deny-list. The `MutableInvocation`
-/// methods supply `&'static str` literals, so the round-trip preserves the
-/// pointer when the original string was one of the known literals; for
-/// unknown strings we fall back to a generic literal so the typed
-/// [`InvocationError::QueryViolation`] still carries a `&'static str`.
-fn query_violation_op_static(op: &str) -> &'static str {
-    match op {
-        "send_message" => "send_message",
-        "assign_role" => "assign_role",
-        "register_outlet" => "register_outlet",
-        "append_event" => "append_event",
-        "submit_governance_proposal" => "submit_governance_proposal",
-        "cast_governance_vote" => "cast_governance_vote",
-        "debit_economic_ledger" => "debit_economic_ledger",
-        "credit_economic_ledger" => "credit_economic_ledger",
-        "increment_caveat_counter" => "increment_caveat_counter",
-        _ => "unknown",
-    }
-}
-
-// ---------------------------------------------------------------------------
 // invoke_outlet — streaming entry point (SCP-OUT-033)
 // ---------------------------------------------------------------------------
 
@@ -3203,8 +2398,7 @@ pub fn invocation_error_to_terminal_payload(err: &InvocationError) -> ChunkPaylo
     use scp_protocol::context::outlets::error_codes::{
         CODE_AUTHORIZATION_DENIED, CODE_ECONOMIC_FAULT, CODE_INPUT_VIOLATION,
         CODE_OUTPUT_VIOLATION, CODE_PROTOCOL_VIOLATION, SLUG_AUTHORIZATION_DENIED,
-        SLUG_ECONOMIC_BUDGET_EXCEEDED, SLUG_INPUT_SCHEMA_VIOLATION, SLUG_OUTPUT_SCHEMA_VIOLATION,
-        SLUG_QUERY_VIOLATION,
+        SLUG_INPUT_SCHEMA_VIOLATION, SLUG_OUTPUT_SCHEMA_VIOLATION, SLUG_QUERY_VIOLATION,
     };
     // The slug is included in the resulting Error chunk's `message`
     // field so the receiver-side SDK can reverse-lookup against the
@@ -3250,22 +2444,6 @@ pub fn invocation_error_to_terminal_payload(err: &InvocationError) -> ChunkPaylo
             } else {
                 (CODE_AUTHORIZATION_DENIED, caveat_slug.as_str())
             }
-        }
-        // Exhaustiveness-only arm. `CrossContextPaidActionUnsupported` is an
-        // OPEN-TIME economic rejection returned as `Err(InvocationError)`
-        // before any stream/receiver exists (§5.4.5 "Cross-context economy"),
-        // so it never legitimately reaches terminal-chunk conversion — the
-        // cross-context bridge propagates it as a `Result::Err`, never as a
-        // terminal chunk. It is an Economic-class rejection (`SCP-OUTLET-6150`)
-        // — explicitly NOT a Transport fault (`SCP-OUTLET-6160`), which is the
-        // mid-stream bridge-failure code. Because this arm is dead for terminal
-        // conversion, it reuses the REGISTERED `SLUG_ECONOMIC_BUDGET_EXCEEDED`
-        // slug (which round-trips `slug_to_class` to the Economic class) rather
-        // than an unregistered bespoke literal — the real rejection detail is
-        // carried by `{err}` in the message. Mapped here solely to keep the
-        // match total.
-        InvocationError::CrossContextPaidActionUnsupported { .. } => {
-            (CODE_ECONOMIC_FAULT, SLUG_ECONOMIC_BUDGET_EXCEEDED)
         }
     };
     ChunkPayload::Error {
@@ -3415,17 +2593,11 @@ impl InvocationError {
             // Economic-class rejections. `BudgetExceeded` carries no ISO-4217
             // currency at this seam, so no `EconomicInsufficient` detail is
             // derivable without fabricating a currency.
-            // `CrossContextPaidActionUnsupported` is an open-time zero-escrow
-            // rejection (§5.4.5) — semantically distinct but shares the same
-            // registered `economic.budget-exceeded` surface (the discriminating
-            // detail rides in the error's Display, not the structured surface).
-            Self::BudgetExceeded { .. } | Self::CrossContextPaidActionUnsupported { .. } => {
-                OutletErrorSurface::from_code(
-                    CODE_ECONOMIC_FAULT,
-                    SLUG_ECONOMIC_BUDGET_EXCEEDED,
-                    None,
-                )
-            }
+            Self::BudgetExceeded { .. } => OutletErrorSurface::from_code(
+                CODE_ECONOMIC_FAULT,
+                SLUG_ECONOMIC_BUDGET_EXCEEDED,
+                None,
+            ),
             Self::OutletQueryCostViolation { .. } => OutletErrorSurface::from_code(
                 CODE_PROTOCOL_VIOLATION,
                 SLUG_QUERY_COST_VIOLATION,
@@ -3489,12 +2661,12 @@ fn executor_error_to_terminal_payload(err: &OutletExecutorError) -> ChunkPayload
 /// The remaining fields are the honest structural facts this layer knows:
 /// - `source_context` — the hosting context id (real).
 /// - `source_type` — `Persistent`: the context is `Active` (verified at open
-///   in [`invoke_outlet`], and `End` is emitted only on successful executor
+///   in `invoke_outlet`, and `End` is emitted only on successful executor
 ///   completion), i.e. "still open and verifiable" per
 ///   [`SourceType::Persistent`](scp_protocol::provenance::SourceType::Persistent).
 /// - `counterparties` — empty (cross-context-safe redacted default). The
 ///   operator-signed terminal `End` chunk is forwarded VERBATIM across the
-///   cross-context streaming bridge (`run_cross_context_bridge` calls
+///   cross-context streaming saga (`run_streaming_saga_seal_task` calls
 ///   `forward_frame` on the signed chunk and never re-signs it) to an A-side
 ///   invoker that is NOT a member of this host context. The streaming path has
 ///   no `apply_counterparty_policy` / narrowing step, so whatever roster this
@@ -3708,8 +2880,8 @@ pub type CaveatPostInputCheck<'a> = Box<
 /// the executor and pumps chunks into the channel.
 ///
 /// This is the streaming counterpart of the unary
-/// [`invoke_outlet_aggregating`] (best-effort *outlet stream* mode per
-/// ADR-061). The two modes are distinct: unary commits `output_hash`,
+/// [`Supervisor::invoke_outlet_with_economy`](crate::context::supervisor::Supervisor::invoke_outlet_with_economy)
+/// path (best-effort *outlet stream* mode per ADR-061). The two modes are distinct: unary commits `output_hash`,
 /// streaming commits `stream_manifest_hash`.
 ///
 /// # Sequence numbering
@@ -3741,9 +2913,8 @@ pub type CaveatPostInputCheck<'a> = Box<
 /// `ChunkPayload::Error` chunk on the receiver — never as a `Result`
 /// error.
 #[allow(clippy::too_many_arguments)]
-// mirrors invoke_outlet_aggregating's parameter set so the streaming/aggregating split is interchangeable for callers that hold the same surrounding state.
-#[allow(clippy::unused_async)] // public streaming entry point: async for API parity with invoke_outlet_aggregating and the manager wrapper; the body only awaits on this branch when `context.state()` is async (it is sync here, so no await is emitted).
-pub async fn invoke_outlet<E>(
+#[allow(clippy::unused_async)] // public streaming entry point: async for API parity with the manager wrapper; the body only awaits on this branch when `context.state()` is async (it is sync here, so no await is emitted).
+pub(crate) async fn invoke_outlet<E>(
     context: &ContextHandle,
     registry: &OutletRegistry,
     role_state: &ContextRoleState,
@@ -3871,7 +3042,7 @@ where
 
 /// Bundle of inputs handed to the spawned streaming task body.
 ///
-/// Splitting these out keeps [`invoke_outlet`] under the workspace's
+/// Splitting these out keeps `invoke_outlet` under the workspace's
 /// `clippy::too_many_lines` ceiling: the synchronous-validation half
 /// stays in the public function and the spawned-task driver lives in
 /// [`run_streaming_executor_task`].
@@ -3920,7 +3091,7 @@ struct StreamingTaskInputs<E: ?Sized> {
 /// payloads to chunks with monotonic sequence, and emits the terminal
 /// `End`/`Error` chunk (SCP-OUT-033).
 ///
-/// Extracted from [`invoke_outlet`] so the public function stays under
+/// Extracted from `invoke_outlet` so the public function stays under
 /// the `clippy::too_many_lines` ceiling. The task runs on the tokio
 /// runtime; when it finishes, the chunk channel closes and the
 /// receiver returned to the caller observes EOS.
@@ -4630,12 +3801,12 @@ fn build_terminal_chunk(inputs: BuildTerminalChunkInputs<'_>) -> ChunkPayload {
 }
 
 // ===========================================================================
-// Cross-context re-encrypting streaming bridge (SCP-OUT-036)
+// Cross-context streaming crossing (SCP-OUT-036, SCP-OUT-046)
 // ===========================================================================
 //
-// The best-effort cross-context *outlet stream* crossing the §6.2 boundary
-// (§6.2.5; NOT the transactional streaming saga, SCP-OUT-046). The
-// shared-member bridge is the human's SDK seam (§6.2.0): the invoker is a
+// A cross-context stream runs only as the streaming saga (spec 05 §5.4.5
+// "Cross-context economy", §6.2.5). The shared-member crossing is the
+// human's SDK seam (§6.2.0): the invoker is a
 // member of BOTH the operating context B and the receiving context A, so the
 // runtime forwards each operator-signed chunk to that invoker IN-PROCESS as
 // PLAINTEXT — a sanctioned disclosure mirroring the same-context
@@ -4648,14 +3819,12 @@ fn build_terminal_chunk(inputs: BuildTerminalChunkInputs<'_>) -> ChunkPayload {
 // equivocation binding survives the crossing.
 
 use ed25519_dalek::VerifyingKey;
-use scp_protocol::context::outlets::OutletKind;
 use scp_protocol::context::outlets::error_codes::{
     CODE_AUTHORIZATION_DENIED, CODE_OUTPUT_VIOLATION, CODE_TRANSPORT_FAULT,
     SLUG_AUTHORIZATION_DENIED, SLUG_OUTPUT_SCHEMA_VIOLATION,
     SLUG_TRANSPORT_CROSS_CONTEXT_BRIDGE_FAILURE,
 };
-use scp_protocol::context::outlets::registration::OutletRegistrationTerms;
-use scp_protocol::context::outlets::stream::{compute_chunk_manifest_root, verify_chunk_signature};
+use scp_protocol::context::outlets::stream::verify_chunk_signature;
 use scp_protocol::trust::caveats::InvocationCaveats;
 
 scp_runtime_types::pub_under_testing! {
@@ -4730,145 +3899,6 @@ impl CrossContextVerificationDescriptor {
     }
 }
 
-/// Test-only reach into [`verify_forwarded_chunk`] for tests outside this crate.
-/// Compiled only under `testing`, so no production or bridge build
-/// reaches it (ADR-070 §4).
-#[cfg(any(test, feature = "testing"))]
-#[must_use]
-pub fn verify_forwarded_chunk_for_test(
-    descriptor: &CrossContextVerificationDescriptor,
-    chunk: &OutletStreamChunk,
-) -> bool {
-    verify_forwarded_chunk(descriptor, chunk)
-}
-
-/// Verifies one forwarded chunk's operator signature against the PINNED descriptor (§5.4.5
-/// "Verification source at the crossing").
-///
-/// Returns `true` iff the chunk is genuinely B's operator's for this stream.
-///
-/// This is the receiver-side crossing analog of §6.2.4's caller-authentication
-/// rule: the channel-pinned identity governs, not envelope-asserted fields.
-#[must_use]
-pub(crate) fn verify_forwarded_chunk(
-    descriptor: &CrossContextVerificationDescriptor,
-    chunk: &OutletStreamChunk,
-) -> bool {
-    // Pin `request_id` from the governed open — never trust the value the
-    // delivered chunk asserts (§5.4.5 "Verification source at the crossing").
-    // A chunk asserting a DIFFERENT `request_id` (even a valid operator
-    // signature for another same-outlet stream) is rejected here, so the
-    // crossing forwards exactly the stream that was opened.
-    if chunk.request_id != descriptor.expected_request_id {
-        return false;
-    }
-    verify_chunk_signature(
-        chunk,
-        &descriptor.operator_pk,
-        &descriptor.operating_context_id,
-        &descriptor.outlet_id,
-        &descriptor.caveats_binding,
-    )
-}
-
-/// Test-only reach into [`cross_context_economy_gate`] for tests outside this crate.
-/// Compiled only under `testing`, so no production or bridge build
-/// reaches it (ADR-070 §4).
-///
-/// # Errors
-///
-/// Every error [`cross_context_economy_gate`] returns.
-#[cfg(any(test, feature = "testing"))]
-pub fn cross_context_economy_gate_for_test(
-    registration: &OutletRegistrationTerms,
-    cost_per_chunk: scp_protocol::economy::types::Amount,
-) -> Result<(), InvocationError> {
-    cross_context_economy_gate(registration, cost_per_chunk)
-}
-
-/// §5.4.5 "Cross-context economy (best-effort is zero-escrow)" gate.
-///
-/// The best-effort cross-context bridge serves Query outlets and zero-cost
-/// (`cost == None || cost.amount == 0`) Action outlets, propagating the
-/// invoker's credit grants end-to-end as backpressure (credit is flow-control,
-/// not payment) and performing NO caller-side escrow settlement — which
-/// ADR-061 makes saga-unique. A best-effort open of a PAID Action outlet
-/// (`cost.amount > 0`) is therefore rejected; a metered paid cross-context
-/// stream MUST use the streaming saga (SCP-OUT-046).
-///
-/// The predicate is the spec's economic predicate (`cost.amount > 0`); a
-/// `Query` outlet cannot carry a positive `cost` by registration validation
-/// (§5.4.2 query-cost floor), so this is equivalent to "paid Action" while
-/// remaining faithful to the spec's cost-only formulation.
-///
-/// # Split-source hardening (gate the value actually BILLED)
-///
-/// The zero-escrow invariant must hold on the field that DRIVES billing, not
-/// only on the registration's declared `cost`. The B-side reserve /
-/// pump bill `cost_per_chunk` (the §19.5 per-billable-chunk pricing unit),
-/// which is a SEPARATE caller-supplied field from `registration.cost`. If the
-/// gate inspected only `registration.cost` and a caller presented
-/// `registration.cost.amount == 0` together with `cost_per_chunk > 0`, the
-/// open would pass the "zero-escrow" gate while the pump billed every chunk —
-/// a paid stream smuggled through the best-effort (settlement-free) path. So
-/// this gate rejects when EITHER the registered cost OR the billed
-/// `cost_per_chunk` is positive, and (since both must be zero to proceed) the
-/// two can no longer diverge: the value gated is exactly the value billed. The
-/// authoritative per-billable-chunk unit for a registered outlet is
-/// `registration.cost.amount` (§19.5); a `cost_per_chunk` that disagrees with a
-/// zero registered cost is a caller inflating its own bill and is refused.
-///
-/// # Errors
-///
-/// Returns [`InvocationError::CrossContextPaidActionUnsupported`] when the
-/// registered cost OR the billed `cost_per_chunk` is positive; `Ok(())`
-/// otherwise (both zero — the only shape the zero-escrow bridge serves).
-pub(crate) fn cross_context_economy_gate(
-    registration: &OutletRegistrationTerms,
-    cost_per_chunk: scp_protocol::economy::types::Amount,
-) -> Result<(), InvocationError> {
-    let registered_paid = registration
-        .cost
-        .as_ref()
-        .is_some_and(|cost| cost.amount.value() > 0);
-    // Gate on the value that actually drives billing, not only the declared
-    // registration cost — a zero registered cost with a positive
-    // `cost_per_chunk` would otherwise pass the gate while the pump bills.
-    let billed_paid = cost_per_chunk.value() > 0;
-    if registered_paid || billed_paid {
-        return Err(InvocationError::CrossContextPaidActionUnsupported {
-            outlet_id: registration.outlet_id.clone(),
-        });
-    }
-    // Reaching here means `registration.cost.amount == 0` AND
-    // `cost_per_chunk == 0`: the gated value and the billed value are both zero,
-    // so they cannot diverge (the split-source bypass is closed).
-    //
-    // A positive cost implies `OutletKind::Action` by the §5.4.2 registration
-    // floor; assert the invariant so a future registration path that broke it
-    // would surface here rather than silently admitting a paid Query.
-    debug_assert!(
-        registration
-            .cost
-            .as_ref()
-            .is_none_or(|c| c.amount.value() == 0)
-            || registration.kind == OutletKind::Action,
-        "a positive outlet cost must belong to an Action outlet (§5.4.2 query-cost floor)"
-    );
-    Ok(())
-}
-
-scp_runtime_types::pub_under_testing! {
-    /// Test/fault seam for the §5.4.5 mid-stream bridge-failure path (SCP-OUT-036 AC8).
-    ///
-    /// Production passes `None`; a probe returning `Some(detail)` for a chunk forces the bridge to emit
-    /// the transport-fault terminal in that chunk's place, modelling an internal decrypt / re-encrypt /
-    /// forward / validation infrastructure failure that the best-effort bridge cannot recover.
-    ///
-    /// Core-internal; `pub` under `testing` for the runtime crates' tests (ADR-070 §5).
-    pub(crate) type BridgeFaultProbe = Box<dyn Fn(&OutletStreamChunk) -> Option<String> + Send>;
-}
-
 /// Forward a single chunk to A's outer channel, mirroring the same-context
 /// `invoke_outlet` handoff: the bridge never re-signs and introduces NO new
 /// send-sequence at this plaintext hand-off (§5.4.5). A's per-sender MLS
@@ -4906,8 +3936,7 @@ async fn forward_frame(
 ///
 /// This helper does NOT own retention: it folds the synthesized terminal into
 /// the `terminal` summary and RETURNS the chunk so the caller decides whether to
-/// retain it. The best-effort bridge ([`run_cross_context_bridge`]) pushes the
-/// returned chunk into its own §6.2.5 write-through replay snapshot; the O(log n)
+/// retain it. The O(log n)
 /// streaming-saga seal task retains only the sealed frontier + the last sequence
 /// (SCP-OUT-046 AC4 / ADR-061 no-buffering) and drops the returned chunk after
 /// reading `.sequence`.
@@ -4939,507 +3968,6 @@ async fn forward_bridge_terminal(
     Some(chunk)
 }
 
-/// Records the receiving context A's own `OutletInvoked` event at stream close
-/// (SCP-OUT-036 AC7; §5.4.5).
-///
-/// A re-derives the manifest root + billable count over its INDEPENDENTLY
-/// reassembled chunk sequence and records through the verified-append boundary
-/// [`ContextEventLogProvider::append_outlet_invoked_verified`](crate::context::builder::ContextEventLogProvider::append_outlet_invoked_verified),
-/// which WIRE-REJECTS any `chunks_billed` / manifest-root mismatch at
-/// log-insert time as `EventLogError::ChunksBilledMismatch` (§5.4.5:566
-/// "refused at log-insert time, not accepted-and-flagged"). On the happy path
-/// A's derived aggregates match those the operator's B-side pump committed —
-/// A recomputes over exactly the chunks B produced and signed — so the append
-/// succeeds and both logs carry the SAME 32-byte `stream_manifest_hash`
-/// (best-effort, non-atomic dual recording; the atomic guarantee is the
-/// streaming saga's, SCP-OUT-046).
-#[allow(clippy::too_many_arguments)]
-async fn record_cross_context_a_event(
-    a_event_log: &std::sync::Arc<dyn crate::context::builder::ContextEventLogProvider>,
-    receiving_context_id: &str,
-    invoker_did: &DID,
-    request_id: RequestId,
-    outlet_id: &OutletId,
-    input_hash: String,
-    execution_time_ms: u64,
-    terminal: &StreamTerminalSummary,
-    reassembled: &[OutletStreamChunk],
-    timestamp_secs: u64,
-) {
-    let manifest = match compute_chunk_manifest_root(reassembled) {
-        Ok(root) => root,
-        Err(err) => {
-            tracing::error!(
-                %err,
-                context_id = %receiving_context_id,
-                "cross-context bridge: A-side manifest-root computation failed — \
-                 skipping A's OutletInvoked recording"
-            );
-            return;
-        }
-    };
-    let stream_chunk_count = u32::try_from(reassembled.len()).unwrap_or(u32::MAX);
-    // The best-effort bridge processes no cross-context `OutletCancel`, so the
-    // §5.4.5 billing ceiling is `u64::MAX` and `chunks_billed` reduces to the
-    // count of `Data` leaves — identical to the frontier-derived value B's pump
-    // committed, so the verified append passes on the happy path.
-    let chunks_billed = scp_runtime_types::context::outlets::stream::compute_chunks_billed_ref(
-        reassembled,
-        u64::MAX,
-    );
-    let event = build_streaming_outlet_event(
-        request_id,
-        outlet_id,
-        invoker_did,
-        input_hash,
-        execution_time_ms,
-        stream_chunk_count,
-        chunks_billed,
-        manifest,
-        terminal,
-        // The bridge maintains a single retained sequence (no separate running
-        // tally to diverge from), and processes no cancel-ack.
-        None,
-        None,
-    );
-    if let Err(err) = a_event_log
-        .append_outlet_invoked_verified(
-            crate::context::builder::AppendMode::AfterSideEffect,
-            &crate::context::state::context_id_to_bytes(receiving_context_id),
-            &event,
-            reassembled,
-            invoker_did.as_ref(),
-            timestamp_secs,
-        )
-        .await
-    {
-        // §5.4.5:566 wire-rejection (`ChunksBilledMismatch`) or a persistence
-        // fault. The best-effort bridge does not fail the already-drained
-        // stream on a receiver-side recording fault — it surfaces the refusal
-        // to the audit log (the atomic all-or-nothing dual-log guarantee is the
-        // streaming saga's, SCP-OUT-046).
-        tracing::error!(
-            %err,
-            context_id = %receiving_context_id,
-            "cross-context bridge: A-side OutletInvoked recording refused at the \
-             verified-append boundary (§5.4.5:566)"
-        );
-    }
-}
-
-/// Test-only reach into [`build_onward_a_leg_open`] for tests outside this crate.
-/// Compiled only under `testing`, so no production or bridge build
-/// reaches it (ADR-070 §4).
-#[cfg(any(test, feature = "testing"))]
-#[must_use]
-pub fn build_onward_a_leg_open_for_test(
-    incoming_open: &scp_protocol::context::outlets::stream::OutletStreamOpen,
-) -> scp_protocol::context::outlets::stream::OutletStreamOpen {
-    build_onward_a_leg_open(incoming_open)
-}
-
-/// Constructs the onward A-leg [`OutletStreamOpen`] the shared-member SDK seam
-/// uses to frame delivery of the re-encrypted stream to the RECEIVING context
-/// A's OTHER members (§5.4.5; §6.2.0).
-///
-/// The A-leg open INHERITS `chain_depth` **verbatim** from the incoming B-side
-/// open — the best-effort forwarder never increments or recomputes it
-/// (cross-context depth-budget enforcement is the consent gate's job, not this
-/// forwarder's), and `chain_depth` is a field of the *open*, NEVER of an
-/// [`OutletStreamChunk`] (chunks carry / recompute / check nothing about it, so
-/// no forwarded chunk can mutate it). Every other open field is carried through
-/// unchanged so the A-leg stream is framed identically to the incoming
-/// crossing.
-///
-/// [`OutletStreamOpen`]: scp_protocol::context::outlets::stream::OutletStreamOpen
-#[must_use]
-pub(crate) fn build_onward_a_leg_open(
-    incoming_open: &scp_protocol::context::outlets::stream::OutletStreamOpen,
-) -> scp_protocol::context::outlets::stream::OutletStreamOpen {
-    // Identity-carry: the load-bearing invariant is that `chain_depth` is
-    // inherited unchanged (no `+1`) onto the onward A-leg open. Cloning the
-    // whole open makes that inheritance explicit and total.
-    incoming_open.clone()
-}
-
-scp_runtime_types::pub_under_testing! {
-    /// Absolute ceiling on the number of chunks the cross-context bridge RETAINS in
-    /// its §6.2.5 write-through replay snapshot (`reassembled`) for a single stream.
-    ///
-    /// The snapshot must hold the full chunk sequence to re-derive A's manifest root
-    /// at close, so it grows with stream length. For a zero-cost / Query best-effort
-    /// stream (`cost_per_chunk == 0` ⇒ `max_billable == None`) there is NO economic
-    /// bound on the chunk count, and `Progress` chunks are NEVER billed — so a
-    /// hostile or buggy operating context B could otherwise flood the bridge task
-    /// with unbilled chunks and drive A's process to OOM (the outer `mpsc(1)`
-    /// bounds only the in-flight forward, not the retained snapshot). This absolute
-    /// ceiling bounds the retained snapshot regardless of chunk type; on breach the
-    /// bridge forwards a transport-fault terminal (`SCP-OUTLET-6160`) and stops.
-    ///
-    /// The value (`1 << 20` = 1,048,576) is chosen to sit far above any legitimate
-    /// best-effort stream while bounding the per-stream retained memory to a finite
-    /// envelope. It is a SAFE default the review did not pin numerically; a paid,
-    /// unbounded-length metered stream is the streaming saga's domain (SCP-OUT-046),
-    /// not this best-effort bridge.
-    ///
-    /// Core-internal; `pub` under `testing` for the runtime crates' tests (ADR-070 §5).
-    pub(crate) const MAX_CROSS_CONTEXT_STREAM_CHUNKS: usize = 1 << 20;
-}
-
-/// Test-only reach into [`run_cross_context_bridge`], one named field per argument.
-///
-/// For tests outside this crate. Compiled only under `testing`, so no
-/// production or bridge build reaches it (ADR-070 §4).
-#[cfg(any(test, feature = "testing"))]
-pub struct CrossContextBridgeForTest {
-    /// See [`run_cross_context_bridge`].
-    pub inner_rx: mpsc::Receiver<OutletStreamChunk>,
-    /// See [`run_cross_context_bridge`].
-    pub outer_tx: mpsc::Sender<OutletStreamChunk>,
-    /// See [`run_cross_context_bridge`].
-    pub descriptor: CrossContextVerificationDescriptor,
-    /// See [`run_cross_context_bridge`].
-    pub output_schema: serde_json::Value,
-    /// See [`run_cross_context_bridge`].
-    pub aggregate_schema: Option<serde_json::Value>,
-    /// See [`run_cross_context_bridge`].
-    pub a_event_log: std::sync::Arc<dyn crate::context::builder::ContextEventLogProvider>,
-    /// See [`run_cross_context_bridge`].
-    pub receiving_context_id: String,
-    /// See [`run_cross_context_bridge`].
-    pub invoker_did: DID,
-    /// See [`run_cross_context_bridge`].
-    pub request_id: RequestId,
-    /// See [`run_cross_context_bridge`].
-    pub outlet_id: OutletId,
-    /// See [`run_cross_context_bridge`].
-    pub input_hash: String,
-    /// See [`run_cross_context_bridge`].
-    pub governing_chain_depth: u8,
-    /// See [`run_cross_context_bridge`].
-    pub timestamp_secs: u64,
-    /// See [`run_cross_context_bridge`].
-    pub max_retained_chunks: usize,
-    /// See [`run_cross_context_bridge`].
-    pub fault_probe: Option<BridgeFaultProbe>,
-}
-
-#[cfg(any(test, feature = "testing"))]
-impl CrossContextBridgeForTest {
-    /// Calls [`run_cross_context_bridge`] with these arguments.
-    pub async fn run(self) {
-        run_cross_context_bridge(
-            self.inner_rx,
-            self.outer_tx,
-            self.descriptor,
-            self.output_schema,
-            self.aggregate_schema,
-            self.a_event_log,
-            self.receiving_context_id,
-            self.invoker_did,
-            self.request_id,
-            self.outlet_id,
-            self.input_hash,
-            self.governing_chain_depth,
-            self.timestamp_secs,
-            self.max_retained_chunks,
-            self.fault_probe,
-        )
-        .await;
-    }
-}
-
-/// The off-mailbox bridge task body (SCP-OUT-036).
-///
-/// Consumes B's plaintext operator-signed chunks (`inner_rx`), verifies each
-/// against the PINNED descriptor, validates Data/End against the outlet's
-/// schemas, forwards each chunk UNMODIFIED (signature preserved) to A's invoker
-/// over a bounded outer channel, and at close records A's own `OutletInvoked`
-/// event over the independently reassembled sequence.
-///
-/// No bridge-level buffering: each chunk is forwarded as produced, subject to
-/// the outer channel's backpressure (bounded to 1 so chunk N is delivered
-/// before chunk N+1 is pulled from the source). The retained `reassembled`
-/// vector is the §6.2.5 write-through replay snapshot used to re-derive A's
-/// manifest — it is populated only AFTER each successful forward and never
-/// gates delivery.
-///
-/// `governing_chain_depth` is the A-leg open's inherited `chain_depth` (§5.4.5
-/// "`chain_depth` … governs the whole stream"); it is carried here for the
-/// bridge's diagnostics — it is a property of the open, never of a chunk.
-///
-/// `max_retained_chunks` bounds the retained `reassembled` snapshot (see
-/// [`MAX_CROSS_CONTEXT_STREAM_CHUNKS`]) — production passes that const; the tests
-/// pass a small value to exercise the cap.
-///
-/// # Terminal guarantee (§5.4.5)
-///
-/// A's stream ALWAYS closes on a terminal chunk. Beyond the operator's own
-/// terminal (`End` / `Error { terminal }`) and the three synthesized fault
-/// terminals (sig reject, bridge fault, schema violation), the loop guards two
-/// more paths that would otherwise truncate A after a non-terminal `Data`:
-/// - the operating context B drops its sender WITHOUT a terminal chunk (e.g. an
-///   operator-signer failure at the terminal chunk collapses the pump's
-///   producer to `None`) — synthesized as a `SCP-OUTLET-6160` transport fault;
-/// - the retained snapshot reaches `max_retained_chunks` (an unbilled-chunk
-///   flood `DoS`) — also a `SCP-OUTLET-6160` transport fault.
-///
-/// The post-loop synthesis fires only when NO terminal was delivered AND the
-/// outer channel is still open (A is still consuming), so A never receives two
-/// terminals and never sees a synthesized terminal on a channel it abandoned.
-#[allow(clippy::too_many_arguments)]
-// One cohesive forward-loop over shared `reassembled` / `terminal` /
-// `execution_time_ms` / `delivered_terminal` / `outer_open` state with several
-// break-and-record exits (chunk-cap, sig reject, bridge fault, schema violation,
-// operator terminal, consumer-gone) plus a post-loop terminal-guarantee
-// synthesis; splitting it would thread that mutable state and the break signal
-// through a helper, obscuring the §5.4.5 ordering.
-#[allow(clippy::too_many_lines)]
-pub(crate) async fn run_cross_context_bridge(
-    mut inner_rx: mpsc::Receiver<OutletStreamChunk>,
-    outer_tx: mpsc::Sender<OutletStreamChunk>,
-    descriptor: CrossContextVerificationDescriptor,
-    output_schema: serde_json::Value,
-    aggregate_schema: Option<serde_json::Value>,
-    a_event_log: std::sync::Arc<dyn crate::context::builder::ContextEventLogProvider>,
-    receiving_context_id: String,
-    invoker_did: DID,
-    request_id: RequestId,
-    outlet_id: OutletId,
-    input_hash: String,
-    governing_chain_depth: u8,
-    timestamp_secs: u64,
-    max_retained_chunks: usize,
-    fault_probe: Option<BridgeFaultProbe>,
-) {
-    tracing::debug!(
-        chain_depth = governing_chain_depth,
-        request_id = %hex::encode(request_id),
-        context_id = %receiving_context_id,
-        "cross-context bridge: forwarding B→A under the governing chain_depth (§5.4.5)"
-    );
-    let mut reassembled: Vec<OutletStreamChunk> = Vec::new();
-    let mut terminal = StreamTerminalSummary::default();
-    // (SCP-OUT-045) No runtime-side reassembly gap-detector here. `inner_rx` is fed
-    // by the dispatch pump (`dispatch.rs`), which RENUMBERS every emitted chunk to
-    // its own contiguous cursor (`next_seq`, advanced only on emit) and RE-SIGNS it
-    // under that sequence (`try_build_signed_chunk`) before handing it to this
-    // bridge over an in-process backpressured mpsc. So `chunk.sequence` arrives
-    // contiguous BY CONSTRUCTION — a runtime detector here could never observe a
-    // gap. Gap-detection over the LOSSY leg (the A-context MLS re-seal to A's other
-    // members) is the receive-side SDK-drain's job (the invoker `InvocationHandle`
-    // drain / `ReceiverSequenceTracker`, SCP-OUT-037), keyed on `chunk.sequence`
-    // (§5.4.5:515 — the §5.4.5 MUST-bound receiver locus).
-    let mut execution_time_ms: u64 = 0;
-    // Terminal-guarantee bookkeeping: `delivered_terminal` becomes true once a
-    // terminal chunk (operator-authored or synthesized) is DELIVERED to A;
-    // `outer_open` becomes false once A stops consuming. The post-loop synthesis
-    // fires iff `!delivered_terminal && outer_open`.
-    let mut delivered_terminal = false;
-    let mut outer_open = true;
-
-    while let Some(chunk) = inner_rx.recv().await {
-        // (FIX 4) Bound the retained write-through snapshot: a hostile B flooding
-        // unbilled `Progress` chunks cannot grow `reassembled` past the cap and
-        // OOM the bridge task. On breach, forward a §5.4.5 transport-fault
-        // terminal and stop rather than retaining another chunk.
-        if reassembled.len() >= max_retained_chunks {
-            let payload = ChunkPayload::Error {
-                code: CODE_TRANSPORT_FAULT.to_owned(),
-                message: format!(
-                    "{SLUG_TRANSPORT_CROSS_CONTEXT_BRIDGE_FAILURE}: cross-context stream exceeded \
-                     the retained-chunk ceiling ({max_retained_chunks}) — terminating (§5.4.5)"
-                ),
-                terminal: true,
-            };
-            let next_seq = reassembled
-                .last()
-                .map_or(chunk.sequence, |c| c.sequence.saturating_add(1));
-            let forwarded =
-                forward_bridge_terminal(&outer_tx, &mut terminal, request_id, next_seq, payload)
-                    .await;
-            delivered_terminal = forwarded.is_some();
-            if let Some(sent) = forwarded {
-                reassembled.push(sent);
-            }
-            outer_open = delivered_terminal;
-            break;
-        }
-
-        // (AC11) Verify the operator signature against the PINNED descriptor —
-        // NEVER against bridge-supplied values (§5.4.5 "Verification source at
-        // the crossing"). A mismatch (bad signature OR a chunk asserting a
-        // `request_id` other than the pinned one) is a §5.4.5
-        // chunk-signature-verification failure: emit an Authorization-class
-        // terminal and stop.
-        if !verify_forwarded_chunk(&descriptor, &chunk) {
-            let payload = ChunkPayload::Error {
-                code: CODE_AUTHORIZATION_DENIED.to_owned(),
-                message: format!(
-                    "{SLUG_AUTHORIZATION_DENIED}: operator chunk signature failed verification \
-                     against the pinned outlet-interface descriptor (§5.4.5)"
-                ),
-                terminal: true,
-            };
-            let forwarded = forward_bridge_terminal(
-                &outer_tx,
-                &mut terminal,
-                request_id,
-                chunk.sequence,
-                payload,
-            )
-            .await;
-            delivered_terminal = forwarded.is_some();
-            if let Some(sent) = forwarded {
-                reassembled.push(sent);
-            }
-            outer_open = delivered_terminal;
-            break;
-        }
-
-        // (AC8) Injected / internal bridge fault (decrypt / re-encrypt /
-        // forward / validation infrastructure failure) → §5.4.5 transport-fault
-        // terminal (`SCP-OUTLET-6160`, `transport.cross-context-bridge-failure`).
-        if let Some(detail) = fault_probe.as_ref().and_then(|probe| probe(&chunk)) {
-            let payload = ChunkPayload::Error {
-                code: CODE_TRANSPORT_FAULT.to_owned(),
-                message: format!("{SLUG_TRANSPORT_CROSS_CONTEXT_BRIDGE_FAILURE}: {detail}"),
-                terminal: true,
-            };
-            let forwarded = forward_bridge_terminal(
-                &outer_tx,
-                &mut terminal,
-                request_id,
-                chunk.sequence,
-                payload,
-            )
-            .await;
-            delivered_terminal = forwarded.is_some();
-            if let Some(sent) = forwarded {
-                reassembled.push(sent);
-            }
-            outer_open = delivered_terminal;
-            break;
-        }
-
-        // Schema validation: `Data.value` against `output_schema`;
-        // `End.aggregate` against `aggregate_schema` when the outlet registered
-        // one, ELSE against `output_schema` (§5.4.5 ChunkPayload). `Progress`
-        // and `Error` pass through unvalidated.
-        let schema_violation: Option<String> = match &chunk.payload {
-            ChunkPayload::Data { value } => {
-                validate_value_against_schema(value, &output_schema).err()
-            }
-            ChunkPayload::End { aggregate, .. } => {
-                let effective_schema = aggregate_schema.as_ref().unwrap_or(&output_schema);
-                validate_value_against_schema(aggregate, effective_schema).err()
-            }
-            ChunkPayload::Progress { .. } | ChunkPayload::Error { .. } => None,
-        };
-        if let Some(message) = schema_violation {
-            // (AC5 / AC9) Data or End schema violation → terminal Output
-            // violation (`SCP-OUTLET-6140`). Forward the terminal in the
-            // offending chunk's place, then stop (ordering preserved: the valid
-            // prefix was already forwarded; the invalid chunk is replaced).
-            let payload = ChunkPayload::Error {
-                code: CODE_OUTPUT_VIOLATION.to_owned(),
-                message: format!("{SLUG_OUTPUT_SCHEMA_VIOLATION}: {message}"),
-                terminal: true,
-            };
-            let forwarded = forward_bridge_terminal(
-                &outer_tx,
-                &mut terminal,
-                request_id,
-                chunk.sequence,
-                payload,
-            )
-            .await;
-            delivered_terminal = forwarded.is_some();
-            if let Some(sent) = forwarded {
-                reassembled.push(sent);
-            }
-            outer_open = delivered_terminal;
-            break;
-        }
-
-        // Capture End's summed wall-clock elapsed for A's event.
-        if let ChunkPayload::End {
-            execution_time_ms: end_elapsed,
-            ..
-        } = &chunk.payload
-        {
-            execution_time_ms = *end_elapsed;
-        }
-
-        let is_terminal = chunk.payload.is_terminal();
-
-        // (SCP-OUT-045) No reassembly gap-check here: the dispatch pump feeding
-        // `inner_rx` renumbers+re-signs to a contiguous `chunk.sequence` (see the
-        // `reassembled` declaration above), so a runtime detector could never
-        // observe a gap. Gap-detection over the lossy A-leg is the receive-side
-        // SDK-drain's (`ReceiverSequenceTracker`, SCP-OUT-037; §5.4.5:515).
-
-        // (AC3) Forward as produced — no buffering. The operator signature is
-        // preserved verbatim (never re-signed); the bridge introduces no new
-        // send-sequence at this plaintext hand-off (§5.4.5). Push to the
-        // write-through replay snapshot only AFTER a successful forward (§6.2.5)
-        // — never before, so the retained vector can never gate delivery, and
-        // the manifest commits over the bare `OutletStreamChunk`.
-        if !forward_frame(&outer_tx, &chunk).await {
-            // A's invoker stopped consuming — stop forwarding and record what
-            // was already delivered.
-            outer_open = false;
-            break;
-        }
-        terminal.observe(&chunk.payload);
-        reassembled.push(chunk);
-        if is_terminal {
-            delivered_terminal = true;
-            break;
-        }
-    }
-
-    // (FIX 3) Terminal guarantee: if the loop ended WITHOUT delivering any
-    // terminal — B's pump dropped its sender without emitting one (e.g. an
-    // operator-signer failure collapsed `try_build_signed_chunk` to `None` at
-    // the terminal chunk) — and A is still consuming, synthesize a
-    // transport-fault terminal so A never truncates after a non-terminal `Data`
-    // while recording a default `Error` terminal.
-    if !delivered_terminal && outer_open {
-        let payload = ChunkPayload::Error {
-            code: CODE_TRANSPORT_FAULT.to_owned(),
-            message: format!(
-                "{SLUG_TRANSPORT_CROSS_CONTEXT_BRIDGE_FAILURE}: operating context closed the \
-                 stream without a terminal chunk (§5.4.5)"
-            ),
-            terminal: true,
-        };
-        let next_seq = reassembled
-            .last()
-            .map_or(0, |c| c.sequence.saturating_add(1));
-        if let Some(chunk) =
-            forward_bridge_terminal(&outer_tx, &mut terminal, request_id, next_seq, payload).await
-        {
-            reassembled.push(chunk);
-        }
-    }
-
-    // (AC7) A-side recording through the verified-append boundary.
-    record_cross_context_a_event(
-        &a_event_log,
-        &receiving_context_id,
-        &invoker_did,
-        request_id,
-        &outlet_id,
-        input_hash,
-        execution_time_ms,
-        &terminal,
-        &reassembled,
-        timestamp_secs,
-    )
-    .await;
-}
-
 /// Test-only reach into [`run_streaming_saga_seal_task`], one named field per argument.
 ///
 /// For tests outside this crate. Compiled only under `testing`, so no
@@ -5468,6 +3996,8 @@ pub struct StreamingSagaSealTaskForTest {
     pub aggregate_schema: Option<serde_json::Value>,
     /// See [`run_streaming_saga_seal_task`].
     pub a_event_log: std::sync::Arc<dyn crate::context::builder::ContextEventLogProvider>,
+    /// See [`run_streaming_saga_seal_task`].
+    pub layers: StreamResponseLayers,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -5486,17 +4016,35 @@ impl StreamingSagaSealTaskForTest {
             self.output_schema,
             self.aggregate_schema,
             self.a_event_log,
+            self.layers,
         )
         .await;
     }
 }
 
+/// The terminal code the streaming seal task gives a data chunk that would
+/// take the stream past `max_response_bytes` (spec 06 §6.2.0.1).
+pub const STREAM_CODE_RESPONSE_TOO_LARGE: &str = "SCP-SAGA-13071";
+/// The terminal code the streaming seal task gives a chunk whose signature does
+/// not verify while the caller's `require_provenance` is set (spec 06 §6.2.0.1).
+pub const STREAM_CODE_PROVENANCE_MISSING: &str = "SCP-SAGA-13072";
+
+/// The response layers the streaming seal task applies to the chunks it
+/// forwards (spec 06 §6.2.0.1, the streaming paragraph).
+#[derive(Debug, Clone)]
+pub struct StreamResponseLayers {
+    /// The target interface's `InboundPolicy` at Prepare-B, whose
+    /// `max_response_bytes` bounds the stream's data chunks.
+    pub inbound_policy: Option<scp_protocol::context::outlets::interface::InboundPolicy>,
+    /// The caller's `OutboundPolicy.require_provenance`, from Prepare-A.
+    pub require_provenance: bool,
+}
+
 /// The transactional streaming-saga seal task (SCP-OUT-046 #134; the ADR-061 seal phase).
 ///
-/// The off-mailbox sibling of [`run_cross_context_bridge`]: it owns B's operator-signed chunk
-/// receiver + the caller's outer channel, runs the SAME §5.4.5 crossing gates (verify against the
-/// pinned descriptor → schema-validate → forward), but instead of the best-effort A-side manifest
-/// reassembly it drives the SAGA seal:
+/// It owns B's operator-signed chunk receiver + the caller's outer channel, runs the §5.4.5
+/// crossing gates (verify against the pinned descriptor → schema-validate → forward), and drives
+/// the SAGA seal:
 ///
 /// - After each successfully-forwarded operator chunk it sends
 ///   [`SagaPhaseMessage::StreamCaptureAppend`](crate::context::actor::commands::SagaPhaseMessage::StreamCaptureAppend) to the target (B) actor, folding
@@ -5547,9 +4095,13 @@ pub(crate) async fn run_streaming_saga_seal_task(
     // seal-close, completing the atomic dual-log (B's `OutletInvoked` is
     // recorded by the seal handler).
     a_event_log: std::sync::Arc<dyn crate::context::builder::ContextEventLogProvider>,
+    layers: StreamResponseLayers,
 ) {
     use crate::context::actor::ContextCommand;
     use crate::context::actor::commands::SagaPhaseMessage;
+    use scp_protocol::context::outlets::guard::{
+        ResponseGuardInput, ResponseProvenance, evaluate_response_layers,
+    };
 
     tracing::debug!(
         saga_id = %saga_id.0,
@@ -5573,19 +4125,49 @@ pub(crate) async fn run_streaming_saga_seal_task(
     // prefix (a well-defined truncated close; the journal stays `Committing` so
     // crash recovery reconciles). Set only on the actor-mailbox error paths.
     let mut capture_broke = false;
+    // The canonical bytes of the data-chunk payloads forwarded so far, which
+    // `max_response_bytes` bounds (spec 06 §6.2.0.1, the streaming paragraph).
+    let mut delivered_jcs_len: usize = 0;
 
     while let Some(chunk) = inner_rx.recv().await {
         // Verify the operator signature against the PINNED descriptor (§5.4.5
         // "Verification source at the crossing") — never against chunk-asserted
-        // values. A mismatch is an Authorization-class terminal.
-        if !verify_forwarded_chunk(&descriptor, &chunk) {
-            let payload = ChunkPayload::Error {
-                code: CODE_AUTHORIZATION_DENIED.to_owned(),
-                message: format!(
-                    "{SLUG_AUTHORIZATION_DENIED}: operator chunk signature failed verification \
-                     against the pinned outlet-interface descriptor (§5.4.5)"
-                ),
-                terminal: true,
+        // values. A mismatch always ends the stream: with `SCP-SAGA-13072` when
+        // the caller's `require_provenance` is set (the response layer refuses
+        // it), else as an Authorization-class terminal.
+        let provenance = ResponseProvenance::of_stream_chunk(
+            &chunk,
+            &descriptor.operator_pk,
+            &descriptor.operating_context_id,
+            &descriptor.outlet_id,
+            &descriptor.caveats_binding,
+            &descriptor.expected_request_id,
+        );
+        if !provenance.is_attached() {
+            // The bytes forwarded so far were admitted, so only the provenance
+            // layer can refuse here.
+            let payload = match evaluate_response_layers(&ResponseGuardInput {
+                output_jcs_len: delivered_jcs_len,
+                inbound: None,
+                require_provenance: layers.require_provenance,
+                provenance,
+            }) {
+                Err(denial) => ChunkPayload::Error {
+                    code: STREAM_CODE_PROVENANCE_MISSING.to_owned(),
+                    message: format!(
+                        "{STREAM_CODE_PROVENANCE_MISSING}: {denial}: operator chunk signature \
+                         failed verification against the pinned outlet-interface descriptor"
+                    ),
+                    terminal: true,
+                },
+                Ok(()) => ChunkPayload::Error {
+                    code: CODE_AUTHORIZATION_DENIED.to_owned(),
+                    message: format!(
+                        "{SLUG_AUTHORIZATION_DENIED}: operator chunk signature failed \
+                         verification against the pinned outlet-interface descriptor (§5.4.5)"
+                    ),
+                    terminal: true,
+                },
             };
             let forwarded = forward_bridge_terminal(
                 &outer_tx,
@@ -5618,6 +4200,68 @@ pub(crate) async fn run_streaming_saga_seal_task(
             }
             ChunkPayload::Progress { .. } | ChunkPayload::Error { .. } => None,
         };
+        // `max_response_bytes` over the whole payload of every chunk forwarded
+        // to the caller (spec 06 §6.2.0.1), an end chunk's provenance and an
+        // error chunk's code included. The first chunk that would take the
+        // canonical bytes forwarded past the target's limit is refused in its place with
+        // `SCP-SAGA-13071`, so the seal settles only the chunks before it. A
+        // payload with no canonical encoding is refused the same way, never
+        // measured as zero. The refusal tells the caller the limit; the
+        // refused length goes to the target's log.
+        let size_violation = layers.inbound_policy.as_ref().and_then(|inbound| {
+            match scp_protocol::context::outlets::guard::forwarded_chunk_jcs_len(&chunk.payload) {
+                Ok(len) => {
+                    let total = delivered_jcs_len.saturating_add(len);
+                    match evaluate_response_layers(&ResponseGuardInput {
+                        output_jcs_len: total,
+                        inbound: Some(inbound),
+                        require_provenance: layers.require_provenance,
+                        provenance,
+                    }) {
+                        Ok(()) => {
+                            delivered_jcs_len = total;
+                            None
+                        }
+                        Err(denial) => {
+                            tracing::info!(
+                                saga_id = %saga_id.0,
+                                response_jcs_len = total,
+                                max_response_bytes = inbound.max_response_bytes,
+                                %denial,
+                                "streaming saga: a forwarded chunk exceeds max_response_bytes"
+                            );
+                            Some(format!(
+                                "the stream's forwarded payloads exceed max_response_bytes {}",
+                                inbound.max_response_bytes
+                            ))
+                        }
+                    }
+                }
+                Err(e) => Some(format!("a chunk payload has no canonical encoding: {e}")),
+            }
+        });
+        if let Some(message) = size_violation {
+            let payload = ChunkPayload::Error {
+                code: STREAM_CODE_RESPONSE_TOO_LARGE.to_owned(),
+                message: format!("{STREAM_CODE_RESPONSE_TOO_LARGE}: {message}"),
+                terminal: true,
+            };
+            let forwarded = forward_bridge_terminal(
+                &outer_tx,
+                &mut terminal,
+                descriptor.expected_request_id,
+                chunk.sequence,
+                payload,
+            )
+            .await;
+            delivered_terminal = forwarded.is_some();
+            if let Some(term) = forwarded {
+                last_sequence = Some(term.sequence);
+            }
+            outer_open = delivered_terminal;
+            break;
+        }
+
         if let Some(message) = schema_violation {
             let payload = ChunkPayload::Error {
                 code: CODE_OUTPUT_VIOLATION.to_owned(),
@@ -5644,10 +4288,9 @@ pub(crate) async fn run_streaming_saga_seal_task(
         // verbatim; the bridge introduces no new send-sequence at this plaintext
         // hand-off (§5.4.5). A send failure means the caller stopped consuming:
         // stop forwarding, seal over the durable prefix. The saga's authoritative
-        // ordering is the DURABLE MerkleFrontier; neither the seal task nor the
-        // best-effort bridge (`run_cross_context_bridge`) runs a reassembly
-        // gap-check — both forward the dispatch pump's contiguously-renumbered,
-        // re-signed stream, and gap-detection over the lossy A-leg is the
+        // ordering is the DURABLE MerkleFrontier; the seal task runs no
+        // reassembly gap-check — it forwards the dispatch pump's
+        // contiguously-renumbered, re-signed stream, and gap-detection over the lossy A-leg is the
         // receive-side SDK-drain's (SCP-OUT-045; §5.4.5:515, SCP-OUT-037).
         let is_terminal = chunk.payload.is_terminal();
         if !forward_frame(&outer_tx, &chunk).await {
@@ -5944,7 +4587,7 @@ pub(crate) async fn run_streaming_saga_seal_task(
 /// records date the one provenance edge identically (§6.2.4 "Dual event-log
 /// recording"; §7.3.1 / §9.9.3).
 ///
-/// Best-effort append (mirrors `record_cross_context_a_event`): the atomic seal
+/// Best-effort append: the atomic seal
 /// guarantee is the durable `xctx_committed_stream_outputs` witness + the journal,
 /// so a receiver-side recording fault surfaces to the audit log rather than
 /// un-committing the sealed saga. Never re-signs, never re-invokes.
@@ -6015,296 +4658,6 @@ pub(crate) async fn record_streaming_saga_a_event(
     }
 }
 
-/// Test-only reach into [`invoke_outlet_cross_context`], one named field per argument.
-///
-/// For tests outside this crate. Compiled only under `testing`, so no
-/// production or bridge build reaches it (ADR-070 §4).
-#[cfg(any(test, feature = "testing"))]
-pub struct OutletCrossContextInvokeForTest<'a, E: ?Sized> {
-    /// See [`invoke_outlet_cross_context`].
-    pub supervisor: &'a std::sync::Arc<crate::context::supervisor::Supervisor>,
-    /// See [`invoke_outlet_cross_context`].
-    pub a_event_log: std::sync::Arc<dyn crate::context::builder::ContextEventLogProvider>,
-    /// See [`invoke_outlet_cross_context`].
-    pub receiving_context_id: &'a str,
-    /// See [`invoke_outlet_cross_context`].
-    pub operating_context_id: &'a str,
-    /// See [`invoke_outlet_cross_context`].
-    pub registry: &'a OutletRegistry,
-    /// See [`invoke_outlet_cross_context`].
-    pub outlet_id: &'a OutletId,
-    /// See [`invoke_outlet_cross_context`].
-    pub input: serde_json::Value,
-    /// See [`invoke_outlet_cross_context`].
-    pub invoker_did: &'a DID,
-    /// See [`invoke_outlet_cross_context`].
-    pub timeout_ms: Option<u32>,
-    /// See [`invoke_outlet_cross_context`].
-    pub executor: std::sync::Arc<E>,
-    /// See [`invoke_outlet_cross_context`].
-    pub incoming_open: &'a scp_protocol::context::outlets::stream::OutletStreamOpen,
-    /// See [`invoke_outlet_cross_context`].
-    pub caveat_binding: Option<InvocationCaveatBinding>,
-    /// See [`invoke_outlet_cross_context`].
-    pub params: crate::context::outlets::dispatch::OpenStreamParams,
-}
-
-#[cfg(any(test, feature = "testing"))]
-impl<E: OutletExecutor + ?Sized + 'static> OutletCrossContextInvokeForTest<'_, E> {
-    /// Calls [`invoke_outlet_cross_context`] with these arguments.
-    ///
-    /// # Errors
-    ///
-    /// Every error [`invoke_outlet_cross_context`] returns.
-    pub async fn run(self) -> Result<mpsc::Receiver<OutletStreamChunk>, OutletOpenError> {
-        invoke_outlet_cross_context(
-            self.supervisor,
-            self.a_event_log,
-            self.receiving_context_id,
-            self.operating_context_id,
-            self.registry,
-            self.outlet_id,
-            self.input,
-            self.invoker_did,
-            self.timeout_ms,
-            self.executor,
-            self.incoming_open,
-            self.caveat_binding,
-            self.params,
-        )
-        .await
-    }
-}
-
-/// Best-effort cross-context re-encrypting streaming bridge (SCP-OUT-036).
-///
-/// Opens the outlet stream in the OPERATING context B (via the supervisor's
-/// escrow-reserve → off-mailbox pump → durable B-side `OutletInvoked` sink
-/// path — B's log is recorded by that path, never double-recorded here),
-/// takes B's plaintext operator-signed chunk receiver, and spawns the
-/// off-mailbox bridge task that forwards each chunk to the shared-member
-/// invoker and records the RECEIVING context A's own `OutletInvoked` at close.
-/// Returns A's PLAINTEXT `mpsc::Receiver<OutletStreamChunk>` in-process to the
-/// shared-member invoker (a member of BOTH contexts, §6.2.0) — identical to the
-/// same-context [`invoke_outlet`]. Each chunk is the unmodified operator-signed
-/// `OutletStreamChunk`, forwarded verbatim; the bridge never re-signs and
-/// introduces NO new send-sequence at this plaintext hand-off (§5.4.5). There is
-/// NO runtime-side reassembly gap-detector: the dispatch pump feeding the bridge
-/// renumbers+re-signs to a contiguous `chunk.sequence`, so gap-detection over the
-/// lossy A-leg is the receive-side SDK-drain's (`ReceiverSequenceTracker`,
-/// SCP-OUT-045; §5.4.5:515, SCP-OUT-037). Re-encryption for A's OTHER members is
-/// the delivery seam
-/// (the SDK seals each still-operator-signed chunk under A's MLS group key, its
-/// per-sender MLS send-sequence reserved at the §9.16/§5.15.7 encrypt seam over
-/// A's persistent counter — SCP-OUT-047), NOT this return type.
-///
-/// Zero-escrow (§5.4.5 "Cross-context economy"; ADR-061): a paid Action outlet
-/// (`cost.amount > 0`) is rejected BEFORE any stream is opened and NO receiver
-/// is produced; Query and zero-cost Action proceed with the invoker's credit
-/// grants propagating end-to-end as backpressure. A metered paid cross-context
-/// stream MUST use the streaming saga (SCP-OUT-046).
-///
-/// This is a `pub(crate)` runtime seam reached through
-/// [`Supervisor::open_outlet_stream_cross_context`](crate::context::supervisor::Supervisor::open_outlet_stream_cross_context)
-/// — no FFI export (SCP-OUT-047).
-///
-/// # §7.3.8 value-caveat enforcement
-///
-/// `caveat_binding` is the validated-narrowed [`InvocationCaveatBinding`]
-/// (`effective_caveats` + `ucan_cid`) bound to the invocation UCAN. It is
-/// threaded verbatim into `open_outlet_stream`, where it drives the §7.3.8
-/// post-input hook AND the durable cross-invocation counter reservation
-/// (`max_calls` / `amount_max_cumulative` / `rate_window` CAS). When it is
-/// `Some`, a single-use (`max_calls: 1`) or amount-capped delegation is
-/// enforced ACROSS opens — a second cross-context open on an exhausted counter
-/// is rejected. When it is `None`, no §7.3.8 value-caveat gate runs (parity
-/// with the non-streaming free path); the caller (FFI / SCP-OUT-047) supplies
-/// `Some` for a UCAN carrying value caveats. Note that `params.caveats` /
-/// `params.ucan_cid` alone bound only the per-stream chunk ceiling
-/// (estimate coercion + `max_billable`) — they do NOT run the value-caveat
-/// gate; that runs iff `caveat_binding` is `Some`.
-///
-/// # Errors
-///
-/// Returns [`OutletOpenError`]:
-/// - [`SupervisorShutDown`](OutletOpenError::SupervisorShutDown) — shutdown
-///   has begun: the Supervisor's tracker refused the spawner, or the B-side
-///   reserve was refused.
-/// - [`Invocation`](OutletOpenError::Invocation) wrapping
-///   [`OutletNotFound`](InvocationError::OutletNotFound) — the outlet is not in
-///   B's registry.
-/// - [`CrossContextPaidActionUnsupported`](InvocationError::CrossContextPaidActionUnsupported)
-///   — a paid Action outlet OR a positive billed `cost_per_chunk` (zero-escrow
-///   rejection on the value actually billed).
-/// - the mapped B-side open rejection
-///   ([`From<OutletStreamOpenError>`](OutletStreamOpenError)),
-///   including a §7.3.8 counter-CAS rejection when `caveat_binding`'s cap is
-///   exhausted.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn invoke_outlet_cross_context<E>(
-    supervisor: &std::sync::Arc<crate::context::supervisor::Supervisor>,
-    a_event_log: std::sync::Arc<dyn crate::context::builder::ContextEventLogProvider>,
-    receiving_context_id: &str,
-    operating_context_id: &str,
-    registry: &OutletRegistry,
-    outlet_id: &OutletId,
-    input: serde_json::Value,
-    invoker_did: &DID,
-    timeout_ms: Option<u32>,
-    executor: std::sync::Arc<E>,
-    incoming_open: &scp_protocol::context::outlets::stream::OutletStreamOpen,
-    // §7.3.8 validated-narrowed value-caveat binding (`effective_caveats` +
-    // `ucan_cid`). `Some` ⇒ the durable value-caveat counter CAS runs at the
-    // B-side open; `None` ⇒ no value-caveat gate (parity with the non-streaming
-    // free path). Distinct from `params.identity.caveats_binding`, the 32-byte
-    // `[u8; 32]` chunk-signature binding.
-    caveat_binding: Option<InvocationCaveatBinding>,
-    params: crate::context::outlets::dispatch::OpenStreamParams,
-) -> Result<mpsc::Receiver<OutletStreamChunk>, OutletOpenError>
-where
-    E: OutletExecutor + ?Sized + 'static,
-{
-    let spawner = supervisor
-        .tracked_spawner("open cross-context outlet stream")
-        .map_err(|refused| OutletOpenError::SupervisorShutDown {
-            message: match refused {
-                scp_protocol::context::ContextError::SupervisorShutDown(message) => message,
-                other => other.to_string(),
-            },
-        })?;
-
-    // Look up the registration in B's registry: the economy gate reads its
-    // `cost`, and the pinned verification descriptor + schemas are sourced from
-    // it BEFORE the stream opens (never from delivery-time chunk input).
-    let registration = registry
-        .get(outlet_id)
-        .ok_or_else(|| InvocationError::OutletNotFound {
-            outlet_id: outlet_id.clone(),
-        })?;
-
-    // (AC12) Zero-escrow economy gate — reject a paid Action outlet OR a
-    // positive billed `cost_per_chunk` before any stream / receiver is created.
-    // Gating on the billed value (not only the declared registration cost)
-    // closes the split-source bypass where `registration.cost == 0` but
-    // `cost_per_chunk > 0` would pass the gate while the pump bills.
-    cross_context_economy_gate(registration, params.cost_per_chunk)?;
-
-    // (AC4) Build the onward A-leg open — it inherits `chain_depth` verbatim
-    // from the incoming B-side open (never incremented by this forwarder). The
-    // depth governs the whole A-leg stream and is a property of the open, never
-    // of a chunk.
-    let a_leg_open = build_onward_a_leg_open(incoming_open);
-    let governing_chain_depth = a_leg_open.chain_depth;
-
-    let request_id = params.request_id;
-    // Pin the §5.4.5 verification descriptor + validation schemas from the
-    // governed registration / stream-open — the operator key from B's pinned
-    // stream signer, the operating context id (B), the outlet id, the
-    // `caveats_binding` pinned at open, and the `request_id` pinned at open
-    // (the only stream this crossing forwards; never trust chunk-asserted
-    // `request_id`).
-    let descriptor = CrossContextVerificationDescriptor {
-        operator_pk: *params.operator_signer.verifying_key(),
-        operating_context_id: operating_context_id.to_owned(),
-        outlet_id: outlet_id.clone(),
-        caveats_binding: params.identity.caveats_binding,
-        expected_request_id: request_id,
-    };
-    let output_schema = registration.schema.output_schema.clone();
-    let aggregate_schema = registration.schema.aggregate_schema.clone();
-    // A's event log records only the manifest hash + input hash, never chunk
-    // plaintext (the streaming parity of the unary saga's `output_hash`-only
-    // caller log, §6.2.4). Compute the input hash before `input` is moved; an
-    // input with no canonical form has no hash, so it fails input validation
-    // before the B-side open reserves anything.
-    let input_hash = sha256_json(&input).map_err(|e| {
-        OutletOpenError::Invocation(InvocationError::InputValidationFailed {
-            message: e.to_string(),
-        })
-    })?;
-
-    // Open the B-side stream through the spawner taken above, so this open has
-    // one shutdown refusal point. `open_outlet_stream_with_spawner` reserves escrow (zero for
-    // Query / zero-cost), sources admission caps + timing policy from B's
-    // `ContextParams`, wires B's durable `OutletInvoked` sink internally, and
-    // spawns the off-mailbox pump. A best-effort open passes `None` for the
-    // three test-capture sinks (invoked-event / misdeclaration / handler-panic)
-    // but THREADS the real `caveat_binding` so the §7.3.8 post-input hook + the
-    // durable cross-invocation counter CAS (`max_calls` / `amount_max_cumulative`
-    // / `rate_window`) run for this open — matching what the same-context
-    // production open does. `params.caveats` / `params.ucan_cid` bound only the
-    // per-stream chunk ceiling; the value-caveat gate runs iff `caveat_binding`
-    // is `Some` (supplied by the FFI caller / SCP-OUT-047).
-    let mut handle = supervisor
-        .open_outlet_stream_with_spawner(
-            &spawner,
-            operating_context_id,
-            registry,
-            outlet_id,
-            input,
-            invoker_did,
-            timeout_ms,
-            executor,
-            None,
-            None,
-            None,
-            caveat_binding,
-            params,
-        )
-        .await?;
-
-    // Take B's plaintext operator-signed chunk receiver.
-    let inner_rx = handle
-        .receiver()
-        .ok_or_else(|| InvocationError::ExecutionFailed {
-            message: "cross-context bridge: B-side stream handle yielded no receiver".to_owned(),
-        })?;
-
-    // Bounded outer channel (=1) so forward-N precedes request-N+1 (AC3): the
-    // bridge cannot pull chunk N+1 from `inner_rx` until chunk N has been
-    // accepted by A's invoker. Each item is the unmodified operator-signed
-    // `OutletStreamChunk`, forwarded verbatim (no bridge-local send-sequence).
-    let (outer_tx, outer_rx) = mpsc::channel::<OutletStreamChunk>(1);
-
-    // Committer-assigned leaf timestamp for A's close event (a local wall-clock
-    // reading is correct — A's close event is authored once by the bridge, not
-    // a cross-member convergent commit leaf).
-    let timestamp_secs = supervisor.clock_ref().map_or(0, |clock| {
-        use scp_clock::Clock as _;
-        clock.now_secs()
-    });
-
-    // Spawn the OFF-MAILBOX bridge task owning the inner receiver, the outer
-    // sender, the PINNED descriptor, the schemas, and A's event-log provider.
-    // The task holds no Supervisor reference, but it writes A's event log, so it
-    // spawns on the Supervisor's tracker and shutdown waits for that write
-    // before the owner closes storage (ADR-049 Decision 16, step 5).
-    let bridge = run_cross_context_bridge(
-        inner_rx,
-        outer_tx,
-        descriptor,
-        output_schema,
-        aggregate_schema,
-        a_event_log,
-        receiving_context_id.to_owned(),
-        invoker_did.clone(),
-        request_id,
-        outlet_id.clone(),
-        input_hash,
-        governing_chain_depth,
-        timestamp_secs,
-        MAX_CROSS_CONTEXT_STREAM_CHUNKS,
-        None,
-    );
-    spawner.spawn(bridge);
-
-    Ok(outer_rx)
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 /// §7.3.8 fail-closed coupling of the validated-narrowed effective invocation
 /// caveats to the revocation CID of the delegation that carried them.
 ///
@@ -6321,7 +4674,7 @@ where
 /// `caveats` come from that token's `nb` (via `TokenNbCaveatResolver`), the
 /// `ucan_cid` from `compute_revocation_cid` over the same token — the two are
 /// derived together, from the same token, or the whole binding is `None`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvocationCaveatBinding {
     /// The validated-narrowed effective invocation caveats (the leaf `nb`).
     pub caveats: InvocationCaveats,
@@ -6474,51 +4827,6 @@ mod tests {
         registry
     }
 
-    /// Registers a `calculator` outlet with the given [`OutletKind`] in a fresh
-    /// registry — used to prove the kind round-trips and gates invocation.
-    fn setup_registry_with_kind(
-        role_state: &ContextRoleState,
-        registrant_did: &str,
-        kind: OutletKind,
-    ) -> OutletRegistry {
-        let mut registry = OutletRegistry::new();
-        let registration = OutletRegistrationTerms {
-            outlet_id: "calculator".to_owned(),
-            kind,
-            reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
-            declared_capabilities: Vec::new(),
-            name: "Calculator".to_owned(),
-            description: "A simple calculator".to_owned(),
-            schema: OutletSchema {
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "a": {"type": "number"},
-                        "b": {"type": "number"}
-                    }
-                }),
-                output_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "result": {"type": "number"}
-                    }
-                }),
-                aggregate_schema: None,
-            },
-            implementation_hash: [0xAA; 32],
-            test_vectors: vec![],
-            operator_did: "did:dht:z6MkOperator".into(),
-            cost: None,
-            message_catalog: Vec::new(),
-            registered_at: 0,
-        };
-        register_outlet(&mut registry, role_state, registration, registrant_did).unwrap();
-        // The registered kind must round-trip through the registry — this is
-        // what the invoke gate and the UCAN stem selection read back.
-        assert_eq!(registry.get("calculator").unwrap().kind, kind);
-        registry
-    }
-
     /// Creates an active context handle (transitions from Creating to Active).
     ///
     /// `ContextParams::for_test()` uses `MemoryScope::Ephemeral`, so the
@@ -6564,434 +4872,49 @@ mod tests {
         )))
     }
 
-    /// A simple async executor that adds two numbers.
-    async fn add_executor(input: serde_json::Value) -> Result<serde_json::Value, String> {
-        let a = input
-            .get("a")
-            .and_then(serde_json::Value::as_f64)
-            .ok_or_else(|| "missing field 'a'".to_owned())?;
-        let b = input
-            .get("b")
-            .and_then(serde_json::Value::as_f64)
-            .ok_or_else(|| "missing field 'b'".to_owned())?;
-        Ok(serde_json::json!({"result": a + b}))
-    }
-
     // -----------------------------------------------------------------------
     // invoke_outlet: happy path
     // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn invoke_outlet_succeeds_with_valid_invocation() {
-        let creator_did = "did:dht:z6MkCreator";
-        let role_state = test_role_state(creator_did);
-        let registry = setup_registry_with_outlet(&role_state, creator_did);
-        let context = active_context();
-
-        let input = serde_json::json!({"a": 3, "b": 4});
-        let result = invoke_outlet_aggregating(
-            &context,
-            &registry,
-            &role_state,
-            &"calculator".to_owned(),
-            input,
-            &DID::from(creator_did),
-            None,
-            add_executor,
-            None::<&mut OutletEconomyContext<'_>>,
-            None,
-        )
-        .await;
-
-        assert!(result.is_ok(), "invoke_outlet should succeed: {result:?}");
-        let (output, event, _consequences, _receipt) = result.unwrap();
-        assert_eq!(output, serde_json::json!({"result": 7.0}));
-        assert_eq!(event.outlet_id, "calculator");
-        assert_eq!(event.invoker_did, creator_did);
-        assert_eq!(event.status, OutletStatus::Success);
-        assert!(event.output_hash.is_some());
-        assert!(!event.input_hash.is_empty());
-    }
 
     // -----------------------------------------------------------------------
     // invoke_outlet: context not Active
     // -----------------------------------------------------------------------
 
-    #[tokio::test]
-    async fn invoke_outlet_rejects_when_context_not_active() {
-        let creator_did = "did:dht:z6MkCreator";
-        let role_state = test_role_state(creator_did);
-        let registry = setup_registry_with_outlet(&role_state, creator_did);
-
-        // Context is in Creating state (not Active).
-        let context = ContextHandle::new(
-            "ctx-test".to_owned(),
-            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
-                .expect("genesis c"),
-        );
-
-        let result = invoke_outlet_aggregating(
-            &context,
-            &registry,
-            &role_state,
-            &"calculator".to_owned(),
-            serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(creator_did),
-            None,
-            add_executor,
-            None::<&mut OutletEconomyContext<'_>>,
-            None,
-        )
-        .await;
-
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            matches!(err, InvocationError::ContextNotActive { .. }),
-            "expected ContextNotActive, got {err:?}"
-        );
-        assert!(err.to_string().contains("Creating"));
-    }
-
     // -----------------------------------------------------------------------
     // invoke_outlet: invoker without OutletCall capability
     // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn invoke_outlet_rejects_invoker_without_outlet_invoke_capability() {
-        let creator_did = "did:dht:z6MkCreator";
-        let member_did = "did:dht:z6MkMember";
-        let role_state = test_role_state_with_no_invoke_member(creator_did, member_did);
-        let registry = setup_registry_with_outlet(&role_state, creator_did);
-        let context = active_context();
-
-        let result = invoke_outlet_aggregating(
-            &context,
-            &registry,
-            &role_state,
-            &"calculator".to_owned(),
-            serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(member_did),
-            None,
-            add_executor,
-            None::<&mut OutletEconomyContext<'_>>,
-            None,
-        )
-        .await;
-
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            matches!(err, InvocationError::InvokerNotAuthorized { .. }),
-            "expected InvokerNotAuthorized, got {err:?}"
-        );
-    }
 
     // -----------------------------------------------------------------------
     // invoke_outlet: outlet not found
     // -----------------------------------------------------------------------
 
-    #[tokio::test]
-    async fn invoke_outlet_rejects_unknown_outlet() {
-        let creator_did = "did:dht:z6MkCreator";
-        let role_state = test_role_state(creator_did);
-        let registry = OutletRegistry::new(); // Empty registry
-        let context = active_context();
-
-        let result = invoke_outlet_aggregating(
-            &context,
-            &registry,
-            &role_state,
-            &"nonexistent-outlet".to_owned(),
-            serde_json::json!({}),
-            &DID::from(creator_did),
-            None,
-            add_executor,
-            None::<&mut OutletEconomyContext<'_>>,
-            None,
-        )
-        .await;
-
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            matches!(err, InvocationError::OutletNotFound { .. }),
-            "expected OutletNotFound, got {err:?}"
-        );
-    }
-
     // -----------------------------------------------------------------------
     // invoke_outlet: input schema validation failure
     // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn invoke_outlet_rejects_invalid_input_schema() {
-        let creator_did = "did:dht:z6MkCreator";
-        let role_state = test_role_state(creator_did);
-        let registry = setup_registry_with_outlet(&role_state, creator_did);
-        let context = active_context();
-
-        // Input schema expects an object, passing a string instead.
-        let result = invoke_outlet_aggregating(
-            &context,
-            &registry,
-            &role_state,
-            &"calculator".to_owned(),
-            serde_json::json!("not an object"),
-            &DID::from(creator_did),
-            None,
-            add_executor,
-            None::<&mut OutletEconomyContext<'_>>,
-            None,
-        )
-        .await;
-
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            matches!(err, InvocationError::InputValidationFailed { .. }),
-            "expected InputValidationFailed, got {err:?}"
-        );
-    }
 
     // -----------------------------------------------------------------------
     // invoke_outlet: timeout
     // -----------------------------------------------------------------------
 
-    #[tokio::test]
-    async fn invoke_outlet_timeout_synthesizes_timeout_error() {
-        let creator_did = "did:dht:z6MkCreator";
-        let role_state = test_role_state(creator_did);
-        let registry = setup_registry_with_outlet(&role_state, creator_did);
-        let context = active_context();
-
-        // Executor that sleeps for 5 seconds (will be timed out).
-        let slow_executor = |_input: serde_json::Value| async {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            Ok(serde_json::json!({"result": 42}))
-        };
-
-        let result = invoke_outlet_aggregating(
-            &context,
-            &registry,
-            &role_state,
-            &"calculator".to_owned(),
-            serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(creator_did),
-            Some(50), // 50ms timeout -- will expire before the 5s sleep.
-            slow_executor,
-            None::<&mut OutletEconomyContext<'_>>,
-            None,
-        )
-        .await;
-
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            matches!(err, InvocationError::Timeout { timeout_ms: 50 }),
-            "expected Timeout with 50ms, got {err:?}"
-        );
-    }
-
     // -----------------------------------------------------------------------
     // invoke_outlet: cancellation
     // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn invoke_outlet_cancellation_returns_cancelled_status() {
-        let creator_did = "did:dht:z6MkCreator";
-        let role_state = test_role_state(creator_did);
-        let registry = setup_registry_with_outlet(&role_state, creator_did);
-        let context = active_context();
-
-        // Executor that sleeps for 5 seconds (will be cancelled).
-        let slow_executor = |_input: serde_json::Value| async {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            Ok(serde_json::json!({"result": 42}))
-        };
-
-        // Cancellation fires after 10ms.
-        let cancel = || async {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-
-        let result = invoke_outlet_with_cancellation_aggregating(
-            &context,
-            &registry,
-            &role_state,
-            &"calculator".to_owned(),
-            serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(creator_did),
-            None,
-            slow_executor,
-            cancel,
-            None::<&mut OutletEconomyContext<'_>>,
-        )
-        .await;
-
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            matches!(err, InvocationError::Cancelled),
-            "expected Cancelled, got {err:?}"
-        );
-    }
 
     // -----------------------------------------------------------------------
     // invoke_outlet: execution failure
     // -----------------------------------------------------------------------
 
-    #[tokio::test]
-    async fn invoke_outlet_execution_failure_propagates_error() {
-        let creator_did = "did:dht:z6MkCreator";
-        let role_state = test_role_state(creator_did);
-        let registry = setup_registry_with_outlet(&role_state, creator_did);
-        let context = active_context();
-
-        // Executor that always fails.
-        let failing_executor = |_input: serde_json::Value| async {
-            Err::<serde_json::Value, String>("computation exploded".to_owned())
-        };
-
-        let result = invoke_outlet_aggregating(
-            &context,
-            &registry,
-            &role_state,
-            &"calculator".to_owned(),
-            serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(creator_did),
-            None,
-            failing_executor,
-            None::<&mut OutletEconomyContext<'_>>,
-            None,
-        )
-        .await;
-
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            matches!(err, InvocationError::ExecutionFailed { .. }),
-            "expected ExecutionFailed, got {err:?}"
-        );
-        assert!(err.to_string().contains("computation exploded"));
-    }
-
     // -----------------------------------------------------------------------
     // invoke_outlet: output schema validation failure
     // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn invoke_outlet_rejects_invalid_output_schema() {
-        let creator_did = "did:dht:z6MkCreator";
-        let role_state = test_role_state(creator_did);
-        let registry = setup_registry_with_outlet(&role_state, creator_did);
-        let context = active_context();
-
-        // Executor that returns a string instead of an object.
-        let bad_output_executor = |_input: serde_json::Value| async {
-            Ok::<serde_json::Value, String>(serde_json::json!("not an object"))
-        };
-
-        let result = invoke_outlet_aggregating(
-            &context,
-            &registry,
-            &role_state,
-            &"calculator".to_owned(),
-            serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(creator_did),
-            None,
-            bad_output_executor,
-            None::<&mut OutletEconomyContext<'_>>,
-            None,
-        )
-        .await;
-
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            matches!(err, InvocationError::OutputValidationFailed { .. }),
-            "expected OutputValidationFailed, got {err:?}"
-        );
-    }
 
     // -----------------------------------------------------------------------
     // invoke_outlet: event log records hashes, not full data
     // -----------------------------------------------------------------------
 
-    #[tokio::test]
-    async fn invoke_outlet_event_contains_hashes_not_full_data() {
-        let creator_did = "did:dht:z6MkCreator";
-        let role_state = test_role_state(creator_did);
-        let registry = setup_registry_with_outlet(&role_state, creator_did);
-        let context = active_context();
-
-        let input = serde_json::json!({"a": 10, "b": 20});
-
-        let (output, event, _consequences, _receipt) = invoke_outlet_aggregating(
-            &context,
-            &registry,
-            &role_state,
-            &"calculator".to_owned(),
-            input.clone(),
-            &DID::from(creator_did),
-            None,
-            add_executor,
-            None::<&mut OutletEconomyContext<'_>>,
-            None,
-        )
-        .await
-        .unwrap();
-
-        // Verify hashes are present and correct.
-        let expected_input_hash = sha256_json(&input).unwrap();
-        let expected_output_hash = sha256_json(&output).unwrap();
-
-        assert_eq!(event.input_hash, expected_input_hash);
-        assert_eq!(event.output_hash, Some(expected_output_hash));
-
-        // Hashes are 64-char hex strings (SHA-256).
-        assert_eq!(event.input_hash.len(), 64);
-        assert!(event.input_hash.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
     // -----------------------------------------------------------------------
     // invoke_outlet: context in Closing state
     // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn invoke_outlet_rejects_closing_context() {
-        let creator_did = "did:dht:z6MkCreator";
-        let role_state = test_role_state(creator_did);
-        let registry = setup_registry_with_outlet(&role_state, creator_did);
-
-        let context = ContextHandle::new(
-            "ctx-closing".to_owned(),
-            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
-                .expect("genesis c"),
-        );
-        context.transition_to(&ContextState::Active).unwrap();
-        context.transition_to(&ContextState::Closing).unwrap();
-
-        let result = invoke_outlet_aggregating(
-            &context,
-            &registry,
-            &role_state,
-            &"calculator".to_owned(),
-            serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(creator_did),
-            None,
-            add_executor,
-            None::<&mut OutletEconomyContext<'_>>,
-            None,
-        )
-        .await;
-
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            InvocationError::ContextNotActive { .. }
-        ));
-    }
 
     // -----------------------------------------------------------------------
     // has_outlet_call_capability
@@ -7159,167 +5082,11 @@ mod tests {
     // invoke_outlet: timeout is clamped to protocol maximum
     // -----------------------------------------------------------------------
 
-    #[tokio::test]
-    async fn invoke_outlet_clamps_timeout_to_protocol_maximum() {
-        let creator_did = "did:dht:z6MkCreator";
-        let role_state = test_role_state(creator_did);
-        let registry = setup_registry_with_outlet(&role_state, creator_did);
-        let context = active_context();
-
-        // Request a timeout larger than the protocol max.
-        // The executor completes immediately, so the test verifies the function
-        // does not error out due to an absurdly large timeout.
-        let result = invoke_outlet_aggregating(
-            &context,
-            &registry,
-            &role_state,
-            &"calculator".to_owned(),
-            serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(creator_did),
-            Some(999_999), // Above MAX_TIMEOUT_MS
-            add_executor,
-            None::<&mut OutletEconomyContext<'_>>,
-            None,
-        )
-        .await;
-
-        assert!(result.is_ok());
-    }
-
     // -----------------------------------------------------------------------
     // invoke_outlet: end-to-end query-capability gate (SCP-OUT-014). Proves the
     // OutletQuery path actually works: a Query outlet is DENIED with only
     // OutletCall and ALLOWED with OutletQuery. Symmetric guard for Action.
     // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn invoke_query_outlet_denied_with_call_cap_allowed_with_query_cap() {
-        let creator = "did:dht:z6MkCreator";
-        let member = "did:dht:z6MkMember";
-
-        // Creator (admin) registers a QUERY-kind outlet; kind round-trips.
-        let mut role_state = test_role_state(creator);
-        role_state.insert_member_for_test(member.to_owned());
-        let registry = setup_registry_with_kind(&role_state, creator, OutletKind::Query);
-        let context = active_context();
-
-        // Member holds ONLY the Action-class OutletCall grant → DENIED, because
-        // the outlet is registered as Query and the two stems are independent.
-        widen_and_grant(
-            &mut role_state,
-            member,
-            &[Capability::OutletCall("calculator".to_owned())],
-        );
-        let denied = invoke_outlet_aggregating(
-            &context,
-            &registry,
-            &role_state,
-            &"calculator".to_owned(),
-            serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(member),
-            None,
-            add_executor,
-            None::<&mut OutletEconomyContext<'_>>,
-            None,
-        )
-        .await;
-        assert!(
-            matches!(
-                denied.unwrap_err(),
-                InvocationError::InvokerNotAuthorized { .. }
-            ),
-            "Query outlet must be denied to a member holding only OutletCall"
-        );
-
-        // Grant the Query-class capability → ALLOWED.
-        widen_and_grant(
-            &mut role_state,
-            member,
-            &[Capability::OutletQuery("calculator".to_owned())],
-        );
-        let allowed = invoke_outlet_aggregating(
-            &context,
-            &registry,
-            &role_state,
-            &"calculator".to_owned(),
-            serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(member),
-            None,
-            add_executor,
-            None::<&mut OutletEconomyContext<'_>>,
-            None,
-        )
-        .await;
-        assert!(
-            allowed.is_ok(),
-            "Query outlet must be allowed once the member holds OutletQuery: {:?}",
-            allowed.err()
-        );
-    }
-
-    #[tokio::test]
-    async fn invoke_action_outlet_denied_with_query_cap_allowed_with_call_cap() {
-        let creator = "did:dht:z6MkCreator";
-        let member = "did:dht:z6MkMember";
-
-        let mut role_state = test_role_state(creator);
-        role_state.insert_member_for_test(member.to_owned());
-        // ACTION-kind outlet.
-        let registry = setup_registry_with_kind(&role_state, creator, OutletKind::Action);
-        let context = active_context();
-
-        // Member holds ONLY the Query-class grant → DENIED for an Action outlet.
-        widen_and_grant(
-            &mut role_state,
-            member,
-            &[Capability::OutletQuery("calculator".to_owned())],
-        );
-        let denied = invoke_outlet_aggregating(
-            &context,
-            &registry,
-            &role_state,
-            &"calculator".to_owned(),
-            serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(member),
-            None,
-            add_executor,
-            None::<&mut OutletEconomyContext<'_>>,
-            None,
-        )
-        .await;
-        assert!(
-            matches!(
-                denied.unwrap_err(),
-                InvocationError::InvokerNotAuthorized { .. }
-            ),
-            "Action outlet must be denied to a member holding only OutletQuery"
-        );
-
-        // Grant the Action-class capability → ALLOWED.
-        widen_and_grant(
-            &mut role_state,
-            member,
-            &[Capability::OutletCall("calculator".to_owned())],
-        );
-        let allowed = invoke_outlet_aggregating(
-            &context,
-            &registry,
-            &role_state,
-            &"calculator".to_owned(),
-            serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(member),
-            None,
-            add_executor,
-            None::<&mut OutletEconomyContext<'_>>,
-            None,
-        )
-        .await;
-        assert!(
-            allowed.is_ok(),
-            "Action outlet must be allowed once the member holds OutletCall: {:?}",
-            allowed.err()
-        );
-    }
 
     // -----------------------------------------------------------------------
     // InvocationError display messages
@@ -7571,131 +5338,6 @@ mod tests {
                 Err(UcanError::CapabilityNotGranted(..))
             ),
             "outlet_query token must NOT satisfy an Action outlet"
-        );
-    }
-
-    // budget_exceeded on outlet invocation returns BudgetExceeded
-    #[tokio::test]
-    async fn budget_exceeded_outlet_invoke() {
-        use scp_protocol::economy::types::{Amount, CostSchedule, CurrencyCode, EconomicPolicy};
-
-        let policy = EconomicPolicy {
-            locked: false,
-            cost_schedule: CostSchedule {
-                currency: CurrencyCode::from_code("USD").unwrap(),
-                per_message: None,
-                per_outlet_call: Some(Amount::new(200)),
-                per_join: None,
-                per_period: None,
-                per_byte_stored: None,
-            },
-            payment_adapters: vec![],
-            pricing_formula: None,
-            payee: DID::from("did:key:payee"),
-        };
-
-        let invoker: DID = "did:key:invoker".into();
-        let mut tracker = scp_protocol::economy::budget::MemberBudgetTracker::new();
-        // Grant only 100 budget but outlet costs 200.
-        tracker.grant(&invoker, Amount::new(100));
-
-        // Budget enforcement is now inline in economy_pre_check via invoke_outlet.
-        // Test it through invoke_outlet with a OutletEconomyContext.
-        let context = active_context();
-        let role_state = test_role_state(invoker.as_ref());
-        let registry = setup_registry_with_outlet(&role_state, invoker.as_ref());
-        // Test fixture metrics: zeros are intentional for this budget-
-        // exhaustion test. The test asserts budget-cap behaviour in
-        // isolation and does NOT exercise §19.7 per-DID velocity
-        // escalation — that behaviour is covered end-to-end by the
-        // `invoke_outlet_with_economy` wrapper on `ContextManager` which
-        // populates `sender_velocity` from the live velocity tracker via
-        // `velocity_tracker.get_velocity(invoker_did, now_secs)` at
-        // `crates/scp-runtime/src/context/manager/outlets.rs` (see the
-        // `invoke_outlet_with_economy_wires_escalation_and_rollback` and
-        // `invoke_outlet_with_economy_releases_lock_before_executor`
-        // structural assertions in
-        // `crates/scp-testing/tests/integration/pipeline_wiring.rs` which
-        // pin the real wiring, and the behavioural escalation test in
-        // `crates/scp-runtime/src/context/manager/tests/messaging.rs`).
-        let metrics = scp_protocol::economy::policy::ObservableMetrics {
-            context_message_rate: 0,
-            member_count: 0,
-            relay_queue_depth: 0,
-            time_of_day: 0,
-            sender_velocity: 0,
-            storage_usage: 0,
-        };
-        let mut participation: std::collections::HashMap<
-            String,
-            scp_protocol::trust::participation::ParticipationRecord,
-        > = std::collections::HashMap::new();
-        // Provide a spending UCAN so the AND-composition check passes;
-        // the budget check (the actual test target) runs after.
-        let spending_ucan = {
-            use scp_protocol::crypto::ucan::spending::SpendingCapability;
-            use scp_protocol::economy::types::{Amount, CurrencyCode};
-            let cap = SpendingCapability {
-                max_per_action: Amount(u64::MAX),
-                max_total: Amount(u64::MAX),
-                currency: CurrencyCode::from_code("USD").unwrap(),
-                time_window: std::time::Duration::from_hours(24),
-                allowed_adapters: vec![],
-            };
-            let mut fct = serde_json::Map::new();
-            fct.insert(
-                "spending_capability".to_owned(),
-                cap.to_fact_value().unwrap(),
-            );
-            scp_protocol::crypto::ucan::UcanToken {
-                header: scp_protocol::crypto::ucan::UcanHeader::new(),
-                payload: scp_protocol::crypto::ucan::UcanPayload {
-                    iss: "did:key:test".to_owned(),
-                    aud: "did:key:aud".to_owned(),
-                    exp: u64::MAX,
-                    nbf: None,
-                    nnc: "test-nonce".to_owned(),
-                    att: vec![],
-                    prf: vec![],
-                    fct: Some(serde_json::Value::Object(fct)),
-                    nb: None,
-                },
-                signature: vec![0u8; 64],
-                encoded: String::new(),
-            }
-        };
-        let mut economy = super::OutletEconomyContext {
-            economic_policy: Some(&policy),
-            budget_tracker: &mut tracker,
-            spending_ucan: Some(&spending_ucan),
-            context_id: "ctx-invoke-test",
-            now: 0,
-            events: &[],
-            convergent_now: 0,
-            participation_cache: &mut participation,
-            consequence_rules: &[],
-            payment_adapter: None,
-            metrics,
-            velocity_tracker: None,
-            message_pricing: None,
-        };
-
-        let result = super::invoke_outlet_aggregating(
-            &context,
-            &registry,
-            &role_state,
-            &"calculator".to_owned(),
-            serde_json::json!({"a": 1, "b": 2}),
-            &invoker,
-            None,
-            add_executor,
-            Some(&mut economy),
-            None,
-        )
-        .await;
-        assert!(
-            matches!(result, Err(super::InvocationError::BudgetExceeded { .. })),
-            "should return BudgetExceeded when budget is insufficient, got: {result:?}"
         );
     }
 
@@ -8285,7 +5927,7 @@ mod tests {
 
     /// SCP-OUT-045 — the SAME-CONTEXT streaming path forwards contiguously. The
     /// runtime pump is the PRODUCER here (it assigns `sequence` consecutively),
-    /// and `invoke_outlet` NEVER calls `run_cross_context_bridge` (§5.4.5: the
+    /// and `invoke_outlet` forwards no cross-context crossing (§5.4.5: the
     /// same-context pump "has no gap to detect"). Gap-detection is the
     /// receive-side SDK-drain's (`ReceiverSequenceTracker`, SCP-OUT-037;
     /// §5.4.5:515), which cannot fire on a lossless same-context stream. This
@@ -9002,14 +6644,6 @@ mod tests {
                 scp_protocol::context::outlets::error_codes::CODE_AUTHORIZATION_DENIED,
                 SLUG_AUTHORIZATION_DENIED,
             ),
-            (
-                InvocationError::CrossContextPaidActionUnsupported {
-                    outlet_id: "o".into(),
-                },
-                OutletErrorClass::Economic,
-                CODE_ECONOMIC_FAULT,
-                "economic.budget-exceeded",
-            ),
         ];
 
         for (err, class, code, slug) in &cases {
@@ -9134,9 +6768,6 @@ mod tests {
             InvocationError::KindMismatch {
                 outlet_id: "o".into(),
                 kind: scp_protocol::context::outlets::OutletKind::Query,
-            },
-            InvocationError::CrossContextPaidActionUnsupported {
-                outlet_id: "o".into(),
             },
             // Registered SAME-class caveat slugs are identical on both maps.
             InvocationError::CaveatViolation {

@@ -1176,7 +1176,7 @@ pub struct ClassSState {
     >,
 
     /// §7.3.8 value-caveat runtime enforcement counters, keyed by the
-    /// invocation-authorizing UCAN's CID. One [`CaveatCounters`](crate::trust::caveat_counters::CaveatCounters) record per
+    /// invocation-authorizing UCAN's CID. One [`CaveatCounters`](scp_protocol::trust::caveat_counters::CaveatCounters) record per
     /// delegation holds the durable `max_calls` / `amount_max_cumulative` /
     /// `rate_window` accounting the local synchronous caveat check
     /// ([`InvocationCaveats::check_invocation_local`](scp_protocol::trust::caveats::InvocationCaveats::check_invocation_local))
@@ -1194,7 +1194,7 @@ pub struct ClassSState {
     /// whole-token revocation is the eviction seam (a later slice). Same-node
     /// restore rehydrates the map; cross-node public export strips it (a
     /// foreign node starts its own accounting) — see the snapshot wiring.
-    pub caveat_counters: HashMap<String, crate::trust::caveat_counters::CaveatCounters>,
+    pub caveat_counters: HashMap<String, scp_protocol::trust::caveat_counters::CaveatCounters>,
 
     /// Fix-D durable crash-recovery records for in-flight STREAMING
     /// reservations, keyed by the stream `request_id` (hex). Each
@@ -1268,9 +1268,10 @@ pub struct ClassSStateSnapshot {
         SagaId,
         crate::context::supervisor::saga_prepared_state::CallerReservationRecord,
     >,
-    /// Mirror of [`ClassSState::caveat_counters`]. [`CaveatCounters`](crate::trust::caveat_counters::CaveatCounters) is
+    /// Mirror of [`ClassSState::caveat_counters`]. [`CaveatCounters`](scp_protocol::trust::caveat_counters::CaveatCounters) is
     /// `Clone`, so this snapshots by direct clone (no projection needed).
-    pub(crate) caveat_counters: HashMap<String, crate::trust::caveat_counters::CaveatCounters>,
+    pub(crate) caveat_counters:
+        HashMap<String, scp_protocol::trust::caveat_counters::CaveatCounters>,
     /// Mirror of [`ClassSState::stream_reservations`] (Fix-D). The
     /// [`StreamReservationRecord`](crate::context::outlets::invoke::StreamReservationRecord)
     /// is `Clone` + serde, so this snapshots by direct clone (no projection).

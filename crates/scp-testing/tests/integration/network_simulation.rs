@@ -855,22 +855,20 @@ async fn end_to_end_network_demo() {
 //     governance run through the REAL `Supervisor` (real MLS crypto, real
 //     sender keys, real event log) via the `FullStackNetwork` harness — the
 //     exact substrate the enabled `fullstack.rs` tests drive;
-//   - outlet registration + invocation run through the free-function outlet API
-//     (`register_outlet` / `invoke_outlet_aggregating`) with a hand-built role
-//     state — the runtime-unit pattern used by `invoke.rs`'s own tests and by
-//     `outlet_stream_vectors_through_open_path.rs`.
+//   - outlet registration runs through the free-function outlet API
+//     (`register_outlet`) with a hand-built role state; invocation runs only
+//     through the supervisor's guarded path (spec 07 §7.3.8).
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn application_layer_demo() {
     use scp_core::context::governance::GovernanceAction;
     use scp_core::context::outlets::OutletKind;
-    use scp_core::context::outlets::invoke::{OutletEconomyContext, invoke_outlet_aggregating};
     use scp_core::context::outlets::{
         OutletRegistrationTerms, OutletRegistry, OutletSchema, register_outlet,
     };
     use scp_core::context::{
-        Capability, ContextHandle, ContextMode, ContextParams, ContextState, context_id_bytes,
+        Capability, ContextMode, ContextParams, ContextState, context_id_bytes,
     };
     use scp_did::DID;
     use scp_protocol::context::roles::{ContextRoleState, default_ceiling};
@@ -1224,91 +1222,9 @@ async fn application_layer_demo() {
     assert_eq!(registry.len(), 2);
     println!();
 
-    // A live handle for invocation (does NOT go through the actor — mirrors the
-    // runtime-unit invoke tests).
-    let outlet_handle = ContextHandle::new(
-        outlet_ctx.to_owned(),
-        scp_protocol::context::GenesisParams::encode(&ContextParams::for_test_by(&alice.did))
-            .expect("genesis c"),
-    );
-    outlet_handle.transition_to(&ContextState::Active).unwrap();
-
-    // Invoke 'search-web' as Bob.
-    let search_input = serde_json::json!({
-        "query": "SCP protocol specification",
-        "max_results": 5
-    });
-    println!("  Invoking 'search-web' as Bob: {search_input}");
-    let (output, invoke_event, _consequences, _receipt) = invoke_outlet_aggregating(
-        &outlet_handle,
-        &registry,
-        &role_state,
-        &"search-web".to_owned(),
-        search_input,
-        &DID::from(BOB_DID),
-        Some(5000),
-        |input: serde_json::Value| async move {
-            let query = input["query"].as_str().unwrap_or("unknown");
-            let max = input["max_results"].as_u64().unwrap_or(10);
-            Ok::<_, String>(serde_json::json!({
-                "results": [
-                    {"title": format!("Result 1 for '{query}'"), "url": "https://example.com/1"},
-                    {"title": format!("Result 2 for '{query}'"), "url": "https://example.com/2"},
-                ],
-                "total": std::cmp::min(max, 2)
-            }))
-        },
-        None::<&mut OutletEconomyContext<'_>>,
-        None,
-    )
-    .await
-    .unwrap();
-    println!("    output: {output}");
-    println!(
-        "    event:  outlet={}, invoker={}",
-        invoke_event.outlet_id, invoke_event.invoker_did
-    );
-    assert_eq!(output["total"], 2);
-    assert_eq!(invoke_event.invoker_did, BOB_DID);
-
-    // Invoke 'calculator' as Charlie.
-    let calc_input = serde_json::json!({
-        "operation": "multiply",
-        "operands": [6, 7]
-    });
-    println!("  Invoking 'calculator' as Charlie: {calc_input}");
-    let (calc_output, _, _consequences, _receipt) = invoke_outlet_aggregating(
-        &outlet_handle,
-        &registry,
-        &role_state,
-        &"calculator".to_owned(),
-        calc_input,
-        &DID::from(CHARLIE_DID),
-        None,
-        |input: serde_json::Value| async move {
-            let op = input["operation"].as_str().unwrap_or("add");
-            let operands: Vec<f64> = input["operands"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(serde_json::Value::as_f64)
-                .collect();
-            let result = match op {
-                "multiply" => operands.iter().product::<f64>(),
-                "add" => operands.iter().sum::<f64>(),
-                _ => 0.0,
-            };
-            Ok::<_, String>(serde_json::json!({ "result": result, "operation": op }))
-        },
-        None::<&mut OutletEconomyContext<'_>>,
-        None,
-    )
-    .await
-    .unwrap();
-    println!("    output: {calc_output}");
-    assert_eq!(calc_output["result"], 42.0);
-    println!("    6 × 7 = {}", calc_output["result"]);
-    println!();
+    // Invocation runs only through the supervisor's guarded path
+    // (`Supervisor::invoke_outlet_with_economy`, spec 07 §7.3.8), which its own
+    // tests exercise, so this demo stops at registration.
 
     // =====================================================================
     // Summary
@@ -1321,6 +1237,6 @@ async fn application_layer_demo() {
     println!("║  3. Messaging: real encryption, §9.10.4 fan-out, decrypt   ║");
     println!("║  4. Governance: RemoveMember auto-executes (SingleAdmin)   ║");
     println!("║  5. Context close via governance action                    ║");
-    println!("║  6. Outlet registration + invocation (schema + capability) ║");
+    println!("║  6. Outlet registration (schema + capability)              ║");
     println!("╚══════════════════════════════════════════════════════════════╝");
 }

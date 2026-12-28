@@ -23,7 +23,8 @@ use scp_platform::in_memory::InMemoryStorage;
 use scp_protocol::context::ContextState;
 use scp_protocol::context::outlets::cross_context_saga::CrossContextOutletStreamReceipt;
 use scp_protocol::context::outlets::stream::{
-    ChunkPayload, RequestId, compute_caveats_binding, compute_chunk_manifest_root,
+    ChunkPayload, OutletStreamChunk, RequestId, compute_caveats_binding,
+    compute_chunk_manifest_root,
 };
 use scp_protocol::context::outlets::{
     OutletCost, OutletRegistrationTerms, OutletRegistry, OutletSchema, register_outlet,
@@ -170,6 +171,27 @@ impl OutletExecutor for FiniteChunkExecutor {
     }
 }
 
+/// Sends exactly `chunks`, in order, then returns.
+struct ScriptedChunkExecutor {
+    chunks: Vec<ChunkPayload>,
+}
+#[async_trait::async_trait]
+impl OutletExecutor for ScriptedChunkExecutor {
+    async fn exec_action_stream(
+        &self,
+        _ctx: &mut MutableInvocation<'_>,
+        _input: serde_json::Value,
+        tx: tokio::sync::mpsc::Sender<ChunkPayload>,
+    ) -> Result<(), OutletExecutorError> {
+        for chunk in self.chunks.clone() {
+            if tx.send(chunk).await.is_err() {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Emits exactly `data_chunks` `Data` chunks then BLOCKS forever (no terminal),
 /// modelling a mid-stream crash: the seal task forwards + durably captures the
 /// prefix, then wedges, so the journal stays `Committing` and no seal witness is
@@ -247,6 +269,17 @@ fn build_ss_supervisor(
     journal: Arc<dyn SagaJournal>,
     event_log: Box<dyn ContextEventLogProvider>,
 ) -> Arc<Supervisor> {
+    build_ss_supervisor_resolving(captured, journal, event_log, Arc::new(|_, _| None))
+}
+
+/// [`build_ss_supervisor`] whose `key_resolver` the test supplies, for a
+/// signed invocation token the target resolves.
+fn build_ss_supervisor_resolving(
+    captured: &Arc<AtomicUsize>,
+    journal: Arc<dyn SagaJournal>,
+    event_log: Box<dyn ContextEventLogProvider>,
+    key_resolver: scp_protocol::context::governance::KeyResolver,
+) -> Arc<Supervisor> {
     let crypto = Arc::new(
         scp_runtime_core::crypto::mls::provider::NodeMlsFactory::new(
             ss_creator(),
@@ -255,7 +288,6 @@ fn build_ss_supervisor(
     );
     let transport: Box<dyn scp_runtime_core::context::builder::ContextTransportProvider> =
         Box::new(scp_runtime_core::context::builder::NotConfiguredTransportProvider);
-    let key_resolver: scp_protocol::context::governance::KeyResolver = Arc::new(|_, _| None);
     let mls_storage: Arc<
         dyn scp_runtime_types::crypto::mls::storage_adapter::OpenMlsStorageAdapter,
     > = Arc::new(
@@ -622,7 +654,7 @@ async fn xctx_streaming_saga_paid_drive_ac1_ac3_ac5_ac6() {
     spawn_ss_pair(&supervisor).await;
 
     let registry = ss_registry();
-    let (params, binding) = ss_stream_params([0x46; 16]);
+    let (params, _) = ss_stream_params([0x46; 16]);
     let executor = Arc::new(FiniteChunkExecutor {
         data_chunks: 10,
         invoked: Arc::clone(&invoked),
@@ -646,7 +678,6 @@ async fn xctx_streaming_saga_paid_drive_ac1_ac3_ac5_ac6() {
             SS_NOW.saturating_mul(1000),
             Some(5_000),
             executor,
-            Some(binding),
             SagaSigners {
                 target: CommandSigner::local_ed25519(target_signing.clone()),
                 caller: CommandSigner::local_ed25519(caller_signing.clone()),
@@ -859,7 +890,7 @@ async fn open_outlet_stream_refused_by_shutdown_is_typed_and_debits_nothing() {
     spawn_ss_pair(&supervisor).await;
 
     let registry = ss_registry();
-    let (params, binding) = ss_stream_params([0x48; 16]);
+    let (params, _) = ss_stream_params([0x48; 16]);
     let executor = Arc::new(FiniteChunkExecutor {
         data_chunks: 10,
         invoked: Arc::clone(&invoked),
@@ -881,7 +912,7 @@ async fn open_outlet_stream_refused_by_shutdown_is_typed_and_debits_nothing() {
             None,
             None,
             None,
-            Some(binding),
+            None,
             params,
         )
         .await;
@@ -975,7 +1006,7 @@ async fn xctx_streaming_saga_refused_by_shutdown_debits_nothing() {
     spawn_ss_pair(&supervisor).await;
 
     let registry = ss_registry();
-    let (params, binding) = ss_stream_params([0x47; 16]);
+    let (params, _) = ss_stream_params([0x47; 16]);
     let executor = Arc::new(FiniteChunkExecutor {
         data_chunks: 10,
         invoked: Arc::clone(&invoked),
@@ -1001,7 +1032,6 @@ async fn xctx_streaming_saga_refused_by_shutdown_debits_nothing() {
             SS_NOW.saturating_mul(1000),
             Some(5_000),
             executor,
-            Some(binding),
             SagaSigners {
                 target: CommandSigner::local_ed25519(target_signing.clone()),
                 caller: CommandSigner::local_ed25519(caller_signing.clone()),
@@ -1141,7 +1171,7 @@ async fn xctx_streaming_saga_closing_target_rejected_before_debit_and_seal() {
     spawn_ss_actor(&supervisor, "did:example:ss-target-owner", target_state).await;
 
     let registry = ss_registry();
-    let (params, binding) = ss_stream_params([0x46; 16]);
+    let (params, _) = ss_stream_params([0x46; 16]);
     let executor = Arc::new(FiniteChunkExecutor {
         data_chunks: 10,
         invoked: Arc::clone(&invoked),
@@ -1165,7 +1195,6 @@ async fn xctx_streaming_saga_closing_target_rejected_before_debit_and_seal() {
             SS_NOW.saturating_mul(1000),
             Some(5_000),
             executor,
-            Some(binding),
             SagaSigners {
                 target: CommandSigner::local_ed25519(target_signing.clone()),
                 caller: CommandSigner::local_ed25519(caller_signing.clone()),
@@ -1259,7 +1288,7 @@ async fn same_context_stream_open_gated_on_closing_context() {
     spawn_ss_actor(&supervisor, "did:example:ss-target-owner", ctx_state).await;
 
     let registry = ss_registry();
-    let (params, binding) = ss_stream_params([0x37; 16]);
+    let (params, _) = ss_stream_params([0x37; 16]);
     let executor = Arc::new(FiniteChunkExecutor {
         data_chunks: 5,
         invoked: Arc::clone(&invoked),
@@ -1280,7 +1309,7 @@ async fn same_context_stream_open_gated_on_closing_context() {
                 None,
                 None,
                 None,
-                Some(binding),
+                None,
                 params,
             )
             .await
@@ -1349,7 +1378,7 @@ async fn xctx_streaming_saga_truncated_close_ac7() {
     spawn_ss_pair(&supervisor).await;
 
     let registry = ss_registry();
-    let (params, binding) = ss_stream_params([0x47; 16]);
+    let (params, _) = ss_stream_params([0x47; 16]);
     let executor = Arc::new(PrefixThenBlockExecutor {
         data_chunks: 5,
         invoked: Arc::clone(&invoked),
@@ -1373,7 +1402,6 @@ async fn xctx_streaming_saga_truncated_close_ac7() {
             SS_NOW.saturating_mul(1000),
             Some(5_000),
             executor,
-            Some(binding),
             SagaSigners {
                 target: CommandSigner::local_ed25519(target_signing.clone()),
                 caller: CommandSigner::local_ed25519(caller_signing.clone()),
@@ -1615,7 +1643,7 @@ async fn xctx_streaming_crash_after_witness_before_settle_recovers_exactly_once(
     spawn_ss_pair(&supervisor).await;
 
     let registry = ss_registry();
-    let (params, binding) = ss_stream_params([0x46; 16]);
+    let (params, _) = ss_stream_params([0x46; 16]);
     let executor = Arc::new(PrefixThenBlockExecutor {
         data_chunks: 5,
         invoked: Arc::clone(&invoked),
@@ -1639,7 +1667,6 @@ async fn xctx_streaming_crash_after_witness_before_settle_recovers_exactly_once(
             SS_NOW.saturating_mul(1000),
             Some(5_000),
             executor,
-            Some(binding),
             SagaSigners {
                 target: CommandSigner::local_ed25519(target_signing.clone()),
                 caller: CommandSigner::local_ed25519(caller_signing.clone()),
@@ -1871,7 +1898,7 @@ async fn xctx_streaming_concurrent_double_settle_moves_money_exactly_once() {
     spawn_ss_pair(&supervisor).await;
 
     let registry = ss_registry();
-    let (params, binding) = ss_stream_params([0x46; 16]);
+    let (params, _) = ss_stream_params([0x46; 16]);
     let executor = Arc::new(PrefixThenBlockExecutor {
         data_chunks: 5,
         invoked: Arc::clone(&invoked),
@@ -1895,7 +1922,6 @@ async fn xctx_streaming_concurrent_double_settle_moves_money_exactly_once() {
             SS_NOW.saturating_mul(1000),
             Some(5_000),
             executor,
-            Some(binding),
             SagaSigners {
                 target: CommandSigner::local_ed25519(target_signing.clone()),
                 caller: CommandSigner::local_ed25519(caller_signing.clone()),
@@ -2139,7 +2165,7 @@ async fn xctx_streaming_commit_releases_slot_overlap_runs() {
 
     // S1 over {A, B} — a prefix-then-wedge executor keeps its seal pumping
     // off-mailbox after the Commit-transition, so the {A, B} slot is under test.
-    let (s1_params, s1_binding) = ss_stream_params_for(SS_TARGET, [0x21; 16]);
+    let (s1_params, _) = ss_stream_params_for(SS_TARGET, [0x21; 16]);
     let s1_executor = Arc::new(PrefixThenBlockExecutor {
         data_chunks: 3,
         invoked: Arc::clone(&invoked),
@@ -2159,7 +2185,6 @@ async fn xctx_streaming_commit_releases_slot_overlap_runs() {
             SS_NOW.saturating_mul(1000),
             Some(5_000),
             s1_executor,
-            Some(s1_binding),
             SagaSigners {
                 target: CommandSigner::local_ed25519(target_signing.clone()),
                 caller: CommandSigner::local_ed25519(caller_signing.clone()),
@@ -2188,7 +2213,7 @@ async fn xctx_streaming_commit_releases_slot_overlap_runs() {
     // S2 over the OVERLAPPING {B, C} — B is shared with S1. Because S1 released
     // {A, B} at its Commit-transition, S2 reserves {B, C} and drives to a
     // terminal without any SagaBusy/ActorBusy wedge.
-    let (s2_params, s2_binding) = ss_stream_params_for(SS_THIRD, [0x22; 16]);
+    let (s2_params, _) = ss_stream_params_for(SS_THIRD, [0x22; 16]);
     let s2_executor = Arc::new(FiniteChunkExecutor {
         data_chunks: 3,
         invoked: Arc::clone(&invoked),
@@ -2208,7 +2233,6 @@ async fn xctx_streaming_commit_releases_slot_overlap_runs() {
             SS_NOW.saturating_mul(1000),
             Some(5_000),
             s2_executor,
-            Some(s2_binding),
             SagaSigners {
                 target: CommandSigner::local_ed25519(target_signing.clone()),
                 caller: CommandSigner::local_ed25519(caller_signing.clone()),
@@ -2260,4 +2284,582 @@ async fn xctx_streaming_commit_releases_slot_overlap_runs() {
     );
 
     drop(recording);
+}
+
+// ---------------------------------------------------------------------------
+// The invocation guard on the streaming saga (spec 06 §6.2.0.1, the streaming
+// paragraph): the request layers run on the caller before the target reserves
+// any escrow; the response layers bound the chunks the seal task forwards.
+// ---------------------------------------------------------------------------
+
+/// Spawns the caller and target with `caller` and `target` as their states,
+/// then starts a streaming saga with `input` and `ucan_proof_id` over an
+/// executor that emits `data_chunks` data chunks then `End`.
+async fn ss_guarded_start(
+    supervisor: &Arc<Supervisor>,
+    caller: PerContextState,
+    target: PerContextState,
+    input: serde_json::Value,
+    ucan_proof_id: Option<String>,
+    invoked: &Arc<AtomicUsize>,
+) -> Result<scp_runtime_core::context::supervisor::supervisor::StreamingSagaHandle, SagaError> {
+    Box::pin(ss_guarded_start_with(
+        supervisor,
+        caller,
+        target,
+        input,
+        ucan_proof_id,
+        Arc::new(FiniteChunkExecutor {
+            data_chunks: 10,
+            invoked: Arc::clone(invoked),
+        }),
+    ))
+    .await
+}
+
+/// [`ss_guarded_start`] with the outlet `executor` the test supplies.
+async fn ss_guarded_start_with(
+    supervisor: &Arc<Supervisor>,
+    caller: PerContextState,
+    target: PerContextState,
+    input: serde_json::Value,
+    ucan_proof_id: Option<String>,
+    executor: Arc<dyn OutletExecutor>,
+) -> Result<scp_runtime_core::context::supervisor::supervisor::StreamingSagaHandle, SagaError> {
+    let (params, _) = ss_stream_params([0x61; 16]);
+    Box::pin(ss_guarded_start_params(
+        supervisor,
+        (caller, target),
+        input,
+        ucan_proof_id,
+        executor,
+        params,
+    ))
+    .await
+}
+
+/// [`ss_guarded_start_with`] with the open's `params` the test supplies
+/// (`states` is the caller and target state).
+async fn ss_guarded_start_params(
+    supervisor: &Arc<Supervisor>,
+    states: (PerContextState, PerContextState),
+    input: serde_json::Value,
+    ucan_proof_id: Option<String>,
+    executor: Arc<dyn OutletExecutor>,
+    params: OpenStreamParams,
+) -> Result<scp_runtime_core::context::supervisor::supervisor::StreamingSagaHandle, SagaError> {
+    let (caller, target) = states;
+    spawn_ss_actor(supervisor, "did:example:ss-caller-owner", caller).await;
+    spawn_ss_actor(supervisor, "did:example:ss-target-owner", target).await;
+    let registry = ss_registry();
+    let outlet_id: OutletId = SS_OUTLET.to_owned();
+    supervisor
+        .start_cross_context_streaming_outlet_invocation_saga(
+            SS_CALLER,
+            SS_TARGET,
+            ss_invoker(),
+            SS_OUTLET.to_owned(),
+            ucan_proof_id,
+            &registry,
+            &outlet_id,
+            input,
+            1,
+            [0x61u8; 16],
+            SS_NOW.saturating_mul(1000),
+            Some(5_000),
+            executor,
+            SagaSigners {
+                target: CommandSigner::local_ed25519(SigningKey::from_bytes(&[7u8; 32])),
+                caller: CommandSigner::local_ed25519(SigningKey::from_bytes(&[8u8; 32])),
+            },
+            params,
+        )
+        .await
+}
+
+fn ss_guard_supervisor() -> (Arc<Supervisor>, Arc<AtomicUsize>) {
+    let captured = Arc::new(AtomicUsize::new(0));
+    let journal: Arc<dyn SagaJournal> = Arc::new(ProtocolRepositorySagaJournal::new(Arc::new(
+        InMemoryStorage::new(),
+    )));
+    let supervisor =
+        build_ss_supervisor(&captured, journal, Box::new(SsRecordingEventLog::default()));
+    (supervisor, Arc::new(AtomicUsize::new(0)))
+}
+
+fn ss_expect_aborted<T>(result: Result<T, SagaError>, want: u16) {
+    match result {
+        Err(SagaError::Aborted { code, message, .. }) => {
+            assert_eq!(code, want, "abort code (message: {message})");
+        }
+        Err(other) => panic!("expected an Aborted {want}, got {other:?}"),
+        Ok(_) => panic!("expected an Aborted {want}, the stream opened"),
+    }
+}
+
+/// An open input over the caller's `max_payload_bytes` is refused with
+/// `SCP-SAGA-13070` before the target reserves any stream escrow, and the
+/// outlet never runs. `{"a":1,"b":2}` is 13 canonical bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xctx_streaming_saga_rejects_payload_over_max_payload_bytes_at_open() {
+    let (supervisor, invoked) = ss_guard_supervisor();
+    let mut caller = ss_caller_state_for(SS_CALLER, SS_TARGET);
+    caller.governance_mut().outlet_interfaces[0].outbound_policy =
+        Some(scp_protocol::context::outlets::interface::OutboundPolicy {
+            max_payload_bytes: 12,
+            ..Default::default()
+        });
+    let result = Box::pin(ss_guarded_start(
+        &supervisor,
+        caller,
+        ss_paid_target_state(SS_TARGET),
+        serde_json::json!({ "a": 1, "b": 2 }),
+        None,
+        &invoked,
+    ))
+    .await;
+    ss_expect_aborted(result, 13070);
+    assert_eq!(invoked.load(Ordering::SeqCst), 0, "the outlet never runs");
+    assert_eq!(
+        ss_remaining_budget(&supervisor, &hex::encode(SS_TARGET), &ss_invoker()).await,
+        Amount::new(SS_GRANTED),
+        "no stream escrow was reserved"
+    );
+}
+
+/// The target is the one authority for the invocation token (spec 06
+/// §6.2.4 "Prepare"): a token in the caller's store is never read, a token in
+/// the target's store that fails the target's §7 validation is refused with
+/// `SCP-SAGA-13013`, and a `ucan_proof_id` the target's store cannot resolve
+/// with `SCP-SAGA-13012`. Each refusal releases the stream escrow and the
+/// outlet never runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xctx_streaming_saga_resolves_the_token_at_the_target() {
+    use scp_protocol::crypto::ucan::{Attenuation, UcanHeader, UcanPayload, UcanToken};
+
+    let mut nb = InvocationCaveats::empty();
+    nb.max_calls = Some(1);
+    // Signed by no key the supervisor resolves: the target's §7 validation
+    // refuses it.
+    let token = UcanToken {
+        header: UcanHeader::new(),
+        payload: UcanPayload {
+            iss: ss_creator(),
+            aud: ss_invoker().0,
+            exp: SS_NOW + 3_600,
+            nbf: None,
+            nnc: "0-00000000000000000000000000000000".to_owned(),
+            att: vec![Attenuation {
+                with: format!("scp:ctx:{}/outlet_call:{SS_OUTLET}", hex::encode(SS_TARGET)),
+                can: "*".to_owned(),
+            }],
+            prf: vec![],
+            fct: None,
+            nb: Some(nb),
+        },
+        signature: vec![0u8; 64],
+        encoded: "hdr.streaming-caveated.sig".to_owned(),
+    };
+
+    for (in_target_store, want) in [(true, 13013), (false, 13012)] {
+        let (supervisor, invoked) = ss_guard_supervisor();
+        let mut caller = ss_caller_state_for(SS_CALLER, SS_TARGET);
+        let mut target = ss_paid_target_state(SS_TARGET);
+        let store = if in_target_store {
+            &mut target
+        } else {
+            &mut caller
+        };
+        store
+            .xctx_ucan_proofs
+            .proofs
+            .insert("proof-stream".to_owned(), token.clone());
+        let result = Box::pin(ss_guarded_start(
+            &supervisor,
+            caller,
+            target,
+            serde_json::json!({ "a": 1, "b": 2 }),
+            Some("proof-stream".to_owned()),
+            &invoked,
+        ))
+        .await;
+        ss_expect_aborted(result, want);
+        assert_eq!(invoked.load(Ordering::SeqCst), 0, "the outlet never runs");
+        assert_eq!(
+            ss_remaining_budget(&supervisor, &hex::encode(SS_TARGET), &ss_invoker()).await,
+            Amount::new(SS_GRANTED),
+            "the refusal released the stream escrow"
+        );
+    }
+}
+
+/// A capped (`max_calls = 1`) `outlet_call` token for `SS_OUTLET` in
+/// `SS_TARGET`, issued by the target's creator to `ss_invoker` and signed by
+/// `creator_key`, so the target's §7 validation admits it.
+fn ss_capped_token(creator_key: &SigningKey) -> scp_protocol::crypto::ucan::UcanToken {
+    use ed25519_dalek::Signer as _;
+    use scp_protocol::crypto::ucan::{Attenuation, UcanHeader, UcanPayload, UcanToken};
+    let mut nb = InvocationCaveats::empty();
+    nb.max_calls = Some(1);
+    nb.origin_kind = Some(OutletKind::Action);
+    let signing_input = "hdr.streaming-capped";
+    UcanToken {
+        header: UcanHeader::new(),
+        payload: UcanPayload {
+            iss: ss_creator(),
+            aud: ss_invoker().0,
+            exp: SS_NOW + 3_600,
+            nbf: None,
+            nnc: "0-00000000000000000000000000000000".to_owned(),
+            att: vec![Attenuation {
+                with: format!("scp:ctx:{}/outlet_call:{SS_OUTLET}", hex::encode(SS_TARGET)),
+                can: "*".to_owned(),
+            }],
+            prf: vec![],
+            fct: None,
+            nb: Some(nb),
+        },
+        signature: creator_key
+            .sign(signing_input.as_bytes())
+            .to_bytes()
+            .to_vec(),
+        encoded: format!("{signing_input}.sig"),
+    }
+}
+
+/// The open carries the token the target resolved, or it is refused (spec 06
+/// §6.2.0.1, the streaming paragraph). The target resolves a validly signed
+/// capped token at the proof id; an open whose carried token is caveat-free,
+/// whether under another CID or under the capped token's own CID, is refused
+/// with `SCP-SAGA-13013` after Prepare-B admitted, so the capped token's
+/// `max_calls` cannot restart under a caveat-free token. Each refusal releases
+/// the stream escrow and the outlet never runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xctx_streaming_saga_refuses_a_carried_token_other_than_the_resolved_token() {
+    let creator_key = SigningKey::from_bytes(&[0x5C; 32]);
+    let creator_vk = creator_key.verifying_key();
+    let token = ss_capped_token(&creator_key);
+    let capped_cid = scp_protocol::crypto::ucan::revoke::compute_revocation_cid(&token.encoded);
+    for carried_cid in [SS_UCAN_CID.to_owned(), capped_cid] {
+        let captured = Arc::new(AtomicUsize::new(0));
+        let journal: Arc<dyn SagaJournal> = Arc::new(ProtocolRepositorySagaJournal::new(Arc::new(
+            InMemoryStorage::new(),
+        )));
+        let supervisor = build_ss_supervisor_resolving(
+            &captured,
+            journal,
+            Box::new(SsRecordingEventLog::default()),
+            Arc::new(move |did: &DID, _| (did.0 == ss_creator()).then_some(creator_vk)),
+        );
+        let invoked = Arc::new(AtomicUsize::new(0));
+        let mut target = ss_paid_target_state(SS_TARGET);
+        target
+            .xctx_ucan_proofs
+            .proofs
+            .insert("proof-capped".to_owned(), token.clone());
+        // The carried token: caveat-free but for the escrow bound, under
+        // `carried_cid`, with its binding recomputed so the open is
+        // well-formed apart from the token it names.
+        let (mut params, _) = ss_stream_params([0x61; 16]);
+        let caveats_jcs = params.caveats.to_canonical_json_bytes().expect("jcs");
+        params.identity.caveats_binding = compute_caveats_binding(
+            carried_cid.as_bytes(),
+            &params.request_id,
+            &ss_invoker().0,
+            SS_ESTIMATE,
+            &caveats_jcs,
+        );
+        params.ucan_cid = carried_cid.clone();
+        let result = Box::pin(ss_guarded_start_params(
+            &supervisor,
+            (ss_caller_state_for(SS_CALLER, SS_TARGET), target),
+            serde_json::json!({ "a": 1, "b": 2 }),
+            Some("proof-capped".to_owned()),
+            Arc::new(FiniteChunkExecutor {
+                data_chunks: 10,
+                invoked: Arc::clone(&invoked),
+            }),
+            params,
+        ))
+        .await;
+        match result {
+            Err(SagaError::Aborted { code, message, .. }) => {
+                assert_eq!(code, 13013, "{carried_cid}: {message}");
+                assert!(
+                    message.contains("is not the token target context"),
+                    "{carried_cid}: the open's token check refused, after Prepare-B admitted: \
+                     {message}"
+                );
+            }
+            Err(other) => panic!("{carried_cid}: expected an Aborted 13013, got {other:?}"),
+            Ok(_) => panic!("{carried_cid}: expected an Aborted 13013, the stream opened"),
+        }
+        assert_eq!(invoked.load(Ordering::SeqCst), 0, "the outlet never runs");
+        assert_eq!(
+            ss_remaining_budget(&supervisor, &hex::encode(SS_TARGET), &ss_invoker()).await,
+            Amount::new(SS_GRANTED),
+            "the refusal released the stream escrow"
+        );
+    }
+}
+
+/// Both contexts must approve the interface before calls are permitted (spec
+/// 06 §6.2.0.1): a saga over an interface the source proposed and the target
+/// never accepted (`approved_by_target = false`) is refused with
+/// `SCP-SAGA-13062` before any reservation, and the outlet never runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xctx_streaming_saga_refuses_an_interface_the_target_never_accepted() {
+    let (supervisor, invoked) = ss_guard_supervisor();
+    let mut caller = ss_caller_state_for(SS_CALLER, SS_TARGET);
+    caller.governance_mut().outlet_interfaces[0].approved_by_target = false;
+    let result = Box::pin(ss_guarded_start(
+        &supervisor,
+        caller,
+        ss_paid_target_state(SS_TARGET),
+        serde_json::json!({ "a": 1, "b": 2 }),
+        None,
+        &invoked,
+    ))
+    .await;
+    ss_expect_aborted(result, 13062);
+    assert_eq!(invoked.load(Ordering::SeqCst), 0, "the outlet never runs");
+    assert_eq!(
+        ss_remaining_budget(&supervisor, &hex::encode(SS_TARGET), &ss_invoker()).await,
+        Amount::new(SS_GRANTED),
+        "no stream escrow was reserved"
+    );
+}
+
+/// §5.4.5 (Per chunk) fixes the registered `cost.amount` as the per-chunk
+/// accrual unit, so an open of the paid outlet (registered cost 10) at a zero
+/// per-chunk cost, which would run on zero escrow, is refused at Prepare-B
+/// with `SCP-SAGA-13067`. The refusal releases the stream escrow, opens no
+/// stream, and the outlet never runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xctx_streaming_saga_refuses_a_per_chunk_cost_that_differs_from_the_registered_cost() {
+    let (supervisor, invoked) = ss_guard_supervisor();
+    let (mut params, _) = ss_stream_params([0x61; 16]);
+    params.cost_per_chunk = Amount::new(0);
+    let result = Box::pin(ss_guarded_start_params(
+        &supervisor,
+        (
+            ss_caller_state_for(SS_CALLER, SS_TARGET),
+            ss_paid_target_state(SS_TARGET),
+        ),
+        serde_json::json!({ "a": 1, "b": 2 }),
+        None,
+        Arc::new(FiniteChunkExecutor {
+            data_chunks: 10,
+            invoked: Arc::clone(&invoked),
+        }),
+        params,
+    ))
+    .await;
+    match result {
+        Err(SagaError::Aborted { code, message, .. }) => {
+            assert_eq!(code, 13067, "{message}");
+            assert!(
+                message.contains("differs from outlet"),
+                "Prepare-B refused the split-source cost: {message}"
+            );
+        }
+        Err(other) => panic!("expected an Aborted 13067, got {other:?}"),
+        Ok(_) => panic!("expected an Aborted 13067, the stream opened"),
+    }
+    assert_eq!(invoked.load(Ordering::SeqCst), 0, "the outlet never runs");
+    assert_eq!(
+        ss_remaining_budget(&supervisor, &hex::encode(SS_TARGET), &ss_invoker()).await,
+        Amount::new(SS_GRANTED),
+        "the refusal released the stream escrow"
+    );
+}
+
+/// The canonical length of a chunk's whole payload, as the target measures
+/// it (spec 06 §6.2.0.1).
+fn ss_payload_len(payload: &ChunkPayload) -> u32 {
+    let len = scp_protocol::context::outlets::guard::forwarded_chunk_jcs_len(payload)
+        .expect("a test payload has a canonical encoding");
+    u32::try_from(len).expect("a test payload fits u32")
+}
+
+/// The target's `max_response_bytes` bounds the canonical bytes of the whole
+/// payload of the stream's chunks together: each
+/// `{"@type":"data","value":{"result":N}}` is 37 bytes, so a 111-byte limit
+/// forwards three data chunks and ends the stream with `SCP-SAGA-13071` in
+/// place of the fourth, and the seal still resolves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xctx_streaming_saga_ends_stream_at_cumulative_max_response_bytes() {
+    let data_len = ss_payload_len(&ChunkPayload::Data {
+        value: serde_json::json!({ "result": 0 }),
+    });
+    assert_eq!(data_len, 37, "the whole data payload, its tag included");
+    let (supervisor, invoked) = ss_guard_supervisor();
+    let mut target = ss_paid_target_state(SS_TARGET);
+    ss_push_interface(&mut target, SS_CALLER, SS_TARGET);
+    target.governance_mut().outlet_interfaces[0].inbound_policy =
+        Some(scp_protocol::context::outlets::interface::InboundPolicy {
+            max_response_bytes: 3 * data_len,
+            ..Default::default()
+        });
+    let mut handle = Box::pin(ss_guarded_start(
+        &supervisor,
+        ss_caller_state_for(SS_CALLER, SS_TARGET),
+        target,
+        serde_json::json!({ "a": 1, "b": 2 }),
+        None,
+        &invoked,
+    ))
+    .await
+    .expect("the stream opens");
+
+    let mut frames = Vec::new();
+    while let Ok(Some(frame)) =
+        tokio::time::timeout(Duration::from_secs(5), handle.receiver.recv()).await
+    {
+        let terminal = matches!(
+            frame.payload,
+            ChunkPayload::End { .. } | ChunkPayload::Error { .. }
+        );
+        frames.push(frame);
+        if terminal {
+            break;
+        }
+    }
+    let data = frames
+        .iter()
+        .filter(|f| matches!(f.payload, ChunkPayload::Data { .. }))
+        .count();
+    assert_eq!(data, 3, "three 37-byte data chunks fit a 111-byte limit");
+    match &frames.last().expect("a terminal").payload {
+        ChunkPayload::Error { code, terminal, .. } => {
+            assert_eq!(code, "SCP-SAGA-13071");
+            assert!(*terminal);
+        }
+        other => panic!("expected the 13071 terminal, got {other:?}"),
+    }
+}
+
+/// Opens the guarded stream against `max_response_bytes` with an outlet that
+/// sends `chunks`, and returns every frame up to the terminal.
+async fn ss_frames_under_byte_limit(
+    max_response_bytes: u32,
+    chunks: Vec<ChunkPayload>,
+) -> Vec<OutletStreamChunk> {
+    let (supervisor, _invoked) = ss_guard_supervisor();
+    let mut target = ss_paid_target_state(SS_TARGET);
+    ss_push_interface(&mut target, SS_CALLER, SS_TARGET);
+    target.governance_mut().outlet_interfaces[0].inbound_policy =
+        Some(scp_protocol::context::outlets::interface::InboundPolicy {
+            max_response_bytes,
+            ..Default::default()
+        });
+    let mut handle = Box::pin(ss_guarded_start_with(
+        &supervisor,
+        ss_caller_state_for(SS_CALLER, SS_TARGET),
+        target,
+        serde_json::json!({ "a": 1, "b": 2 }),
+        None,
+        Arc::new(ScriptedChunkExecutor { chunks }),
+    ))
+    .await
+    .expect("the stream opens");
+    let mut frames = Vec::new();
+    while let Ok(Some(frame)) =
+        tokio::time::timeout(Duration::from_secs(5), handle.receiver.recv()).await
+    {
+        let terminal = matches!(
+            frame.payload,
+            ChunkPayload::End { .. } | ChunkPayload::Error { .. }
+        );
+        frames.push(frame);
+        if terminal {
+            break;
+        }
+    }
+    frames
+}
+
+/// The refusal names the limit and never the refused length (the target
+/// logs that).
+fn ss_assert_13071_terminal(frames: &[OutletStreamChunk], limit: u32, refused_len: u32) {
+    match &frames.last().expect("a terminal").payload {
+        ChunkPayload::Error {
+            code,
+            message,
+            terminal,
+        } => {
+            assert_eq!(code, "SCP-SAGA-13071");
+            assert!(*terminal);
+            assert!(
+                message.contains(&format!("max_response_bytes {limit}")),
+                "the refusal names the limit: {message}"
+            );
+            assert!(
+                !message.contains(&refused_len.to_string()),
+                "the refusal does not carry the refused length: {message}"
+            );
+        }
+        other => panic!("expected the 13071 terminal, got {other:?}"),
+    }
+}
+
+/// An end chunk counts its whole payload against `max_response_bytes`, its
+/// provenance included: with no data chunk, an end chunk one byte over the
+/// limit ends the stream with `SCP-SAGA-13071` in its place, although its
+/// aggregate alone fits the limit many times over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xctx_streaming_saga_counts_the_end_aggregate_against_max_response_bytes() {
+    let aggregate = serde_json::json!({ "result": 1 });
+    let end = ChunkPayload::End {
+        aggregate: aggregate.clone(),
+        provenance: ss_provenance(),
+        execution_time_ms: 1,
+    };
+    let refused_len = ss_payload_len(&end);
+    let limit = refused_len - 1;
+    let aggregate_len = ss_payload_len(&ChunkPayload::Data { value: aggregate });
+    assert!(
+        aggregate_len * 2 < limit,
+        "the provenance, not the aggregate, takes the end chunk over the limit"
+    );
+    let frames = Box::pin(ss_frames_under_byte_limit(limit, vec![end])).await;
+    assert!(
+        !frames
+            .iter()
+            .any(|f| matches!(f.payload, ChunkPayload::End { .. })),
+        "the over-limit end chunk is never forwarded"
+    );
+    ss_assert_13071_terminal(&frames, limit, refused_len);
+}
+
+/// A progress chunk counts its whole payload against `max_response_bytes`:
+/// a progress chunk one byte over the limit ends the stream with
+/// `SCP-SAGA-13071` in its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xctx_streaming_saga_counts_a_progress_note_against_max_response_bytes() {
+    let progress = ChunkPayload::Progress {
+        pct: 5_000,
+        note: Some("n".repeat(39)),
+    };
+    let refused_len = ss_payload_len(&progress);
+    let limit = refused_len - 1;
+    let frames = Box::pin(ss_frames_under_byte_limit(
+        limit,
+        vec![
+            progress,
+            ChunkPayload::End {
+                aggregate: serde_json::json!({ "result": 0 }),
+                provenance: ss_provenance(),
+                execution_time_ms: 1,
+            },
+        ],
+    ))
+    .await;
+    assert!(
+        !frames
+            .iter()
+            .any(|f| matches!(f.payload, ChunkPayload::Progress { .. })),
+        "the over-limit progress chunk is never forwarded"
+    );
+    ss_assert_13071_terminal(&frames, limit, refused_len);
 }

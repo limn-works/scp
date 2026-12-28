@@ -19106,6 +19106,110 @@ async fn xctx_saga_happy_path_commits_and_executes_once() {
     assert_eq!(xctx_invoked.4, expected_leaf_secs);
 }
 
+/// A response over the target's `max_response_bytes` ends the unary saga
+/// `Aborted` with `SCP-SAGA-13071` (spec 06 §6.2.0.1 "Size and provenance
+/// checks"): the outlet ran once, neither log records the invocation, and the
+/// abort released the caller's reservation, so a follow-up is not `SagaBusy`.
+/// `{"result":3}` is 12 canonical bytes against an 11-byte limit.
+#[tokio::test]
+async fn xctx_saga_refused_response_aborts_without_recording() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let creator_did = "did:dht:z6MkXctxRefusedCreator".to_owned();
+    let creator_key = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]).verifying_key();
+    let event_log = RecordingEventLog::default();
+    let supervisor = xctx_supervisor_with_event_log(
+        creator_did.clone(),
+        creator_key,
+        Box::new(event_log.clone()),
+    );
+    let caller_did = "did:dht:z6MkXctxRefusedCaller";
+    let caller_state = xctx_caller_state(caller_did, &creator_did);
+    let mut target_state = xctx_target_state(caller_did, &creator_did);
+    target_state.governance_mut().outlet_interfaces.push(
+        scp_protocol::context::outlets::interface::OutletInterface {
+            source_context: hex::encode(XCTX_CALLER),
+            target_context: hex::encode(XCTX_TARGET),
+            outlet_id: XCTX_OUTLET.to_owned(),
+            rate_limit: None,
+            inbound_rate_limit: None,
+            per_caller_rate_limit: None,
+            approved_by_source: true,
+            approved_by_target: true,
+            outbound_policy: None,
+            inbound_policy: Some(scp_protocol::context::outlets::interface::InboundPolicy {
+                max_response_bytes: 11,
+                ..Default::default()
+            }),
+        },
+    );
+    Box::pin(spawn_xctx_pair(&supervisor, caller_state, target_state)).await;
+
+    let target_signing = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+    let caller_signing = ed25519_dalek::SigningKey::from_bytes(&[8u8; 32]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let start = |nonce: [u8; 16]| {
+        let calls = Arc::clone(&calls);
+        let now_ms = supervisor.clock_ref_for_test().expect("clock").now_millis();
+        supervisor.start_cross_context_outlet_invocation_saga(
+            CrossContextOutletInvocationRequest {
+                caller_context_id: XCTX_CALLER,
+                target_context_id: XCTX_TARGET,
+                caller_did: DID(caller_did.to_owned()),
+                outlet_registration_id: XCTX_OUTLET.to_owned(),
+                ucan_proof_id: None,
+                input: serde_json::json!({ "a": 1, "b": 2 }),
+                asserted_chain_depth: 1,
+                asserted_nonce: nonce,
+                asserted_timestamp_ms: now_ms,
+            },
+            SagaSigners {
+                target: CommandSigner::local_ed25519(target_signing.clone()),
+                caller: CommandSigner::local_ed25519(caller_signing.clone()),
+            },
+            move |_v: serde_json::Value| {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(serde_json::json!({ "result": 3 }))
+                }
+            },
+        )
+    };
+
+    let err = Box::pin(start([0x51u8; 16]))
+        .await
+        .expect_err("a 12-byte response exceeds an 11-byte limit");
+    assert!(
+        matches!(err, SagaError::Aborted { code: 13071, .. }),
+        "expected Aborted 13071, got {err:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the outlet ran once");
+    let events = event_log
+        .events
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(
+        !events.iter().any(|(_, event_type, _, _, _)| {
+            matches!(
+                event_type,
+                scp_event_log::EventType::OutletInvoked
+                    | scp_event_log::EventType::CrossContextOutletInvoked
+            )
+        }),
+        "a refused response records the invocation on neither log"
+    );
+
+    let err2 = Box::pin(start([0x52u8; 16]))
+        .await
+        .expect_err("the follow-up is refused the same way");
+    assert!(
+        matches!(err2, SagaError::Aborted { code: 13071, .. }),
+        "the abort released the reservation (no SagaBusy), got {err2:?}"
+    );
+}
+
 /// #2196 — a non-active (Closing) CALLER context rejects the UNARY
 /// cross-context outlet-invocation saga at Prepare-A's caller-side reserve
 /// (`reserve_outlet_economy`, gated by `ensure_context_active`), surfacing
@@ -19249,6 +19353,9 @@ async fn xctx_saga_prepare_b_confused_deputy_aborts_no_execution() {
     )
     .await
     .expect("mint");
+    // The target is the one authority for the token (spec 06 §6.2.4
+    // "Prepare"): Prepare-B resolves it from B's store and validates it in
+    // full; the caller reads no store.
     target_state
         .xctx_ucan_proofs
         .proofs
@@ -20281,6 +20388,8 @@ fn divergence_ctx<'a>(
                 recorded_timestamp_ms: 1_700_000_000,
                 recorded_nonce: nonce,
                 recorded_chain_depth: 3,
+                inbound_policy: None,
+                caveat_binding: None,
             },
         ),
         committed: None,
@@ -23504,7 +23613,10 @@ fn build_prepared_a_fields_with_escrow_for_test()
         generation: 1,
         ticket,
     };
-    scp_runtime_core::context::actor::commands::PreparedAFields { reservation }
+    scp_runtime_core::context::actor::commands::PreparedAFields {
+        reservation,
+        require_provenance: true,
+    }
 }
 
 /// `drain_terminal_reservation` with `reached_needs_repair == true` HOLDS the
@@ -23606,7 +23718,10 @@ fn build_prepared_a_fields_for_test() -> scp_runtime_core::context::actor::comma
         generation: 1,
         ticket,
     };
-    scp_runtime_core::context::actor::commands::PreparedAFields { reservation }
+    scp_runtime_core::context::actor::commands::PreparedAFields {
+        reservation,
+        require_provenance: true,
+    }
 }
 
 /// `extract_abort_reservation` must recover the `#[must_use]` ticket-bearing

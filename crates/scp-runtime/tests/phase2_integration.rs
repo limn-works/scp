@@ -42,9 +42,7 @@ use scp_protocol::context::roles::{
 };
 use scp_protocol::context::{ContextParams, ContextState, MemoryScope};
 use scp_runtime_core::context::ContextHandle;
-use scp_runtime_core::context::outlets::invoke::{
-    has_outlet_call_capability, invoke_outlet_aggregating,
-};
+use scp_runtime_core::context::outlets::invoke::has_outlet_call_capability;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -551,20 +549,43 @@ async fn phase2_end_to_end_integration() {
 
     let outlet_input = serde_json::json!({"operation": "add", "a": 1, "b": 2});
 
-    let (outlet_output, outlet_invoked_event, _consequences, _receipt) = invoke_outlet_aggregating(
-        &context,
-        &outlet_registry,
-        &role_state,
-        &"calculator".to_owned(),
-        outlet_input,
-        &bob_did,
-        None,
-        calculator_executor,
-        None::<&mut scp_runtime_core::context::outlets::invoke::OutletEconomyContext<'_>>,
-        None,
+    // An outlet runs only through the supervisor's guarded path
+    // (`Supervisor::invoke_outlet_with_economy`, spec 07 §7.3.8), which has its
+    // own tests. This flow checks the input against the registered schema,
+    // runs the executor, and logs the `OutletInvoked` record the invocation
+    // produces.
+    let registration = outlet_registry
+        .get("calculator")
+        .expect("the calculator outlet is registered");
+    scp_protocol::context::outlets::validate_value_against_schema(
+        &outlet_input,
+        &registration.schema.input_schema,
     )
-    .await
-    .expect("outlet invocation should succeed");
+    .expect("the input matches the calculator's input schema");
+    let input_hash = scp_protocol::context::outlets::lifecycle::sha256_json(&outlet_input)
+        .expect("the input has a canonical form");
+    let outlet_output = calculator_executor(outlet_input)
+        .await
+        .expect("outlet invocation should succeed");
+    let outlet_invoked_event = scp_protocol::context::outlets::lifecycle::OutletInvokedEvent {
+        request_id: "phase2-calculator".to_owned(),
+        outlet_id: "calculator".to_owned(),
+        invoker_did: bob_did.clone(),
+        status: OutletStatus::Success,
+        execution_time_ms: 0,
+        input_hash,
+        output_hash: Some(
+            scp_protocol::context::outlets::lifecycle::sha256_json(&outlet_output)
+                .expect("the output has a canonical form"),
+        ),
+        cost: None,
+        stream_chunk_count: 0,
+        chunks_billed: 0,
+        stream_manifest_hash: [0u8; 32],
+        stream_terminal_status: scp_protocol::context::outlets::stream::StreamTerminalStatus::Ok,
+        cancel_ack_seq: None,
+        audit_anomaly: None,
+    };
 
     // Verify the result.
     assert_eq!(

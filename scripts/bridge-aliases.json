@@ -419,20 +419,6 @@
       ]
     },
     {
-      "canonical": "outlet_invoke_cross_context",
-      "category": "outlets",
-      "pyo3": [
-        "py_outlet_invoke_cross_context",
-        "outlet_invoke_cross_context"
-      ],
-      "uniffi": [
-        "outlet_invoke_cross_context"
-      ],
-      "napi": [
-        "outlet_invoke_cross_context"
-      ]
-    },
-    {
       "canonical": "outlet_invoke_cross_context_saga",
       "category": "outlets",
       "pyo3": [
