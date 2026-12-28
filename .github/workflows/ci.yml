@@ -2274,10 +2274,12 @@ jobs:
         if: matrix.leg == 'testing-2'
         run: |
           cargo nextest run --no-tests=fail -p scp-testing --features openmls_basic_credential/test-utils,serde_json/unbounded_depth,scp-core/outlet-capability-test-grant,tokio/test-util,scp-runtime/outlet-capability-test-grant,scp-runtime/saga-witness-test-mint,scp-platform/filesystem,scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing --partition count:2/2
-      - name: Run scp-platform's tests
+      # In run 52238694648 this leg took 53 s with scp-platform alone and the identity legs
+      # 120 s, so it also tests the crates scp-platform is built from.
+      - name: Run the tests of scp-platform and the crates it is built from
         if: matrix.leg == 'platform'
         run: |
-          cargo nextest run --no-tests=fail -p scp-platform --features scp-platform/file,scp-platform/filesystem,scp-platform/sqlite
+          cargo nextest run --no-tests=fail -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-kel -p scp-platform --features scp-platform/file,scp-platform/filesystem,scp-platform/sqlite,scp-clock/testing,scp-crypto/testing,scp-did/testing,scp-sqlite-pools/testing
       # In merge-queue run 52192252824 the crate's 5,573 tests compiled in 52 s and ran for
       # 51 s, so each leg compiles them all and runs half.
       - name: Run the first half of scp-protocol's tests
@@ -2290,14 +2292,14 @@ jobs:
           cargo nextest run --no-tests=fail -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth --partition count:2/2
       # These crates' 2,319 tests compiled in 44 s and ran for 49 s in merge-queue run
       # 52220116626, so each leg compiles them all and runs half.
-      - name: Run the first half of the tests of the identity, cryptography and client crates
+      - name: Run the first half of the tests of the identity, MLS and client crates
         if: matrix.leg == 'identity'
         run: |
-          cargo nextest run --no-tests=fail -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-kel -p scp-dht -p scp-identity -p scp-event-log -p scp-participant -p scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,scp-sqlite-pools/testing --partition count:1/2
-      - name: Run the second half of the tests of the identity, cryptography and client crates
+          cargo nextest run --no-tests=fail -p scp-dht -p scp-identity -p scp-event-log -p scp-participant -p scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht --partition count:1/2
+      - name: Run the second half of the tests of the identity, MLS and client crates
         if: matrix.leg == 'identity-2'
         run: |
-          cargo nextest run --no-tests=fail -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-kel -p scp-dht -p scp-identity -p scp-event-log -p scp-participant -p scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,scp-sqlite-pools/testing --partition count:2/2
+          cargo nextest run --no-tests=fail -p scp-dht -p scp-identity -p scp-event-log -p scp-participant -p scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht --partition count:2/2
       - name: Run the tests of the transport and media crates
         if: matrix.leg == 'transport'
         run: |

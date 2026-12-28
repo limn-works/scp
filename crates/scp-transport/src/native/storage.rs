@@ -16,7 +16,7 @@
 //! See ADR-004 in `.docs/adrs/phase-1.md` for the full specification.
 
 use scp_clock::Clock;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -653,8 +653,9 @@ impl BlobEntry {
 struct Rows {
     /// `blob_id` to the rows of that blob, by `routing_id`.
     by_blob: HashMap<[u8; 32], HashMap<[u8; 32], BlobEntry>>,
-    /// `routing_id` to the `blob_id`s of its rows.
-    by_routing: HashMap<[u8; 32], HashSet<[u8; 32]>>,
+    /// `routing_id` to the (`stored_at`, `blob_id`) of its rows, which sorts
+    /// them in query order, so a page reads only from its cursor on.
+    by_routing: HashMap<[u8; 32], BTreeSet<(u64, [u8; 32])>>,
     /// The number of rows.
     len: usize,
 }
@@ -668,19 +669,19 @@ impl Rows {
     fn insert(&mut self, entry: BlobEntry) {
         let routing_id = entry.stored_blob.routing_id;
         let blob_id = entry.stored_blob.blob_id;
-        if self
+        let stored_at = entry.stored_blob.stored_at;
+        let replaced = self
             .by_blob
             .entry(blob_id)
             .or_default()
-            .insert(routing_id, entry)
-            .is_none()
-        {
+            .insert(routing_id, entry);
+        let order = self.by_routing.entry(routing_id).or_default();
+        if let Some(old) = replaced {
+            order.remove(&(old.stored_blob.stored_at, blob_id));
+        } else {
             self.len += 1;
         }
-        self.by_routing
-            .entry(routing_id)
-            .or_default()
-            .insert(blob_id);
+        order.insert((stored_at, blob_id));
     }
 
     /// Removes the row at the pair.
@@ -690,9 +691,9 @@ impl Rows {
         if rows.is_empty() {
             self.by_blob.remove(blob_id);
         }
-        if let Some(ids) = self.by_routing.get_mut(routing_id) {
-            ids.remove(blob_id);
-            if ids.is_empty() {
+        if let Some(order) = self.by_routing.get_mut(routing_id) {
+            order.remove(&(entry.stored_blob.stored_at, *blob_id));
+            if order.is_empty() {
                 self.by_routing.remove(routing_id);
             }
         }
@@ -902,24 +903,22 @@ impl BlobStorage for InMemoryBlobStorage {
     ) -> Result<Vec<StoredBlob>, StorageError> {
         let now = (self.clock)();
         let rows = self.rows.read().await;
-        let Some(blob_ids) = rows.by_routing.get(routing_id) else {
+        let Some(order) = rows.by_routing.get(routing_id) else {
             return Ok(Vec::new());
         };
-        // Filter, order and limit over references, then copy only the bodies
-        // the limit keeps.
-        let mut kept: Vec<&StoredBlob> = blob_ids
-            .iter()
-            .filter_map(|id| {
-                let entry = rows.row(routing_id, id)?;
-                (!entry.expired(now)
-                    && filter.admits(entry.stored_blob.lifetime)
-                    && cursor.admits(entry.stored_blob.stored_at, &entry.stored_blob.blob_id))
-                .then_some(&entry.stored_blob)
+        let from = (cursor.floor(), cursor.after_blob().unwrap_or_default());
+        Ok(order
+            .range(from..)
+            .filter_map(|(_, blob_id)| rows.row(routing_id, blob_id))
+            .filter(|entry| {
+                let blob = &entry.stored_blob;
+                !entry.expired(now)
+                    && filter.admits(blob.lifetime)
+                    && cursor.admits(blob.stored_at, &blob.blob_id)
             })
-            .collect();
-        kept.sort_by_key(|blob| (blob.stored_at, blob.blob_id));
-        kept.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-        Ok(kept.into_iter().cloned().collect())
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .map(|entry| entry.stored_blob.clone())
+            .collect())
     }
 
     async fn delete(&self, blob_id: &[u8; 32]) -> Result<bool, StorageError> {
@@ -1523,6 +1522,58 @@ mod tests {
         for window in results.windows(2) {
             assert!(window[0].stored_at <= window[1].stored_at);
         }
+    }
+
+    /// A blob stored again moves to the place of its new `stored_at`: a
+    /// one-row page at a time reads each blob once, in order, and a deleted
+    /// blob is on no page.
+    #[tokio::test]
+    async fn query_pages_follow_a_blob_stored_again() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let now = Arc::new(AtomicU64::new(0));
+        let clock = Arc::clone(&now);
+        let storage =
+            InMemoryBlobStorage::with_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+        let routing_id = [0xCD; 32];
+        for (at, id) in [(10, 3u8), (10, 1), (10, 2), (20, 4), (30, 1)] {
+            now.store(at, Ordering::SeqCst);
+            storage
+                .store(
+                    routing_id,
+                    [id; 32],
+                    None,
+                    crate::native::storage::StoredLifetime::Ttl(3600),
+                    vec![id],
+                )
+                .await
+                .unwrap();
+        }
+        assert!(storage.delete(&[2; 32]).await.unwrap());
+
+        let mut read = Vec::new();
+        let mut cursor = crate::native::storage::QueryCursor::All;
+        loop {
+            let page = storage
+                .query(
+                    &routing_id,
+                    cursor,
+                    crate::native::storage::LifetimeFilter::Any,
+                    1,
+                )
+                .await
+                .unwrap();
+            let [row] = page.as_slice() else {
+                assert!(page.is_empty());
+                break;
+            };
+            read.push((row.stored_at, row.blob_id[0]));
+            cursor = crate::native::storage::QueryCursor::After {
+                since: row.stored_at,
+                blob_id: row.blob_id,
+            };
+        }
+        assert_eq!(read, [(10, 3), (20, 4), (30, 1)]);
     }
 
     #[tokio::test]

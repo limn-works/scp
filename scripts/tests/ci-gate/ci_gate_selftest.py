@@ -10125,7 +10125,9 @@ RUST_TEST_SHARDS = (
         "scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing --partition count:2/2"
     ),
     (
-        f"{NEXTEST} -p scp-platform --features scp-platform/file,scp-platform/filesystem,scp-platform/sqlite"
+        f"{NEXTEST} -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did "
+        "-p scp-kel -p scp-platform --features scp-platform/file,scp-platform/filesystem,"
+        "scp-platform/sqlite,scp-clock/testing,scp-crypto/testing,scp-did/testing,scp-sqlite-pools/testing"
     ),
     (
         f"{NEXTEST} -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth "
@@ -10136,20 +10138,18 @@ RUST_TEST_SHARDS = (
         "--partition count:2/2"
     ),
     (
-        f"{NEXTEST} -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p "
-        "scp-kel -p scp-dht -p scp-identity -p scp-event-log -p scp-participant -p "
+        f"{NEXTEST} -p scp-dht -p scp-identity -p scp-event-log -p scp-participant -p "
         "scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p "
         "scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,"
-        "scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,"
-        "scp-sqlite-pools/testing --partition count:1/2"
+        "scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht "
+        "--partition count:1/2"
     ),
     (
-        f"{NEXTEST} -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p "
-        "scp-kel -p scp-dht -p scp-identity -p scp-event-log -p scp-participant -p "
+        f"{NEXTEST} -p scp-dht -p scp-identity -p scp-event-log -p scp-participant -p "
         "scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p "
         "scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,"
-        "scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,"
-        "scp-sqlite-pools/testing --partition count:2/2"
+        "scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht "
+        "--partition count:2/2"
     ),
     (
         f"{NEXTEST} -p scp-transport -p scp-media --features "
