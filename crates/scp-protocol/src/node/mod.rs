@@ -84,7 +84,7 @@ pub use resolve::{
 };
 pub use service::{
     AdmittedServiceRecord, EncodedServiceRecord, IDENTITY_LINK_ATTESTATION_TYPE,
-    IDENTITY_PRIVATE_STATE_TYPE, IdentityLinkEntryError, IdentityLinkError,
+    IDENTITY_PRIVATE_STATE_TYPE, IdentityLinkEntryError, IdentityLinkError, IdentityLinkVerdict,
     MAX_IDENTITY_LINK_ENTRIES, SCP_NODE_TYPE, SERVICE_RECORD_FRAME_VERSION, ServiceEntry,
     ServiceRecord, ServiceRecordDecodeError, ServiceRecordEncodeError, ServiceRecordFrame,
     ServiceRecordVerifyError, SignedServiceRecord, VerifiedServiceRecord,

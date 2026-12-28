@@ -12,6 +12,7 @@ use scp_crypto::p256::sign_prehash_rfc6979;
 use scp_did::{DID, NodeUrl};
 
 use super::*;
+use crate::crypto::class_arm::ClassArmError;
 use crate::identity::attestation::{
     ATTESTATION_TYPE_IDENTITY_LINK, AttestationClaim, AttestationEvidence, IdentityLinkAttestation,
     VerificationMethod,
@@ -510,6 +511,64 @@ fn identity_link_entries_refuse_an_unverified_attestation() -> TestResult {
             &state,
             now
         ),
+        Ok(())
+    );
+    Ok(())
+}
+
+/// A revoked attestation gets no entry and refuses nothing else, while
+/// `verify_identity_link` refuses it with `Revoked`; an attestation checked
+/// under another identity's `ResolvedState` is refused at the key, and the
+/// expiry second itself is expired (§3.5.3, §3.5.4 step 4).
+///
+/// Mutants: drop the revocation check; take the key from any state handed
+/// in; expire only after `expires_at`.
+#[test]
+fn identity_link_checks_refuse_revoked_foreign_state_and_the_expiry_second() -> TestResult {
+    let log = log_of(1)?;
+    let state = log.resolved()?;
+    let now = SystemTime::now();
+    let mut revoked = attestation(&log, ACTIVE_SEED, "github", "octocat")?;
+    revoked.revocation_status = RevocationStatus::Revoked {
+        revoked_at: 1_200,
+        reason: String::new(),
+        revoked_by: DID::from(log.identifier.to_string()),
+    };
+    sign(&mut revoked, ACTIVE_SEED)?;
+    let kept = attestation(&log, ACTIVE_SEED, "mastodon", "a")?;
+    let entries = identity_link_entries(
+        &log.identifier,
+        &state,
+        &[revoked.clone(), kept.clone()],
+        now,
+    )?;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].service_endpoint, kept.id);
+    assert_eq!(
+        verify_identity_link(&log.identifier, &revoked, &state, now),
+        Err(IdentityLinkError::Revoked)
+    );
+
+    let other = incept(0x51, 0x52, 0x53)?;
+    assert_eq!(
+        verify_identity_link(&log.identifier, &kept, &other.resolved()?, now),
+        Err(IdentityLinkError::Signature(ClassArmError::Key(
+            crate::crypto::anchored_key::AnchoredKeyError::IdentityMismatch
+        )))
+    );
+
+    let mut expiring = attestation(&log, ACTIVE_SEED, "github", "octocat")?;
+    let now_secs = now.duration_since(std::time::UNIX_EPOCH)?.as_secs();
+    expiring.expires_at = Some(now_secs);
+    sign(&mut expiring, ACTIVE_SEED)?;
+    assert_eq!(
+        verify_identity_link(&log.identifier, &expiring, &state, now),
+        Err(IdentityLinkError::Expired)
+    );
+    expiring.expires_at = Some(now_secs + 1);
+    sign(&mut expiring, ACTIVE_SEED)?;
+    assert_eq!(
+        verify_identity_link(&log.identifier, &expiring, &state, now),
         Ok(())
     );
     Ok(())

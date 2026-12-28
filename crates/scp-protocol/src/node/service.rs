@@ -54,7 +54,9 @@ use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::crypto::class_arm::ClassArmError;
-use crate::identity::attestation::{IdentityLinkAttestation, registry_verification_method};
+use crate::identity::attestation::{
+    AttestationClass, IdentityLinkAttestation, registry_verification_method,
+};
 use crate::identity::attestation_p256::verify_identity_link_p256;
 use crate::trust::attestation::RevocationStatus;
 
@@ -241,10 +243,7 @@ pub fn verify_identity_link(
     let now_secs = now
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
-    if attestation
-        .expires_at
-        .is_some_and(|expires_at| now_secs >= expires_at)
-    {
+    if attestation.is_time_expired(now_secs) {
         return Err(IdentityLinkError::Expired);
     }
     // Stub — see PQ-014: the attestation verifies under the P-256 `#active`
@@ -299,9 +298,27 @@ pub fn identity_link_entries(
     Ok(entries)
 }
 
-/// Verifies `entry` of `record` as the identity's claim to `attestation`,
-/// the attestation the entry's `serviceEndpoint` names (§3.5.3 "A reader
-/// binds each entry to the record").
+/// What a bound identity-link entry is (§3.5.3, §3.5.0).
+///
+/// Only a Class 1 method's link is verified; a Class 2 method's link waits on the
+/// consumer's fetch of its proof resource and carries zero trust until then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityLinkVerdict {
+    /// Bound to the identity, and its method (`Oauth`, `ChallengeResponse`)
+    /// is Class 1: the `#active` signature is the whole proof (§3.5.4
+    /// Class 1 step 6).
+    Verified,
+    /// Bound to the identity, and its method (`SignedPost`, `DnsRecord`) is
+    /// Class 2: §3.5.4 step 3's unverified state, which a consumer treats as
+    /// no attestation until its own fetch of the proof resource confirms it.
+    Unverified,
+}
+
+/// Verifies `entry` of `record` as the identity's claim to `attestation`.
+///
+/// `attestation` is the one the entry's `serviceEndpoint` names (§3.5.3 "A
+/// reader binds each entry to the record"), and the verdict says whether
+/// the bound link is verified or, for a Class 2 method, unverified.
 ///
 /// The entry must be an `ScpIdentityLinkAttestation` entry the record
 /// carries, its fragment must name the record's identifier and the
@@ -319,7 +336,7 @@ pub fn verify_identity_link_entry(
     attestation: &IdentityLinkAttestation,
     issuer_state: &ResolvedState,
     now: SystemTime,
-) -> Result<(), IdentityLinkError> {
+) -> Result<IdentityLinkVerdict, IdentityLinkError> {
     if entry.entry_type != IDENTITY_LINK_ATTESTATION_TYPE {
         return Err(IdentityLinkError::NotIdentityLinkEntry);
     }
@@ -338,7 +355,11 @@ pub fn verify_identity_link_entry(
     {
         return Err(IdentityLinkError::EntryUnbound);
     }
-    verify_identity_link(&identifier, attestation, issuer_state, now)
+    verify_identity_link(&identifier, attestation, issuer_state, now)?;
+    Ok(match attestation.evidence.method.attestation_class() {
+        AttestationClass::Cryptographic => IdentityLinkVerdict::Verified,
+        AttestationClass::Reference => IdentityLinkVerdict::Unverified,
+    })
 }
 
 /// The record a writer encodes, `(identifier, sequence, entries)`

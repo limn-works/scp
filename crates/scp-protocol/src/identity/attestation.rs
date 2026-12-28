@@ -489,13 +489,16 @@ pub struct IdentityLinkAttestation {
 pub const ATTESTATION_TYPE_IDENTITY_LINK: &str = "identity_link";
 
 impl IdentityLinkAttestation {
-    /// Returns whether this attestation has expired based on `expires_at`.
+    /// Returns whether this attestation has expired at `now_secs`: at every
+    /// `now_secs >= expires_at`, the one comparison `03-identity.md` §3.5.4
+    /// step 4 states, so `expires_at` is the first second at which it no
+    /// longer holds.
     ///
     /// Returns `false` if `expires_at` is `None` (no expiry set — valid
     /// until revoked).
     #[must_use]
     pub fn is_time_expired(&self, now_secs: u64) -> bool {
-        self.expires_at.is_some_and(|exp| now_secs > exp)
+        self.expires_at.is_some_and(|exp| now_secs >= exp)
     }
 
     /// Returns whether the evidence needs renewal based on the verification
@@ -1512,6 +1515,16 @@ mod tests {
         let mut attestation = make_attestation();
         attestation.expires_at = Some(2_000_000_000);
         assert!(!attestation.is_time_expired(1_999_999_999));
+    }
+
+    /// `expires_at` itself is the first expired second (§3.5.4 step 4).
+    ///
+    /// Mutant: expire only after `expires_at`.
+    #[test]
+    fn attestation_is_time_expired_at_expiry() {
+        let mut attestation = make_attestation();
+        attestation.expires_at = Some(2_000_000_000);
+        assert!(attestation.is_time_expired(2_000_000_000));
     }
 
     #[test]

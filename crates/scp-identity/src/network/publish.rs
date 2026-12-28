@@ -32,12 +32,12 @@ use scp_platform::EncryptedStorage;
 use scp_protocol::identity::attestation::IdentityLinkAttestation;
 use scp_protocol::node::{
     ChainShapeError, DEFAULT_RATE_LIMIT_PUBLISH, EntryFacts, EntryPlan, EntryResult,
-    IDENTITY_LINK_ATTESTATION_TYPE, IdentityLinkError, KEY_EVENT_ILLEGAL, MAX_REFUSALS_PER_ENTRY,
-    MAX_REFUSALS_PER_IDENTITY, NON_CONFORMING_RETENTION_SECS, NodeListSource, NodePublisher,
-    NotSentReason, PUBLISH_DEGRADED_AFTER, PUBLISH_ENTRY_DEADLINE_SECS, PageWalk, PlannedFrame,
-    PublishAnswer, RATE_LIMITED, RetryTimer, ServiceEntry, ServiceRecordVerdict,
-    SignedServiceRecord, SourceWalk, chain_digests, frame_ceiling, own_digests_in, plan_entry,
-    publish_retry_delay,
+    IDENTITY_LINK_ATTESTATION_TYPE, IdentityLinkError, IdentityLinkVerdict, KEY_EVENT_ILLEGAL,
+    MAX_REFUSALS_PER_ENTRY, MAX_REFUSALS_PER_IDENTITY, NON_CONFORMING_RETENTION_SECS,
+    NodeListSource, NodePublisher, NotSentReason, PUBLISH_DEGRADED_AFTER,
+    PUBLISH_ENTRY_DEADLINE_SECS, PageWalk, PlannedFrame, PublishAnswer, RATE_LIMITED, RetryTimer,
+    ServiceEntry, ServiceRecordVerdict, SignedServiceRecord, SourceWalk, chain_digests,
+    frame_ceiling, own_digests_in, plan_entry, publish_retry_delay,
 };
 use sha2::{Digest, Sha256};
 
@@ -60,6 +60,10 @@ pub struct EntryOutcome {
     pub entry: String,
     /// What it answered.
     pub result: EntryResult,
+    /// True where the entry's QUERY walk ended at a failed page, so the
+    /// publisher read its held set as partial, or as empty where the first
+    /// page failed, and still sent it the frames (§3.10.5).
+    pub read_failed: bool,
 }
 
 /// What one publish cycle over the publication set did (§3.10.5, §3.10.6).
@@ -105,8 +109,9 @@ pub struct PublishDegraded {
 pub struct IdentityLinkRead {
     /// The entry the record carries.
     pub entry: ServiceEntry,
-    /// The attestation, verified and bound to the record, or why not.
-    pub verdict: Result<IdentityLinkAttestation, IdentityLinkError>,
+    /// The attestation bound to the record and whether that binding is
+    /// verified or, for a Class 2 method, unverified, or why it is refused.
+    pub verdict: Result<(IdentityLinkAttestation, IdentityLinkVerdict), IdentityLinkError>,
 }
 
 /// The deadlines one publish cycle runs under (§3.10.5).
@@ -356,6 +361,8 @@ struct EntryRun {
     /// The refusal the entry is now recorded non-conforming for.
     non_conforming: Option<Refusal>,
     discarded: Vec<DiscardedOwnEvent>,
+    /// Whether the entry's walk ended at a failed page.
+    read_failed: bool,
 }
 
 impl EntryRun {
@@ -366,7 +373,15 @@ impl EntryRun {
             published: true,
             non_conforming: None,
             discarded: Vec::new(),
+            read_failed: false,
         }
+    }
+
+    /// This run, marked as read through a walk that ended at a failed page
+    /// where `walk` did.
+    fn read_through<E>(mut self, walk: &SourceWalk<E>) -> Self {
+        self.read_failed = walk.exhaustion == SourceExhaustion::Failed;
+        self
     }
 
     fn unreachable(url: &NodeUrl) -> Self {
@@ -612,11 +627,11 @@ where
             held.extend(own_digests_in(identifier, blob, &own));
         })
         .await;
-        if !walk.answered {
-            return Ok(EntryRun::unreachable(url));
-        }
+        // An entry whose first page failed is read as serving no event and
+        // is still sent the frames; its policy read and its PUBLISH decide
+        // whether it is reachable (§3.10.5).
         let Some(policy) = self.policy_of(url).await else {
-            return Ok(EntryRun::unreachable(url));
+            return Ok(EntryRun::unreachable(url).read_through(&walk));
         };
         let entry = EntryFacts {
             url,
@@ -635,7 +650,8 @@ where
         })?;
         Ok(self
             .run_plan(identifier, chain, url, routing, policy, plan)
-            .await)
+            .await
+            .read_through(&walk))
     }
 
     /// The entry's declared policy: `Some(None)` where it declares none,
@@ -917,16 +933,13 @@ where
             served |= blob == frame;
         })
         .await;
-        if !walk.answered {
-            return EntryRun::unreachable(url);
-        }
         if served {
             let mut run = EntryRun::new(url, EntryResult::Accepted);
             run.published = false;
-            return run;
+            return run.read_through(&walk);
         }
         let Some(policy) = self.policy_of(url).await else {
-            return EntryRun::unreachable(url);
+            return EntryRun::unreachable(url).read_through(&walk);
         };
         let result = if frame.len() > frame_ceiling(policy.and_then(|policy| policy.max_blob_size))
         {
@@ -936,7 +949,7 @@ where
         } else {
             self.send(url, routing, frame.to_vec(), policy).await
         };
-        EntryRun::new(url, result)
+        EntryRun::new(url, result).read_through(&walk)
     }
 
     /// The retained own record: its sequence and its frame.
@@ -1138,6 +1151,7 @@ fn outcome_of(
         per_entry.push(EntryOutcome {
             entry: run.entry,
             result: run.result,
+            read_failed: run.read_failed,
         });
     }
     PublishOutcome {

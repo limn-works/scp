@@ -5,7 +5,7 @@
 //! `09-security-model.md` §9.7.4.2 R10, §9.10.12).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -40,11 +40,12 @@ use scp_protocol::identity::attestation::{
 };
 use scp_protocol::identity::attestation_p256::identity_link_digest;
 use scp_protocol::node::{
-    IDENTITY_LINK_ATTESTATION_TYPE, IdentityLinkError, NodeListConfig, NodeListPointer,
-    NodeListPointerConfig, NodeListRecord, NodeListSource, NodePublisher, PageBlob, PageQuery,
-    PublishAnswer, RetryTimer, ServiceEntry, ServiceRecord, ServiceRecordVerdict,
-    SignedServiceRecord, decode_key_event_frame, encode_key_event_frame, encode_service_record,
-    encode_service_record_frame, identity_link_entries, verify_identity_link_entry,
+    IDENTITY_LINK_ATTESTATION_TYPE, IdentityLinkError, IdentityLinkVerdict, NodeListConfig,
+    NodeListPointer, NodeListPointerConfig, NodeListRecord, NodeListSource, NodePublisher,
+    PageBlob, PageQuery, PublishAnswer, RetryTimer, ServiceEntry, ServiceRecord,
+    ServiceRecordVerdict, SignedServiceRecord, decode_key_event_frame, encode_key_event_frame,
+    encode_service_record, encode_service_record_frame, identity_link_entries,
+    verify_identity_link_entry,
 };
 use scp_protocol::test_kel::{Identity, TestResult, host_point, incept, key, point};
 use scp_protocol::trust::attestation::RevocationStatus;
@@ -211,6 +212,9 @@ type Documents = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 /// The wait a test puts before each PUBLISH to a node URL.
 type Delays = Arc<Mutex<HashMap<String, Duration>>>;
 
+/// The node URLs whose every QUERY page a test answers with `ERR 4020`.
+type RefusedReads = Arc<Mutex<HashSet<String>>>;
+
 /// `NodeReader` as the network's three ports, with the `.well-known/scp`
 /// document of a node a test names replaced, because a loopback `ws` node
 /// serves none, and each PUBLISH to a node a test slows sent after its
@@ -219,6 +223,7 @@ struct Port {
     reader: NodeReader,
     documents: Documents,
     delays: Delays,
+    refused_reads: RefusedReads,
 }
 
 impl NodeListSource for Port {
@@ -229,7 +234,18 @@ impl NodeListSource for Port {
         url: &NodeUrl,
         query: PageQuery,
     ) -> impl Future<Output = Result<Vec<PageBlob>, Self::Error>> + Send {
-        self.reader.query_page(url, query)
+        let refused = self
+            .refused_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(url.as_str());
+        let page = self.reader.query_page(url, query);
+        async move {
+            if refused {
+                return Err(NodeError::Refused { code: 4020 });
+            }
+            page.await
+        }
     }
 }
 
@@ -293,6 +309,7 @@ struct Setup {
     store: Store,
     documents: Documents,
     delays: Delays,
+    refused_reads: RefusedReads,
     pointer: NodeListPointer,
     configured: Vec<NodeUrl>,
 }
@@ -345,6 +362,14 @@ impl Setup {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(url.as_str().to_owned(), delay);
     }
+
+    /// Answers every QUERY page the network asks `url` for with `ERR 4020`.
+    fn refuse_reads(&self, url: &NodeUrl) {
+        self.refused_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(url.as_str().to_owned());
+    }
 }
 
 async fn network(configured: &[NodeUrl], pointer: NodeListPointer) -> TestResult<Network> {
@@ -358,6 +383,7 @@ async fn network(configured: &[NodeUrl], pointer: NodeListPointer) -> TestResult
             reader: NodeReader::new(client(configured.to_vec())),
             documents: Arc::new(Mutex::new(HashMap::new())),
             delays: Arc::new(Mutex::new(HashMap::new())),
+            refused_reads: Arc::new(Mutex::new(HashSet::new())),
         },
         pointer,
     )
@@ -385,12 +411,14 @@ async fn setup(listed: &[NodeUrl], unlisted: &[NodeUrl]) -> TestResult<Setup> {
     ));
     let documents: Documents = Arc::new(Mutex::new(HashMap::new()));
     let delays: Delays = Arc::new(Mutex::new(HashMap::new()));
+    let refused_reads: RefusedReads = Arc::new(Mutex::new(HashSet::new()));
     let net = NodeNetwork::with_pointer(
         Arc::clone(&store),
         Port {
             reader: NodeReader::new(client(configured.clone())),
             documents: Arc::clone(&documents),
             delays: Arc::clone(&delays),
+            refused_reads: Arc::clone(&refused_reads),
         },
         pointer.clone(),
     )
@@ -402,6 +430,7 @@ async fn setup(listed: &[NodeUrl], unlisted: &[NodeUrl]) -> TestResult<Setup> {
         store,
         documents,
         delays,
+        refused_reads,
         pointer,
         configured,
     };
@@ -771,6 +800,54 @@ async fn a_slow_entry_ends_unreachable_at_the_entry_deadline() -> TestResult {
     Ok(())
 }
 
+/// An entry that answers its QUERY pages with `ERR 4020` is reachable: it
+/// is read as serving no event, sent the chain from the inception, and its
+/// outcome sets `read_failed`. Where it already holds the inception the
+/// frame draws `4040`, no refusal is recorded, and the next cycle sends it
+/// again (§3.10.5).
+///
+/// Mutants: report an entry whose first page failed as `Unreachable`;
+/// record a `4040` as a refusal.
+#[tokio::test]
+async fn an_entry_that_refuses_reads_is_still_sent_the_chain() -> TestResult {
+    let log = rotated(2)?;
+    let empty = node(NodePolicy::Honest).await?;
+    let holding = node(NodePolicy::Honest).await?;
+    seed_log(&holding, &log, 1).await?;
+    let setup = setup(&[empty.url(), holding.url()], &[]).await?;
+    setup.refuse_reads(&empty.url());
+    setup.refuse_reads(&holding.url());
+    let (empty_before, holding_before) = (empty.publishes_received(), holding.publishes_received());
+    let outcome = setup.net.publish(&log.identifier, log.units()).await?;
+    let read_failed = |url: &NodeUrl| {
+        outcome
+            .per_entry
+            .iter()
+            .find(|entry| entry.entry == url.as_str())
+            .map(|entry| entry.read_failed)
+    };
+    assert_eq!(
+        result_of(&outcome, &empty.url()),
+        Some(EntryResult::Accepted)
+    );
+    assert_eq!(read_failed(&empty.url()), Some(true));
+    assert_eq!(empty.publishes_received(), empty_before + 1);
+    assert_eq!(held_frames(&empty, &log).await?.len(), 1);
+    assert_eq!(
+        result_of(&outcome, &holding.url()),
+        Some(EntryResult::Failed { code: 4040 })
+    );
+    assert_eq!(read_failed(&holding.url()), Some(true));
+    assert_eq!(holding.publishes_received(), holding_before + 1);
+    let again = setup.net.publish(&log.identifier, log.units()).await?;
+    assert_eq!(
+        result_of(&again, &holding.url()),
+        Some(EntryResult::Failed { code: 4040 })
+    );
+    assert_eq!(holding.publishes_received(), holding_before + 2);
+    Ok(())
+}
+
 // --- criterion 10: only what an entry lacks ----------------------------------
 
 /// An entry holding all but the last two events of a five-event chain
@@ -977,12 +1054,18 @@ fn link(log: &Identity, platform: &str, handle: &str) -> TestResult<IdentityLink
         revocation_status: RevocationStatus::Active,
         signature: Vec::new(),
     };
+    sign_link(&mut attestation)?;
+    Ok(attestation)
+}
+
+/// Signs `attestation` with the subject's `#active` key.
+fn sign_link(attestation: &mut IdentityLinkAttestation) -> TestResult {
     attestation.signature = sign_prehash_rfc6979(
         &key(SUBJECT.1),
-        identity_link_digest(&attestation)?.as_bytes(),
+        identity_link_digest(attestation)?.as_bytes(),
     )?
     .to_vec();
-    Ok(attestation)
+    Ok(())
 }
 
 /// The record carrying the subject's identity links reaches every entry at
@@ -1011,6 +1094,7 @@ async fn service_record_carries_verifiable_identity_links() -> TestResult {
     let links = vec![
         link(&log, "github", "octocat")?,
         link(&log, "mastodon", "a")?,
+        link(&log, "google", "1234")?,
     ];
     let now = SystemTime::now();
     let record = signed_record(
@@ -1058,10 +1142,28 @@ async fn service_record_carries_verifiable_identity_links() -> TestResult {
             .iter()
             .find(|attestation| attestation.id == entry.service_endpoint)
             .ok_or("an entry names no published attestation")?;
-        // Stub — see PQ-014: verified under the P-256 `#active` key.
+        // Stub — see PQ-014: verified under the P-256 `#active` key. Only
+        // the Class 1 platform's link is verified; a signed post's link
+        // waits on the consumer's fetch of its proof (§3.5.3).
+        let class_one = attestation.claim.platform == "google";
         assert_eq!(
             verify_identity_link_entry(&read, entry, attestation, &state, now),
-            Ok(())
+            Ok(if class_one {
+                IdentityLinkVerdict::Verified
+            } else {
+                IdentityLinkVerdict::Unverified
+            })
+        );
+        let mut revoked = attestation.clone();
+        revoked.revocation_status = RevocationStatus::Revoked {
+            revoked_at: 1_200,
+            reason: String::new(),
+            revoked_by: revoked.issuer.clone(),
+        };
+        sign_link(&mut revoked)?;
+        assert_eq!(
+            verify_identity_link_entry(&read, entry, &revoked, &state, now),
+            Err(IdentityLinkError::Revoked)
         );
         let other = links
             .iter()
