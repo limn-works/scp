@@ -5,7 +5,7 @@ has parked in the `NeedsRepair` state. This runbook covers detecting it, underst
 restart-driven replay resolves most cases automatically, and recognizing the residual
 cases that need a human. For the FSM and phase semantics, see
 ADR-049 §3 (`.docs/adrs/ADR-049-actor-per-context.md`) and
-`crates/scp-runtime/src/context/supervisor/saga_journal.rs`.
+`crates/scp-runtime-types/src/context/supervisor/saga_journal.rs`.
 
 ## Symptom
 
@@ -23,7 +23,7 @@ entry, and every process restart re-surfaces it until it resolves. A saga reache
 
 ## Signal to alert on
 
-Metric: **`scp_saga_repair_needed_total`** (a counter, `crates/scp-runtime/src/metrics.rs`,
+Metric: **`scp_saga_repair_needed_total`** (a counter, `crates/scp-runtime-types/src/metrics.rs`,
 emitted by `record_saga_repair_needed`). It increments whenever a saga lands in
 `NeedsRepair` **or** when the crash-recovery load sweep skips a corrupt / torn /
 undecodable / vanished journal entry (spec §17.16.4). Alert on any increase.
