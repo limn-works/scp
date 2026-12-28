@@ -1118,8 +1118,9 @@ export function mlkem1024p384PublicKey(seed: Uint8Array): Uint8Array {
  * `seed`, for a provider's {@link KeyCustodyProvider.decapsulate} (ADR-073
  * decision 7). The `number[]` copies of `seed` and of the secret are wiped.
  *
- * @throws {ValidationError} `SCP-VALID-7005` when `seed` is not 32 bytes, or
- *   `enc` is not 1,665 bytes or its P-384 part is not a point.
+ * @throws {CryptoError} `SCP-CRYPTO-4076` when `enc` is not 1,665 bytes or
+ *   its P-384 part is not a point (checked before `seed` is read).
+ * @throws {ValidationError} `SCP-VALID-7005` when `seed` is not 32 bytes.
  */
 export function mlkem1024p384Decapsulate(seed: Uint8Array, enc: Uint8Array): Uint8Array {
   return __p256HostInvokeForTests(

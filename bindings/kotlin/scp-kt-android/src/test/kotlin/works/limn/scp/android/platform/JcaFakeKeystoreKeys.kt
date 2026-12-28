@@ -2,10 +2,11 @@
 //
 // JVM tests cannot reach AndroidKeyStore, so this fake keeps its keys in maps. Ed25519 entries
 // are markers (no JVM test signs with a Keystore identity), HMAC entries compute a real
-// HMAC-SHA256, and P-256 entries are real SunEC key pairs that sign with NONEwithECDSA and agree
-// with ECDH, so a test checks P-256 output against the bridge's strict verifier and ECDH oracle.
-// Switches inject the failures the custody must survive. What the fake cannot show (Keystore's
-// DIGEST_NONE rule, PURPOSE_AGREE_KEY, a real KeyInfo) the emulator lane checks.
+// HMAC-SHA256, AES entries seal with a real AES-256-GCM, and P-256 entries are real SunEC key
+// pairs that sign with NONEwithECDSA and agree with ECDH, so a test checks P-256 output against
+// the bridge's strict verifier and ECDH oracle. Switches inject the failures the custody must
+// survive. What the fake cannot show (Keystore's DIGEST_NONE rule, PURPOSE_AGREE_KEY, a real
+// KeyInfo) the emulator lane checks.
 //
 // Provenance: ADR-027 (Android Platform Adapter), spec 09 §9.5 (P-256 keys).
 
@@ -21,8 +22,10 @@ import java.security.SecureRandom
 import java.security.Signature
 import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
+import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
 import javax.crypto.Mac
+import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 internal class JcaFakeKeystoreKeys(
@@ -43,6 +46,7 @@ internal class JcaFakeKeystoreKeys(
     val failDeleteOnce: MutableSet<String> = mutableSetOf()
     val ed25519 = mutableSetOf<String>()
     val hmacKeys = mutableMapOf<String, ByteArray>()
+    val aesKeys = mutableMapOf<String, ByteArray>()
     private val p256 = mutableMapOf<String, Pair<KeyPair, Purpose>>()
 
     /** The number of [agreeP256] calls. */
@@ -69,13 +73,15 @@ internal class JcaFakeKeystoreKeys(
         return mac.doFinal()
     }
 
-    override fun containsAlias(alias: String): Boolean = alias in ed25519 || alias in hmacKeys || alias in p256
+    override fun containsAlias(alias: String): Boolean =
+        alias in ed25519 || alias in hmacKeys || alias in aesKeys || alias in p256
 
     override fun deleteEntry(alias: String) {
         if (failDeleteOnce.remove(alias)) throw KeyStoreException("injected delete failure")
         if (ignoreDeletes) return
         ed25519.remove(alias)
         hmacKeys.remove(alias)
+        aesKeys.remove(alias)?.fill(0)
         p256.remove(alias)
     }
 
@@ -108,6 +114,24 @@ internal class JcaFakeKeystoreKeys(
     override fun insideSecureHardware(alias: String): Boolean {
         if (alias !in p256) throw KeyStoreException("no key at $alias")
         return secureHardware
+    }
+
+    override fun sealUnderNewAesKey(alias: String, aad: ByteArray, plaintext: ByteArray): ByteArray {
+        val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        aesKeys[alias] = key
+        val nonce = ByteArray(12).also { SecureRandom().nextBytes(it) }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
+        cipher.updateAAD(aad)
+        return nonce + cipher.doFinal(plaintext)
+    }
+
+    override fun openAesGcm(alias: String, aad: ByteArray, sealed: ByteArray): ByteArray? {
+        val key = aesKeys[alias] ?: return null
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, sealed, 0, 12))
+        cipher.updateAAD(aad)
+        return cipher.doFinal(sealed, 12, sealed.size - 12)
     }
 
     private fun generate(alias: String, purpose: Purpose) {

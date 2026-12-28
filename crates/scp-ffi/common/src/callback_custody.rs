@@ -1305,12 +1305,11 @@ where
 
 /// `KeyCustody::decapsulate` over a host provider (ADR-073 decision 7).
 ///
-/// A key-event key's record is [`PlatformError::WrongKeyType`] with no host
-/// call. An MLKEM1024-P384 key requires an `enc` that passes
-/// [`scp_platform::mlkem1024p384_enc`] (1,665 bytes, a valid P-384 part),
-/// checked before the host call, so a host receives exactly a well-formed
-/// `enc`. Every other key type is [`PlatformError::WrongKeyType`] without a
-/// host decapsulation call. The host must return exactly 32 bytes, which are
+/// `enc` must pass [`scp_platform::mlkem1024p384_enc`] (1,665 bytes, a valid
+/// P-384 part) first, before the key's record is read or the host is called,
+/// as in every custody (§9.5), so a host receives exactly a well-formed
+/// `enc`. A key-event key's record is [`PlatformError::WrongKeyType`] with no
+/// host call, and so is every key type but MLKEM1024-P384. The host must return exactly 32 bytes, which are
 /// zeroized once copied.
 ///
 /// # Errors
@@ -1331,21 +1330,22 @@ where
     P: Fn(String) -> PF + Sync,
     PF: Future<Output = Result<HostPublicKey, PlatformError>>,
 {
+    let enc = scp_platform::mlkem1024p384_enc(enc)?;
     let record = required_record(registry, key).await?;
     refuse_key_event_record(record, KeyType::HpkeMlKem1024P384)?;
-    let enc = match resolve_recorded(registry, key, record, &host_get_public_key)
+    match resolve_recorded(registry, key, record, &host_get_public_key)
         .await?
         .0
         .key
     {
-        RegisteredKey::HpkeMlKem1024P384(_) => scp_platform::mlkem1024p384_enc(enc)?,
+        RegisteredKey::HpkeMlKem1024P384(_) => {}
         k @ (RegisteredKey::Ed25519(_)
         | RegisteredKey::P256Signing(_)
         | RegisteredKey::HpkeP256(_)
         | RegisteredKey::P256KeyEvent(_)) => {
             return Err(k.wrong_type(KeyType::HpkeMlKem1024P384));
         }
-    };
+    }
     let shared = zeroize::Zeroizing::new(
         host_decapsulate(key.id().to_string(), enc.as_bytes().to_vec()).await?,
     );
@@ -1858,9 +1858,12 @@ pub mod fake_host {
             self.count("decapsulate");
             *locked(&self.last_enc)? = Some(enc.to_vec());
             self.with_key(key_id, |key| match key {
-                HostKey::MlKem(sk) => Ok(scp_platform::mlkem1024p384_decapsulate(sk, enc)?
-                    .as_bytes()
-                    .to_vec()),
+                HostKey::MlKem(sk) => Ok(scp_platform::mlkem1024p384_decapsulate(
+                    sk,
+                    &scp_platform::mlkem1024p384_enc(enc)?,
+                )
+                .as_bytes()
+                .to_vec()),
                 _ => Err(PlatformError::CustodyError(
                     "fake host decapsulates with MLKEM1024-P384 keys only".into(),
                 )),

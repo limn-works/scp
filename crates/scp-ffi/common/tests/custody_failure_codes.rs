@@ -12,8 +12,8 @@
 
 use scp_crypto::{CustodyFailure, CustodyFailureKind};
 use scp_ffi_common::error_codes::{
-    ATTEST_9001, CRYPTO_4006, CRYPTO_4060, CRYPTO_4061, CRYPTO_4062, IDENT_1055, STORAGE_8005,
-    STORAGE_8006, TRANS_5080, TRANS_5081, TRANS_5082, TRANS_5083, TRANS_5084,
+    ATTEST_9001, CRYPTO_4006, CRYPTO_4060, CRYPTO_4061, CRYPTO_4062, CRYPTO_4076, IDENT_1055,
+    STORAGE_8005, STORAGE_8006, TRANS_5080, TRANS_5081, TRANS_5082, TRANS_5083, TRANS_5084,
 };
 use scp_protocol::error_codes::custody_failure_code;
 
@@ -48,6 +48,7 @@ kind_table! {
     PushVerifierUnavailable => TRANS_5082,
     PushPlatformUnavailable => TRANS_5083,
     PushProviderFailed => TRANS_5084,
+    InvalidEnc => CRYPTO_4076,
     Failed => CRYPTO_4060,
 }
 

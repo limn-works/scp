@@ -92,9 +92,9 @@ import org.bouncycastle.crypto.signers.Ed25519Signer
  *   `KeyInfo`, so on a device whose KeyMint runs in software the handle over-claims.
  * - **Ed25519, API 26-32:** Bouncy Castle, held in [softwareKeys], its 32-byte seed committed to
  *   [encryptedPrefs]. [CustodyType.SOFTWARE].
- * - **MLKEM1024-P384 (all API levels):** its 32-byte seed committed to [encryptedPrefs], which
- *   the Keystore AES-256-GCM master key encrypts (spec 17 §17.8); no Android key store runs
- *   ML-KEM, so the shared Rust helper decapsulates. [CustodyType.SOFTWARE].
+ * - **MLKEM1024-P384 (all API levels):** its 32-byte seed sealed under a Keystore AES-256-GCM
+ *   key of its own, the sealed bytes committed to [encryptedPrefs] (spec 17 §17.8); no Android
+ *   key store runs ML-KEM, so the shared Rust helper decapsulates. [CustodyType.SOFTWARE].
  * - **Pseudonyms:** [derivePseudonym] and [deriveRotatablePseudonym] return a 33-byte
  *   compressed P-256 point of an Ed25519 identity and store no key.
  *
@@ -185,9 +185,12 @@ class AndroidKeyCustody private constructor(
 
     private val p256 = P256Keys(encryptedPrefs, keystore, keyRecords, processTag, warn)
 
-    /** The MLKEM1024-P384 HPKE keys, each a seed in [encryptedPrefs]; roles in [keyRoles]. */
+    /**
+     * The MLKEM1024-P384 HPKE keys, each a seed sealed under its own Keystore key, the sealed
+     * bytes in [encryptedPrefs]; roles in [keyRoles].
+     */
     @get:JvmSynthetic
-    internal val mlkemKeys = MlKemKeys(encryptedPrefs)
+    internal val mlkemKeys = MlKemKeys(encryptedPrefs, keystore)
 
     init {
         custodyGuarded {
@@ -391,16 +394,18 @@ class AndroidKeyCustody private constructor(
 
     /**
      * The 32-byte KEM shared secret of [enc] under the MLKEM1024-P384 key [keyHandle] (ADR-073
-     * decision 7): the key's seed is read from [encryptedPrefs], passed to the shared Rust
-     * helper and wiped. Every other key type is refused before its material is touched.
+     * decision 7): [enc]'s length and P-384 tag are checked before any key is read, then the
+     * key's seed is opened under its Keystore key, passed to the shared Rust helper and wiped.
+     * Every other key type is refused before its material is touched.
      *
-     * @throws ScpException with code `SCP-CRYPTO-4006` if the key is not found.
-     * @throws ScpException with code `SCP-VALID-7005` if [enc] is not 1,665 bytes or its P-384
+     * @throws ScpException with code `SCP-CRYPTO-4076` if [enc] is not 1,665 bytes or its P-384
      *   share is not a valid point.
+     * @throws ScpException with code `SCP-CRYPTO-4006` if the key is not found.
      * @throws ScpException with code `SCP-CRYPTO-4060` for a key of another type or a store
      *   failure.
      */
     override fun decapsulate(keyHandle: KeyHandle, enc: ByteArray): ByteArray = custodyGuarded {
+        requireWellFormedEnc(enc)
         val id = keyHandle.id
         val refuse = { type: String ->
             custodyFailure("decapsulate requires an MLKEM1024-P384 key; key '$id' is $type")

@@ -460,8 +460,9 @@ interface KeyCustodyProvider {
      * @param keyHandle Handle to an MLKEM1024-P384 key. Every other key type is refused.
      * @param enc The 1,665-byte encapsulation.
      * @return The 32-byte KEM shared secret.
+     * @throws ScpException with code `SCP-CRYPTO-4076` if [enc] is malformed, checked before
+     *   any key is read.
      * @throws ScpException with code `SCP-CRYPTO-4006` if no key sits under [keyHandle].
-     * @throws ScpException with code `SCP-VALID-7005` if [enc] is malformed.
      * @throws ScpException with code `SCP-CRYPTO-4060` for a key of another type or a store
      *   failure.
      */

@@ -48,6 +48,11 @@ pub enum CustodyFailureKind {
     /// The device's push provider (APNs, FCM) failed, such as a failed token
     /// registration.
     PushProviderFailed,
+    /// A KEM `enc` handed to a custody's `decapsulate` is malformed: not
+    /// 1,665 bytes, or its P-384 part is not a point (`09-security-model.md`
+    /// §9.5). The bytes came from outside the custody, so this is the
+    /// caller's input, not a custody fault.
+    InvalidEnc,
     /// The custody backend failed for any other reason.
     Failed,
 }

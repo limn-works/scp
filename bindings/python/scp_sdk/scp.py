@@ -551,8 +551,9 @@ def mlkem1024p384_decapsulate(seed: bytes | bytearray, enc: bytes) -> bytes:
     ``bytearray`` and clears it after the call.
 
     Raises:
-        ValidationError: ``SCP-VALID-7005`` when ``seed`` is not 32 bytes, or
-            ``enc`` is not 1,665 bytes or its P-384 part is not a point.
+        CryptoError: ``SCP-CRYPTO-4076`` when ``enc`` is not 1,665 bytes or
+            its P-384 part is not a point (checked before ``seed`` is read).
+        ValidationError: ``SCP-VALID-7005`` when ``seed`` is not 32 bytes.
     """
     fn = _native_mod().mlkem1024p384_decapsulate
     try:

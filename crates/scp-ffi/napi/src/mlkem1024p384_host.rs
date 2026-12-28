@@ -5,13 +5,16 @@
 //!
 //! Each export wraps the function of the same name in
 //! `scp_ffi_common::mlkem1024p384_host`, as the `PyO3` and `UniFFI` exports
-//! do, so the argument order, the checks and the error code
-//! (`SCP-VALID-7005`) are the same in every binding.
+//! do, so the argument order, the checks and the error codes
+//! (`SCP-VALID-7005` for a seed, `SCP-CRYPTO-4076` for an `enc`) are the same
+//! in every binding.
 //!
-//! Wiping is best-effort: the Rust side wipes the seed `Vec` it is handed and
-//! the secret it computes (`Zeroizing`), but napi-rs copies each JavaScript
-//! array into a `Vec`, and the returned secret into a new array, without
-//! wiping. The host wipes its own arrays.
+//! What is wiped: the seed `Vec` napi-rs builds from the JavaScript array
+//! (`Zeroizing`), and the helper's own secret array. What is not: napi-rs
+//! copies the JavaScript seed array into that `Vec` with no wipe of its
+//! scratch, and the returned secret is one plain `Vec` that napi-rs copies
+//! into a new JavaScript array and then frees unwiped. The host wipes its own
+//! arrays.
 
 use napi_derive::napi;
 use scp_ffi_common::mlkem1024p384_host::{self as shared, MlKemHostError};
@@ -23,6 +26,7 @@ fn napi_error(e: MlKemHostError) -> napi::Error {
     let code = e.code().to_owned();
     napi::Error::from(match e {
         MlKemHostError::Validation(message) => ScpNapiError::Validation { message, code },
+        MlKemHostError::InvalidEnc(message) => ScpNapiError::Crypto { message, code },
     })
 }
 
@@ -43,8 +47,8 @@ pub fn mlkem1024p384_public_key(seed: Vec<u8>) -> napi::Result<Vec<u8>> {
 ///
 /// # Errors
 ///
-/// `SCP-VALID-7005` when `seed` is malformed, or `enc` is not 1,665 bytes or
-/// its P-384 part is not a point.
+/// `SCP-CRYPTO-4076` when `enc` is not 1,665 bytes or its P-384 part is not
+/// a point, and `SCP-VALID-7005` when `seed` is malformed.
 #[napi(js_name = "mlkem1024p384Decapsulate")]
 pub fn mlkem1024p384_decapsulate(seed: Vec<u8>, enc: Vec<u8>) -> napi::Result<Vec<u8>> {
     let seed = Zeroizing::new(seed);
@@ -73,6 +77,6 @@ mod tests {
             v::hex_bytes(v::SHARED_SECRET).unwrap()
         );
         let err = mlkem1024p384_decapsulate(seed, enc[..1664].to_vec()).unwrap_err();
-        assert!(err.reason.contains("SCP-VALID-7005"), "{}", err.reason);
+        assert!(err.reason.contains("SCP-CRYPTO-4076"), "{}", err.reason);
     }
 }

@@ -91,6 +91,14 @@ pub const CRYPTO_4074: &str = "SCP-CRYPTO-4074";
 /// Every `InstallRefusal` variant carries it ([`install_refusal_code`]), and
 /// so does every refusal of the MLS layer's tree installer.
 pub const CRYPTO_4075: &str = "SCP-CRYPTO-4075";
+/// A KEM `enc` handed to a custody's `decapsulate` is malformed: not 1,665
+/// bytes, or its P-384 part is not a point (`09-security-model.md` §9.5,
+/// ADR-073 decision 7).
+///
+/// Every custody, bridge, host helper and SDK reports it for that input
+/// ([`custody_failure_code`] for `CustodyFailureKind::InvalidEnc`), so a
+/// caller tells attacker-supplied bytes from a custody fault.
+pub const CRYPTO_4076: &str = "SCP-CRYPTO-4076";
 /// Push wake payload invalid: a received push payload is not the platform's
 /// wake signal (`PushFailureKind::WakePayloadInvalid`).
 pub const TRANS_5080: &str = "SCP-TRANS-5080";
@@ -150,8 +158,9 @@ pub const ATTEST_9001: &str = "SCP-ATTEST-9001";
 /// still held is [`STORAGE_8005`], a custody sign past the ADR-049 Decision 7a
 /// budget is [`CRYPTO_4062`], a device attestation failure is
 /// [`ATTEST_9001`], an unsupported operation is [`CRYPTO_4061`], each push
-/// failure kind has its own code from [`TRANS_5080`] to [`TRANS_5084`], and
-/// any other custody failure is [`CRYPTO_4060`].
+/// failure kind has its own code from [`TRANS_5080`] to [`TRANS_5084`], a
+/// malformed KEM `enc` is [`CRYPTO_4076`], and any other custody failure is
+/// [`CRYPTO_4060`].
 #[must_use]
 pub const fn custody_failure_code(e: &CustodyFailure) -> &'static str {
     use scp_crypto::CustodyFailureKind as Kind;
@@ -168,6 +177,7 @@ pub const fn custody_failure_code(e: &CustodyFailure) -> &'static str {
         Kind::PushVerifierUnavailable => TRANS_5082,
         Kind::PushPlatformUnavailable => TRANS_5083,
         Kind::PushProviderFailed => TRANS_5084,
+        Kind::InvalidEnc => CRYPTO_4076,
         Kind::Failed => CRYPTO_4060,
     }
 }
@@ -304,6 +314,7 @@ mod tests {
             (CRYPTO_4073, "SCP-CRYPTO-4073"),
             (CRYPTO_4074, "SCP-CRYPTO-4074"),
             (CRYPTO_4075, "SCP-CRYPTO-4075"),
+            (CRYPTO_4076, "SCP-CRYPTO-4076"),
             (TRANS_5080, "SCP-TRANS-5080"),
             (TRANS_5081, "SCP-TRANS-5081"),
             (TRANS_5082, "SCP-TRANS-5082"),

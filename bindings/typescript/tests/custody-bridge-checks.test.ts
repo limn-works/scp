@@ -486,9 +486,11 @@ suite.describe("napi callback custody", () => {
     const shared = await custody.decapsulate(key, enc);
     expect(shared.toString("hex")).toBe(MLKEM_VECTOR_SHARED_SECRET);
     expect(host.decapsulateCalls).toBe(1);
-    expect(await rejectionOf(() => custody.decapsulate(key, enc.subarray(0, 1664)))).toBeInstanceOf(
-      CryptoError,
-    );
+    // A malformed enc is the caller's input, so it reports its own code,
+    // not the custody-failure code.
+    const malformed = await rejectionOf(() => custody.decapsulate(key, enc.subarray(0, 1664)));
+    expect(malformed).toBeInstanceOf(CryptoError);
+    expect((malformed as CryptoError).code).toBe("SCP-CRYPTO-4076");
     const identity = await custody.generateKeypair();
     expect(await rejectionOf(() => custody.decapsulate(identity, enc))).toBeInstanceOf(CryptoError);
     expect(host.decapsulateCalls).toBe(1);

@@ -484,7 +484,7 @@ async def test_host_reporting_the_retired_x25519_key_type_fails_with_4060(scp) -
     assert 'unknown key type "x25519"' in message, message
 
 
-def test_custody_key_type_names_the_four_types_the_bridge_parses() -> None:
+def test_custody_key_type_names_the_five_types_the_bridge_parses() -> None:
     """``CustodyKeyType`` names exactly the host key types the bridge parses,
     the key-event type of spec 09 §9.7.4.1 (SCP-345) among them."""
     import typing
@@ -494,6 +494,7 @@ def test_custody_key_type_names_the_four_types_the_bridge_parses() -> None:
         "p256",
         "hpke-p256",
         "p256-key-event",
+        "hpke-mlkem1024-p384",
     }
 
 

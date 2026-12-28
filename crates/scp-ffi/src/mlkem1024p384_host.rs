@@ -5,12 +5,13 @@
 //!
 //! Each export wraps the function of the same name in
 //! `scp_ffi_common::mlkem1024p384_host`, as the napi-rs and `UniFFI` exports
-//! do, so the argument order, the checks and the error code
-//! (`SCP-VALID-7005`) are the same in every binding.
+//! do, so the argument order, the checks and the error codes
+//! (`SCP-VALID-7005` for a seed, `SCP-CRYPTO-4076` for an `enc`) are the same
+//! in every binding.
 //!
-//! Wiping is best-effort: the Rust side wipes the seed `Vec` it extracts and
-//! the secret it computes (`Zeroizing`), but the returned `bytes` object is
-//! not wiped. The seed accepts `bytes` or `bytearray`; a host that must wipe
+//! What is wiped: the seed `Vec` it extracts and the secret it computes
+//! (`Zeroizing`); `bytes` is built straight from that secret, so no other
+//! Rust copy exists. What is not: the returned `bytes` object. The seed accepts `bytes` or `bytearray`; a host that must wipe
 //! it passes a `bytearray` and clears it.
 
 use pyo3::prelude::*;
@@ -24,6 +25,7 @@ fn py_error(e: MlKemHostError) -> PyErr {
     let code = e.code().to_owned();
     PyErr::from(match e {
         MlKemHostError::Validation(message) => ScpPyError::ValidationError { message, code },
+        MlKemHostError::InvalidEnc(message) => ScpPyError::CryptoError { message, code },
     })
 }
 
@@ -46,8 +48,8 @@ pub fn py_mlkem1024p384_public_key(py: Python<'_>, seed: Vec<u8>) -> PyResult<Bo
 ///
 /// # Errors
 ///
-/// `SCP-VALID-7005` when `seed` is malformed, or `enc` is not 1,665 bytes or
-/// its P-384 part is not a point.
+/// `SCP-CRYPTO-4076` when `enc` is not 1,665 bytes or its P-384 part is not
+/// a point, and `SCP-VALID-7005` when `seed` is malformed.
 #[pyfunction]
 #[pyo3(name = "mlkem1024p384_decapsulate")]
 pub fn py_mlkem1024p384_decapsulate(

@@ -1724,23 +1724,25 @@ class SleepyAgreeCustody(P256Custody):
     /// calls another host method, forwards an unchecked `enc`, or skips the
     /// type check.
     #[tokio::test]
-    async fn ffi_custody_callback_decapsulate_opens_a_seal_through_the_host() {
+    async fn ffi_custody_callback_decapsulate_returns_the_hosts_secret() {
         let (custody, host) = super::test_fakes::p256_py_custody_and_host();
         let handle = custody
             .generate_keypair(KeyType::HpkeMlKem1024P384)
             .await
             .expect("callback generate hpke-mlkem1024-p384");
         let public = custody.public_key(&handle).await.expect("public_key");
-        let (enc, ct) = scp_testing::conformance::key_custody::test_helpers::mlkem1024p384_seal(
-            public.as_bytes(),
-        );
+        let (enc, expected) =
+            scp_testing::conformance::key_custody::test_helpers::mlkem1024p384_encapsulate(
+                public.as_bytes(),
+            )
+            .expect("encapsulate");
         let shared = custody
             .decapsulate(&handle, &enc)
             .await
             .expect("decapsulate through the host");
-        assert_eq!(
-            scp_testing::conformance::key_custody::test_helpers::mlkem1024p384_open(&shared, &ct),
-            scp_testing::conformance::key_custody::test_helpers::MLKEM1024P384_PLAINTEXT
+        assert!(
+            *shared.as_bytes() == expected,
+            "the host's secret is returned intact"
         );
         let calls = |m: &str| -> usize {
             Python::with_gil(|py| {

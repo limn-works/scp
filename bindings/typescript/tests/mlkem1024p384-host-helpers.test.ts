@@ -3,8 +3,8 @@
  * `mlkem1024p384Decapsulate`, exported from the package root; ADR-073
  * decision 7) against spec §25 Vector 154: the vector's 32-byte seed gives
  * the 1,665-byte public key whose SHA-256 the spec prints, and decapsulates
- * the vector's `enc` to its shared secret. A wrong-length seed or `enc` is
- * rejected with `SCP-VALID-7005`.
+ * the vector's `enc` to its shared secret. A wrong-length seed is rejected
+ * with `SCP-VALID-7005`, and a wrong-length `enc` with `SCP-CRYPTO-4076`.
  *
  * Skips when the native addon is not installed.
  */
@@ -12,7 +12,7 @@
 import { expect, test } from "bun:test";
 import * as crypto from "node:crypto";
 
-import { type ScpError, ValidationError } from "../src/errors";
+import { CryptoError, type ScpError, ValidationError } from "../src/errors";
 import { mlkem1024p384Decapsulate, mlkem1024p384PublicKey } from "../src/index";
 import { loadNativeAddon } from "../src/internal/native";
 import {
@@ -58,19 +58,24 @@ suite.describe("MLKEM1024-P384 host helpers", () => {
     expect(Buffer.from(seed).toString("hex")).toBe(MLKEM_VECTOR_SEED);
   });
 
-  test("a wrong-length seed or enc is rejected with SCP-VALID-7005", () => {
-    const calls = [
-      ...[0, 31, 33].flatMap((size) => [
-        () => mlkem1024p384PublicKey(new Uint8Array(size)),
-        () => mlkem1024p384Decapsulate(new Uint8Array(size), enc),
-      ]),
-      () => mlkem1024p384Decapsulate(seed, enc.subarray(0, 1664)),
-      () => mlkem1024p384Decapsulate(seed, new Uint8Array(1666)),
-    ];
-    for (const call of calls) {
+  test("a wrong-length seed is SCP-VALID-7005 and a wrong-length enc is SCP-CRYPTO-4076", () => {
+    const seedCalls = [0, 31, 33].flatMap((size) => [
+      () => mlkem1024p384PublicKey(new Uint8Array(size)),
+      () => mlkem1024p384Decapsulate(new Uint8Array(size), enc),
+    ]);
+    for (const call of seedCalls) {
       const caught = thrown(call);
       expect(caught).toBeInstanceOf(ValidationError);
       expect((caught as ScpError).code).toBe("SCP-VALID-7005");
+    }
+    const encCalls = [
+      () => mlkem1024p384Decapsulate(seed, enc.subarray(0, 1664)),
+      () => mlkem1024p384Decapsulate(seed, new Uint8Array(1666)),
+    ];
+    for (const call of encCalls) {
+      const caught = thrown(call);
+      expect(caught).toBeInstanceOf(CryptoError);
+      expect((caught as ScpError).code).toBe("SCP-CRYPTO-4076");
     }
   });
 });

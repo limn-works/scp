@@ -493,8 +493,9 @@ mod tests {
     }
 
     /// A host MLKEM1024-P384 key decapsulates through the object to the
-    /// secret the independent oracle encapsulated; a malformed `enc` and a
-    /// signing key are `SCP-CRYPTO-4060` and never reach the host. Fails if
+    /// secret the independent oracle encapsulated; a malformed `enc` is
+    /// `SCP-CRYPTO-4076` and a signing key `SCP-CRYPTO-4060`, and neither
+    /// reaches the host. Fails if
     /// the object or the adapter drops `decapsulate` or its checks.
     #[tokio::test]
     async fn decapsulate_matches_the_encapsulation_oracle() {
@@ -518,7 +519,7 @@ mod tests {
             .decapsulate(key, sealed.enc[..1664].to_vec())
             .await
             .expect_err("a short enc");
-        assert_eq!(err.code(), codes::CRYPTO_4060, "{err:?}");
+        assert_eq!(err.code(), codes::CRYPTO_4076, "{err:?}");
         let signing = custody
             .generate_keypair(CustodyKeyType::P256)
             .await

@@ -23200,8 +23200,8 @@ public func metadataRecordToJson(contextId: String, sequence: UInt64, signerDid:
  *
  * # Errors
  *
- * `SCP-VALID-7005` when `seed` is malformed, or `enc` is not 1,665 bytes or
- * its P-384 part is not a point.
+ * `SCP-CRYPTO-4076` when `enc` is not 1,665 bytes or its P-384 part is not
+ * a point, and `SCP-VALID-7005` when `seed` is malformed.
  */
 public func mlkem1024p384Decapsulate(seed: Data, enc: Data)throws  -> Data  {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeScpError_lift) {

@@ -2266,10 +2266,12 @@ impl KeyCustody for FileKeyCustody {
         enc: &[u8],
     ) -> impl Future<Output = Result<KemSharedSecret, PlatformError>> + Send {
         let key_id = key.id();
-        let enc = enc.to_vec();
+        // The enc is checked before the key file entry is decrypted (§9.5).
+        let enc = crate::traits::mlkem1024p384_enc(enc);
         async move {
+            let enc = enc?;
             match self.load_key(key_id).await? {
-                LoadedKey::MlKem(key) => crate::traits::mlkem1024p384_decapsulate(&key, &enc),
+                LoadedKey::MlKem(key) => Ok(crate::traits::mlkem1024p384_decapsulate(&key, &enc)),
                 other @ (LoadedKey::Ed25519(_) | LoadedKey::P256(..)) => {
                     Err(wrong_type(other.key_type(), KeyType::HpkeMlKem1024P384))
                 }

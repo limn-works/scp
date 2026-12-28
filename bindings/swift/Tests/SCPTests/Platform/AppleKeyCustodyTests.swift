@@ -320,20 +320,40 @@
             }
         }
 
-        @Test("decapsulate refuses an enc that is not 1,665 bytes with the helper's SCP-VALID-7005")
+        @Test("decapsulate refuses a malformed enc with SCP-CRYPTO-4076, before it reads any key")
         func decapsulateRefusesMalformedEnc() async throws {
             let handle = try await custody.generateKeypair(keyType: "hpke-mlkem1024-p384")
-            for size in [0, 1664, 1666] {
+            let hostPublic = try await custody.publicKey(handle)
+            let enc = try testingMlkem1024p384Encapsulate(hostPublic: hostPublic).enc
+            var offCurve = enc
+            offCurve[offCurve.count - 1] ^= 1
+            var untagged = enc
+            untagged[1568] = 0x02
+            try await custody.destroyKey(handle)
+            // The key is gone, so an enc checked after the key lookup would be
+            // keyNotFound; each is the enc's own code instead. The off-curve
+            // enc passes the SDK's check and reaches the helper, which needs
+            // a live key, so it runs below.
+            for bad in [Data(count: 0), Data(enc.prefix(1664)), enc + Data([0]), untagged] {
                 await #expect {
-                    _ = try await custody.decapsulate(handle, enc: Data(count: size))
+                    _ = try await custody.decapsulate(handle, enc: bad)
                 } throws: { error in
-                    if case let ScpError.Validation(_, code) = error {
-                        return code == "SCP-VALID-7005"
+                    if case let ScpError.Crypto(_, code) = error {
+                        return code == "SCP-CRYPTO-4076"
                     }
                     return false
                 }
             }
-            try await custody.destroyKey(handle)
+            let live = try await custody.generateKeypair(keyType: "hpke-mlkem1024-p384")
+            await #expect {
+                _ = try await custody.decapsulate(live, enc: offCurve)
+            } throws: { error in
+                if case let ScpError.Crypto(_, code) = error {
+                    return code == "SCP-CRYPTO-4076"
+                }
+                return false
+            }
+            try await custody.destroyKey(live)
         }
 
         // MARK: - derivePseudonym

@@ -188,8 +188,8 @@ impl From<&PlatformError> for scp_crypto::CustodyFailure {
             PlatformError::WrongKeyType { .. }
             | PlatformError::NotIdentityKey
             | PlatformError::StorageError(_)
-            | PlatformError::CustodyError(_)
-            | PlatformError::InvalidEnc(_) => Kind::Failed,
+            | PlatformError::CustodyError(_) => Kind::Failed,
+            PlatformError::InvalidEnc(_) => Kind::InvalidEnc,
         };
         Self {
             kind,

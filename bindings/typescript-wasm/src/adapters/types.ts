@@ -173,7 +173,8 @@ export interface JsKeyCustody {
   /**
    * Resolves to the 32-byte KEM shared secret of `enc` under the
    * `"hpke-mlkem1024-p384"` key `keyId` (ADR-073 decision 7). `enc` is the
-   * 1,665-byte encapsulation; a malformed one rejects with `SCP-VALID-7028`.
+   * 1,665-byte encapsulation; a malformed one rejects with `SCP-CRYPTO-4076`
+   * before any key is read.
    * A key of another type rejects with `SCP-CRYPTO-4060`, and an unknown or
    * destroyed key with `SCP-CRYPTO-4006`. SEAM.
    */

@@ -34,12 +34,28 @@
  * key. No browser key store runs ML-KEM, so the key is its 32-byte seed under
  * the store `17-persistence-and-storage.md` §17.8 names for the browser: a
  * non-extractable WebCrypto AES-256-GCM key in IndexedDB encrypts each seed, and
- * the encrypted seed sits beside it in the same database. `decapsulate` decrypts
- * the seed, runs the KEM in the wasm32 build of `scp-crypto`'s suite
- * ({@link mlkem1024p384Decapsulate}) and wipes the seed. A script running in the
- * page's origin can ask the AES key to decrypt a seed, so it can copy the seed
+ * the encrypted seed sits beside it in the same database. `decapsulate` checks
+ * the `enc`'s length and P-384 tag (`SCP-CRYPTO-4076`) before it reads any
+ * record, decrypts the seed, runs the KEM in the wasm32 build of `scp-crypto`'s
+ * suite ({@link mlkem1024p384Decapsulate}), which checks the P-384 point before
+ * it expands the seed, and wipes the seed. A script running in the page's
+ * origin can ask the AES key to decrypt a seed, so it can copy the seed
  * (§17.8); storage is ephemeral in a private window. The key store opens on the
  * first call that needs it, so {@link WebCryptoCustody.create} stays synchronous.
+ *
+ * Each record is keyed by the custody's DID and the key id, and the seal's
+ * additional data names both, so two custodies of different DIDs in one origin,
+ * even over one database, neither find nor open each other's records.
+ *
+ * What destroying a key guarantees: {@link WebCryptoCustody.destroyKey} deletes
+ * the key's record, so this custody and every other in the origin then report
+ * the key as not found, and the sealed seed is gone from IndexedDB's live data.
+ * What it does not: the AES-256-GCM key that sealed the seed lives on, and the
+ * browser's backing store may keep the deleted ciphertext in files it has not
+ * yet compacted, in disk blocks or in a backup of the profile. Anyone who later
+ * holds such a copy and can run script in this origin opens it under the
+ * surviving AES key. Rotating that key on destroy, so a deleted seal never
+ * opens again, belongs to PQ-012, which seals the seeds this custody holds.
  *
  * ## The `crypto.subtle` precondition is this type's OWN identity, not the move's
  *
@@ -105,8 +121,27 @@ const KEM_KEY_TYPE = "hpke-mlkem1024-p384";
  */
 const WRONG_KEY_TYPE_CODE = "SCP-CRYPTO-4060";
 
+/**
+ * The code of any other custody failure (`CustodyFailureKind::Failed`), which
+ * the native SDKs share with a wrong key type.
+ */
+const CUSTODY_FAILED_CODE = WRONG_KEY_TYPE_CODE;
+
 /** The code the native SDKs report for `PlatformError::KeyNotFound`. */
 const KEY_NOT_FOUND_CODE = "SCP-CRYPTO-4006";
+
+/**
+ * The code every custody reports for a malformed KEM `enc`
+ * (`PlatformError::InvalidEnc`, `crates/scp-protocol/src/error_codes.rs`
+ * `CRYPTO_4076`).
+ */
+const INVALID_ENC_CODE = "SCP-CRYPTO-4076";
+
+/** The length of an MLKEM1024-P384 `enc`: 1,568 ML-KEM bytes, then a 97-byte P-384 point (§9.5). */
+const ENC_LEN = 1665;
+
+/** The offset of the `enc`'s P-384 point, whose first byte is the uncompressed tag `0x04`. */
+const ENC_POINT_OFFSET = 1568;
 
 /** The length of an MLKEM1024-P384 seed (§9.5). */
 const SEED_LEN = 32;
@@ -118,7 +153,7 @@ const IV_LEN = 12;
 const WRAPPING_STORE = "wrapping-key";
 const WRAPPING_KEY_ID = "aes-256-gcm";
 
-/** The object store holding each HPKE key's record, by key id. */
+/** The object store holding each HPKE key's record, by `[did, keyId]`. */
 const KEY_STORE = "hpke-keys";
 
 /** An HPKE key as the key store holds it. */
@@ -169,11 +204,36 @@ function transactionDone(tx: IDBTransaction): Promise<void> {
 }
 
 /**
- * The AES-GCM additional data of `keyId`'s sealed seed, so an envelope moved
- * to another key id or another key type fails its tag.
+ * The AES-GCM additional data of `did`'s key `keyId`, so a sealed seed moved
+ * to another DID, another key id or another key type fails its tag. A bare DID
+ * holds no `/` and a key id is decimal, so the string names one pair.
  */
-function sealAad(keyId: string): Uint8Array<ArrayBuffer> {
-  return new TextEncoder().encode(`scp-browser-custody/${KEM_KEY_TYPE}/${keyId}`);
+function sealAad(did: string, keyId: string): Uint8Array<ArrayBuffer> {
+  return new TextEncoder().encode(`scp-browser-custody/${KEM_KEY_TYPE}/${did}/${keyId}`);
+}
+
+/**
+ * Refuses an `enc` that is not 1,665 bytes or whose P-384 part lacks the
+ * uncompressed tag, before any record is read (§9.5). The wasm KEM checks the
+ * point itself before it expands the seed.
+ */
+function checkEnc(enc: Uint8Array): void {
+  if (enc.length !== ENC_LEN || enc[ENC_POINT_OFFSET] !== 0x04) {
+    throw new CryptoError(
+      `[${INVALID_ENC_CODE}] enc must be ${ENC_LEN} bytes ending in an uncompressed P-384 point, ` +
+        `got ${enc.length} bytes`,
+      INVALID_ENC_CODE,
+    );
+  }
+}
+
+/** The custody-failure error for a sealed seed that does not open. */
+function sealDoesNotOpen(keyId: string): CryptoError {
+  return new CryptoError(
+    `[${CUSTODY_FAILED_CODE}] WebCryptoCustody: the sealed seed of key ${keyId} does not open ` +
+      "under this custody's DID and key store (fails closed)",
+    CUSTODY_FAILED_CODE,
+  );
 }
 
 /** The key-not-found error the native SDKs report for an unknown key id. */
@@ -185,13 +245,15 @@ function keyNotFound(keyId: string): CryptoError {
 }
 
 /**
- * The IndexedDB store of the custody's HPKE keys: the non-extractable
- * AES-256-GCM key, and each key's sealed seed and public key.
+ * The IndexedDB store of one DID's HPKE keys: the database's non-extractable
+ * AES-256-GCM key, and each key's sealed seed and public key under
+ * `[did, keyId]`.
  */
 class KemKeyStore {
   private constructor(
     readonly db: IDBDatabase,
     readonly wrappingKey: CryptoKey,
+    readonly did: string,
   ) {}
 
   /** Opens `databaseName`, minting its AES-256-GCM key on first open. */
@@ -199,6 +261,7 @@ class KemKeyStore {
     factory: IDBFactory,
     databaseName: string,
     crypto: Crypto,
+    did: string,
   ): Promise<KemKeyStore> {
     const request = factory.open(databaseName, 1);
     request.onupgradeneeded = () => {
@@ -209,7 +272,7 @@ class KemKeyStore {
     const held = (await promisifyRequest(
       db.transaction(WRAPPING_STORE, "readonly").objectStore(WRAPPING_STORE).get(WRAPPING_KEY_ID),
     )) as CryptoKey | undefined;
-    if (held !== undefined) return new KemKeyStore(db, held);
+    if (held !== undefined) return new KemKeyStore(db, held, did);
     const minted = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, [
       "encrypt",
       "decrypt",
@@ -220,7 +283,7 @@ class KemKeyStore {
     tx.objectStore(WRAPPING_STORE).add(minted, WRAPPING_KEY_ID);
     try {
       await transactionDone(tx);
-      return new KemKeyStore(db, minted);
+      return new KemKeyStore(db, minted, did);
     } catch {
       const raced = (await promisifyRequest(
         db.transaction(WRAPPING_STORE, "readonly").objectStore(WRAPPING_STORE).get(WRAPPING_KEY_ID),
@@ -228,26 +291,31 @@ class KemKeyStore {
       if (raced === undefined) {
         throw new Error("WebCryptoCustody could not store its AES-256-GCM key (fails closed).");
       }
-      return new KemKeyStore(db, raced);
+      return new KemKeyStore(db, raced, did);
     }
+  }
+
+  /** The record key of this DID's key `keyId`. */
+  #recordKey(keyId: string): [string, string] {
+    return [this.did, keyId];
   }
 
   async get(keyId: string): Promise<StoredKemKey | undefined> {
     return (await promisifyRequest(
-      this.db.transaction(KEY_STORE, "readonly").objectStore(KEY_STORE).get(keyId),
+      this.db.transaction(KEY_STORE, "readonly").objectStore(KEY_STORE).get(this.#recordKey(keyId)),
     )) as StoredKemKey | undefined;
   }
 
   /** Stores `record` under `keyId`; fails when `keyId` already names a key. */
   async add(keyId: string, record: StoredKemKey): Promise<void> {
     const tx = this.db.transaction(KEY_STORE, "readwrite");
-    tx.objectStore(KEY_STORE).add(record, keyId);
+    tx.objectStore(KEY_STORE).add(record, this.#recordKey(keyId));
     await transactionDone(tx);
   }
 
   async delete(keyId: string): Promise<void> {
     const tx = this.db.transaction(KEY_STORE, "readwrite");
-    tx.objectStore(KEY_STORE).delete(keyId);
+    tx.objectStore(KEY_STORE).delete(this.#recordKey(keyId));
     await transactionDone(tx);
   }
 }
@@ -323,7 +391,7 @@ export class WebCryptoCustody implements JsKeyCustody {
           ),
         );
       }
-      const opening = KemKeyStore.open(factory, this.#databaseName, this.#crypto);
+      const opening = KemKeyStore.open(factory, this.#databaseName, this.#crypto, this.#did);
       this.#store = opening;
       opening.catch(() => {
         if (this.#store === opening) this.#store = undefined;
@@ -372,7 +440,7 @@ export class WebCryptoCustody implements JsKeyCustody {
         const iv = this.#crypto.getRandomValues(new Uint8Array(IV_LEN));
         const sealedSeed = new Uint8Array(
           await this.#crypto.subtle.encrypt(
-            { name: "AES-GCM", iv, additionalData: sealAad(keyId) },
+            { name: "AES-GCM", iv, additionalData: sealAad(this.#did, keyId) },
             store.wrappingKey,
             seed,
           ),
@@ -399,24 +467,30 @@ export class WebCryptoCustody implements JsKeyCustody {
 
   /**
    * Resolves to the 32-byte KEM shared secret of `enc` under the
-   * `"hpke-mlkem1024-p384"` key `keyId` (ADR-073 decision 7): decrypts the
-   * key's seed under the key store's AES-256-GCM key, runs the KEM in wasm and
-   * wipes the seed. Rejects with key-not-found (`SCP-CRYPTO-4006`) for an
-   * unknown or destroyed key, and with `SCP-VALID-7028` for an `enc` that is
-   * not 1,665 bytes or whose P-384 part is not a point. The caller owns the
-   * returned secret and wipes it.
+   * `"hpke-mlkem1024-p384"` key `keyId` (ADR-073 decision 7): checks `enc`,
+   * decrypts the key's seed under the key store's AES-256-GCM key, runs the
+   * KEM in wasm and wipes the seed. Rejects with `SCP-CRYPTO-4076` for an `enc`
+   * that is not 1,665 bytes or whose P-384 part is not a point, before any
+   * record is read; with key-not-found (`SCP-CRYPTO-4006`) for an unknown or
+   * destroyed key; and with `SCP-CRYPTO-4060` for a sealed seed that does not
+   * open under this DID. The caller owns the returned secret and wipes it.
    */
   async decapsulate(keyId: string, enc: Uint8Array): Promise<Uint8Array> {
+    checkEnc(enc);
     const store = await this.#keyStore();
     const record = await store.get(keyId);
     if (record === undefined) throw keyNotFound(keyId);
-    const seed = new Uint8Array(
-      await this.#crypto.subtle.decrypt(
-        { name: "AES-GCM", iv: record.iv, additionalData: sealAad(keyId) },
+    let opened: ArrayBuffer;
+    try {
+      opened = await this.#crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: record.iv, additionalData: sealAad(this.#did, keyId) },
         store.wrappingKey,
         record.sealedSeed,
-      ),
-    );
+      );
+    } catch {
+      throw sealDoesNotOpen(keyId);
+    }
+    const seed = new Uint8Array(opened);
     try {
       return mlkem1024p384Decapsulate(seed, enc);
     } finally {
@@ -425,7 +499,10 @@ export class WebCryptoCustody implements JsKeyCustody {
   }
 
   /**
-   * Destroys the key `keyId`: its sealed seed leaves the key store.
+   * Destroys the key `keyId`: its record leaves the key store, so the key is
+   * not found from then on. The AES-256-GCM key that sealed it survives, so a
+   * copy of the sealed seed the browser's backing store retains still opens
+   * under it (module doc, "What destroying a key guarantees").
    * Idempotent: an unknown id resolves.
    */
   async destroyKey(keyId: string): Promise<void> {

@@ -1683,10 +1683,14 @@ public extension AppleKeyCustody {
     ///   ``PlatformError/wrongKeyType(_:)`` if it names another key type,
     ///   ``PlatformError/biometricAuthenticationFailed(_:)`` if biometric
     ///   gating is active and authentication fails,
-    ///   ``PlatformError/keychainError(_:)`` for Keychain failures. The shared
-    ///   helper's `SCP-VALID-7005` for a malformed `enc` propagates unchanged.
+    ///   ``PlatformError/keychainError(_:)`` for Keychain failures, and
+    ///   ``ScpError/Crypto(msg:code:)`` with `SCP-CRYPTO-4076` for an `enc`
+    ///   that is not 1,665 bytes or whose P-384 part lacks its uncompressed
+    ///   tag, checked before any Keychain item is read. The shared helper
+    ///   checks the point itself before it expands the seed.
     @concurrent
     func decapsulate(_ keyHandle: String, enc: Data) async throws -> Data {
+        try Self.checkEnc(enc)
         let storedType = try fetchKeyType(for: keyHandle)
         switch storedType {
         case .hpkeMlKem1024P384:
@@ -1699,6 +1703,26 @@ public extension AppleKeyCustody {
         var seed = try fetchPrivateKeyBytes(for: keyHandle)
         defer { seed.resetBytes(in: 0 ..< seed.count) }
         return try mlkem1024p384Decapsulate(seed: seed, enc: enc)
+    }
+
+    /// The length of an MLKEM1024-P384 `enc`: 1,568 ML-KEM bytes, then a
+    /// 97-byte P-384 point (spec §9.5).
+    private static let encLength = 1665
+
+    /// The offset of the `enc`'s P-384 point, whose first byte is `0x04`.
+    private static let encPointOffset = 1568
+
+    /// Refuses an `enc` that is not 1,665 bytes or whose P-384 part lacks the
+    /// uncompressed tag with `SCP-CRYPTO-4076`, the code every custody reports.
+    private static func checkEnc(_ enc: Data) throws {
+        guard enc.count == encLength,
+              enc[enc.startIndex + encPointOffset] == 0x04
+        else {
+            throw ScpError.Crypto(
+                msg: "enc must be \(encLength) bytes ending in an uncompressed P-384 point, got \(enc.count) bytes",
+                code: "SCP-CRYPTO-4076"
+            )
+        }
     }
 
     // MARK: derivePseudonym

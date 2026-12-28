@@ -801,7 +801,7 @@ mod tests {
         Python::with_gil(|py| {
             let module = pyo3::types::PyModule::from_code(
                 py,
-                c"class Provider:\n    def _refuse(self, *a):\n        raise RuntimeError('provider called')\n    sign = get_public_key = destroy_key = generate_keypair = _refuse\n    dh_agree = derive_pseudonym = derive_rotatable_pseudonym = custody_type = _refuse\n",
+                c"class Provider:\n    def _refuse(self, *a):\n        raise RuntimeError('provider called')\n    sign = get_public_key = destroy_key = generate_keypair = _refuse\n    dh_agree = decapsulate = derive_pseudonym = derive_rotatable_pseudonym = custody_type = _refuse\n",
                 c"refusing_provider.py",
                 c"refusing_provider",
             )

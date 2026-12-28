@@ -2586,21 +2586,20 @@ pub fn mlkem1024p384_key_from_seed(
         .map_err(|e| PlatformError::CustodyError(format!("MLKEM1024-P384 seed: {e}")))
 }
 
-/// Decapsulates `enc` under a software [`KeyType::HpkeMlKem1024P384`] key.
+/// Decapsulates a decoded `enc` under a software
+/// [`KeyType::HpkeMlKem1024P384`] key, the shared [`KeyCustody::decapsulate`]
+/// path of every software backend.
 ///
-/// It runs after [`mlkem1024p384_enc`] accepts `enc`, and is the shared
-/// [`KeyCustody::decapsulate`] path of every software backend, and the one
-/// function a host custody without a KEM of its own calls through its bridge.
-///
-/// # Errors
-///
-/// [`PlatformError::InvalidEnc`] when `enc` fails [`mlkem1024p384_enc`].
+/// It takes the [`MlKem1024P384Enc`](scp_crypto::mlkem1024p384::MlKem1024P384Enc)
+/// that [`mlkem1024p384_enc`] decoded, so a caller checks the length and the
+/// P-384 encoding of `enc` before it reads, loads or expands any private key:
+/// a custody that held raw bytes here would have touched its key already.
+#[must_use]
 pub fn mlkem1024p384_decapsulate(
     key: &scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey,
-    enc: &[u8],
-) -> Result<KemSharedSecret, PlatformError> {
-    let enc = mlkem1024p384_enc(enc)?;
-    Ok(scp_crypto::mlkem1024p384::decapsulate(key, &enc))
+    enc: &scp_crypto::mlkem1024p384::MlKem1024P384Enc,
+) -> KemSharedSecret {
+    scp_crypto::mlkem1024p384::decapsulate(key, enc)
 }
 
 /// Rebuilds a persisted P-256 key from its 32-byte scalar, rejecting zero and

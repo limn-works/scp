@@ -21,10 +21,13 @@ import java.security.Signature
 import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.NamedParameterSpec
+import javax.crypto.AEADBadTagException
+import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
 import javax.crypto.KeyGenerator
 import javax.crypto.Mac
 import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 /**
  * The identity's `pseudonym_secret` (§9.10.4.A) and the context seed it keys:
@@ -60,7 +63,8 @@ internal object PseudonymSecret {
 
 /**
  * The Android Keystore operations [AndroidKeyCustody] uses: the Ed25519 identity key and its
- * HMAC-SHA256 pseudonym secret, and the P-256 signing and agreement keys. [androidKeystoreKeys]
+ * HMAC-SHA256 pseudonym secret, the P-256 signing and agreement keys, and the AES-256-GCM key
+ * that seals each MLKEM1024-P384 seed. [androidKeystoreKeys]
  * returns the production implementation; JVM tests substitute a fake to run those paths without
  * a device. A member lets a Keystore failure escape as the original exception, and
  * [AndroidKeyCustody] reports it as `SCP-CRYPTO-4060`.
@@ -113,6 +117,20 @@ internal interface KeystoreKeys {
      * A missing alias or an unreadable `KeyInfo` throws; it never reads as either answer.
      */
     fun insideSecureHardware(alias: String): Boolean
+
+    /**
+     * Generates a non-exportable AES-256-GCM key at [alias], usable without user authentication,
+     * and seals [plaintext] under it with [aad]. Returns the 12-byte nonce Keystore drew followed
+     * by the ciphertext and its tag.
+     */
+    fun sealUnderNewAesKey(alias: String, aad: ByteArray, plaintext: ByteArray): ByteArray
+
+    /**
+     * Opens a [sealUnderNewAesKey] output [sealed] under the AES-256-GCM key at [alias] with
+     * [aad], or returns `null` when no secret key is at [alias]. A wrong [aad] or a changed
+     * [sealed] throws. The caller wipes the returned plaintext.
+     */
+    fun openAesGcm(alias: String, aad: ByteArray, sealed: ByteArray): ByteArray?
 }
 
 /** The loaded `AndroidKeyStore`. */
@@ -223,10 +241,44 @@ private class AndroidKeystoreKeys : KeystoreKeys {
         return isSecureLevel(level, info.isInsideSecureHardware, sdk)
     }
 
+    override fun sealUnderNewAesKey(alias: String, aad: ByteArray, plaintext: ByteArray): ByteArray {
+        val spec = KeyGenParameterSpec.Builder(
+            alias,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setKeySize(SECRET_BITS)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setUserAuthenticationRequired(false) // SCP decapsulates in the background
+            .build()
+        val key = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, PROVIDER).run {
+            init(spec)
+            generateKey()
+        }
+        // Keystore draws the nonce itself (randomized encryption is required).
+        val cipher = Cipher.getInstance(AES_GCM)
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        cipher.updateAAD(aad)
+        val body = cipher.doFinal(plaintext)
+        return cipher.iv + body
+    }
+
+    override fun openAesGcm(alias: String, aad: ByteArray, sealed: ByteArray): ByteArray? {
+        val key = keyStore().getKey(alias, null) as? SecretKey ?: return null
+        if (sealed.size <= GCM_NONCE_BYTES) throw AEADBadTagException("Sealed value is ${sealed.size} bytes")
+        val cipher = Cipher.getInstance(AES_GCM)
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, sealed, 0, GCM_NONCE_BYTES))
+        cipher.updateAAD(aad)
+        return cipher.doFinal(sealed, GCM_NONCE_BYTES, sealed.size - GCM_NONCE_BYTES)
+    }
+
     private companion object {
         const val PROVIDER = "AndroidKeyStore"
         const val HMAC = "HmacSHA256"
         const val SECRET_BITS = 256
         const val P256_CURVE = "secp256r1"
+        const val AES_GCM = "AES/GCM/NoPadding"
+        const val GCM_NONCE_BYTES = 12
+        const val GCM_TAG_BITS = 128
     }
 }

@@ -560,14 +560,17 @@ impl KeyCustody for SqliteKeyCustody {
         enc: &[u8],
     ) -> impl Future<Output = Result<KemSharedSecret, PlatformError>> + Send {
         let key_id = key.id();
-        let enc = enc.to_vec();
+        // The enc is checked before any key is read (§9.5).
+        let enc = crate::traits::mlkem1024p384_enc(enc);
         async move {
+            let enc = enc?;
             let store = self.store.lock().await;
             let kt = Self::lookup_type(&store, KeyHandle::new(key_id))?;
             match kt {
-                KeyType::HpkeMlKem1024P384 => {
-                    crate::traits::mlkem1024p384_decapsulate(store.mlkem_key(key_id)?, &enc)
-                }
+                KeyType::HpkeMlKem1024P384 => Ok(crate::traits::mlkem1024p384_decapsulate(
+                    store.mlkem_key(key_id)?,
+                    &enc,
+                )),
                 KeyType::Ed25519
                 | KeyType::P256Signing
                 | KeyType::HpkeP256

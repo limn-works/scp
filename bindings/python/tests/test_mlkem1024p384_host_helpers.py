@@ -7,7 +7,8 @@ store runs no ML-KEM:
 - Vector 154's 32-byte ``skRm`` seed gives the 1,665-byte ``pkRm`` whose
   SHA-256 the spec prints, and decapsulates the vector's ``enc`` to its
   ``shared_secret``;
-- a wrong-length seed or ``enc`` is rejected with ``SCP-VALID-7005``.
+- a wrong-length seed is rejected with ``SCP-VALID-7005``, and a wrong-length
+  ``enc`` with ``SCP-CRYPTO-4076``, the code every custody reports for it.
 
 Skips when the native extension is not built.
 """
@@ -25,7 +26,12 @@ try:
 except Exception as _exc:
     pytest.skip(skip_reason_if_extension_absent(_exc), allow_module_level=True)
 
-from scp_sdk import ValidationError, mlkem1024p384_decapsulate, mlkem1024p384_public_key
+from scp_sdk import (
+    CryptoError,
+    ValidationError,
+    mlkem1024p384_decapsulate,
+    mlkem1024p384_public_key,
+)
 
 # §25 Vector 154 (draft-ietf-hpke-pq-05 Appendix A.6.1), copied from the spec.
 SK_RM = bytes.fromhex("0ba4a1ff718a4444da0016d59f449e28d8abdeac107ee105e5ac0dc1e8219b37")
@@ -107,6 +113,6 @@ def test_a_seed_that_is_not_32_bytes_is_refused(size: int) -> None:
 
 @pytest.mark.parametrize("size", [0, 1664, 1666])
 def test_an_enc_that_is_not_1665_bytes_is_refused(size: int) -> None:
-    with pytest.raises(ValidationError) as err:
+    with pytest.raises(CryptoError) as err:
         mlkem1024p384_decapsulate(SK_RM, ENC[:size] if size < len(ENC) else ENC + b"\x00")
-    assert err.value.code == "SCP-VALID-7005"
+    assert err.value.code == "SCP-CRYPTO-4076"

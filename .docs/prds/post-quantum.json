@@ -659,7 +659,8 @@
         "crates/scp-platform/src/lib.rs",
         "crates/scp-ffi/uniffi/src/lib.rs",
         "crates/scp-protocol/src/service_record.rs",
-        ".docs/specs/25-test-vectors.md"
+        ".docs/specs/25-test-vectors.md",
+        "bindings/typescript-wasm/src/adapters/web-crypto-custody.ts"
       ],
       "description": "`09-security-model.md` §9.7.4.1 \"The seed envelope\" and \"A root member's unlock methods\". The 95-byte envelope, the unlock secret of each method, the two tested methods a root member needs, and the `ScpSeedEnvelopes` entry of the service record. This story declares `PasskeyUnlockProvider` and its fake; SCP-392 implements it on each platform and SCP-393 the FIDO2 token. File locations and type names are indicators.",
       "acceptanceCriteria": [
@@ -673,6 +674,7 @@
         "A next-set custody seals an SLH-DSA seed, reveals a 48-byte public key and signs `sign_change` and `sign_probe` under `SCP-RECOVERY-SIGNATURE-V1`; `next_set_custody_conformance!()` passes on it",
         "A credential that reports no PRF support, or returns no PRF output at its first assertion, during `Identity::create` makes the SDK use another method: one test replaces a root member's second method and shows the identifier and the other credentials unchanged, and one replaces a first method with one of another custody type and shows that each surviving credential's `user.id` carries the published identifier",
         "A generated passphrase of the encrypted offline backup is 24 BIP39 words of 32 random bytes, and Vector 141 of `25-test-vectors.md` is regenerated with one",
+        "The browser custody (`WebCryptoCustody`) seals each seed so that destroying a key leaves no copy that opens: a test copies a key's sealed record out of IndexedDB, destroys the key, and shows that the copy no longer opens under the custody's surviving keys, while every other key still decapsulates",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
       "actionItems": [

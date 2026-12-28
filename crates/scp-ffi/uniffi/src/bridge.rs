@@ -1477,6 +1477,7 @@ mod storage_code_tests {
             Kind::PushVerifierUnavailable,
             Kind::PushPlatformUnavailable,
             Kind::PushProviderFailed,
+            Kind::InvalidEnc,
             Kind::Failed,
         ];
         for kind in &kinds {
@@ -1493,6 +1494,7 @@ mod storage_code_tests {
                 | Kind::PushVerifierUnavailable
                 | Kind::PushPlatformUnavailable
                 | Kind::PushProviderFailed
+                | Kind::InvalidEnc
                 | Kind::Failed => {}
             }
         }

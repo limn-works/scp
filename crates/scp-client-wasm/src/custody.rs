@@ -232,6 +232,13 @@ mod wasm_impl {
 // IndexedDB (`17-persistence-and-storage.md` §17.8, Browser row) and runs the
 // KEM here, in the wasm32 build of `scp-crypto`'s suite. The two exports take
 // the seed by value and wipe their copy; the TypeScript custody wipes its own.
+//
+// `decapsulate` checks `enc` (`[SCP-CRYPTO-4076]`, the code every custody
+// reports for it) before it reads or expands the seed (`[SCP-VALID-7028]`).
+// The secret is computed into a `Zeroizing` array; wasm-bindgen then needs
+// one plain `Vec` to copy into the returned `Uint8Array`, and frees that
+// `Vec` in wasm memory without a wipe. That one copy is the minimum the
+// binding allows, and the custody wipes the `Uint8Array` it receives.
 
 use scp_crypto::mlkem1024p384::{
     self as kem, KemSharedSecret, MlKem1024P384Enc, MlKem1024P384PrivateKey,
@@ -241,34 +248,64 @@ use zeroize::Zeroizing;
 
 use crate::error::WASM_INPUT_VALIDATION_CODE;
 
+/// Why a KEM helper refused its input.
+#[derive(Debug)]
+enum KemInputError {
+    /// The seed is not 32 bytes or names no key (`SCP-VALID-7028`).
+    Seed(String),
+    /// The `enc` is not 1,665 bytes or its P-384 part is not a point
+    /// (`SCP-CRYPTO-4076`).
+    Enc(String),
+}
+
+impl KemInputError {
+    /// The registered code of this refusal.
+    const fn code(&self) -> &'static str {
+        match self {
+            Self::Seed(_) => WASM_INPUT_VALIDATION_CODE,
+            Self::Enc(_) => scp_protocol::error_codes::CRYPTO_4076,
+        }
+    }
+
+    /// The `[CODE] detail` string the TypeScript layer parses.
+    fn into_js(self) -> JsValue {
+        let code = self.code();
+        let (Self::Seed(what) | Self::Enc(what)) = self;
+        JsValue::from_str(&format!("[{code}] {what}"))
+    }
+}
+
 /// The key a 32-byte seed names, or the reason the seed names none.
-fn kem_key_of(seed: &[u8]) -> Result<MlKem1024P384PrivateKey, String> {
+fn kem_key_of(seed: &[u8]) -> Result<MlKem1024P384PrivateKey, KemInputError> {
     if seed.len() != kem::SEED_LEN {
-        return Err(format!(
+        return Err(KemInputError::Seed(format!(
             "seed must be {} bytes, got {}",
             kem::SEED_LEN,
             seed.len()
-        ));
+        )));
     }
     let mut owned = Zeroizing::new([0u8; kem::SEED_LEN]);
     owned.copy_from_slice(seed);
-    MlKem1024P384PrivateKey::from_seed(&owned).map_err(|e| format!("seed: {e}"))
+    MlKem1024P384PrivateKey::from_seed(&owned)
+        .map_err(|e| KemInputError::Seed(format!("seed: {e}")))
 }
 
 /// The 1,665-byte public key of the key `seed` names.
-fn kem_public_key(seed: &[u8]) -> Result<Vec<u8>, String> {
+fn kem_public_key(seed: &[u8]) -> Result<Vec<u8>, KemInputError> {
     Ok(kem_key_of(seed)?.public_key().as_bytes().to_vec())
 }
 
 /// The KEM shared secret of `enc` under the key `seed` names. `enc` is
-/// checked (length and P-384 part, §9.5) before the KEM runs.
-fn kem_decapsulate(seed: &[u8], enc: &[u8]) -> Result<KemSharedSecret, String> {
+/// checked (length and P-384 part, §9.5) before the seed is read.
+fn kem_decapsulate(seed: &[u8], enc: &[u8]) -> Result<KemSharedSecret, KemInputError> {
+    let enc =
+        MlKem1024P384Enc::from_bytes(enc).map_err(|e| KemInputError::Enc(format!("enc: {e}")))?;
     let key = kem_key_of(seed)?;
-    let enc = MlKem1024P384Enc::from_bytes(enc).map_err(|e| format!("enc: {e}"))?;
     Ok(kem::decapsulate(&key, &enc))
 }
 
 /// A `[SCP-VALID-7028]` input error, as every pure export of this crate throws.
+#[cfg(feature = "testing")]
 fn input_error(what: &str) -> JsValue {
     JsValue::from_str(&format!("[{WASM_INPUT_VALIDATION_CODE}] {what}"))
 }
@@ -282,7 +319,7 @@ fn input_error(what: &str) -> JsValue {
 #[wasm_bindgen(js_name = "mlkem1024p384PublicKey")]
 pub fn mlkem1024p384_public_key(seed: Vec<u8>) -> Result<Vec<u8>, JsValue> {
     let seed = Zeroizing::new(seed);
-    kem_public_key(&seed).map_err(|e| input_error(&e))
+    kem_public_key(&seed).map_err(KemInputError::into_js)
 }
 
 /// Returns the 32-byte KEM shared secret of `enc` under a 32-byte HPKE key
@@ -290,14 +327,16 @@ pub fn mlkem1024p384_public_key(seed: Vec<u8>) -> Result<Vec<u8>, JsValue> {
 ///
 /// # Errors
 ///
-/// Throws `[SCP-VALID-7028]` when `seed` is not 32 bytes or names no key, or
-/// `enc` is not 1,665 bytes or its P-384 part is not a point.
+/// Throws `[SCP-CRYPTO-4076]` when `enc` is not 1,665 bytes or its P-384
+/// part is not a point, checked first, and `[SCP-VALID-7028]` when `seed` is
+/// not 32 bytes or names no key.
 #[wasm_bindgen(js_name = "mlkem1024p384Decapsulate")]
 pub fn mlkem1024p384_decapsulate(seed: Vec<u8>, enc: Vec<u8>) -> Result<Vec<u8>, JsValue> {
     let seed = Zeroizing::new(seed);
+    // The one plain copy the binding needs (module comment above).
     kem_decapsulate(&seed, &enc)
         .map(|shared| shared.as_bytes().to_vec())
-        .map_err(|e| input_error(&e))
+        .map_err(KemInputError::into_js)
 }
 
 /// Seals `plaintext` to `public_key`: a test oracle for the browser custody.
@@ -389,21 +428,38 @@ mod kem_tests {
         );
     }
 
-    /// A seed that is not 32 bytes and an `enc` that is not 1,665 bytes are
-    /// refused before the KEM runs.
+    /// A seed that is not 32 bytes is `SCP-VALID-7028`, and an `enc` that
+    /// is not 1,665 bytes `SCP-CRYPTO-4076`, checked before the seed: a
+    /// malformed `enc` beside a malformed seed still reports the `enc`.
     #[test]
     fn kem_helpers_refuse_malformed_input() {
         use scp_crypto::mlkem1024p384::testing::{ENC, SK_RM, hex_bytes};
-        for size in [0, 31, 33] {
-            assert!(kem_public_key(&vec![1u8; size]).is_err());
-            assert!(kem_decapsulate(&vec![1u8; size], &hex_bytes(ENC).unwrap()).is_err());
-        }
         let enc = hex_bytes(ENC).unwrap();
+        for size in [0, 31, 33] {
+            assert_eq!(
+                kem_public_key(&vec![1u8; size]).unwrap_err().code(),
+                "SCP-VALID-7028"
+            );
+            assert_eq!(
+                kem_decapsulate(&vec![1u8; size], &enc)
+                    .err()
+                    .map(|e| e.code()),
+                Some("SCP-VALID-7028")
+            );
+        }
         let seed = hex_bytes(SK_RM).unwrap();
-        assert!(kem_decapsulate(&seed, &enc[..1664]).is_err());
-        let mut long = enc;
+        let mut long = enc.clone();
         long.push(0);
-        assert!(kem_decapsulate(&seed, &long).is_err());
+        for bad in [&enc[..1664], &long[..]] {
+            assert_eq!(
+                kem_decapsulate(&seed, bad).err().map(|e| e.code()),
+                Some("SCP-CRYPTO-4076")
+            );
+            assert_eq!(
+                kem_decapsulate(&seed[..31], bad).err().map(|e| e.code()),
+                Some("SCP-CRYPTO-4076")
+            );
+        }
     }
 
     /// The testing seal opens under the secret the decapsulation helper

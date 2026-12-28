@@ -20,8 +20,8 @@ use scp_kel::{
 use crate::error::PlatformError;
 use crate::traits::{
     CustodyType, KeyCustody, KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey, SharedSecret,
-    Signature, mlkem1024p384_decapsulate, mlkem1024p384_key_from_seed, refuse_key_event_mint,
-    sign_key_event_digest,
+    Signature, mlkem1024p384_decapsulate, mlkem1024p384_enc, mlkem1024p384_key_from_seed,
+    refuse_key_event_mint, sign_key_event_digest,
 };
 use scp_crypto::mlkem1024p384::KemSharedSecret;
 
@@ -441,13 +441,15 @@ impl KeyCustody for InMemoryKeyCustody {
         enc: &[u8],
     ) -> impl Future<Output = Result<KemSharedSecret, PlatformError>> + Send {
         let key_id = key.id();
-        let enc = enc.to_vec();
+        // The enc is checked before any key is read (§9.5).
+        let enc = mlkem1024p384_enc(enc);
         async move {
+            let enc = enc?;
             let store = self.store.lock().await;
             let key_type = store.lookup_type(KeyHandle::new(key_id))?;
             match key_type {
                 KeyType::HpkeMlKem1024P384 => {
-                    mlkem1024p384_decapsulate(store.mlkem_key(key_id)?, &enc)
+                    Ok(mlkem1024p384_decapsulate(store.mlkem_key(key_id)?, &enc))
                 }
                 KeyType::Ed25519
                 | KeyType::P256Signing

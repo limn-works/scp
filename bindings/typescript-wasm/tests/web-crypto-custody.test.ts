@@ -191,13 +191,14 @@ test("the HPKE key's seed is sealed in IndexedDB, survives a new custody and lea
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });
-  const read = <T>(store: string, key: string): Promise<T> =>
+  const read = <T>(store: string, key: IDBValidKey): Promise<T> =>
     new Promise((resolve, reject) => {
       const request = db.transaction(store, "readonly").objectStore(store).get(key);
       request.onsuccess = () => resolve(request.result as T);
       request.onerror = () => reject(request.error);
     });
-  const record = await read<{ iv: Uint8Array; sealedSeed: Uint8Array }>("hpke-keys", keyId);
+  // The record is keyed by the custody's DID and the key id.
+  const record = await read<{ iv: Uint8Array; sealedSeed: Uint8Array }>("hpke-keys", [DID, keyId]);
   expect(record.sealedSeed.length).toBe(48);
   expect(record.iv.length).toBe(12);
   const aes = await read<CryptoKey>("wrapping-key", "aes-256-gcm");
@@ -229,14 +230,73 @@ test("decapsulate refuses a malformed enc and an unknown key", async () => {
   const enc = oracle
     .testingMlkem1024p384Seal(await custody.getPublicKey(keyId), INFO, PLAINTEXT)
     .subarray(0, ENC_LEN);
+  const offCurve = new Uint8Array(enc);
+  offCurve[ENC_LEN - 1] = (offCurve[ENC_LEN - 1] ?? 0) ^ 1;
+  const untagged = new Uint8Array(enc);
+  untagged[ENC_LEN - 97] = 0x02;
   for (const bad of [
     enc.subarray(0, ENC_LEN - 1),
     new Uint8Array(ENC_LEN + 1),
     new Uint8Array(0),
+    offCurve,
+    untagged,
   ]) {
-    expect((await rejection(custody.decapsulate(keyId, bad))).code).toBe("SCP-VALID-7028");
+    const refused = await rejection(custody.decapsulate(keyId, bad));
+    expect(refused).toBeInstanceOf(CryptoError);
+    expect(refused.code).toBe("SCP-CRYPTO-4076");
   }
+  // The enc is checked before any record is read, so a malformed enc under a
+  // key this custody never held is still SCP-CRYPTO-4076, not key-not-found.
+  expect((await rejection(custody.decapsulate("1", new Uint8Array(0)))).code).toBe(
+    "SCP-CRYPTO-4076",
+  );
   expect((await rejection(custody.decapsulate("1", enc))).code).toBe("SCP-CRYPTO-4006");
+});
+
+test("two custodies of different DIDs over one database neither find nor open each other's keys", async () => {
+  const { custody, factory, oracle } = await kemCustody("did-bound");
+  const keyId = await custody.generateKeypair("hpke-mlkem1024-p384");
+  const enc = oracle
+    .testingMlkem1024p384Seal(await custody.getPublicKey(keyId), INFO, PLAINTEXT)
+    .subarray(0, ENC_LEN);
+  const otherDid = "did:dht:z6MkAnotherParticipantIdentityBBBBBBBBBBBBBB";
+  const other = WebCryptoCustody.create({
+    did: otherDid,
+    indexedDB: factory,
+    databaseName: "did-bound",
+  });
+  expect((await rejection(other.getPublicKey(keyId))).code).toBe("SCP-CRYPTO-4006");
+  expect((await rejection(other.decapsulate(keyId, enc))).code).toBe("SCP-CRYPTO-4006");
+
+  // A record copied under the other DID's key fails its seal: the AAD names
+  // the DID, so the shared AES key does not open it.
+  const db: IDBDatabase = await new Promise((resolve, reject) => {
+    const request = factory.open("did-bound");
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  const record: unknown = await new Promise((resolve, reject) => {
+    const request = db
+      .transaction("hpke-keys", "readonly")
+      .objectStore("hpke-keys")
+      .get([DID, keyId]);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  expect(record).toBeDefined();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction("hpke-keys", "readwrite");
+    tx.objectStore("hpke-keys").put(record, [otherDid, keyId]);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  db.close();
+  const moved = await rejection(other.decapsulate(keyId, enc));
+  expect(moved).toBeInstanceOf(CryptoError);
+  expect(moved.code).toBe("SCP-CRYPTO-4060");
+  // The owner still opens its own key.
+  const shared = await custody.decapsulate(keyId, enc);
+  expect(shared.length).toBe(32);
 });
 
 test("the HPKE key store fails closed with no IndexedDB", async () => {

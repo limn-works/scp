@@ -1747,9 +1747,7 @@ mod adapter_tests {
     /// wires `decapsulate` to another callback or skips a check.
     #[tokio::test]
     async fn napi_adapter_mlkem1024p384_decapsulate_round_trip() {
-        use scp_testing::conformance::key_custody::test_helpers::{
-            MLKEM1024P384_PLAINTEXT, mlkem1024p384_open, mlkem1024p384_seal,
-        };
+        use scp_testing::conformance::key_custody::test_helpers::mlkem1024p384_encapsulate;
         let host = Arc::new(FakeHost::default());
         let custody = adapter(&host);
         let kem = custody
@@ -1757,9 +1755,12 @@ mod adapter_tests {
             .await
             .expect("hpke-mlkem1024-p384 generation");
         let public = custody.public_key(&kem).await.expect("public key");
-        let (enc, ct) = mlkem1024p384_seal(public.as_bytes());
+        let (enc, expected) = mlkem1024p384_encapsulate(public.as_bytes()).expect("encapsulate");
         let shared = custody.decapsulate(&kem, &enc).await.expect("decapsulate");
-        assert_eq!(mlkem1024p384_open(&shared, &ct), MLKEM1024P384_PLAINTEXT);
+        assert!(
+            *shared.as_bytes() == expected,
+            "the host's secret is returned intact"
+        );
         assert_eq!(
             host.last_enc.lock().expect("lock").as_deref(),
             Some(enc.as_slice())

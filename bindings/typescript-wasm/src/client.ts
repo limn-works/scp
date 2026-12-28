@@ -694,8 +694,9 @@ export function mlkem1024p384PublicKey(seed: Uint8Array): Uint8Array {
  * Returns the 32-byte KEM shared secret of `enc` under a 32-byte HPKE key
  * `seed`. The caller owns `seed` and the returned secret, and wipes both.
  *
- * @throws {ValidationError} `SCP-VALID-7028` when `seed` is not 32 bytes, or
- *   `enc` is not 1,665 bytes or its P-384 part is not a point.
+ * @throws {CryptoError} `SCP-CRYPTO-4076` when `enc` is not 1,665 bytes or
+ *   its P-384 part is not a point, checked before `seed` is read.
+ * @throws {ValidationError} `SCP-VALID-7028` when `seed` is not 32 bytes.
  */
 export function mlkem1024p384Decapsulate(seed: Uint8Array, enc: Uint8Array): Uint8Array {
   assertInitialized();
