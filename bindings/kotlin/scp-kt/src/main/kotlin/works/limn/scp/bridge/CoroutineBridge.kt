@@ -1407,17 +1407,21 @@ class CoroutineBridge(
      * result or error: a cancellation that arrives mid-call does not replace
      * a suspend that succeeded or failed with a [CancellationException]. The
      * caller observes its cancellation at its next suspension point. The
-     * block stays on the caller's dispatcher because a UniFFI async call
-     * polls a Rust future and blocks no thread.
+     * block runs on [ioDispatcher] through [runUniffiAsync], so the UniFFI
+     * continuation never resumes inline on the Rust thread that completed the
+     * future. The switch to [ioDispatcher] sits inside the [NonCancellable]
+     * block: its result resumes the [NonCancellable] coroutine, never the
+     * cancelled caller, so a caller cancelled mid-call still receives it.
      *
      * @param block The suspend FFI operation.
      * @return The FFI call result.
      * @throws CancellationException if the coroutine was cancelled before the call.
+     * @throws IllegalStateException if [ioDispatcher] runs its tasks inline.
      * @throws BridgeException if the FFI call fails.
      */
     internal suspend fun <T> ffiCallSuspend(block: suspend () -> T): T {
         currentCoroutineContext().ensureActive()
-        return withContext(NonCancellable) { block() }
+        return withContext(NonCancellable) { runUniffiAsync(ioDispatcher, block) }
     }
 
     /**
@@ -1447,6 +1451,33 @@ class CoroutineBridge(
                 }
             }
         }
+}
+
+/**
+ * Runs [block], which calls a UniFFI-generated `suspend fun`, on [dispatcher].
+ * Every suspend call the SDK makes into the UniFFI bridge goes through this
+ * function.
+ *
+ * UniFFI resumes the Kotlin continuation of an async call from the Rust thread
+ * that woke the future, while that thread holds the future's scheduler mutex.
+ * A continuation that resumes inline there polls the future again and relocks
+ * the mutex on the same thread, which never returns. A dispatching
+ * [dispatcher] queues the resumption onto its own thread instead, so the Rust
+ * thread releases the mutex first.
+ *
+ * @throws IllegalStateException before [block] runs when [dispatcher] runs its
+ *   tasks inline (`Dispatchers.Unconfined`, `UnconfinedTestDispatcher`),
+ *   because such a dispatcher resumes the continuation on the Rust thread.
+ */
+internal suspend fun <T> runUniffiAsync(
+    dispatcher: CoroutineDispatcher,
+    block: suspend () -> T,
+): T {
+    check(dispatcher.isDispatchNeeded(currentCoroutineContext())) {
+        "a UniFFI suspend call needs a dispatching I/O dispatcher; $dispatcher runs its tasks " +
+            "inline, which would resume the call on the Rust thread that holds its future"
+    }
+    return withContext(dispatcher) { block() }
 }
 
 /**

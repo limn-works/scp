@@ -68,7 +68,7 @@ class CustodyTypeTest {
     fun tearDown() {
         if (!this::scp.isInitialized) return
         // The stub-backed bridge only satisfies the shutdown signature; shutdown
-        // reaches the real cdylib through `inner` (IdentityMigrateRealFfiTest
+        // reaches the real cdylib through `callNative` (IdentityMigrateRealFfiTest
         // explains the same teardown).
         val bridge =
             CoroutineBridge(
@@ -89,7 +89,7 @@ class CustodyTypeTest {
     fun `request entries are exactly the custody strings the bridge accepts`() {
         val rejection =
             assertFailsWith<ScpException.Validation> {
-                runBlocking { scp.inner.identityCreate(custody = "platform", testingSeed = null) }
+                runBlocking { scp.callNative { it.identityCreate(custody = "platform", testingSeed = null) } }
             }
         assertEquals("SCP-VALID-7005", rejection.code)
         val accepted = assertNotNull(acceptedCustodyStrings(rejection.msg), rejection.msg)
@@ -129,7 +129,7 @@ class CustodyTypeTest {
     fun `strings outside the vocabulary are VALID-7005`() {
         runBlocking {
             for (custody in listOf("platform", "software", "file", "callback", "EncryptedFile")) {
-                val create = errorCode { scp.inner.identityCreate(custody = custody, testingSeed = null) }
+                val create = errorCode { scp.callNative { it.identityCreate(custody = custody, testingSeed = null) } }
                 assertEquals("SCP-VALID-7005", create, "identityCreate($custody)")
             }
         }
@@ -152,14 +152,15 @@ class CustodyTypeTest {
     /**
      * A testing seed with any custody value other than `in_memory` is
      * `SCP-VALID-7009`. [SCP.identityCreate] sends no seed, so the test reaches
-     * the bridge through [SCP.inner].
+     * the bridge through [SCP.callNative].
      */
     @Test
     fun `a seed with an entry is VALID-7009`() {
         runBlocking {
             for (custody in CustodyType.entries) {
                 val seed = ByteArray(32) { 7 }
-                val code = errorCode { scp.inner.identityCreate(custody = custody.rawValue, testingSeed = seed) }
+                val code =
+                    errorCode { scp.callNative { it.identityCreate(custody = custody.rawValue, testingSeed = seed) } }
                 assertEquals("SCP-VALID-7009", code, "$custody")
             }
         }
