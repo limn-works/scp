@@ -27,7 +27,7 @@ pub use scp_protocol::context::builder::{
     try_strip_management_prefix,
 };
 
-pub use scp_runtime_types::context::transport_provider::ContextTransportProvider;
+pub use scp_transport_api::context::ContextTransportProvider;
 
 /// What [`ContextEventLogProvider::restore_event_log`] found in storage.
 ///

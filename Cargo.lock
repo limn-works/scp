@@ -4947,6 +4947,7 @@ dependencies = [
  "scp-runtime",
  "scp-runtime-core",
  "scp-runtime-types",
+ "scp-transport-api",
  "serde_json",
 ]
 
@@ -5581,6 +5582,7 @@ dependencies = [
  "scp-runtime-ttl-close",
  "scp-runtime-types",
  "scp-sqlite-pools",
+ "scp-transport-api",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5658,6 +5660,7 @@ dependencies = [
  "scp-relay-client",
  "scp-runtime-types",
  "scp-sqlite-pools",
+ "scp-transport-api",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -6016,6 +6019,7 @@ dependencies = [
  "scp-mls",
  "scp-platform",
  "scp-protocol",
+ "scp-transport-api",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -6151,9 +6155,9 @@ dependencies = [
  "scp-platform",
  "scp-protocol",
  "scp-relay-client",
- "scp-runtime-types",
  "scp-sqlite-pools",
  "scp-testing",
+ "scp-transport-api",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -6176,6 +6180,22 @@ dependencies = [
  "web-sys",
  "webpki-roots",
  "zeroize",
+]
+
+[[package]]
+name = "scp-transport-api"
+version = "0.1.0-beta.2"
+dependencies = [
+ "async-trait",
+ "scp-dht",
+ "scp-did",
+ "scp-identity",
+ "scp-platform",
+ "scp-protocol",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

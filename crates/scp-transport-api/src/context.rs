@@ -1,8 +1,7 @@
 //! The transport operations a context calls (`05-contexts.md`, ADR-008).
 //!
-//! The trait sits in this crate and not beside the builder that calls it, so that
-//! `scp-transport`, which implements it, compiles without waiting for `scp-runtime-core`
-//! and the crates above it (ADR-070, amendment of 2026-12-28).
+//! `scp-runtime-core`'s context builder and actors call the trait, and
+//! `scp-transport` implements it.
 
 use scp_protocol::context::builder::ContextCreationError;
 use scp_protocol::context::{ContextError, ContextParams};

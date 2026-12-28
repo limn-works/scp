@@ -331,6 +331,7 @@ scp-runtime-ttl-close/default	real-backend	the crate declares no `default` featu
 scp-runtime-types/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
 scp-runtime/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
 scp-sqlite-pools/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-transport-api/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
 scp-transport/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
 scp-transport/push-store	real-backend	the relay push registration store, whose one shipped arm is SQLite through scp-sqlite-pools (spec 10 §10.7.1)
 scp-transport/redb-blob	real-backend	the redb relay blob backend (`dep:redb`)
@@ -445,6 +446,7 @@ scp-runtime-ttl-close
 scp-runtime-types
 scp-sqlite-pools
 scp-transport
+scp-transport-api
 EOF
 )"
 

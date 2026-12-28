@@ -38,7 +38,7 @@ use scp_protocol::context::{ContextError, ContextParams};
 use scp_protocol::crypto::envelope_seal::derive_key_package_routing_id;
 use scp_protocol::envelope::OuterEnvelope;
 use scp_protocol::envelope::outer::BlobTtl;
-use scp_runtime_types::context::transport_provider::ContextTransportProvider;
+use scp_transport_api::context::ContextTransportProvider;
 
 use crate::traits::{BlobId, TransportAdapter};
 

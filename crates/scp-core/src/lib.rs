@@ -209,7 +209,7 @@ pub use scp_protocol::uri;
 pub use scp_runtime_core::push;
 pub use scp_runtime_core::store;
 pub use scp_runtime_types::metrics;
-pub use scp_runtime_types::well_known;
+pub use scp_transport_api::well_known;
 
 // --- Modules split across both crates (explicit sub-module merging) ---
 

@@ -21,7 +21,7 @@
 //!
 //! See ADR-033 acceptance criteria 12, 14.
 
-use scp_runtime_types::well_known::{RelayConfig, RelayEconomicConfig, WellKnownScp};
+use scp_transport_api::well_known::{RelayConfig, RelayEconomicConfig, WellKnownScp};
 
 use crate::error::TransportError;
 

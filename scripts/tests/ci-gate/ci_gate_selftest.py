@@ -10081,7 +10081,7 @@ RUST_TEST_SHARDS = (
         "scp-runtime-core/context-store,tokio-util/codec,tokio-util/io --partition count:2/2"
     ),
     (
-        f"{NEXTEST} -p scp-runtime-types -p scp-runtime-core -p "
+        f"{NEXTEST} -p scp-runtime-types -p scp-transport-api -p scp-runtime-core -p "
         "scp-runtime-broadcast -p scp-runtime-economy -p scp-runtime-governance -p "
         "scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p "
         "scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p "
@@ -10096,7 +10096,7 @@ RUST_TEST_SHARDS = (
         "scp-runtime-messaging/outlet-capability-test-grant --partition count:1/2"
     ),
     (
-        f"{NEXTEST} -p scp-runtime-types -p scp-runtime-core -p "
+        f"{NEXTEST} -p scp-runtime-types -p scp-transport-api -p scp-runtime-core -p "
         "scp-runtime-broadcast -p scp-runtime-economy -p scp-runtime-governance -p "
         "scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p "
         "scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p "
@@ -10207,7 +10207,7 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
         ("rust-clippy",),
         ("merge_group", "pull_request"),
         (
-            "cargo clippy -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-mls -p scp-event-log -p scp-protocol -p scp-participant -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-transport -p scp-client -p scp-relay-mock -p scp-client-wasm --features scp-dht/production-dht,scp-identity/production-dht,scp-runtime-core/outlet-capability-test-grant,scp-runtime-core/saga-witness-test-mint,scp-runtime-messaging/outlet-capability-test-grant,scp-transport/push-store,scp-transport/redb-blob,scp-transport/sqlite-blob,scp-transport/startup,scp-transport/testing,scp-transport/webpush --all-targets -- -D warnings",
+            "cargo clippy -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-mls -p scp-event-log -p scp-protocol -p scp-participant -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-transport-api -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-transport -p scp-client -p scp-relay-mock -p scp-client-wasm --features scp-dht/production-dht,scp-identity/production-dht,scp-runtime-core/outlet-capability-test-grant,scp-runtime-core/saga-witness-test-mint,scp-runtime-messaging/outlet-capability-test-grant,scp-transport/push-store,scp-transport/redb-blob,scp-transport/sqlite-blob,scp-transport/startup,scp-transport/testing,scp-transport/webpush --all-targets -- -D warnings",
             "cargo clippy -p scp-testing -p scp-core -p scp-runtime -p scp-node -p scp-mcp -p scp-media -p scp-relay --features scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint --all-targets -- -D warnings",
             "cargo clippy -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,scp-ffi/outlet-capability-test-grant --all-targets -- -D warnings",
             "cargo clippy -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant --all-targets -- -D warnings",
@@ -10310,7 +10310,7 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
         ("rust-doc", "rust-doctest"),
         ("pull_request",),
         (
-            "cargo test --doc -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-testing -p scp-core -p scp-mls -p scp-event-log -p scp-protocol -p scp-participant -p scp-runtime -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-node -p scp-transport -p scp-mcp -p scp-media -p scp-client -p scp-relay-mock -p scp-client-wasm -p scp-relay --features scp-runtime-core/context-store,scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-node/cloud-blobs,scp-relay/cloud-blobs",
+            "cargo test --doc -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-testing -p scp-core -p scp-mls -p scp-event-log -p scp-protocol -p scp-participant -p scp-runtime -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-transport-api -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-node -p scp-transport -p scp-mcp -p scp-media -p scp-client -p scp-relay-mock -p scp-client-wasm -p scp-relay --features scp-runtime-core/context-store,scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-node/cloud-blobs,scp-relay/cloud-blobs",
             "cargo test --doc -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,scp-ffi/outlet-capability-test-grant",
             "cargo test --doc -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant",
             f"cargo doc --workspace --no-deps --document-private-items --features {DOC_FEATURES}",

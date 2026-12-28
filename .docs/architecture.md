@@ -266,12 +266,15 @@ scp/
 │   │                          #   attestation renewal, provenance quality, outlet integrity, cost
 │   │                          #   estimates, sync alerts, private state and petnames
 │   │
+│   ├── scp-transport-api/     # What the runtime and a transport agree on (ADR-070): the traits a
+│   │                          #   context and the push registrar send through, .well-known/scp
+│   │
 │   ├── scp-runtime-types/     # Runtime leaf modules no actor or Supervisor code reaches (ADR-070):
 │   │   ├── context/           #   config, policy, governance, saga journal, sequence reservations
 │   │   ├── crypto/            #   MlsBackend + OpenMLS backend and storage adapter, access keys,
 │   │   │                      #   sender keys + key protocol, UCAN minting
 │   │   ├── identity/          #   SCPID, blocking, custody migration
-│   │   └── ...                #   discovery, economy, provenance, metrics, well_known
+│   │   └── ...                #   discovery, economy, provenance, metrics
 │   │
 │   ├── scp-runtime-core/      # Async orchestration core (ADR-049, ADR-070)
 │   │   ├── context/           # Supervisor, ContextActor + dispatch_state, DomainHandlers (the 13
@@ -720,6 +723,9 @@ Layer 1 ─ scp-protocol              Pure sync protocol types (no tokio, wasm32
            │  scp-participant         One participant's own judgments and private records: code whose
            │                          answer members need not agree on (ADR-074). Pure and synchronous.
            │                          Depends on scp-protocol and Layer 0.
+           │  scp-transport-api       What the runtime and a transport agree on: the traits a context and
+           │                          the push registrar send through, and the `.well-known/scp` document
+           │                          (ADR-070). Depends on scp-identity, scp-protocol and scp-did.
            │  scp-runtime-types       Runtime leaf modules: config, policy, MLS backend, keys, UCAN (ADR-070).
            │  scp-runtime-core        Async orchestration core: Supervisor, ContextActor, the 13 domain
            │                          traits in DomainHandlers (ADR-049, ADR-070). Depends on scp-runtime-types.
@@ -769,7 +775,7 @@ Every subsystem in the table below is injected through a trait. Callers never co
 | Identity backend | `IdentityBackend` | `scp-identity/src/lib.rs` | None — sealed | Not replaceable by a caller: `NodeNetwork` is its one implementor, and the bridge instance's identity registry builds it (`03-identity.md` §3.10.10). The seam ADR-063 names stays inside `scp-identity`. |
 | MLS primitives | `MlsBackend` | `scp-runtime-types/src/crypto/mls/` | Partial | MLS is protocol-fundamental; the OpenMLS implementation is swappable but any replacement must implement RFC 9420 with the SCP ciphersuite. |
 | OpenMLS storage | `OpenMlsStorageAdapter` | `scp-runtime-types/src/crypto/mls/storage_adapter.rs` | None — internal to the OpenMLS `MlsBackend` | Not intended for replacement; swapping this only makes sense if the OpenMLS-based `MlsBackend` itself is replaced. |
-| Context transport | `ContextTransportProvider` | `scp-runtime-core/src/context/builder.rs` | Full | Nothing — wraps transport for context-scoped operations. |
+| Context transport | `ContextTransportProvider` | `scp-transport-api/src/context.rs` | Full | Nothing — wraps transport for context-scoped operations. |
 | Context event log | `ContextEventLogProvider` | `scp-runtime-core/src/context/builder.rs` | Full | Nothing — in-memory, SQLite, custom backend. |
 | Saga journal | `SagaJournal` | `scp-runtime-types/src/context/supervisor/saga_journal.rs` | Full | Nothing — durable append-only coordinator log for cross-context sagas. |
 | Cold-tier storage | `ColdTierProvider` | `scp-core/src/event_log/tiered_storage.rs` | Full | Nothing — relay-hosted cold storage, local archive, custom. |
@@ -838,7 +844,7 @@ Each replaceable trait imposes invariants that every implementation must uphold.
 - Each read/write wraps `spawn_blocking` so the upstream sync trait does not pin async worker threads.
 - Per-actor `OpenMlsBackend` instances share the underlying adapter; OpenMLS namespaces keys by MLS `group_id`, preventing cross-actor collision.
 
-**`ContextTransportProvider`** (scp-runtime-core/context) — `Send + Sync`, async methods (except `is_connected`).
+**`ContextTransportProvider`** (scp-transport-api/context) — `Send + Sync`, async methods (except `is_connected`).
 - `is_connected` returns a boolean — no side effects, no cancellation concerns.
 - `publish_context` and `delete_published` are scoped by context ID.
 - `send_message` delivers encrypted payloads through the transport layer.
