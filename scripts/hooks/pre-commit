@@ -193,10 +193,9 @@ if $HAS_PYTHON; then
   ) > "$TMPDIR/python.log" 2>&1 && touch "$TMPDIR/python.ok" &
 fi
 
-# The hook checks types with TypeScript 7, whose native compiler takes 0.3 s where
-# TypeScript 5 takes 3.6 s, and runs both projects and the lint side by side. The package
-# still builds with TypeScript 5, and CI's `bun run check` uses it. An install that predates
-# the `typescript-7` dependency falls back to that script.
+# The hook runs TypeScript 7 on both projects and the lint side by side, where
+# `bun run check` runs the two projects in turn. An install that predates the
+# `typescript-7` dependency falls back to that script.
 if $HAS_TS; then
   (
     echo "▸ TypeScript: biome lint + tsc check"

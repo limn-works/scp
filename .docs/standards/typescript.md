@@ -6,13 +6,13 @@ TypeScript coding standards, toolchain, and CI for the SCP TypeScript SDK. Refer
 
 | Tool | Version | Purpose |
 |------|---------|---------|
-| TypeScript | 5.7+ | Language |
+| TypeScript | 7.1 | Language. `package.json` names it `typescript-7`, whose `tsc` runs `bun run check`. TypeScript 7 ships no compiler API, so the `typescript` entry installs `@typescript/typescript6`, which tsup, typedoc and the source-reading tests load. |
 | Bun | latest | Primary runtime (development, testing, scripting) |
 | Node.js | 22 LTS | Secondary runtime (compatibility target) |
 | tsc | (bundled) | Type checker |
-| Biome | latest | Linter + formatter (replaces ESLint + Prettier) |
+| Biome | 2.6 | Linter + formatter (replaces ESLint + Prettier) |
 | bun:test | (built-in) | Test framework (Bun's built-in runner) |
-| tsup | latest | Bundler (ESM + CJS output) |
+| tsup | 9.0 | Bundler (ESM + CJS output) |
 
 ### Native addon and OpenSSL
 
@@ -26,7 +26,7 @@ Each prebuilt npm addon (`scp-ffi-napi`) for a Linux or Windows target embeds an
   "linter": {
     "enabled": true,
     "rules": {
-      "recommended": true,
+      "preset": "recommended",
       "complexity": { "noExcessiveCognitiveComplexity": { "level": "error", "options": { "maxAllowedComplexity": 25 } } },
       "suspicious": { "noExplicitAny": "error" },
       "style": { "useConst": "error", "noNonNullAssertion": "error" }

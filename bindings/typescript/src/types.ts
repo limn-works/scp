@@ -3496,11 +3496,7 @@ export type TrustLevel =
  * See §22.11.3 Address Resolution.
  */
 export type ResolutionLayer =
-  | "Petname"
-  | "HandleRegistry"
-  | "Attestation"
-  | "Domain"
-  | "MultiLayerCorroborated";
+  "Petname" | "HandleRegistry" | "Attestation" | "Domain" | "MultiLayerCorroborated";
 
 /**
  * Structured metadata recording which layer resolved an address.

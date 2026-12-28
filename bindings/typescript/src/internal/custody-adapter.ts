@@ -30,8 +30,7 @@ const KEY_ROLES: readonly unknown[] = ["identity", "operational"] satisfies Cust
  * to a custody error.
  */
 export type NativeHostResult<T> =
-  | { ok: true; value: T }
-  | { ok: false; code?: string; message: string };
+  { ok: true; value: T } | { ok: false; code?: string; message: string };
 
 type HostFailure = { ok: false; code?: string; message: string };
 

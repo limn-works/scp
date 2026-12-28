@@ -36,11 +36,7 @@ export interface ObservableMetrics {
 
 /** Paid action type for cost estimation. */
 export type PaidActionType =
-  | "MessageSend"
-  | "OutletCall"
-  | "ContextJoin"
-  | "SubscriptionPeriod"
-  | "ByteStored";
+  "MessageSend" | "OutletCall" | "ContextJoin" | "SubscriptionPeriod" | "ByteStored";
 
 // ---------------------------------------------------------------------------
 // Amount display formatting (ADR-060 SDK display surface)
