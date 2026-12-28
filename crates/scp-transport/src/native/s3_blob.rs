@@ -2305,10 +2305,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            keys_under(&store, &store.routing_class_prefix(&routing_id, "t"))
-                .await, [] as [std::string::String; 0]
+            keys_under(&store, &store.routing_class_prefix(&routing_id, "t")).await,
+            [] as [String; 0]
         );
-        assert_eq!(keys_under(&store, &expiry).await, [] as [std::string::String; 0]);
+        assert_eq!(keys_under(&store, &expiry).await, [] as [String; 0]);
         assert_eq!(
             keys_under(&store, &store.routing_class_prefix(&routing_id, "r")).await,
             vec![store.routing_key(&routing_id, retained, &blob_id)],
@@ -2690,7 +2690,7 @@ mod tests {
                 .is_empty()
         );
         let dir = store.blob_dir(&blob_id);
-        assert_eq!(keys_under(&store, &dir).await, [] as [std::string::String; 0]);
+        assert_eq!(keys_under(&store, &dir).await, [] as [String; 0]);
         let open = store
             .client
             .list_multipart_uploads()
