@@ -8,7 +8,10 @@
 //! The first byte selects the decoder: 0 a receipt body, 1 a refusal body,
 //! anything else an address record; the rest is the input. Seeds are spec
 //! 25 Vector 117's receipt and refusal bodies and Vector 118's two address
-//! records.
+//! records (21,180 and 22,847 bytes), and refusal probes cut from them:
+//! swapped assignments, a signature count of 9 and a truncated receipt. A
+//! receipt body is at most 38,668 bytes; an address record's route URL has
+//! no length constant.
 //!
 //! I1: no input panics a decoder. Every input a decoder accepts re-encodes
 //! to exactly its bytes, because each form is canonical: fixed-width

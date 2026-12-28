@@ -885,6 +885,9 @@ jobs:
               # that rewrites that command and changes nothing else would otherwise
               # skip the one job that runs it.
               - '.github/workflows/ci.yml'
+              # fuzz-build's seed check reads every target's `max_len` from this
+              # file, so a change that lowers one reaches the check.
+              - '.github/workflows/fuzz.yml'
               # fuzz-build installs its nightly through this action and downloads
               # fuzz/Cargo.lock's crates through the next one, and the `fuzz` output
               # reads this filter alone. It restores its cache through the third.
@@ -7186,6 +7189,15 @@ jobs:
       - name: Run fuzz crate library tests
         working-directory: fuzz
         run: cargo nextest run --no-tests=fail --lib -E 'test(=tests::arb_message_type_discriminants_match_production)'
+      # Every seed in `fuzz/corpus/<target>/` reaches its target's accept path
+      # or is listed in `fuzz/refusal-seeds.txt`, every corpus directory and
+      # `[[bin]]` names a target the check knows, and every `max_len` in
+      # fuzz.yml is at least its target's longest seed. A seed that no decoder
+      # accepts leaves libFuzzer mutating from inputs refused at the first
+      # check, and a `max_len` below a seed truncates it.
+      - name: Check fuzz seeds against their decoders
+        working-directory: fuzz
+        run: cargo run --locked --example seed_check
 
   # ── Bridge parity (ADR-046) ────────────────────────────────────────
   # Cross-bridge runtime parity harness: drives PyO3 (in-process) and

@@ -246,6 +246,14 @@ in the libFuzzer logs plateaus at a low number, check that:
    - At least one valid input per enum variant (valid-per-variant seeds)
    - Known-bad boundary probes: empty input, max-length, truncated, oversized
    - Commit a `.gitkeep` if no seeds exist yet; add seeds before the first nightly run
+   - Take each seed from a spec 25 vector (`fuzz/vector_seeds.py`) or from the crate's own
+     encoders (`examples/seed_emit.rs`), never from hand-written bytes; list each probe the
+     decoder refuses in `fuzz/refusal-seeds.txt`
+   - Add the target to `TARGETS` in `examples/seed_check.rs` with the decoders it calls. CI's
+     `fuzz-build` job runs `cargo run --locked --example seed_check`, which fails on a seed
+     that no decoder accepts and that `refusal-seeds.txt` does not list, and on a `max_len`
+     below the target's longest seed. Set `max_len` from the decoder's size constants and
+     write the derivation in a comment above the matrix entry
 
 6. **Verify locally**:
    ```sh
