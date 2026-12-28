@@ -703,6 +703,7 @@ jobs:
             typescript-wasm:
               # Job typescript-wasm-check waits for the release build with this script.
               - 'scripts/ci-await-artifact.py'
+              - '.github/actions/artifact-service/**'
               # The full path-dep closure of scp-client-wasm (verified via
               # `cargo tree -p scp-client-wasm -e no-dev`) — a change to any of
               # these can break the wasm32 compile / real-wasm e2e / guards, so
@@ -753,6 +754,7 @@ jobs:
               # Every Kotlin job that needs a bridge artifact waits for it with this
               # script.
               - 'scripts/ci-await-artifact.py'
+              - '.github/actions/artifact-service/**'
               # Both Kotlin binding generators build and run this tool, and
               # scripts/uniffi-bindgen.sh checks the tool's lock against the root
               # Cargo.lock before it builds.
@@ -765,6 +767,7 @@ jobs:
               # Jobs swift-build-test and bridge-parity-swift wait for their bridge
               # artifact with the first script, and date their sources with the second.
               - 'scripts/ci-await-artifact.py'
+              - '.github/actions/artifact-service/**'
               - 'scripts/ci-date-by-content.py'
               - 'crates/scp-ffi/uniffi/**'
               # scp-alloc is linked into every shipped artifact (its crate root
@@ -4128,8 +4131,11 @@ jobs:
   # `#![doc = include_str!("../README.md")]`. Both defects compile fine and break only
   # at `docker build`.
   #
-  # The build reaches the release compile of both binaries, so it is the slowest job
-  # here; the layer cache keeps a run that changes no dependency to the final compile.
+  # The build compiles both binaries, so it was the last job of most merge queue runs. The
+  # layer cache holds the toolchain stage. The compiled crates come from crate-snapshot.yml's
+  # job docker-image, which builds the same image on each merge queue commit and pull request:
+  # the restore below puts them under `target/`, and the build takes that directory as its
+  # stage `build-seed`. Without an archive the build compiles every crate.
   #
   # WHY THE LAYER CACHE LIVES IN GHCR AND NOT THE ACTIONS CACHE. The Actions cache holds
   # 10 GB per repository and evicts the least recently used entry when it goes over. The
@@ -4165,7 +4171,7 @@ jobs:
   # in this file deletes those versions: deleting one needs `delete:packages`, which the
   # token does not hold.
   docker-image:
-    needs: changes
+    needs: [changes, crate-snapshots]
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Docker / relay and node image (${{ matrix.binary }})
     runs-on: ubuntu-latest
@@ -4189,14 +4195,15 @@ jobs:
           - binary: scp-node
             replaced: relay-builder
             placeholder: scp-relay
-            node-builder-base: cooked
+            node-builder-base: sources
     permissions:
       contents: read
       packages: read
+      # The restore downloads an artifact of another workflow.
+      actions: read
     steps:
-      # The builder stage measures about 6 GB — 2 GB of it the pin's cross-compilation
-      # targets — before the buildx cache blobs. `rust-clippy` here and all three jobs in
-      # `fuzz.yml` already reclaim this space.
+      # The builder stage and the restored crates measure about 6 GB. `rust-clippy` here and
+      # all three jobs in `fuzz.yml` reclaim this space the same way.
       - name: Free disk space when the runner is short of it
         run: |
           # Conditional for the reason job rust-test's copy of this step states in
@@ -4213,6 +4220,20 @@ jobs:
           fi
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      # The image keeps cargo's home inside its target directory, so the restore puts it there
+      # and one context carries both. No step here runs cargo. The build reads `target` as a
+      # context, so the directory exists even when nothing is restored.
+      - name: Name the directories the image's build keeps its crates in
+        run: |
+          mkdir -p target
+          echo "CARGO_HOME=$GITHUB_WORKSPACE/target/cargo-home" >> "$GITHUB_ENV"
+      # Runs in the background while the steps below start buildkit.
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          background: "true"
+          leg: ${{ matrix.binary }}
+          toolchain-file: ""
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       # setup-buildx-action's docker-container driver pulls the buildkit image once and,
       # when that pull fails, starts buildkit from the copy already in the runner's image
       # store (driver/docker-container/driver.go in docker/buildx). This step puts that
@@ -4235,6 +4256,8 @@ jobs:
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+          # Removing the builder took 7 to 10 s, and the runner is deleted after the job.
+          cleanup: false
       # `continue-on-error` so a failed login cannot fail the build check.
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         continue-on-error: true
@@ -4244,19 +4267,24 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Write the placeholder for the binary the other leg builds
         run: |
-          mkdir -p "$RUNNER_TEMP/placeholder/app/target/release"
-          echo placeholder > "$RUNNER_TEMP/placeholder/app/target/release/${{ matrix.placeholder }}"
+          mkdir -p "$RUNNER_TEMP/placeholder/build/release"
+          echo placeholder > "$RUNNER_TEMP/placeholder/build/release/${{ matrix.placeholder }}"
+      - uses: ./.github/actions/crate-snapshot-finish
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        env:
+          # The build record and its summary took 2 s, and the log shows every step.
+          DOCKER_BUILD_SUMMARY: "false"
         with:
           context: .
           push: false
           # A named context replaces the `Dockerfile` stage of the same name.
           build-contexts: |
             ${{ matrix.replaced }}=${{ runner.temp }}/placeholder
+            build-seed=target
           # Code generation at the release level took 440 to 480 s of this job's 720. The
           # Dockerfile's comment on this argument says why level 0 proves the same thing;
-          # build-matrix.yml compiles both binaries at the release level. Job
-          # `docker-image-cache` passes the same value, or no layer it exports would match.
+          # build-matrix.yml compiles both binaries at the release level.
+          # crate-snapshot.yml passes the same value, or cargo would reuse nothing it built.
           build-args: |
             CARGO_PROFILE_RELEASE_OPT_LEVEL=0
             NODE_BUILDER_BASE=${{ matrix.node-builder-base }}
@@ -4311,11 +4339,10 @@ jobs:
         with:
           context: .
           push: false
-          build-args: |
-            CARGO_PROFILE_RELEASE_OPT_LEVEL=0
-          # `mode=max` keeps the chef and builder stages, which hold the toolchain,
-          # cargo-chef, and the cooked dependencies; the final stage alone holds none of
-          # them. `image-manifest=true` stores the cache as an OCI image manifest.
+          # The one stage job `docker-image` takes from the cache. It seeds its builders with
+          # compiled crates, so exporting those stages would compile both binaries for nothing.
+          target: toolchain
+          # `image-manifest=true` stores the cache as an OCI image manifest.
           # A missing or unreadable cache only makes buildkit warn and build every layer.
           cache-from: type=registry,ref=ghcr.io/${{ github.repository }}/buildcache:docker-image
           cache-to: type=registry,ref=ghcr.io/${{ github.repository }}/buildcache:docker-image,mode=max,image-manifest=true,oci-mediatypes=true
@@ -5407,9 +5434,13 @@ jobs:
       - name: Build the test wasm (--features testing)
         working-directory: bindings/typescript-wasm
         run: bun run build:wasm:test
+      - id: artifact-service
+        uses: ./.github/actions/artifact-service
       - name: Wait for the release build's wasm glue
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
         run: >-
           python3 scripts/ci-await-artifact.py --name scp-ts-wasm-release
           --producer "TypeScript-web scaffold / build wasm dep + guards + check + lint + build"
@@ -6001,12 +6032,16 @@ jobs:
           ./gradlew --parallel --build-cache :scp-kt:testClasses :scp-kt-android:compileDebugUnitTestSources
           -Pscp.uniffi.prebuiltBindings=true
           || echo "::notice::this change does not compile against the bindings main last built"
+      - id: artifact-service
+        uses: ./.github/actions/artifact-service
       # The artifact root is the workspace (see the upload in uniffi-cdylib-linux), so `.`
       # writes `target/debug/libscp_ffi_uniffi.so` and the generated `scp.kt` to the
       # paths the producer wrote them at. A missing artifact fails this step.
       - name: Wait for this run's UniFFI cdylib and Kotlin bindings
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
         run: |
           # Without this a cdylib the producer left out would load as main's.
           rm -f target/debug/libscp_ffi_uniffi.so
@@ -6153,12 +6188,16 @@ jobs:
           :scp-kt-android:javaDocReleaseJar :scp-kt-android:releaseSourcesJar
           -Pscp.uniffi.prebuiltBindings=true
           || echo "::notice::this change does not compile against the bindings main last built"
+      - id: artifact-service
+        uses: ./.github/actions/artifact-service
       # The artifact root is the workspace (see the upload in uniffi-cdylib-linux), so `.`
       # writes `target/debug/libscp_ffi_uniffi.so` and the generated `scp.kt` to the
       # paths the producer wrote them at. A missing artifact fails this step.
       - name: Wait for this run's UniFFI cdylib and Kotlin bindings
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
         run: |
           # Without this a cdylib the producer left out would load as main's.
           rm -f target/debug/libscp_ffi_uniffi.so
@@ -6462,11 +6501,15 @@ jobs:
         run: >-
           ./gradlew --parallel --build-cache :scp-kt-android:assembleDebugAndroidTest -Pscp.uniffi.prebuiltBindings=true
           || echo "::notice::this change does not compile against the bindings main last built"
+      - id: artifact-service
+        uses: ./.github/actions/artifact-service
       # The producer's two paths share the directory `bindings/kotlin`, so upload-artifact
       # takes that one as the artifact root. A missing artifact fails this step.
       - name: Wait for this run's emulator cdylib and Kotlin bindings
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
         run: >-
           python3 scripts/ci-await-artifact.py --name uniffi-kotlin-android
           --producer "Bridge artifact / UniFFI cdylib + Kotlin bindings (android x86_64)"
@@ -6669,9 +6712,13 @@ jobs:
         if: steps.previous.outputs.cache-matched-key != ''
         working-directory: bindings/swift
         run: swift build --build-tests || echo "::notice::this change does not compile against the bindings main last built"
+      - id: artifact-service
+        uses: ./.github/actions/artifact-service
       - name: Wait for this run's XCFramework and generated bindings
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
         run: |
           touch "$RUNNER_TEMP/before-artifact"
           python3 scripts/ci-await-artifact.py --name swift-xcframework-dev \
@@ -7239,12 +7286,16 @@ jobs:
           installDist --parallel --build-cache
           -Pscp.uniffi.prebuiltBindings=true
           || echo "::notice::this change does not compile against the bindings main last built"
+      - id: artifact-service
+        uses: ./.github/actions/artifact-service
       # The artifact root is the workspace (see the upload in uniffi-cdylib-linux), so
       # `.` writes `target/debug/libscp_ffi_uniffi.so` and the generated `scp.kt` to
       # the paths the producer wrote them at. A missing artifact fails this step.
       - name: Wait for this run's UniFFI cdylib and Kotlin bindings
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
         run: |
           # Without this a cdylib the producer left out would load as main's.
           rm -f target/debug/libscp_ffi_uniffi.so
@@ -7288,6 +7339,8 @@ jobs:
       - name: Wait for this run's PyO3 native module
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
         run: >-
           python3 scripts/ci-await-artifact.py --name pyo3-module-linux
           --producer "Bridge artifact / PyO3 module (linux)" --into bindings/python/scp_sdk
@@ -7402,9 +7455,13 @@ jobs:
         if: steps.previous.outputs.cache-matched-key != ''
         working-directory: bindings/python/tests/bridge_parity/helpers/swift_bridge_runner
         run: swift build || echo "::notice::this change does not compile against the bindings main last built"
+      - id: artifact-service
+        uses: ./.github/actions/artifact-service
       - name: Wait for this run's XCFramework and generated bindings
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
         run: |
           touch "$RUNNER_TEMP/before-artifact"
           python3 scripts/ci-await-artifact.py --name swift-xcframework-dev \
@@ -7427,6 +7484,8 @@ jobs:
       - name: Wait for this run's PyO3 native module
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
         run: >-
           python3 scripts/ci-await-artifact.py --name pyo3-module-macos
           --producer "Bridge artifact / PyO3 module (macOS)" --into bindings/python/scp_sdk

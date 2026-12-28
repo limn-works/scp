@@ -207,7 +207,7 @@ The canonical structure:
 ```
 OutletRegistration {
   outlet_id:        String,          // Unique within the context. Format: [a-z0-9_-], max 128 chars.
-                                     // Not a reserved outlet id (below).
+                                     // Not a reserved outlet id (see "Reserved outlet ids" above).
   kind:             OutletKind,      // Query or Action. See §5.4.2. Absent = Action (fail-safe).
   reads_context:    u8,              // ContextReadAreas the executor reads (below). Absent = 0x0F (fail-safe).
   declared_capabilities: Vec<String>, // §5.3.1 capability names the executor exercises through the invoker's

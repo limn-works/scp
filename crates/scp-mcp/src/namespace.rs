@@ -14,6 +14,7 @@
 //! See ADR-015 in `.docs/adrs/phase-3.md` for the full design.
 
 use crate::protocol::ToolDefinition;
+use scp_core::context::outlets::RESERVED_OUTLET_IDS;
 
 /// A context identifier string.
 ///
@@ -144,12 +145,16 @@ pub const BUILTIN_TOOLS: &[BuiltinTool] = &[
 
 impl BuiltinTool {
     /// Returns the tool name suffix (without context prefix).
+    ///
+    /// The names are the outlet ids §5.4.1 reserves, read from
+    /// [`RESERVED_OUTLET_IDS`], so a built-in name and a reserved id cannot
+    /// be written apart.
     #[must_use]
     pub const fn tool_name(self) -> &'static str {
         match self {
-            Self::SendMessage => "send_message",
-            Self::ReadMessages => "read_messages",
-            Self::ListMembers => "list_members",
+            Self::SendMessage => RESERVED_OUTLET_IDS[0],
+            Self::ReadMessages => RESERVED_OUTLET_IDS[1],
+            Self::ListMembers => RESERVED_OUTLET_IDS[2],
         }
     }
 
@@ -214,12 +219,10 @@ impl BuiltinTool {
     /// Returns `None` if the name does not match any built-in tool.
     #[must_use]
     pub fn from_tool_name(name: &str) -> Option<Self> {
-        match name {
-            "send_message" => Some(Self::SendMessage),
-            "read_messages" => Some(Self::ReadMessages),
-            "list_members" => Some(Self::ListMembers),
-            _ => None,
-        }
+        BUILTIN_TOOLS
+            .iter()
+            .copied()
+            .find(|tool| tool.tool_name() == name)
     }
 }
 
