@@ -293,6 +293,11 @@ pub fn snapshot_context(ctx: &PerContextState) -> ContextSnapshot {
         hard_rate_limit_config: Some(ctx.governance.hard_rate_limit.config().clone()),
         hard_rate_limit_state: ctx.governance.hard_rate_limit.snapshot_entries(),
         ucan_nonce_tracker_state: ctx.governance.class_s.ucan_nonce_tracker.snapshot_entries(),
+        ucan_admission_nonce_state: ctx
+            .governance
+            .class_s
+            .ucan_nonce_tracker
+            .admission_snapshot_entries(),
         revoked_spending_ucan_cids: ctx.governance.revoked_spending_ucan_cids.clone(),
         pending_commits: ctx.pending_commits.clone(),
         commit_fault: ctx.commit_fault.clone(),

@@ -364,6 +364,11 @@ pub fn build_snapshot_from_state(
             .class_s
             .ucan_nonce_tracker
             .snapshot_entries(),
+        ucan_admission_nonce_state: state
+            .governance
+            .class_s
+            .ucan_nonce_tracker
+            .admission_snapshot_entries(),
         revoked_spending_ucan_cids: state.governance.revoked_spending_ucan_cids.clone(),
         pending_commits: state.pending_commits.clone(),
         commit_fault: state.commit_fault.clone(),

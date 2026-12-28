@@ -2049,7 +2049,8 @@ fn validate_input_specificity(
 
 /// (0) Freshness / anti-replay (spec §6.2.4). Rejects if the caller-asserted
 /// send-time is outside §9.14 clock-skew tolerance OR the nonce is already in
-/// B's TTL dedup cache, through [`CrossContextEnvelopeFresh::check`], and
+/// B's TTL dedup cache, through
+/// [`scp_protocol::crypto::ucan::replay::CrossContextNonceCache::check_envelope`], and
 /// returns that check's witness. Performs the dedup READ only; the accept-path
 /// record happens in [`prepare_b`] after every check passes.
 ///
@@ -2087,30 +2088,26 @@ fn validate_freshness(
     // combinator's KEEP closure in `prepare_b` (it already mutates
     // `xctx_nonce_dedup` via `record`), so the eviction rides the SAME single
     // fail-closed persist as the accepted-nonce record.
-    CrossContextEnvelopeFresh::check(
-        &state.class_s().xctx_nonce_dedup,
-        &req.asserted_nonce,
-        req.asserted_timestamp_ms,
-        deps.clock.now_millis(),
-        deps.clock.now_secs(),
-        DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
-    )
-    .map_err(|e| match e {
-        CrossContextEnvelopeError::Stale { delta_ms, skew_ms } => saga_reject!(
-            13018,
-            PermissionDenied,
-            "invocation timestamp outside §9.14 skew tolerance (Δ={}ms > {}ms) for outlet '{}'",
-            delta_ms,
-            skew_ms,
-            req.outlet_registration_id
-        ),
-        CrossContextEnvelopeError::Replayed => saga_reject!(
-            13019,
-            PermissionDenied,
-            "invocation nonce already seen in target dedup cache (replay) for outlet '{}'",
-            req.outlet_registration_id
-        ),
-    })
+    state
+        .class_s()
+        .xctx_nonce_dedup
+        .check_envelope(&req.asserted_nonce, req.asserted_timestamp_ms, &*deps.clock)
+        .map_err(|e| match e {
+            CrossContextEnvelopeError::Stale { delta_ms, skew_ms } => saga_reject!(
+                13018,
+                PermissionDenied,
+                "invocation timestamp outside §9.14 skew tolerance (Δ={}ms > {}ms) for outlet '{}'",
+                delta_ms,
+                skew_ms,
+                req.outlet_registration_id
+            ),
+            CrossContextEnvelopeError::Replayed => saga_reject!(
+                13019,
+                PermissionDenied,
+                "invocation nonce already seen in target dedup cache (replay) for outlet '{}'",
+                req.outlet_registration_id
+            ),
+        })
 }
 
 /// (6) Chain-depth enforcement (spec §6.2.4). Rejects if the re-derived inbound
@@ -6887,7 +6884,7 @@ mod tests {
         // longer than the freshness skew tolerance, is preserved on restore).
         let mut restored = target_state(0x6A, OTHER, CALLER).await;
         restored.class_s_mut().xctx_nonce_dedup =
-            scp_protocol::crypto::sender_keys::NonceDedup::from_entries_with_ttl(
+            scp_protocol::crypto::ucan::replay::CrossContextNonceCache::from_entries(
                 snapshot.xctx_nonce_dedup,
                 scp_runtime_core::context::actor::state::SAGA_NONCE_DEDUP_TTL_SECS,
             );

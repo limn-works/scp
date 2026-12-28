@@ -849,7 +849,7 @@ pub async fn reserve_outlet_economy(
                     // did not make durable. `view` is a `ClassCMut` — it cannot
                     // re-touch Class-S (and cannot reach `hard_rate_limit`, which is
                     // refunded in the outer arm below).
-                    async |charged_cost: Option<Amount>, mut view, _deps| {
+                    |charged_cost: Option<Amount>, mut view, _deps| {
                         let gov = view.governance_class_c_mut();
                         if let Some(cost) = charged_cost {
                             gov.budget_tracker_mut().reverse_spend(invoker_did, cost);
@@ -1141,7 +1141,7 @@ pub async fn reserve_outlet_stream_economy(
                 // failed persist did not make durable (no sequence was
                 // allocated). `view` is a `ClassCMut` — it cannot reach
                 // `hard_rate_limit`, which is refunded in the outer arm below.
-                async |reserved: Amount, mut view, _deps| {
+                |reserved: Amount, mut view, _deps| {
                     let gov = view.governance_class_c_mut();
                     gov.budget_tracker_mut()
                         .reverse_spend(invoker_did, reserved);

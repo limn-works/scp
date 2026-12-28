@@ -1053,7 +1053,7 @@ pub struct ClassSState {
     /// tests assert a ≥2× margin against the default and a documented
     /// configuration ceiling so a future high `max_calls_per_minute` cannot
     /// silently erode the eviction-based bound.
-    pub xctx_nonce_dedup: NonceDedup,
+    pub xctx_nonce_dedup: scp_protocol::crypto::ucan::replay::CrossContextNonceCache,
 
     /// Target-side (B-owned) durable capture of COMMITTED cross-context outlet
     /// invocations, keyed by `SagaId` (spec §6.2.4 "Exactly-once execution with
@@ -1340,10 +1340,11 @@ impl ClassSState {
             .into_iter()
             .map(|(id, mirror)| (id, mirror.into_prepared()))
             .collect();
-        self.xctx_nonce_dedup = NonceDedup::from_entries_with_ttl(
-            snap.xctx_nonce_dedup_entries,
-            snap.xctx_nonce_dedup_ttl_secs,
-        );
+        self.xctx_nonce_dedup =
+            scp_protocol::crypto::ucan::replay::CrossContextNonceCache::from_entries(
+                snap.xctx_nonce_dedup_entries,
+                snap.xctx_nonce_dedup_ttl_secs,
+            );
         self.xctx_committed_outputs = snap.xctx_committed_outputs;
         self.xctx_committed_stream_outputs = snap.xctx_committed_stream_outputs;
         self.xctx_committed_invocations = snap.xctx_committed_invocations;
@@ -2103,7 +2104,9 @@ impl PerContextState {
                 // coterminous with the skew tolerance, the condition the spec
                 // FORBIDS, and would make test-window behaviour diverge from
                 // production.
-                xctx_nonce_dedup: NonceDedup::with_ttl(SAGA_NONCE_DEDUP_TTL_SECS),
+                xctx_nonce_dedup: scp_protocol::crypto::ucan::replay::CrossContextNonceCache::new(
+                    SAGA_NONCE_DEDUP_TTL_SECS,
+                ),
                 xctx_committed_outputs: HashMap::new(),
                 xctx_committed_stream_outputs: HashMap::new(),
                 xctx_committed_invocations: std::collections::HashSet::new(),
@@ -4532,8 +4535,7 @@ mod tests {
         // UCAN proofs indexed, no nonces seen (spec §6.2.4).
         assert!(xctx_ucan_proofs.proofs.is_empty());
         {
-            let mut dedup = xctx_nonce_dedup;
-            assert!(!dedup.is_replayed(&[0u8; 16], 0));
+            assert!(!xctx_nonce_dedup.is_replayed_read(&[0u8; 16], 0));
         }
         // No committed cross-context outlet invocations on a fresh context
         // (target-side durable output capture + caller-side commit witness).
@@ -4873,7 +4875,8 @@ mod tests {
 
         // --- MUTATE the live state away from the snapshot ---
         state.class_s.saga_pending.clear();
-        state.class_s.xctx_nonce_dedup = NonceDedup::new();
+        state.class_s.xctx_nonce_dedup =
+            scp_protocol::crypto::ucan::replay::CrossContextNonceCache::new(1);
         state.class_s.xctx_committed_outputs.clear();
         state.class_s.xctx_committed_invocations.clear();
         state.class_s.xctx_caller_reservations.clear();

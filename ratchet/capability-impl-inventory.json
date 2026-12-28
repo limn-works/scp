@@ -1571,6 +1571,19 @@
         "check_replay",
         "record"
       ],
+      "reason": "delegates every method to nonce::NonceTracker, recording into its broadcast admission partition",
+      "trait": "NonceTracker",
+      "type": "AdmissionNonces<'_, C>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-protocol/src/crypto/ucan/nonce.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "methods": [
+        "check_replay",
+        "record"
+      ],
       "reason": "the per-context tracker of ADR-016 step 9",
       "trait": "NonceTracker",
       "type": "NonceTracker<C>"

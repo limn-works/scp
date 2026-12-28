@@ -690,10 +690,12 @@ mod tests {
         }
     }
 
-    /// A context persistence whose writes fail while `fail_writes` is set.
+    /// A context persistence whose writes fail while `fail_writes` is set,
+    /// and never complete while `hang_writes` is set.
     #[derive(Default)]
     struct TestPersistence {
         fail_writes: Arc<std::sync::atomic::AtomicBool>,
+        hang_writes: Arc<std::sync::atomic::AtomicBool>,
     }
     #[async_trait::async_trait]
     impl scp_runtime_core::context::persistence::ContextPersistence for TestPersistence {
@@ -702,6 +704,9 @@ mod tests {
             _: &str,
             _: &scp_runtime_core::context::state::ContextSnapshot,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            if self.hang_writes.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             if self.fail_writes.load(Ordering::SeqCst) {
                 return Err("injected context persist failure".into());
             }
@@ -766,6 +771,16 @@ mod tests {
         let (_supervisor, deps, _appended, _recorded) =
             build_supervisor_and_deps_over(persistence).await;
         (deps, fail_writes)
+    }
+
+    /// [`build_deps`] over a persistence whose writes hang while the returned
+    /// flag is set.
+    async fn build_deps_with_persist_hang() -> (ActorDeps, Arc<std::sync::atomic::AtomicBool>) {
+        let persistence = TestPersistence::default();
+        let hang_writes = Arc::clone(&persistence.hang_writes);
+        let (_supervisor, deps, _appended, _recorded) =
+            build_supervisor_and_deps_over(persistence).await;
+        (deps, hang_writes)
     }
 
     async fn build_supervisor_and_deps_over(
@@ -1028,12 +1043,13 @@ mod tests {
         );
     }
 
-    /// The nonces the context's UCAN nonce tracker holds.
+    /// The nonces the admission partition of the context's UCAN nonce
+    /// tracker holds.
     fn recorded_nonces(cell: &ClassSCell) -> std::collections::HashMap<String, (u64, u64)> {
         cell.governance()
             .class_s
             .ucan_nonce_tracker
-            .snapshot_entries()
+            .admission_snapshot_entries()
     }
 
     /// Gated admission records the grant's nonce in the context's UCAN nonce
@@ -1179,10 +1195,46 @@ mod tests {
         );
     }
 
-    /// The nonce record rides the persisted snapshot: a context restored from
-    /// it refuses the recorded grant.
+    /// A persist that outlasts the handler's timeout answers the admission
+    /// with `TransportTimeout`, and the timeout's drop of the persist runs the
+    /// compensation: the registry does not list the subscriber, and the nonce
+    /// record is kept, so the grant is not admitted again.
+    #[tokio::test(start_paused = true)]
+    async fn gated_subscribe_timed_out_in_the_persist_leaves_no_subscriber() {
+        let (deps, hang_writes) = build_deps_with_persist_hang().await;
+        let (mut cell, ctx_hex) = build_gated_cell();
+        let ucan = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
+        let nnc = ucan.payload.nnc.clone();
+
+        hang_writes.store(true, Ordering::SeqCst);
+        let result = dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(ucan.clone())).await;
+        assert!(
+            matches!(result, Err(ContextError::TransportTimeout(_))),
+            "a persist past the handler budget answers a timeout, got: {result:?}"
+        );
+        assert!(
+            !crate::helpers::is_broadcast_subscriber(&mut cell, SUBSCRIBER_DID),
+            "the timed-out admission leaves no registry entry"
+        );
+        assert!(
+            recorded_nonces(&cell).contains_key(&nnc),
+            "the nonce record is kept"
+        );
+
+        hang_writes.store(false, Ordering::SeqCst);
+        let retry = dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(ucan)).await;
+        assert!(
+            matches!(&retry, Err(ContextError::PermissionDenied(m)) if m.contains("nonce reused")),
+            "the grant of the timed-out admission is not admitted again, got: {retry:?}"
+        );
+    }
+
+    /// The admission nonce rides the persisted snapshot in the admission
+    /// partition, apart from the spending nonces (spec 07 §7.2.1, "Broadcast
+    /// admission"). `gated_subscribe_nonce_survives_snapshot_restore` in the
+    /// supervisor tests drives the lifecycle restore of that partition.
     #[tokio::test]
-    async fn gated_subscribe_nonce_survives_snapshot_restore() {
+    async fn gated_subscribe_records_the_nonce_in_the_admission_partition() {
         let (deps, _appends) = build_deps().await;
         let (mut cell, ctx_hex) = build_gated_cell();
         let ucan = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
@@ -1193,28 +1245,15 @@ mod tests {
         let snapshot = scp_runtime_core::context::snapshot::build_snapshot_from_state(&cell);
         assert!(
             snapshot
+                .ucan_admission_nonce_state
+                .contains_key(&ucan.payload.nnc),
+            "the snapshot carries the nonce in the admission partition"
+        );
+        assert!(
+            !snapshot
                 .ucan_nonce_tracker_state
                 .contains_key(&ucan.payload.nnc),
-            "the snapshot carries the nonce record"
-        );
-
-        // Rebuild the tracker the way a restore does, from the snapshot's
-        // record, into a context whose registry does not list the subscriber.
-        let (mut state, restored_hex) =
-            build_broadcast_state_with_authors(BroadcastAdmission::Gated, &[]);
-        state.governance_mut().class_s.ucan_nonce_tracker =
-            scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot(
-                restored_hex.clone(),
-                Arc::clone(&deps.clock),
-                snapshot.ucan_nonce_tracker_state,
-            );
-        let mut restored = ClassSCell::new_for_test(state);
-
-        let result = dispatch_subscribe(&mut restored, &deps, &restored_hex, Some(ucan)).await;
-
-        assert!(
-            matches!(&result, Err(ContextError::PermissionDenied(m)) if m.contains("nonce reused")),
-            "the restored context refuses the recorded grant, got: {result:?}"
+            "the admission nonce is not counted with the spending nonces"
         );
     }
 

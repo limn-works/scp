@@ -92,6 +92,7 @@ fn import_test_snapshot(
         hard_rate_limit_config: None,
         hard_rate_limit_state: HashMap::new(),
         ucan_nonce_tracker_state: HashMap::new(),
+        ucan_admission_nonce_state: HashMap::new(),
         revoked_spending_ucan_cids: HashSet::new(),
         pending_commits: std::collections::VecDeque::new(),
         commit_fault: None,

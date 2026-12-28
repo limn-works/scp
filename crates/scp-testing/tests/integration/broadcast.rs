@@ -293,8 +293,13 @@ async fn handle_key_request_non_blocked() {
     // the Grant carries only the HPKE-sealed key material (never the raw key).
     let (subscriber_pub, subscriber_secret) =
         scp_core::crypto::sender_keys::generate_wrapping_keypair();
-    let decision =
-        ctx.handle_key_request("did:key:author1", "did:key:subscriber1", &subscriber_pub);
+    let decision = ctx.handle_key_request(
+        "did:key:author1",
+        "did:key:subscriber1",
+        &subscriber_pub,
+        &scp_protocol::crypto::ucan::validate::InMemoryRevocationChecker::new(),
+        0,
+    );
     match decision {
         KeyRequestDecision::Grant { enc, ct, epoch } => {
             assert_eq!(epoch, 0);
@@ -345,8 +350,13 @@ async fn handle_key_request_blocked() {
 
     // A valid point, so the Deny can only come from the block.
     let (subscriber_pub, _secret) = scp_core::crypto::sender_keys::generate_wrapping_keypair();
-    let decision =
-        ctx.handle_key_request("did:key:author1", "did:key:subscriber1", &subscriber_pub);
+    let decision = ctx.handle_key_request(
+        "did:key:author1",
+        "did:key:subscriber1",
+        &subscriber_pub,
+        &scp_protocol::crypto::ucan::validate::InMemoryRevocationChecker::new(),
+        0,
+    );
     match decision {
         KeyRequestDecision::Deny { reason } => {
             assert!(!reason.is_empty(), "deny reason should not be empty");

@@ -1270,7 +1270,7 @@ async fn keep_compensating_does_not_compensate_on_persist_success() {
                 view.rest_mut().members.insert(member_for_f);
                 Ok((5u32, "reservation-handle"))
             },
-            async move |_external, _classc: ClassCMut<'_>, _deps: &ActorDeps| {
+            move |_external, _classc: ClassCMut<'_>, _deps: &ActorDeps| {
                 comp_for_closure.fetch_add(1, Ordering::SeqCst);
             },
         )
@@ -1322,7 +1322,7 @@ async fn keep_compensating_keeps_class_s_and_compensates_class_c_on_persist_fail
                 view.rest_mut().members.insert(member_for_f);
                 Ok(((), external_for_undo))
             },
-            async move |external: DID, mut classc: ClassCMut<'_>, _deps: &ActorDeps| {
+            move |external: DID, mut classc: ClassCMut<'_>, _deps: &ActorDeps| {
                 // Class-S kept: the nonce is still recorded when we compensate
                 // (read via the field-granular `class_s()` read accessor; the
                 // restricted `ClassCMut` view exposes no Class-S *mutator* and
@@ -1382,7 +1382,7 @@ async fn keep_compensating_returns_f_error_without_persisting() {
             &deps,
             &ctx,
             |_view| Err(ContextError::PermissionDenied("rejected".to_owned())),
-            async move |_external: (), _classc: ClassCMut<'_>, _deps: &ActorDeps| {
+            move |_external: (), _classc: ClassCMut<'_>, _deps: &ActorDeps| {
                 comp_for_closure.fetch_add(1, Ordering::SeqCst);
             },
         )

@@ -141,11 +141,11 @@ pub async fn subscribe_broadcast(
                 deps,
                 context_id,
                 |mut view| {
-                    let (mut bc, tracker) =
+                    let (mut bc, mut tracker) =
                         view.broadcast_admission_mut().ok_or_else(not_broadcast)?;
-                    validation_ctx(&mut bc, Some(tracker)).map(|r| (r, ()))
+                    validation_ctx(&mut bc, Some(&mut tracker)).map(|r| (r, ()))
                 },
-                async |(), mut view, _| {
+                |(), mut view, _| {
                     if let Some(Err(e)) = view
                         .broadcast_class_c_mut()
                         .map(|mut bc| bc.unsubscribe(subscriber_did.as_ref(), false))

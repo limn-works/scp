@@ -871,6 +871,10 @@ pub struct ContextSnapshot {
     /// does not introduce any new risk.
     #[serde(default)]
     pub ucan_nonce_tracker_state: HashMap<String, (u64, u64)>,
+    /// The broadcast admission partition of the same tracker (spec 07
+    /// §7.2.1, "Broadcast admission"), counted apart from
+    /// `ucan_nonce_tracker_state` and restored with it.
+    pub ucan_admission_nonce_state: HashMap<String, (u64, u64)>,
     /// Revoked spending-UCAN CIDs (ADR-049 §9 Class S — security-critical
     /// monotonic state).
     ///
@@ -1467,6 +1471,9 @@ pub(crate) struct GovernanceClassSSnapshot {
     /// `(nonce → (first_seen_secs, token_expiry_secs))` entries of the
     /// `ucan_nonce_tracker`, projected via `snapshot_entries`.
     pub(crate) ucan_nonce_tracker_entries: HashMap<String, (u64, u64)>,
+    /// The tracker's broadcast admission partition, projected via
+    /// `admission_snapshot_entries`.
+    pub(crate) ucan_admission_nonce_entries: HashMap<String, (u64, u64)>,
 }
 
 #[allow(
@@ -1483,6 +1490,7 @@ impl GovernanceClassS {
             threshold_value: self.threshold_value,
             ucan_nonce_tracker_context_id: self.ucan_nonce_tracker.context_id().to_owned(),
             ucan_nonce_tracker_entries: self.ucan_nonce_tracker.snapshot_entries(),
+            ucan_admission_nonce_entries: self.ucan_nonce_tracker.admission_snapshot_entries(),
         }
     }
 
@@ -1501,15 +1509,18 @@ impl GovernanceClassS {
             threshold_value,
             ucan_nonce_tracker_context_id,
             ucan_nonce_tracker_entries,
+            ucan_admission_nonce_entries,
         } = snap;
         *self = Self {
             executed_proposals,
             threshold_value,
-            ucan_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot(
-                ucan_nonce_tracker_context_id,
-                Arc::clone(clock),
-                ucan_nonce_tracker_entries,
-            ),
+            ucan_nonce_tracker:
+                scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot_with_admission(
+                    ucan_nonce_tracker_context_id,
+                    Arc::clone(clock),
+                    ucan_nonce_tracker_entries,
+                    ucan_admission_nonce_entries,
+                ),
         };
     }
 }

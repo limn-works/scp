@@ -11487,3 +11487,107 @@ fn every_bridge_tests_its_registration_exports() {
         }
     }
 }
+
+/// Every call of `needle` in shipped workspace source, counted per file
+/// relative to `crates/`, with comments, strings and test-gated `mod` blocks
+/// removed and whitespace dropped (so a call rustfmt splits still counts).
+fn shipped_call_counts(needle: &str) -> std::collections::BTreeMap<String, usize> {
+    let mut files = Vec::new();
+    for krate in std::fs::read_dir(crates_dir())
+        .expect("crates/ is readable")
+        .flatten()
+    {
+        collect_rust_files(&krate.path().join("src"), &mut files);
+        if let Ok(nested) = std::fs::read_dir(krate.path()) {
+            for sub in nested.flatten() {
+                collect_rust_files(&sub.path().join("src"), &mut files);
+            }
+        }
+    }
+    assert!(
+        files.len() > 100,
+        "the walk must reach the workspace sources, found {}",
+        files.len()
+    );
+    let mut counts = std::collections::BTreeMap::new();
+    for file in files {
+        let src = std::fs::read_to_string(&file).expect("a source file is readable");
+        let count = shipped_needle_count(&src, needle);
+        if count > 0 {
+            let rel = file
+                .strip_prefix(crates_dir())
+                .expect("a walked file is under crates/")
+                .display()
+                .to_string();
+            counts.insert(rel, count);
+        }
+    }
+    counts
+}
+
+/// The calls of `needle` in `src` outside comments, strings and test-gated
+/// `mod` blocks, with whitespace dropped from both.
+fn shipped_needle_count(src: &str, needle: &str) -> usize {
+    let compact: String = without_test_gated_mod_blocks(&strip_non_code_keeping_cfg(src))
+        .split_whitespace()
+        .collect();
+    let needle: String = needle.split_whitespace().collect();
+    compact.matches(needle.as_str()).count()
+}
+
+/// Spec 07 §7.2.1, "Cross-context outlet invocation": only target context
+/// B's own §6.2.4 envelope check, run against B's own nonce-dedup cache, yields
+/// the witness that exempts a stored proof from step 9. The witness's
+/// constructor is private to `replay.rs`, and its one source is
+/// `CrossContextNonceCache::check_envelope`. This pins who builds a cache
+/// (the context-state construction and restore sites) and who runs the check
+/// (the saga's `validate_freshness`), so no other shipped code obtains a
+/// witness from a cache of its own.
+#[test]
+fn only_the_target_context_check_yields_the_stored_proof_witness() {
+    let expect = |pairs: &[(&str, usize)]| -> std::collections::BTreeMap<String, usize> {
+        pairs.iter().map(|(f, n)| ((*f).to_owned(), *n)).collect()
+    };
+    assert_eq!(
+        shipped_call_counts("CrossContextNonceCache::new("),
+        expect(&[
+            ("scp-runtime-core/src/context/actor/state.rs", 1),
+            ("scp-runtime-core/src/context/supervisor/supervisor.rs", 1),
+            ("scp-runtime-lifecycle/src/helpers.rs", 2),
+        ]),
+        "a nonce-dedup cache is built only where a context's state is built"
+    );
+    assert_eq!(
+        shipped_call_counts("CrossContextNonceCache::from_entries("),
+        expect(&[
+            ("scp-runtime-core/src/context/actor/state.rs", 1),
+            ("scp-runtime-lifecycle/src/helpers.rs", 1),
+        ]),
+        "a nonce-dedup cache is rebuilt only where a context's state is restored"
+    );
+    assert_eq!(
+        shipped_call_counts(".check_envelope("),
+        expect(&[("scp-runtime-saga/src/handler.rs", 1)]),
+        "only the saga's freshness check runs the envelope check"
+    );
+    assert!(
+        fn_body_contains(SAGA_HANDLER_SRC, "validate_freshness", "xctx_nonce_dedup"),
+        "validate_freshness must run the check against the context's own cache"
+    );
+    assert!(
+        fn_body_contains(SAGA_HANDLER_SRC, "validate_freshness", "deps.clock"),
+        "validate_freshness must run the check at the context's own clock"
+    );
+}
+
+/// The witness scan's own rules: a call in shipped code counts, a call in a
+/// comment, a string or a test-gated module does not, and a call rustfmt
+/// splits across lines still counts.
+#[test]
+fn the_witness_scan_counts_shipped_calls_only() {
+    let src = "fn a(c: &C) { c\n    .check_envelope(n, t, k); }\n\
+               // c.check_envelope(n, t, k);\n\
+               fn b() { let _ = \".check_envelope(\"; }\n\
+               #[cfg(test)]\nmod tests { fn t(c: &C) { c.check_envelope(n, t, k); } }\n";
+    assert_eq!(shipped_needle_count(src, ".check_envelope("), 1);
+}

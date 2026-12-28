@@ -3582,9 +3582,8 @@ mod tests {
     // Step 9: the replay defense (spec 07 §7.2.1, §6.2.4)
     // -----------------------------------------------------------------------
 
-    use crate::crypto::sender_keys::key_protocol_verify::NonceDedup;
     use crate::crypto::ucan::replay::{
-        CrossContextEnvelopeError, CrossContextEnvelopeFresh, ReplayDefense,
+        CrossContextEnvelopeError, CrossContextEnvelopeFresh, CrossContextNonceCache, ReplayDefense,
     };
     use std::sync::Arc;
 
@@ -3684,17 +3683,11 @@ mod tests {
         }
 
         /// The witness for an envelope with `nonce`, stamped now, checked
-        /// against an empty dedup cache.
-        fn fresh_envelope(nonce: [u8; 16]) -> CrossContextEnvelopeFresh {
-            CrossContextEnvelopeFresh::check(
-                &NonceDedup::new(),
-                &nonce,
-                GATE_NOW_MS,
-                GATE_NOW_MS,
-                GATE_NOW_SECS,
-                DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
-            )
-            .expect("a fresh envelope with an unseen nonce passes")
+        /// against an empty cache at the rig's clock.
+        fn fresh_envelope(&self, nonce: [u8; 16]) -> CrossContextEnvelopeFresh {
+            CrossContextNonceCache::new(600)
+                .check_envelope(&nonce, GATE_NOW_MS, &*self.clock)
+                .expect("a fresh envelope with an unseen nonce passes")
         }
     }
 
@@ -3754,7 +3747,7 @@ mod tests {
                 &token,
                 &read_capability(),
                 &mut rig.ctx(ReplayDefense::CrossContextStoredProof(
-                    GateRig::fresh_envelope(envelope_nonce),
+                    rig.fresh_envelope(envelope_nonce),
                 )),
             )
             .expect("the stored proof passes under each fresh envelope");
@@ -3764,26 +3757,14 @@ mod tests {
     /// The witness is refused for an envelope nonce the dedup cache holds.
     #[test]
     fn envelope_fresh_refuses_a_recorded_nonce() {
-        let mut dedup = NonceDedup::new();
-        dedup.record([9u8; 16], GATE_NOW_SECS);
-        let result = CrossContextEnvelopeFresh::check(
-            &dedup,
-            &[9u8; 16],
-            GATE_NOW_MS,
-            GATE_NOW_MS,
-            GATE_NOW_SECS,
-            DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
-        );
+        let rig = GateRig::new();
+        let mut cache = CrossContextNonceCache::new(600);
+        cache.record([9u8; 16], GATE_NOW_SECS);
+        let result = cache.check_envelope(&[9u8; 16], GATE_NOW_MS, &*rig.clock);
         assert_eq!(result, Err(CrossContextEnvelopeError::Replayed));
-        let other = CrossContextEnvelopeFresh::check(
-            &dedup,
-            &[8u8; 16],
-            GATE_NOW_MS,
-            GATE_NOW_MS,
-            GATE_NOW_SECS,
-            DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
-        )
-        .expect("an unseen nonce passes");
+        let other = cache
+            .check_envelope(&[8u8; 16], GATE_NOW_MS, &*rig.clock)
+            .expect("an unseen nonce passes");
         assert_eq!(other.nonce(), &[8u8; 16]);
     }
 
@@ -3791,17 +3772,9 @@ mod tests {
     /// (300 s) before or after the target's clock, and built within it.
     #[test]
     fn envelope_fresh_refuses_a_stale_timestamp() {
-        let dedup = NonceDedup::new();
-        let check = |asserted_ms: u64| {
-            CrossContextEnvelopeFresh::check(
-                &dedup,
-                &[3u8; 16],
-                asserted_ms,
-                GATE_NOW_MS,
-                GATE_NOW_SECS,
-                DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
-            )
-        };
+        let rig = GateRig::new();
+        let cache = CrossContextNonceCache::new(600);
+        let check = |asserted_ms: u64| cache.check_envelope(&[3u8; 16], asserted_ms, &*rig.clock);
         for asserted_ms in [GATE_NOW_MS - 301_000, GATE_NOW_MS + 301_000] {
             assert!(
                 matches!(
@@ -3828,7 +3801,7 @@ mod tests {
             &token,
             Some(&read_capability()),
             &rig.ctx(ReplayDefense::CrossContextStoredProof(
-                GateRig::fresh_envelope([4u8; 16]),
+                rig.fresh_envelope([4u8; 16]),
             )),
         );
         assert_eq!(

@@ -18177,7 +18177,7 @@ impl Supervisor {
                 xctx_committed_stream_outputs: HashMap::new(),
                 xctx_committed_invocations: std::collections::HashSet::new(),
                 xctx_caller_reservations: std::collections::HashMap::new(),
-                xctx_nonce_dedup: scp_protocol::crypto::sender_keys::NonceDedup::with_ttl(
+                xctx_nonce_dedup: scp_protocol::crypto::ucan::replay::CrossContextNonceCache::new(
                     crate::context::actor::state::SAGA_NONCE_DEDUP_TTL_SECS,
                 ),
                 // §7.3.8 value-caveat counters: a fresh joiner carries none.
