@@ -7181,6 +7181,40 @@ VECTOR_154_PUBLISHED = {
         "d5f6735bab1b42b3d29a6b131a91b180b04dbf6afc395bdc35f2b8558db9c62c"
         "e54c81872b42d222459a"
     ),
+    "exporter_secret": (
+        "5b92680d4c918985d6184e85b2696079047c2ecc21c19f58ed7bbbbed68a2037"
+        "20120ce34ae2dc8aac2e992b484f3738"
+    ),
+    "exports[0].exporter_context": (
+        "70736575646f72616e646f6d30"
+    ),
+    "exports[0].exported_value": (
+        "29c8d4342d91ac6b7be5167cd58db0d6f0db21356c4dda73964e0d1bcca575fb"
+    ),
+    "exports[1].exporter_context": (
+        "70736575646f72616e646f6d31"
+    ),
+    "exports[1].exported_value": (
+        "8218e9f4d94056911a6e0b46446ea36b02f16ed7b8f2d7333a153dd7d914c422"
+    ),
+    "exports[2].exporter_context": (
+        "70736575646f72616e646f6d32"
+    ),
+    "exports[2].exported_value": (
+        "9470d784dddfa4c994942dbbc6466d7bf557253f1055018a7c0e7c11d1f91b19"
+    ),
+    "exports[3].exporter_context": (
+        "70736575646f72616e646f6d33"
+    ),
+    "exports[3].exported_value": (
+        "d3e89c0a3ae9836c5de623e4470de1cafab694f2fa17ebb144aa2f93d9ad7491"
+    ),
+    "exports[4].exporter_context": (
+        "70736575646f72616e646f6d34"
+    ),
+    "exports[4].exported_value": (
+        "1909e2bc8d6d98ca41f88f000c0cb0722160a4263cee5e1bd5817f276248db54"
+    ),
 }
 
 
@@ -7379,6 +7413,18 @@ def emit_post_quantum() -> None:
     assert (len(pt), len(ct)) == (58, 74)
     emit_hex("vector_154.encryption_0.pt", pt)
     emit_hex("vector_154.encryption_0.ct", ct)
+    # The exporter (RFC 9180 §5.3): exporter_secret = LabeledExpand(secret,
+    # "exp", ks_context, Nh), and each export LabeledExpand(exporter_secret,
+    # "sec", exporter_context, L), every L 32 here.
+    exporter_secret = labeled_expand(secret, b"exp", ks_context, 48)
+    assert exporter_secret == hpke["exporter_secret"], "exporter_secret differs"
+    emit_hex("vector_154.exporter_secret", exporter_secret)
+    for i in range(5):
+        context = hpke[f"exports[{i}].exporter_context"]
+        value = labeled_expand(exporter_secret, b"sec", context, 32)
+        assert value == hpke[f"exports[{i}].exported_value"], f"export {i} differs"
+        emit_hex(f"vector_154.export_{i}.exporter_context", context)
+        emit_hex(f"vector_154.export_{i}.exported_value", value)
 
     section("§25.43 Vector 155 wrapping_key_id")
     preimage = b"SCP-WRAPPING-KEY-ID-V1:" + (0x0051).to_bytes(2, "big") + pk_rm

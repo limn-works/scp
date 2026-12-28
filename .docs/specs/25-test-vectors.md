@@ -1592,7 +1592,7 @@ Domain: `"SCP-KEYPACKAGE-ATTESTATION-V1:"`
 
 The `KeyPackageAttestation` (§9.5.2) of a `key_package` leaf whose role is `#active` binds the leaf's four public keys to its identifier under the composite `#active` key. Fields 1 to 5 of its ten-field preimage come from the leaf and the `KeyPackage` that hold the body: the identifier, the 2,689-byte leaf `signature_key`, the 1,665-byte ratchet-tree `encryption_key`, SHA-256 of the 1,665-byte `init_key`, and the 1,665-byte `0xFF01` wrapping key. The body carries only fields 6 to 10, the `init_key_binding` byte `0x01` with `init_key_hash`, and the 4,732-byte signature field, so it repeats no key the leaf carries: 11 + 2,689 + 1 + 8 + 8 + 1 + 32 + 4,732 = 7,482 bytes.
 
-The leaf `signature_key` and `active_key` are composite public keys from the 32-byte seeds `0x44×32` and `0x55×32` under Vector 158's derivation. The three HPKE keys are fixture bytes standing in for MLKEM1024-P384 public keys, since the preimage and the body place them and no step here decodes them: each is the first 1,665 bytes of SHA-256(`SCP test vector <name>` ‖ BE32(i)) for i = 0, 1, …, with the names `leaf encryption key`, `init key` and `wrapping key`. The signature is the composite signature under `active_key`, context `SCP-ACTIVE-SIGNATURE-V1` (§9.5), over SHA-256 of the preimage. The composite signs with fresh randomness, so no signature bytes are printed: a verifier checks the signature field it reads against the preimage hash below, and the body is the 2,750-byte head below followed by that 4,732-byte field.
+The leaf `signature_key` and `active_key` are composite public keys from the 32-byte seeds `0x44×32` and `0x55×32` under Vector 158's derivation. The three HPKE keys are fixture bytes standing in for MLKEM1024-P384 public keys, since the preimage and the body place them and no step here decodes them: each is the first 1,665 bytes of SHA-256(`SCP test vector <name>` ‖ BE32(i)) for i = 0, 1, …, with the names `leaf encryption key`, `init key` and `wrapping key`. The signature is the composite signature under `active_key`, context `SCP-ACTIVE-SIGNATURE-V1`, over the whole 8,858-byte preimage, with no SHA-256 step (§9.5: a signature over a §9.5.1 structure signs the whole preimage). The composite signs with fresh randomness, so no signature bytes are printed: a verifier checks the signature field it reads against the preimage, which the inputs below rebuild and its SHA-256 below identifies, and the body is the 2,750-byte head below followed by that 4,732-byte field.
 
 ```
 Input:
@@ -1625,7 +1625,7 @@ Preimage (§9.5.1, §9.5.2):
   || 0x01                              (1 byte)
   || BE64(1700000000)                  (8 bytes)
   || BE64(1700086400)                  (8 bytes)
-  = 8858 bytes, SHA-256 (the hash the signature covers)
+  = 8858 bytes, the message the signature covers; its SHA-256, which identifies it
   0x2a8fae23a2c4a50615925f1f069bf8695080fe6e02faf772b5f7d6aaea9c9c53
 
 0xFF03 body head, BE32(7) || "#active" || active_key || 0x01 || BE64(issued_at)
@@ -1636,7 +1636,7 @@ its last 60 bytes:
 body: the head || the 4,732-byte signature field = 7482 bytes
 ```
 
-`vector_37_preimage_and_body_match_spec_25` in `crates/scp-mls/src/keypackage_attestation/composite/tests.rs` builds the preimage and the body from these inputs, checks both hashes, signs under `active_key`, verifies, and decodes the body back.
+`vector_37_preimage_and_body_match_spec_25` in `crates/scp-mls/src/keypackage_attestation/composite/tests.rs` builds the preimage and the body from these inputs, checks both hashes, signs the preimage under `active_key`, verifies, and decodes the body back; `a_signature_over_the_preimage_hash_is_refused` refuses a signature over the preimage's SHA-256.
 
 ### Vector 80: key positions, a `KeyHistoryAdvance` body and `KeyPositionRecorded` (§9.7.1, §9.10.12; §5.13.3 "Key positions")
 
@@ -4837,7 +4837,7 @@ s in low-s form (4729 bytes, SHA-256 bdd5af72b21941efddff72ca9b70b9c44495e562fef
 
 ### Vector 154: MLKEM1024-P384 HPKE, draft-ietf-hpke-pq-05 Appendix A.6.1
 
-The source is draft-ietf-hpke-pq-05 Appendix A.6.1, the JSON entry with `mode` 0, `kem_id` 81, `kdf_id` 2 and `aead_id` 2 (the draft's `test-vectors.json` in `hpkewg/hpke-pq`, SHA-256 `35c59f4a0132e5631e50ac039d8ca3a72e99f5e92dfd94d45338d6ae243f613c`, entry index 5). The suite is KEM `0x0051`, HKDF-SHA384 and AES-256-GCM in Base mode, `suite_id` `48504b45005100020002`. `info` is the 40 ASCII characters `4f6465206f6e2061204772656369616e2055726e`, the JSON field read once as text; only that reading reproduces `key`. Encryptions 1 to 9 use sequence numbers above 0, and the exports use the exporter; SCP seals once at sequence 0 and exports nothing, so this vector prints encryption 0 alone.
+The source is draft-ietf-hpke-pq-05 Appendix A.6.1, the JSON entry with `mode` 0, `kem_id` 81, `kdf_id` 2 and `aead_id` 2 (the draft's `test-vectors.json` in `hpkewg/hpke-pq`, SHA-256 `35c59f4a0132e5631e50ac039d8ca3a72e99f5e92dfd94d45338d6ae243f613c`, entry index 5). The suite is KEM `0x0051`, HKDF-SHA384 and AES-256-GCM in Base mode, `suite_id` `48504b45005100020002`. `info` is the 40 ASCII characters `4f6465206f6e2061204772656369616e2055726e`, the JSON field read once as text; only that reading reproduces `key`. Encryptions 1 to 9 use sequence numbers above 0, and SCP seals once at sequence 0, so this vector prints encryption 0 alone. It prints the exporter's `exporter_secret` and all five exports, because SCP's MLS provider exports through this suite's HPKE (RFC 9180 §5.3; RFC 9420 §8.3 `ExternalInit`): `exporter_secret = LabeledExpand(secret, "exp", ks_context, 48)`, and each export is `LabeledExpand(exporter_secret, "sec", exporter_context, L)`.
 
 ```
 info (40 bytes):
@@ -4974,9 +4974,24 @@ ct (74 bytes, the 58-byte ciphertext and the 16-byte tag):
   1af5c6176d191f913bb9a39ae6af2c5847d5effca2d794242de5464ef287bfd6
   d5f6735bab1b42b3d29a6b131a91b180b04dbf6afc395bdc35f2b8558db9c62c
   e54c81872b42d222459a
+
+exporter_secret (48 bytes):
+  5b92680d4c918985d6184e85b2696079047c2ecc21c19f58ed7bbbbed68a2037
+  20120ce34ae2dc8aac2e992b484f3738
+exports (L = 32 each; exporter_context is ASCII "pseudorandom0" to "pseudorandom4"):
+  0: exporter_context 70736575646f72616e646f6d30
+     exported_value   29c8d4342d91ac6b7be5167cd58db0d6f0db21356c4dda73964e0d1bcca575fb
+  1: exporter_context 70736575646f72616e646f6d31
+     exported_value   8218e9f4d94056911a6e0b46446ea36b02f16ed7b8f2d7333a153dd7d914c422
+  2: exporter_context 70736575646f72616e646f6d32
+     exported_value   9470d784dddfa4c994942dbbc6466d7bf557253f1055018a7c0e7c11d1f91b19
+  3: exporter_context 70736575646f72616e646f6d33
+     exported_value   d3e89c0a3ae9836c5de623e4470de1cafab694f2fa17ebb144aa2f93d9ad7491
+  4: exporter_context 70736575646f72616e646f6d34
+     exported_value   1909e2bc8d6d98ca41f88f000c0cb0722160a4263cee5e1bd5817f276248db54
 ```
 
-The in-module tests of `crates/scp-crypto/src/mlkem1024p384.rs` assert `DeriveKeyPair(ikmR) = skRm`, `skRm → pkRm`, encapsulation to `pkRm` with `ikmE` as its randomness giving `enc` and `shared_secret`, and decapsulation of `enc` under `skRm`. Those of `crates/scp-protocol/src/crypto/hpke/mlkem1024p384.rs` assert `key` and `base_nonce`, the seal of `pt` giving `enc` and `ct`, and the open of `ct`.
+The in-module tests of `crates/scp-crypto/src/mlkem1024p384.rs` assert `DeriveKeyPair(ikmR) = skRm`, `skRm → pkRm`, encapsulation to `pkRm` with `ikmE` as its randomness giving `enc` and `shared_secret`, and decapsulation of `enc` under `skRm`. Those of `crates/scp-protocol/src/crypto/hpke/mlkem1024p384.rs` assert `key` and `base_nonce`, the seal of `pt` giving `enc` and `ct`, the open of `ct`, and (`a61_exports`) the five exports, from the published `shared_secret` and through `setup_receiver_and_export` on `enc` under `skRm`.
 
 ### Vector 155: `wrapping_key_id` of Vector 154's `pkRm`
 
