@@ -638,15 +638,14 @@ async fn scenario6_dev_api_reachable_alongside_public_server() {
 // =========================================================================
 
 #[tokio::test]
-async fn scenario7_serve_terminates_tls_when_configured() {
+async fn client_and_node_negotiate_x25519mlkem768() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // Test the TLS accept loop directly via `tls::serve_tls`.
     let cert_data =
         scp_node::tls::generate_self_signed("test.example.com").expect("self-signed should work");
-    let (tls_cfg, _resolver) =
+    let (tls_config, _resolver) =
         scp_node::tls::build_reloadable_tls_config(&cert_data).expect("TLS config should build");
-    let tls_config = Arc::new(tls_cfg);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -665,11 +664,9 @@ async fn scenario7_serve_terminates_tls_when_configured() {
             .expect("serve_tls should not error");
     });
 
-    // Wait for the server to start accepting.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-    // Connect with a TLS client using a custom rustls config that trusts
-    // the self-signed certificate.
+    // The listener is bound above, so a connect queues until the server task
+    // accepts it. Connect with the node client config (TLS 1.3,
+    // X25519MLKEM768 only) trusting the self-signed certificate.
     let certs = cert_data
         .certificate_chain_der()
         .expect("should parse certs");
@@ -679,10 +676,8 @@ async fn scenario7_serve_terminates_tls_when_configured() {
         root_store.add(cert.clone()).expect("should add cert");
     }
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let client_config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("protocol versions should be valid")
+    let client_config = scp_transport::tls::node_client_builder()
+        .expect("node client builder")
         .with_root_certificates(root_store)
         .with_no_client_auth();
 
@@ -698,6 +693,20 @@ async fn scenario7_serve_terminates_tls_when_configured() {
         .connect(server_name, tcp_stream)
         .await
         .expect("TLS handshake should succeed with trusted self-signed cert");
+
+    // Spec section 9.13: the client and the node negotiated X25519MLKEM768
+    // in TLS 1.3.
+    let (_, connection) = tls_stream.get_ref();
+    assert_eq!(
+        connection
+            .negotiated_key_exchange_group()
+            .map(rustls::crypto::SupportedKxGroup::name),
+        Some(rustls::NamedGroup::X25519MLKEM768)
+    );
+    assert_eq!(
+        connection.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
 
     // Send an HTTP/1.1 request over the TLS stream.
     let request = "GET / HTTP/1.1\r\nHost: test.example.com\r\nConnection: close\r\n\r\n";
@@ -735,9 +744,8 @@ async fn scenario7_tls_server_rejects_plain_tcp() {
 
     let cert_data =
         scp_node::tls::generate_self_signed("test.example.com").expect("self-signed should work");
-    let (tls_cfg, _resolver) =
+    let (tls_config, _resolver) =
         scp_node::tls::build_reloadable_tls_config(&cert_data).expect("TLS config should build");
-    let tls_config = Arc::new(tls_cfg);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -755,8 +763,6 @@ async fn scenario7_tls_server_rejects_plain_tcp() {
             .await
             .ok();
     });
-
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     // Send plain HTTP (no TLS) — the server should not respond with valid HTTP.
     let mut stream = tokio::net::TcpStream::connect(addr)

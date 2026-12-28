@@ -16,12 +16,15 @@
 //! - [`custody`]: the typed [`CustodyFailure`] a failed custody call carries.
 //! - [`signer`]: the curve-neutral [`ScpSigner`] trait and its object-safe
 //!   form [`DynScpSigner`].
+//! - [`mlkem768`]: ML-KEM-768, the post-quantum half of the TLS key exchange
+//!   X25519MLKEM768 that every node connection uses (§9.13).
 //! - [`webpush`]: the RFC 8291 `WebPush` message encryption the relay's `WebPush`
 //!   sender seals every wake body with.
 
 pub mod composite;
 pub mod custody;
 pub mod mlkem1024p384;
+pub mod mlkem768;
 pub mod p256;
 pub mod p384;
 pub mod pseudonym;

@@ -650,7 +650,9 @@ pub enum FfiTlsMode {
     },
     /// No TLS.
     Plaintext,
-    /// TLS terminated in front of the node.
+    /// TLS terminated in front of the node. The terminator's operator
+    /// configures it to require X25519MLKEM768 (`09-security-model.md`
+    /// §9.13), because the node takes no part in the client's handshake.
     Terminated,
 }
 

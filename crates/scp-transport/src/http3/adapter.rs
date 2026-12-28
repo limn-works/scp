@@ -417,7 +417,6 @@ mod tests {
     }
 
     fn generate_test_certs() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         let cert_der = CertificateDer::from(cert.cert);
         let key_der = PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());

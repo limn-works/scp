@@ -48,7 +48,7 @@ use scp_platform::{KeyCustody, PlatformError};
 use scp_sqlite_pools::ConnectionFence;
 
 use crate::config::{DhtMode, IdentitySource, NatSlot, Node, NodeConfig, Reach, TlsMode};
-use crate::{ApplicationNode, NodeError, PublicSurface, projection};
+use crate::{ApplicationNode, NodeError, projection};
 
 /// The site context's `epoch_retention` (spec 05 §5.16.2 item 11). The node
 /// creates the site alone, so it fixes the value: 8, the value spec 05's own
@@ -2140,10 +2140,7 @@ where
         }
     };
 
-    if let Err(e) = node
-        .serve_background_on_listener(listener, PublicSurface::SelfHost, tls_config)
-        .await
-    {
+    if let Err(e) = node.serve_self_host_on_listener(listener, tls_config).await {
         release_self_host_mappings(upnp_mapper.clone(), natpmp_mapper.clone(), port).await;
         return Err(HostSiteError::Serve(e.to_string()));
     }
@@ -3186,7 +3183,7 @@ pub fn build_self_host_tls_config(
     relay_url: &str,
     bind_ip: std::net::IpAddr,
     plaintext: bool,
-) -> Result<Option<Arc<rustls::ServerConfig>>, HostSiteError> {
+) -> Result<Option<scp_transport::tls::WebsiteTls>, HostSiteError> {
     if plaintext {
         tracing::warn!(
             "plaintext requested — serving plain HTTP (HTTPS-Only browsers will refuse \
@@ -3210,14 +3207,14 @@ pub fn build_self_host_tls_config(
 
     let cert = crate::tls::generate_self_signed_multi(&dns_sans, &ip_sans)
         .map_err(|e| HostSiteError::Tls(format!("failed to generate self-signed cert: {e}")))?;
-    let server_config = crate::tls::build_tls_server_config(&cert)
+    let website_tls = crate::tls::build_website_tls_config(&cert)
         .map_err(|e| HostSiteError::Tls(format!("failed to build TLS server config: {e}")))?;
     tracing::info!(
         dns_sans = ?dns_sans,
         ip_sans = ?ip_sans,
-        "self-host serving self-signed HTTPS (TLS 1.3, no CA)"
+        "self-host serving self-signed HTTPS (TLS 1.3, X25519MLKEM768 first, no CA)"
     );
-    Ok(Some(Arc::new(server_config)))
+    Ok(Some(website_tls))
 }
 
 /// Parses the external IP from a no-domain relay URL of the form

@@ -31,7 +31,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use quic_support::{
     CONNECT_DEADLINE, build_tls_node, connect_quic, insecure_rustls_client_config,
-    install_crypto_provider, serve_in_background,
+    serve_in_background,
 };
 
 /// Sends a single client message on a fresh QUIC bidi stream and returns the
@@ -267,7 +267,6 @@ async fn ws_recv_blob(ws: &mut WsStream) -> Vec<u8> {
 /// blob published over WebSocket (spec §10.14.3 item 2, SCP-257 AC6).
 #[tokio::test]
 async fn quic_subscriber_receives_websocket_publish() {
-    install_crypto_provider();
     let mut serving = serve_in_background(build_tls_node().await).await;
 
     let routing_id = [0x5Au8; 32];
@@ -301,7 +300,6 @@ async fn quic_subscriber_receives_websocket_publish() {
 /// exact blob published over QUIC (spec §10.14.3 item 2, SCP-257 AC6).
 #[tokio::test]
 async fn websocket_subscriber_receives_quic_publish() {
-    install_crypto_provider();
     let mut serving = serve_in_background(build_tls_node().await).await;
 
     let routing_id = [0xC3u8; 32];

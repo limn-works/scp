@@ -14,7 +14,6 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::error::TransportError;
@@ -347,24 +346,16 @@ impl Http3Config {
     /// The resulting config uses:
     /// - The certificate chain and key from this config
     /// - ALPN set to `["h3"]` for QUIC-based HTTP/3
-    /// - TLS 1.3 only (required by QUIC, RFC 9001)
+    /// - TLS 1.3 only, with X25519MLKEM768 the only key-exchange group
+    ///   (`09-security-model.md` §9.13), from
+    ///   [`crate::tls::node_server_builder`]
     ///
     /// # Errors
     ///
     /// Returns [`TransportError::ConnectionFailed`] if the TLS configuration
     /// is invalid (e.g., certificate/key mismatch).
-    pub fn build_rustls_config(&self) -> Result<rustls::ServerConfig, TransportError> {
-        // Name the ring crypto provider rather than taking the process default.
-        // `ServerConfig::builder()` reads whichever provider the process installed, or the
-        // one provider the binary's rustls links when exactly one is compiled in, and it
-        // panics when two are. No feature combination of this workspace links a second
-        // provider any more — scp-node stopped pulling aws-lc-rs through instant-acme, and
-        // scp-transport's S3 client builds its connector on rustls-ring — so the bare
-        // builder would resolve ring today. Naming it keeps that true whatever a future
-        // dependency links.
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+    pub(crate) fn build_rustls_config(&self) -> Result<rustls::ServerConfig, TransportError> {
+        let mut tls_config = crate::tls::node_server_builder()
             .map_err(|e| TransportError::ConnectionFailed(format!("TLS config error: {e}")))?
             .with_no_client_auth()
             .with_single_cert(self.certs.clone(), self.key.clone_key())
@@ -395,11 +386,10 @@ impl Http3Config {
     ///
     /// Returns [`TransportError::ConnectionFailed`] if the QUIC server
     /// configuration cannot be built (e.g., invalid TLS credentials).
-    pub fn build_quinn_server_config(&self) -> Result<quinn::ServerConfig, TransportError> {
+    pub(crate) fn build_quinn_server_config(&self) -> Result<quinn::ServerConfig, TransportError> {
         let tls_config = self.build_rustls_config()?;
-        let quic_server_config = QuicServerConfig::try_from(tls_config)
+        let mut server_config = crate::tls::quinn_server_config(tls_config)
             .map_err(|e| TransportError::ConnectionFailed(format!("QUIC TLS config error: {e}")))?;
-        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_server_config));
 
         let mut transport_config = quinn::TransportConfig::default();
         transport_config.max_concurrent_bidi_streams(
@@ -607,12 +597,26 @@ mod tests {
         assert_eq!(tls1.alpn_protocols, tls2.alpn_protocols);
     }
 
+    /// §9.13: the HTTP/3 listener's only key-exchange group is
+    /// X25519MLKEM768.
+    #[test]
+    fn rustls_config_offers_only_x25519mlkem768() {
+        let (certs, key) = generate_test_certs();
+        let tls = Http3Config::new(certs, key).build_rustls_config().unwrap();
+        let groups: Vec<_> = tls
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(groups, [rustls::NamedGroup::X25519MLKEM768]);
+    }
+
     /// Generate a self-signed certificate and key for testing.
     ///
     /// Uses rcgen to create an ephemeral certificate suitable for unit tests.
     /// Not for production use.
     fn generate_test_certs() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         let cert_der = CertificateDer::from(cert.cert);
         let key_der = PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());

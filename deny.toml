@@ -128,7 +128,8 @@ wildcards = "allow"
 # (`scp_crypto::p384`: the App Attest chain verification, the ECDSA part of the
 # composite signature, and the ECDH part of the MLKEM1024-P384 KEM), ML-DSA
 # arithmetic (`scp_crypto::composite`) and ML-KEM arithmetic
-# (`scp_crypto::mlkem1024p384`): no other workspace crate may depend on these
+# (`scp_crypto::mlkem1024p384`, and `scp_crypto::mlkem768` for the TLS key
+# exchange X25519MLKEM768): no other workspace crate may depend on these
 # crates, normal or dev. `wrappers` lists every crate allowed to depend on each
 # one directly; the rest are the upstream crates that need them. libcrux-kem and
 # libcrux-p384 reach the graph only through hpke-rs-libcrux, the backend of the

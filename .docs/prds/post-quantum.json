@@ -509,7 +509,7 @@
       "gate": "gate-pq-groups",
       "priority": "P1",
       "severity": "major",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-transport/src/native/server.rs",
         "crates/scp-node/src/lib.rs",
