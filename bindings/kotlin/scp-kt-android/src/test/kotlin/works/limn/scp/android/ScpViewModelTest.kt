@@ -638,8 +638,19 @@ internal class TestNativeBindings : NativeBindings {
         payload: ByteArray,
         spendingUcanJwt: String?,
     ) { /* no-op */ }
-    override fun contextSubscribe(contextHandle: Long, callback: MessageCallback): Long = 0L
-    override fun contextUnsubscribe(subscriptionHandle: Long) { /* no-op */ }
+    /** Every subscription handle [contextSubscribe] returned, in order; each call mints a new one. */
+    val subscribedHandles: MutableList<Long> = Collections.synchronizedList(mutableListOf())
+
+    /** Every subscription handle [contextUnsubscribe] released, in order. */
+    val unsubscribedHandles: MutableList<Long> = Collections.synchronizedList(mutableListOf())
+    private val nextSubscriptionHandle = AtomicInteger(100)
+
+    override fun contextSubscribe(contextHandle: Long, callback: MessageCallback): Long =
+        nextSubscriptionHandle.incrementAndGet().toLong().also { subscribedHandles += it }
+
+    override fun contextUnsubscribe(subscriptionHandle: Long) {
+        unsubscribedHandles += subscriptionHandle
+    }
     override fun contextSetEconomicPolicy(contextHandle: Long, policyJson: String) { /* no-op */ }
     override fun contextGetEconomicPolicy(contextHandle: Long): String? = null
 
