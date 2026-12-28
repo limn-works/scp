@@ -109,8 +109,17 @@ fi
 export __CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS=nightly
 export CARGO_RESOLVER_FEATURE_UNIFICATION=workspace
 export CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG=line-tables-only
+
+# `-Zthreads` cuts the first lint of a crate, or of one whose dependencies changed, by about
+# a third; the wrapper script explains it. `SCP_CLIPPY_THREADS=1` turns it off. The `*`
+# profile override drops the optimization `Cargo.toml` gives dependencies: a lint runs no
+# dependency but the macros and build scripts, and compiling those optimized took 32 s of a
+# 132 s first lint.
+export SCP_OUTER_RUSTC_WRAPPER="${RUSTC_WRAPPER:-}"
+export RUSTC_WRAPPER="$PWD/scripts/hooks/clippy-rustc-wrapper.sh"
 echo "▸ Rust: clippy" >&2
-if ! cargo clippy -Z feature-unification "${CLIPPY_ARGS[@]}" --all-targets -- -D warnings >&2; then
+if ! cargo clippy -Z feature-unification --config 'profile.dev.package."*".opt-level=0' \
+    "${CLIPPY_ARGS[@]}" --all-targets -- -D warnings >&2; then
   echo "" >&2
   echo "  ✗ clippy failed; push blocked. To bypass (NOT recommended): git push --no-verify" >&2
   exit 1

@@ -1,0 +1,13 @@
+// Gradle init script `scripts/hooks/pre-commit` passes when a commit changes only `.kt`
+// files under `bindings/kotlin`: each detekt task keeps, of the files it would read, the ones
+// SCP_DETEKT_FILES names (absolute paths, one per line). detekt's rules here read one file at
+// a time, so a file the commit leaves alone cannot gain a finding. CI runs detekt on every file.
+def changed = (System.getenv('SCP_DETEKT_FILES') ?: '').readLines() as Set
+gradle.projectsEvaluated { g ->
+    g.allprojects { p ->
+        p.tasks.matching { it.name == 'detekt' }.configureEach { task ->
+            def all = task.source
+            task.setSource(all.filter { it.path in changed })
+        }
+    }
+}
