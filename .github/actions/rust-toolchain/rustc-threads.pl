@@ -62,8 +62,8 @@ sub compile {
 }
 
 my $directory = $ENV{CARGO_MANIFEST_DIR} // "";
-# Our dev profile turns debug info off, so cargo has rustc run `strip` on every program it
-# links. On a Mac that is a process of its own, and scp-transport's tests rebuilt about 3 s
+# CI turns debug info off, so cargo has rustc run `strip` on every program it links.
+# On a Mac that is a process of its own, and scp-transport's tests rebuilt about 3 s
 # faster without it. Neither cargo nor rustc hashes the flag.
 if (($ENV{RUNNER_OS} // "") eq "macOS") {
     for my $at (reverse 1 .. $#ARGV) {

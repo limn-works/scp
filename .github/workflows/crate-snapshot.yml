@@ -11,7 +11,8 @@ name: Crate snapshot
 # ./.github/actions/crate-snapshot restores one, and scripts/ci-crate-snapshot.py states
 # what it holds and why cargo still rebuilds everything a change reaches.
 #
-# The legs listed are the slowest of ci.yml. A leg absent here compiles every crate. Each
+# The legs listed are the slowest of ci.yml. A leg absent here compiles every crate,
+# unless input `leg` of its restore step names another leg's archive. Each
 # restore costs an API request per archive, and ci.yml's crate-snapshots job logs how many
 # this repository's workflows have left in the hour. The commands come from ci.yml itself,
 # so this file names only the legs.

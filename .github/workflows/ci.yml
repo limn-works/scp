@@ -2127,8 +2127,8 @@ jobs:
   # 3.81 on 4 cores), so a leg finishes sooner only when it compiles less.
   #
   # Each leg now selects a set of packages with `-p`, so it compiles only the
-  # graph those packages need, and still runs every test of each package it
-  # selects. scp-testing depends on no bridge crate, so the `testing` leg never
+  # graph those packages need, and the leg, or the pair of legs that share one
+  # command under `--partition`, still runs every test of each package it selects. scp-testing depends on no bridge crate, so the `testing` leg never
   # compiles scp-ffi, scp-ffi-napi or scp-ffi-uniffi, the largest test units.
   # scp-platform has the `platform` leg to itself because its passphrase-KDF tests
   # take 126 s of summed test time in a debug build.
