@@ -46,8 +46,9 @@ import zipfile
 
 ARTIFACT_POLL_SECONDS = float(os.environ.get("CI_AWAIT_POLL_SECONDS", "3"))
 # Once found, the producer is read less often than the artifact: its status only matters
-# when it fails.
-JOB_POLL_SECONDS = 5 * ARTIFACT_POLL_SECONDS
+# when it fails, and each of its steps changes the answer, which then counts against the
+# request limit.
+JOB_POLL_SECONDS = 10 * ARTIFACT_POLL_SECONDS
 # GitHub answered 502 to 80 or more jobs a page on the second attempt of a run with about
 # 130 jobs, and took 4 s for 30.
 JOBS_PER_PAGE = 30
