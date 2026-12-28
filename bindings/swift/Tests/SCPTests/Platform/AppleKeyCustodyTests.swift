@@ -306,10 +306,14 @@
 
         @Test("decapsulate refuses a signing key and an HPKE P-256 key with wrongKeyType")
         func decapsulateRefusesOtherKeyTypes() async throws {
+            // A well-formed enc, so the refusal is the key type's and not the enc check's.
+            let kem = try await custody.generateKeypair(keyType: "hpke-mlkem1024-p384")
+            let enc = try testingMlkem1024p384Encapsulate(hostPublic: await custody.publicKey(kem)).enc
+            try await custody.destroyKey(kem)
             for keyType in ["ed25519", "hpke-p256"] {
                 let handle = try await custody.generateKeypair(keyType: keyType)
                 await #expect {
-                    _ = try await custody.decapsulate(handle, enc: Data(count: 1665))
+                    _ = try await custody.decapsulate(handle, enc: enc)
                 } throws: { error in
                     if case PlatformError.wrongKeyType = error {
                         return true

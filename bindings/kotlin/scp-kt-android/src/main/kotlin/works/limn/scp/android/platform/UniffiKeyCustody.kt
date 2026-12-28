@@ -100,8 +100,12 @@ class UniffiKeyCustody(private val inner: AndroidKeyCustody) : uniffi.scp.KeyCus
     override suspend fun dhAgree(keyId: String, peerPublic: ByteArray): ByteArray =
         bridged { inner.dhAgree(inner.resolveKeyHandle(keyId), peerPublic) }
 
-    override suspend fun decapsulate(keyId: String, enc: ByteArray): ByteArray =
-        bridged { inner.decapsulate(inner.resolveKeyHandle(keyId), enc) }
+    // The enc is checked before the key id is resolved, so no key store is read for a
+    // malformed enc (spec §9.5).
+    override suspend fun decapsulate(keyId: String, enc: ByteArray): ByteArray = bridged {
+        requireWellFormedEnc(enc)
+        inner.decapsulate(inner.resolveKeyHandle(keyId), enc)
+    }
 
     override suspend fun derivePseudonym(keyId: String, contextId: ByteArray): ByteArray =
         bridged { inner.derivePseudonym(inner.resolveKeyHandle(keyId), contextId) }
