@@ -162,6 +162,7 @@ jobs:
           - { name: rust-test-macos-transport-backends, group: apple-transport-platform, os: macos-latest }
           - { name: rust-test-macos-transport-network, group: apple-transport-platform, os: macos-latest }
           - { name: rust-test-macos-platform, group: apple-transport-platform, os: macos-latest }
+          - { name: rust-test-macos-sqlite-pools, group: apple-transport-platform, os: macos-latest }
           - { name: xcframework, group: apple-uniffi-ci-bridge, os: ubuntu-latest }
           - { name: pyo3-module-macos, group: apple-parity-ci-bridge, os: ubuntu-latest }
           - { name: pyo3-module, group: workspace-ci-bridge, os: ubuntu-latest }

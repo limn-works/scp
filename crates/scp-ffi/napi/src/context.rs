@@ -10498,6 +10498,12 @@ mod tests {
             .core
             .persistence_arc_clone()
             .expect("a SQLCipher instance carries persistence");
+        // The new context has unsaved changes, which its actor writes on a timer.
+        // Write them now, so that no such write follows the delete.
+        let sup = Arc::clone(crate::runtime::supervisor(&bi).expect("supervisor"));
+        rt.block_on(sup.flush_all_contexts())
+            .expect("flush_all_contexts must succeed");
+        drop(sup);
         rt.block_on(persistence.delete_context(&ctx_id))
             .expect("delete_context must succeed");
         assert!(

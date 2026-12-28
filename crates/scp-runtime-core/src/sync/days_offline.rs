@@ -34,6 +34,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
 use sha2::{Digest, Sha256};
@@ -518,39 +519,40 @@ pub enum DaysOfflineError {
 /// Async interface for fetching snapshots and deltas from a sync provider.
 ///
 /// The sync provider may be a relay, a peer, or local storage. Implementations
-/// are responsible for transport, authentication, and retry logic. The trait
-/// Note: uses `async fn in trait` which is NOT object-safe (cannot use
-/// `dyn DeltaSyncEngine`). If dyn-dispatch is needed in the future, convert
-/// to `BoxFuture` return types per the `TransportAdapter` pattern.
+/// are responsible for transport, authentication, and retry logic. The methods
+/// return boxed futures because an impl of an `async fn` trait slows the build of
+/// this crate (see the crate documentation).
 ///
 /// See ADR-029 section 1 (Tier 2 strategy).
-#[allow(async_fn_in_trait)]
 pub trait DeltaSyncEngine: Send + Sync {
     /// Fetches the most recent snapshot for a context.
     ///
     /// Returns `None` if no snapshot is available (e.g., context was just
     /// created and no snapshot has been taken yet).
-    async fn fetch_snapshot(
-        &self,
-        context_id: &str,
-    ) -> Result<Option<ContextSnapshot>, DaysOfflineError>;
+    fn fetch_snapshot<'a>(
+        &'a self,
+        context_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ContextSnapshot>, DaysOfflineError>>;
 
     /// Fetches a delta between two snapshot sequences for a context.
     ///
     /// The provider computes the delta between `from_sequence` and the
     /// latest snapshot. Returns `None` if the provider cannot compute the
     /// delta (e.g., the `from_sequence` snapshot has been pruned).
-    async fn fetch_delta(
-        &self,
-        context_id: &str,
+    fn fetch_delta<'a>(
+        &'a self,
+        context_id: &'a str,
         from_sequence: u64,
-    ) -> Result<Option<SnapshotDelta>, DaysOfflineError>;
+    ) -> BoxFuture<'a, Result<Option<SnapshotDelta>, DaysOfflineError>>;
 
     /// Publishes a snapshot to the sync provider.
     ///
     /// Called after local snapshot creation so other members and devices can
     /// retrieve it for delta computation.
-    async fn publish_snapshot(&self, snapshot: &ContextSnapshot) -> Result<(), DaysOfflineError>;
+    fn publish_snapshot<'a>(
+        &'a self,
+        snapshot: &'a ContextSnapshot,
+    ) -> BoxFuture<'a, Result<(), DaysOfflineError>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -909,26 +911,27 @@ pub fn equivocation_alert_from_divergence(
 /// Implementations bridge to the relay's `query` and `send` operations. The trait
 /// deals in raw bytes — serialization is handled by the engine.
 ///
-/// Note: uses `async fn in trait` which is NOT object-safe. This matches the
-/// pattern of [`DeltaSyncEngine`] and [`scp_runtime_types::sync::weeks_offline::ReJoinExecutor`].
+/// The methods return boxed `Send` futures, which [`DeltaSyncEngine`]'s futures await.
 ///
 /// See ADR-029 section 1 (Tier 2 strategy).
-#[allow(async_fn_in_trait)]
 pub trait SnapshotTransport: Send + Sync {
     /// Queries the relay for the latest snapshot bytes for a context.
     ///
     /// The snapshot is stored at a well-known routing key derived from the
     /// context ID. Returns `None` if no snapshot exists on the relay.
-    async fn query_snapshot(&self, context_id: &str) -> Result<Option<Vec<u8>>, DaysOfflineError>;
+    fn query_snapshot<'a>(
+        &'a self,
+        context_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, DaysOfflineError>>;
 
     /// Publishes snapshot bytes to the relay for a context.
     ///
     /// Overwrites any existing snapshot at the well-known routing key.
-    async fn publish_snapshot_bytes(
-        &self,
-        context_id: &str,
-        data: &[u8],
-    ) -> Result<(), DaysOfflineError>;
+    fn publish_snapshot_bytes<'a>(
+        &'a self,
+        context_id: &'a str,
+        data: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), DaysOfflineError>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -982,66 +985,76 @@ impl<T: SnapshotTransport> RelayBackedDeltaSyncEngine<T> {
 }
 
 impl<T: SnapshotTransport> DeltaSyncEngine for RelayBackedDeltaSyncEngine<T> {
-    async fn fetch_snapshot(
-        &self,
-        context_id: &str,
-    ) -> Result<Option<ContextSnapshot>, DaysOfflineError> {
-        let Some(data) = self.transport.query_snapshot(context_id).await? else {
-            return Ok(None);
-        };
+    fn fetch_snapshot<'a>(
+        &'a self,
+        context_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ContextSnapshot>, DaysOfflineError>> {
+        Box::pin(async move {
+            let Some(data) = self.transport.query_snapshot(context_id).await? else {
+                return Ok(None);
+            };
 
-        let snapshot: ContextSnapshot =
-            rmp_serde::from_slice(&data).map_err(|e| DaysOfflineError::SnapshotCodecFailed {
-                context_id: context_id.to_owned(),
-                reason: e.to_string(),
+            let snapshot: ContextSnapshot = rmp_serde::from_slice(&data).map_err(|e| {
+                DaysOfflineError::SnapshotCodecFailed {
+                    context_id: context_id.to_owned(),
+                    reason: e.to_string(),
+                }
             })?;
 
-        // Verify context ID matches.
-        if snapshot.context_id != context_id {
-            return Err(DaysOfflineError::ContextMismatch {
-                expected: context_id.to_owned(),
-                actual: snapshot.context_id,
-            });
-        }
+            // Verify context ID matches.
+            if snapshot.context_id != context_id {
+                return Err(DaysOfflineError::ContextMismatch {
+                    expected: context_id.to_owned(),
+                    actual: snapshot.context_id,
+                });
+            }
 
-        Ok(Some(snapshot))
+            Ok(Some(snapshot))
+        })
     }
 
-    async fn fetch_delta(
-        &self,
-        context_id: &str,
+    fn fetch_delta<'a>(
+        &'a self,
+        context_id: &'a str,
         from_sequence: u64,
-    ) -> Result<Option<SnapshotDelta>, DaysOfflineError> {
-        // Fetch the current snapshot from the relay.
-        let Some(current) = self.fetch_snapshot(context_id).await? else {
-            return Ok(None);
-        };
-
-        // Use the local checkpoint if available.
-        let local = match &self.local_checkpoint {
-            Some(cp) if cp.context_id == context_id && cp.sequence == from_sequence => cp,
-            _ => {
-                // Cannot compute delta without a matching local checkpoint.
+    ) -> BoxFuture<'a, Result<Option<SnapshotDelta>, DaysOfflineError>> {
+        Box::pin(async move {
+            // Fetch the current snapshot from the relay.
+            let Some(current) = self.fetch_snapshot(context_id).await? else {
                 return Ok(None);
-            }
-        };
+            };
 
-        // Compute the delta locally.
-        let delta = compute_delta(local, &current)?;
-        Ok(Some(delta))
+            // Use the local checkpoint if available.
+            let local = match &self.local_checkpoint {
+                Some(cp) if cp.context_id == context_id && cp.sequence == from_sequence => cp,
+                _ => {
+                    // Cannot compute delta without a matching local checkpoint.
+                    return Ok(None);
+                }
+            };
+
+            // Compute the delta locally.
+            let delta = compute_delta(local, &current)?;
+            Ok(Some(delta))
+        })
     }
 
-    async fn publish_snapshot(&self, snapshot: &ContextSnapshot) -> Result<(), DaysOfflineError> {
-        let data = rmp_serde::to_vec_named(snapshot).map_err(|e| {
-            DaysOfflineError::SnapshotCodecFailed {
-                context_id: snapshot.context_id.clone(),
-                reason: format!("serialization failed: {e}"),
-            }
-        })?;
+    fn publish_snapshot<'a>(
+        &'a self,
+        snapshot: &'a ContextSnapshot,
+    ) -> BoxFuture<'a, Result<(), DaysOfflineError>> {
+        Box::pin(async move {
+            let data = rmp_serde::to_vec_named(snapshot).map_err(|e| {
+                DaysOfflineError::SnapshotCodecFailed {
+                    context_id: snapshot.context_id.clone(),
+                    reason: format!("serialization failed: {e}"),
+                }
+            })?;
 
-        self.transport
-            .publish_snapshot_bytes(&snapshot.context_id, &data)
-            .await
+            self.transport
+                .publish_snapshot_bytes(&snapshot.context_id, &data)
+                .await
+        })
     }
 }
 

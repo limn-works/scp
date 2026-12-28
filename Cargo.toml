@@ -469,6 +469,13 @@ opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 
+# The allocator that wipes every freed block (spec §9) runs in each bridge, node and
+# relay test binary. Unoptimized it took a quarter of the instructions of a test that
+# creates and restores two contexts, and the UniFFI exit tests, which start 400
+# processes, took 6.4 s against 5.2 s (4-core Linux). The crate is about 100 lines.
+[profile.dev.package.scp-alloc]
+opt-level = 3
+
 # ── Release profile ─────────────────────────────────────────────────────────
 # `debug-assertions = false` is the cargo release default; this line changes no
 # behavior and keeps the setting explicit. The shipped browser wasm is a
@@ -484,7 +491,8 @@ debug-assertions = false
 # builds of the bridges (`bindings/typescript/AGENTS.md`, `.docs/standards/python.md`),
 # so a local run tests the artifact CI tests.
 # Opt-levels for those test bridges:
-#   - every SCP workspace member: 0;
+#   - every SCP workspace member: 0, except scp-alloc, whose wiping allocator every
+#     bridge calls on each free: 3;
 #   - every dependency, the cryptography and SQLCipher among them: 3.
 # A CI run restores compiled dependencies from its cache and recompiles the members, so
 # the members' code generation is what each bridge job waits for. With the members at 1,
@@ -514,6 +522,9 @@ opt-level = 0
 incremental = true
 
 [profile.ci-bridge.package."*"]
+opt-level = 3
+
+[profile.ci-bridge.package.scp-alloc]
 opt-level = 3
 
 # ── openmls pin ─────────────────────────────────────────────────────────────

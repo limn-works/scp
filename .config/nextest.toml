@@ -16,10 +16,11 @@ path = "junit.xml"
 
 [test-groups]
 # The exit tests of scp-sqlite-pools each run up to eight child processes of
-# their test binary at once, and several children wait out the fence's grace
-# or limit. One test of the group runs at a time, so their children do not
-# share the runner's cores with each other's (spec §17.6, Connections at
-# Process Exit).
+# their test binary at once, and several children wait out the fence's grace.
+# One test of the group runs at a time, so their children do not share the
+# runner's cores with each other's (spec §17.6, Connections at Process Exit).
+# The test whose child waits out the fence's 10 s limit stays outside the group:
+# it sleeps for that time, and in the group it held the other tests up.
 sqlite-exit = { max-threads = 1 }
 
 # `priority` starts the group before every other test of its run. Nextest
@@ -27,7 +28,7 @@ sqlite-exit = { max-threads = 1 }
 # the end, where its tests, one at a time, kept the rest of the runner idle for
 # about 25 s.
 [[profile.default.overrides]]
-filter = 'package(scp-sqlite-pools) & (binary(exit_fence) | binary(exit_on_main_thread) | binary(exit_windows))'
+filter = 'package(scp-sqlite-pools) & (binary(exit_fence) | binary(exit_on_main_thread) | binary(exit_windows)) - test(=exit_with_a_guard_held_past_the_limit_ends_with_70)'
 test-group = 'sqlite-exit'
 priority = 100
 
@@ -50,5 +51,10 @@ filter = '''
 | (package(scp-platform) & test(=headless_backup::encrypted::tests::encrypted_refuses_a_flipped_byte))
 | (package(scp-client) & test(=receive_buffer_evicts_oldest_at_capacity_without_corrupting_state))
 | (package(scp-testing) & test(=void_cause_is_the_one_reader))
+| (package(scp-testing) & test(=key_state_params::key_state_params))
+| (package(scp-testing) & test(=no_shipped_source_builds_an_event_log_without_a_store))
+| (package(scp-crypto) & test(=composite::tests::sizes_hold_over_1000_signatures))
+| (package(scp-sqlite-pools) & test(=exit_with_a_guard_held_past_the_limit_ends_with_70))
+| (package(/^scp-ffi/) & test(/::exit_without_shutdown::/))
 '''
 priority = 50

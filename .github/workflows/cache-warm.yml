@@ -125,7 +125,7 @@ jobs:
           cargo test --no-run -p scp-ffi-uniffi --features server
           cargo nextest run --no-run -p scp-ffi-uniffi --features server --lib
           ./scripts/uniffi-bindgen.sh --version > /dev/null 2>&1 &
-          cargo build -p scp-ffi-uniffi --features testing
+          cargo rustc -p scp-ffi-uniffi --lib --crate-type cdylib --features testing
           ./scripts/generate-uniffi-kotlin.sh --skip-build --features=testing
       # rust-doctest: `-- --list` compiles every doctest and runs none.
       - name: Compile rust-doctest's doc tests
@@ -477,7 +477,7 @@ jobs:
       # uniffi-cdylib-android.
       - name: Build the UniFFI cdylib for the emulator
         if: steps.cache.outputs.cache-hit != 'true'
-        run: cargo build -p scp-ffi-uniffi --features testing,scp-platform/vendored-openssl --target x86_64-linux-android
+        run: cargo rustc -p scp-ffi-uniffi --lib --crate-type cdylib --features testing,scp-platform/vendored-openssl --target x86_64-linux-android
       # uniffi-cdylib-android's bindings step, word for word: it builds the tool
       # into tools/uniffi-bindgen/target, and generating from the library just built is
       # the only way to run that build through the script the reader runs.
@@ -524,7 +524,7 @@ jobs:
       - uses: ./.github/actions/cargo-fetch
       - name: Build the UniFFI cdylib and generate its Kotlin bindings
         run: |
-          cargo build -p scp-ffi-uniffi --features testing
+          cargo rustc -p scp-ffi-uniffi --lib --crate-type cdylib --features testing
           ./scripts/generate-uniffi-kotlin.sh --skip-build --features=testing
       - uses: ./.github/actions/toolcache-setup
         with:

@@ -86,6 +86,8 @@ class CompileOnly(unittest.TestCase):
             "cargo test -p a --doc": ["cargo", "test", "-p", "a", "--doc", "--", "--list"],
             "cargo clippy -p a -- -D warnings": ["cargo", "clippy", "-p", "a", "--", "-D", "warnings"],
             "cargo build -p a": ["cargo", "build", "-p", "a"],
+            "cargo rustc -p a --lib --crate-type cdylib": ["cargo", "rustc", "-p", "a", "--lib", "--crate-type", "cdylib"],
+            "bash scripts/macos-python-module.sh compile": ["bash", "scripts/macos-python-module.sh", "compile"],
             "cargo doc --workspace --no-deps": ["cargo", "doc", "--workspace", "--no-deps"],
             "cargo metadata": None,
             "maturin build --release": ["maturin", "build", "--release"],
