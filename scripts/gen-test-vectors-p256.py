@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import functools
 import hashlib
 import hmac
 import json
@@ -114,6 +115,7 @@ def _jac_to_affine(pt: tuple[int, int, int]) -> Point:
     return ((x * zinv2) % P, (y * zinv2 * zinv) % P)
 
 
+@functools.lru_cache(maxsize=None)
 def scalar_mult_jacobian(k: int, point: Point) -> Point:
     """Scalar multiplication in Jacobian coordinates (implementation A)."""
     if point is None or k % N == 0:
@@ -135,6 +137,8 @@ def scalar_mult_jacobian(k: int, point: Point) -> Point:
 # ---------------------------------------------------------------------------
 
 
+# Most multiplications start from G and so repeat its doublings.
+@functools.lru_cache(maxsize=None)
 def _affine_add(p1: Point, p2: Point) -> Point:
     if p1 is None:
         return p2
@@ -2744,13 +2748,28 @@ def aes128_encrypt_block(round_keys: list[list[int]], block: bytes) -> bytes:
     return (int.from_bytes(last, "big") ^ keys[-1]).to_bytes(16, "big")
 
 
-def _gf128_mul(x: int, y: int) -> int:
+def _gf128_table(h: int) -> list[list[int]]:
+    """h times every value of each byte of a block, for _gf128_mul."""
     r = 0xE1 << 120
+    shifted = []
+    for _ in range(128):
+        shifted.append(h)
+        h = (h >> 1) ^ r if h & 1 else h >> 1
+    table = []
+    for byte in range(16):
+        products = [0]
+        # The top bit of a byte is its lowest power of x, so it comes last.
+        for bit in reversed(shifted[8 * byte : 8 * byte + 8]):
+            products += [product ^ bit for product in products]
+        table.append(products)
+    return table
+
+
+def _gf128_mul(table: list[list[int]], y: int) -> int:
+    """y times the h of _gf128_table(h)."""
     z = 0
-    for i in range(127, -1, -1):
-        if (y >> i) & 1:
-            z ^= x
-        x = (x >> 1) ^ r if x & 1 else x >> 1
+    for products, byte in zip(table, y.to_bytes(16, "big")):
+        z ^= products[byte]
     return z
 
 
@@ -2761,7 +2780,7 @@ def _aes_gcm_core(
     the counter-mode output and the tag over the ciphertext."""
     assert len(nonce) == 12
     rk = _aes128_expand(key) if len(key) == 16 else _aes256_expand(key)
-    h = int.from_bytes(aes128_encrypt_block(rk, bytes(16)), "big")
+    h = _gf128_table(int.from_bytes(aes128_encrypt_block(rk, bytes(16)), "big"))
     j0 = nonce + b"\x00\x00\x00\x01"
     out = bytearray()
     for i in range(0, len(data), 16):
@@ -2777,11 +2796,11 @@ def _aes_gcm_core(
         + bytes(-len(ciphertext) % 16)
     )
     for i in range(0, len(padded), 16):
-        ghash = _gf128_mul(ghash ^ int.from_bytes(padded[i : i + 16], "big"), h)
+        ghash = _gf128_mul(h, ghash ^ int.from_bytes(padded[i : i + 16], "big"))
     lengths = (8 * len(aad)).to_bytes(8, "big") + (8 * len(ciphertext)).to_bytes(
         8, "big"
     )
-    ghash = _gf128_mul(ghash ^ int.from_bytes(lengths, "big"), h)
+    ghash = _gf128_mul(h, ghash ^ int.from_bytes(lengths, "big"))
     tag = bytes(
         a ^ b for a, b in zip(aes128_encrypt_block(rk, j0), ghash.to_bytes(16, "big"))
     )
@@ -7474,6 +7493,7 @@ def mldsa87_public_key(xi):
 # ---------------------------------------------------------------- SLH-DSA-SHA2-192s (FIPS 205)
 SLH_N, SLH_H, SLH_D, SLH_HP, SLH_A, SLH_K, SLH_LGW, SLH_M = 24, 63, 7, 9, 14, 17, 4, 39
 SLH_W = 16
+SLH_LINKS = [link.to_bytes(4, "big") for link in range(SLH_W)]
 SLH_LEN1 = 2 * SLH_N
 SLH_LEN2 = 3
 SLH_LEN = SLH_LEN1 + SLH_LEN2
@@ -7565,9 +7585,17 @@ def base_2b(x, b, out_len):
 
 
 def slh_chain(x, i, s, pk_seed, adrs):
+    # slh_f written out: the chains call it four million times. Every link hashes the same
+    # first block, and the compressed address differs only in its last four bytes, the link.
+    if s == 0:
+        return x
+    adrs.hash(i + s - 1)
+    first_block = hashlib.sha256(pk_seed + bytes(64 - SLH_N))
+    address = adrs.compressed()[:-4]
     for j in range(i, i + s):
-        adrs.hash(j)
-        x = slh_f(pk_seed, adrs, x)
+        link = first_block.copy()
+        link.update(address + SLH_LINKS[j] + x)
+        x = link.digest()[:SLH_N]
     return x
 
 

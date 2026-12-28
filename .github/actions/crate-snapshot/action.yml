@@ -35,8 +35,9 @@ runs:
       env:
         GH_TOKEN: ${{ github.token }}
         SNAPSHOT_LEG: ${{ inputs.leg || join(matrix.*, '-') }}
-        # This leg's part of the map alone: Windows lets no variable hold all of it.
-        SNAPSHOT_ARCHIVES: ${{ toJSON(fromJSON(inputs.artifacts || '{}').legs[format('{0}{1}{2}', github.job, (inputs.leg || join(matrix.*, '-')) && '-', inputs.leg || join(matrix.*, '-'))]) }}
+        # This leg's part of the map alone, because Windows lets no variable hold all of it.
+        # Job crate-snapshots printed `null` when the change was to prose and it looked up nothing.
+        SNAPSHOT_ARCHIVES: ${{ inputs.artifacts == 'null' && 'look up' || toJSON(fromJSON(inputs.artifacts || '{}').legs[format('{0}{1}{2}', github.job, (inputs.leg || join(matrix.*, '-')) && '-', inputs.leg || join(matrix.*, '-'))]) }}
         SNAPSHOT_TOOLCHAINS: ${{ toJSON(fromJSON(inputs.artifacts || '{}').toolchains) }}
         SNAPSHOT_BACKGROUND: ${{ inputs.background }}
         SNAPSHOT_TOOLCHAIN: ${{ inputs.toolchain-file }}

@@ -1,9 +1,9 @@
 //! The adder's `KeyPackage`-attestation verifier over the supervisor's
 //! [`KeyResolver`]: §9.7.1 verifier checks 1 and 3–13 for an **Add**.
 //!
-//! [`verify_add_attestation`] first requires both the attestation and the leaf
-//! credential to name `#active` (check 1's role rule), then resolves the
-//! signer DID's current `#active` key through the supervisor's
+//! [`verify_add_attestation`] resolves the signer DID's current `#active` key
+//! (check 1's role rule holds by construction: `#active` is the only role a
+//! record can name) through the supervisor's
 //! [`KeyResolver`] (`document_vm_key_resolver` in production, which reads the
 //! DID document's verification method), and hands that key to the pure,
 //! wasm-safe core [`verify_attestation`] for checks 3–13. The role it resolves
@@ -33,8 +33,7 @@ use ed25519_dalek::VerifyingKey;
 use scp_clock::Clock;
 use scp_did::{DID, SigningKeyId};
 use scp_mls::keypackage_attestation::{
-    AttestationVerificationContext, AttestationVerifyError, KeyPackageLeafFacts,
-    require_active_signer, verify_attestation,
+    AttestationVerificationContext, AttestationVerifyError, KeyPackageLeafFacts, verify_attestation,
 };
 use scp_mls::{AttestationTrigger, KeyPackageAttestation};
 use scp_protocol::context::governance::KeyResolver;
@@ -94,9 +93,6 @@ pub async fn resolve_active_key(
 ///
 /// # Errors
 ///
-/// - [`AttestationRuntimeVerifyError::Verify`] with
-///   [`AttestationVerifyError::SignerNotActive`] when either record names a
-///   role other than `#active`; the resolver is not called.
 /// - [`AttestationRuntimeVerifyError::ResolutionNotFound`] when the key does
 ///   not resolve, and [`AttestationRuntimeVerifyError::ResolverTaskFailed`]
 ///   when the resolver task fails.
@@ -109,7 +105,6 @@ pub async fn verify_add_attestation(
     wrapping_key: &[u8; 65],
     attestation: &KeyPackageAttestation,
 ) -> Result<(), AttestationRuntimeVerifyError> {
-    require_active_signer(attestation.signing_key_id, leaf.credential.signing_key_id)?;
     let resolved = resolve_active_key(key_resolver, DID(leaf.credential.did.clone()))
         .await
         .map_err(|e| AttestationRuntimeVerifyError::ResolverTaskFailed(e.to_string()))?
@@ -160,11 +155,10 @@ mod tests {
         }
     }
 
-    /// A resolver that answers `active` at `#active` and `agent` at `#agent`
-    /// for every DID, and sends each call to the returned receiver.
+    /// A resolver that answers `active` at `#active` for every DID, and sends
+    /// each call to the returned receiver.
     fn recording_resolver(
         active: Option<VerifyingKey>,
-        agent: Option<VerifyingKey>,
     ) -> (KeyResolver, mpsc::Receiver<(String, SigningKeyId)>) {
         let (seen, calls) = mpsc::channel();
         let resolver: KeyResolver = Arc::new(move |did: &DID, kid: SigningKeyId| {
@@ -172,7 +166,6 @@ mod tests {
             let _ = seen.send((did.0.clone(), kid));
             match kid {
                 SigningKeyId::Active => active,
-                SigningKeyId::Agent => agent,
             }
         });
         (resolver, calls)
@@ -268,7 +261,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_success_fresh_current_key_ok() {
         let fx = add_fixture(TEST_DID);
-        let (resolver, calls) = recording_resolver(Some(fx.signer), None);
+        let (resolver, calls) = recording_resolver(Some(fx.signer));
 
         assert_eq!(verify(&fx, resolver).await, Ok(()));
         assert_eq!(
@@ -278,65 +271,13 @@ mod tests {
         );
     }
 
-    // -- Check 1's role rule: an #agent record is refused before any
-    //    resolution, whichever of the two records names it.
-
-    #[tokio::test]
-    async fn an_agent_role_is_refused_before_the_resolver_runs() {
-        let agent = SigningKey::from_bytes(&rand::random());
-        for (credential_role, attestation_role) in [
-            (SigningKeyId::Agent, SigningKeyId::Agent),
-            (SigningKeyId::Active, SigningKeyId::Agent),
-            (SigningKeyId::Agent, SigningKeyId::Active),
-        ] {
-            let fx = fixture_with(TEST_DID, credential_role, attestation_role, &agent);
-            // The resolver would vouch for the agent key at #agent.
-            let (resolver, calls) = recording_resolver(None, Some(agent.verifying_key()));
-
-            assert_eq!(
-                verify(&fx, resolver).await,
-                Err(AttestationRuntimeVerifyError::Verify(
-                    AttestationVerifyError::SignerNotActive
-                )),
-                "credential {credential_role:?}, attestation {attestation_role:?}"
-            );
-            assert!(
-                recorded(&calls).is_empty(),
-                "no key is resolved for a refused role"
-            );
-        }
-    }
-
-    // -- The #agent key signing an attestation that names #active fails:
-    //    the verifier resolves #active itself, and the agent key is not it.
-
-    #[tokio::test]
-    async fn the_agent_key_cannot_attest_as_active() {
-        let active = SigningKey::from_bytes(&rand::random());
-        let agent = SigningKey::from_bytes(&rand::random());
-        let fx = fixture_with(TEST_DID, SigningKeyId::Active, SigningKeyId::Active, &agent);
-        let (resolver, calls) =
-            recording_resolver(Some(active.verifying_key()), Some(agent.verifying_key()));
-
-        assert_eq!(
-            verify(&fx, resolver).await,
-            Err(AttestationRuntimeVerifyError::Verify(
-                AttestationVerifyError::SignatureInvalid
-            ))
-        );
-        assert_eq!(
-            recorded(&calls),
-            vec![(TEST_DID.to_owned(), SigningKeyId::Active)]
-        );
-    }
-
     // -- Rotation is revocation: the RESOLVED key drives check 3.
 
     #[tokio::test]
     async fn resolved_rotated_key_drives_check3_signature_invalid() {
         let fx = add_fixture(TEST_DID);
         let rotated = SigningKey::from_bytes(&rand::random()).verifying_key();
-        let (resolver, _calls) = recording_resolver(Some(rotated), None);
+        let (resolver, _calls) = recording_resolver(Some(rotated));
 
         assert_eq!(
             verify(&fx, resolver).await,
@@ -352,7 +293,7 @@ mod tests {
     #[tokio::test]
     async fn add_resolution_not_found_is_fail_closed_reject() {
         let fx = add_fixture(TEST_DID);
-        let (resolver, calls) = recording_resolver(None, Some(fx.signer));
+        let (resolver, calls) = recording_resolver(None);
 
         assert_eq!(
             verify(&fx, resolver).await,
@@ -372,7 +313,7 @@ mod tests {
             "did:web:example.com",
         ] {
             let fx = add_fixture(did);
-            let (resolver, calls) = recording_resolver(None, None);
+            let (resolver, calls) = recording_resolver(None);
 
             assert_eq!(
                 verify(&fx, resolver).await,

@@ -100,11 +100,10 @@ scp_runtime_types::pub_under_testing! {
             message_type,
             payload: &wrapped_bytes,
             provenance,
-            // ADR-039: stamp the verification method this message is signed under
-            // (`#active` or `#agent`) so the recipient resolves the matching public
-            // key from the sender's DID document. The stamped persona and the
-            // signing key both come from the single `MessageSigner` below, so they
-            // cannot disagree — no longer hardcoded to `#active`.
+            // Stamp the verification method this message is signed under
+            // (`#active`) so the recipient resolves the matching public key from
+            // the sender's DID document. The stamp and the signing key both come
+            // from the single `MessageSigner` below, so they cannot disagree.
             signing_key_id: signer.signing_key_id(),
         };
 

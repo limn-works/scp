@@ -139,7 +139,7 @@ pub const IDENT_1020: &str = "SCP-IDENT-1020";
 /// Invalid compromise tier.
 ///
 /// `identity_execute_recovery` was called with a tier string that is not one of
-/// `agent`, `active_signing`, or `identity_key`. A caller-input error, kept
+/// `active_signing` or `identity_key`. A caller-input error, kept
 /// distinct from `IDENT_1020` (a valid tier for a DID this instance does not
 /// own) so callers can tell "wrong instance" from "bad tier".
 pub const IDENT_1021: &str = "SCP-IDENT-1021";
@@ -150,8 +150,6 @@ pub const IDENT_1021: &str = "SCP-IDENT-1021";
 /// typed error rather than fabricating a success. Recovery never silently
 /// succeeds.
 pub const IDENT_1022: &str = "SCP-IDENT-1022";
-/// Identity agent key validation.
-pub const IDENT_1023: &str = "SCP-IDENT-1023";
 /// Custody-migration rejection.
 ///
 /// `identity_execute_custody_migration` was rejected because either the DID is
@@ -397,8 +395,7 @@ pub const IDENT_1100: &str = "SCP-IDENT-1100";
 /// An identity-creating SDK entry received no custody argument (FAIL CLOSED).
 ///
 /// Raised by the Python and TypeScript SDK wrappers, never by a bridge, before
-/// any bridge call: `identity_create` / `identityCreate`,
-/// `identity_create_with_agent_key` / `identityCreateWithAgentKey`, and
+/// any bridge call: `identity_create` / `identityCreate` and
 /// `identity_create_with_custody` / `identityCreateWithCustody` raise it when an
 /// untyped caller passes nothing, `None`, `null`, or `undefined` where the
 /// custody belongs. Which key store holds an identity's private key decides who

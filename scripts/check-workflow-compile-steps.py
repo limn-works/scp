@@ -2132,6 +2132,7 @@ def check_group_coverage(workflows_dir: Path, repo_root: Path) -> list[str]:
 # Actions that set up a tool, fetch sources, restore or save a cache, upload a build output,
 # select jobs, or build an image.
 PUSH_ACTIONS = (
+    "./.github/actions/docs-checks-setup",
     "actions/checkout@",
     "actions/cache@",
     "actions/cache/restore@",
@@ -2214,6 +2215,7 @@ PUSH_SCRIPTS = {
     "scripts/ci-crate-snapshot.py": "looks up, restores or saves compiled crates, asserting nothing",
     "scripts/ci-date-by-content.py": "sets source files' modification times, asserting nothing",
     "scripts/compile-examples.sh": "compiles every example target, asserting nothing",
+    "scripts/gen-test-vectors-p256.py": "prints the test vectors the step then caches",
     "scripts/generate-uniffi-kotlin.sh": "builds the UniFFI library and generates Kotlin",
     "scripts/uniffi-bindgen.sh": "builds tools/uniffi-bindgen and generates Kotlin with it",
     "bindings/swift/build-xcframework.sh": "builds the XCFramework and its Swift bindings",

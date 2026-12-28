@@ -97,14 +97,13 @@ class Identity:
 
     Pure handle wrapper: stores the opaque ``PyIdentity`` raw handle
     produced by the bridge and exposes the safe metadata fields
-    (``did``, ``custody_type``, ``agent_public_key_multibase``).
+    (``did``, ``custody_type``).
 
     Construct via :meth:`scp_sdk.SCP.identity_create`,
-    :meth:`~scp_sdk.SCP.identity_load`,
-    :meth:`~scp_sdk.SCP.identity_create_with_agent_key`, and friends —
+    :meth:`~scp_sdk.SCP.identity_load`, and friends —
     those methods return ``Identity`` instances already wrapped.
 
-    All mutating/effectful operations (``rotate_key``, ``add_agent_key``,
+    All mutating/effectful operations (``rotate_key``,
     ``attest_device``, ``execute_recovery``, attestation lifecycle, etc.)
     live as methods on :class:`scp_sdk.SCP`, which take the ``Identity``
     object itself.
@@ -169,17 +168,6 @@ class Identity:
             return CustodyType(raw)
         except ValueError:
             return raw
-
-    @property
-    def agent_public_key_multibase(self) -> str | None:
-        """The multibase-encoded ``#agent`` verification method key.
-
-        Returns ``None`` when this identity does not have an agent key
-        (see :meth:`scp_sdk.SCP.identity_add_agent_key`). Present only
-        when the underlying bridge handle exposes the accessor — older
-        builds may return ``None`` for either reason.
-        """
-        return getattr(self._raw_handle, "agent_public_key_multibase", None)
 
     # -- Dunder methods ------------------------------------------------------
 

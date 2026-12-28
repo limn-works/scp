@@ -6,7 +6,7 @@ home for identity value types.
 This crate owns:
 
 - `DID` — the newtype over a `did:dht:...` string, with `Deref`/`Borrow`/serde.
-- `SigningKeyId` — the `#active` / `#agent` verification-method selector.
+- `SigningKeyId` — the `#active` verification-method fragment.
 - `extract_public_key_from_did` — Ed25519 public-key extraction from a DID.
 - `DidDocument`, `VerificationMethod`, `Service`, and the rotation/migration
   proofs (`DidRotationEvent`, `MigrationProof`, `PreRotationProof`) — the W3C

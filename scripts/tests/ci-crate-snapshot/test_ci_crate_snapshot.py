@@ -308,9 +308,35 @@ class Transfer(unittest.TestCase):
 
 
 class Locate(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = pathlib.Path(scratch.name)
+        subprocess.run(["git", "init", "-q", self.root], check=True)
+        self.commit("crates/a/src/lib.rs")
+        self.commit("crates/a/src/lib.rs", ".docs/specs/a.md")
+
+    def commit(self, *paths: str) -> None:
+        for path in paths:
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            with (self.root / path).open("a") as out:
+                out.write("line\n")
+        git = ["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@example.com"]
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "c"], check=True)
+
+    def test_a_change_to_prose_alone_leaves_the_lookup_to_the_job_that_needs_it(self):
+        self.commit(".docs/specs/a.md", "AGENTS.md")
+        server = GitHub(None)
+        answer = run_script(server, self.root, "locate")
+        self.assertEqual((json.loads(answer.stdout), server.requests), (None, []))
+        restored = run_script(server, self.root, "restore", "--name", "absent", "--archives", "look up")
+        self.assertIn("no archive named absent exists", restored.stdout)
+        self.assertTrue([path for path in server.requests if "event=merge_group" in path])
+
     def test_it_maps_each_leg_to_its_newest_live_archive(self):
         server = GitHub(None)
-        answer = run_script(server, ROOT, "locate")
+        answer = run_script(server, self.root, "locate")
         self.assertEqual(ids(answer), {"test-app": 5, "slow": 9})
         # Run 3 uploaded every leg, so run 2 beside it gives nothing and no later batch is read.
         self.assertIn("/repos/o/r/actions/runs/2/artifacts?per_page=100", server.requests)
@@ -320,7 +346,7 @@ class Locate(unittest.TestCase):
     def test_a_run_of_a_commit_outside_main_is_refused(self):
         server = GitHub(None)
         server.on_main = ["other"]
-        answer = run_script(server, ROOT, "locate")
+        answer = run_script(server, self.root, "locate")
         self.assertEqual(json.loads(answer.stdout), EMPTY_MAP)
         self.assertFalse([path for path in server.requests if re.search("/runs/.*/artifacts", path)])
 
@@ -328,34 +354,34 @@ class Locate(unittest.TestCase):
         server = GitHub(None)
         server.shutdown()
         server.server_close()
-        answer = run_script(server, ROOT, "locate")
+        answer = run_script(server, self.root, "locate")
         self.assertEqual((answer.returncode, json.loads(answer.stdout)), (0, EMPTY_MAP))
         self.assertIn("::warning::", answer.stderr)
 
     def test_a_run_that_cannot_be_read_costs_only_its_own_legs(self):
         server = GitHub(None)
         server.unreadable = "/repos/o/r/actions/runs/3/artifacts?"
-        answer = run_script(server, ROOT, "locate")
+        answer = run_script(server, self.root, "locate")
         self.assertEqual(ids(answer), {"test-app": 5, "retired": 2})
 
     def test_a_request_that_fails_once_costs_nothing(self):
         server = GitHub(None)
         server.unreadable, server.failures = "/repos/o/r/commits?", 1
-        answer = run_script(server, ROOT, "locate")
+        answer = run_script(server, self.root, "locate")
         self.assertEqual(ids(answer), {"test-app": 5, "slow": 9})
 
     def test_a_pull_request_and_its_queue_run_find_its_own_runs_archives(self):
         for ref in ("refs/pull/12/merge", "refs/heads/gh-readonly-queue/main/pr-12-0123abcd"):
             with self.subTest(ref=ref):
                 server = GitHub(None)
-                answer = run_script(server, ROOT, "locate", ref=ref)
+                answer = run_script(server, self.root, "locate", ref=ref)
                 self.assertEqual(ids(answer, "pull request"), {"test-app": 221, "slow": 212, "mac": 241})
                 self.assertFalse([path for path in server.requests if "/runs/23/" in path])
 
     def test_each_archive_of_main_comes_with_its_storage_url(self):
         server = GitHub(None)
         server.newest = "crate-snapshot-toolchain-1.2.3-Linux-X64"
-        answer = json.loads(run_script(server, ROOT, "locate", ref="refs/pull/12/merge").stdout)
+        answer = json.loads(run_script(server, self.root, "locate", ref="refs/pull/12/merge").stdout)
         located = {"id": 5, "digest": "sha256:0", "link": f"{server.url}/storage/5"}
         self.assertEqual(answer["toolchains"], {"toolchain-1.2.3-Linux-X64": located})
         self.assertEqual(answer["legs"]["test-app"]["main"]["link"], f"{server.url}/storage/8")
@@ -377,7 +403,7 @@ class Locate(unittest.TestCase):
                         {"id": 51, "expired": False, "workflow_run": {"repository_id": 1, "head_repository_id": 2}},
                         {"id": 50, "expired": False, "workflow_run": {"repository_id": 1, "head_repository_id": 1}},
                     ]
-                    run_script(server, ROOT, "locate")
+                    run_script(server, self.root, "locate")
                     for artifact, wanted in asked.items():
                         self.assertEqual(f"/repos/o/r/actions/artifacts/{artifact}/zip" in server.requests, wanted)
                     self.assertNotIn("/repos/o/r/actions/artifacts/51/zip", server.requests)
@@ -394,7 +420,7 @@ class Locate(unittest.TestCase):
                     server.shared = [
                         {"id": 50, "expired": False, "workflow_run": {"repository_id": 1, "head_repository_id": 1}}
                     ]
-                    answer = run_script(server, ROOT, "locate")
+                    answer = run_script(server, self.root, "locate")
                     self.assertEqual(ids(answer), {"test-app": 5, "slow": 9})
                     self.assertIn("/repos/o/r/actions/artifacts/5/zip", server.requests)
 
@@ -402,14 +428,14 @@ class Locate(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch, unittest.mock.patch.dict(os.environ, RUNNER_TEMP=scratch):
             server = GitHub(None)
             server.on_main = ["other"]
-            run_script(server, ROOT, "locate")
+            run_script(server, self.root, "locate")
             self.assertEqual(list(pathlib.Path(scratch).iterdir()), [])
 
     def test_a_forks_pull_request_finds_only_mains(self):
         for repository in ({"full_name": "fork/r"}, None):
             server = GitHub(None)
             server.head = {"ref": "topic/x", "repo": repository}
-            answer = run_script(server, ROOT, "locate", ref="refs/pull/12/merge")
+            answer = run_script(server, self.root, "locate", ref="refs/pull/12/merge")
             self.assertEqual(ids(answer), {"test-app": 5, "slow": 9})
 
 

@@ -22,13 +22,12 @@ from scp_sdk.types import CustodyType
 from tests._native_doubles import native_identity
 from tests.harness_custody import create_in_memory_identity
 
-METHODS = ("identity_create", "identity_create_with_agent_key", "identity_create_with_custody")
+METHODS = ("identity_create", "identity_create_with_custody")
 
 #: The remedy each method's SCP-IDENT-1116 message must open with: the
 #: argument that method takes, never the other method's argument.
 REMEDIES = {
     "identity_create": "pass CustodyType.ENCRYPTED_FILE",
-    "identity_create_with_agent_key": "pass CustodyType.ENCRYPTED_FILE",
     "identity_create_with_custody": "pass a KeyCustodyProvider",
 }
 SDK_ROOT = Path(__file__).resolve().parents[1]
@@ -40,7 +39,6 @@ def _scp_with_mock_native() -> tuple[SCP, MagicMock]:
     # The factories wrap the bridge's return in Identity, which accepts only a
     # PyIdentity, so the mocked bridge returns a PyIdentity double.
     native.identity_create.return_value = native_identity()
-    native.identity_create_with_agent_key.return_value = native_identity()
     scp._native = native
     return scp, native
 
@@ -79,7 +77,7 @@ async def test_absent_custody_raises_ident_1116_before_any_bridge_call(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["identity_create", "identity_create_with_agent_key"])
+@pytest.mark.parametrize("method", ["identity_create"])
 async def test_non_string_custody_raises_valid_7005_before_any_bridge_call(method: str) -> None:
     scp, native = _scp_with_mock_native()
 
@@ -91,7 +89,7 @@ async def test_non_string_custody_raises_valid_7005_before_any_bridge_call(metho
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["identity_create", "identity_create_with_agent_key"])
+@pytest.mark.parametrize("method", ["identity_create"])
 @pytest.mark.parametrize(
     ("custody", "sent"),
     [
@@ -130,7 +128,6 @@ def test_mypy_rejects_an_omitted_custody(tmp_path: Path) -> None:
             async def f(scp: SCP) -> None:
                 await scp.identity_create(CustodyType.ENCRYPTED_FILE)
                 await scp.identity_create()
-                await scp.identity_create_with_agent_key()
             """
         )
     )
@@ -150,7 +147,7 @@ def test_mypy_rejects_an_omitted_custody(tmp_path: Path) -> None:
     )
     needle = 'Missing positional argument "custody"'
     missing = [line for line in result.stdout.splitlines() if needle in line]
-    assert len(missing) == 2, result.stdout + result.stderr
+    assert len(missing) == 1, result.stdout + result.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -162,7 +159,7 @@ def test_mypy_rejects_an_omitted_custody(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["identity_create", "identity_create_with_agent_key"])
+@pytest.mark.parametrize("method", ["identity_create"])
 async def test_encrypted_file_creates_an_identity_reporting_encrypted_file(
     scp: SCP, method: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -185,7 +182,7 @@ async def test_in_memory_harness_creates_an_identity_reporting_the_raw_string(sc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["identity_create", "identity_create_with_agent_key"])
+@pytest.mark.parametrize("method", ["identity_create"])
 async def test_encrypted_file_without_a_passphrase_raises_valid_7001(
     scp: SCP, method: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -200,7 +197,7 @@ async def test_encrypted_file_without_a_passphrase_raises_valid_7001(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["identity_create", "identity_create_with_agent_key"])
+@pytest.mark.parametrize("method", ["identity_create"])
 async def test_os_keystore_without_a_provider_raises_ident_1003(scp: SCP, method: str) -> None:
     with pytest.raises(IdentityError, match=r"^\[SCP-IDENT-1003\] ") as excinfo:
         await getattr(scp, method)(CustodyType.OS_KEYSTORE)
@@ -209,7 +206,7 @@ async def test_os_keystore_without_a_provider_raises_ident_1003(scp: SCP, method
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["identity_create", "identity_create_with_agent_key"])
+@pytest.mark.parametrize("method", ["identity_create"])
 @pytest.mark.parametrize("custody", ["platform", "software", "file", "callback", "keychain"])
 async def test_a_string_outside_the_vocabulary_raises_valid_7005(
     scp: SCP, method: str, custody: str

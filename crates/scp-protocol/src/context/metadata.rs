@@ -47,7 +47,7 @@ pub type Ed25519Signature = Vec<u8>;
 /// `MetadataVisibilityPolicy`).
 ///
 /// Records are signed by a current context admin's Active Signing Key
-/// (`#active`). Agent Signing Keys (`#agent`) MUST NOT sign metadata records.
+/// (`#active`).
 ///
 /// The `sequence` field provides ordering: each metadata update increments the
 /// sequence number monotonically from 1. Receivers MUST reject records with a

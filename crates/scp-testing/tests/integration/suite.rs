@@ -9,7 +9,6 @@
 //! `every_test_file_is_compiled` fails until one of the two names it.
 
 mod adversarial_node;
-mod agent_binding;
 mod attacks;
 mod broadcast;
 mod capabilities;

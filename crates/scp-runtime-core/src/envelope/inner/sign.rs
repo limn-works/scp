@@ -17,7 +17,6 @@ use scp_protocol::context::ContextError;
 use scp_protocol::envelope::EnvelopeError;
 
 // These functions are in the inner envelope module.
-use scp_did::SigningKeyId;
 use scp_protocol::envelope::inner::in_group;
 use scp_protocol::envelope::inner::{compute_canonical_hash, compute_provenance_hash};
 use scp_protocol::envelope::padding::pad_to_bucket;
@@ -153,8 +152,7 @@ pub async fn create_inner_envelope_signed(
 ///
 /// # Errors
 ///
-/// - [`ContextError::CryptoFailed`] when `params.signing_key_id` is not
-///   `#active`, when provenance serialization fails or the payload exceeds
+/// - [`ContextError::CryptoFailed`] when provenance serialization fails or the payload exceeds
 ///   the largest bucket, or when the signer's algorithm is not P-256.
 /// - [`ContextError::Custody`] when custody refuses the sign or does not
 ///   answer within the budget.
@@ -162,11 +160,6 @@ pub async fn create_inner_envelope_signed_p256(
     params: &InnerEnvelopeParams<'_>,
     signer: &CommandSigner,
 ) -> Result<InnerEnvelope, ContextError> {
-    if params.signing_key_id != SigningKeyId::Active {
-        return Err(ContextError::CryptoFailed(
-            "a P-256 inner envelope is signed under #active only (09 §9.7.1)".to_owned(),
-        ));
-    }
     let digest =
         inner_envelope_digest(params).map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
     let preimage = in_group::inner_envelope_digest(params, &digest.payload, &digest.provenance)
@@ -211,8 +204,8 @@ mod tests {
 
     use super::*;
     use crate::envelope::inner::{
-        MessageType, Provenance, SCP_INNER_ENVELOPE_VERSION, enforce_inner_envelope_category_a,
-        validate_inner_version, verify_inner_signature,
+        MessageType, Provenance, SCP_INNER_ENVELOPE_VERSION, validate_inner_version,
+        verify_inner_signature,
     };
     use scp_did::SigningKeyId;
     use scp_protocol::envelope::padding::strip_padding;
@@ -719,121 +712,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_and_verify_inner_envelope_with_agent_signing_key() {
-        let (custody, signing_key) = setup().await;
-        let pubkey = custody.public_key(&signing_key).await.unwrap();
-
-        let envelope = create_inner_envelope(
-            &InnerEnvelopeParams {
-                version: SCP_INNER_ENVELOPE_VERSION,
-                context_id: "ctx-1",
-                sender_did: "did:dht:alice",
-                epoch: 1,
-                generation: 0,
-                sequence: 1,
-                timestamp: 1_700_000_000,
-                message_type: MessageType::Content,
-                payload: b"agent key message",
-                provenance: None,
-                signing_key_id: SigningKeyId::Agent,
-            },
-            &custody,
-            &signing_key,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(envelope.signing_key_id, SigningKeyId::Agent);
-        let valid = verify_inner_signature(&envelope, pubkey.as_bytes()).unwrap();
-        assert!(valid, "Agent signing key envelope should verify");
-    }
-
-    #[tokio::test]
-    async fn verify_rejects_tampered_signing_key_id() {
-        let (custody, signing_key) = setup().await;
-        let pubkey = custody.public_key(&signing_key).await.unwrap();
-
-        let mut envelope = create_inner_envelope(
-            &InnerEnvelopeParams {
-                version: SCP_INNER_ENVELOPE_VERSION,
-                context_id: "ctx-1",
-                sender_did: "did:dht:alice",
-                epoch: 1,
-                generation: 0,
-                sequence: 1,
-                timestamp: 1_700_000_000,
-                message_type: MessageType::Content,
-                payload: b"signed as active",
-                provenance: None,
-                signing_key_id: SigningKeyId::Active,
-            },
-            &custody,
-            &signing_key,
-        )
-        .await
-        .unwrap();
-
-        // Tamper: flip signing_key_id from Active to Agent.
-        envelope.signing_key_id = SigningKeyId::Agent;
-
-        let valid = verify_inner_signature(&envelope, pubkey.as_bytes()).unwrap();
-        assert!(
-            !valid,
-            "tampering with signing_key_id must invalidate signature"
-        );
-    }
-
-    #[tokio::test]
-    async fn different_signing_key_ids_produce_different_signatures() {
-        let (custody, signing_key) = setup().await;
-
-        let active_envelope = create_inner_envelope(
-            &InnerEnvelopeParams {
-                version: SCP_INNER_ENVELOPE_VERSION,
-                context_id: "ctx-1",
-                sender_did: "did:dht:alice",
-                epoch: 1,
-                generation: 0,
-                sequence: 1,
-                timestamp: 1_700_000_000,
-                message_type: MessageType::Content,
-                payload: b"same payload",
-                provenance: None,
-                signing_key_id: SigningKeyId::Active,
-            },
-            &custody,
-            &signing_key,
-        )
-        .await
-        .unwrap();
-
-        let agent_envelope = create_inner_envelope(
-            &InnerEnvelopeParams {
-                version: SCP_INNER_ENVELOPE_VERSION,
-                context_id: "ctx-1",
-                sender_did: "did:dht:alice",
-                epoch: 1,
-                generation: 0,
-                sequence: 1,
-                timestamp: 1_700_000_000,
-                message_type: MessageType::Content,
-                payload: b"same payload",
-                provenance: None,
-                signing_key_id: SigningKeyId::Agent,
-            },
-            &custody,
-            &signing_key,
-        )
-        .await
-        .unwrap();
-
-        assert_ne!(
-            active_envelope.signature, agent_envelope.signature,
-            "different signing_key_id must produce different signatures"
-        );
-    }
-
-    #[tokio::test]
     async fn inner_envelope_serde_defaults_signing_key_id_to_active() {
         // Simulate an old-format envelope by serializing without signing_key_id
         // then deserializing — serde(default) should give Active.
@@ -875,7 +753,7 @@ mod tests {
     async fn signing_key_id_msgpack_roundtrip() {
         let (custody, signing_key) = setup().await;
 
-        for key_id in [SigningKeyId::Active, SigningKeyId::Agent] {
+        for key_id in [SigningKeyId::Active] {
             let envelope = create_inner_envelope(
                 &InnerEnvelopeParams {
                     version: SCP_INNER_ENVELOPE_VERSION,
@@ -899,148 +777,6 @@ mod tests {
             let bytes = rmp_serde::to_vec_named(&envelope).unwrap();
             let deserialized: InnerEnvelope = rmp_serde::from_slice(&bytes).unwrap();
             assert_eq!(deserialized.signing_key_id, key_id);
-        }
-    }
-
-    // -------------------------------------------------------------------
-    // Category A enforcement tests (ADR-039, SCP-AB-020)
-    // -------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn enforce_rejects_agent_key_category_a() {
-        let (custody, signing_key) = setup().await;
-
-        let envelope = create_inner_envelope(
-            &InnerEnvelopeParams {
-                version: SCP_INNER_ENVELOPE_VERSION,
-                context_id: "ctx-1",
-                sender_did: "did:dht:alice",
-                epoch: 1,
-                generation: 0,
-                sequence: 1,
-                timestamp: 1_700_000_000,
-                message_type: MessageType::Content,
-                payload: b"modify DID doc",
-                provenance: None,
-                signing_key_id: SigningKeyId::Agent,
-            },
-            &custody,
-            &signing_key,
-        )
-        .await
-        .unwrap();
-
-        // Category A action signed by agent key -> rejected.
-        let result = enforce_inner_envelope_category_a(&envelope, "did_document");
-        assert!(result.is_err());
-        let rejection = result.unwrap_err();
-        assert_eq!(rejection.violator_did, "did:dht:alice");
-        let err = EnvelopeError::from(rejection);
-        assert!(
-            matches!(err, EnvelopeError::CategoryAViolation(_)),
-            "expected CategoryAViolation, got {err:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn enforce_accepts_agent_key_category_b() {
-        let (custody, signing_key) = setup().await;
-
-        let envelope = create_inner_envelope(
-            &InnerEnvelopeParams {
-                version: SCP_INNER_ENVELOPE_VERSION,
-                context_id: "ctx-1",
-                sender_did: "did:dht:alice",
-                epoch: 1,
-                generation: 0,
-                sequence: 1,
-                timestamp: 1_700_000_000,
-                message_type: MessageType::Content,
-                payload: b"send message",
-                provenance: None,
-                signing_key_id: SigningKeyId::Agent,
-            },
-            &custody,
-            &signing_key,
-        )
-        .await
-        .unwrap();
-
-        // Category B action signed by agent key -> accepted.
-        let result = enforce_inner_envelope_category_a(&envelope, "messages");
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn enforce_accepts_active_key_category_a() {
-        let (custody, signing_key) = setup().await;
-
-        let envelope = create_inner_envelope(
-            &InnerEnvelopeParams {
-                version: SCP_INNER_ENVELOPE_VERSION,
-                context_id: "ctx-1",
-                sender_did: "did:dht:alice",
-                epoch: 1,
-                generation: 0,
-                sequence: 1,
-                timestamp: 1_700_000_000,
-                message_type: MessageType::Content,
-                payload: b"modify DID doc",
-                provenance: None,
-                signing_key_id: SigningKeyId::Active,
-            },
-            &custody,
-            &signing_key,
-        )
-        .await
-        .unwrap();
-
-        // Category A action signed by active key -> accepted.
-        let result = enforce_inner_envelope_category_a(&envelope, "did_document");
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn enforce_rejects_agent_key_all_category_a_resources() {
-        let (custody, signing_key) = setup().await;
-
-        let envelope = create_inner_envelope(
-            &InnerEnvelopeParams {
-                version: SCP_INNER_ENVELOPE_VERSION,
-                context_id: "ctx-1",
-                sender_did: "did:dht:alice",
-                epoch: 1,
-                generation: 0,
-                sequence: 1,
-                timestamp: 1_700_000_000,
-                message_type: MessageType::Content,
-                payload: b"test",
-                provenance: None,
-                signing_key_id: SigningKeyId::Agent,
-            },
-            &custody,
-            &signing_key,
-        )
-        .await
-        .unwrap();
-
-        let category_a_resources = [
-            "did_document",
-            "verification_method",
-            "identity",
-            "pre_rotation",
-            "service",
-            "relay_config",
-            "did_migration",
-            "key_management",
-        ];
-
-        for resource in &category_a_resources {
-            let result = enforce_inner_envelope_category_a(&envelope, resource);
-            assert!(
-                result.is_err(),
-                "agent key should be rejected for Category A resource: {resource}"
-            );
         }
     }
 
@@ -1288,7 +1024,7 @@ mod tests {
                 message_type: MessageType::Signaling,
                 payload: b"from_bytes roundtrip",
                 provenance: Some(provenance.clone()),
-                signing_key_id: SigningKeyId::Agent,
+                signing_key_id: SigningKeyId::Active,
             },
             &custody,
             &signing_key,
@@ -1311,7 +1047,7 @@ mod tests {
         assert_eq!(decoded.payload, envelope.payload);
         assert_eq!(decoded.provenance, Some(provenance));
         assert_eq!(decoded.provenance_hash, envelope.provenance_hash);
-        assert_eq!(decoded.signing_key_id, SigningKeyId::Agent);
+        assert_eq!(decoded.signing_key_id, SigningKeyId::Active);
         assert_eq!(decoded.signature, envelope.signature);
 
         // Signature must still verify after from_bytes roundtrip.

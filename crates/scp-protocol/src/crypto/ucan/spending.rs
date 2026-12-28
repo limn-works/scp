@@ -653,24 +653,24 @@ impl BudgetTracker {
 // Mint spending UCAN
 // ---------------------------------------------------------------------------
 
-/// Default key scope for spending UCANs (agent verification method).
+/// Default key scope for spending UCANs (the `#active` verification method).
 ///
-/// Per ADR-039, the shared-DID model uses `#agent` as the default key scope
-/// for agent-issued spending UCANs (self-delegation).
-pub const DEFAULT_SPENDING_KEY_SCOPE: &str = "#agent";
+/// ADR-063 leaves an identity one operational role, `#active`, and no agent
+/// key: an agent is its own delegated identity and signs a spending UCAN under
+/// its own `#active` key.
+pub const DEFAULT_SPENDING_KEY_SCOPE: scp_did::SigningKeyId = scp_did::SigningKeyId::Active;
 
 /// Parameters for minting a spending UCAN.
 ///
-/// Under the shared-DID model (ADR-039), human and agent share one DID with
-/// distinct verification methods (`#active` for human, `#agent` for agent).
 /// The spending UCAN is a self-delegation (`iss == aud == did`) with
-/// `fct.scp_key_scope` indicating which key signs.
+/// `fct.scp_key_scope` indicating which key signs (`#active`, ADR-063).
 pub struct MintSpendingParams<'a> {
-    /// The shared DID (used as both issuer and audience for self-delegation).
+    /// The DID (used as both issuer and audience for self-delegation).
     pub did: &'a str,
-    /// The key scope identifying the signing verification method (e.g., `"#agent"`).
-    /// Defaults to [`DEFAULT_SPENDING_KEY_SCOPE`] (`"#agent"`).
-    pub key_scope: &'a str,
+    /// The key scope identifying the signing verification method. The type
+    /// admits only a verification method SCP defines.
+    /// Defaults to [`DEFAULT_SPENDING_KEY_SCOPE`] (`#active`).
+    pub key_scope: scp_did::SigningKeyId,
     /// The spending scope (context-specific or global).
     pub scope: &'a SpendingScope,
     /// The spending capability to grant.
@@ -681,11 +681,10 @@ pub struct MintSpendingParams<'a> {
     pub not_before: Option<u64>,
 }
 
-/// Creates a spending UCAN payload as a self-delegation under the shared-DID
-/// model (ADR-039).
+/// Creates a spending UCAN payload as a self-delegation.
 ///
 /// The spending UCAN uses `iss == aud == did` (self-delegation) with
-/// `fct.scp_key_scope` set to the agent's key scope. This builds a
+/// `fct.scp_key_scope` set to the signer's key scope. This builds a
 /// [`UcanPayload`] with the spending capability encoded in the `fct` field
 /// and a spending attestation in `att`. The caller is responsible for signing
 /// the payload and constructing the full [`UcanToken`].
@@ -695,7 +694,7 @@ pub struct MintSpendingParams<'a> {
 /// Returns [`SpendingError::ExpiryTooLong`] if `lifetime_secs` exceeds 24
 /// hours.
 ///
-/// See spec section 19.5, ADR-039, and SDK surface `SCP.Identity.grantSpending`.
+/// See spec section 19.5 and SDK surface `SCP.Identity.grantSpending`.
 pub fn mint_spending_ucan_payload(
     params: &MintSpendingParams<'_>,
     clock: &dyn Clock,
@@ -727,7 +726,7 @@ pub fn mint_spending_ucan_payload(
         facts.insert(SPENDING_CAPABILITY_FACT_KEY.to_owned(), cap_value);
         facts.insert(
             "scp_key_scope".to_owned(),
-            serde_json::Value::String(params.key_scope.to_owned()),
+            serde_json::Value::String(params.key_scope.as_fragment().to_owned()),
         );
         Some(serde_json::Value::Object(facts))
     };
@@ -910,20 +909,19 @@ pub struct SpendingUcanCheck<'a> {
 /// In order:
 ///
 /// 1. **Actor binding** — `token.payload.iss == token.payload.aud == actor_did`.
-///    Spending UCANs are self-delegations under the shared-DID model
-///    (ADR-039), so both `iss` and `aud` must equal the actor whose budget
+///    Spending UCANs are self-delegations, so both `iss` and `aud` must equal the actor whose budget
 ///    will be debited. This check rejects forged-signer attacks where an
 ///    attacker presents `iss == "did:victim"` to drain a victim's budget.
 /// 2. **Key scope** — Steps 5a/5b from `validate_ucan`: self-delegation
 ///    requires `fct.scp_key_scope` and the `kid` header must match. This is
-///    what guarantees the token was signed by the agent verification method
-///    that the actor explicitly authorized (typically `#agent`).
+///    what guarantees the token was signed by the verification method the
+///    actor explicitly authorized (`#active`).
 /// 3. **Delegation chain** — If `prf` is non-empty, walks every parent
 ///    UCAN, verifying signatures, expiry, revocation, key-scope, and
 ///    `aud`/`iss` linkage. The root issuer must be the actor (spending
 ///    UCANs cannot be delegated from elsewhere into an actor's budget).
 /// 4. **Signature** — Verifies the Ed25519 signature with kid-aware DID
-///    resolution (`resolve_public_key_by_kid` for `#agent`).
+///    resolution (`resolve_public_key_by_kid` for `#active`).
 /// 5. **Expiry** — `nbf <= now < exp`, with the configured clock-skew
 ///    tolerance. Rejects tokens whose `exp` is more than 24 hours away.
 /// 6. **Revocation** — Computes the SHA-256 revocation CID over the
@@ -1028,10 +1026,9 @@ where
         }));
     }
 
-    // Step D: Signature. kid-aware Ed25519 verification — when the header
-    // includes `kid: "#agent"` (the standard for spending UCANs) the
-    // verifier consults the agent verification method on the issuer's
-    // DID document.
+    // Step D: Signature. kid-aware Ed25519 verification — the verifier
+    // consults the verification method the header's `kid` names on the
+    // issuer's DID document.
     super::validate::verify_signature(token, did_resolver)?;
 
     // Step E: Expiry / not-before / 24-hour ceiling, with clock skew
@@ -1584,7 +1581,7 @@ mod tests {
         // Verify scp_key_scope is present for self-delegation validation.
         assert_eq!(
             fct.get("scp_key_scope").and_then(|v| v.as_str()),
-            Some("#agent")
+            Some("#active")
         );
     }
 
@@ -1643,13 +1640,13 @@ mod tests {
 
     /// Helper to build a spending UCAN token for testing.
     ///
-    /// Uses the shared-DID model: `iss == aud` (self-delegation) with
-    /// `fct.scp_key_scope: "#agent"`.
+    /// Uses a self-delegation: `iss == aud` with
+    /// `fct.scp_key_scope: "#active"`.
     fn make_spending_token(cap: &SpendingCapability, scope_uri: &str) -> UcanToken {
         let now = scp_clock::SystemClock.now_secs();
 
         UcanToken {
-            header: super::super::UcanHeader::with_kid("#agent".to_owned()),
+            header: super::super::UcanHeader::with_kid("#active".to_owned()),
             payload: UcanPayload {
                 iss: "did:dht:z6MkShared".to_owned(),
                 aud: "did:dht:z6MkShared".to_owned(),
@@ -1663,7 +1660,7 @@ mod tests {
                 prf: vec![],
                 fct: Some(serde_json::json!({
                     "spending_capability": serde_json::to_value(cap).unwrap(),
-                    "scp_key_scope": "#agent"
+                    "scp_key_scope": "#active"
                 })),
                 nb: None,
             },
@@ -1948,7 +1945,7 @@ mod tests {
         let scope = SpendingScope::Context("ctx-self".to_owned());
         let params = MintSpendingParams {
             did: "did:dht:z6MkSharedIdentity",
-            key_scope: "#agent",
+            key_scope: scp_did::SigningKeyId::Active,
             scope: &scope,
             capability: &cap,
             lifetime_secs: 1800,
@@ -1968,7 +1965,7 @@ mod tests {
         let scope = SpendingScope::Global;
         let params = MintSpendingParams {
             did: "did:dht:z6MkTest",
-            key_scope: "#agent",
+            key_scope: scp_did::SigningKeyId::Active,
             scope: &scope,
             capability: &cap,
             lifetime_secs: 3600,
@@ -1979,7 +1976,7 @@ mod tests {
         let fct = payload.fct.as_ref().expect("facts must be present");
         assert_eq!(
             fct.get("scp_key_scope").and_then(|v| v.as_str()),
-            Some("#agent"),
+            Some("#active"),
             "scp_key_scope must be set to the key_scope parameter"
         );
     }
@@ -1990,7 +1987,7 @@ mod tests {
         let scope = SpendingScope::Context("ctx-custom".to_owned());
         let params = MintSpendingParams {
             did: "did:dht:z6MkCustom",
-            key_scope: "#active",
+            key_scope: scp_did::SigningKeyId::Active,
             scope: &scope,
             capability: &cap,
             lifetime_secs: 3600,
@@ -2041,8 +2038,8 @@ mod tests {
     }
 
     #[test]
-    fn default_spending_key_scope_is_agent() {
-        assert_eq!(DEFAULT_SPENDING_KEY_SCOPE, "#agent");
+    fn default_spending_key_scope_is_active() {
+        assert_eq!(DEFAULT_SPENDING_KEY_SCOPE.as_fragment(), "#active");
     }
 
     #[test]
@@ -2072,7 +2069,7 @@ mod tests {
         let fct = payload.fct.as_ref().unwrap();
         assert_eq!(
             fct.get("scp_key_scope").and_then(|v| v.as_str()),
-            Some("#agent")
+            Some("#active")
         );
 
         // Build token and validate

@@ -3838,7 +3838,7 @@ mod tests {
 
         /// Fully-signed spending UCAN bound to `actor_did` (iss == aud), valid at
         /// wall-clock time. Mirrors the outlet-economy wiring test's
-        /// `signed_spending_ucan_for`: `kid: "#agent"` + `scp_key_scope: "#agent"`
+        /// `signed_spending_ucan_for`: `kid: "#active"` + `scp_key_scope: "#active"`
         /// fact, a `scp:spending:*` attenuation, a capability that comfortably
         /// covers the per-call cost, and a FRESH single-use nonce (each call
         /// generates a new one). The token is signed over the base64url
@@ -3867,7 +3867,7 @@ mod tests {
             );
             fct.insert(
                 "scp_key_scope".to_owned(),
-                serde_json::Value::String("#agent".to_owned()),
+                serde_json::Value::String("#active".to_owned()),
             );
 
             // Wall-clock times: the paid deps use a `SystemClock`, and the
@@ -3875,7 +3875,7 @@ mod tests {
             // also uses `SystemClock`, so expiry + nonce-freshness both validate
             // against real time.
             let now = scp_clock::SystemClock.now_secs();
-            let header = UcanHeader::with_kid("#agent".to_owned());
+            let header = UcanHeader::with_kid("#active".to_owned());
             let payload = UcanPayload {
                 iss: actor_did.as_ref().to_owned(),
                 aud: actor_did.as_ref().to_owned(),

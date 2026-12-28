@@ -10,7 +10,6 @@ pub mod attestation_p256;
 pub mod capability_definition;
 pub mod capability_registry;
 pub mod capability_uri;
-pub mod category_a;
 pub mod caveat_counters;
 pub mod caveats;
 pub mod challenge;
@@ -49,7 +48,6 @@ pub use capability_definition::{
 };
 pub use capability_registry::{ChallengeStandard, MinCases};
 pub use capability_uri::{CapabilityUri, CapabilityUriError};
-pub use category_a::{ActionCategory, CategoryARejection, classify_action, enforce_category_a};
 pub use caveats::{
     AttenuationViolation, CAVEAT_MINT_LIMIT_EXCEEDED_CODE, CaveatMintError, CaveatSerError,
     CheckInvocationError, DaysOfWeekMask, HoursOfDayMask, InvocationCaveats,

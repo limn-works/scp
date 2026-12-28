@@ -19,11 +19,7 @@ import { IdentityError, ValidationError } from "../src/errors";
 import type { CustodyType } from "../src/identity";
 import * as sdk from "../src/index";
 import { CUSTODY_REQUIRED_CODE, type KeyCustodyProvider, SCP } from "../src/scp";
-import {
-  createInMemoryIdentity,
-  createInMemoryIdentityWithAgentKey,
-  HARNESS_IN_MEMORY_CUSTODY,
-} from "./harness-custody";
+import { createInMemoryIdentity, HARNESS_IN_MEMORY_CUSTODY } from "./harness-custody";
 import { mountMockScp } from "./mock-bridge";
 import { napiSuite } from "./napi-guard";
 
@@ -39,11 +35,7 @@ const CUSTODY_MEMBERS = {
   os_keystore: true,
 } as const satisfies Record<CustodyType, true>;
 
-const METHODS = [
-  "identityCreate",
-  "identityCreateWithAgentKey",
-  "identityCreateWithCustody",
-] as const;
+const METHODS = ["identityCreate", "identityCreateWithCustody"] as const;
 type Method = (typeof METHODS)[number];
 
 /**
@@ -52,7 +44,6 @@ type Method = (typeof METHODS)[number];
  */
 const REMEDIES: Record<Method, string> = {
   identityCreate: 'pass "encrypted_file"',
-  identityCreateWithAgentKey: 'pass "encrypted_file"',
   identityCreateWithCustody: "pass a KeyCustodyProvider",
 };
 
@@ -128,7 +119,7 @@ describe("identity-creating methods require custody", () => {
     });
   }
 
-  for (const method of ["identityCreate", "identityCreateWithAgentKey"] as const) {
+  for (const method of ["identityCreate"] as const) {
     it(`${method} given a non-string custody rejects with SCP-VALID-7005 before any bridge call`, async () => {
       const { scp, native } = mountMockScp();
       native.__stub(method, () => {
@@ -164,18 +155,12 @@ describe("identity-creating methods require custody", () => {
     const typeOnly = (scp: SCP, provider: KeyCustodyProvider) => {
       // @ts-expect-error custody is required
       void scp.identityCreate();
-      // @ts-expect-error custody is required
-      void scp.identityCreateWithAgentKey();
       // @ts-expect-error the custody union carries only the §3.2.2 request values
       void scp.identityCreate("file");
       // @ts-expect-error the custody union carries only the §3.2.2 request values
       void scp.identityCreate("platform");
-      // @ts-expect-error the custody union carries only the §3.2.2 request values
-      void scp.identityCreateWithAgentKey("callback");
       // @ts-expect-error in_memory is a testing-addon affordance, not a CustodyType member
       void scp.identityCreate("in_memory");
-      // @ts-expect-error in_memory is a testing-addon affordance, not a CustodyType member
-      void scp.identityCreateWithAgentKey("in_memory");
       void scp.identityCreateWithCustody(provider);
     };
     expect(typeof typeOnly).toBe("function");
@@ -189,11 +174,7 @@ describe("identity-creating methods require custody", () => {
 describe("harness custody stays out of the package", () => {
   it("the package entry exports no harness helper", () => {
     const exported = Object.keys(sdk);
-    for (const name of [
-      "createInMemoryIdentity",
-      "createInMemoryIdentityWithAgentKey",
-      "HARNESS_IN_MEMORY_CUSTODY",
-    ]) {
+    for (const name of ["createInMemoryIdentity", "HARNESS_IN_MEMORY_CUSTODY"]) {
       expect(exported).not.toContain(name);
     }
   });
@@ -208,11 +189,6 @@ describe("harness custody stays out of the package", () => {
 
   for (const [label, create, method] of [
     ["createInMemoryIdentity", createInMemoryIdentity, "identityCreate"],
-    [
-      "createInMemoryIdentityWithAgentKey",
-      createInMemoryIdentityWithAgentKey,
-      "identityCreateWithAgentKey",
-    ],
   ] as const) {
     it(`${label} sends the raw in_memory string to the bridge's ${method}`, async () => {
       const { scp, native } = mountMockScp();
@@ -269,7 +245,7 @@ suite.describe("custody request codes (real NAPI)", () => {
     }
   }
 
-  for (const method of ["identityCreate", "identityCreateWithAgentKey"] as const) {
+  for (const method of ["identityCreate"] as const) {
     it(`${method}("os_keystore") rejects with SCP-IDENT-1003: it needs a provider`, async () => {
       const code = await withScp((scp) => rejectionCode(scp[method]("os_keystore")));
       expect(code).toBe("SCP-IDENT-1003");
@@ -292,10 +268,7 @@ suite.describe("custody request codes (real NAPI)", () => {
     });
   }
 
-  for (const [label, create] of [
-    ["createInMemoryIdentity", createInMemoryIdentity],
-    ["createInMemoryIdentityWithAgentKey", createInMemoryIdentityWithAgentKey],
-  ] as const) {
+  for (const [label, create] of [["createInMemoryIdentity", createInMemoryIdentity]] as const) {
     it(`${label} creates an in_memory identity on a testing addon`, async () => {
       const identity = await withScp((scp) => create(scp));
       expect(identity.did).toMatch(/^did:dht:/);

@@ -5,8 +5,7 @@
 //! declaration the DID owner wrote, not a finding any code checked. §27.4.4 of
 //! `.docs/specs/27-attestations.md` records a human ruling of 2026-08-25 on
 //! what a consumer reads off it, and
-//! [`ScpKeyCustodyAttestation::active_custody_model`] and
-//! [`ScpKeyCustodyAttestation::agent_custody_model`] apply that ruling's
+//! [`ScpKeyCustodyAttestation::active_custody_model`] applies that ruling's
 //! clauses.
 //!
 //! Absence of attestation is a valid state — it is itself a signal ("I cannot
@@ -45,7 +44,12 @@ const CUSTODY_ATTESTATION_SERVICE_TYPE: &str = "ScpKeyCustodyAttestation";
 /// entry in the DID document, signed by `#0` as part of document publication.
 ///
 /// See ADR-039 acceptance criterion 16.
+///
+/// Decoding refuses an unknown field, so an entry that still declares custody
+/// for the retired agent key (`agent_key_custody`) is refused rather than read
+/// with that declaration dropped (ADR-063: an identity names no agent key).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScpKeyCustodyAttestation {
     /// Custody model the DID owner declared for the `#active` key.
     ///
@@ -64,14 +68,6 @@ pub struct ScpKeyCustodyAttestation {
     /// `.docs/specs/27-attestations.md`, which still binds a consumer that
     /// reads the declared value out of any of the three.
     pub(crate) active_key_custody: KeyCustodyModel,
-
-    /// Custody model the DID owner declared for the `#agent` key. `None` if no
-    /// agent key exists.
-    ///
-    /// Read it through [`Self::agent_custody_model`], for the reason given on
-    /// [`Self::active_key_custody`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) agent_key_custody: Option<KeyCustodyModel>,
 
     /// The platform where this identity was created.
     pub platform: Platform,
@@ -116,8 +112,7 @@ pub enum Platform {
 /// How a signing key is stored and protected.
 ///
 /// A value of this type reaches a consumer only as the output of
-/// [`ScpKeyCustodyAttestation::active_custody_model`] or
-/// [`ScpKeyCustodyAttestation::agent_custody_model`], which apply the clauses
+/// [`ScpKeyCustodyAttestation::active_custody_model`], which applies the clauses
 /// of §27.4.4 in `.docs/specs/27-attestations.md`. Those clauses record a human
 /// ruling of 2026-08-25: a declaration naming a hardware model reads as
 /// [`KeyCustodyModel::Software`] unless a platform attestation proof
@@ -137,8 +132,8 @@ pub enum KeyCustodyModel {
     HardwarePin,
 
     /// Software keychain storage.
-    /// Key material in software — no hardware isolation. Typical for agent keys
-    /// and software-only platforms.
+    /// Key material in software — no hardware isolation. Typical for
+    /// software-only platforms.
     Software,
 }
 
@@ -214,14 +209,12 @@ impl ScpKeyCustodyAttestation {
     #[must_use]
     pub const fn new(
         active_key_custody: KeyCustodyModel,
-        agent_key_custody: Option<KeyCustodyModel>,
         platform: Platform,
         platform_attestation: Option<PlatformAttestation>,
         created_at: u64,
     ) -> Self {
         Self {
             active_key_custody,
-            agent_key_custody,
             platform,
             platform_attestation,
             created_at,
@@ -237,18 +230,6 @@ impl ScpKeyCustodyAttestation {
     #[must_use]
     pub const fn active_custody_model(&self) -> KeyCustodyModel {
         Self::verified_model(self.active_key_custody)
-    }
-
-    /// The custody model a consumer reads for the `#agent` key, or `None` when
-    /// the attestation declares no agent key.
-    ///
-    /// Applies the same clauses as [`Self::active_custody_model`].
-    #[must_use]
-    pub const fn agent_custody_model(&self) -> Option<KeyCustodyModel> {
-        match self.agent_key_custody {
-            Some(declared) => Some(Self::verified_model(declared)),
-            None => None,
-        }
     }
 
     /// Maps a declared custody model onto the model §27.4.4's clauses produce.
@@ -663,7 +644,6 @@ mod tests {
     fn attestation_with_hardware_biometric_model() {
         let attestation = ScpKeyCustodyAttestation {
             active_key_custody: KeyCustodyModel::HardwareBiometric,
-            agent_key_custody: Some(KeyCustodyModel::Software),
             platform: Platform::Ios,
             platform_attestation: None,
             created_at: 1_700_000_000,
@@ -673,10 +653,6 @@ mod tests {
             attestation.active_key_custody,
             KeyCustodyModel::HardwareBiometric
         );
-        assert_eq!(
-            attestation.agent_key_custody,
-            Some(KeyCustodyModel::Software)
-        );
         assert!(attestation.platform_attestation.is_none());
     }
 
@@ -684,14 +660,12 @@ mod tests {
     fn attestation_with_software_model() {
         let attestation = ScpKeyCustodyAttestation {
             active_key_custody: KeyCustodyModel::Software,
-            agent_key_custody: None,
             platform: Platform::Desktop,
             platform_attestation: None,
             created_at: 1_700_000_000,
         };
 
         assert_eq!(attestation.active_key_custody, KeyCustodyModel::Software);
-        assert!(attestation.agent_key_custody.is_none());
         assert!(attestation.platform_attestation.is_none());
     }
 
@@ -699,17 +673,12 @@ mod tests {
     fn attestation_with_hardware_pin_model() {
         let attestation = ScpKeyCustodyAttestation {
             active_key_custody: KeyCustodyModel::HardwarePin,
-            agent_key_custody: Some(KeyCustodyModel::HardwarePin),
             platform: Platform::Android,
             platform_attestation: None,
             created_at: 1_700_000_000,
         };
 
         assert_eq!(attestation.active_key_custody, KeyCustodyModel::HardwarePin);
-        assert_eq!(
-            attestation.agent_key_custody,
-            Some(KeyCustodyModel::HardwarePin)
-        );
     }
 
     // --- Service entry round-trip tests ---
@@ -718,7 +687,6 @@ mod tests {
     fn roundtrip_through_service_entry_without_platform_attestation() {
         let original = ScpKeyCustodyAttestation {
             active_key_custody: KeyCustodyModel::HardwareBiometric,
-            agent_key_custody: Some(KeyCustodyModel::Software),
             platform: Platform::Ios,
             platform_attestation: None,
             created_at: 1_700_000_000,
@@ -737,7 +705,6 @@ mod tests {
         let proof_bytes = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04];
         let original = ScpKeyCustodyAttestation {
             active_key_custody: KeyCustodyModel::HardwareBiometric,
-            agent_key_custody: Some(KeyCustodyModel::Software),
             platform: Platform::Ios,
             platform_attestation: Some(PlatformAttestation {
                 platform: AttestationPlatform::AppleAppAttest,
@@ -764,7 +731,6 @@ mod tests {
         let proof_bytes = vec![0x01; 128]; // Simulated certificate chain
         let original = ScpKeyCustodyAttestation {
             active_key_custody: KeyCustodyModel::HardwarePin,
-            agent_key_custody: None,
             platform: Platform::Android,
             platform_attestation: Some(PlatformAttestation {
                 platform: AttestationPlatform::AndroidKeyAttestation,
@@ -783,10 +749,9 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_software_only_no_agent_key() {
+    fn roundtrip_software_only_no_platform_attestation() {
         let original = ScpKeyCustodyAttestation {
             active_key_custody: KeyCustodyModel::Software,
-            agent_key_custody: None,
             platform: Platform::Browser,
             platform_attestation: None,
             created_at: 1_700_000_000,
@@ -796,9 +761,8 @@ mod tests {
         let parsed = ScpKeyCustodyAttestation::from_service_entry(&service).unwrap();
         assert_eq!(original, parsed);
 
-        // Verify the JSON endpoint does not contain agent_key_custody or
-        // platform_attestation fields when they are None.
-        assert!(!service.service_endpoint.contains("agent_key_custody"));
+        // Verify the JSON endpoint does not contain the platform_attestation
+        // field when it is None.
         assert!(!service.service_endpoint.contains("platform_attestation"));
     }
 
@@ -840,13 +804,38 @@ mod tests {
         );
     }
 
+    /// An entry that still declares custody for the retired agent key is
+    /// refused with a typed error, never read with the declaration dropped.
+    #[test]
+    fn from_service_entry_refuses_an_agent_key_custody_declaration() {
+        let original = ScpKeyCustodyAttestation {
+            active_key_custody: KeyCustodyModel::Software,
+            platform: Platform::Browser,
+            platform_attestation: None,
+            created_at: 1_700_000_000,
+        };
+        let mut service = original.to_service_entry(test_did()).unwrap();
+        let mut endpoint: serde_json::Value =
+            serde_json::from_str(&service.service_endpoint).unwrap();
+        endpoint.as_object_mut().unwrap().insert(
+            "agent_key_custody".to_owned(),
+            serde_json::json!("software"),
+        );
+        service.service_endpoint = endpoint.to_string();
+
+        let err = ScpKeyCustodyAttestation::from_service_entry(&service).unwrap_err();
+        assert!(
+            matches!(err, DidError::DocumentDeserializationError(ref m) if m.contains("agent_key_custody")),
+            "an agent-key custody declaration must be refused, got: {err}"
+        );
+    }
+
     // --- Serde direct tests ---
 
     #[test]
     fn serde_json_roundtrip() {
         let attestation = ScpKeyCustodyAttestation {
             active_key_custody: KeyCustodyModel::HardwareBiometric,
-            agent_key_custody: Some(KeyCustodyModel::Software),
             platform: Platform::Ios,
             platform_attestation: Some(PlatformAttestation {
                 platform: AttestationPlatform::AppleAppAttest,
@@ -974,7 +963,6 @@ mod tests {
         ] {
             let attestation = ScpKeyCustodyAttestation {
                 active_key_custody: KeyCustodyModel::Software,
-                agent_key_custody: None,
                 platform,
                 platform_attestation: None,
                 created_at: 1_700_000_000,
@@ -991,7 +979,6 @@ mod tests {
     fn new_constructor() {
         let attestation = ScpKeyCustodyAttestation::new(
             KeyCustodyModel::HardwareBiometric,
-            Some(KeyCustodyModel::Software),
             Platform::Ios,
             None,
             1_700_000_000,
@@ -1000,10 +987,6 @@ mod tests {
         assert_eq!(
             attestation.active_key_custody,
             KeyCustodyModel::HardwareBiometric
-        );
-        assert_eq!(
-            attestation.agent_key_custody,
-            Some(KeyCustodyModel::Software)
         );
         assert_eq!(attestation.platform, Platform::Ios);
         assert!(attestation.platform_attestation.is_none());
@@ -1237,32 +1220,21 @@ mod custody_reading_rule_tests {
 
     fn attestation(
         active: KeyCustodyModel,
-        agent: Option<KeyCustodyModel>,
         proof: Option<PlatformAttestation>,
     ) -> ScpKeyCustodyAttestation {
-        ScpKeyCustodyAttestation::new(active, agent, Platform::Ios, proof, 1_700_000_000)
+        ScpKeyCustodyAttestation::new(active, Platform::Ios, proof, 1_700_000_000)
     }
 
     #[test]
     fn hardware_biometric_declaration_without_proof_reads_as_software() {
-        let a = attestation(
-            KeyCustodyModel::HardwareBiometric,
-            Some(KeyCustodyModel::HardwareBiometric),
-            None,
-        );
+        let a = attestation(KeyCustodyModel::HardwareBiometric, None);
         assert_eq!(a.active_custody_model(), KeyCustodyModel::Software);
-        assert_eq!(a.agent_custody_model(), Some(KeyCustodyModel::Software));
     }
 
     #[test]
     fn hardware_pin_declaration_without_proof_reads_as_software() {
-        let a = attestation(
-            KeyCustodyModel::HardwarePin,
-            Some(KeyCustodyModel::HardwarePin),
-            None,
-        );
+        let a = attestation(KeyCustodyModel::HardwarePin, None);
         assert_eq!(a.active_custody_model(), KeyCustodyModel::Software);
-        assert_eq!(a.agent_custody_model(), Some(KeyCustodyModel::Software));
     }
 
     #[test]
@@ -1273,25 +1245,14 @@ mod custody_reading_rule_tests {
             platform: AttestationPlatform::AppleAppAttest,
             proof: vec![0xAB; 64],
         };
-        let a = attestation(KeyCustodyModel::HardwareBiometric, None, Some(proof));
+        let a = attestation(KeyCustodyModel::HardwareBiometric, Some(proof));
         assert_eq!(a.active_custody_model(), KeyCustodyModel::Software);
     }
 
     #[test]
     fn a_software_declaration_reads_as_software_and_needs_no_proof() {
-        let a = attestation(
-            KeyCustodyModel::Software,
-            Some(KeyCustodyModel::Software),
-            None,
-        );
+        let a = attestation(KeyCustodyModel::Software, None);
         assert_eq!(a.active_custody_model(), KeyCustodyModel::Software);
-        assert_eq!(a.agent_custody_model(), Some(KeyCustodyModel::Software));
-    }
-
-    #[test]
-    fn an_absent_agent_declaration_stays_absent() {
-        let a = attestation(KeyCustodyModel::HardwareBiometric, None, None);
-        assert_eq!(a.agent_custody_model(), None);
     }
 
     #[test]
@@ -1299,19 +1260,14 @@ mod custody_reading_rule_tests {
         // The whole public path: publish a hardware declaration into a DID
         // document, serialize, reparse, and read the model back.
         let mut doc = DidDocument::new("did:dht:zTestCustody", &[1u8; 32], &[2u8; 32], &[3u8; 32]);
-        doc.set_custody_attestation(&attestation(
-            KeyCustodyModel::HardwareBiometric,
-            Some(KeyCustodyModel::HardwarePin),
-            None,
-        ))
-        .unwrap();
+        doc.set_custody_attestation(&attestation(KeyCustodyModel::HardwareBiometric, None))
+            .unwrap();
 
         let json = serde_json::to_string(&doc).unwrap();
         let parsed: DidDocument = serde_json::from_str(&json).unwrap();
         let read = parsed.custody_attestation().unwrap().unwrap();
 
         assert_eq!(read.active_custody_model(), KeyCustodyModel::Software);
-        assert_eq!(read.agent_custody_model(), Some(KeyCustodyModel::Software));
     }
 
     #[test]
@@ -1319,7 +1275,7 @@ mod custody_reading_rule_tests {
         // The gate governs what a consumer reads. It does not rewrite what a
         // publisher wrote, because a republished document must carry the
         // owner's own declaration unchanged.
-        let a = attestation(KeyCustodyModel::HardwareBiometric, None, None);
+        let a = attestation(KeyCustodyModel::HardwareBiometric, None);
         let entry = a.to_service_entry("did:dht:test").unwrap();
         assert!(entry.service_endpoint.contains("hardware-biometric"));
         let back = ScpKeyCustodyAttestation::from_service_entry(&entry).unwrap();
@@ -1336,31 +1292,23 @@ mod custody_reading_rule_tests {
         // external reader. Clause 4 of §27.4.4 binds a consumer reading through
         // any of the three, and no code enforces clause 4 on those paths.
         //
-        // This test goes red if a later author adds `#[serde(skip)]` to the two
-        // declared fields to close the JSON path. That change would drop the
+        // This test goes red if a later author adds `#[serde(skip)]` to the
+        // declared field to close the JSON path. That change would drop the
         // owner's declaration out of the record a document republishes, which
         // `the_declaration_still_round_trips_on_the_wire` above forbids.
-        let a = attestation(
-            KeyCustodyModel::HardwareBiometric,
-            Some(KeyCustodyModel::HardwarePin),
-            None,
-        );
+        let a = attestation(KeyCustodyModel::HardwareBiometric, None);
 
         let json = serde_json::to_value(&a).unwrap();
         assert_eq!(json["active_key_custody"], "hardware-biometric");
-        assert_eq!(json["agent_key_custody"], "hardware-pin");
 
         let entry = a.to_service_entry("did:dht:test").unwrap();
         assert!(entry.service_endpoint.contains("hardware-biometric"));
-        assert!(entry.service_endpoint.contains("hardware-pin"));
 
         let debug = format!("{a:?}");
         assert!(debug.contains("HardwareBiometric"));
-        assert!(debug.contains("HardwarePin"));
 
         // The accessor is the enforcement, and it still fails closed.
         assert_eq!(a.active_custody_model(), KeyCustodyModel::Software);
-        assert_eq!(a.agent_custody_model(), Some(KeyCustodyModel::Software));
     }
 
     #[test]
@@ -1372,7 +1320,7 @@ mod custody_reading_rule_tests {
         // `Software`.
         // This test goes red if a later author reads the ruling as making
         // `platform_attestation` a required field and drops the `Option`.
-        let a = attestation(KeyCustodyModel::HardwareBiometric, None, None);
+        let a = attestation(KeyCustodyModel::HardwareBiometric, None);
         assert!(a.platform_attestation.is_none());
 
         let entry = a.to_service_entry("did:dht:test").unwrap();

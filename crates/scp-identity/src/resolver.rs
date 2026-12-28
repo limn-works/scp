@@ -877,9 +877,7 @@ fn validate_dht_result(
 /// breaks that cycle.
 ///
 /// The lookup is keyed by [`SigningKeyId::fragment`](scp_did::SigningKeyId::fragment)
-/// (`"active"` / `"agent"`) — the `SigningKeyId` is honored, never ignored:
-/// resolving [`SigningKeyId::Agent`](scp_did::SigningKeyId::Agent) returns
-/// the document's distinct `#agent` key, not the `#active` key.
+/// (`"active"`) — the `SigningKeyId` is honored, never ignored.
 ///
 /// # Purity and downgrade protection
 ///
@@ -2161,43 +2159,32 @@ mod tests {
     // verifying_key_from_document (ADR-053 / spec §10.17, SHB-008)
     // -----------------------------------------------------------------------
 
-    /// The hoisted pure extraction resolves the requested verification method,
-    /// honors the `SigningKeyId` (Active vs Agent are distinct keys, never
-    /// collapsed), and returns `None` when the requested method is absent.
+    /// The hoisted pure extraction resolves the requested verification method
+    /// and returns `None` when the requested method is absent.
     ///
-    /// Builds a DID document with distinct `#active` and `#agent` verification
-    /// methods (via [`DidDocument::new_with_agent_key`]) and asserts:
-    /// - `SigningKeyId::Active` → `Some(active_key)`;
-    /// - `SigningKeyId::Agent` → `Some(agent_key)`, distinct from the active key;
-    /// - a document with NO `#agent` method → `None` for `SigningKeyId::Agent`.
+    /// Builds a DID document whose `#active` key differs from its `#0` key and
+    /// asserts:
+    /// - `SigningKeyId::Active` → `Some(active_key)`, not the `#0` key;
+    /// - a document with NO `#active` method → `None`.
     #[test]
-    fn verifying_key_from_document_resolves_active_agent_and_rejects_missing() {
-        // Distinct Ed25519 keys for identity (#0), active (#active), and agent
-        // (#agent) so the SigningKeyId routing is observable, not a coincidence.
-        let active_signing = SigningKey::from_bytes(&[7u8; 32]);
-        let agent_signing = SigningKey::from_bytes(&[9u8; 32]);
-        let active_key = active_signing.verifying_key();
-        let agent_key = agent_signing.verifying_key();
+    fn verifying_key_from_document_resolves_active_and_rejects_missing() {
+        let active_key = SigningKey::from_bytes(&[7u8; 32]).verifying_key();
+        let identity_pub = SigningKey::from_bytes(&[5u8; 32]).verifying_key();
         assert_ne!(
             active_key.as_bytes(),
-            agent_key.as_bytes(),
-            "test setup: active and agent keys must differ"
+            identity_pub.as_bytes(),
+            "test setup: identity and active keys must differ"
         );
-
-        let identity_pub = SigningKey::from_bytes(&[5u8; 32]).verifying_key();
         let did = format!("did:dht:z{}", zbase32::encode(identity_pub.as_bytes()));
 
-        // Document carrying BOTH #active and #agent (ADR-039 shared-DID shape).
-        let doc_with_agent = DidDocument::new_with_agent_key(
+        let mut doc = DidDocument::new(
             &did,
             identity_pub.as_bytes(),
             active_key.as_bytes(),
             &[3u8; 32],
-            Some(agent_key.as_bytes()),
         );
 
-        // Active resolves to the active key.
-        let resolved_active = verifying_key_from_document(&doc_with_agent, SigningKeyId::Active)
+        let resolved_active = verifying_key_from_document(&doc, SigningKeyId::Active)
             .expect("active VM must resolve");
         assert_eq!(
             resolved_active.as_bytes(),
@@ -2205,37 +2192,12 @@ mod tests {
             "SigningKeyId::Active must return the #active key"
         );
 
-        // Agent resolves to the agent key — distinct from active (kid honored).
-        let resolved_agent = verifying_key_from_document(&doc_with_agent, SigningKeyId::Agent)
-            .expect("agent VM must resolve");
-        assert_eq!(
-            resolved_agent.as_bytes(),
-            agent_key.as_bytes(),
-            "SigningKeyId::Agent must return the #agent key"
-        );
-        assert_ne!(
-            resolved_agent.as_bytes(),
-            resolved_active.as_bytes(),
-            "the Agent key must be distinct from the Active key — the SigningKeyId \
-             is honored, not ignored"
-        );
-
-        // A document with NO #agent method returns None for the agent lookup
-        // (the requested verification method is absent).
-        let doc_no_agent = DidDocument::new(
-            &did,
-            identity_pub.as_bytes(),
-            active_key.as_bytes(),
-            &[3u8; 32],
-        );
+        // A document with NO #active method returns None (the requested
+        // verification method is absent).
+        doc.retire_operational_keys_for_migration();
         assert!(
-            verifying_key_from_document(&doc_no_agent, SigningKeyId::Agent).is_none(),
-            "a missing #agent verification method must resolve to None"
-        );
-        // The active key is still resolvable on the agent-less document.
-        assert!(
-            verifying_key_from_document(&doc_no_agent, SigningKeyId::Active).is_some(),
-            "the #active method is present and must still resolve"
+            verifying_key_from_document(&doc, SigningKeyId::Active).is_none(),
+            "a missing #active verification method must resolve to None"
         );
     }
 

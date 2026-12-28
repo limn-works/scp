@@ -123,6 +123,8 @@ LINK_SECONDS = 240
 # GitHub signs a URL for ten minutes. One that claims much longer was not signed by GitHub.
 LONGEST_LINK_SECONDS = 900
 LINK_REQUESTS_AT_ONCE = 30
+# What a job is given for its archives when job crate-snapshots left the lookup to it.
+LOOK_UP = "look up"
 TOOLCHAIN_PREFIX = "toolchain-"
 # Archive members under this name belong in cargo's home, and every other in the target directory.
 CARGO_HOME = "cargo-home"
@@ -683,6 +685,25 @@ def pull_request_archives() -> dict[str, Archive]:
     return newest_archives(sorted(runs, key=lambda run: run["created_at"], reverse=True))
 
 
+def is_prose(path: str) -> bool:
+    """Whether a tracked path is prose, which cargo compiles nothing from."""
+    if path.startswith(".docs/migration/"):
+        return False
+    if path.startswith((".docs/", ".claude/")):
+        return True
+    return path.endswith(".md") and ("/" not in path or path.startswith("docs/guides/"))
+
+
+def prose_only(root: Path) -> bool:
+    """Whether HEAD differs from its first parent in prose alone."""
+    try:
+        changed = run("git", "diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD", cwd=root).split("\0")
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"::warning::cannot compare HEAD with its parent: {error}", file=sys.stderr)
+        return False
+    return all(is_prose(path) for path in changed if path)
+
+
 def seconds_left(link: str) -> float:
     """How long a storage URL still serves its file, which its `se` parameter says."""
     expiry = urllib.parse.parse_qs(urllib.parse.urlsplit(link).query).get("se")
@@ -745,8 +766,11 @@ def links_of(archives: dict[str, Archive], known: dict[int, str]) -> dict[int, s
     return links
 
 
-def locate() -> dict[str, dict]:
-    """Each leg's archives by where they were built, and main's toolchain archives by name."""
+def locate(*, links: bool = True) -> dict[str, dict]:
+    """Each leg's archives by where they were built, and main's toolchain archives by name.
+
+    Main's come with their storage URLs, unless one job looks up its own archive alone.
+    """
 
     def search(source: str, archives: Callable[[], dict]) -> dict:
         try:
@@ -761,14 +785,14 @@ def locate() -> dict[str, dict]:
     with concurrent.futures.ThreadPoolExecutor() as pool:
         main = pool.submit(search, "compiled crates of main", main_archives)
         pull_request = pool.submit(search, "compiled crates of the pull request", pull_request_archives)
-        known = pool.submit(search, "storage URLs of other runs", shared_links)
-    links = links_of(main.result(), known.result())
+        known = pool.submit(search, "storage URLs of other runs", shared_links) if links else None
+    urls = links_of(main.result(), known.result()) if known else {}
     legs: dict[str, dict] = {}
     toolchains = {}
     for name, archive in main.result().items():
         described = {"id": archive.id, "digest": archive.digest}
-        if archive.id in links:
-            described["link"] = links[archive.id]
+        if archive.id in urls:
+            described["link"] = urls[archive.id]
         if name.startswith(TOOLCHAIN_PREFIX):
             toolchains[name] = described
         else:
@@ -1018,7 +1042,10 @@ def restore(root: Path, archives: str, name: str) -> bool:
     """
     started = time.monotonic()
     try:
-        wanted = json.loads(archives or "null") or {}
+        if archives == LOOK_UP:
+            wanted = locate(links=False)["legs"].get(name)
+        else:
+            wanted = json.loads(archives or "null")
         if not wanted:
             print(f"no archive named {name} exists")
             return False
@@ -1205,7 +1232,7 @@ def main() -> int:
     saver.add_argument("--workflow", type=Path, default=Path(".github/workflows/ci.yml"))
     commands.add_parser("locate")
     restorer = commands.add_parser("restore")
-    restorer.add_argument("--archives", required=True, help="the JSON `locate` printed for this leg, or null")
+    restorer.add_argument("--archives", required=True, help=f"what `locate` printed for this leg, null or `{LOOK_UP}`")
     restorer.add_argument("--name", required=True)
     restorer.add_argument("--background", action="store_true", help="return at once; `finish` waits")
     finisher = commands.add_parser("finish")
@@ -1244,7 +1271,7 @@ def main() -> int:
         return 0
     if args.command == "finish":
         return finish(args.limit)
-    print(json.dumps(locate()))
+    print(json.dumps(None if prose_only(args.root) else locate()))
     return 0
 
 

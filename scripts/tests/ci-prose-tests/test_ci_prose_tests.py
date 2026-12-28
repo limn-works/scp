@@ -66,6 +66,8 @@ class ProseTests(unittest.TestCase):
         self.write(".docs/spec.md", "right")
         git(self.root, "init", "-q")
         self.commit()
+        self.write(".docs/other.md", "a change to prose alone")
+        self.commit()
         self.program = self.scratch / "a-1234"
         self.program.write_text(PROGRAM)
         self.program.chmod(0o755)
@@ -110,7 +112,7 @@ class ProseTests(unittest.TestCase):
             )
         return status
 
-    def run_job(self) -> tuple[int, str, str]:
+    def run_job(self, *others: str) -> tuple[int, str, str]:
         def get(path):
             return {"artifacts": self.artifacts} if path.startswith("/actions/artifacts") else self.origin
 
@@ -121,7 +123,7 @@ class ProseTests(unittest.TestCase):
             mock.patch.object(script.snapshot, "get", get),
             mock.patch.object(script.snapshot, "download", download),
         ):
-            return self.quietly(script.run, self.root, JOB)
+            return self.quietly(script.run, self.root, [JOB, *others])
 
     def test_a_prose_change_runs_only_the_tests_that_read_prose(self):
         self.assertEqual(self.save(), 0)
@@ -130,9 +132,15 @@ class ProseTests(unittest.TestCase):
         self.write("AGENTS.md", "new")
         self.commit()
         status, out, err = self.run_job()
-        self.assertEqual((status, out), (0, "done=true\n"))
+        self.assertEqual((status, out), (0, "passed=true\n"))
         self.assertIn("a::reads", err)
         self.assertNotIn("a::plain", err)
+
+    def test_one_job_without_an_archive_leaves_every_job_to_compile(self):
+        self.save()
+        status, out, err = self.run_job("rust-test-prose-testing")
+        self.assertEqual((status, out), (0, "passed=false\n"))
+        self.assertIn("a::reads", err)
 
     def test_a_prose_change_that_breaks_a_test_fails_the_job(self):
         self.save()
@@ -147,23 +155,27 @@ class ProseTests(unittest.TestCase):
             with self.subTest(path):
                 self.write(path, "two")
                 self.commit()
-                self.assertEqual(self.run_job()[:2], (0, "done=false\n"))
-                git(self.root, "reset", "-q", "--hard", "HEAD~1")
-        self.assertEqual(self.run_job()[:2], (0, "done=true\n"))
+                self.assertEqual(self.run_job()[:2], (0, "passed=false\n"))
+                # Nor does a prose change on top of it, whose files no archive holds.
+                self.write("AGENTS.md", "new")
+                self.commit()
+                self.assertEqual(self.run_job()[:2], (0, "passed=false\n"))
+                git(self.root, "reset", "-q", "--hard", "HEAD~2")
+        self.assertEqual(self.run_job()[:2], (0, "passed=true\n"))
 
     def test_only_a_merge_queue_run_of_the_snapshot_workflow_counts(self):
         self.save()
         for changed in ({"event": "pull_request"}, {"path": ".github/workflows/ci.yml"}):
             with self.subTest(changed), mock.patch.dict(self.origin, changed):
-                self.assertEqual(self.run_job()[:2], (0, "done=false\n"))
+                self.assertEqual(self.run_job()[:2], (0, "passed=false\n"))
         self.artifacts[0]["expired"] = True
-        self.assertEqual(self.run_job()[:2], (0, "done=false\n"))
+        self.assertEqual(self.run_job()[:2], (0, "passed=false\n"))
 
     def test_an_archive_that_cannot_be_read_compiles(self):
         self.save()
         self.archive.write_bytes(b"cut short")
         status, out, err = self.run_job()
-        self.assertEqual((status, out), (0, "done=false\n"))
+        self.assertEqual((status, out), (0, "passed=false\n"))
         self.assertIn("compiling the tests instead", err)
 
     def test_a_named_test_the_program_lacks_fails(self):

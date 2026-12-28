@@ -126,7 +126,6 @@ pub use keypackage_attestation::{
     AttestationTrigger, AttestationVerifyError, KeyPackageAttestation,
     MAX_ATTESTATION_KEY_RESOLUTION_STALENESS, MAX_KEYPACKAGE_ATTESTATION_LIFETIME,
     SCP_KEYPACKAGE_ATTESTATION_DOMAIN, SCP_KEYPACKAGE_ATTESTATION_EXTENSION_TYPE,
-    require_active_signer,
 };
 pub use leaf_attestation::{
     LeafAttestation, LeafAttestationDecodeError, LeafAttestationField, LeafSignatureInvalid,

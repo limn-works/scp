@@ -176,46 +176,6 @@ async fn identity_rotate_key() {
 }
 
 #[tokio::test]
-async fn identity_agent_key_lifecycle() {
-    let scp = Scp::new_in_memory_for_test();
-    // Create without agent key
-    let identity = scp
-        .identity_create("in_memory".to_owned(), None)
-        .await
-        .unwrap();
-    assert!(
-        !identity.has_agent_key(),
-        "New identity should not have agent key by default"
-    );
-    assert!(identity.get_agent_public_key().is_none());
-
-    // Add agent key
-    let with_agent = identity.add_agent_key().await.unwrap();
-    assert!(
-        with_agent.has_agent_key(),
-        "Should have agent key after add"
-    );
-    let agent_pk = with_agent.get_agent_public_key();
-    assert!(agent_pk.is_some(), "Agent public key should be accessible");
-
-    // Rotate agent key
-    let rotated = with_agent.rotate_agent_key().await.unwrap();
-    assert!(
-        rotated.has_agent_key(),
-        "Should still have agent key after rotation"
-    );
-    let new_pk = rotated.get_agent_public_key().unwrap();
-    assert_ne!(new_pk, agent_pk.unwrap(), "Rotated agent key should differ");
-
-    // Remove agent key
-    let without_agent = rotated.remove_agent_key().await.unwrap();
-    assert!(
-        !without_agent.has_agent_key(),
-        "Should not have agent key after removal"
-    );
-}
-
-#[tokio::test]
 async fn identity_migrate_preserves_attestations() {
     let scp = Scp::new_in_memory_for_test();
     let identity = scp

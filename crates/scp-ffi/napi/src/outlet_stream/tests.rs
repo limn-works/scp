@@ -477,9 +477,7 @@ async fn seed_owner_document_into_resolver(
         .scp_identity
         .as_ref()
         .expect("in-memory owner retains its ScpIdentity");
-    let document = inner
-        .document
-        .as_ref()
+    let document = crate::runtime::with_identity(&inner.bi, &inner.did, |e| Ok(e.document.clone()))
         .expect("in-memory owner retains its DID document");
     let custody = inner
         .custody

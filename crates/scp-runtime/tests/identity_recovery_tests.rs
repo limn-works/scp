@@ -202,7 +202,7 @@ async fn production_backend_mls_update_succeeds() {
     setup_context(&manager, context_id, &alice).await;
 
     let backend = ProductionRecoveryBackend::new(manager, test_signing_key());
-    let key_rotation = agent_key_rotation_outcome(&alice, 1000);
+    let key_rotation = active_key_rotation_outcome(&alice, 1000);
 
     let result = backend.mls_update(context_id, &key_rotation).await;
     assert!(result.is_ok(), "mls_update should succeed: {result:?}");
@@ -213,7 +213,7 @@ async fn production_backend_mls_update_unknown_context_fails() {
     let manager = test_context_manager();
     let backend = ProductionRecoveryBackend::new(manager, test_signing_key());
     let alice = did("did:dht:alice");
-    let key_rotation = agent_key_rotation_outcome(&alice, 1000);
+    let key_rotation = active_key_rotation_outcome(&alice, 1000);
 
     let result = backend
         .mls_update("nonexistent-context", &key_rotation)
@@ -231,7 +231,7 @@ async fn production_backend_revoke_ucans_succeeds() {
     setup_context(&manager, context_id, &alice).await;
 
     let backend = ProductionRecoveryBackend::new(manager, test_signing_key());
-    let key_rotation = agent_key_rotation_outcome(&alice, 1000);
+    let key_rotation = active_key_rotation_outcome(&alice, 1000);
 
     let result = backend.revoke_ucans(context_id, &key_rotation).await;
     assert!(result.is_ok(), "revoke_ucans should succeed: {result:?}");
@@ -246,7 +246,7 @@ async fn production_backend_rotate_key_packages_succeeds() {
     setup_context(&manager, context_id, &alice).await;
 
     let backend = ProductionRecoveryBackend::new(manager, test_signing_key());
-    let key_rotation = agent_key_rotation_outcome(&alice, 1000);
+    let key_rotation = active_key_rotation_outcome(&alice, 1000);
 
     let result = backend.rotate_key_packages(context_id, &key_rotation).await;
     assert!(
@@ -268,11 +268,16 @@ async fn production_backend_notify_contacts_succeeds() {
     setup_context_with_members(&manager, "ctx-shared", &alice, &[&bob, &carol]).await;
 
     let backend = ProductionRecoveryBackend::new(manager, test_signing_key());
-    let key_rotation = agent_key_rotation_outcome(&alice, 1000);
+    let key_rotation = active_key_rotation_outcome(&alice, 1000);
     let contacts = HashSet::from([bob, carol]);
 
     let result = backend
-        .notify_contacts(&alice, CompromiseTier::Agent, &key_rotation, &contacts)
+        .notify_contacts(
+            &alice,
+            CompromiseTier::ActiveSigning,
+            &key_rotation,
+            &contacts,
+        )
         .await;
     assert!(result, "notify_contacts should succeed");
 }
@@ -282,7 +287,7 @@ async fn production_backend_notify_contacts_empty_set() {
     let manager = test_context_manager();
     let backend = ProductionRecoveryBackend::new(manager, test_signing_key());
     let alice = did("did:dht:alice");
-    let key_rotation = agent_key_rotation_outcome(&alice, 1000);
+    let key_rotation = active_key_rotation_outcome(&alice, 1000);
     let contacts = HashSet::new();
 
     // Empty contact set — notification is vacuously true.
@@ -290,7 +295,12 @@ async fn production_backend_notify_contacts_empty_set() {
     // (it checks `contact_dids.is_empty()` first) but the backend should
     // handle it gracefully.
     let result = backend
-        .notify_contacts(&alice, CompromiseTier::Agent, &key_rotation, &contacts)
+        .notify_contacts(
+            &alice,
+            CompromiseTier::ActiveSigning,
+            &key_rotation,
+            &contacts,
+        )
         .await;
     assert!(result, "notify_contacts with empty set should succeed");
 }
@@ -344,42 +354,6 @@ async fn production_backend_rotate_psk_fails_no_eligible_devices() {
 
     let result = backend.rotate_psk(&params).await;
     assert!(!result, "rotate_psk should fail with no eligible devices");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn production_backend_full_recovery_agent_tier() {
-    let manager = test_context_manager();
-    let alice = did("did:dht:alice");
-    let bob = did("did:dht:bob");
-    let context_id = "ctx-full-recovery";
-
-    // Set up a context with alice and bob as members so contact
-    // notification can find a shared context.
-    setup_context_with_members(&manager, context_id, &alice, &[&bob]).await;
-
-    let backend = ProductionRecoveryBackend::new(manager, test_signing_key());
-    let orch = CompromiseRecoveryOrchestrator::new(alice.clone(), vec![context_id.to_owned()]);
-    let key_rotation = agent_key_rotation_outcome(&alice, 1000);
-    let contacts = HashSet::from([bob]);
-
-    let result = orch
-        .execute_recovery(
-            CompromiseTier::Agent,
-            Some(&key_rotation),
-            &contacts,
-            None,
-            &backend,
-            &scp_clock::SystemClock,
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(result.tier, CompromiseTier::Agent);
-    assert_eq!(result.completed_contexts, vec![context_id]);
-    assert!(result.failed_contexts.is_empty());
-    assert!(result.key_rotation_completed);
-    assert!(result.contacts_notified);
-    assert!(result.private_state_reencrypted);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -487,12 +461,12 @@ async fn production_backend_multi_context_with_failure_isolation() {
             "ctx-nonexistent".to_owned(), // This should fail.
         ],
     );
-    let key_rotation = agent_key_rotation_outcome(&alice, 1000);
+    let key_rotation = active_key_rotation_outcome(&alice, 1000);
     let contacts = HashSet::new();
 
     let result = orch
         .execute_recovery(
-            CompromiseTier::Agent,
+            CompromiseTier::ActiveSigning,
             Some(&key_rotation),
             &contacts,
             None,

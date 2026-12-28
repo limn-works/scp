@@ -1163,7 +1163,11 @@ mod tests {
             use scp_dht::DhtClient as _;
             let inner = &who.inner;
             let identity = inner.scp_identity.as_ref().unwrap();
-            let doc_json = inner.document.as_ref().unwrap().to_json().unwrap();
+            let doc_json =
+                crate::runtime::with_identity(&inner.bi, &inner.did, |e| Ok(e.document.clone()))
+                    .unwrap()
+                    .to_json()
+                    .unwrap();
             let custody = inner.custody.as_ref().unwrap();
             let public_key = scp_identity::extract_public_key(&identity.did).unwrap();
             let signable = scp_dht::bep44_signable(doc_json.as_bytes(), 1);

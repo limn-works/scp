@@ -45,7 +45,7 @@ released or the deadline elapses.
 | `economy.rs` | Economic governance operations |
 | `error.rs` | `ScpNapiError` to napi Error mapping |
 | `event_log.rs` | Merkle event log query and verify |
-| `identity.rs` | DID create (with optional agent key), load, resolve, migrate |
+| `identity.rs` | DID create, load, resolve, migrate |
 | `mcp.rs` | MCP server/client bridge |
 | `media.rs` | Media session lifecycle and signaling |
 | `provenance.rs` | Provenance operations |
