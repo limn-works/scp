@@ -576,9 +576,11 @@ fn handle_flush_snapshot_actor<'d>(
     // covers it atomically — the prior separate best-effort `persist_broadcast`
     // write is gone (ADR-049 §9 / §5.14.8 block-before-serve).
     futures::future::Either::Right(async move {
+        // Through the actor's one snapshot writer, so this write lands in
+        // order with every other write of the context's snapshot.
         let persisted = deps
-            .persistence
-            .persist_context(&context_id, &snapshot)
+            .snapshot_writer
+            .write(&context_id, Box::new(snapshot))
             .await
             .map_err(|e| {
                 scp_runtime_types::metrics::record_persistence_failure();

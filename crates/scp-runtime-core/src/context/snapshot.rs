@@ -134,12 +134,10 @@ pub fn persist_state_best_effort<'d, 'c>(
     deps: &'d ActorDeps,
     context_id: &'c str,
 ) -> impl std::future::Future<Output = ()> + Send + use<'d, 'c> {
-    let snapshot = build_snapshot_for_persist(state, deps, context_id);
+    let snapshot = build_snapshot_for_persist(state, deps, context_id).map(Box::new);
     async move {
-        // Bound by reference: a moved-out copy would give this future a second
-        // `ContextSnapshot`-sized slot (clippy `large_futures`).
         let snapshot = match snapshot {
-            Ok(ref snapshot) => snapshot,
+            Ok(snapshot) => snapshot,
             Err(e) => {
                 scp_runtime_types::metrics::record_persistence_failure();
                 tracing::warn!(
@@ -150,7 +148,7 @@ pub fn persist_state_best_effort<'d, 'c>(
                 return;
             }
         };
-        if let Err(e) = deps.persistence.persist_context(context_id, snapshot).await {
+        if let Err(e) = deps.snapshot_writer.write(context_id, snapshot).await {
             scp_runtime_types::metrics::record_persistence_failure();
             tracing::warn!(
                 context_id = %context_id,
@@ -158,6 +156,75 @@ pub fn persist_state_best_effort<'d, 'c>(
                 "failed to persist context snapshot"
             );
         }
+    }
+}
+
+/// One actor's snapshot writer (ADR-049 §9).
+///
+/// A task of its own writes each snapshot through the context persistence,
+/// one at a time, in the order the actor sent them, so the writes of one
+/// context never overtake each other. A caller that drops its future during a
+/// write does not cut that write off: it lands, and the actor's next write
+/// lands after it. Clones share the one task.
+#[derive(Clone)]
+pub struct SnapshotWriter {
+    requests: tokio::sync::mpsc::Sender<SnapshotWrite>,
+}
+
+/// One queued write and the channel its outcome goes back on.
+struct SnapshotWrite {
+    context_id: String,
+    snapshot: Box<crate::context::state::ContextSnapshot>,
+    landed: tokio::sync::oneshot::Sender<Result<(), String>>,
+}
+
+/// Writes a [`SnapshotWriter`] queues before its sender waits.
+const SNAPSHOT_WRITE_QUEUE: usize = 16;
+
+impl SnapshotWriter {
+    /// Starts the writer task over `persistence`. It ends when the last
+    /// clone is dropped and the queue is drained.
+    #[must_use]
+    pub fn spawn(
+        persistence: std::sync::Arc<dyn crate::context::persistence::ContextPersistence>,
+    ) -> Self {
+        let (requests, mut queue) =
+            tokio::sync::mpsc::channel::<SnapshotWrite>(SNAPSHOT_WRITE_QUEUE);
+        tokio::spawn(async move {
+            while let Some(write) = queue.recv().await {
+                let landed = persistence
+                    .persist_context(&write.context_id, &write.snapshot)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = write.landed.send(landed);
+            }
+        });
+        Self { requests }
+    }
+
+    /// Queues `snapshot` behind every earlier write and waits for it to land.
+    ///
+    /// # Errors
+    ///
+    /// The persistence error's text, or the writer's own when its task has
+    /// stopped.
+    pub async fn write(
+        &self,
+        context_id: &str,
+        snapshot: Box<crate::context::state::ContextSnapshot>,
+    ) -> Result<(), String> {
+        let (landed, outcome) = tokio::sync::oneshot::channel();
+        self.requests
+            .send(SnapshotWrite {
+                context_id: context_id.to_owned(),
+                snapshot,
+                landed,
+            })
+            .await
+            .map_err(|_| "the snapshot writer has stopped".to_owned())?;
+        outcome
+            .await
+            .map_err(|_| "the snapshot writer stopped before the write finished".to_owned())?
     }
 }
 
@@ -198,15 +265,8 @@ pub fn persist_state_fail_closed<'d, 'c>(
     // Build the owned snapshot FIRST so the `&PerContextState` borrow is dropped
     // before the returned future — keeps this future `Send` (see
     // [`build_snapshot_for_persist`]).
-    let snapshot = build_snapshot_for_persist(state, deps, context_id);
-    // Matched by reference: `&snapshot?` would move the snapshot into a second
-    // slot of this future (clippy `large_futures`).
-    async move {
-        match snapshot {
-            Ok(ref snapshot) => persist_snapshot_fail_closed(snapshot, deps, context_id).await,
-            Err(e) => Err(e),
-        }
-    }
+    let snapshot = build_snapshot_for_persist(state, deps, context_id).map(Box::new);
+    async move { fail_closed_write(snapshot?, deps, context_id).await }
 }
 
 /// Fail-closed persist of an ALREADY-BUILT snapshot (ADR-049 §9 Class S).
@@ -229,8 +289,18 @@ pub async fn persist_snapshot_fail_closed(
     deps: &ActorDeps,
     context_id: &str,
 ) -> Result<(), ContextError> {
-    deps.persistence
-        .persist_context(context_id, snapshot)
+    fail_closed_write(Box::new(snapshot.clone()), deps, context_id).await
+}
+
+/// A [`SnapshotWriter`] write, with a failure recorded, logged and mapped to
+/// [`ContextError::PersistenceFailed`].
+async fn fail_closed_write(
+    snapshot: Box<crate::context::state::ContextSnapshot>,
+    deps: &ActorDeps,
+    context_id: &str,
+) -> Result<(), ContextError> {
+    deps.snapshot_writer
+        .write(context_id, snapshot)
         .await
         .map_err(|e| {
             scp_runtime_types::metrics::record_persistence_failure();

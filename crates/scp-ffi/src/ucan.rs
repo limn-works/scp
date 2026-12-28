@@ -38,6 +38,7 @@
 //! specification.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use pyo3::prelude::*;
 
@@ -45,14 +46,9 @@ use scp_core::crypto::ucan::Attenuation;
 use scp_core::crypto::ucan::UcanError as CoreUcanError;
 use scp_core::crypto::ucan::capability::CapabilityUri;
 use scp_core::crypto::ucan::mint::{DelegateParams, MintParams, delegate_ucan, mint_ucan};
-use scp_core::crypto::ucan::validate::{
-    CapabilityValidation, DEFAULT_CLOCK_SKEW_TOLERANCE_SECS, ValidationContext, evaluate_ucan,
-    parse_ucan, validate_ucan,
-};
+use scp_core::crypto::ucan::validate::{CapabilityValidation, parse_ucan};
 
-use crate::bridge_adapters::{
-    BridgeNonceTracker, BridgeProofResolver, BridgeRevocationChecker, DispatchDidResolver,
-};
+use crate::bridge_adapters::BridgeProofResolver;
 use crate::error::ScpPyError;
 use crate::validate;
 
@@ -267,6 +263,50 @@ fn active_ucan_role_state(
     .map_err(Into::into)
 }
 
+/// The two inputs the context actor's UCAN gate takes from this bridge: the
+/// context's revocation list and the bridge's DID resolver.
+pub(crate) fn gate_inputs(
+    bi: &crate::runtime::PyBridgeInstance,
+    context_id: &str,
+) -> Result<
+    (
+        scp_core::crypto::ucan::revoke::RevocationList,
+        scp_core::context::actor::ucan_gate::GateDidResolver,
+    ),
+    ScpPyError,
+> {
+    let revocation_list =
+        crate::runtime::with_context(bi, context_id, |rt| Ok(rt.revocation_list.clone()))?;
+    let did_resolver =
+        scp_ffi_common::ucan_gate::gate_did_resolver(crate::runtime::did_resolver(bi).cloned());
+    Ok((revocation_list, did_resolver))
+}
+
+/// Presents a token at the context's actor (spec 07 §7.2.1), with the GIL
+/// released while the actor answers. The outer error is the bridge's own
+/// failure to reach the actor; the inner one is the gate's refusal.
+pub(crate) fn present_ucan_at_actor(
+    py: Python<'_>,
+    bi: &crate::runtime::PyBridgeInstance,
+    presentation: scp_core::context::actor::ucan_gate::UcanPresentation,
+) -> Result<Result<(), scp_core::context::actor::ucan_gate::UcanGateRefusal>, ScpPyError> {
+    let supervisor = Arc::clone(crate::runtime::supervisor(bi)?);
+    crate::actor_wait::block_on_released(py, async move {
+        scp_ffi_common::ucan_gate::present_ucan(&supervisor, presentation).await
+    })
+}
+
+/// The typed error a refusal of the actor's UCAN gate raises: the pipeline
+/// step's `UcanError`, or the context's `ContextError`.
+pub(crate) fn gate_refusal(
+    refusal: scp_core::context::actor::ucan_gate::UcanGateRefusal,
+) -> ScpPyError {
+    match refusal {
+        scp_core::context::actor::ucan_gate::UcanGateRefusal::Ucan(e) => ScpPyError::from(e),
+        scp_core::context::actor::ucan_gate::UcanGateRefusal::Context(e) => ScpPyError::from(e),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PyScp methods — migrated from #[pyfunction] exports (Phase 4 PR 4, #1549).
 // ---------------------------------------------------------------------------
@@ -344,63 +384,36 @@ impl crate::scp::PyScp {
         // Read BEFORE the token parse: an unknown or actor-less context
         // refuses on its own account rather than on the shape of a
         // caller-supplied token.
-        let role_state = active_ucan_role_state(py, bi, context_id, "validate a UCAN in context")?;
-        let ceiling_strings = role_state.ceiling().to_ucan_string_set();
+        active_ucan_role_state(py, bi, context_id, "validate a UCAN in context")?;
 
         // Step 1: Parse the UCAN token using scp-core's parser.
         let parsed_token = parse_ucan(token).map_err(ScpPyError::from)?;
 
         // Parse the required capability URI.
-        let required_cap: CapabilityUri = capability.parse().map_err(|e: CoreUcanError| {
+        let required: CapabilityUri = capability.parse().map_err(|e: CoreUcanError| {
             ScpPyError::ucan(format!("invalid capability URI '{capability}': {e}"))
         })?;
 
-        // Presenting agent DID is a required parameter — never the token aud.
-        let agent_did = presenting_agent_did;
+        let proofs = build_proof_resolver(proof_tokens.as_deref())?.proofs;
+        let (revocation_list, did_resolver) = gate_inputs(bi, context_id)?;
 
-        // Build proof resolver from optional proof tokens.
-        let proof_resolver = build_proof_resolver(proof_tokens.as_deref())?;
-
-        // Execute the full 11-step validation pipeline within the context runtime.
-        // Use production DID resolver when available (#311), fallback to string-only.
-        let mut recorded = None;
-        let validated = crate::runtime::with_context(bi, context_id, |rt| {
-            let production_resolver = crate::runtime::did_resolver(bi);
-            let did_resolver =
-                DispatchDidResolver::new(production_resolver.map(std::convert::AsRef::as_ref));
-            let revocation_checker = BridgeRevocationChecker {
-                revocation_list: &rt.revocation_list,
-            };
-            let mut nonce_adapter = BridgeNonceTracker::new(&mut rt.nonce_tracker, &mut recorded);
-
-            let mut ctx = ValidationContext {
-                did_resolver: &did_resolver,
-                replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_adapter),
-                revocation_checker: &revocation_checker,
-                proof_resolver: &proof_resolver,
-                ceiling: &ceiling_strings,
-                context_creator_did: &role_state.creator_did,
-                presenting_agent_did: agent_did,
-                clock_skew_tolerance_secs: DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
-                clock: &scp_clock::SystemClock,
-                // §7.3.8: resolve caveats from the token's own signed `nb`,
-                // so Step 7b narrows every outlet edge and Step 11b enforces
-                // the presenting token's time-box. A non-outlet token carries
-                // `nb = None`, so both caveat steps are no-ops for it.
-                caveat_resolver: &scp_core::crypto::ucan::validate::TokenNbCaveatResolver,
-            };
-
-            validate_ucan(&parsed_token, &required_cap, &mut ctx).map_err(ScpPyError::from)
-        });
-
-        // Step 9 of the pipeline records the token's nonce, so write the
-        // context's nonce entries to durable storage before returning. A
-        // rejected token keeps its own error: the caller is already denied, so
-        // a durability failure on that path grants nothing.
-        let persisted = crate::runtime::persist_ucan_nonces_blocking(bi, context_id, recorded);
-        validated?;
-        persisted?;
-
+        // The context's actor runs the 11-step pipeline against the context's
+        // one nonce record and persists the record before it answers, so a
+        // token this call spends is refused at every other gate of the context.
+        present_ucan_at_actor(
+            py,
+            bi,
+            scp_core::context::actor::ucan_gate::UcanPresentation {
+                context_id: context_id.to_owned(),
+                token: parsed_token,
+                required,
+                presenting_agent_did: presenting_agent_did.to_owned(),
+                proofs,
+                did_resolver,
+                revocation_list,
+            },
+        )?
+        .map_err(gate_refusal)?;
         Ok(())
     }
 
@@ -492,15 +505,14 @@ impl crate::scp::PyScp {
         // Same two supervisor-owned inputs the enforcing `ucan_validate` reads, and
         // read at the same point, so the diagnostic report and the gate agree on
         // the ceiling, on the creator, and on when a context refuses outright.
-        let role_state = active_ucan_role_state(py, bi, context_id, "evaluate a UCAN in context")?;
-        let ceiling_strings = role_state.ceiling().to_ucan_string_set();
+        active_ucan_role_state(py, bi, context_id, "evaluate a UCAN in context")?;
 
         // Step 1: Parse the UCAN token using scp-core's parser.
         let parsed_token = parse_ucan(token).map_err(ScpPyError::from)?;
 
         // Parse the optional required capability URI. `None` => intrinsic-validity
         // diagnostic (no invoked-capability grant-match challenge).
-        let required_cap: Option<CapabilityUri> = capability
+        let required: Option<CapabilityUri> = capability
             .map(|cap| {
                 cap.parse::<CapabilityUri>().map_err(|e: CoreUcanError| {
                     ScpPyError::ucan(format!("invalid capability URI '{cap}': {e}"))
@@ -508,45 +520,26 @@ impl crate::scp::PyScp {
             })
             .transpose()?;
 
-        // The presenting agent DID is a required parameter, validated above.
-        let agent_did = presenting_agent_did;
+        let proofs = build_proof_resolver(proof_tokens.as_deref())?.proofs;
+        let (revocation_list, did_resolver) = gate_inputs(bi, context_id)?;
+        let evaluation = scp_core::context::actor::ucan_gate::UcanEvaluation {
+            context_id: context_id.to_owned(),
+            token: parsed_token,
+            required,
+            presenting_agent_did: presenting_agent_did.to_owned(),
+            proofs,
+            did_resolver,
+            revocation_list,
+        };
+        let supervisor = Arc::clone(crate::runtime::supervisor(bi)?);
 
-        // Build proof resolver from optional proof tokens.
-        let proof_resolver = build_proof_resolver(proof_tokens.as_deref())?;
-
-        // Run the read-only evaluation pipeline within the context runtime.
-        // evaluate_ucan takes `&ValidationContext` and never records the nonce,
-        // so a read-only probe of the nonce tracker suffices.
-        let result = crate::runtime::with_context(bi, context_id, |rt| {
-            let production_resolver = crate::runtime::did_resolver(bi);
-            let did_resolver =
-                DispatchDidResolver::new(production_resolver.map(std::convert::AsRef::as_ref));
-            let revocation_checker = BridgeRevocationChecker {
-                revocation_list: &rt.revocation_list,
-            };
-            let mut never_recorded = None;
-            let mut nonce_adapter =
-                BridgeNonceTracker::new(&mut rt.nonce_tracker, &mut never_recorded);
-
-            let ctx = ValidationContext {
-                did_resolver: &did_resolver,
-                replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_adapter),
-                revocation_checker: &revocation_checker,
-                proof_resolver: &proof_resolver,
-                ceiling: &ceiling_strings,
-                context_creator_did: &role_state.creator_did,
-                presenting_agent_did: agent_did,
-                clock_skew_tolerance_secs: DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
-                clock: &scp_clock::SystemClock,
-                // §7.3.8: resolve caveats from the token's own signed `nb`,
-                // so Step 7b narrows every outlet edge and Step 11b enforces
-                // the presenting token's time-box. A non-outlet token carries
-                // `nb = None`, so both caveat steps are no-ops for it.
-                caveat_resolver: &scp_core::crypto::ucan::validate::TokenNbCaveatResolver,
-            };
-
-            Ok(evaluate_ucan(&parsed_token, required_cap.as_ref(), &ctx))
-        })?;
+        // The context's actor evaluates read-only against the context's one
+        // nonce record (§7.2.4): `nonce_valid` says whether the token is still
+        // spendable in the context, and nothing is recorded.
+        let result = crate::actor_wait::block_on_released(py, async move {
+            scp_ffi_common::ucan_gate::evaluate_ucan(&supervisor, evaluation).await
+        })?
+        .map_err(ScpPyError::from)?;
 
         Ok(PyCapabilityValidation::from(result))
     }
@@ -1120,7 +1113,7 @@ pub fn register_ucan(m: &Bound<'_, PyModule>) -> PyResult<()> {
 // - Ceiling compliance
 //
 // The bridge-specific tests below verify the DID resolver, proof resolver,
-// and nonce tracker adapter implementations.
+// and the gate inputs.
 
 #[cfg(test)]
 #[allow(
@@ -1133,12 +1126,9 @@ pub fn register_ucan(m: &Bound<'_, PyModule>) -> PyResult<()> {
 mod tests {
     use super::*;
 
-    use scp_clock::Clock;
     use scp_core::crypto::ucan::UcanToken;
-    use scp_core::crypto::ucan::validate::{
-        DidResolver, NonceTracker as NonceTrackerTrait, ProofResolver, RevocationChecker,
-    };
-    use scp_ffi_common::BridgeDidResolver;
+    use scp_core::crypto::ucan::validate::{DidResolver, ProofResolver, RevocationChecker};
+    use scp_ffi_common::{BridgeDidResolver, BridgeRevocationChecker};
 
     // -----------------------------------------------------------------------
     // BridgeDidResolver
@@ -1245,33 +1235,6 @@ mod tests {
         };
         let result = resolver.resolve_proof("nonexistent-cid");
         assert!(result.is_err());
-    }
-
-    // -----------------------------------------------------------------------
-    // BridgeNonceTracker adapter
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn bridge_nonce_tracker_delegates_to_inner() {
-        use scp_clock::SystemClock;
-
-        let mut tracker =
-            scp_core::crypto::ucan::nonce::NonceTracker::new("ctx-test".to_owned(), SystemClock);
-
-        let now_millis = scp_clock::SystemClock.now_millis();
-        let now_secs = now_millis / 1000;
-        let nonce = format!("{now_millis}-aabbccdd11223344aabbccdd11223344");
-        let expiry = now_secs + 3600;
-
-        let mut recorded = None;
-        let mut adapter = BridgeNonceTracker::new(&mut tracker, &mut recorded);
-
-        // First check should succeed.
-        assert!(adapter.check_and_record(&nonce, expiry).is_ok());
-
-        // Replay should fail.
-        let result = adapter.check_and_record(&nonce, expiry);
-        assert!(matches!(result, Err(CoreUcanError::NonceReused(_))));
     }
 
     // -----------------------------------------------------------------------
@@ -2197,9 +2160,10 @@ mod tests {
     /// `ucan_durable_state::persist_revocation_list`. Instance B reopens the
     /// `SQLCipher` store, restores the context, and registers its bridge state
     /// through the readmitting registration path, so the only source of B's
-    /// revocation list and nonce tracker is the durable record A wrote. B must
-    /// refuse the first token as revoked, the second as a replay, and accept
-    /// the third.
+    /// revocation list is the durable record A wrote, and the only source of
+    /// the context's nonce record is the context snapshot A's actor persisted
+    /// when the second token was presented. B must refuse the first token as
+    /// revoked, the second as a replay, and accept the third.
     #[test]
     fn ucan_revocation_and_nonce_survive_a_bridge_instance_restart() {
         pyo3::prepare_freethreaded_python();

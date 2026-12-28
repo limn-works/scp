@@ -148,7 +148,7 @@ fn close_context_on(
     // the dispatch runs BEFORE removal. Restoring an already-
     // removed `FfiBridgeState` is not viable: it holds non-reconstructible
     // live state (channel senders, registered outlet handlers, sessions,
-    // the accumulated event log, nonce tracker, revocation list) that
+    // the accumulated event log, revocation list) that
     // `register_ffi_state` cannot rebuild.
     //
     // The receive channel lives inside the `FfiBridgeState`, so capture
@@ -10689,7 +10689,7 @@ class SlowAgreeCustody(P256Custody):
     /// happened. It then skipped the `CloseContext` dispatch, which carries
     /// the only `ContextClose` capability check on this path, released the
     /// `FfiBridgeState` — the outlet handlers, the receive-channel sender, the
-    /// event log, the nonce tracker, the revocation list — for every identity
+    /// event log, the revocation list — for every identity
     /// sharing the bridge instance, and returned success while the supervisor
     /// still served the context as `Active`.
     #[test]

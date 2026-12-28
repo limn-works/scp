@@ -33,7 +33,7 @@ actor-per-context).
 
 **FfiBridgeState** (per-context, `OnceLock<DashMap<String, _>>`): FFI-only state
 that does not duplicate Supervisor state -- outlet registry, event log, UCAN
-revocation list, nonce tracker, capability ceiling, outlet handlers, message
+revocation list, capability ceiling, outlet handlers, message
 channels.
 
 **Identity registry** (per-instance `Arc<DashMap<..>>` on `PyBridgeInstance`,

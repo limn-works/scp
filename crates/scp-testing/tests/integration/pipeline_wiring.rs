@@ -9779,11 +9779,194 @@ mod syn_scan {
         files_from_roots(roots)
     }
 
-    /// Every production source file of the one crate whose `Cargo.toml` sits
-    /// in `crate_dir`, parsed, with the same rules and panics as
-    /// [`production_files`].
+    /// Every source file of the one crate whose `Cargo.toml` sits in
+    /// `crate_dir` that some build without `test` and without the `testing`
+    /// feature compiles, parsed. A module is skipped only when its `cfg`
+    /// holds solely in such a test build ([`only_in_test_builds`]), and a file
+    /// an `include!` names is read too. Panics as [`production_files`] does,
+    /// and on an `include!` whose argument is not a string literal.
     pub fn crate_production_files(crate_dir: &Path) -> Vec<(PathBuf, syn::File)> {
-        files_from_roots(crate_roots(crate_dir))
+        files_from_roots_with(crate_roots(crate_dir), only_in_test_builds, true)
+    }
+
+    /// `true` when a `#[cfg(..)]` in `attrs` holds only in a test build:
+    /// under no assignment of its other atoms does it hold with `test` and
+    /// `feature = "testing"` both false. `cfg(test)`, `cfg(all(test, unix))`
+    /// and `cfg(any(test, feature = "testing"))` are test-only;
+    /// `cfg(any(test, unix))` and `cfg(not(test))` are not. A predicate that
+    /// does not parse, or names more than 16 other atoms, is not test-only.
+    pub fn only_in_test_builds(attrs: &[syn::Attribute]) -> bool {
+        attrs
+            .iter()
+            .filter(|attr| attr.path().is_ident("cfg"))
+            .any(|attr| match &attr.meta {
+                syn::Meta::List(list) => syn::parse2::<syn::Meta>(list.tokens.clone())
+                    .is_ok_and(|meta| !cfg_holds_outside_tests(&meta)),
+                _ => false,
+            })
+    }
+
+    /// Whether some assignment of the free atoms makes `meta` true with `test`
+    /// and `feature = "testing"` false.
+    fn cfg_holds_outside_tests(meta: &syn::Meta) -> bool {
+        const MAX_FREE_ATOMS: usize = 16;
+        let mut atoms = Vec::new();
+        cfg_free_atoms(meta, &mut atoms);
+        if atoms.len() > MAX_FREE_ATOMS {
+            return true;
+        }
+        (0u32..(1u32 << atoms.len())).any(|bits| cfg_holds(meta, &atoms, bits))
+    }
+
+    /// The combinator (`all`, `any`, `not`) of `meta` and its operands.
+    fn cfg_operands(meta: &syn::Meta) -> Option<(String, Vec<syn::Meta>)> {
+        let syn::Meta::List(list) = meta else {
+            return None;
+        };
+        let name = list.path.get_ident()?.to_string();
+        if !matches!(name.as_str(), "all" | "any" | "not") {
+            return None;
+        }
+        let operands = list
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .ok()?;
+        Some((name, operands.into_iter().collect()))
+    }
+
+    /// The key of a free atom, or `None` for `test` and
+    /// `feature = "testing"`, which a test-only build alone sets.
+    fn cfg_free_key(meta: &syn::Meta) -> Option<String> {
+        match meta {
+            syn::Meta::Path(path) if path.is_ident("test") => None,
+            syn::Meta::NameValue(nv)
+                if nv.path.is_ident("feature")
+                    && matches!(&nv.value, syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(s),
+                        ..
+                    }) if s.value() == "testing") =>
+            {
+                None
+            }
+            _ => Some(quote::ToTokens::to_token_stream(meta).to_string()),
+        }
+    }
+
+    fn cfg_free_atoms(meta: &syn::Meta, out: &mut Vec<String>) {
+        if let Some((_, operands)) = cfg_operands(meta) {
+            for operand in &operands {
+                cfg_free_atoms(operand, out);
+            }
+        } else if let Some(key) = cfg_free_key(meta)
+            && !out.contains(&key)
+        {
+            out.push(key);
+        }
+    }
+
+    fn cfg_holds(meta: &syn::Meta, atoms: &[String], bits: u32) -> bool {
+        match cfg_operands(meta) {
+            Some((name, operands)) => match name.as_str() {
+                "not" => operands.first().is_none_or(|m| !cfg_holds(m, atoms, bits)),
+                "all" => operands.iter().all(|m| cfg_holds(m, atoms, bits)),
+                _ => operands.iter().any(|m| cfg_holds(m, atoms, bits)),
+            },
+            None => cfg_free_key(meta).is_some_and(|key| {
+                atoms
+                    .iter()
+                    .position(|atom| *atom == key)
+                    .is_some_and(|at| bits & (1 << at) != 0)
+            }),
+        }
+    }
+
+    /// The files every `include!` in `file`'s items names, resolved against
+    /// `dir`, outside items that `skip` drops.
+    ///
+    /// # Panics
+    ///
+    /// On an `include!` whose argument is not a string literal: a scan that
+    /// cannot read the file proves nothing about it.
+    pub fn included_files(
+        file: &syn::File,
+        dir: &Path,
+        skip: fn(&[syn::Attribute]) -> bool,
+    ) -> Vec<PathBuf> {
+        struct Includes<'d> {
+            dir: &'d Path,
+            skip: fn(&[syn::Attribute]) -> bool,
+            found: Vec<PathBuf>,
+        }
+        impl<'ast> Visit<'ast> for Includes<'_> {
+            fn visit_item(&mut self, node: &'ast syn::Item) {
+                if !(self.skip)(item_attrs(node)) {
+                    visit::visit_item(self, node);
+                }
+            }
+            fn visit_impl_item(&mut self, node: &'ast syn::ImplItem) {
+                if !(self.skip)(impl_item_attrs(node)) {
+                    visit::visit_impl_item(self, node);
+                }
+            }
+            fn visit_macro(&mut self, node: &'ast syn::Macro) {
+                if node
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.ident == "include")
+                {
+                    let rel: syn::LitStr = syn::parse2(node.tokens.clone()).unwrap_or_else(|e| {
+                        panic!(
+                            "include! of a non-literal path under {}: {e}",
+                            self.dir.display()
+                        )
+                    });
+                    self.found.push(self.dir.join(rel.value()));
+                }
+                visit::visit_macro(self, node);
+            }
+        }
+        let mut includes = Includes {
+            dir,
+            skip,
+            found: Vec::new(),
+        };
+        includes.visit_file(file);
+        includes.found
+    }
+
+    /// The attributes of `item`.
+    pub fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
+        match item {
+            syn::Item::Const(i) => &i.attrs,
+            syn::Item::Enum(i) => &i.attrs,
+            syn::Item::ExternCrate(i) => &i.attrs,
+            syn::Item::Fn(i) => &i.attrs,
+            syn::Item::ForeignMod(i) => &i.attrs,
+            syn::Item::Impl(i) => &i.attrs,
+            syn::Item::Macro(i) => &i.attrs,
+            syn::Item::Mod(i) => &i.attrs,
+            syn::Item::Static(i) => &i.attrs,
+            syn::Item::Struct(i) => &i.attrs,
+            syn::Item::Trait(i) => &i.attrs,
+            syn::Item::TraitAlias(i) => &i.attrs,
+            syn::Item::Type(i) => &i.attrs,
+            syn::Item::Union(i) => &i.attrs,
+            syn::Item::Use(i) => &i.attrs,
+            _ => &[],
+        }
+    }
+
+    /// The attributes of `item`.
+    pub fn impl_item_attrs(item: &syn::ImplItem) -> &[syn::Attribute] {
+        match item {
+            syn::ImplItem::Const(i) => &i.attrs,
+            syn::ImplItem::Fn(i) => &i.attrs,
+            syn::ImplItem::Type(i) => &i.attrs,
+            syn::ImplItem::Macro(i) => &i.attrs,
+            _ => &[],
+        }
     }
 
     /// The crate roots of the crate in `crate_dir`: `src/lib.rs`,
@@ -9809,9 +9992,24 @@ mod syn_scan {
 
     /// The files of the module trees under `roots`, parsed.
     fn files_from_roots(roots: Vec<PathBuf>) -> Vec<(PathBuf, syn::File)> {
+        files_from_roots_with(roots, gated_on_test, false)
+    }
+
+    /// The files of the module trees under `roots`, parsed, skipping each
+    /// module `skip` drops, and reading each file an `include!` names when
+    /// `follow_includes` is set.
+    fn files_from_roots_with(
+        roots: Vec<PathBuf>,
+        skip: fn(&[syn::Attribute]) -> bool,
+        follow_includes: bool,
+    ) -> Vec<(PathBuf, syn::File)> {
         let mut files = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut pending = roots;
         while let Some(path) = pending.pop() {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
             let src = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
             let file =
@@ -9825,7 +10023,10 @@ mod syn_scan {
             } else {
                 parent.join(path.file_stem().expect("file stem"))
             };
-            declared_modules(&file.items, &parent, &base, &mut pending);
+            declared_modules(&file.items, &parent, &base, &mut pending, skip);
+            if follow_includes {
+                pending.extend(included_files(&file, &parent, skip));
+            }
             files.push((path, file));
         }
         files
@@ -9833,12 +10034,18 @@ mod syn_scan {
 
     /// Pushes the file of every non-test `mod name;` in `items`, descending
     /// into inline non-test modules.
-    fn declared_modules(items: &[syn::Item], dir: &Path, base: &Path, out: &mut Vec<PathBuf>) {
+    fn declared_modules(
+        items: &[syn::Item],
+        dir: &Path,
+        base: &Path,
+        out: &mut Vec<PathBuf>,
+        skip: fn(&[syn::Attribute]) -> bool,
+    ) {
         for item in items {
             let syn::Item::Mod(module) = item else {
                 continue;
             };
-            if gated_on_test(&module.attrs) {
+            if skip(&module.attrs) {
                 continue;
             }
             let name = module.ident.to_string();
@@ -9854,7 +10061,7 @@ mod syn_scan {
             });
             if let Some((_, inner)) = &module.content {
                 let inner_base = base.join(&name);
-                declared_modules(inner, dir, &inner_base, out);
+                declared_modules(inner, dir, &inner_base, out, skip);
                 continue;
             }
             let candidates = explicit.map_or_else(
@@ -11899,8 +12106,8 @@ fn witness_names_in(tokens: proc_macro2::TokenStream) -> usize {
 }
 
 /// Counts every occurrence of the two names in production code and the
-/// subset in admitted forms; test-gated items are skipped
-/// ([`syn_scan::gated_on_test`]).
+/// subset in admitted forms; an item is skipped only when it compiles solely
+/// in a test build ([`syn_scan::only_in_test_builds`]).
 #[derive(Default)]
 struct WitnessVisitor {
     seen: usize,
@@ -11918,42 +12125,26 @@ impl WitnessVisitor {
 }
 
 impl<'ast> syn::visit::Visit<'ast> for WitnessVisitor {
+    fn visit_file(&mut self, node: &'ast syn::File) {
+        if !syn_scan::only_in_test_builds(&node.attrs) {
+            syn::visit::visit_file(self, node);
+        }
+    }
+
     fn visit_item(&mut self, node: &'ast syn::Item) {
-        let attrs: &[syn::Attribute] = match node {
-            syn::Item::Const(i) => &i.attrs,
-            syn::Item::Enum(i) => &i.attrs,
-            syn::Item::Fn(i) => &i.attrs,
-            syn::Item::Impl(i) => &i.attrs,
-            syn::Item::Macro(i) => &i.attrs,
-            syn::Item::Mod(i) => &i.attrs,
-            syn::Item::Static(i) => &i.attrs,
-            syn::Item::Struct(i) => &i.attrs,
-            syn::Item::Trait(i) => &i.attrs,
-            syn::Item::Type(i) => &i.attrs,
-            syn::Item::Union(i) => &i.attrs,
-            syn::Item::Use(i) => &i.attrs,
-            _ => &[],
-        };
-        if !syn_scan::gated_on_test(attrs) {
+        if !syn_scan::only_in_test_builds(syn_scan::item_attrs(node)) {
             syn::visit::visit_item(self, node);
         }
     }
 
     fn visit_impl_item(&mut self, node: &'ast syn::ImplItem) {
-        let attrs: &[syn::Attribute] = match node {
-            syn::ImplItem::Const(i) => &i.attrs,
-            syn::ImplItem::Fn(i) => &i.attrs,
-            syn::ImplItem::Type(i) => &i.attrs,
-            syn::ImplItem::Macro(i) => &i.attrs,
-            _ => &[],
-        };
-        if !syn_scan::gated_on_test(attrs) {
+        if !syn_scan::only_in_test_builds(syn_scan::impl_item_attrs(node)) {
             syn::visit::visit_impl_item(self, node);
         }
     }
 
     fn visit_local(&mut self, node: &'ast syn::Local) {
-        if !syn_scan::gated_on_test(&node.attrs) {
+        if !syn_scan::only_in_test_builds(&node.attrs) {
             syn::visit::visit_local(self, node);
         }
     }
@@ -12257,4 +12448,692 @@ fn gated_admission_and_key_request_read_one_revocation_source() {
             "{gate} must not read a revocation set by its field"
         );
     }
+}
+
+/// The witness scan skips an item only when it compiles solely in a test
+/// build (`test` or `feature = "testing"`), so code behind
+/// `cfg(any(test, unix))` ships and is scanned. The crate walk reads a file an
+/// `include!` names and a module behind such a `cfg`.
+#[test]
+fn the_witness_scan_skips_only_test_builds_and_follows_include() {
+    let checks_under = |cfg: &str| {
+        witness_use_in(&format!(
+            "#[cfg({cfg})]\nfn f(c: &C) {{ let _ = c.check_envelope(&n, t); }}\n"
+        ))
+        .check_calls
+    };
+    for test_only in [
+        "test",
+        "all(test, unix)",
+        "feature = \"testing\"",
+        "any(test, feature = \"testing\")",
+    ] {
+        assert_eq!(
+            checks_under(test_only),
+            0,
+            "cfg({test_only}) compiles only in a test build"
+        );
+    }
+    for shipped in [
+        "any(test, unix)",
+        "not(test)",
+        "unix",
+        "any(test, not(feature = \"testing\"))",
+    ] {
+        assert_eq!(
+            checks_under(shipped),
+            1,
+            "cfg({shipped}) compiles in a production build"
+        );
+    }
+    let file_level = witness_use_in(
+        "#![cfg(any(test, unix))]\nfn f(c: &C) { let _ = c.check_envelope(&n, t); }\n",
+    );
+    assert_eq!(
+        file_level.check_calls, 1,
+        "a file-level cfg follows the same rule"
+    );
+
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("witness-include-fixture");
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).expect("create the fixture crate");
+    let call = "fn g(c: &C) { let _ = c.check_envelope(&n, t); }\n";
+    for (path, text) in [
+        (dir.join("Cargo.toml"), "[package]\nname = \"fixture\"\n"),
+        (
+            src.join("lib.rs"),
+            "#[cfg(any(test, unix))]\nmod shipped;\ninclude!(\"included.rs\");\n\
+             #[cfg(test)]\nmod tests;\n",
+        ),
+        (src.join("included.rs"), call),
+        (src.join("shipped.rs"), call),
+        (src.join("tests.rs"), call),
+    ] {
+        std::fs::write(&path, text).expect("write a fixture file");
+    }
+    let files = syn_scan::crate_production_files(&dir);
+    let checks: usize = files
+        .iter()
+        .map(|(_, file)| WitnessVisitor::of(file).check_calls)
+        .sum();
+    assert_eq!(
+        checks, 2,
+        "the included file and the module behind cfg(any(test, unix)) are scanned, \
+         the test module is not"
+    );
+}
+
+/// The crate walk refuses an `include!` whose path it cannot read.
+#[test]
+#[should_panic(expected = "include! of a non-literal path")]
+fn the_witness_walk_refuses_an_include_it_cannot_read() {
+    let file = syn::parse_file("include!(concat!(env!(\"OUT_DIR\"), \"/x.rs\"));")
+        .expect("the fixture parses");
+    let _ = syn_scan::included_files(
+        &file,
+        std::path::Path::new("/w"),
+        syn_scan::only_in_test_builds,
+    );
+}
+
+/// The type whose constructions the one-record scan pins: the per-context
+/// UCAN nonce tracker of ADR-016 step 9. The step-9 trait shares the name.
+const TRACKER_TYPE: &str = "NonceTracker";
+/// Every function of `nonce::NonceTracker` that returns a new tracker.
+const TRACKER_CONSTRUCTORS: [&str; 7] = [
+    "new",
+    "with_max_capacity",
+    "from_bytes",
+    "from_bytes_with_capacity",
+    "from_snapshot",
+    "from_snapshot_with_admission",
+    "from_snapshot_with_capacity",
+];
+
+/// What one file's production code does with [`TRACKER_TYPE`].
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TrackerUse {
+    /// Calls of a [`TRACKER_CONSTRUCTORS`] function on a path naming the type.
+    constructions: usize,
+    /// Occurrences of the name outside every admitted form: a construction
+    /// (above), a type, a trait bound, the trait's declaration and an `impl`
+    /// of the trait for another type, and a `use` that does not rename (or
+    /// renames to `_`). A rename, a type alias, a function value, an `impl`
+    /// for the type and a macro body each land here.
+    unadmitted: usize,
+}
+
+/// The identifiers in `tokens` that are [`TRACKER_TYPE`], macro bodies
+/// included.
+fn tracker_names_in(tokens: proc_macro2::TokenStream) -> usize {
+    tokens
+        .into_iter()
+        .map(|tree| match tree {
+            proc_macro2::TokenTree::Ident(ident) => usize::from(ident == TRACKER_TYPE),
+            proc_macro2::TokenTree::Group(group) => tracker_names_in(group.stream()),
+            proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Literal(_) => 0,
+        })
+        .sum()
+}
+
+/// Segments of `path` that are [`TRACKER_TYPE`].
+fn tracker_segments(path: &syn::Path) -> usize {
+    path.segments
+        .iter()
+        .filter(|s| s.ident == TRACKER_TYPE)
+        .count()
+}
+
+/// Counts every occurrence of [`TRACKER_TYPE`] in production code and the
+/// subset in admitted forms; an item is skipped only when it compiles solely
+/// in a test build ([`syn_scan::only_in_test_builds`]).
+#[derive(Default)]
+struct TrackerVisitor {
+    seen: usize,
+    admitted: usize,
+    constructions: usize,
+}
+
+impl TrackerVisitor {
+    fn of(file: &syn::File) -> TrackerUse {
+        let mut visitor = Self::default();
+        syn::visit::Visit::visit_file(&mut visitor, file);
+        TrackerUse {
+            constructions: visitor.constructions,
+            unadmitted: visitor.seen - visitor.admitted,
+        }
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for TrackerVisitor {
+    fn visit_file(&mut self, node: &'ast syn::File) {
+        if !syn_scan::only_in_test_builds(&node.attrs) {
+            syn::visit::visit_file(self, node);
+        }
+    }
+
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        if !syn_scan::only_in_test_builds(syn_scan::item_attrs(node)) {
+            syn::visit::visit_item(self, node);
+        }
+    }
+
+    fn visit_impl_item(&mut self, node: &'ast syn::ImplItem) {
+        if !syn_scan::only_in_test_builds(syn_scan::impl_item_attrs(node)) {
+            syn::visit::visit_impl_item(self, node);
+        }
+    }
+
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        if !syn_scan::only_in_test_builds(&node.attrs) {
+            syn::visit::visit_local(self, node);
+        }
+    }
+
+    fn visit_ident(&mut self, node: &'ast proc_macro2::Ident) {
+        self.seen += usize::from(node == TRACKER_TYPE);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        syn::visit::visit_macro(self, node);
+        self.seen += tracker_names_in(node.tokens.clone());
+    }
+
+    fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
+        self.admitted += tracker_segments(&node.path);
+        syn::visit::visit_type_path(self, node);
+    }
+
+    fn visit_trait_bound(&mut self, node: &'ast syn::TraitBound) {
+        self.admitted += tracker_segments(&node.path);
+        syn::visit::visit_trait_bound(self, node);
+    }
+
+    fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
+        self.admitted += usize::from(node.ident == TRACKER_TYPE);
+        syn::visit::visit_item_trait(self, node);
+    }
+
+    fn visit_use_tree(&mut self, node: &'ast syn::UseTree) {
+        match node {
+            syn::UseTree::Name(name) => self.admitted += usize::from(name.ident == TRACKER_TYPE),
+            syn::UseTree::Rename(rename) => {
+                self.admitted += usize::from(rename.ident == TRACKER_TYPE && rename.rename == "_");
+            }
+            syn::UseTree::Path(_) | syn::UseTree::Glob(_) | syn::UseTree::Group(_) => {}
+        }
+        syn::visit::visit_use_tree(self, node);
+    }
+
+    fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
+        // An alias is a second name for the type: nothing in it is admitted.
+        self.seen += tracker_names_in(quote::ToTokens::to_token_stream(node));
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        // An `impl` for the type reaches its constructors through `Self`.
+        if tracker_names_in(quote::ToTokens::to_token_stream(&*node.self_ty)) > 0 {
+            self.seen += tracker_names_in(quote::ToTokens::to_token_stream(node));
+        } else {
+            if let Some((_, path, _)) = &node.trait_ {
+                self.admitted += tracker_segments(path);
+            }
+            syn::visit::visit_item_impl(self, node);
+        }
+    }
+
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        // A path in value position (a function value, a callee the call arm
+        // below does not admit) is not a type: count it, admit nothing.
+        self.seen += tracker_names_in(quote::ToTokens::to_token_stream(node));
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(callee) = &*node.func
+            && let Some(last) = callee.path.segments.last()
+        {
+            let named = tracker_names_in(quote::ToTokens::to_token_stream(callee));
+            let type_named = callee.qself.as_ref().map_or(0, |q| {
+                tracker_names_in(quote::ToTokens::to_token_stream(&*q.ty))
+            }) + tracker_segments(&callee.path);
+            if type_named > 0 && TRACKER_CONSTRUCTORS.iter().any(|c| last.ident == c) {
+                self.constructions += 1;
+                self.seen += named;
+                self.admitted += named;
+                for attr in &node.attrs {
+                    syn::visit::Visit::visit_attribute(self, attr);
+                }
+                for arg in &node.args {
+                    syn::visit::Visit::visit_expr(self, arg);
+                }
+                return;
+            }
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
+}
+
+/// What `src`'s production code does with the tracker type.
+fn tracker_use_in(src: &str) -> TrackerUse {
+    TrackerVisitor::of(&syn::parse_file(src).expect("a fixture parses"))
+}
+
+/// Spec 07 §7.2.1 step 9: a context keeps one record of the UCAN nonces it
+/// has seen, and every gate of the domain consults and writes it, so a token
+/// presented at one gate is refused at every other.
+///
+/// The record is `GovernanceClassS::ucan_nonce_tracker`, built where a
+/// context's state is built (two sites in `state.rs`), restored
+/// (`GovernanceClassS::restore`) or imported and restored by the lifecycle
+/// helpers (two sites). No bridge, actor or helper builds another: every
+/// bridge gate presents its token to the context's actor through
+/// `scp_ffi_common::ucan_gate`. Rust visibility cannot confine the
+/// constructors to the code that owns a context's state, which lives in other
+/// crates than `scp-protocol`, so this pins them over the syntax tree of every
+/// shipped crate, whatever path names the type. A tracker built from another
+/// one's bytes or snapshot is a construction too. The step-9 trait's
+/// implementations are pinned by the capability-impl inventory.
+#[test]
+fn a_context_has_one_ucan_nonce_record() {
+    let mut found = std::collections::BTreeMap::new();
+    let mut unadmitted = Vec::new();
+    for (path, file) in shipped_crate_files() {
+        if path == "crates/scp-protocol/src/crypto/ucan/nonce.rs" {
+            continue;
+        }
+        let uses = TrackerVisitor::of(&file);
+        if uses.unadmitted > 0 {
+            unadmitted.push(format!("{path}: {}", uses.unadmitted));
+        }
+        if uses.constructions > 0 {
+            found.insert(path, uses.constructions);
+        }
+    }
+    assert!(
+        unadmitted.is_empty(),
+        "the tracker type is named in a form the scan does not admit \
+         (a rename, a type alias, a function value, an impl for the type, a macro body): \
+         {unadmitted:?}"
+    );
+    let expect: std::collections::BTreeMap<String, usize> = [
+        ("crates/scp-runtime-core/src/context/state.rs", 3),
+        ("crates/scp-runtime-lifecycle/src/helpers.rs", 2),
+    ]
+    .into_iter()
+    .map(|(path, count)| (path.to_owned(), count))
+    .collect();
+    assert_eq!(
+        found, expect,
+        "a UCAN nonce tracker is built only where a context's state is built, \
+         restored or imported (constructions per file)"
+    );
+}
+
+/// The one-record scan's forms. Each must-fail spelling (a bridge that builds
+/// a tracker, a rename, a type alias, a function value, an `impl` for the
+/// type, a macro body) counts; a type, a trait bound, the trait's declaration
+/// and a trait `impl` for another type are admitted; a comment, a string and a
+/// test-gated item count nothing.
+#[test]
+fn the_tracker_scan_counts_every_form() {
+    let bridge = tracker_use_in(
+        "use scp_core::crypto::ucan::nonce::NonceTracker;\n\
+         struct S { t: NonceTracker<SystemClock> }\n\
+         fn load(id: &str) -> S { S { t: NonceTracker::new(id.to_owned(), SystemClock) } }\n\
+         fn back(b: &[u8]) -> NonceTracker<SystemClock> { \
+         scp_core::crypto::ucan::nonce::NonceTracker::from_bytes(b, SystemClock).unwrap() }\n",
+    );
+    assert_eq!(
+        bridge,
+        TrackerUse {
+            constructions: 2,
+            unadmitted: 0
+        },
+        "a bridge's own tracker counts as a construction"
+    );
+
+    let alias = tracker_use_in(
+        "use scp_core::crypto::ucan::nonce::NonceTracker as Tracker;\n\
+         fn f() -> Tracker<C> { Tracker::new(i, c) }\n",
+    );
+    assert_eq!(alias.unadmitted, 1, "a renaming use must fail: {alias:?}");
+
+    let type_alias = tracker_use_in(
+        "type Tracker = nonce::NonceTracker<SystemClock>;\nfn f() -> Tracker { Tracker::new(i, c) }\n",
+    );
+    assert_eq!(
+        type_alias.unadmitted, 1,
+        "a type alias must fail: {type_alias:?}"
+    );
+
+    let value = tracker_use_in("fn f() { let mk = NonceTracker::new; let _ = mk(i, c); }\n");
+    assert_eq!(
+        value,
+        TrackerUse {
+            constructions: 0,
+            unadmitted: 1
+        },
+        "a function value must fail"
+    );
+
+    let in_impl = tracker_use_in(
+        "impl<C> Make for NonceTracker<C> { fn make(i: String, c: C) -> Self { Self::new(i, c) } }\n",
+    );
+    assert_eq!(
+        in_impl.unadmitted, 2,
+        "an impl for the type must fail: {in_impl:?}"
+    );
+
+    let in_macro = tracker_use_in("fn f() { let _ = build!(NonceTracker::new(i, c)); }\n");
+    assert_eq!(
+        in_macro.unadmitted, 1,
+        "a macro body must fail: {in_macro:?}"
+    );
+
+    let admitted = tracker_use_in(
+        "use super::validate::NonceTracker as _;\n\
+         pub trait NonceTracker { fn record(&mut self); }\n\
+         impl NonceTracker for Other { fn record(&mut self) {} }\n\
+         fn f<N: validate::NonceTracker>(n: &mut N, d: &mut (dyn NonceTracker + Send), \
+         t: &nonce::NonceTracker<C>) {}\n\
+         fn g() { let _ = <NonceTracker<C>>::from_snapshot(i, e, c); }\n",
+    );
+    assert_eq!(
+        admitted,
+        TrackerUse {
+            constructions: 1,
+            unadmitted: 0
+        },
+        "a type, a bound, the trait and a qualified construction are admitted"
+    );
+
+    let inert = tracker_use_in(
+        "// NonceTracker::new(i, c);\n\
+         /// [`NonceTracker::new`]\n\
+         fn f() { let _ = \"NonceTracker::new(\"; }\n\
+         #[cfg(test)]\nmod tests { fn t() { let _ = NonceTracker::new(i, c); } }\n\
+         #[cfg(any(test, feature = \"testing\"))]\nfn fixture() { let _ = NonceTracker::new(i, c); }\n",
+    );
+    assert_eq!(
+        inert,
+        TrackerUse::default(),
+        "nothing here is production code"
+    );
+
+    let platform = tracker_use_in("#[cfg(unix)]\nfn f() { let _ = NonceTracker::new(i, c); }\n");
+    assert_eq!(
+        platform.constructions, 1,
+        "a platform cfg is production code"
+    );
+}
+
+/// Calls of `persist_context(context_id, snapshot)` outside a
+/// `persist_context` body (a backend that delegates), in production code.
+#[derive(Default)]
+struct SnapshotWriteVisitor {
+    in_delegation: bool,
+    writes: usize,
+}
+
+impl SnapshotWriteVisitor {
+    fn of(file: &syn::File) -> usize {
+        let mut visitor = Self::default();
+        syn::visit::Visit::visit_file(&mut visitor, file);
+        visitor.writes
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for SnapshotWriteVisitor {
+    fn visit_file(&mut self, node: &'ast syn::File) {
+        if !syn_scan::only_in_test_builds(&node.attrs) {
+            syn::visit::visit_file(self, node);
+        }
+    }
+
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        if !syn_scan::only_in_test_builds(syn_scan::item_attrs(node)) {
+            syn::visit::visit_item(self, node);
+        }
+    }
+
+    fn visit_impl_item(&mut self, node: &'ast syn::ImplItem) {
+        if syn_scan::only_in_test_builds(syn_scan::impl_item_attrs(node)) {
+            return;
+        }
+        let outer = self.in_delegation;
+        if let syn::ImplItem::Fn(f) = node {
+            self.in_delegation = f.sig.ident == "persist_context";
+        }
+        syn::visit::visit_impl_item(self, node);
+        self.in_delegation = outer;
+    }
+
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        if !syn_scan::only_in_test_builds(&node.attrs) {
+            syn::visit::visit_local(self, node);
+        }
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if node.method == "persist_context" && node.args.len() == 2 && !self.in_delegation {
+            self.writes += 1;
+        }
+        syn::visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(callee) = &*node.func
+            && callee
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "persist_context")
+            && !self.in_delegation
+        {
+            self.writes += 1;
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        // A write inside a macro body cannot be read here: count it.
+        self.writes += quote::ToTokens::to_token_stream(&node.tokens)
+            .into_iter()
+            .filter(|t| matches!(t, proc_macro2::TokenTree::Ident(i) if i == "persist_context"))
+            .count();
+        syn::visit::visit_macro(self, node);
+    }
+}
+
+/// Lows row L2: a context's snapshot record has one writer per actor, so a
+/// write a caller dropped (a handler timeout) lands before the next one and
+/// cannot overwrite a compensating write made after it. Every snapshot write
+/// of a running context goes through `ActorDeps::snapshot_writer`, one queue
+/// drained by one task in order (`context/snapshot.rs`). The one other writer
+/// is the first-state record (`context/shared/lifecycle.rs`), which writes a
+/// new context's first snapshot, or puts back the prior one, under the
+/// `claim_first_state` claim and its own write-progress guard.
+#[test]
+fn every_snapshot_write_goes_through_the_actor_writer() {
+    let found: std::collections::BTreeMap<String, usize> = shipped_crate_files()
+        .into_iter()
+        .map(|(path, file)| (path, SnapshotWriteVisitor::of(&file)))
+        .filter(|(_, writes)| *writes > 0)
+        .collect();
+    let expect: std::collections::BTreeMap<String, usize> = [
+        ("crates/scp-runtime-core/src/context/snapshot.rs", 1),
+        ("crates/scp-runtime-core/src/context/shared/lifecycle.rs", 2),
+    ]
+    .into_iter()
+    .map(|(path, count)| (path.to_owned(), count))
+    .collect();
+    assert_eq!(
+        found, expect,
+        "a context snapshot is written only by the actor's snapshot writer and \
+         the first-state record (writes per file)"
+    );
+    let flush = extract_fn_body(
+        include_str!("../../../../crates/scp-runtime-lifecycle/src/handler.rs"),
+        "handle_flush_snapshot_actor",
+    )
+    .expect("handle_flush_snapshot_actor is defined");
+    assert!(
+        flush.contains("snapshot_writer"),
+        "the flush handler writes through the actor's snapshot writer"
+    );
+}
+
+/// The snapshot-write scan's forms: a direct write counts, a delegating
+/// backend does not, a one-argument method of another type does not, and a
+/// test-gated write does not.
+#[test]
+fn the_snapshot_write_scan_counts_every_form() {
+    let writes = |src: &str| SnapshotWriteVisitor::of(&syn::parse_file(src).expect("parses"));
+    assert_eq!(
+        writes("fn f(d: &D) { let _ = d.persistence.persist_context(id, &s); }"),
+        1,
+        "a direct write counts"
+    );
+    assert_eq!(
+        writes("fn f(p: &P) { let _ = ContextPersistence::persist_context(p, id, &s); }"),
+        1,
+        "a qualified call counts"
+    );
+    assert_eq!(
+        writes("fn f(p: &P) { let _ = run!(p.persist_context(id, &s)); }"),
+        1,
+        "a macro body counts"
+    );
+    assert_eq!(
+        writes(
+            "impl ContextPersistence for W { async fn persist_context(&self, id: &str, s: &S) \
+             -> R { self.inner.persist_context(id, s).await } }"
+        ),
+        0,
+        "a delegating backend is not a writer"
+    );
+    assert_eq!(
+        writes("fn f(c: &mut Client) { c.persist_context(id); }"),
+        0,
+        "another type's one-argument method is not a snapshot write"
+    );
+    assert_eq!(
+        writes("#[cfg(test)]\nmod tests { fn t(p: &P) { let _ = p.persist_context(id, &s); } }"),
+        0,
+        "a test-gated write is not production code"
+    );
+}
+
+/// Every bridge gate of the UCAN replay domain presents its token to the
+/// context's actor (spec 07 §7.2.1) and runs no pipeline of its own.
+#[test]
+fn every_bridge_ucan_gate_presents_to_the_context_actor() {
+    let pyo3_mcp = include_str!("../../../../crates/scp-ffi/src/mcp.rs");
+    for (bridge, src, gate, callee) in [
+        (
+            "PyO3",
+            PYO3_UCAN_SRC,
+            "ucan_validate",
+            "present_ucan_at_actor(",
+        ),
+        (
+            "PyO3",
+            PYO3_UCAN_SRC,
+            "ucan_evaluate",
+            "ucan_gate::evaluate_ucan(",
+        ),
+        (
+            "PyO3",
+            PYO3_OUTLETS_SRC,
+            "validate_outlet_ucan",
+            "present_ucan_at_actor(",
+        ),
+        ("PyO3", pyo3_mcp, "outlet_grant", "ucan_gate::outlet_grant("),
+        (
+            "NAPI",
+            NAPI_UCAN_SRC,
+            "ucan_validate_on",
+            "ucan_gate::present_ucan(",
+        ),
+        (
+            "NAPI",
+            NAPI_UCAN_SRC,
+            "ucan_evaluate_on",
+            "ucan_gate::evaluate_ucan(",
+        ),
+        (
+            "NAPI",
+            NAPI_OUTLETS_SRC,
+            "validate_ucan_for_outlet",
+            "ucan_gate::present_ucan(",
+        ),
+        (
+            "UniFFI",
+            UNIFFI_BRIDGE_SRC,
+            "ucan_validate",
+            "ucan_gate::present_ucan(",
+        ),
+        (
+            "UniFFI",
+            UNIFFI_BRIDGE_SRC,
+            "ucan_evaluate",
+            "ucan_gate::evaluate_ucan(",
+        ),
+        (
+            "UniFFI",
+            UNIFFI_BRIDGE_SRC,
+            "validate_outlet_ucan_uniffi",
+            "ucan_gate::present_ucan(",
+        ),
+        (
+            "UniFFI",
+            UNIFFI_BRIDGE_SRC,
+            "outlet_grant",
+            "ucan_gate::outlet_grant(",
+        ),
+    ] {
+        let body = extract_fn_body(src, gate).unwrap_or_else(|| panic!("{bridge} {gate} exists"));
+        assert!(
+            body.contains(callee),
+            "{bridge} {gate} must present its token to the context actor through {callee}"
+        );
+        for local in ["validate_ucan(", "ValidationContext", "NonceTracker"] {
+            assert!(
+                !body.contains(local),
+                "{bridge} {gate} must not run the pipeline itself ({local})"
+            );
+        }
+    }
+    assert!(
+        fn_body_contains(
+            PYO3_UCAN_SRC,
+            "present_ucan_at_actor",
+            "ucan_gate::present_ucan("
+        ),
+        "PyO3 present_ucan_at_actor dispatches to the context actor"
+    );
+}
+
+/// The actor's two UCAN gates run against the context's one record: the
+/// throwing gate with the defense that records, the read-only evaluation
+/// with the probe that holds the tracker by shared reference.
+#[test]
+fn the_actor_ucan_gates_read_the_one_record() {
+    let helpers =
+        include_str!("../../../../crates/scp-runtime-governance/src/helpers/ucan_gate.rs");
+    let present = extract_fn_body(helpers, "present_ucan").expect("present_ucan exists");
+    assert!(
+        present.contains("ReplayDefense::Tracked(") && present.contains("ucan_nonce_tracker"),
+        "the actor's throwing gate records in the context's tracker"
+    );
+    let evaluate =
+        extract_fn_body(helpers, "evaluate_ucan_in_context").expect("evaluate_ucan_in_context");
+    assert!(
+        evaluate.contains("ReplayProbe::Tracked(&state.governance().class_s.ucan_nonce_tracker)"),
+        "the actor's evaluation probes the context's tracker read-only"
+    );
+    assert!(
+        !evaluate.contains("ReplayDefense"),
+        "the evaluation holds no defense that records"
+    );
 }

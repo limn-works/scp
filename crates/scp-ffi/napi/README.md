@@ -21,9 +21,8 @@ through `runtime::supervisor()`. This replaced the previously-shared
 mandatory-config API rule.
 
 **UCAN state registry**: A separate `DashMap<String, UcanContextState>` stores
-per-context UCAN validation state (revocation lists, nonce trackers, capability
-ceilings, event logs). This is not duplicated from the Supervisor -- the
-Supervisor does not track UCAN revocation or nonces.
+per-context UCAN validation state (revocation lists, capability ceilings, event logs). The context's record
+of seen UCAN nonces lives in its Supervisor actor, not here.
 
 **Tokio runtime**: Multi-threaded, created lazily via `OnceLock::get_or_init`.
 napi-rs `#[napi]` async functions run on this runtime and resolve JS Promises

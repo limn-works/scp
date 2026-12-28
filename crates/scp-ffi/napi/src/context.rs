@@ -1431,7 +1431,7 @@ pub(crate) async fn context_close_on(
     // holder of the handle can release this bridge's `UcanContextState` once
     // the supervisor reports no actor or a terminal state. The release marks
     // the id, and `crate::runtime::ensure_registered` refuses to rebuild a
-    // marked id's revocation list and nonce tracker.
+    // marked id's revocation list.
     //
     // `Poisoned` and `MigratingOut` refuse because a release while the
     // context can still return to `Active` would leave the `Active` context

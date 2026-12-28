@@ -925,18 +925,30 @@ where
     S: BuildHasher,
 {
     let parsed = parse_ucan(encoded_token)?;
-    // SCP-OUT-014: pick the split stem from the outlet's registered kind.
-    // Query outlets require `outlet_query:{id}` (or wildcard `outlet_query:*`);
-    // Action outlets require `outlet_call:{id}` (or wildcard `outlet_call:*`).
-    // Cross-class delegations (parent `outlet_query:*` → child `outlet_call:x`)
-    // are rejected automatically by `CapabilityUri::matches` because the
-    // `resource` strings differ.
+    validate_ucan(
+        &parsed,
+        &outlet_invocation_capability(context_id, outlet_name, kind),
+        ctx,
+    )
+}
+
+/// The capability an invocation of `outlet_name` requires (SCP-OUT-014).
+///
+/// It is `outlet_query:{outlet_name}` for a Query outlet and
+/// `outlet_call:{outlet_name}` for an Action outlet. The two stems
+/// are independent, so a cross-class delegation (parent `outlet_query:*` to
+/// child `outlet_call:x`) fails `CapabilityUri::matches`.
+#[must_use]
+pub fn outlet_invocation_capability(
+    context_id: &str,
+    outlet_name: &str,
+    kind: scp_protocol::context::outlets::OutletKind,
+) -> CapabilityUri {
     let resource = match kind {
         scp_protocol::context::outlets::OutletKind::Query => "outlet_query",
         scp_protocol::context::outlets::OutletKind::Action => "outlet_call",
     };
-    let required_cap = CapabilityUri::new(context_id, resource, outlet_name);
-    validate_ucan(&parsed, &required_cap, ctx)
+    CapabilityUri::new(context_id, resource, outlet_name)
 }
 
 // ===========================================================================

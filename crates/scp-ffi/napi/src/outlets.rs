@@ -28,119 +28,67 @@ fn outlet_refusal(code: &'static str) -> impl Fn(String) -> ScpNapiError + Copy 
 
 /// Validates a UCAN token for outlet invocation authorization.
 ///
-/// Performs the full 11-step ADR-016 validation pipeline.
-///
-/// ADR-016 step 8 compares the token's grants against the context's capability
-/// ceiling, and step 4 anchors the chain on the context creator. Both come from
-/// `role_state`.
-///
-/// Step 9 of that pipeline records the token's nonce, so this writes the
-/// context's nonce entries to durable storage before returning — a nonce
-/// accepted here is still refused after the bridge instance is rebuilt.
+/// The context's actor runs the full 11-step ADR-016 pipeline against the
+/// context's one UCAN nonce record (spec 07 §7.2.1) and persists the record
+/// before it answers, so a token this call spends is refused at every other
+/// gate of the context. The capability is selected from the outlet's
+/// registered kind (SCP-OUT-014).
 ///
 /// # Errors
 ///
-/// Returns `ScpNapiError::Permission` when the pipeline rejects the token, and
-/// `ScpNapiError::Context` when the pipeline accepted the token but the nonce
-/// record did not reach durable storage. A rejected token keeps its own error:
-/// the caller is already denied, so a durability failure on that path grants
-/// nothing.
-pub(crate) fn validate_ucan_for_outlet(
+/// Returns `ScpNapiError::Permission` when the outlet is not registered or
+/// the pipeline rejects the token, and the context's error when the context
+/// is not `Active` or the nonce record did not persist.
+pub(crate) async fn validate_ucan_for_outlet(
     bi: &crate::runtime::NapiBridgeInstance,
     context_id: &str,
     outlet_id: &str,
     identity_did: &str,
     ucan_token: &str,
-    proof_resolver: &scp_ffi_common::BridgeProofResolver,
-    role_state: &scp_core::context::roles::ContextRoleState,
+    proof_resolver: scp_ffi_common::BridgeProofResolver,
 ) -> Result<(), ScpNapiError> {
-    let (validated, recorded) = validate_ucan_for_outlet_in_memory(
-        bi,
-        context_id,
-        outlet_id,
-        identity_did,
-        ucan_token,
-        proof_resolver,
-        role_state,
-    );
-    let persisted = crate::runtime::persist_ucan_nonces_blocking(bi, context_id, recorded);
-    validated?;
-    persisted
-}
-
-/// Runs the outlet-invocation UCAN pipeline against the in-memory per-context
-/// state, leaving durability to [`validate_ucan_for_outlet`]. Returns the
-/// pipeline's result with the [`scp_ffi_common::NonceRecorded`] its nonce
-/// adapter reported, which is `None` when the run recorded no nonce.
-fn validate_ucan_for_outlet_in_memory(
-    bi: &crate::runtime::NapiBridgeInstance,
-    context_id: &str,
-    outlet_id: &str,
-    identity_did: &str,
-    ucan_token: &str,
-    proof_resolver: &scp_ffi_common::BridgeProofResolver,
-    role_state: &scp_core::context::roles::ContextRoleState,
-) -> (
-    Result<(), ScpNapiError>,
-    Option<scp_ffi_common::NonceRecorded>,
-) {
-    let ceiling_strings = role_state.ceiling().to_ucan_string_set();
-
-    let mut recorded = None;
-    let validated = crate::runtime::with_context(bi, context_id, |rt| {
-        // SCP-OUT-014: select the split capability stem from the outlet's
-        // registered kind — `outlet_query:{id}` for Query outlets,
-        // `outlet_call:{id}` for Action outlets.
-        let outlet_kind_for_ucan = rt
-            .outlet_registry
+    let refused = |e: &dyn std::fmt::Display| ScpNapiError::Permission {
+        message: format!("UCAN authorization failed for outlet '{outlet_id}': {e}"),
+        code: codes::PERM_3001.to_owned(),
+    };
+    // SCP-OUT-014: select the split capability stem from the outlet's
+    // registered kind — `outlet_query:{id}` for Query outlets,
+    // `outlet_call:{id}` for Action outlets.
+    let kind = crate::runtime::with_context(bi, context_id, |rt| {
+        rt.outlet_registry
             .get(outlet_id)
             .map(|r| r.kind)
             .ok_or_else(|| ScpNapiError::Permission {
                 message: format!("outlet '{outlet_id}' not registered in context '{context_id}'"),
                 code: codes::PERM_3001.to_owned(),
-            })?;
-
-        let production_resolver = crate::runtime::did_resolver(bi);
-        let did_resolver = scp_ffi_common::DispatchDidResolver::new(
-            production_resolver.map(std::convert::AsRef::as_ref),
-        );
-        let revocation_checker = scp_ffi_common::BridgeRevocationChecker {
-            revocation_list: &rt.core.revocation_list,
-        };
-        let mut nonce_adapter =
-            scp_ffi_common::BridgeNonceTracker::new(&mut rt.core.nonce_tracker, &mut recorded);
-
-        let mut ctx = scp_core::crypto::ucan::validate::ValidationContext {
-            did_resolver: &did_resolver,
-            replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_adapter),
-            revocation_checker: &revocation_checker,
-            proof_resolver,
-            ceiling: &ceiling_strings,
-            context_creator_did: &role_state.creator_did,
-            presenting_agent_did: identity_did,
-            clock_skew_tolerance_secs:
-                scp_core::crypto::ucan::validate::DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
-            clock: &scp_clock::SystemClock,
-            // §5.4.5 HIGH-3 — outlet-invocation site resolves effective caveats
-            // from each token's `nb` field so §7.3.8 Step 7b (per-edge narrow)
-            // and Step 11b (time-box) run over the proof chain's VALIDATED-
-            // NARROWED caveat set.
-            caveat_resolver: &scp_core::crypto::ucan::validate::TokenNbCaveatResolver,
-        };
-
-        scp_core::context::outlets::validate_outlet_invocation_ucan(
-            ucan_token,
-            context_id,
-            outlet_id,
-            outlet_kind_for_ucan,
-            &mut ctx,
-        )
-        .map_err(|e| ScpNapiError::Permission {
-            message: format!("UCAN authorization failed for outlet '{outlet_id}': {e}"),
-            code: codes::PERM_3001.to_owned(),
-        })
-    });
-    (validated, recorded)
+            })
+    })?;
+    let token =
+        scp_core::crypto::ucan::validate::parse_ucan(ucan_token).map_err(|e| refused(&e))?;
+    let revocation_list =
+        crate::runtime::with_context(bi, context_id, |rt| Ok(rt.core.revocation_list.clone()))?;
+    let supervisor = crate::runtime::typed_supervisor(bi)?;
+    scp_ffi_common::ucan_gate::present_ucan(
+        supervisor,
+        scp_core::context::actor::ucan_gate::UcanPresentation {
+            context_id: context_id.to_owned(),
+            token,
+            required: scp_core::context::outlets::invoke::outlet_invocation_capability(
+                context_id, outlet_id, kind,
+            ),
+            presenting_agent_did: identity_did.to_owned(),
+            proofs: proof_resolver.proofs,
+            did_resolver: scp_ffi_common::ucan_gate::gate_did_resolver(
+                crate::runtime::did_resolver(bi).cloned(),
+            ),
+            revocation_list,
+        },
+    )
+    .await
+    .map_err(|e| match e {
+        scp_core::context::actor::ucan_gate::UcanGateRefusal::Ucan(e) => refused(&e),
+        scp_core::context::actor::ucan_gate::UcanGateRefusal::Context(e) => ScpNapiError::from(e),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -529,7 +477,7 @@ pub(crate) async fn outlet_invoke_on(
 
     // The supervisor actor answers the lifecycle question, never the
     // handle's cached string — see `crate::runtime::active_role_state_before_authz`.
-    let role_state = crate::runtime::active_role_state_before_authz(
+    crate::runtime::active_role_state_before_authz(
         bi,
         &handle.context_id(),
         "invoke outlet in context",
@@ -541,9 +489,9 @@ pub(crate) async fn outlet_invoke_on(
     let context_id = handle.context_id();
     crate::runtime::ensure_registered(bi, handle)?;
 
-    // UCAN authorization (full 11-step ADR-016 pipeline). Bridge-owned
-    // because the proof resolver, revocation list, and nonce tracker
-    // live in the bridge UCAN registry, not in the runtime.
+    // UCAN authorization (full 11-step ADR-016 pipeline), run by the
+    // context actor against the context's one nonce record, with this
+    // bridge's proof resolver and revocation list.
     let proof_resolver = crate::ucan::build_proof_resolver_from_tokens(proof_tokens.as_deref())
         .map_err(|e| {
             napi::Error::from(ScpNapiError::Permission {
@@ -557,9 +505,9 @@ pub(crate) async fn outlet_invoke_on(
         &outlet_id,
         &identity_did,
         &ucan_token,
-        &proof_resolver,
-        &role_state,
+        proof_resolver,
     )
+    .await
     .map_err(napi::Error::from)?;
 
     // Parse the optional spending UCAN JWT (§19.5 AND-composition).

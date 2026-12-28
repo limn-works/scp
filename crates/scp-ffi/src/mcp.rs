@@ -57,7 +57,6 @@ use scp_mcp::sse_client::{SseClientTransport, SseCloser};
 use scp_mcp::stdio::read_response;
 use scp_platform::traits::Storage;
 
-use crate::bridge_adapters::OutletGrantNonceTracker;
 use crate::error::ScpPyError;
 use crate::types::{json_to_py_dict, py_dict_to_json};
 use crate::validate;
@@ -634,86 +633,69 @@ impl FfiBridgeProvider {
         // outlet_call:{outlet_name}/outlet_call:* for Action outlets
         // (SCP-OUT-014, §5.4.2) — for this context.
         // See spec §6.2, §8, and ADR-016.
-        // Build proof resolver from optional proof tokens (supports delegated UCANs).
-        let proof_resolver =
+        let proofs =
             crate::ucan::build_proof_resolver_from_tokens(self.agent_proof_tokens.as_deref())
                 .map_err(|e| {
                     AccessRefusal::Unreadable(format!("failed to build proof resolver: {e}"))
-                })?;
-
-        // ADR-016 step 8 reads the ceiling and the chain check anchors on the
-        // creator; both come from `role_state`, the supervisor actor's answer.
-        let ceiling_strings = role_state.ceiling().to_ucan_string_set();
-
-        // The closure's `Ok` carries the UCAN decision, so an `Err` from
-        // `with_context` is a failed read of the bridge's context copy.
-        let mut recorded = None;
-        let decision = crate::runtime::with_context(bi, context_id, |rt| {
-            // SCP-OUT-014: select the split capability stem from the
-            // outlet's registered kind — `outlet_query:{id}` for Query
-            // outlets, `outlet_call:{id}` for Action outlets.
-            let Some(outlet_kind_for_ucan) = rt.outlet_registry.get(outlet_name).map(|r| r.kind)
-            else {
-                return Ok(Err(format!(
-                    "outlet '{outlet_name}' not registered in context '{context_id}'"
-                )));
-            };
-
-            let production_resolver = crate::runtime::did_resolver(bi);
-            let did_resolver = crate::bridge_adapters::DispatchDidResolver::new(
-                production_resolver.map(std::convert::AsRef::as_ref),
-            );
-            let revocation_checker = crate::bridge_adapters::BridgeRevocationChecker {
-                revocation_list: &rt.revocation_list,
-            };
-            // Only the Invoke check made just before a `tools/call` runs
-            // its outlet records the nonce; a probe records nothing.
-            let mut nonce_adapter =
-                OutletGrantNonceTracker::new(&mut rt.nonce_tracker, check, &mut recorded);
-
-            let mut ctx = scp_core::crypto::ucan::validate::ValidationContext {
-                did_resolver: &did_resolver,
-                replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_adapter),
-                revocation_checker: &revocation_checker,
-                proof_resolver: &proof_resolver,
-                ceiling: &ceiling_strings,
-                context_creator_did: &role_state.creator_did,
-                presenting_agent_did: &self.agent_did,
-                clock_skew_tolerance_secs:
-                    scp_core::crypto::ucan::validate::DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
-                clock: &scp_clock::SystemClock,
-                // §5.4.5 HIGH-3 — outlet-invocation site resolves effective
-                // caveats from each token's `nb` field so §7.3.8 Step 7b
-                // (per-edge narrow) and Step 11b (time-box) run over the
-                // proof chain's VALIDATED-NARROWED caveat set.
-                caveat_resolver: &scp_core::crypto::ucan::validate::TokenNbCaveatResolver,
-            };
-
-            Ok(scp_core::context::outlets::validate_outlet_invocation_ucan(
-                token,
+                })?
+                .proofs;
+        let token = scp_core::crypto::ucan::validate::parse_ucan(token).map_err(|e| {
+            AccessRefusal::Denied(format!(
+                "UCAN authorization failed for outlet '{outlet_name}': {e}"
+            ))
+        })?;
+        // SCP-OUT-014: the UCAN step requires the outlet's registration, whose
+        // kind selects the split stem.
+        let Some(registered_kind) = crate::runtime::with_context(bi, context_id, |rt| {
+            Ok(rt.outlet_registry.get(outlet_name).map(|r| r.kind))
+        })
+        .map_err(|e| AccessRefusal::Unreadable(format!("{e}")))?
+        else {
+            return Err(AccessRefusal::Denied(format!(
+                "outlet '{outlet_name}' not registered in context '{context_id}'"
+            )));
+        };
+        let (revocation_list, did_resolver) = crate::ucan::gate_inputs(bi, context_id)
+            .map_err(|e| AccessRefusal::Unreadable(format!("{e}")))?;
+        let presentation = scp_core::context::actor::ucan_gate::UcanPresentation {
+            context_id: context_id.to_owned(),
+            token,
+            required: scp_core::context::outlets::invoke::outlet_invocation_capability(
                 context_id,
                 outlet_name,
-                outlet_kind_for_ucan,
-                &mut ctx,
-            )
-            .map_err(|e| {
+                registered_kind,
+            ),
+            presenting_agent_did: self.agent_did.clone(),
+            proofs,
+            did_resolver,
+            revocation_list,
+        };
+        let sup = Arc::clone(
+            crate::runtime::supervisor(bi)
+                .map_err(|e| AccessRefusal::Unreadable(format!("{e}")))?,
+        );
+        // The context's actor answers against the context's one nonce record:
+        // an Invoke check spends the token there, a probe evaluates it
+        // read-only, so a probe of a spent token is refused.
+        block_on_provider_task(async move {
+            scp_ffi_common::ucan_gate::outlet_grant(&sup, check, presentation).await
+        })
+        .map_err(AccessRefusal::Unreadable)?
+        .map_err(|denial| match denial {
+            scp_ffi_common::ucan_gate::OutletGrantDenial::Denied(reason) => {
                 tracing::warn!(
                     agent = %self.agent_did,
                     outlet = %outlet_name,
                     context = %context_id,
-                    error = %e,
+                    error = %reason,
                     "UCAN validation failed for outlet invocation"
                 );
-                format!("UCAN authorization failed for outlet '{outlet_name}': {e}")
-            }))
+                AccessRefusal::Denied(reason)
+            }
+            scp_ffi_common::ucan_gate::OutletGrantDenial::Unreadable(e) => {
+                AccessRefusal::Unreadable(format!("{e}"))
+            }
         })
-        .map_err(|e| AccessRefusal::Unreadable(format!("{e}")))?;
-        // Only a run that recorded the nonce (step 9) writes; a rejected token
-        // keeps its own refusal, so a durability failure there grants nothing.
-        let persisted = crate::runtime::persist_ucan_nonces_blocking(bi, context_id, recorded)
-            .map_err(|e| AccessRefusal::Unreadable(format!("{e}")));
-        decision.map_err(AccessRefusal::Denied)?;
-        persisted
     }
 }
 

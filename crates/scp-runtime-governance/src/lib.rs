@@ -35,6 +35,7 @@ mod test_support;
 #[cfg(feature = "testing")]
 pub mod testing_access {
     pub use crate::handler::evaluate_governance_timeouts;
+    pub use crate::helpers::ucan_gate::{evaluate_ucan_in_context, present_ucan};
     pub use crate::helpers::{
         ExecutedProposal, approve_governance_proposal, detect_and_handle_conflicts,
         execute_extend_ttl, execute_governance_action, execute_propose_context_migration,

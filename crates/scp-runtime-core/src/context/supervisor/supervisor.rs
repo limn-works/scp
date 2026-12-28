@@ -4481,6 +4481,9 @@ impl Supervisor {
             mls,
             mls_storage,
             clock,
+            snapshot_writer: crate::context::snapshot::SnapshotWriter::spawn(Arc::clone(
+                &self.persistence,
+            )),
             event_tx: self.event_tx_ref().cloned(),
             key_resolver,
             payment_adapter: self.payment_adapter_ref().map(Arc::clone),
@@ -19841,6 +19844,8 @@ impl Supervisor {
             GovernanceCommand::ExecuteGovernanceAction { payload, .. } => {
                 payload.context_id.as_str()
             }
+            GovernanceCommand::PresentUcan { payload, .. } => payload.context_id.as_str(),
+            GovernanceCommand::EvaluateUcan { payload, .. } => payload.context_id.as_str(),
         }
     }
 

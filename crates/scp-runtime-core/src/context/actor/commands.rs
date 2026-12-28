@@ -1430,6 +1430,25 @@ pub enum GovernanceCommand {
         >,
     },
 
+    /// Runs the spec 07 §7.2.1 pipeline on a token a bridge gate presents,
+    /// against the context's one UCAN nonce tracker, and persists the nonce
+    /// record fail-closed. See [`super::ucan_gate`].
+    PresentUcan {
+        /// Boxed owned payload.
+        payload: Box<super::ucan_gate::UcanPresentation>,
+        /// Oneshot reply channel.
+        reply: super::ucan_gate::PresentUcanReply,
+    },
+
+    /// Evaluates a token read-only (spec 07 §7.2.4) against the context's
+    /// UCAN nonce tracker; records nothing. See [`super::ucan_gate`].
+    EvaluateUcan {
+        /// Boxed owned payload.
+        payload: Box<super::ucan_gate::UcanEvaluation>,
+        /// Oneshot reply channel.
+        reply: super::ucan_gate::EvaluateUcanReply,
+    },
+
     /// Withdraws a previously cast vote. Mirrors
     /// [`Supervisor::withdraw_governance_vote`](crate::context::supervisor::Supervisor::withdraw_governance_vote).
     /// No signing key — withdrawal is the voter's privileged operation
