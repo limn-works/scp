@@ -606,9 +606,7 @@ export interface Bridge {
   economyCheckPolicyLock(policyJson: string): boolean;
   economyValidatePolicyChange(currentJson: string, proposedJson: string): boolean;
   economyEvaluateFormula(formulaJson: string, metricsJson: string): bigint;
-  economyBudgetRemaining(contextId: string, did: string): bigint;
-  economyBudgetGrant(contextId: string, did: string, amount: bigint): void;
-  economyBudgetRecordSpend(contextId: string, did: string, amount: bigint): void;
+  economyBudgetRemaining(handle: BridgeContextHandle, did: string): Promise<bigint>;
   economyAntispamRecord(contextId: string, senderDid: string, timestamp: number): void;
   economyAntispamVelocity(contextId: string, senderDid: string, now: number): number;
   economyAntispamEscalatedCost(

@@ -3934,22 +3934,59 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
   // ---------------------------------------------------------------------------
 
   describe("Economy bigint amounts (real NAPI)", () => {
-    test("grants and reads back a > 2^53 budget exactly", async () => {
-      const ctxId = `econ-bigint-${Date.now()}`;
-      const did = "did:dht:econ-member";
-      // 2^53 + 1 — the first integer a JS `number` cannot hold exactly.
+    test("reads back a > 2^53 budget a governance ApproveSpend granted, exactly", async () => {
+      const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          ceiling: ["messages:read", "messages:write", "governance:propose", "governance:vote"],
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+        }),
+      );
+      const context = Context._fromHandle(scpInstance, ctx, admin.did);
+      // 2^53 + 1 — the first integer a JS `number` cannot hold exactly. An
+      // `Amount` crosses JSON as a decimal string (ADR-060).
       const granted = 9_007_199_254_740_993n;
 
-      scpInstance.economyBudgetGrant(ctxId, did, granted);
-      const remaining = scpInstance.economyBudgetRemaining(ctxId, did);
+      expect(await scpInstance.economyBudgetRemaining(context, admin.did)).toBe(0n);
+      // The SDK grants budget only through governance: a single_admin
+      // ApproveSpend by the admin executes at once into the context's tracker.
+      await napi.contextGovernancePropose(
+        ctx,
+        JSON.stringify({
+          ApproveSpend: {
+            spender: admin.did,
+            amount: granted.toString(),
+            purpose: "bigint budget read",
+          },
+        }),
+        admin.did,
+      );
+      const remaining = await scpInstance.economyBudgetRemaining(context, admin.did);
 
       expect(typeof remaining).toBe("bigint");
       expect(remaining).toBe(granted);
+    });
 
-      // Spend part of it and confirm exact bigint arithmetic survives the
-      // round-trip through the native tracker.
-      scpInstance.economyBudgetRecordSpend(ctxId, did, 1n);
-      expect(scpInstance.economyBudgetRemaining(ctxId, did)).toBe(granted - 1n);
+    test("refuses a budget read for a DID that is not a member", async () => {
+      const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+      const outsider = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          ceiling: ["messages:read", "messages:write"],
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+        }),
+      );
+      const context = Context._fromHandle(scpInstance, ctx, admin.did);
+
+      await expect(scpInstance.economyBudgetRemaining(context, outsider.did)).rejects.toMatchObject(
+        { code: "SCP-PERM-3001" },
+      );
     });
 
     test("estimateCost returns a bigint for a free context", () => {

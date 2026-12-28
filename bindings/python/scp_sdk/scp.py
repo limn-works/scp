@@ -3158,19 +3158,27 @@ class SCP:
             self._native.economy_antispam_velocity, context_id, sender_did, now
         )
 
-    async def economy_budget_grant(self, context_id: str, did: str, amount: int) -> Any:
-        """Delegate to ``_scp_core.SCP.economy_budget_grant``."""
-        return await asyncio.to_thread(self._native.economy_budget_grant, context_id, did, amount)
+    async def economy_budget_remaining(self, handle: Context, did: str) -> int:
+        """Return the budget ``did`` has left in the context (spec §19.5).
 
-    async def economy_budget_record_spend(self, context_id: str, did: str, amount: int) -> Any:
-        """Delegate to ``_scp_core.SCP.economy_budget_record_spend``."""
-        return await asyncio.to_thread(
-            self._native.economy_budget_record_spend, context_id, did, amount
-        )
+        Reads the context's governance budget tracker: what executed
+        ``ApproveSpend`` governance actions granted ``did``, less what its paid
+        actions reserved. Budget is granted only by proposing an
+        ``ApproveSpend`` action through :meth:`governance_propose`.
 
-    async def economy_budget_remaining(self, context_id: str, did: str) -> Any:
-        """Delegate to ``_scp_core.SCP.economy_budget_remaining``."""
-        return await asyncio.to_thread(self._native.economy_budget_remaining, context_id, did)
+        Raises:
+            ContextError: the instance does not serve the context, or the
+                context is not ``Active``.
+            UcanPermissionError: ``did`` is not a member of the context
+                (``SCP-PERM-3001``).
+        """
+        native_handle = _unwrap_handle(handle, Context, "economy_budget_remaining", "handle")
+        try:
+            return await asyncio.to_thread(
+                self._native.economy_budget_remaining, native_handle, did
+            )
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     async def economy_verify_payment_receipts(
         self, receipts: list[dict[str, Any]]

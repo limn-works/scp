@@ -1136,40 +1136,24 @@ class SCP internal constructor(
             )
         }
 
-    /** Forwards to [NativeScp.economyBudgetGrant]. */
-    fun economyBudgetGrant(
-        contextId: String,
-        did: String,
-        amount: ULong,
-    ) = callNativeBlocking {
-        it.economyBudgetGrant(
-            contextId = contextId,
-            did = did,
-            amount = amount,
-        )
-    }
-
-    /** Forwards to [NativeScp.economyBudgetRecordSpend]. */
-    fun economyBudgetRecordSpend(
-        contextId: String,
-        did: String,
-        amount: ULong,
-    ) = callNativeBlocking {
-        it.economyBudgetRecordSpend(
-            contextId = contextId,
-            did = did,
-            amount = amount,
-        )
-    }
-
-    /** Forwards to [NativeScp.economyBudgetRemaining]. */
-    fun economyBudgetRemaining(
-        contextId: String,
+    /**
+     * Returns the budget [did] has left in the context (spec §19.5): what
+     * executed `ApproveSpend` governance actions granted it, less what its
+     * paid actions reserved, read from the context's governance budget
+     * tracker. Budget is granted only by proposing an `ApproveSpend` action
+     * through [governancePropose].
+     *
+     * @throws ScpException when this instance does not serve the context,
+     *   when the context is not `Active`, and with code `SCP-PERM-3001` when
+     *   [did] is not a member of the context.
+     */
+    suspend fun economyBudgetRemaining(
+        handle: ContextHandle,
         did: String,
     ): ULong =
-        callNativeBlocking {
+        callNative {
             it.economyBudgetRemaining(
-                contextId = contextId,
+                handle = handle,
                 did = did,
             )
         }
