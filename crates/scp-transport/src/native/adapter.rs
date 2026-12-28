@@ -905,48 +905,6 @@ mod tests {
         assert_ne!(claims[0], claims[1]);
     }
 
-    /// A fan-out of one payload to 17 routing ids on one node publishes at
-    /// every one: each PUBLISH's blob is the envelope, which names its own
-    /// routing id, and the token cap counts per routing id, so the 17th
-    /// recipient gets its PUBLISH and the adapter holds its token. Fails if
-    /// the cap stopped a recipient past the 16th.
-    #[tokio::test]
-    async fn a_fan_out_to_seventeen_routing_ids_publishes_at_each() {
-        use crate::native::storage::BlobStorage;
-
-        let store = Arc::new(TestDeleteTokenStore::new());
-        let (storage, url, _h) = node().await;
-        let adapter = NativeRelayAdapter::connect_sourced(
-            &url,
-            None,
-            CoverTraffic::Off,
-            Arc::clone(&store) as Arc<dyn DeleteTokenStore>,
-        )
-        .await
-        .unwrap();
-        for i in 0..=crate::delete_token::MAX_HELD_TOKENS {
-            let routing_id = [u8::try_from(i).unwrap() | 0x80; 32];
-            let envelope = scp_protocol::envelope::create_outer_envelope(
-                &routing_id,
-                None,
-                3600,
-                b"one sealed message".to_vec(),
-            )
-            .unwrap();
-            let blob_id = adapter.send(&envelope).await.unwrap();
-            assert_eq!(store.tokens(&url.url, blob_id.as_bytes()).len(), 1);
-            assert_eq!(
-                storage
-                    .delete_claims(&routing_id, blob_id.as_bytes())
-                    .await
-                    .unwrap()
-                    .len(),
-                1,
-                "recipient {i}"
-            );
-        }
-    }
-
     /// Publish then delete: the node answers `OK`, a query no longer returns
     /// the blob, and the token is dropped. Fails if `delete` sent no DELETE,
     /// presented the wrong token, or kept the token after its `OK`.

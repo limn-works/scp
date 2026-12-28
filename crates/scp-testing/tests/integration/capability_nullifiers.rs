@@ -1093,12 +1093,13 @@ fn expr_is_inert(expr: &syn::Expr) -> bool {
             let syn::Expr::Path(path_expr) = call.func.as_ref() else {
                 return false;
             };
-            path_expr
-                .path
-                .segments
-                .last()
-                .is_some_and(|last| INERT_CALLEES.contains(&last.ident.to_string().as_str()))
-                && call.args.iter().all(expr_is_inert)
+            path_expr.path.segments.last().is_some_and(|last| {
+                // A capitalised callee is a tuple struct or enum variant
+                // constructor, which consults nothing but its arguments.
+                let name = last.ident.to_string();
+                INERT_CALLEES.contains(&name.as_str())
+                    || name.starts_with(|c: char| c.is_ascii_uppercase())
+            }) && call.args.iter().all(expr_is_inert)
         }
         // `vec![]` expands to an empty container and a logging macro to `()`;
         // any other macro with tokens can expand to anything.

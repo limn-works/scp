@@ -1005,16 +1005,34 @@ impl S3BlobStore {
         claims: &[[u8; 32]],
         expected: Option<&str>,
     ) -> Result<bool, StorageError> {
-        let key = self.claims_key(&meta.routing_id, &meta.blob_id);
         let mut body = vec![0_u8; CLAIMS_NONCE_LEN];
         rand::thread_rng().fill_bytes(&mut body);
         body.extend_from_slice(&claims.concat());
+        self.put_claims_body(meta, generation, claimed, body, expected)
+            .await
+    }
+
+    /// Sends the conditional write of [`Self::put_claims`] with `body`, the
+    /// fresh nonce and the claims. A lost condition whose re-read finds
+    /// exactly `body` is this call's own write: the SDK retried a request
+    /// whose first attempt landed but whose answer was lost, and the retry
+    /// met the object that attempt wrote. The nonce makes `body` unique to
+    /// this call, so no other writer's object reads as it.
+    async fn put_claims_body(
+        &self,
+        meta: &BlobMetadata,
+        generation: &str,
+        claimed: bool,
+        body: Vec<u8>,
+        expected: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let key = self.claims_key(&meta.routing_id, &meta.blob_id);
         let request = self
             .client
             .put_object()
             .bucket(&self.bucket)
             .key(&key)
-            .body(ByteStream::from(body))
+            .body(ByteStream::from(body.clone()))
             .set_metadata(Some(claims_metadata(meta, generation, claimed)));
         let request = match expected {
             Some(e_tag) => request.if_match(e_tag),
@@ -1022,12 +1040,26 @@ impl S3BlobStore {
         };
         match request.send().await {
             Ok(_) => Ok(true),
-            Err(e) if lost_condition(&e) => Ok(false),
+            Err(e) if lost_condition(&e) => self.holds_exactly(&key, &body).await,
             Err(e) => Err(StorageError::Internal(format!(
                 "S3 conditional put failed for {key}: {}",
                 aws_sdk_s3::error::DisplayErrorContext(&e)
             ))),
         }
+    }
+
+    /// Whether the object at `key` holds exactly `body`.
+    async fn holds_exactly(&self, key: &str, body: &[u8]) -> Result<bool, StorageError> {
+        let Some(output) = self.get_object(key).await? else {
+            return Ok(false);
+        };
+        let held = output
+            .body
+            .collect()
+            .await
+            .map_err(|e| StorageError::Internal(format!("S3 body read failed for {key}: {e}")))?
+            .into_bytes();
+        Ok(held.as_ref() == body)
     }
 
     /// Deletes the claims object `held` on the condition that it is still the
@@ -1814,6 +1846,58 @@ mod tests {
         S3BlobStore::open_with_endpoint(&test_bucket(), &test_prefix(), &test_endpoint(), clock)
             .await
             .expect("failed to create S3BlobStore")
+    }
+
+    /// A conditional claims write that the SDK retries after its first
+    /// attempt landed meets the object that attempt wrote and loses its
+    /// condition; it still counts as this call's write, while the same lost
+    /// condition over another writer's bytes does not.
+    #[tokio::test]
+    async fn a_retried_claims_write_that_landed_counts_as_written() {
+        let (clock, _time) = test_clock(1_000_000);
+        let store = test_store(clock).await;
+        let meta = BlobMetadata {
+            routing_id: [0xA1; 32],
+            blob_id: [0xB1; 32],
+            recipient_hint: None,
+            lifetime: StoredLifetime::Ttl(60),
+            stored_at: 1_000_000,
+            content_length: Some(0),
+        };
+        let generation = fresh_generation();
+        let mut body = vec![0x5A; CLAIMS_NONCE_LEN];
+        body.extend_from_slice(&[0xC1; 32]);
+        assert!(
+            store
+                .put_claims_body(&meta, &generation, true, body.clone(), None)
+                .await
+                .unwrap(),
+            "the first attempt lands"
+        );
+        // The retry sends the same bytes on the same condition, which the
+        // object the first attempt wrote now fails.
+        assert!(
+            store
+                .put_claims_body(&meta, &generation, true, body.clone(), None)
+                .await
+                .unwrap(),
+            "a retry that meets its own write counts as written"
+        );
+        let mut other = vec![0xA5; CLAIMS_NONCE_LEN];
+        other.extend_from_slice(&[0xC1; 32]);
+        assert!(
+            !store
+                .put_claims_body(&meta, &generation, true, other, None)
+                .await
+                .unwrap(),
+            "a lost condition over another write's bytes is lost"
+        );
+        let held = store
+            .read_claims_object(&meta.routing_id, &meta.blob_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.claims, vec![[0xC1; 32]]);
     }
 
     #[tokio::test]

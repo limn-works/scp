@@ -30,13 +30,6 @@ pub fn delete_token_hash(blob_id: &[u8; 32], delete_token: &[u8; 32]) -> [u8; 32
     hasher.finalize().into()
 }
 
-/// Whether two 32-byte deletion secrets (a `delete_token` or a `write_key`,
-/// ADR-004 operations 1 and 5) are equal, compared in constant time.
-#[must_use]
-pub fn same_secret(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    a.ct_eq(b).into()
-}
-
 /// One PUBLISH's 32-byte `delete_token` (ADR-004 operation 1).
 ///
 /// A bearer secret that deletes the blob's row at the node it was sent to.
@@ -72,7 +65,7 @@ impl DeleteToken {
     /// Whether `other` is the same token, compared in constant time.
     #[must_use]
     pub fn same(&self, other: &Self) -> bool {
-        same_secret(&self.0, &other.0)
+        self.0.ct_eq(&other.0).into()
     }
 
     /// The claim this token proves for `blob_id`.

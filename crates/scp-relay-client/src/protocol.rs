@@ -373,8 +373,8 @@ mod byte_array_32_opt {
 /// `Debug` prints the public half of each pair and `<redacted>` for the
 /// `delete_token` or `write_key`. It derives no equality or hash: its
 /// `PartialEq` compares the secret half in constant time
-/// ([`same_secret`](scp_protocol::node::delete_claim::same_secret)), and it
-/// has no `Hash`.
+/// ([`DeleteToken::same`](scp_protocol::node::delete_claim::DeleteToken::same)),
+/// and it has no `Hash`.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(try_from = "DeleteFields", into = "DeleteFields")]
 pub enum DeleteProof {
@@ -411,7 +411,12 @@ impl fmt::Debug for Redacted {
 
 impl PartialEq for DeleteProof {
     fn eq(&self, other: &Self) -> bool {
-        use scp_protocol::node::delete_claim::same_secret;
+        use scp_protocol::node::delete_claim::DeleteToken;
+        // Each secret half is a 32-byte deletion secret, compared through
+        // `DeleteToken::same` in constant time; the copies wipe on drop.
+        let same_secret = |a: &[u8; 32], b: &[u8; 32]| {
+            DeleteToken::from_bytes(*a).same(&DeleteToken::from_bytes(*b))
+        };
         match (self, other) {
             (
                 Self::Token {
