@@ -502,6 +502,36 @@ pub fn stream_open_rejection_to_saga_error_for_test(
     stream_open_rejection_to_saga_error(rejection, step)
 }
 
+/// Clears the open's token fields for an open that names no token (a null
+/// `ucan_proof_id`): the counter key (`ucan_cid`), the caveats the pump
+/// coerces its estimate from, and the §5.4.5 chunk binding, recomputed over
+/// the empty token fields.
+fn clear_stream_token(
+    params: &mut crate::context::outlets::dispatch::OpenStreamParams,
+) -> Result<(), SagaError> {
+    let caveats = scp_protocol::trust::caveats::InvocationCaveats::empty();
+    let caveats_jcs = caveats
+        .to_canonical_json_bytes()
+        .map_err(|err| SagaError::Aborted {
+            reason: SagaAbortReason::Rejected,
+            code: 13067,
+            message: format!(
+                "streaming saga: the empty caveat set has no canonical encoding: {err}"
+            ),
+        })?;
+    params.identity.caveats_binding =
+        scp_protocol::context::outlets::stream::compute_caveats_binding(
+            &[],
+            &params.request_id,
+            &params.invoker_did,
+            params.declared_estimated_chunk_count.unwrap_or(0),
+            &caveats_jcs,
+        );
+    params.ucan_cid = String::new();
+    params.caveats = caveats;
+    Ok(())
+}
+
 /// Maps a rejection that `step` of a streaming saga's B-side open returned onto
 /// the saga error surface. A rejection by Supervisor shutdown keeps
 /// `SCP-CTX-2138` as [`SagaError::SupervisorShutDown`] (ADR-049 Decision 16
@@ -916,6 +946,22 @@ impl<'a> CrossContextSagaCtx<'a> {
             committed_b_outlet_invoked_event_id: parts.committed_b_outlet_invoked_event_id,
             reached_needs_repair: parts.reached_needs_repair,
         }
+    }
+}
+
+/// Why one Commit attempt of a cross-context saga failed.
+enum CommitPhaseError {
+    /// A transient or infrastructure failure: the FSM retries, then enters
+    /// `NeedsRepair`.
+    Retry(ContextError),
+    /// The target refused the response (spec §6.2.0.1 "Size and provenance
+    /// checks"); the FSM aborts the saga without retrying.
+    Refused(SagaReject),
+}
+
+impl From<ContextError> for CommitPhaseError {
+    fn from(err: ContextError) -> Self {
+        Self::Retry(err)
     }
 }
 
@@ -2050,6 +2096,9 @@ struct OutletStreamPhase1 {
     counter_reservation: Option<crate::context::outlets::dispatch::StreamCounterReservation>,
     /// Per-context admission tracker (per-invoker + per-outlet).
     admission: Arc<std::sync::RwLock<StreamAdmissionTracker>>,
+    /// The open instant, from the injected clock: the invocation guard's
+    /// `now_secs` for a caveat gate built after phase 1.
+    now_secs: u64,
     /// Operator-scoped per-origin-invoker admission tracker.
     origin_admission: Arc<std::sync::RwLock<OriginAdmissionTracker>>,
     /// Node-level concurrent-pump semaphore.
@@ -2071,8 +2120,7 @@ struct OutletStreamPhase1 {
 /// members is the SDK delivery seam (seal each still-operator-signed chunk under
 /// A's MLS group key, its per-sender MLS send-sequence reserved at the
 /// §9.16/§5.15.7 encrypt seam over A's persistent counter — SCP-OUT-047), NOT
-/// this return type — mirroring the best-effort
-/// [`open_outlet_stream_cross_context`](Supervisor::open_outlet_stream_cross_context).
+/// this return type.
 pub struct StreamingSagaHandle {
     /// The durable saga id — the operator-repair handle a crash-recovery
     /// resolution keys on, and the id the seal task seals under.
@@ -8265,6 +8313,22 @@ impl Supervisor {
         F: FnOnce(serde_json::Value) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'static,
     {
+        // Boxed: the saga's state machine is above the `large_futures`
+        // bound, so every caller would otherwise carry it inline.
+        Box::pin(self.run_cross_context_outlet_invocation_saga(request, signers, executor)).await
+    }
+
+    /// The body of [`Self::start_cross_context_outlet_invocation_saga`].
+    async fn run_cross_context_outlet_invocation_saga<F, Fut>(
+        &self,
+        request: CrossContextOutletInvocationRequest,
+        signers: SagaSigners,
+        executor: F,
+    ) -> Result<SagaOutput, SagaError>
+    where
+        F: FnOnce(serde_json::Value) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'static,
+    {
         let CrossContextOutletInvocationRequest {
             caller_context_id,
             target_context_id,
@@ -8455,9 +8519,8 @@ impl Supervisor {
         asserted_timestamp_ms: u64,
         timeout_ms: Option<u32>,
         executor: Arc<E>,
-        caveat_binding: Option<crate::context::outlets::invoke::InvocationCaveatBinding>,
         signers: SagaSigners,
-        params: crate::context::outlets::dispatch::OpenStreamParams,
+        mut params: crate::context::outlets::dispatch::OpenStreamParams,
     ) -> Result<StreamingSagaHandle, SagaError>
     where
         E: crate::context::outlets::invoke::OutletExecutor + ?Sized + 'static,
@@ -8555,6 +8618,17 @@ impl Supervisor {
                         contended_context: r.contended_context,
                     })?;
 
+            // An open with a null `ucan_proof_id` runs under the interface grant
+            // (spec 06 §6.2.4 "`ucan_proof_id` nullability"): no token is
+            // resolved, so no token's caveats, counter key or chunk binding
+            // applies (spec 06 §6.2.0.1, the streaming paragraph).
+            if ucan_proof_id.is_none()
+                && let Err(err) = clear_stream_token(&mut params)
+            {
+                drop(reservation);
+                return Err(err);
+            }
+
             // Mint the durable saga id (the operator-repair handle a crash-recovery
             // resolution keys on; the id the seal seals under).
             let saga_id = SagaId::new();
@@ -8574,19 +8648,51 @@ impl Supervisor {
                 });
             }
 
+            // Prepare-A (streaming) on the caller actor: the invocation guard's
+            // request layers (spec 06 §6.2.0.1, the streaming paragraph) run
+            // before the target reserves any escrow, and consume the caller's
+            // outbound windows only once they admit.
+            let require_provenance = match self
+                .dispatch_xctx_prepare_a_streaming(
+                    &caller_hex,
+                    crate::context::actor::commands::PrepareAStreamingFields {
+                        saga_id: saga_id.clone(),
+                        caller_did: caller_did.clone(),
+                        outlet_registration_id: outlet_registration_id.clone(),
+                        ucan_proof_id: ucan_proof_id.clone(),
+                        input: input.clone(),
+                    },
+                )
+                .await
+            {
+                Ok(require_provenance) => require_provenance,
+                Err(reject) => {
+                    drop(reservation);
+                    let _ = self
+                        .saga_journal
+                        .mark_resolved(saga_id.clone(), SagaTerminalState::Aborted, false)
+                        .await;
+                    return Err(Self::lift_run_saga_error(
+                        saga_id,
+                        RunSagaError {
+                            error: reject.error,
+                            needs_repair: false,
+                            saga_code: reject.code,
+                        },
+                    ));
+                }
+            };
+
             // Phase-1 (SAGA MODE) — reserve the invoker's stream escrow IN the
             // operating context B + source B's authoritative caps/timing. The escrow
             // debit is guarded by `phase1.escrow_ticket`: every abort path below
-            // passes it to `release_stream_escrow`, which reverses the hold. `caveat_binding` is borrowed so the
-            // returned §7.3.8 check outlives `open_stream_session`.
+            // passes it to `release_stream_escrow`, which reverses the hold. No
+            // caveat gate is built here: the target resolves the invocation token
+            // at Prepare-B, and the open's §7.3.8 check and counter reservation
+            // are built from that token below (spec 06 §6.2.0.1, the streaming
+            // paragraph).
             let phase1 = match self
-                .open_outlet_stream_phase1(
-                    &spawner,
-                    &target_hex,
-                    &caller_did,
-                    caveat_binding.as_ref(),
-                    params,
-                )
+                .open_outlet_stream_phase1(&spawner, &target_hex, &caller_did, None, params)
                 .await
             {
                 Ok(p) => p,
@@ -8700,8 +8806,10 @@ impl Supervisor {
                     )
                 })
                 .await;
-            match prepare_outcome {
-                Ok(PrepareBOutcome::Prepared(_)) => {}
+            let (inbound_policy, resolved_binding) = match prepare_outcome {
+                Ok(PrepareBOutcome::Prepared(prepared)) => {
+                    (prepared.inbound_policy, prepared.caveat_binding)
+                }
                 Ok(PrepareBOutcome::Rejected(reject)) => {
                     // A §6.2.4 policy reject — the slot was NOT staged, so no Abort is
                     // needed; just resolve the journal + reverse the hold.
@@ -8748,7 +8856,7 @@ impl Supervisor {
                         message: format!("streaming saga Prepare-B failed: {err}"),
                     });
                 }
-            }
+            };
 
             // Journal `PreparingB`, then `Committing` (AC6 — reached BEFORE the
             // receiver is returned). A journal failure after the slot is staged must
@@ -8794,19 +8902,74 @@ impl Supervisor {
                 });
             }
 
+            // The open's §7.3.8 gate, counter key and chunk binding come from
+            // the token the target resolved at Prepare-B (spec 06 §6.2.0.1, the
+            // streaming paragraph). The open's token (its CID and caveats, from
+            // the bytes it carries) must be that same token on every open,
+            // whatever caveats it holds, or the open is refused.
+            let caveat_gate = match resolved_binding.as_ref() {
+                Some(resolved)
+                    if resolved.ucan_cid != phase1.params.ucan_cid
+                        || resolved.caveats != phase1.params.caveats =>
+                {
+                    Err(SagaError::Aborted {
+                        reason: SagaAbortReason::Rejected,
+                        code: 13013,
+                        message: format!(
+                            "streaming saga: the invocation token the open carries is not the \
+                             token target context '{target_hex}' resolved for outlet \
+                             '{outlet_registration_id}'"
+                        ),
+                    })
+                }
+                Some(resolved) => self
+                    .stream_caveat_gate(
+                        &resolved.caveats,
+                        phase1.params.cost_per_chunk,
+                        Some(DID(target_hex.clone())),
+                        &caller_did,
+                        phase1.now_secs,
+                    )
+                    .map_err(|rejection| {
+                        stream_open_rejection_to_saga_error(
+                            &rejection.into(),
+                            StreamingSagaOpenStep::StreamOpen,
+                        )
+                    }),
+                None => Ok((None, None)),
+            };
+            let (caveat_post_input_check, counter_reservation) = match caveat_gate {
+                Ok(gate) => gate,
+                Err(err) => {
+                    self.abort_staged_streaming_saga(&saga_id, &target_hex)
+                        .await;
+                    self.release_stream_escrow(
+                        &spawner,
+                        phase1.escrow_ticket,
+                        &target_hex,
+                        &caller_did,
+                    )
+                    .await;
+                    drop(reservation);
+                    return Err(err);
+                }
+            };
+
             // Commit-transition — Phase-2 open of B's pump. SAGA MODE: `None` for
             // BOTH the settlement sink and the durable `OutletInvoked` sink (the seal
             // owns settlement + B's `OutletInvoked`); `None` for the three test-capture
-            // sinks (mirrors the best-effort bridge).
+            // sinks (mirrors the best-effort bridge). Phase-1 built no caveat gate
+            // (its binding was `None`), so its two gate fields are empty.
             let OutletStreamPhase1 {
                 reservation: econ_reservation,
                 escrow_ticket,
                 params,
-                caveat_post_input_check,
-                counter_reservation,
+                caveat_post_input_check: _,
+                counter_reservation: _,
                 admission,
                 origin_admission,
                 pump_semaphore,
+                now_secs: _,
             } = phase1;
             let open_result = crate::context::outlets::dispatch::open_stream_session(
                 &econ_reservation.handle,
@@ -8921,6 +9084,10 @@ impl Supervisor {
                     output_schema,
                     aggregate_schema,
                     a_event_log,
+                    crate::context::outlets::invoke::StreamResponseLayers {
+                        inbound_policy,
+                        require_provenance,
+                    },
                 ),
             ));
 
@@ -10576,20 +10743,14 @@ impl Supervisor {
         self.append_journal(&saga_id, SagaState::PreparingA, &participants, 1, &[])
             .await?;
 
-        let phase_a = self
-            .dispatch_prepare_phase(&saga_id, input, SagaPhase::A, xctx.as_deref_mut())
-            .await;
-        if let Err(err) = phase_a {
-            self.abort_saga(
-                &saga_id,
-                &participants,
-                2,
-                secret_bearing,
-                xctx.as_deref_mut(),
-            )
-            .await?;
-            return Err(err);
-        }
+        self.prepare_or_abort(
+            &saga_id,
+            input,
+            SagaPhase::A,
+            (&participants, 2, secret_bearing),
+            xctx.as_deref_mut(),
+        )
+        .await?;
 
         // 3. PreparingB — journal the FULL `{caller, target}` evidence (option
         //    (a) from the `reserved_saga_contexts` field doc): the
@@ -10613,20 +10774,14 @@ impl Supervisor {
         )
         .await?;
 
-        let phase_b = self
-            .dispatch_prepare_phase(&saga_id, input, SagaPhase::B, xctx.as_deref_mut())
-            .await;
-        if let Err(err) = phase_b {
-            self.abort_saga(
-                &saga_id,
-                &participants,
-                3,
-                secret_bearing,
-                xctx.as_deref_mut(),
-            )
-            .await?;
-            return Err(err);
-        }
+        self.prepare_or_abort(
+            &saga_id,
+            input,
+            SagaPhase::B,
+            (&participants, 3, secret_bearing),
+            xctx.as_deref_mut(),
+        )
+        .await?;
 
         // 4. Committing — 3x retry with 500ms/1s/2s exponential back-off.
         //    Re-journal the evidence now that Prepare-B has recorded B's
@@ -10649,6 +10804,18 @@ impl Supervisor {
         let commit_result = self
             .commit_with_retry(&saga_id, input, xctx.as_deref_mut())
             .await;
+        let commit_result = match commit_result {
+            // The target refused the response (spec §6.2.0.1 "Size and
+            // provenance checks"): nothing was captured or appended on either
+            // side, so the saga ends `Aborted` — the Prepare-A reservation is
+            // voided and B's staged slot cleared — never `NeedsRepair`.
+            Err(CommitPhaseError::Refused(reject)) => {
+                let abort = (participants.as_slice(), 4, secret_bearing);
+                return self.abort_with(&saga_id, abort, xctx, reject).await;
+            }
+            Err(CommitPhaseError::Retry(err)) => Err(err),
+            Ok(()) => Ok(()),
+        };
         match commit_result {
             Ok(()) => {
                 // Commit-phase terminal: any error here (e.g. a failed terminal
@@ -10746,6 +10913,44 @@ impl Supervisor {
     /// actor → hold `PreparedBFields`. A missing executor context for a
     /// cross-context input is a misuse (`start_saga` without an executor) and
     /// aborts with a typed error.
+    /// Runs one prepare phase; on its refusal, aborts the saga (releasing any
+    /// side that prepared) and returns the refusal. `abort` is the
+    /// participants, the abort's journal sequence and the secret-bearing flag
+    /// [`Self::abort_saga`] takes.
+    async fn prepare_or_abort(
+        &self,
+        saga_id: &SagaId,
+        input: &SagaInput,
+        phase: SagaPhase,
+        abort: (&[String], u64, bool),
+        mut xctx: Option<&mut CrossContextSagaCtx<'_>>,
+    ) -> Result<(), SagaReject> {
+        if let Err(err) = self
+            .dispatch_prepare_phase(saga_id, input, phase, xctx.as_deref_mut())
+            .await
+        {
+            return self.abort_with(saga_id, abort, xctx, err).await;
+        }
+        Ok(())
+    }
+
+    /// Aborts the saga (releasing any side that prepared) and returns
+    /// `reject`, the refusal that ended it. `abort` is the participants, the
+    /// abort's journal sequence and the secret-bearing flag
+    /// [`Self::abort_saga`] takes.
+    async fn abort_with(
+        &self,
+        saga_id: &SagaId,
+        abort: (&[String], u64, bool),
+        xctx: Option<&mut CrossContextSagaCtx<'_>>,
+        reject: SagaReject,
+    ) -> Result<(), SagaReject> {
+        let (participants, abort_seq, secret_bearing) = abort;
+        self.abort_saga(saga_id, participants, abort_seq, secret_bearing, xctx)
+            .await?;
+        Err(reject)
+    }
+
     async fn dispatch_prepare_phase(
         &self,
         saga_id: &SagaId,
@@ -10832,6 +11037,8 @@ impl Supervisor {
         let caller_context_id = ctx.caller_context_id;
         let caller_did = ctx.caller_did.clone();
         let outlet_registration_id = ctx.outlet_registration_id.clone();
+        let ucan_proof_id = ctx.ucan_proof_id.clone();
+        let invocation_input = ctx.input.clone();
 
         // The mailbox `send` reply is `Result<PrepareAOutcome, ContextError>`: a
         // dropped receiver / mailbox failure auto-wraps codeless via `From`; a
@@ -10844,6 +11051,8 @@ impl Supervisor {
                     caller_context_id,
                     caller_did,
                     outlet_registration_id,
+                    ucan_proof_id,
+                    input: invocation_input,
                     reply,
                 })
             })
@@ -10854,6 +11063,44 @@ impl Supervisor {
                 Ok(())
             }
             PrepareAOutcome::Rejected(reject) => Err(reject),
+        }
+    }
+
+    /// Prepare-A of the streaming saga (caller side, spec 06 §6.2.0.1): send
+    /// [`SagaPhaseMessage::PrepareAStreaming`](crate::context::actor::commands::SagaPhaseMessage::PrepareAStreaming)
+    /// to the co-resident caller actor and return the caller's
+    /// `require_provenance` once every request layer admits.
+    ///
+    /// # Errors
+    ///
+    /// `SCP-SAGA-13052` when the caller context is not a co-resident actor;
+    /// the actor's policy refusal; a codeless refusal for a mailbox failure.
+    async fn dispatch_xctx_prepare_a_streaming(
+        &self,
+        caller_hex: &str,
+        fields: crate::context::actor::commands::PrepareAStreamingFields,
+    ) -> Result<bool, SagaReject> {
+        use crate::context::actor::commands::{PrepareAStreamingOutcome, SagaPhaseMessage};
+
+        let actor = self.lookup(caller_hex).ok_or_else(|| {
+            saga_reject!(
+                13052,
+                ContextNotRegistered,
+                "streaming saga Prepare-A — caller context '{}' is not a co-resident actor",
+                caller_hex
+            )
+        })?;
+        let outcome = actor
+            .send(move |reply| {
+                ContextCommand::SagaPhase(SagaPhaseMessage::PrepareAStreaming {
+                    fields: Box::new(fields),
+                    reply,
+                })
+            })
+            .await?;
+        match outcome {
+            PrepareAStreamingOutcome::Admitted { require_provenance } => Ok(require_provenance),
+            PrepareAStreamingOutcome::Rejected(reject) => Err(reject),
         }
     }
 
@@ -10930,7 +11177,7 @@ impl Supervisor {
         saga_id: &SagaId,
         input: &SagaInput,
         mut xctx: Option<&mut CrossContextSagaCtx<'_>>,
-    ) -> Result<(), ContextError> {
+    ) -> Result<(), CommitPhaseError> {
         const BACKOFFS: &[std::time::Duration] = &[
             std::time::Duration::from_millis(500),
             std::time::Duration::from_secs(1),
@@ -10947,7 +11194,12 @@ impl Supervisor {
                 .await
             {
                 Ok(()) => return Ok(()),
-                Err(err) => {
+                // A refusal is a deterministic verdict on the response; a retry
+                // would only repeat it.
+                Err(CommitPhaseError::Refused(reject)) => {
+                    return Err(CommitPhaseError::Refused(reject));
+                }
+                Err(CommitPhaseError::Retry(err)) => {
                     tracing::warn!(
                         attempt = attempt + 1,
                         max = BACKOFFS.len(),
@@ -10959,9 +11211,9 @@ impl Supervisor {
             }
         }
 
-        Err(last_err.unwrap_or_else(|| {
+        Err(CommitPhaseError::Retry(last_err.unwrap_or_else(|| {
             ContextError::InvalidState("saga commit retry loop produced no error".to_owned())
-        }))
+        })))
     }
 
     /// Dispatch the Commit phase under the per-attempt
@@ -10975,7 +11227,7 @@ impl Supervisor {
         saga_id: &SagaId,
         input: &SagaInput,
         xctx: Option<&mut CrossContextSagaCtx<'_>>,
-    ) -> Result<(), ContextError> {
+    ) -> Result<(), CommitPhaseError> {
         let dispatch_fut = async {
             match input {
                 SagaInput::CrossContextOutletInvocation { .. } => {
@@ -10984,7 +11236,8 @@ impl Supervisor {
                             "SCP-SAGA-13054: saga Commit — CrossContextOutletInvocation requires \
                              the supervisor-side executor context (start_saga misuse)"
                                 .to_owned(),
-                        ));
+                        )
+                        .into());
                     };
                     self.dispatch_xctx_commit(saga_id, ctx).await
                 }
@@ -10996,7 +11249,8 @@ impl Supervisor {
                          not driven by the generic run_saga FSM; call \
                          start_cross_context_streaming_outlet_invocation_saga"
                             .to_owned(),
-                    ))
+                    )
+                    .into())
                 }
                 // Test-only: Commit ALWAYS fails so `commit_with_retry`
                 // exhausts its budget and the FSM transitions to NeedsRepair.
@@ -11004,7 +11258,8 @@ impl Supervisor {
                 SagaInput::TestForceNeedsRepair { .. } => Err(ContextError::InvalidState(
                     "saga Commit — TestForceNeedsRepair always fails to drive NeedsRepair"
                         .to_owned(),
-                )),
+                )
+                .into()),
             }
         };
 
@@ -11012,7 +11267,8 @@ impl Supervisor {
             Ok(r) => r,
             Err(_elapsed) => Err(ContextError::TransportTimeout(format!(
                 "saga Commit exceeded {COMMIT_PHASE_TIMEOUT:?} phase budget"
-            ))),
+            ))
+            .into()),
         }
     }
 
@@ -11039,7 +11295,7 @@ impl Supervisor {
         &self,
         saga_id: &SagaId,
         ctx: &mut CrossContextSagaCtx<'_>,
-    ) -> Result<(), ContextError> {
+    ) -> Result<(), CommitPhaseError> {
         // Commit B (execute-or-replay) then A, per §6.2.4.
         let (receipt, output) = self.commit_b_execute_or_replay(saga_id, ctx).await?;
 
@@ -11112,7 +11368,7 @@ impl Supervisor {
         &self,
         saga_id: &SagaId,
         ctx: &mut CrossContextSagaCtx<'_>,
-    ) -> Result<(Vec<u8>, Vec<u8>), ContextError> {
+    ) -> Result<(Vec<u8>, Vec<u8>), CommitPhaseError> {
         use crate::context::actor::commands::{CommitBReserveOutcome, SagaPhaseMessage};
 
         let target_hex = hex::encode(ctx.target_context_id);
@@ -11171,8 +11427,10 @@ impl Supervisor {
         saga_id: &SagaId,
         ctx: &mut CrossContextSagaCtx<'_>,
         target_hex: &str,
-    ) -> Result<(Vec<u8>, Vec<u8>), ContextError> {
-        use crate::context::actor::commands::{CommitBSettleOutcome, SagaPhaseMessage};
+    ) -> Result<(Vec<u8>, Vec<u8>), CommitPhaseError> {
+        use crate::context::actor::commands::{
+            CommitBSettleOutcome, CommitBSettleResult, SagaPhaseMessage,
+        };
 
         // Run the executor ONCE and stash its output. On a settle retry the
         // output is already stashed — NEVER re-invoke (the outlet had side
@@ -11229,20 +11487,33 @@ impl Supervisor {
         })?;
         let settle_saga_id = saga_id.clone();
         let target_signer = ctx.target_signer.clone();
-        let CommitBSettleOutcome {
-            receipt,
-            output_bytes,
-            outlet_invoked_event_id,
-        } = target
+        // The caller interface's `require_provenance`, from Prepare-A (the
+        // `OutboundPolicy` default, `true`, when no reservation is held).
+        let require_provenance = ctx
+            .prepared_a
+            .as_ref()
+            .is_none_or(|prepared| prepared.require_provenance);
+        let settled = target
             .send(move |reply| {
                 ContextCommand::SagaPhase(SagaPhaseMessage::CommitBSettle {
                     saga_id: settle_saga_id,
                     output_bytes: exec_output_bytes,
                     target_signer,
+                    require_provenance,
                     reply,
                 })
             })
             .await?;
+        let CommitBSettleOutcome {
+            receipt,
+            output_bytes,
+            outlet_invoked_event_id,
+        } = match settled {
+            CommitBSettleResult::Settled(outcome) => outcome,
+            CommitBSettleResult::Refused(reject) => {
+                return Err(CommitPhaseError::Refused(reject));
+            }
+        };
         // Commit-B has landed durably: record the target's `OutletInvoked` event
         // id so a later Commit-A failure → NeedsRepair knows the TARGET side
         // committed and which event id the divergence marker must name.
@@ -16001,6 +16272,7 @@ impl Supervisor {
             admission,
             origin_admission,
             pump_semaphore,
+            now_secs: _,
         } = self
             .open_outlet_stream_phase1(
                 spawner,
@@ -16108,6 +16380,39 @@ impl Supervisor {
     /// taxonomy, a §7.3.8 hook build rejection; or the transport-fault admission
     /// slug when the hosting context vanished between the reserve and the
     /// authoritative caps read.
+    /// The streaming open's §7.3.8 gate for `caveats`: the synchronous
+    /// local-check hook (against the hosting context's configured payment
+    /// adapter and `target_did`) and the counter reservation on the
+    /// actor-owned durable caveat-counter store, which routes the counter CAS
+    /// onto the hosting context's Class-S `caveat_counters` via the mailbox.
+    fn stream_caveat_gate(
+        self: &Arc<Self>,
+        caveats: &scp_protocol::trust::caveats::InvocationCaveats,
+        cost_per_chunk: scp_protocol::economy::types::Amount,
+        target_did: Option<DID>,
+        invoker: &DID,
+        now_secs: u64,
+    ) -> Result<
+        crate::context::shared::outlets::StreamPostInputBuild,
+        crate::context::outlets::dispatch::OpenStreamRejection,
+    > {
+        let counter_store: Arc<dyn crate::trust::CaveatCounterApi> = Arc::new(
+            crate::context::outlets::stream_counter_adapter::ActorClassSCaveatCounterAdapter::new(
+                Arc::downgrade(self),
+            ),
+        );
+        crate::context::shared::outlets::build_stream_post_input_hook(
+            caveats,
+            cost_per_chunk,
+            Some(&counter_store),
+            self.payment_adapter_ref()
+                .map(|adapter| adapter.adapter_id().to_owned()),
+            target_did,
+            invoker.clone(),
+            now_secs,
+        )
+    }
+
     async fn open_outlet_stream_phase1(
         self: &Arc<Self>,
         spawner: &TrackedSpawner,
@@ -16195,36 +16500,31 @@ impl Supervisor {
             reservation.reserved_escrow,
         );
 
-        // The actor-owned durable caveat-counter store: routes the §7.3.8
-        // counter CAS onto the target context's Class-S `caveat_counters` via
-        // the mailbox. Always constructible in the actor architecture, so the
-        // helper's "no store → fail closed" branch is unreachable here.
-        let counter_store: Arc<dyn crate::trust::CaveatCounterApi> = Arc::new(
-            crate::context::outlets::stream_counter_adapter::ActorClassSCaveatCounterAdapter::new(
-                Arc::downgrade(self),
-            ),
-        );
-
         // §7.3.8 — build the synchronous local-check hook + the durable counter
         // reservation from the VALIDATED-NARROWED effective caveats bound to the
         // invocation UCAN. `None` binding ⇒ no post-input constraint ⇒ neither a
         // hook nor a reservation (parity with the non-streaming free path).
         // Caller-built `params.caveats` / `params.ucan_cid` mirror this binding
         // (both minted from the same validated UCAN), so the pump's estimate
-        // coercion, `max_billable` ceiling, and counter-CAS key all agree.
+        // coercion, `max_billable` ceiling, and counter-CAS key all agree. A
+        // same-context open names no cross-context target.
         let (caveat_post_input_check, counter_reservation) = match caveat_binding {
-            Some(binding) => match crate::context::shared::outlets::build_stream_post_input_hook(
-                &binding.caveats,
-                params.cost_per_chunk,
-                Some(&counter_store),
-            ) {
-                Ok(built) => built,
-                Err(rejection) => {
-                    self.release_stream_escrow(spawner, escrow_ticket, context_id, invoker_did)
-                        .await;
-                    return Err(rejection.into());
+            Some(binding) => {
+                match self.stream_caveat_gate(
+                    &binding.caveats,
+                    params.cost_per_chunk,
+                    None,
+                    invoker_did,
+                    now_secs,
+                ) {
+                    Ok(built) => built,
+                    Err(rejection) => {
+                        self.release_stream_escrow(spawner, escrow_ticket, context_id, invoker_did)
+                            .await;
+                        return Err(rejection.into());
+                    }
                 }
-            },
+            }
             None => (None, None),
         };
 
@@ -16280,108 +16580,10 @@ impl Supervisor {
             caveat_post_input_check,
             counter_reservation,
             admission,
+            now_secs,
             origin_admission,
             pump_semaphore,
         })
-    }
-
-    /// Best-effort cross-context re-encrypting streaming bridge entry
-    /// (SCP-OUT-036).
-    ///
-    /// Resolves the RECEIVING context A's shared event-log provider and drives
-    /// `invoke_outlet_cross_context`,
-    /// which opens the outlet stream in the OPERATING context B, forwards each
-    /// operator-signed chunk to the shared-member invoker IN-PROCESS as
-    /// PLAINTEXT (§6.2.0 — the invoker is a member of BOTH contexts, mirroring
-    /// the same-context [`open_outlet_stream`](Self::open_outlet_stream)), and
-    /// records A's own `OutletInvoked` at close over its independently
-    /// reassembled chunk sequence. Returns A's plaintext
-    /// `mpsc::Receiver<OutletStreamChunk>` PROMPTLY (the caller consumes chunks
-    /// as produced) — identical to the same-context
-    /// [`open_outlet_stream`](Self::open_outlet_stream): each chunk is the
-    /// unmodified operator-signed
-    /// [`OutletStreamChunk`](scp_protocol::context::outlets::stream::OutletStreamChunk),
-    /// forwarded verbatim, and the bridge introduces no new send-sequence at this
-    /// plaintext hand-off (§5.4.5). The SCP-OUT-045 gap-detector keys on
-    /// `chunk.sequence`. Re-encryption for A's OTHER members is the SDK delivery
-    /// seam (seal each still-operator-signed chunk under A's MLS group key over
-    /// the existing §9.7/§9.8/§9.16 transport, its per-sender MLS send-sequence
-    /// reserved at the §9.16/§5.15.7 encrypt seam over A's persistent counter —
-    /// SCP-OUT-047), NOT this return type.
-    ///
-    /// Zero-escrow (§5.4.5 "Cross-context economy"; ADR-061): a paid Action
-    /// outlet (`cost.amount > 0`) — or a positive billed `cost_per_chunk` — is
-    /// rejected and no receiver is produced; a metered paid cross-context stream
-    /// MUST use the streaming saga (SCP-OUT-046). B's `OutletInvoked` is recorded
-    /// by the internal durable sink `open_outlet_stream` wires — never
-    /// double-recorded here.
-    ///
-    /// `caveat_binding` is the validated-narrowed §7.3.8 value-caveat binding
-    /// (`effective_caveats` + `ucan_cid`) threaded into `open_outlet_stream` so
-    /// the durable cross-invocation counter CAS (`max_calls` /
-    /// `amount_max_cumulative` / `rate_window`) is enforced for this open. It is
-    /// `Some` when the invocation UCAN carries value caveats (supplied by the FFI
-    /// caller / SCP-OUT-047) and `None` otherwise (no value-caveat gate). It is
-    /// distinct from `params.identity.caveats_binding`, the 32-byte
-    /// chunk-signature binding.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OutletOpenError`](crate::context::outlets::invoke::OutletOpenError):
-    /// `SupervisorShutDown` once shutdown has begun, and `Invocation` when A's
-    /// event-log provider is not configured, when the outlet is a paid
-    /// Action outlet (or `cost_per_chunk > 0`), when a §7.3.8 counter cap in
-    /// `caveat_binding` is exhausted, or when the B-side open is rejected.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn open_outlet_stream_cross_context<E>(
-        self: &Arc<Self>,
-        receiving_context_id: &str,
-        operating_context_id: &str,
-        registry: &scp_protocol::context::outlets::registry::OutletRegistry,
-        outlet_id: &scp_protocol::context::outlets::OutletId,
-        input: serde_json::Value,
-        invoker_did: &DID,
-        timeout_ms: Option<u32>,
-        executor: Arc<E>,
-        incoming_open: &scp_protocol::context::outlets::stream::OutletStreamOpen,
-        caveat_binding: Option<crate::context::outlets::invoke::InvocationCaveatBinding>,
-        params: crate::context::outlets::dispatch::OpenStreamParams,
-    ) -> Result<
-        tokio::sync::mpsc::Receiver<scp_protocol::context::outlets::stream::OutletStreamChunk>,
-        crate::context::outlets::invoke::OutletOpenError,
-    >
-    where
-        E: crate::context::outlets::invoke::OutletExecutor + ?Sized + 'static,
-    {
-        // Resolve A's SHARED event-log provider (the off-mailbox durable log —
-        // no per-context lock, ADR-049-safe). A missing provider fails the open
-        // closed: the bridge cannot record A's `OutletInvoked` without it.
-        let a_event_log = self.event_log_ref().cloned().ok_or_else(|| {
-            crate::context::outlets::invoke::OutletOpenError::from(
-                crate::context::outlets::invoke::InvocationError::ExecutionFailed {
-                    message:
-                        "cross-context bridge: receiving-context event-log provider not configured"
-                            .to_owned(),
-                },
-            )
-        })?;
-
-        crate::context::outlets::invoke::invoke_outlet_cross_context(
-            self,
-            a_event_log,
-            receiving_context_id,
-            operating_context_id,
-            registry,
-            outlet_id,
-            input,
-            invoker_did,
-            timeout_ms,
-            executor,
-            incoming_open,
-            caveat_binding,
-            params,
-        )
-        .await
     }
 
     // AXIS: bridge-external (ADR-049 §5 placement invariant). `create_context`
@@ -20156,7 +20358,7 @@ impl CrossContextSagaCtx<'_> {
     }
 
     /// Drops Prepare-B's reservation from the saga.
-    pub const fn clear_prepared_b_for_test(&mut self) {
+    pub fn clear_prepared_b_for_test(&mut self) {
         self.prepared_b = None;
     }
 }

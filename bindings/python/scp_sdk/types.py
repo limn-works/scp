@@ -276,7 +276,7 @@ class ContextNodeLists:
 class MemberRole(enum.Enum):
     """A protocol-defined role a member holds within a context (spec section 5.5).
 
-    The six members carry the six names ``RESERVED_ROLE_NAMES`` in
+    The five members carry the five names ``RESERVED_ROLE_NAMES`` in
     ``crates/scp-protocol/src/context/roles.rs`` reserves. No custom role may
     take any of them, so a member holding one of these names holds the
     protocol-defined role of that name. :meth:`from_bridge` reports every other
@@ -293,8 +293,6 @@ class MemberRole(enum.Enum):
     OBSERVER = "Observer"
     #: Broadcast author: writes messages and holds the outlet capabilities.
     AUTHOR = "Author"
-    #: Broadcast subscriber: the role a broadcast subscribe assigns; reads only.
-    SUBSCRIBER = "Subscriber"
 
     @classmethod
     def from_bridge(cls, raw: str) -> MemberRole | CustomRole:

@@ -464,17 +464,22 @@ async fn handle_reserve_outlet_economy(
     let reserve_fut = crate::helpers::reserve_outlet_economy(
         cell,
         deps,
-        context_id,
-        invoker_did,
-        spending_ucan,
-        caveat_binding,
-        input,
-        now_secs,
+        scp_runtime_core::context::domains::ReserveOutletEconomyRequest {
+            context_id,
+            invoker_did,
+            spending_ucan,
+            path: scp_runtime_core::context::domains::ReservePath::SameContext { caveat_binding },
+            input,
+            now_secs,
+        },
     );
 
     let (outcome, reply_result) = match tokio::time::timeout(HANDLER_TIMEOUT, reserve_fut).await {
         Ok(Ok(reservation)) => (Outcome::ok_mutated(()), Ok(Box::new(reservation))),
         Ok(Err(err)) => {
+            // The same-context path surfaces a guard denial as the error the
+            // denying check has always returned.
+            let err = ContextError::from(err);
             // A rejected reservation refunds/rolls back inline, but the
             // observable state (rate-limit bucket touched then refunded)
             // is mutated during the attempt — flag mutated so the actor
@@ -646,7 +651,7 @@ async fn handle_reverse_stream_grant_escrow(
 /// Mirrors the unary `consume_caveat_counters` gate for ONE counter kind, but
 /// split across the mailbox: the supervisor-side stream pump cannot take `&mut`
 /// to actor-owned Class-S state, so its per-kind
-/// [`CaveatCounters::try_consume`](scp_runtime_core::trust::CaveatCounters::try_consume)
+/// [`CaveatCounters::try_consume`](scp_protocol::trust::caveat_counters::CaveatCounters::try_consume)
 /// runs here on the owned record keyed by `ucan_cid`.
 ///
 /// The admission check runs on a CLONE first, so a rejection mutates nothing
@@ -655,7 +660,7 @@ async fn handle_reverse_stream_grant_escrow(
 /// Only an ADMITTED consume writes the mutated record back under a fail-closed
 /// [`commit_class_s_keep`](scp_runtime_core::context::actor::class_s::ClassSCell::commit_class_s_keep)
 /// (durable via the ADR-049 §9 snapshot). The structured
-/// [`CounterExhausted`](scp_runtime_core::trust::CounterExhausted) is threaded through the
+/// [`CounterExhausted`](scp_protocol::trust::caveat_counters::CounterExhausted) is threaded through the
 /// reply's inner `Result` so the pump can map the precise §7.3.8 slug; the
 /// outer `Result` carries only persist / transport infrastructure failures.
 #[allow(clippy::too_many_arguments)]
@@ -670,7 +675,7 @@ async fn handle_reserve_stream_caveat_counter(
     window_secs: u32,
     now_secs: u64,
     reply: oneshot::Sender<
-        Result<Result<(), scp_runtime_core::trust::CounterExhausted>, ContextError>,
+        Result<Result<(), scp_protocol::trust::caveat_counters::CounterExhausted>, ContextError>,
     >,
 ) -> Outcome<()> {
     // Phase 1 — pure admission on a clone. `try_consume` leaves the record
@@ -730,7 +735,7 @@ async fn handle_reserve_stream_caveat_counter(
 ///
 /// Returns the unspent portion of a stream's open-time reservation (SCP R4
 /// HIGH-1), or rolls back an earlier-kind increment when a later kind rejects
-/// the open. Runs [`CaveatCounters::release`](scp_runtime_core::trust::CaveatCounters::release)
+/// the open. Runs [`CaveatCounters::release`](scp_protocol::trust::caveat_counters::CaveatCounters::release)
 /// — infallible / saturating at `0` — on the owned record keyed by `ucan_cid`
 /// under a fail-closed
 /// [`commit_class_s_keep`](scp_runtime_core::context::actor::class_s::ClassSCell::commit_class_s_keep),

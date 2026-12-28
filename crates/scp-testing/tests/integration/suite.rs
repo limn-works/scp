@@ -46,6 +46,7 @@ mod node_reader;
 mod outlet_caveats_binding_conformance;
 mod outlet_economy_wiring;
 mod outlet_error_conformance;
+mod outlet_handler_dispatch_sites;
 mod outlet_stream_conformance;
 mod outlet_stream_vectors_common;
 mod outlet_stream_vectors_through_open_path;

@@ -46,6 +46,12 @@ use scp_runtime_core::context::state::{context_id_to_bytes, require_active, stri
 
 /// Subscribes a DID to a broadcast context using actor-owned state.
 ///
+/// The registration lands in the author's own subscriber registry
+/// ([`BroadcastContext`](scp_protocol::context::broadcast::BroadcastContext))
+/// and nowhere else: the subscriber takes no roster entry and no role (spec 05
+/// §5.6.1), and no event-log leaf and no local `ContextEvent` records it
+/// (§5.14.3, §5.14.10; ADR-066 decision 38 amendment).
+///
 /// # Errors
 ///
 /// - [`ContextError::ContextNotActive`] if the context is not `Active`.
@@ -69,28 +75,26 @@ where
     P: ProofResolver + Send + Sync,
     S: BuildHasher + Send + Sync,
 {
-    let context_id_bytes = context_id_to_bytes(context_id);
-
     require_active(&cell.handle)?;
     cell.handle
         .params()
         .check_version_compatibility(scp_protocol::envelope::SCP_PROTOCOL_VERSION)?;
 
-    // Governance-ban admission gate (spec §5.14.4 / §5.14.8, #2088), fail-closed
-    // BEFORE any roster mutation or `MemberJoined` leaf.
+    // Governance-ban admission gate (spec §5.14.4 / §5.14.8), fail-closed
+    // BEFORE any registry mutation.
     //
     // AUTHORITATIVE check: the durable `banned_subscribers` record on the
     // broadcast context. A governance ban (`execute_revoke{Read}` →
-    // `governance_ban_subscriber`) removes the DID from the roster AND records it
-    // here; this record is INDEPENDENT of the subscriber registry and of
-    // `read_exclusion_list`, and is cleared ONLY by an authority via
-    // `RestoreAccess` — so it survives the banned subject's OWN self-leave and a
-    // subsequent admin `RemoveMember` (both of which clear `read_exclusion_list`
-    // for §5.6.1/§5.9 hygiene). This closes the replay-after-leave laundering the
-    // review found: a banned DID that self-leaves to clear its exclusion still
-    // cannot re-subscribe by replaying a retained `messages:read` UCAN. (The
-    // protocol `subscribe` also enforces this by construction; this is the early,
-    // uniform-reason gate.)
+    // `governance_ban_subscriber`) removes the DID from the registry AND
+    // records it here; this record is INDEPENDENT of the subscriber registry
+    // and of `read_exclusion_list`, and is cleared ONLY by an authority via
+    // `RestoreAccess` — so it survives the banned subject's OWN self-leave and
+    // a subsequent admin `RemoveMember` (both of which clear
+    // `read_exclusion_list` for §5.6.1/§5.9 hygiene). A banned DID that
+    // self-leaves to clear its exclusion therefore still cannot re-subscribe by
+    // replaying a retained `messages:read` UCAN. (The protocol `subscribe`
+    // also enforces this by construction; this is the early, uniform-reason
+    // gate.)
     //
     // DEFENSE-IN-DEPTH: `read_exclusion_list` still catches a STILL-PRESENT
     // read-revoked member (§5.9 keeps them a member; they are excluded from CEK
@@ -113,12 +117,10 @@ where
         ));
     }
 
-    // All in-state mutations below are Class-C (broadcast subscriber roster
-    // ADD, broadcast metadata, receive buffer, checkpoint counter) with the
-    // best-effort persist below — routed through the non-persisting Class-C
-    // view (ADR-049 §9). Member ADD is a structural Class-C op (the restricted
-    // `MembershipClassCMut` exposes it; member REMOVAL is the downward-auth
-    // Class-S op it withholds — see `unsubscribe_broadcast`).
+    // The registry ADD is Class-C with the best-effort persist below, routed
+    // through the non-persisting Class-C view (ADR-049 §9): the registry
+    // carries no key secrecy, and a coalesce-window rollback at most drops a
+    // registration the subscriber re-sends.
     let result = {
         let mut view = cell.class_c_view();
         let mut bc = view
@@ -128,48 +130,9 @@ where
         bc.subscribe(subscriber_did, ucan, timestamp, validation_ctx)?
     };
 
-    {
-        let mut view = cell.class_c_view();
-        view.membership_class_c_mut().add_member(
-            subscriber_did.clone(),
-            "subscriber".into(),
-            vec![],
-        );
-    }
-    emit_event(
-        cell.class_c_view().receive_buffer_mut(),
-        result.event.clone(),
-        context_id,
-        deps.event_tx.as_ref(),
-    );
-
-    // Broadcast roster state now rides the Class-S `ContextSnapshot`; the
-    // whole-snapshot best-effort persist below covers it. Subscribe/unsubscribe
-    // are roster ADD/REMOVE with no key secrecy, best-effort by design (§9 carve).
+    // Broadcast registry state rides the Class-S `ContextSnapshot`; the
+    // whole-snapshot best-effort persist below covers it (§9 carve).
     persist_state_best_effort(cell, deps, context_id).await;
-
-    // Subject-bearing leaf (ADR-011 amendment): carry the subscriber
-    // (`subscriber_did`, which on a self-subscribe already equals `actor_did`)
-    // and the "subscriber" role, so the leaf shape is uniform with member
-    // joins and the SDK reads `subject_did` consistently. The participation
-    // record (§7.3.2) attributes the join interval to this subject.
-    //
-    // Committer-assigned: the subscriber's signed subscribe-request timestamp,
-    // copied by every member (§7.3.1, §9.9.3).
-    deps.event_log
-        .append_membership_change_leaf(
-            scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
-            &context_id_bytes,
-            scp_event_log::EventType::MemberJoined,
-            subscriber_did.as_ref(),
-            &scp_event_log::payload::MembershipChangePayload {
-                subject_did: subscriber_did.as_ref().to_owned(),
-                role_name: "subscriber".to_owned(),
-            },
-            timestamp,
-        )
-        .await?;
-    *cell.class_c_view().checkpoint_events_since_mut() += 1;
 
     Ok(result)
 }
@@ -180,11 +143,17 @@ where
 
 /// Unsubscribes a DID from a broadcast context.
 ///
+/// The subscriber leaves the author's own subscriber registry only: it held
+/// no roster entry and no role, so no `MemberLeft` leaf and no local
+/// `ContextEvent` records the departure (spec 05 §5.14.10).
+///
 /// # Errors
 ///
 /// - [`ContextError::ContextNotActive`] if the context is not `Active`.
 /// - [`ContextError::MembershipFailed`] if the actor is not a broadcast
 ///   context.
+/// - [`ContextError::MemberNotFound`] if the DID is not a registered
+///   subscriber.
 pub async fn unsubscribe_broadcast(
     cell: &mut ClassSCell,
     deps: &ActorDeps,
@@ -196,6 +165,10 @@ pub async fn unsubscribe_broadcast(
 
     require_active(&cell.handle)?;
 
+    // A voluntary unsubscribe removes the DID from the registry best-effort
+    // (ADR-049 §9 carve-out, spec 05 §5.14.8 "Durability"): the registry
+    // carries no key secrecy, and a coalesce-window rollback at most re-lists
+    // the subscriber under the old key, never a re-grant.
     let result = {
         let mut view = cell.class_c_view();
         let mut bc = view
@@ -205,56 +178,9 @@ pub async fn unsubscribe_broadcast(
         bc.unsubscribe(subscriber_did, rotate_keys)?
     };
 
-    // SECURITY CARVE-OUT (ADR-049 §9): a broadcast UNSUBSCRIBE removes a
-    // SUBSCRIBER from the roster best-effort, NOT a regular member. A broadcast
-    // context's subscriber roster carries NO key secrecy — content is public,
-    // per-author broadcast keys (not MLS group keys) protect publication, and
-    // the unsubscribe is not an MLS-gated authorization boundary — so a
-    // coalesce-window rollback at most re-lists a public-content subscriber for
-    // the window, with no membership-secrecy consequence. The restricted
-    // `ClassCMut::remove_subscriber` (scoped by name + contract to the
-    // broadcast roster) expresses exactly this best-effort removal, and drops
-    // the subscriber's votes from every proposal that has not executed, as a
-    // member's departure does; the general `remove_member` (a fail-closed
-    // downward-auth Class-S op) is deliberately NOT exposed on the view.
-    cell.class_c_view().remove_subscriber(subscriber_did);
-    emit_event(
-        cell.class_c_view().receive_buffer_mut(),
-        ContextEvent::MemberLeft {
-            member_did: subscriber_did.clone(),
-        },
-        context_id,
-        deps.event_tx.as_ref(),
-    );
-
-    // Broadcast roster state now rides the Class-S `ContextSnapshot`; the
-    // whole-snapshot best-effort persist below covers it. Subscribe/unsubscribe
-    // are roster ADD/REMOVE with no key secrecy, best-effort by design (§9 carve).
     persist_state_best_effort(cell, deps, context_id).await;
 
-    // Subject-bearing leaf (ADR-011 amendment): carry the unsubscribing
-    // subscriber (`subscriber_did`, which already equals `actor_did` on this
-    // self-unsubscribe path) and the "subscriber" role, so the leaf shape is
-    // uniform with member leaves and the SDK reads `subject_did` consistently.
-    //
-    // Committer-assigned: the unsubscribing author's clock — the source of the
-    // `created_at` on its outgoing leave message, copied by every member
-    // (§7.3.1, §9.9.3).
     let unsub_ts = deps.clock.now_secs();
-    deps.event_log
-        .append_membership_change_leaf(
-            scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
-            &context_id_bytes,
-            scp_event_log::EventType::MemberLeft,
-            subscriber_did.as_ref(),
-            &scp_event_log::payload::MembershipChangePayload {
-                subject_did: subscriber_did.as_ref().to_owned(),
-                role_name: "subscriber".to_owned(),
-            },
-            unsub_ts,
-        )
-        .await?;
-    *cell.class_c_view().checkpoint_events_since_mut() += 1;
 
     // ADR-007 §5: when `rotate_keys` was requested, each author's sender-key
     // epoch was advanced as a consequence of the unsubscription. Emit one

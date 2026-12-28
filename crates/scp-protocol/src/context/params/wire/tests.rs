@@ -284,14 +284,7 @@ fn from_wire_rejects_integer_outside_the_i_json_range() -> TestResult {
 
 #[test]
 fn from_wire_rejects_reserved_role_names() -> TestResult {
-    for name in [
-        "admin",
-        "moderator",
-        "member",
-        "observer",
-        "author",
-        "subscriber",
-    ] {
+    for name in ["admin", "moderator", "member", "observer", "author"] {
         assert_eq!(
             ContextParams::from_wire(&with_member("roles", json!([[name, []]]))?),
             Err(ContextParamsWireError::ReservedRoleName {
@@ -300,6 +293,16 @@ fn from_wire_rejects_reserved_role_names() -> TestResult {
             "{name}"
         );
     }
+    Ok(())
+}
+
+/// No role named `subscriber` exists (ADR-066 decision 38; spec 05 §5.6.1),
+/// so `subscriber` is an ordinary custom role name.
+#[test]
+fn from_wire_accepts_a_custom_role_named_subscriber() -> TestResult {
+    let params = ContextParams::from_wire(&with_member("roles", json!([["subscriber", []]]))?)?;
+    let names: Vec<&str> = params.roles.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["subscriber"]);
     Ok(())
 }
 

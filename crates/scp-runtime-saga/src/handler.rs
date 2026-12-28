@@ -73,9 +73,9 @@ use scp_protocol::context::outlets::stream::{OutletStreamChunk, StreamTerminalSt
 
 use scp_runtime_core::context::actor::commands::{
     CommitBReserveOutcome, CommitBReserveReply, CommitBSettleOutcome, CommitBSettleReply,
-    CommitBStreamSettleOutcome, CommitBStreamSettleReply, PrepareAOutcome, PrepareBOutcome,
-    PrepareBStreamingFields, PreparedAFields, PreparedBFields, SagaPhaseMessage, SagaReject,
-    saga_reject,
+    CommitBSettleResult, CommitBStreamSettleOutcome, CommitBStreamSettleReply, PrepareAOutcome,
+    PrepareBOutcome, PrepareBStreamingFields, PreparedAFields, PreparedBFields, SagaPhaseMessage,
+    SagaReject, saga_reject,
 };
 use scp_runtime_core::context::actor::deps::ActorDeps;
 use scp_runtime_core::context::actor::outcome::{Outcome, outcome_error_sketch};
@@ -85,10 +85,9 @@ use scp_runtime_core::context::actor::state::PerContextState;
 use scp_runtime_core::context::shared::economy::ContextRevocationChecker;
 use scp_runtime_core::context::shared::economy::KeyResolverDidResolver;
 
-use scp_runtime_core::context::shared::outlets::OutletSettleRequest;
+use scp_runtime_core::context::shared::outlets::{OutletSettleRequest, ReserveOutletError};
 use scp_runtime_core::context::snapshot::build_snapshot_for_persist;
 use scp_runtime_core::context::snapshot::persist_snapshot_fail_closed;
-use scp_runtime_core::context::snapshot::persist_state_best_effort;
 use scp_runtime_core::context::supervisor::saga_prepared_state::{
     CommittedOutletInvocation, CommittedStreamingOutletInvocation,
     CrossContextOutletInvocationPrepared, CrossContextStreamingOutletInvocationPrepared,
@@ -185,9 +184,9 @@ pub async fn dispatch(
     match cmd {
         // Prepare arms (slice 3b) route to a dedicated helper to keep this
         // router within the per-function line budget.
-        prepare @ (SagaPhaseMessage::PrepareA { .. } | SagaPhaseMessage::PrepareB { .. }) => {
-            dispatch_prepare_phase(cell, deps, prepare).await
-        }
+        prepare @ (SagaPhaseMessage::PrepareA { .. }
+        | SagaPhaseMessage::PrepareAStreaming { .. }
+        | SagaPhaseMessage::PrepareB { .. }) => dispatch_prepare_phase(cell, deps, prepare).await,
         // ADR-061 seal-phase arms route to their OWN dedicated helper so the
         // §6.2.4 prepare/commit routers stay within the per-function line budget.
         stream @ (SagaPhaseMessage::PrepareBStreaming { .. }
@@ -308,6 +307,7 @@ async fn dispatch_stream_phase(
         // Non-seal phases are matched in `dispatch` and never routed here; return
         // a typed error per their reply shape (NEVER panic — ADR-049 §10).
         SagaPhaseMessage::PrepareA { reply, .. } => misrouted(reply, "PrepareA"),
+        SagaPhaseMessage::PrepareAStreaming { reply, .. } => misrouted(reply, "PrepareAStreaming"),
         SagaPhaseMessage::PrepareB { reply, .. } => misrouted(reply, "PrepareB"),
         SagaPhaseMessage::CommitBReserve { reply, .. } => misrouted(reply, "CommitBReserve"),
         SagaPhaseMessage::CommitBSettle { reply, .. } => misrouted(reply, "CommitBSettle"),
@@ -335,15 +335,21 @@ async fn dispatch_prepare_phase(
             caller_context_id,
             caller_did,
             outlet_registration_id,
+            ucan_proof_id,
+            input,
             reply,
         } => {
             prepare_a(
                 cell,
                 deps,
-                &saga_id,
-                &caller_context_id,
-                &caller_did,
-                &outlet_registration_id,
+                PrepareARequest {
+                    saga_id,
+                    caller_context_id,
+                    caller_did,
+                    outlet_registration_id,
+                    ucan_proof_id,
+                    input,
+                },
                 reply,
             )
             .await
@@ -376,6 +382,9 @@ async fn dispatch_prepare_phase(
                 caller_source_role,
             };
             prepare_b(cell, deps, req, reply).await
+        }
+        SagaPhaseMessage::PrepareAStreaming { fields, reply } => {
+            prepare_a_streaming(cell, deps, &fields, reply)
         }
         // Streaming seal-phase Prepare-B routes to `dispatch_stream_phase`; it is
         // statically unreachable here (mis-route → typed error, never panic).
@@ -426,8 +435,20 @@ async fn dispatch_commit_phase(
             saga_id,
             output_bytes,
             target_signer,
+            require_provenance,
             reply,
-        } => commit_b_settle(cell, deps, &saga_id, output_bytes, &target_signer, reply).await,
+        } => {
+            commit_b_settle(
+                cell,
+                deps,
+                &saga_id,
+                output_bytes,
+                &target_signer,
+                require_provenance,
+                reply,
+            )
+            .await
+        }
         SagaPhaseMessage::CommitA {
             saga_id,
             reservation,
@@ -503,6 +524,7 @@ async fn dispatch_commit_phase(
         // are statically unreachable; return a typed error per their reply
         // shape (NEVER panic — ADR-049 §10 handler panic ban).
         SagaPhaseMessage::PrepareA { reply, .. } => misrouted(reply, "PrepareA"),
+        SagaPhaseMessage::PrepareAStreaming { reply, .. } => misrouted(reply, "PrepareAStreaming"),
         SagaPhaseMessage::PrepareB { reply, .. } => misrouted(reply, "PrepareB"),
         SagaPhaseMessage::PrepareBStreaming { reply, .. } => misrouted(reply, "PrepareBStreaming"),
         SagaPhaseMessage::StreamStageCounterReserve { reply, .. } => {
@@ -552,116 +574,75 @@ fn misrouted<T>(
 /// rate-limit decrement + escrow reservation via the existing reserve
 /// mechanism. The escrow amount is the outlet's REGISTERED per-invocation cost —
 /// `scp_runtime_outlets::helpers::reserve_outlet_economy` derives it from the caller context's economy policy
-/// / outlet registry via `economy_pre_check`, NEVER from any caller-asserted
+/// / outlet registry via `outlet_action_cost`, NEVER from any caller-asserted
 /// value (a caller must not declare its own cheaper cost; spec §6.2.4 / §19.3).
 /// The resulting `Send` [`OutletEconomyReservation`](scp_runtime_core::context::shared::outlets::OutletEconomyReservation) is a `#[must_use]` RAII
 /// carrier the FSM holds — its drop releases the held escrow/rate-limit on every
 /// terminal non-commit path. The staged saga state is Class-S sync-persisted
 /// fail-closed BEFORE the reply, so a crash in the coalesce window cannot
 /// acknowledge a Prepare-A whose reservation did not durably land.
+/// Owned inputs for [`prepare_a`]: the
+/// [`SagaPhaseMessage::PrepareA`] payload minus the reply channel.
+struct PrepareARequest {
+    saga_id: SagaId,
+    caller_context_id: [u8; 32],
+    caller_did: DID,
+    outlet_registration_id: String,
+    ucan_proof_id: Option<String>,
+    input: serde_json::Value,
+}
+
 async fn prepare_a(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
-    saga_id: &SagaId,
-    caller_context_id: &[u8; 32],
-    caller_did: &DID,
-    outlet_registration_id: &str,
+    req: PrepareARequest,
     reply: tokio::sync::oneshot::Sender<Result<PrepareAOutcome, ContextError>>,
 ) -> Outcome<()> {
-    let context_id_hex = hex_context_id(caller_context_id);
+    let PrepareARequest {
+        saga_id,
+        caller_context_id,
+        caller_did,
+        outlet_registration_id,
+        ucan_proof_id,
+        input,
+    } = req;
+    let saga_id = &saga_id;
+    let caller_did = &caller_did;
+    let outlet_registration_id = outlet_registration_id.as_str();
+    let context_id_hex = hex_context_id(&caller_context_id);
 
-    // ── PREPARE-A-SEAM (read gate via Deref + step-2 Class-C consume via view) ─
-    // The cell is held so the spending-nonce-bearing `reserve_outlet_economy` leaf
-    // receives it (it routes its OWN Class-S consume through a combinator). The
-    // read-only outbound-caller gate reads through the cell `Deref` (`&*cell`),
-    // and the §6.2.0.2 outbound-rate window consume mutates ONLY
-    // `governance.outlet_interfaces` (Class-C) through the non-persisting
-    // `class_c_view()`. The consume carries NO own persist on the SUCCESS path
-    // (it falls through to the `reserve_outlet_economy` / staging combinators,
-    // which persist it). On the over-budget REJECT path the window may have
-    // partially incremented, so an EXPLICIT `persist_state_best_effort(&*cell)`
-    // (a shared `&PerContextState` Deref read) lands the partial increment
-    // before replying `err_mutated`. This is an already-failing terminal path:
-    // no success is acked and the only durable state is the soft Class-C
-    // increment (no Class-S state), so best-effort — not fail-closed — is the
-    // honest intent. The conditional persist is expressed explicitly here, NOT
-    // folded into a combinator's fixed persist-on-`Ok` / persist-never shape.
-    // Each borrow ends before the next.
-
-    // 1. Caller must hold `outlet:interface` AND be in the interface's outbound
-    //    allowed_callers (empty = any member). REUSES the role-state capability
-    //    surface (`member_has_capability`) and the `OutboundPolicy.allowed_callers`
-    //    enforcement shape `invoke_cross_context` uses for the single-context path.
-    // `&*cell` deref-coerces &mut ClassSCell → &PerContextState (read-only gate).
-    //
     // A §6.2.4 POLICY reject replies `Ok(PrepareAOutcome::Rejected(SagaReject))`
     // — carrying the structural `SCP-SAGA-13xxx` code on the SUCCESS channel —
     // yet still returns `Outcome::err` so the actor's own Class-S persistence
     // accounting records the reject. The two are intentionally ORTHOGONAL: the
     // reply payload is the saga FSM's typed terminal; `Outcome::err` drives the
     // actor-local accounting and is unrelated to how the FSM lifts the reject.
-    if let Err(rej) = validate_outbound_caller(&*cell, caller_did, outlet_registration_id) {
-        let sketch = outcome_error_sketch(&rej.error);
-        let _ = reply.send(Ok(PrepareAOutcome::Rejected(rej)));
-        return Outcome::err(sketch);
-    }
 
-    // 2. Consume the §6.2.0.2 per-interface + per-caller sliding-window budget
-    //    on the OUTBOUND interface (spec §6.2.4 "Prepare", "Initiation consumes
-    //    budget; no terminal outcome refunds it"). This is the binding
-    //    constraint behind the §6.2.4 "Cache-eviction bound": a single caller's
-    //    TTL-window budget sized far below the dedup-cache capacity is what
-    //    forecloses a flood from evicting a still-within-TTL nonce. The consume
-    //    is non-refundable at initiation — once the sliding window is
-    //    incremented it is NEVER decremented back on any terminal outcome
-    //    (Aborted / timeout / NeedsRepair), so a caller that stalls or diverges
-    //    sagas burns its own quota. REUSES the same `RateLimit` /
-    //    `PerCallerRateLimit::check_and_increment` sliding-window mechanism the
-    //    single-context `invoke_cross_context` path consumes (spec §6.2.0.2).
-    if let Err(rej) = consume_outbound_interface_rate_limit(
-        cell.class_c_view(),
-        deps,
-        caller_did,
-        outlet_registration_id,
-    ) {
-        // The §6.2.0.2 consume is non-refundable: if it incremented the window
-        // and THEN this branch is reached, the increment stays. (In practice a
-        // rejection here means the window was NOT incremented — `RateLimited`
-        // is the over-budget case where the call is denied.) Persist so any
-        // partial increment durably lands, then reply. This is an
-        // already-failing terminal reject: no success is acked and the only
-        // durable state is the soft Class-C anti-spam window increment (no
-        // Class-S state), so best-effort — not fail-closed — is the honest
-        // intent; a persist failure here just records the metric.
-        // `persist_state_best_effort` reads a shared `&PerContextState` via the
-        // cell `Deref` (`&*cell`) — no `state_mut()`.
-        //
-        // POLICY reject ⇒ `Ok(PrepareAOutcome::Rejected(SagaReject))` on the
-        // SUCCESS channel (structural code), but `Outcome::err_mutated` for the
-        // actor's Class-S accounting — the reply payload and the Outcome are
-        // intentionally orthogonal (see the validate_outbound_caller reject).
-        persist_state_best_effort(&*cell, deps, &context_id_hex).await;
-        let sketch = outcome_error_sketch(&rej.error);
-        let _ = reply.send(Ok(PrepareAOutcome::Rejected(rej)));
-        return Outcome::err_mutated(sketch);
-    }
+    // 1-2. The `outlet:interface` gate and the caller context's interface for
+    //      this outlet. Nothing is consumed yet. The caller resolves no
+    //      invocation token: `ucan_proof_id` indexes the target's store, and
+    //      the token's layers run at Prepare-B (spec 06 §6.2.4 "Prepare").
+    let _ = ucan_proof_id;
+    let PrepareAInputs { require_provenance } =
+        match prepare_a_inputs(&*cell, caller_did, outlet_registration_id) {
+            Ok(inputs) => inputs,
+            Err(rej) => {
+                let sketch = outcome_error_sketch(&rej.error);
+                let _ = reply.send(Ok(PrepareAOutcome::Rejected(rej)));
+                return Outcome::err(sketch);
+            }
+        };
 
-    // 3. Stage (not apply) the escrow reservation + the actor-owned
-    //    velocity/budget/hard-rate-limit bookkeeping via the existing reserve
-    //    mechanism. The reservation holds the escrow; apply happens at Commit-A
-    //    settle. The escrow amount is the outlet's REGISTERED per-invocation cost
-    //    (derived by `reserve_outlet_economy` from the economy policy / outlet
-    //    registry via `economy_pre_check`), NEVER a caller-asserted value — a
-    //    caller must not declare its own cheaper cost. No spending UCAN is
-    //    presented on the OUTBOUND leg — the inbound `require_spending_ucan`
-    //    gate and §7 proof live on B's Prepare-B side.
+    // 3. Run the invocation guard (spec §7.3.8) over the caller's layers
+    //    (the interface's `OutboundPolicy` with both §6.2.0.2 windows, the
+    //    spending capability, the member budget), consume both windows once it
+    //    admits, and stage (not apply) the escrow reservation + the
+    //    actor-owned velocity/budget/hard-rate-limit bookkeeping through the
+    //    reserve mechanism. The escrow amount is the outlet's REGISTERED
+    //    per-invocation cost (derived by `reserve_outlet_economy` from the
+    //    economy policy), NEVER a caller-asserted value. No spending UCAN is
+    //    presented on the OUTBOUND leg. A guard denial consumed nothing.
     let now_secs = deps.clock.now_secs();
-    // `reserve_outlet_economy` is the spending-nonce-bearing leaf and takes the
-    // cell; the prior `state` borrow has ended (NLL) so `cell` is free here.
-    // §7.3.8 value-caveat enforcement is scoped to single-shot SAME-context
-    // invocation. The cross-context saga Prepare-A leg is a later slice, so no
-    // caveat binding is threaded here and the input is not schema-checked
-    // against a caveat (`Null`); the counter gate stays inert.
     let reservation = match deps
         .domains
         .outlets
@@ -672,34 +653,58 @@ async fn prepare_a(
                 context_id: &context_id_hex,
                 invoker_did: caller_did,
                 spending_ucan: None,
-                caveat_binding: None,
-                input: &serde_json::Value::Null,
+                path: scp_runtime_core::context::domains::ReservePath::CrossContextCaller {
+                    outlet_registration_id,
+                },
+                input: &input,
                 now_secs,
             },
         )
         .await
     {
         Ok(reservation) => reservation,
-        Err(err) => {
-            // reserve_outlet_economy rolls back its OWN staged bookkeeping on
-            // every failure branch, so no escrow/velocity/budget leaked — and
-            // its Class-S state is rolled back too, leaving nothing security-
-            // critical to durably land here. The §6.2.0.2 budget consumed above
-            // is NOT rolled back (non-refundable at initiation); persist so it
-            // durably lands, then reply. This is an already-failing terminal
-            // error: no success is acked and the only durable state is the soft
-            // Class-C anti-spam window increment, so best-effort — not fail-
-            // closed — is the honest intent; a persist failure just records the
-            // metric. `persist_state_best_effort` takes a SHARED
-            // `&PerContextState`, so this reads through the cell's `Deref`
-            // (`&*cell`) — no `state_mut()`.
-            persist_state_best_effort(&*cell, deps, &context_id_hex).await;
-            let sketch = outcome_error_sketch(&err);
-            let _ = reply.send(Err(err));
-            return Outcome::err_mutated(sketch);
-        }
+        Err(err) => return reply_reserve_refusal(reply, err, caller_did, outlet_registration_id),
     };
 
+    prepare_a_stage_and_reply(
+        cell,
+        deps,
+        PreparedAReply {
+            saga_id,
+            context_id_hex: &context_id_hex,
+            now_secs,
+            reservation,
+            require_provenance,
+        },
+        reply,
+    )
+    .await
+}
+/// The Prepare-A reservation [`prepare_a_stage_and_reply`] stages and replies.
+struct PreparedAReply<'a> {
+    saga_id: &'a SagaId,
+    context_id_hex: &'a str,
+    now_secs: u64,
+    reservation: scp_runtime_core::context::shared::outlets::OutletEconomyReservation,
+    require_provenance: bool,
+}
+
+/// Prepare-A's last steps, once the guard admitted and the windows were
+/// consumed: stage the durable reversal record, persist Class-S fail-closed,
+/// and reply the reservation.
+async fn prepare_a_stage_and_reply(
+    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
+    deps: &ActorDeps,
+    prepared: PreparedAReply<'_>,
+    reply: tokio::sync::oneshot::Sender<Result<PrepareAOutcome, ContextError>>,
+) -> Outcome<()> {
+    let PreparedAReply {
+        saga_id,
+        context_id_hex,
+        now_secs,
+        reservation,
+        require_provenance,
+    } = prepared;
     // 4. Stage the DURABLE caller-reservation reversal record (spec §6.2.4
     //    "Reservation release on every terminal path"), keyed by `SagaId`,
     //    BEFORE the fail-closed persist so the deduction and the means to
@@ -741,7 +746,7 @@ async fn prepare_a(
     //    compensation handle `X` and drops `X` on success, which would drop the
     //    carrier and trip its unbalanced-drop guard. See FLAG-PREPARE-A below.
     if let Err(persist_err) = cell
-        .commit_class_s_restore(deps, &context_id_hex, |mut view| {
+        .commit_class_s_restore(deps, context_id_hex, |mut view| {
             view.class_s_mut()
                 .xctx_caller_reservations
                 .insert(saga_id.clone(), record);
@@ -795,7 +800,8 @@ async fn prepare_a(
     // matches because we sent an `Ok(Prepared(..))`.
     if let Err(returned_prepared) = reply.send(Ok(PrepareAOutcome::Prepared(PreparedAFields {
         reservation,
-    }))) && let Ok(PrepareAOutcome::Prepared(PreparedAFields { reservation })) =
+        require_provenance,
+    }))) && let Ok(PrepareAOutcome::Prepared(PreparedAFields { reservation, .. })) =
         returned_prepared
     {
         tracing::warn!(
@@ -815,58 +821,303 @@ async fn prepare_a(
     Outcome::ok_mutated(())
 }
 
-/// Validate the Prepare-A outbound caller gate: the caller holds
-/// `outlet:interface` and is in the established interface's
-/// `OutboundPolicy.allowed_callers` (empty = any holder). Returns a typed
-/// `SCP-SAGA-13xxx` rejection otherwise.
-fn validate_outbound_caller(
+/// [`SagaPhaseMessage::PrepareAStreaming`] handler: the streaming saga's
+/// caller-side request checks (spec 06 §6.2.0.1, the streaming paragraph). Runs
+/// on the LOCAL caller-context actor before the target reserves the stream
+/// escrow.
+///
+/// It runs the same steps as [`prepare_a`] without its reservation: the
+/// `outlet:interface` gate (13010) and the caller's interface (13062), then
+/// the invocation guard over the `OutboundPolicy` (13011, 13023, 13024,
+/// 13070), and only once the guard admits, the two §6.2.0.2 windows, both or
+/// neither, in the same synchronous step. The stream's cost is charged from
+/// the target's stream escrow, so the guard evaluates no economy layer here,
+/// and the token's layers run at the target's Prepare-B. The windows are
+/// Class-C state and persist through the actor's run-loop coalesce, as every
+/// Class-C mutation does.
+fn prepare_a_streaming(
+    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
+    deps: &ActorDeps,
+    fields: &scp_runtime_core::context::actor::commands::PrepareAStreamingFields,
+    reply: tokio::sync::oneshot::Sender<
+        Result<scp_runtime_core::context::actor::commands::PrepareAStreamingOutcome, ContextError>,
+    >,
+) -> Outcome<()> {
+    use scp_protocol::context::outlets::guard::{
+        CaveatLayer, EconomyLayer, GuardInput, InboundLayer, OutboundLayer, evaluate_all_layers,
+    };
+    use scp_runtime_core::context::actor::commands::PrepareAStreamingOutcome;
+
+    let refuse = |reply: tokio::sync::oneshot::Sender<_>, rej: SagaReject, mutated: bool| {
+        let sketch = outcome_error_sketch(&rej.error);
+        let _ = reply.send(Ok(PrepareAStreamingOutcome::Rejected(rej)));
+        if mutated {
+            Outcome::err_mutated(sketch)
+        } else {
+            Outcome::err(sketch)
+        }
+    };
+    let caller_did = &fields.caller_did;
+    let outlet_registration_id = fields.outlet_registration_id.as_str();
+
+    let PrepareAInputs { require_provenance } =
+        match prepare_a_inputs(&*cell, caller_did, outlet_registration_id) {
+            Ok(inputs) => inputs,
+            Err(rej) => return refuse(reply, rej, false),
+        };
+    let zero = scp_protocol::economy::types::Amount::new(0);
+    let verdict = {
+        // `prepare_a_inputs` found the interface in this same actor turn.
+        let interface = cell
+            .governance()
+            .outlet_interfaces
+            .iter()
+            .find(|i| i.outlet_id == outlet_registration_id);
+        let rate = interface.map(|i| i.outbound_rate_verdict(caller_did, deps.clock.as_ref()));
+        match (interface, rate) {
+            (Some(interface), Some(rate)) => evaluate_all_layers(&GuardInput {
+                now_secs: deps.clock.now_secs(),
+                invoker: caller_did,
+                input: &fields.input,
+                cost: zero,
+                caveats: CaveatLayer::run_at_target(),
+                outbound: OutboundLayer::carried(interface.outbound_policy.as_ref(), rate),
+                inbound: InboundLayer::enforced_by_target(),
+                economy: EconomyLayer::charged_from_stream_escrow(),
+            }),
+            _ => {
+                return refuse(
+                    reply,
+                    saga_reject!(
+                        13062,
+                        PermissionDenied,
+                        "the caller context has no interface for outlet '{}'",
+                        outlet_registration_id
+                    ),
+                    false,
+                );
+            }
+        }
+    };
+    if let Err(denial) = verdict {
+        tracing::debug!(
+            saga_id = %fields.saga_id.0,
+            layer = %denial.layer,
+            detail = %denial.detail,
+            "streaming saga Prepare-A: the invocation guard refused the open"
+        );
+        return match prepare_a_denial(denial, caller_did, outlet_registration_id, zero) {
+            Ok(rej) => refuse(reply, rej, false),
+            Err(err) => {
+                let sketch = outcome_error_sketch(&err);
+                let _ = reply.send(Err(err));
+                Outcome::err(sketch)
+            }
+        };
+    }
+
+    if let Err(rej) = consume_outbound_interface_rate_limit(
+        cell.class_c_view(),
+        deps,
+        caller_did,
+        outlet_registration_id,
+    ) {
+        return refuse(reply, rej, true);
+    }
+    let _ = reply.send(Ok(PrepareAStreamingOutcome::Admitted {
+        require_provenance,
+    }));
+    Outcome::ok_mutated(())
+}
+
+/// Replies Prepare-A's reservation refusal: a guard denial as its typed saga
+/// reject ([`prepare_a_denial`]), a reservation failure as its
+/// `ContextError`. `reserve_outlet_economy` rolls back its own staged
+/// bookkeeping on every failure, so no escrow, velocity, budget or rate window
+/// was consumed.
+fn reply_reserve_refusal(
+    reply: tokio::sync::oneshot::Sender<Result<PrepareAOutcome, ContextError>>,
+    err: ReserveOutletError,
+    caller_did: &DID,
+    outlet_registration_id: &str,
+) -> Outcome<()> {
+    let refusal = match err {
+        ReserveOutletError::Denied { denial, cost, .. } => {
+            prepare_a_denial(denial, caller_did, outlet_registration_id, cost)
+        }
+        ReserveOutletError::Failed(err) => Err(err),
+    };
+    match refusal {
+        Ok(rej) => {
+            let sketch = outcome_error_sketch(&rej.error);
+            let _ = reply.send(Ok(PrepareAOutcome::Rejected(rej)));
+            Outcome::err_mutated(sketch)
+        }
+        Err(err) => {
+            let sketch = outcome_error_sketch(&err);
+            let _ = reply.send(Err(err));
+            Outcome::err_mutated(sketch)
+        }
+    }
+}
+
+/// What both Prepare-A handlers read before the invocation guard runs.
+struct PrepareAInputs {
+    /// The caller's `require_provenance` (`true` when no policy is set).
+    require_provenance: bool,
+}
+
+/// Prepare-A steps 1 and 2, shared by [`prepare_a`] and
+/// [`prepare_a_streaming`]: the caller holds `outlet:interface` (13010), and
+/// the caller context holds an interface for this outlet (13062, which the
+/// supervisor checked before the saga began; re-checked in this actor turn).
+/// The guard's outbound layer reads that interface's live windows. Reads
+/// only.
+fn prepare_a_inputs(
     state: &PerContextState,
     caller_did: &DID,
     outlet_registration_id: &str,
-) -> Result<(), SagaReject> {
-    use scp_protocol::context::roles::Capability;
-
-    // `outlet:interface` capability (the caller is authorized to USE interfaces).
-    if !state
-        .role_state
-        .member_has_capability(caller_did.as_ref(), &Capability::OutletInterface)
-    {
-        return Err(saga_reject!(
-            13010,
-            PermissionDenied,
-            "caller '{}' lacks outlet:interface capability for cross-context invocation",
-            caller_did
-        ));
-    }
-
-    // Outbound policy: the interface whose source outlet is this registration.
-    // `allowed_callers` empty ⇒ any member with the capability above.
-    if let Some(interface) = state
+) -> Result<PrepareAInputs, SagaReject> {
+    validate_outbound_capability(state, caller_did)?;
+    let interface = state
         .governance()
         .outlet_interfaces
         .iter()
         .find(|i| i.outlet_id == outlet_registration_id)
-        && let Some(outbound) = interface.outbound_policy.as_ref()
-        && !outbound.allowed_callers.is_empty()
-        && !outbound.allowed_callers.contains(caller_did)
+        .ok_or_else(|| {
+            saga_reject!(
+                13062,
+                PermissionDenied,
+                "the caller context has no interface for outlet '{}'",
+                outlet_registration_id
+            )
+        })?;
+    Ok(PrepareAInputs {
+        require_provenance: interface
+            .outbound_policy
+            .as_ref()
+            .is_none_or(|policy| policy.require_provenance),
+    })
+}
+
+/// The Prepare-A capability gate: the caller holds `outlet:interface` (it is
+/// authorized to USE interfaces). `OutboundPolicy.allowed_callers` is the
+/// invocation guard's outbound layer.
+fn validate_outbound_capability(
+    state: &PerContextState,
+    caller_did: &DID,
+) -> Result<(), SagaReject> {
+    use scp_protocol::context::roles::Capability;
+
+    if state
+        .role_state
+        .member_has_capability(caller_did.as_ref(), &Capability::OutletInterface)
     {
-        return Err(saga_reject!(
+        Ok(())
+    } else {
+        Err(saga_reject!(
+            13010,
+            PermissionDenied,
+            "caller '{}' lacks outlet:interface capability for cross-context invocation",
+            caller_did
+        ))
+    }
+}
+
+/// Maps a Prepare-A guard denial to the typed saga reject (spec §6.2.4,
+/// `sdk-common.md` §Error codes): a caveat layer is `SCP-SAGA-13069`, a caller
+/// outside `allowed_callers` `13011`, the two windows `13023` / `13024`, and
+/// the payload size `13070`. A spending or budget denial is not a saga policy
+/// code: it returns the typed outlet error the same-context path returns for
+/// it (`ReserveOutletError::Denied` into `ContextError`).
+fn prepare_a_denial(
+    denial: scp_protocol::context::outlets::guard::GuardDenial,
+    caller_did: &DID,
+    outlet_registration_id: &str,
+    cost: scp_protocol::economy::types::Amount,
+) -> Result<SagaReject, ContextError> {
+    use scp_protocol::context::outlets::guard::{GuardDetail, GuardLayer};
+
+    match (&denial.layer, &denial.detail) {
+        (GuardLayer::CaveatTimeBox | GuardLayer::CaveatValue | GuardLayer::CaveatCounter, _) => {
+            Ok(saga_reject!(
+                13069,
+                PermissionDenied,
+                "invocation caveat refused the call to outlet '{}': {}",
+                outlet_registration_id,
+                denial
+            ))
+        }
+        (_, GuardDetail::CallerNotAllowed) => Ok(saga_reject!(
             13011,
             PermissionDenied,
             "caller '{}' not in outbound allowed_callers for outlet '{}'",
             caller_did,
             outlet_registration_id
-        ));
+        )),
+        (_, GuardDetail::InterfaceRateLimited { retry_after_secs }) => Ok(saga_reject!(
+            13023,
+            RateLimited {
+                resource: "outlet_interface".to_owned(),
+                retry_after_ms: Some(retry_after_secs.saturating_mul(1000))
+            },
+            "per-interface §6.2.0.2 rate limit exceeded for outlet '{}' (retry after {}s)",
+            outlet_registration_id,
+            retry_after_secs
+        )),
+        (_, GuardDetail::CallerRateLimited { retry_after_secs }) => Ok(saga_reject!(
+            13024,
+            RateLimited {
+                resource: "outlet_interface_caller".to_owned(),
+                retry_after_ms: Some(retry_after_secs.saturating_mul(1000))
+            },
+            "per-caller §6.2.0.2 rate limit exceeded for caller '{}' on outlet '{}' (retry after {}s)",
+            caller_did,
+            outlet_registration_id,
+            retry_after_secs
+        )),
+        (_, GuardDetail::PayloadTooLarge { .. } | GuardDetail::PayloadUnencodable(_)) => {
+            Ok(saga_reject!(
+                13070,
+                PermissionDenied,
+                "request to outlet '{}' refused by max_payload_bytes: {}",
+                outlet_registration_id,
+                denial
+            ))
+        }
+        (_, GuardDetail::Spending(_) | GuardDetail::Budget(_)) => {
+            Err(ContextError::from(ReserveOutletError::Denied {
+                denial,
+                invoker: caller_did.clone(),
+                cost,
+            }))
+        }
+        // The Prepare-A guard carries no inbound layer and no response layer,
+        // so no other detail arises; any that did is refused.
+        (
+            _,
+            GuardDetail::TimeBox(_)
+            | GuardDetail::Caveat(_)
+            | GuardDetail::CounterExhausted(_)
+            | GuardDetail::SourceRoleNotAllowed { .. }
+            | GuardDetail::SpendingProofRequired
+            | GuardDetail::ResponseTooLarge { .. }
+            | GuardDetail::ProvenanceMissing,
+        ) => Ok(saga_reject!(
+            13069,
+            PermissionDenied,
+            "invocation guard refused the call to outlet '{}': {}",
+            outlet_registration_id,
+            denial
+        )),
     }
-
-    Ok(())
 }
 
 /// Consume one §6.2.0.2 sliding-window budget unit on the OUTBOUND interface for
 /// `outlet_registration_id` — both the per-interface (`rate_limit`) AND the
-/// per-caller (`per_caller_rate_limit`) windows, exactly as the single-context
-/// [`invoke_cross_context`](scp_protocol::context::outlets::interface::invoke_cross_context)
-/// path consumes them. Returns [`ContextError::RateLimited`] (the over-budget
+/// per-caller (`per_caller_rate_limit`) windows, through
+/// [`OutletInterface::consume_outbound_windows`](scp_protocol::context::outlets::interface::OutletInterface::consume_outbound_windows).
+/// Returns [`ContextError::RateLimited`] (the over-budget
 /// case) without incrementing the OTHER window when either is exhausted.
 ///
 /// The consume is the §6.2.4 "Initiation consumes budget" point: each
@@ -879,7 +1130,7 @@ fn validate_outbound_caller(
 /// An interface with no configured limit (`None`) is unbounded by design and
 /// consumes nothing; the per-interface limit is checked first, then the
 /// per-caller limit, so an exhausted per-interface window short-circuits before
-/// the per-caller window is touched (matching `invoke_cross_context` order).
+/// the per-caller window is touched.
 fn consume_outbound_interface_rate_limit(
     mut view: scp_runtime_core::context::actor::class_s::ClassCMut<'_>,
     deps: &ActorDeps,
@@ -904,43 +1155,41 @@ fn consume_outbound_interface_rate_limit(
         return Ok(());
     };
 
-    // Per-interface sliding window first (spec §6.2.0.2, `invoke_cross_context`
-    // order): a single per-interface check_and_increment is the consume.
-    if let Some(rate_limit) = interface.rate_limit.as_mut()
-        && !rate_limit.check_and_increment(clock)
-    {
-        let retry_after_secs = rate_limit.retry_after_secs(clock);
-        return Err(saga_reject!(
-            13023,
-            RateLimited {
-                resource: "outlet_interface".to_owned(),
-                retry_after_ms: Some(retry_after_secs.saturating_mul(1000))
-            },
-            "per-interface §6.2.0.2 rate limit exceeded for outlet '{}' (retry after {}s)",
-            outlet_registration_id,
-            retry_after_secs
-        ));
-    }
-
-    // Per-caller sliding window, independent of the per-interface window.
-    if let Some(per_caller) = interface.per_caller_rate_limit.as_mut()
-        && !per_caller.check_and_increment(caller_did, clock)
-    {
-        let retry_after_secs = per_caller.retry_after_secs_for(caller_did, clock);
-        return Err(saga_reject!(
-            13024,
-            RateLimited {
-                resource: "outlet_interface_caller".to_owned(),
-                retry_after_ms: Some(retry_after_secs.saturating_mul(1000))
-            },
-            "per-caller §6.2.0.2 rate limit exceeded for caller '{}' on outlet '{}' (retry after {}s)",
-            caller_did,
-            outlet_registration_id,
-            retry_after_secs
-        ));
-    }
-
-    Ok(())
+    // Per-interface window first, then the per-caller window (spec §6.2.0.2,
+    // the order the guard's verdict uses). The stream open consumes them as
+    // its last Prepare-A step, so no refusal follows and the receipt is
+    // dropped: the consume stands.
+    interface
+        .consume_outbound_windows(caller_did, clock)
+        .map(drop)
+        .map_err(|exhausted| match exhausted {
+            scp_protocol::context::outlets::guard::RateExhausted::Interface {
+                retry_after_secs,
+            } => saga_reject!(
+                13023,
+                RateLimited {
+                    resource: "outlet_interface".to_owned(),
+                    retry_after_ms: Some(retry_after_secs.saturating_mul(1000))
+                },
+                "per-interface §6.2.0.2 rate limit exceeded for outlet '{}' (retry after {}s)",
+                outlet_registration_id,
+                retry_after_secs
+            ),
+            scp_protocol::context::outlets::guard::RateExhausted::Caller { retry_after_secs } => {
+                saga_reject!(
+                    13024,
+                    RateLimited {
+                        resource: "outlet_interface_caller".to_owned(),
+                        retry_after_ms: Some(retry_after_secs.saturating_mul(1000))
+                    },
+                    "per-caller §6.2.0.2 rate limit exceeded for caller '{}' on outlet '{}' \
+                     (retry after {}s)",
+                    caller_did,
+                    outlet_registration_id,
+                    retry_after_secs
+                )
+            }
+        })
 }
 
 /// Consume one §6.2.0.2 sliding-window unit on B's INBOUND interface window at
@@ -1100,11 +1349,23 @@ async fn prepare_b(
     // (structural `SCP-SAGA-13xxx` code on the SUCCESS channel) yet returns
     // `Outcome::err` for the actor's Class-S accounting — the reply payload and
     // the Outcome are intentionally orthogonal.
-    if let Err(rej) = run_prepare_b_checks(&*cell, deps, &req) {
-        let sketch = outcome_error_sketch(&rej.error);
-        let _ = reply.send(Ok(PrepareBOutcome::Rejected(rej)));
-        return Outcome::err(sketch);
-    }
+    let PrepareBAdmitted {
+        caveat_binding,
+        staged_counters,
+    } = match run_prepare_b_checks(&*cell, deps, &req, PrepareBCharge::Unary) {
+        Ok(admitted) => admitted,
+        Err(rej) => {
+            let sketch = outcome_error_sketch(&rej.error);
+            let _ = reply.send(Ok(PrepareBOutcome::Rejected(rej)));
+            return Outcome::err(sketch);
+        }
+    };
+    // The token's counter record after this invocation's consume, keyed by
+    // its CID; written in the staging combinator below.
+    let staged_counters = caveat_binding
+        .as_ref()
+        .map(|binding| binding.ucan_cid.clone())
+        .zip(staged_counters);
 
     // (7) Inbound RATE (the ONLY Class-C mutation in the Prepare-B gate): consume
     //     B's INBOUND §6.2.0.2 sliding window (spec §6.2.4 "Prepare-B validates
@@ -1205,6 +1466,12 @@ async fn prepare_b(
                 class_s
                     .xctx_nonce_dedup
                     .record(req.asserted_nonce, now_secs);
+                // (a') Consume the invocation token's caveat counters (spec 06
+                //      §6.2.4 "Prepare"), after every other check admitted —
+                //      KEEP direction: a consumed cap never un-consumes.
+                if let Some((ucan_cid, record)) = staged_counters {
+                    class_s.caveat_counters.insert(ucan_cid, record);
+                }
                 // (b) Stage the prepared projection — RESTORE direction.
                 class_s.saga_pending.insert(
                     saga_id.clone(),
@@ -1229,12 +1496,62 @@ async fn prepare_b(
         return Outcome::err_mutated(sketch);
     }
 
+    let inbound_policy = target_inbound_policy(cell, &req.outlet_registration_id);
     let _ = reply.send(Ok(PrepareBOutcome::Prepared(PreparedBFields {
         recorded_timestamp_ms,
         recorded_nonce,
         recorded_chain_depth,
+        inbound_policy,
+        caveat_binding,
     })));
     Outcome::ok_mutated(())
+}
+
+/// The `require_provenance` response layer at Commit-B (spec 06 §6.2.0.1):
+/// the receipt just signed carries provenance when it verifies under the
+/// signer's key. `Some(13072)` when the layer refuses.
+fn receipt_provenance_refusal(
+    saga_id: &SagaId,
+    receipt: &CrossContextOutletReceipt,
+    target_signer: &CommandSigner,
+    require_provenance: bool,
+) -> Option<SagaReject> {
+    use scp_protocol::context::outlets::guard::{
+        ResponseGuardInput, ResponseProvenance, evaluate_response_layers,
+    };
+    let provenance =
+        ResponseProvenance::of_receipt(receipt, target_signer.verifying_key().ok().as_ref());
+    evaluate_response_layers(&ResponseGuardInput {
+        output_jcs_len: receipt.output_jcs.len(),
+        inbound: None,
+        require_provenance,
+        provenance,
+    })
+    .err()
+    .map(|denial| {
+        saga_reject!(
+            13072,
+            PermissionDenied,
+            "Commit-B response for saga '{}' refused by require_provenance: {}",
+            saga_id.0,
+            denial
+        )
+    })
+}
+
+/// The target interface's `InboundPolicy` for `outlet_registration_id`, if
+/// the interface sets one: the policy the response layers read (spec 06
+/// §6.2.0.1 "Size and provenance checks").
+fn target_inbound_policy(
+    state: &PerContextState,
+    outlet_registration_id: &str,
+) -> Option<scp_protocol::context::outlets::interface::InboundPolicy> {
+    state
+        .governance()
+        .outlet_interfaces
+        .iter()
+        .find(|i| i.outlet_id == outlet_registration_id)
+        .and_then(|i| i.inbound_policy.clone())
 }
 
 /// Run the Prepare-B checks in spec order. Returns `Ok(())` if every check
@@ -1253,18 +1570,24 @@ fn run_prepare_b_checks(
     state: &PerContextState,
     deps: &ActorDeps,
     req: &PrepareBRequest,
-) -> Result<(), SagaReject> {
+    charge: PrepareBCharge,
+) -> Result<PrepareBAdmitted, SagaReject> {
     // (1) Confused-deputy: resolve the UCAN proof from B's OWN store and re-run
-    //     full §7 validation RE-BOUND to caller_did + outlet_registration_id.
-    validate_ucan_rebind(state, deps, req)?;
+    //     full §7 validation RE-BOUND to caller_did + outlet_registration_id
+    //     (per-edge caveat attenuation, Step 7b; the time-box, Step 11b). A
+    //     gated outlet refuses a null proof id.
+    let token = validate_ucan_rebind(state, deps, req)?;
 
-    // (2) Inbound policy: source role + require_spending_ucan (the gated-proof
-    //     requirement is satisfied by (1) above when a proof is present). The
-    //     third InboundPolicy axis — inbound RATE — is consumed LAST (step 7),
-    //     because it is the only state-MUTATING gate: all the read-only
-    //     rejections below must fire first so a rejected call never consumes
-    //     (and durably persists) the inbound window.
-    validate_inbound_policy(state, req)?;
+    // (2) The invocation guard on the token B resolved: its caveat layers
+    //     (time-box, value caveats against the real input, B's own context id
+    //     as the target, B's negotiated adapter and the outlet's cost, then the
+    //     counters on a copy of B's record), then the inbound policy (source
+    //     role, require_spending_ucan). Nothing is consumed here: the counters
+    //     are written at staging, and the third InboundPolicy axis — inbound
+    //     RATE — is consumed LAST (step 7), because it is state-MUTATING: all
+    //     the read-only rejections below must fire first so a rejected call
+    //     never consumes (and durably persists) the inbound window.
+    let admitted = validate_inbound_policy(state, deps, req, token.as_ref(), charge)?;
 
     // (3) Input schema specificity floor (§9.2.1): degenerate broad-schema
     //     input is rejected at Prepare-B.
@@ -1296,7 +1619,51 @@ fn run_prepare_b_checks(
     //     above so a rejected call never consumes the inbound window. The
     //     §6.2.0 effective `min(outbound, inbound)` rate and the cache-eviction
     //     config guard are enforced there.
-    Ok(())
+    Ok(admitted)
+}
+
+/// How a Prepare-B charges the invocation its guard evaluates.
+#[derive(Debug, Clone, Copy)]
+enum PrepareBCharge {
+    /// A unary invocation: the outlet's registered per-invocation cost, with
+    /// the token's caveat counters consumed at staging.
+    Unary,
+    /// A streaming invocation: the stream's per-chunk cost, with the caveat
+    /// counters reserved at the stream open (spec 06 §6.2.0.1).
+    Streaming {
+        cost_per_chunk: scp_protocol::economy::types::Amount,
+    },
+}
+
+/// What the Prepare-B checks admitted.
+struct PrepareBAdmitted {
+    /// The token B resolved and validated: its caveats and CID. `None` for an
+    /// ungated outlet.
+    caveat_binding: Option<scp_runtime_core::context::outlets::invoke::InvocationCaveatBinding>,
+    /// The token's counter record after this invocation's consume, computed
+    /// on a copy; `None` when nothing is consumed at staging.
+    staged_counters: Option<scp_protocol::trust::caveat_counters::CaveatCounters>,
+}
+
+/// The target outlet's registration in B's registry (`SCP-SAGA-13016` when
+/// absent).
+fn target_registration<'s>(
+    state: &'s PerContextState,
+    req: &PrepareBRequest,
+) -> Result<&'s scp_protocol::context::outlets::registration::OutletRegistrationTerms, SagaReject> {
+    state
+        .governance()
+        .registered_outlets
+        .iter()
+        .find(|t| t.outlet_id == req.outlet_registration_id)
+        .ok_or_else(|| {
+            saga_reject!(
+                13016,
+                PermissionDenied,
+                "outlet '{}' not found in target registry",
+                req.outlet_registration_id
+            )
+        })
 }
 
 /// (1) Confused-deputy defense (spec §6.2.4 normative (1)). Resolves
@@ -1309,17 +1676,30 @@ fn run_prepare_b_checks(
 /// (audience mismatch) exactly as the single-context path would reject it.
 ///
 /// An ungated outlet carries `ucan_proof_id = None` and presents no proof — there
-/// is nothing to confuse, so the check is a no-op for that case.
+/// is nothing to confuse. An outlet is gated when its registration declares a
+/// capability (`declared_capabilities`, spec 06 §6.2.4 "`ucan_proof_id`
+/// nullability"), and a null proof id for it is refused with
+/// `SCP-SAGA-13012`. Returns the validated token, `None` for an ungated
+/// outlet.
 fn validate_ucan_rebind(
     state: &PerContextState,
     deps: &ActorDeps,
     req: &PrepareBRequest,
-) -> Result<(), SagaReject> {
+) -> Result<Option<UcanToken>, SagaReject> {
     use scp_protocol::crypto::ucan::capability::CapabilityUri;
     use scp_protocol::crypto::ucan::validate::{ProofResolver, validate_ucan};
 
+    let registration = target_registration(state, req)?;
     let Some(proof_id) = req.ucan_proof_id.as_deref() else {
-        return Ok(()); // ungated outlet — no proof to re-bind
+        if !registration.declared_capabilities.is_empty() {
+            return Err(saga_reject!(
+                13012,
+                PermissionDenied,
+                "outlet '{}' declares capabilities, so its invocation requires a ucan_proof_id",
+                req.outlet_registration_id
+            ));
+        }
+        return Ok(None); // ungated outlet — no proof to re-bind
     };
 
     // Resolve the proof from B's OWN store (the index, NOT proof bytes).
@@ -1336,13 +1716,38 @@ fn validate_ucan_rebind(
             )
         })?;
 
-    // Required capability bound to B's OWN context + THIS outlet + outlet_call.
+    // Required capabilities, bound to B's OWN context: the outlet's stem by
+    // kind (`outlet_call:{id}` for an Action, `outlet_query:{id}` for a Query)
+    // and every capability the registration declares (spec 06 §6.2.4
+    // "`ucan_proof_id` nullability").
     let target_hex = hex_context_id(&req.target_context_id);
-    let required_cap = CapabilityUri::new(
-        target_hex,
-        "outlet_call",
+    let stem = match registration.kind {
+        scp_protocol::context::outlets::OutletKind::Query => "outlet_query",
+        scp_protocol::context::outlets::OutletKind::Action => "outlet_call",
+    };
+    let mut required_caps = vec![CapabilityUri::new(
+        target_hex.clone(),
+        stem,
         req.outlet_registration_id.clone(),
-    );
+    )];
+    for declared in &registration.declared_capabilities {
+        let capability =
+            scp_protocol::context::roles::Capability::new(declared).ok_or_else(|| {
+                saga_reject!(
+                    13013,
+                    PermissionDenied,
+                    "outlet '{}' declares a malformed capability '{}'",
+                    req.outlet_registration_id,
+                    declared
+                )
+            })?;
+        let (resource, action) = capability.ucan_resource_action();
+        required_caps.push(CapabilityUri::new(
+            target_hex.clone(),
+            resource.into_owned(),
+            action.into_owned(),
+        ));
+    }
 
     // The ceiling URI set + B's context-creator are taken from B's role state.
     let ceiling = state.role_state.ceiling().to_ucan_string_set();
@@ -1390,82 +1795,229 @@ fn validate_ucan_rebind(
         caveat_resolver: &TokenNbCaveatResolver,
     };
 
-    validate_ucan(&token, &required_cap, &mut ctx).map_err(|e| {
-        saga_reject!(
-            13013,
-            PermissionDenied,
-            "UCAN re-validation failed (re-bound to caller_did '{}' + outlet '{}'): {}",
-            req.caller_did,
-            req.outlet_registration_id,
-            e
-        )
-    })
+    for required_cap in &required_caps {
+        validate_ucan(&token, required_cap, &mut ctx).map_err(|e| {
+            saga_reject!(
+                13013,
+                PermissionDenied,
+                "UCAN re-validation failed (re-bound to caller_did '{}' + outlet '{}', \
+                 capability '{}'): {}",
+                req.caller_did,
+                req.outlet_registration_id,
+                required_cap,
+                e
+            )
+        })?;
+    }
+    Ok(Some(token))
 }
 
-/// (2a) Inbound policy — source role + `require_spending_ucan` (spec §6.2.4
-/// "Prepare-B... validates `InboundPolicy` (source role, inbound rate,
-/// `require_spending_ucan`)"). Two binding gates at this layer:
+/// The invocation cost and economy layer Prepare-B evaluates: the outlet's
+/// registered cost, charged by the caller, for a unary call; the stream's
+/// per-chunk cost, charged from the stream escrow, for a stream. §5.4.5 (Per
+/// chunk) fixes the registered `cost.amount` as the per-chunk accrual unit
+/// (spec 05 §5.4.5 "Cross-context economy"), so a stream whose per-chunk cost
+/// differs is refused with `SCP-SAGA-13067`: a split-source stream, such as a
+/// paid outlet opened at a zero per-chunk cost, would otherwise run on zero
+/// escrow.
+fn prepare_b_charge(
+    registration: &scp_protocol::context::outlets::registration::OutletRegistrationTerms,
+    req: &PrepareBRequest,
+    charge: PrepareBCharge,
+) -> Result<
+    (
+        scp_protocol::economy::types::Amount,
+        scp_protocol::context::outlets::guard::EconomyLayer<'static>,
+    ),
+    SagaReject,
+> {
+    use scp_protocol::context::outlets::guard::EconomyLayer;
+    let registered = registration
+        .cost
+        .as_ref()
+        .map_or(scp_protocol::economy::types::Amount::new(0), |cost| {
+            cost.amount
+        });
+    match charge {
+        PrepareBCharge::Unary => Ok((registered, EconomyLayer::charged_by_caller())),
+        PrepareBCharge::Streaming { cost_per_chunk } if cost_per_chunk == registered => {
+            Ok((cost_per_chunk, EconomyLayer::charged_from_stream_escrow()))
+        }
+        PrepareBCharge::Streaming { cost_per_chunk } => Err(saga_reject!(
+            13067,
+            PermissionDenied,
+            "the open's per-chunk cost {} differs from outlet '{}' registered cost {}",
+            cost_per_chunk.value(),
+            req.outlet_registration_id,
+            registered.value()
+        )),
+    }
+}
+
+/// (2) The Prepare-B invocation guard (spec 06 §6.2.4 "Prepare", spec 07
+/// §7.3.8) on the token B resolved in step (1):
 ///
+/// - **caveat layers** — the time-box; the value caveats against the carried
+///   input, B's own context identifier as the target `allowed_target_dids`
+///   names, the adapter B negotiates and the invocation's cost (the outlet's
+///   registered cost, or a stream's per-chunk cost); the counters, consumed on
+///   a copy of B's record for a unary call and reserved at the open for a
+///   stream. A caveat denial is `SCP-SAGA-13069`.
 /// - **`allowed_source_roles`** — the channel-authenticated caller's role
 ///   (`req.caller_source_role`, resolved supervisor-side from the caller
-///   context, NEVER envelope-asserted) MUST be in the allow-set. Empty allow-set
-///   = any role (matching the `InboundPolicy` default). A caller whose
-///   authenticated role is absent from a non-empty allow-set is rejected.
-/// - **`require_spending_ucan`** — when set, a proof MUST be present (validated
-///   in step (1)).
+///   context, NEVER envelope-asserted) MUST be in the allow-set (empty = any
+///   role); `SCP-SAGA-13025`.
+/// - **`require_spending_ucan`** — the envelope carries no §19.5 spending
+///   capability and an invocation proof never stands in for one, so a set flag
+///   refuses; `SCP-SAGA-13015`.
 ///
 /// The third InboundPolicy axis — the per-interface INBOUND **rate** — is
-/// consumed separately in [`consume_inbound_interface_rate_limit`] (step (2b) of
-/// `run_prepare_b_checks`), because it is a state mutation (a non-refundable
-/// sliding-window decrement) and this function is read-only.
+/// consumed separately in [`consume_inbound_interface_rate_limit`] (step 7),
+/// because it is a state mutation and this function is read-only.
 fn validate_inbound_policy(
     state: &PerContextState,
+    deps: &ActorDeps,
     req: &PrepareBRequest,
-) -> Result<(), SagaReject> {
-    let Some(interface) = state
+    token: Option<&UcanToken>,
+    charge: PrepareBCharge,
+) -> Result<PrepareBAdmitted, SagaReject> {
+    use scp_protocol::context::outlets::guard::{
+        CaveatLayer, CounterVerdict, GuardInput, InboundLayer, OutboundLayer, ValueVerdict,
+        evaluate_all_layers,
+    };
+
+    let registration = target_registration(state, req)?;
+    let caveat_binding = token.map(resolved_caveat_binding);
+    let (cost, economy) = prepare_b_charge(registration, req, charge)?;
+    let now_secs = deps.clock.now_secs();
+    let target = DID(hex_context_id(&state.context_id));
+    let adapter: Option<scp_protocol::economy::types::PaymentAdapterRef> = deps
+        .payment_adapter
+        .as_ref()
+        .map(|adapter| adapter.adapter_id().to_owned());
+
+    let mut staged_counters = None;
+    let caveats = caveat_binding
+        .as_ref()
+        .map_or_else(CaveatLayer::none_presented, |binding| {
+            let value = ValueVerdict::check(
+                &binding.caveats,
+                &req.input,
+                cost,
+                adapter.as_ref(),
+                Some(&target),
+            );
+            let counters = match charge {
+                PrepareBCharge::Streaming { .. } => CounterVerdict::reserved_at_stream_open(),
+                PrepareBCharge::Unary => {
+                    let mut record = state
+                        .class_s()
+                        .caveat_counters
+                        .get(&binding.ucan_cid)
+                        .cloned()
+                        .unwrap_or_default();
+                    let verdict =
+                        CounterVerdict::consume_on(&mut record, &binding.caveats, cost, now_secs);
+                    if binding.caveats.has_counter_bearing_caveat() {
+                        staged_counters = Some(record);
+                    }
+                    verdict
+                }
+            };
+            CaveatLayer::presented(&binding.caveats, value, counters)
+        });
+    let inbound_policy = state
         .governance()
         .outlet_interfaces
         .iter()
         .find(|i| i.outlet_id == req.outlet_registration_id)
-    else {
-        return Ok(());
-    };
-    let Some(inbound) = interface.inbound_policy.as_ref() else {
-        return Ok(());
-    };
+        .and_then(|i| i.inbound_policy.as_ref());
 
-    // `allowed_source_roles`: empty = any role. A non-empty allow-set requires
-    // the channel-authenticated caller's role to be present.
-    if !inbound.allowed_source_roles.is_empty() {
-        let role_allowed = req
-            .caller_source_role
-            .as_ref()
-            .is_some_and(|role| inbound.allowed_source_roles.iter().any(|r| r == role));
-        if !role_allowed {
-            return Err(saga_reject!(
-                13025,
-                PermissionDenied,
-                "caller role {} is not in inbound allowed_source_roles for outlet '{}'",
-                req.caller_source_role
-                    .as_deref()
-                    .map_or_else(|| "<none>".to_owned(), |r| format!("'{r}'")),
-                req.outlet_registration_id
-            ));
-        }
+    let verdict = evaluate_all_layers(&GuardInput {
+        now_secs,
+        invoker: &req.caller_did,
+        input: &req.input,
+        cost,
+        caveats,
+        outbound: OutboundLayer::enforced_by_caller(),
+        inbound: InboundLayer::carried(inbound_policy, req.caller_source_role.as_deref()),
+        economy,
+    });
+    if let Err(denial) = verdict {
+        return Err(prepare_b_denial(&denial, req));
     }
+    Ok(PrepareBAdmitted {
+        caveat_binding,
+        staged_counters,
+    })
+}
 
-    // `require_spending_ucan`: a gated interface demands a proof (validated in
-    // step (1) when present).
-    if inbound.require_spending_ucan && req.ucan_proof_id.is_none() {
-        return Err(saga_reject!(
+/// The token Prepare-B resolved, as the binding its guard and the stream
+/// open read: its §7.3.8 caveats from its `nb` (`TokenNbCaveatResolver`, the
+/// resolver every outlet-invocation site uses; a token whose `nb` carries no
+/// caveat-level constraint resolves to `None`, read as no caveats) and its
+/// CID.
+fn resolved_caveat_binding(
+    token: &UcanToken,
+) -> scp_runtime_core::context::outlets::invoke::InvocationCaveatBinding {
+    use scp_protocol::crypto::ucan::validate::CaveatResolver as _;
+    scp_runtime_core::context::outlets::invoke::InvocationCaveatBinding {
+        caveats: TokenNbCaveatResolver
+            .resolve_caveats(token)
+            .unwrap_or_else(scp_protocol::trust::caveats::InvocationCaveats::empty),
+        ucan_cid: scp_protocol::crypto::ucan::revoke::compute_revocation_cid(&token.encoded),
+    }
+}
+
+/// Maps a Prepare-B guard denial to its typed saga reject: a required
+/// spending UCAN is `SCP-SAGA-13015`, a source role outside
+/// `allowed_source_roles` `13025`, and a caveat layer `13069`. The Prepare-B
+/// guard carries no outbound, spending or budget layer, so those are refused
+/// as `13069` too.
+fn prepare_b_denial(
+    denial: &scp_protocol::context::outlets::guard::GuardDenial,
+    req: &PrepareBRequest,
+) -> SagaReject {
+    use scp_protocol::context::outlets::guard::{GuardDetail, GuardLayer};
+    tracing::debug!(
+        layer = %denial.layer,
+        detail = %denial.detail,
+        "Prepare-B: the invocation guard refused the call"
+    );
+    match (&denial.layer, &denial.detail) {
+        (_, GuardDetail::SpendingProofRequired) => saga_reject!(
             13015,
             PermissionDenied,
-            "inbound policy requires a spending UCAN but none was carried for outlet '{}'",
+            "inbound policy requires a spending UCAN, which the saga envelope does not carry, \
+             for outlet '{}'",
             req.outlet_registration_id
-        ));
+        ),
+        (_, GuardDetail::SourceRoleNotAllowed { .. }) => saga_reject!(
+            13025,
+            PermissionDenied,
+            "caller role {} is not in inbound allowed_source_roles for outlet '{}'",
+            req.caller_source_role
+                .as_deref()
+                .map_or_else(|| "<none>".to_owned(), |r| format!("'{r}'")),
+            req.outlet_registration_id
+        ),
+        (
+            GuardLayer::CaveatTimeBox
+            | GuardLayer::CaveatValue
+            | GuardLayer::CaveatCounter
+            | GuardLayer::Outbound
+            | GuardLayer::Inbound
+            | GuardLayer::Spending
+            | GuardLayer::MemberBudget,
+            _,
+        ) => saga_reject!(
+            13069,
+            PermissionDenied,
+            "invocation caveat refused the call to outlet '{}': {}",
+            req.outlet_registration_id,
+            denial
+        ),
     }
-
-    Ok(())
 }
 
 /// (3) Input schema specificity floor + input conformance (§9.2.1, §6.2.4
@@ -1483,19 +2035,7 @@ fn validate_input_specificity(
         validate_specificity_floor, validate_value_against_schema,
     };
 
-    let Some(registration) = state
-        .governance()
-        .registered_outlets
-        .iter()
-        .find(|t| t.outlet_id == req.outlet_registration_id)
-    else {
-        return Err(saga_reject!(
-            13016,
-            PermissionDenied,
-            "outlet '{}' not found in target registry",
-            req.outlet_registration_id
-        ));
-    };
+    let registration = target_registration(state, req)?;
 
     // Floor: degenerate broad-schema outlets are rejected (independent of the
     // concrete input value).
@@ -1702,6 +2242,7 @@ async fn commit_b_settle(
     saga_id: &SagaId,
     output_bytes: Vec<u8>,
     target_signer: &CommandSigner,
+    require_provenance: bool,
     reply: CommitBSettleReply,
 ) -> Outcome<()> {
     // Replay: re-emit the stored capture byte-for-byte; never re-invoke / re-sign.
@@ -1709,9 +2250,24 @@ async fn commit_b_settle(
         return reemit_committed_settle(committed, reply);
     }
 
-    match commit_b_first_settle(cell, deps, saga_id, &output_bytes, target_signer).await {
-        Ok(outcome) => {
-            let _ = reply.send(Ok(outcome));
+    match commit_b_first_settle(
+        cell,
+        deps,
+        saga_id,
+        &output_bytes,
+        target_signer,
+        require_provenance,
+    )
+    .await
+    {
+        Ok(CommitBSettleResult::Refused(reject)) => {
+            // Nothing was captured, appended or persisted.
+            let sketch = outcome_error_sketch(&reject.error);
+            let _ = reply.send(Ok(CommitBSettleResult::Refused(reject)));
+            Outcome::err(sketch)
+        }
+        Ok(settled) => {
+            let _ = reply.send(Ok(settled));
             Outcome::ok_mutated(())
         }
         // `mutated` is reported by the settle body itself: a pre-append failure
@@ -1739,11 +2295,11 @@ fn reemit_committed_settle(
 ) -> Outcome<()> {
     match jcs_receipt_bytes(&committed.receipt) {
         Ok(receipt) => {
-            let _ = reply.send(Ok(CommitBSettleOutcome {
+            let _ = reply.send(Ok(CommitBSettleResult::Settled(CommitBSettleOutcome {
                 receipt,
                 output_bytes: committed.output_bytes.clone(),
                 outlet_invoked_event_id: committed.outlet_invoked_event_id.clone(),
-            }));
+            })));
             Outcome::ok(())
         }
         Err(err) => {
@@ -1803,7 +2359,8 @@ async fn commit_b_first_settle(
     saga_id: &SagaId,
     output_bytes: &[u8],
     target_signer: &CommandSigner,
-) -> Result<CommitBSettleOutcome, (bool, ContextError)> {
+    require_provenance: bool,
+) -> Result<CommitBSettleResult, (bool, ContextError)> {
     // Peek the staged slot to derive the persist `context_id` (target hex) BEFORE
     // the capture combinator (which needs `context_id` up front) and to reject the
     // no-slot / wrong-variant case as `(false, 13031)` with NO persist — exactly
@@ -1829,10 +2386,56 @@ async fn commit_b_first_settle(
     // owns the cell, so the slot `f` moves out below is the slot signed here. A
     // signing failure (13032-13034, or the custody error) changes no state:
     // `(false, err)`, no persist.
+    // The response layers (spec §6.2.0.1 "Size and provenance checks"):
+    // `max_response_bytes` on the canonical output before the receipt is
+    // signed, then — when the caller's `require_provenance` is set — a receipt
+    // that verifies under the signer's key before anything is recorded. A
+    // refusal changes no state. The refusal tells the caller the limit; the
+    // refused length goes to the target's log.
+    let inbound = target_inbound_policy(cell, &peek.outlet_registration_id);
+    let output_jcs = canonical_output_jcs(output_bytes).map_err(|e| (false, e))?;
+    if let Err(denial) = scp_protocol::context::outlets::guard::evaluate_response_layers(
+        &scp_protocol::context::outlets::guard::ResponseGuardInput {
+            output_jcs_len: output_jcs.len(),
+            inbound: inbound.as_ref(),
+            require_provenance,
+            provenance:
+                scp_protocol::context::outlets::guard::ResponseProvenance::checked_after_signing(),
+        },
+    ) {
+        tracing::info!(
+            saga_id = %saga_id.0,
+            response_jcs_len = output_jcs.len(),
+            %denial,
+            "Commit-B: the outlet response exceeds max_response_bytes"
+        );
+        // Provenance is checked after signing, so only the size layer refuses
+        // here; any other denial is still a refusal with no limit to name.
+        let limit = match denial.detail {
+            scp_protocol::context::outlets::guard::GuardDetail::ResponseTooLarge {
+                max, ..
+            } => format!(" {max}"),
+            _ => String::new(),
+        };
+        return Ok(CommitBSettleResult::Refused(saga_reject!(
+            13071,
+            PermissionDenied,
+            "Commit-B response for saga '{}' exceeds max_response_bytes{}",
+            saga_id.0,
+            limit
+        )));
+    }
+
     let event_id = outlet_invoked_event_id(saga_id);
     let receipt = build_signed_receipt(peek, output_bytes, &event_id, target_signer)
         .await
         .map_err(|e| (false, e))?;
+
+    if let Some(reject) =
+        receipt_provenance_refusal(saga_id, &receipt, target_signer, require_provenance)
+    {
+        return Ok(CommitBSettleResult::Refused(reject));
+    }
 
     // (1) CAPTURE + fail-closed persist with RESTORE-on-persist-failure.
     //
@@ -1921,7 +2524,9 @@ async fn commit_b_first_settle(
 
     // (2) Append `OutletInvoked` + finalize (split out to keep this helper within
     // the per-function line budget).
-    commit_b_settle_finalize(cell, deps, saga_id, &target_hex, captured_fields).await
+    commit_b_settle_finalize(cell, deps, saga_id, &target_hex, captured_fields)
+        .await
+        .map(CommitBSettleResult::Settled)
 }
 
 /// Post-capture half of [`commit_b_first_settle`] (step 2): append the
@@ -2060,20 +2665,7 @@ async fn build_signed_receipt(
 ) -> Result<CrossContextOutletReceipt, ContextError> {
     // Canonicalize the executor output to JCS — the exact bytes the preimage
     // hashes and the receipt carries (Output canonicalization obligation).
-    let output_value: serde_json::Value = serde_json::from_slice(output_bytes).map_err(|e| {
-        ContextError::CryptoFailed(format!(
-            "SCP-SAGA-13032: Commit-B outlet output is not valid JSON, cannot canonicalize \
-             for the receipt: {e}"
-        ))
-    })?;
-    let output_jcs =
-        scp_protocol::jcs::to_vec(&output_value, scp_protocol::jcs::IntegerBound::Exact).map_err(
-            |e| {
-                ContextError::CryptoFailed(format!(
-                    "SCP-SAGA-13033: Commit-B receipt output JCS canonicalization failed: {e}"
-                ))
-            },
-        )?;
+    let output_jcs = canonical_output_jcs(output_bytes)?;
 
     let unsigned = CrossContextOutletReceipt::unsigned(CrossContextOutletReceiptFields {
         caller_context_id: prepared.caller_context_id,
@@ -2093,6 +2685,22 @@ async fn build_signed_receipt(
     })?;
     let signature = target_signer.sign_bounded_ed25519(&preimage).await?;
     Ok(unsigned.with_signature(signature))
+}
+
+/// The executor output's canonical (JCS) bytes: the receipt's `output_jcs`
+/// and the bytes `max_response_bytes` measures.
+fn canonical_output_jcs(output_bytes: &[u8]) -> Result<Vec<u8>, ContextError> {
+    let output_value: serde_json::Value = serde_json::from_slice(output_bytes).map_err(|e| {
+        ContextError::CryptoFailed(format!(
+            "SCP-SAGA-13032: Commit-B outlet output is not valid JSON, cannot canonicalize \
+             for the receipt: {e}"
+        ))
+    })?;
+    scp_protocol::jcs::to_vec(&output_value, scp_protocol::jcs::IntegerBound::Exact).map_err(|e| {
+        ContextError::CryptoFailed(format!(
+            "SCP-SAGA-13033: Commit-B receipt output JCS canonicalization failed: {e}"
+        ))
+    })
 }
 
 /// JCS-encode a [`CrossContextOutletReceipt`] to the wire bytes the FSM forwards.
@@ -2130,12 +2738,21 @@ async fn prepare_b_streaming(
     economic_policy: Option<scp_protocol::economy::types::EconomicPolicy>,
     reply: tokio::sync::oneshot::Sender<Result<PrepareBOutcome, ContextError>>,
 ) -> Outcome<()> {
-    // Identical read-only §6.2.4 validation gate as the unary Prepare-B.
-    if let Err(rej) = run_prepare_b_checks(&*cell, deps, &req) {
-        let sketch = outcome_error_sketch(&rej.error);
-        let _ = reply.send(Ok(PrepareBOutcome::Rejected(rej)));
-        return Outcome::err(sketch);
-    }
+    // Identical read-only §6.2.4 validation gate as the unary Prepare-B, with
+    // the per-chunk cost; the open reserves the caveat counters.
+    let PrepareBAdmitted { caveat_binding, .. } = match run_prepare_b_checks(
+        &*cell,
+        deps,
+        &req,
+        PrepareBCharge::Streaming { cost_per_chunk },
+    ) {
+        Ok(admitted) => admitted,
+        Err(rej) => {
+            let sketch = outcome_error_sketch(&rej.error);
+            let _ = reply.send(Ok(PrepareBOutcome::Rejected(rej)));
+            return Outcome::err(sketch);
+        }
+    };
 
     // (7) Inbound RATE — the only Class-C mutation — through `class_c_view()`.
     if let Err(rej) =
@@ -2217,10 +2834,13 @@ async fn prepare_b_streaming(
         return Outcome::err_mutated(sketch);
     }
 
+    let inbound_policy = target_inbound_policy(cell, &req.outlet_registration_id);
     let _ = reply.send(Ok(PrepareBOutcome::Prepared(PreparedBFields {
         recorded_timestamp_ms,
         recorded_nonce,
         recorded_chain_depth,
+        inbound_policy,
+        caveat_binding,
     })));
     Outcome::ok_mutated(())
 }
@@ -3710,6 +4330,97 @@ mod tests {
         }
     }
 
+    /// Drives [`prepare_a`] for an ungated invocation (no `ucan_proof_id`)
+    /// with an empty input, the shape every pre-guard test exercises.
+    async fn run_prepare_a(
+        cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
+        deps: &ActorDeps,
+        saga_id: &SagaId,
+        caller_context_id: &[u8; 32],
+        caller_did: &DID,
+        outlet_registration_id: &str,
+        reply: oneshot::Sender<Result<PrepareAOutcome, ContextError>>,
+    ) -> Outcome<()> {
+        ensure_caller_interface(cell, outlet_registration_id);
+        prepare_a_with(
+            cell,
+            deps,
+            PrepareARequest {
+                saga_id: saga_id.clone(),
+                caller_context_id: *caller_context_id,
+                caller_did: caller_did.clone(),
+                outlet_registration_id: outlet_registration_id.to_owned(),
+                ucan_proof_id: None,
+                input: serde_json::json!({}),
+            },
+            reply,
+        )
+        .await
+    }
+
+    /// Gives the caller context an established interface for
+    /// `outlet_registration_id`, with no policy and no window, unless it
+    /// already holds one: the supervisor admits a saga only over an
+    /// established interface (`SCP-SAGA-13062`), and Prepare-A refuses one
+    /// whose caller context holds none.
+    fn ensure_caller_interface(
+        cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
+        outlet_registration_id: &str,
+    ) {
+        use scp_protocol::context::outlets::interface::OutletInterface;
+        let mut view = cell.class_c_view();
+        let interfaces = view.governance_class_c_mut().outlet_interfaces_mut();
+        if !interfaces
+            .iter()
+            .any(|i| i.outlet_id == outlet_registration_id)
+        {
+            interfaces.push(OutletInterface {
+                source_context: hex_context_id(&[0x11; 32]),
+                target_context: hex_context_id(&[0x22; 32]),
+                outlet_id: outlet_registration_id.to_owned(),
+                rate_limit: None,
+                inbound_rate_limit: None,
+                per_caller_rate_limit: None,
+                approved_by_source: true,
+                approved_by_target: true,
+                outbound_policy: None,
+                inbound_policy: None,
+            });
+        }
+    }
+
+    /// Drives [`prepare_a`] with an explicit request.
+    async fn prepare_a_with(
+        cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
+        deps: &ActorDeps,
+        req: PrepareARequest,
+        reply: oneshot::Sender<Result<PrepareAOutcome, ContextError>>,
+    ) -> Outcome<()> {
+        prepare_a(cell, deps, req, reply).await
+    }
+
+    /// Drives [`commit_b_settle`] with `require_provenance` set (the
+    /// `OutboundPolicy` default) and forwards a settled reply; a refusal is
+    /// forwarded as its error.
+    async fn run_commit_b_settle(
+        cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
+        deps: &ActorDeps,
+        saga_id: &SagaId,
+        output_bytes: Vec<u8>,
+        target_signer: &CommandSigner,
+        reply: oneshot::Sender<Result<CommitBSettleOutcome, ContextError>>,
+    ) -> Outcome<()> {
+        let (tx, rx) = oneshot::channel();
+        let out = commit_b_settle(cell, deps, saga_id, output_bytes, target_signer, true, tx).await;
+        let forwarded = match rx.await.expect("commit_b_settle replies") {
+            Ok(CommitBSettleResult::Settled(outcome)) => Ok(outcome),
+            Ok(CommitBSettleResult::Refused(reject)) => Err(reject.error),
+            Err(err) => Err(err),
+        };
+        let _ = reply.send(forwarded);
+        out
+    }
+
     /// Destructure a SUCCESSFUL Prepare-A reply, returning the staged
     /// [`PreparedAFields`] reservation carrier. `context` labels the call site.
     fn expect_prepared_a(
@@ -4146,6 +4857,15 @@ mod tests {
         issuer_key: ed25519_dalek::VerifyingKey,
         persistence: Box<dyn ContextPersistence>,
     ) -> ActorDeps {
+        build_deps_resolving(vec![(issuer_did, issuer_key)], persistence).await
+    }
+
+    /// [`build_deps`] whose key resolver resolves every `(did, key)` in
+    /// `keys`, for a delegation chain with more than one issuer.
+    async fn build_deps_resolving(
+        keys: Vec<(String, ed25519_dalek::VerifyingKey)>,
+        persistence: Box<dyn ContextPersistence>,
+    ) -> ActorDeps {
         let crypto = Arc::new(
             scp_runtime_core::crypto::mls::provider::NodeMlsFactory::new(
                 "did:dht:z6MktestSagaActor".to_owned(),
@@ -4157,11 +4877,9 @@ mod tests {
         let event_log: Box<dyn scp_runtime_core::context::builder::ContextEventLogProvider> =
             Box::new(TestEventLog);
         let key_resolver: KeyResolver = Arc::new(move |did: &DID, _| {
-            if did.as_ref() == issuer_did {
-                Some(issuer_key)
-            } else {
-                None
-            }
+            keys.iter()
+                .find(|(issuer, _)| did.as_ref() == issuer)
+                .map(|(_, key)| *key)
         });
         let mls_storage: Arc<
             dyn scp_runtime_types::crypto::mls::storage_adapter::OpenMlsStorageAdapter,
@@ -4309,14 +5027,27 @@ mod tests {
         custody: &InMemoryKeyCustody,
         audience: &str,
     ) -> UcanToken {
-        let ctx_hex = hex_context_id(&[ctx_byte; 32]);
         let caps = vec![format!("outlet_call:{OUTLET}")];
+        mint_ucan_for(ctx_byte, creator_did, creator_key, custody, audience, &caps).await
+    }
+
+    /// [`mint_outlet_ucan`] with the capabilities `caps` (each
+    /// `{resource}:{action}`, scoped to the hex of `[ctx_byte; 32]`).
+    async fn mint_ucan_for(
+        ctx_byte: u8,
+        creator_did: &str,
+        creator_key: &scp_platform::traits::KeyHandle,
+        custody: &InMemoryKeyCustody,
+        audience: &str,
+        caps: &[String],
+    ) -> UcanToken {
+        let ctx_hex = hex_context_id(&[ctx_byte; 32]);
         let params = MintParams {
             issuer_did: creator_did,
             issuer_key: creator_key,
             audience_did: audience,
             context_id: &ctx_hex,
-            capabilities: &caps,
+            capabilities: caps,
             lifetime_secs: 3600,
             not_before: None,
             proofs: vec![],
@@ -4382,7 +5113,7 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
         let mut st_cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
-        let out = prepare_a(
+        let out = run_prepare_a(
             &mut st_cell,
             &deps,
             &SagaId("prep-a-accepts".to_owned()),
@@ -4430,7 +5161,7 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
         let mut st_cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
-        let _ = prepare_a(
+        let _ = run_prepare_a(
             &mut st_cell,
             &deps,
             &SagaId("prep-a-no-iface".to_owned()),
@@ -4478,7 +5209,7 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
         let mut st_cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
-        let _ = prepare_a(
+        let _ = run_prepare_a(
             &mut st_cell,
             &deps,
             &SagaId("prep-a-not-allowed".to_owned()),
@@ -4509,7 +5240,7 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
         let mut st_cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
-        let out = prepare_a(
+        let out = run_prepare_a(
             &mut st_cell,
             &deps,
             &SagaId("prep-a-failclose".to_owned()),
@@ -4552,7 +5283,7 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
         let mut st_cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
-        let out = prepare_a(
+        let out = run_prepare_a(
             &mut st_cell,
             &deps,
             &SagaId("prep-a-cost".to_owned()),
@@ -4584,6 +5315,74 @@ mod tests {
             prepared.reservation.ticket,
         )
         .await;
+    }
+
+    /// A paid call the caller's economy refuses (no spending capability, no
+    /// approved budget) reaches the caller as the typed outlet error the
+    /// same-context reserve returns, never a `PermissionDenied` string, and
+    /// the refused reserve spends no budget.
+    #[tokio::test]
+    async fn prepare_a_economy_denial_is_the_typed_outlet_error() {
+        use scp_protocol::economy::types::{Amount, CostSchedule, CurrencyCode, EconomicPolicy};
+        let issuer = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let mut st = target_state(0x11, OTHER, CALLER).await;
+        st.role_state.creator_did = CALLER.to_owned();
+        st.governance_mut().economic_policy = Some(EconomicPolicy {
+            locked: false,
+            cost_schedule: CostSchedule {
+                currency: CurrencyCode::from_code("USD").unwrap(),
+                per_message: None,
+                per_outlet_call: Some(Amount::new(5)),
+                per_join: None,
+                per_period: None,
+                per_byte_stored: None,
+            },
+            payment_adapters: vec![],
+            pricing_formula: None,
+            payee: DID::from("did:key:prepare-a-payee"),
+        });
+        let deps = build_deps(
+            CALLER.to_owned(),
+            issuer.verifying_key(),
+            Box::new(OkPersistence),
+        )
+        .await;
+        let budget_before = st
+            .governance()
+            .budget_tracker
+            .remaining(&DID(CALLER.to_owned()));
+
+        let (tx, rx) = oneshot::channel();
+        let mut st_cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
+        let _ = run_prepare_a(
+            &mut st_cell,
+            &deps,
+            &SagaId("prep-a-economy".to_owned()),
+            &[0x11; 32],
+            &DID(CALLER.to_owned()),
+            OUTLET,
+            tx,
+        )
+        .await;
+        match rx.await.unwrap() {
+            Err(ContextError::Outlet(_)) => {}
+            Err(other) => panic!("expected the typed outlet error, got {other:?}"),
+            Ok(PrepareAOutcome::Rejected(reject)) => {
+                panic!("expected the typed outlet error, got the saga reject {reject:?}")
+            }
+            Ok(PrepareAOutcome::Prepared(prepared)) => {
+                std::mem::forget(prepared);
+                panic!("a paid call with no budget must not reserve");
+            }
+        }
+        assert_eq!(
+            st_cell
+                .governance()
+                .budget_tracker
+                .remaining(&DID(CALLER.to_owned())),
+            budget_before,
+            "the refused reserve spends no budget"
+        );
     }
 
     /// FIX B.1 (§6.2.0.2 per-interface sliding-window budget consumed at
@@ -4629,7 +5428,7 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
         let mut st_cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
-        let _ = prepare_a(
+        let _ = run_prepare_a(
             &mut st_cell,
             &deps,
             &SagaId("prep-a-iface-rl".to_owned()),
@@ -4671,7 +5470,15 @@ mod tests {
             source_context: hex_context_id(&[0x11; 32]),
             target_context: hex_context_id(&[0x22; 32]),
             outlet_id: OUTLET.to_owned(),
-            rate_limit: None,
+            rate_limit: Some(
+                scp_protocol::context::outlets::interface::RateLimit::with_burst(
+                    5,
+                    Duration::from_mins(1),
+                    0,
+                    Duration::from_secs(1),
+                    deps.clock.as_ref(),
+                ),
+            ),
             inbound_rate_limit: None,
             per_caller_rate_limit: Some(zero_caller_budget),
             approved_by_source: true,
@@ -4682,7 +5489,7 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
         let mut st_cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
-        let _ = prepare_a(
+        let _ = run_prepare_a(
             &mut st_cell,
             &deps,
             &SagaId("prep-a-caller-rl".to_owned()),
@@ -4699,6 +5506,226 @@ mod tests {
             "expected per-caller §6.2.0.2 RateLimited (SCP-SAGA-13024), got {:?}",
             reject.error
         );
+    }
+
+    // --- Prepare-A invocation guard (SCP-OUT-022) ---------------------------
+
+    /// An invocation token held in the caller's own store, carrying `nb` as
+    /// its §7.3.8 caveats. Prepare-A never reads it: the token's layers run at
+    /// the target.
+    fn caveated_token(nb: scp_protocol::trust::caveats::InvocationCaveats) -> UcanToken {
+        use scp_protocol::crypto::ucan::{Attenuation, UcanHeader, UcanPayload};
+        UcanToken {
+            header: UcanHeader::new(),
+            payload: UcanPayload {
+                iss: OTHER.to_owned(),
+                aud: CALLER.to_owned(),
+                exp: u64::MAX,
+                nbf: None,
+                nnc: "0-00000000000000000000000000000000".to_owned(),
+                att: vec![Attenuation {
+                    with: format!(
+                        "scp:ctx:{}/outlet_call:{OUTLET}",
+                        hex_context_id(&[0x22; 32])
+                    ),
+                    can: "*".to_owned(),
+                }],
+                prf: vec![],
+                fct: None,
+                nb: Some(nb),
+            },
+            signature: vec![0u8; 64],
+            encoded: "hdr.caveated-invocation.sig".to_owned(),
+        }
+    }
+
+    /// A caller-context state (the caller is the creator, holding
+    /// `outlet:interface`) whose interface for `OUTLET` has `outbound_policy`
+    /// and a per-interface window of 5 calls, and whose store holds `proofs`
+    /// (id, token).
+    async fn guarded_caller_cell(
+        deps: &ActorDeps,
+        outbound_policy: Option<scp_protocol::context::outlets::interface::OutboundPolicy>,
+        proofs: Vec<(&str, UcanToken)>,
+    ) -> scp_runtime_core::context::actor::class_s::ClassSCell {
+        use scp_protocol::context::outlets::interface::{OutletInterface, RateLimit};
+        let mut st = target_state(0x11, OTHER, CALLER).await;
+        st.role_state.creator_did = CALLER.to_owned();
+        st.governance_mut().outlet_interfaces.push(OutletInterface {
+            source_context: hex_context_id(&[0x11; 32]),
+            target_context: hex_context_id(&[0x22; 32]),
+            outlet_id: OUTLET.to_owned(),
+            rate_limit: Some(RateLimit::with_burst(
+                5,
+                std::time::Duration::from_mins(1),
+                0,
+                std::time::Duration::from_secs(1),
+                deps.clock.as_ref(),
+            )),
+            inbound_rate_limit: None,
+            per_caller_rate_limit: None,
+            approved_by_source: true,
+            approved_by_target: true,
+            outbound_policy,
+            inbound_policy: None,
+        });
+        for (id, token) in proofs {
+            st.xctx_ucan_proofs.proofs.insert(id.to_owned(), token);
+        }
+        scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st)
+    }
+
+    fn guarded_request(saga: &str, proof: bool, input: serde_json::Value) -> PrepareARequest {
+        PrepareARequest {
+            saga_id: SagaId(saga.to_owned()),
+            caller_context_id: [0x11; 32],
+            caller_did: DID(CALLER.to_owned()),
+            outlet_registration_id: OUTLET.to_owned(),
+            ucan_proof_id: proof.then(|| "proof-caveated".to_owned()),
+            input,
+        }
+    }
+
+    /// The count the interface's per-interface window has consumed.
+    fn window_count(cell: &scp_runtime_core::context::actor::class_s::ClassSCell) -> Option<u64> {
+        cell.governance()
+            .outlet_interfaces
+            .iter()
+            .find(|i| i.outlet_id == OUTLET)
+            .and_then(|i| i.rate_limit.as_ref())
+            .map(|r| r.current_count)
+    }
+
+    async fn caller_deps() -> ActorDeps {
+        let issuer = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        build_deps(
+            CALLER.to_owned(),
+            issuer.verifying_key(),
+            Box::new(OkPersistence),
+        )
+        .await
+    }
+
+    /// The caller resolves no invocation token (spec 06 §6.2.4 "Prepare"):
+    /// a `ucan_proof_id` naming a `max_calls = 1` token in the caller's own
+    /// store is admitted twice at Prepare-A, and the caller writes no caveat
+    /// counter. Each admitted call consumes one window unit.
+    #[tokio::test]
+    async fn prepare_a_resolves_no_invocation_token() {
+        let deps = caller_deps().await;
+        let mut nb = scp_protocol::trust::caveats::InvocationCaveats::empty();
+        nb.max_calls = Some(1);
+        let mut cell =
+            guarded_caller_cell(&deps, None, vec![("proof-caveated", caveated_token(nb))]).await;
+
+        for (round, saga) in ["prep-a-no-token-1", "prep-a-no-token-2"]
+            .into_iter()
+            .enumerate()
+        {
+            let (tx, rx) = oneshot::channel();
+            let _ = prepare_a_with(
+                &mut cell,
+                &deps,
+                guarded_request(saga, true, serde_json::json!({})),
+                tx,
+            )
+            .await;
+            let prepared = expect_prepared_a(rx.await.unwrap(), "Prepare-A runs no token layer");
+            scp_runtime_core::context::shared::outlets::rollback_outlet_economy(
+                cell.class_c_view(),
+                &deps,
+                prepared.reservation.ticket,
+            )
+            .await;
+            assert_eq!(window_count(&cell), Some(u64::try_from(round).unwrap() + 1));
+        }
+        assert!(
+            cell.class_s().caveat_counters.is_empty(),
+            "the caller consumes no caveat counter"
+        );
+    }
+
+    /// `max_payload_bytes = 16` refuses a 17-byte canonical input
+    /// (`{"q":"abcdefghi"}`) with `SCP-SAGA-13070` before any window or
+    /// escrow is consumed; a 16-byte input is admitted.
+    #[tokio::test]
+    async fn prepare_a_rejects_payload_over_max_payload_bytes() {
+        use scp_protocol::context::outlets::interface::OutboundPolicy;
+        let deps = caller_deps().await;
+        let policy = OutboundPolicy {
+            max_payload_bytes: 16,
+            ..OutboundPolicy::default()
+        };
+        let mut cell = guarded_caller_cell(&deps, Some(policy), vec![]).await;
+
+        let (tx, rx) = oneshot::channel();
+        let _ = prepare_a_with(
+            &mut cell,
+            &deps,
+            guarded_request(
+                "prep-a-payload-17",
+                false,
+                serde_json::json!({ "q": "abcdefghi" }),
+            ),
+            tx,
+        )
+        .await;
+        let reject = expect_prepare_a_reject(rx.await.unwrap());
+        assert_eq!(reject.code, Some(13070), "{:?}", reject.error);
+        assert_eq!(
+            window_count(&cell),
+            Some(0),
+            "a refused payload consumes no window"
+        );
+        assert!(cell.class_s().xctx_caller_reservations.is_empty());
+
+        let (tx, rx) = oneshot::channel();
+        let _ = prepare_a_with(
+            &mut cell,
+            &deps,
+            guarded_request(
+                "prep-a-payload-16",
+                false,
+                serde_json::json!({ "q": "abcdefgh" }),
+            ),
+            tx,
+        )
+        .await;
+        let prepared = expect_prepared_a(rx.await.unwrap(), "16 canonical bytes fit");
+        assert!(
+            prepared.require_provenance,
+            "the policy's require_provenance is carried"
+        );
+        scp_runtime_core::context::shared::outlets::rollback_outlet_economy(
+            cell.class_c_view(),
+            &deps,
+            prepared.reservation.ticket,
+        )
+        .await;
+    }
+
+    /// An input with no canonical encoding is refused with `SCP-SAGA-13070`;
+    /// it is never measured as zero bytes.
+    #[tokio::test]
+    async fn prepare_a_rejects_unencodable_input() {
+        use scp_protocol::context::outlets::interface::OutboundPolicy;
+        let deps = caller_deps().await;
+        let mut cell = guarded_caller_cell(&deps, Some(OutboundPolicy::default()), vec![]).await;
+        let (tx, rx) = oneshot::channel();
+        let _ = prepare_a_with(
+            &mut cell,
+            &deps,
+            guarded_request(
+                "prep-a-unencodable",
+                false,
+                serde_json::json!({ "q": 9_007_199_254_740_993_u64 }),
+            ),
+            tx,
+        )
+        .await;
+        let reject = expect_prepare_a_reject(rx.await.unwrap());
+        assert_eq!(reject.code, Some(13070), "{:?}", reject.error);
+        assert_eq!(window_count(&cell), Some(0));
     }
 
     // --- Prepare-B tests --------------------------------------------------
@@ -5030,8 +6057,21 @@ mod tests {
                 .unwrap();
 
         let mut st = target_state(0x44, &creator_did, CALLER).await;
-        // Proof audience = OTHER, NOT the carried caller_did (CALLER).
-        let token = mint_outlet_ucan(0x44, &creator_did, &creator_handle, &custody, OTHER).await;
+        // Proof audience = OTHER, NOT the carried caller_did (CALLER). It
+        // carries a counter-bearing caveat, which the refusal never consumes.
+        let mut nb = scp_protocol::trust::caveats::InvocationCaveats::empty();
+        nb.max_calls = Some(5);
+        let token = caveated_outlet_ucan(
+            0x44,
+            &creator_did,
+            &creator_handle,
+            &custody,
+            OTHER,
+            "deputy-other",
+            nb,
+            vec![],
+        )
+        .await;
         st.xctx_ucan_proofs
             .proofs
             .insert("proof-other".to_owned(), token);
@@ -5053,8 +6093,587 @@ mod tests {
             "expected SCP-SAGA-13013 confused-deputy rejection, got {:?}",
             reject.error
         );
-        // Nothing staged — the slot stays empty on rejection.
+        // Nothing staged — the slot stays empty on rejection — and no counter
+        // record was written for the refused token.
         assert!(st_cell.class_s().saga_pending.is_empty());
+        assert!(st_cell.class_s().caveat_counters.is_empty());
+    }
+
+    /// A signing identity for a token issuer: its custody, key handle, DID
+    /// and verifying key.
+    async fn issuer_identity() -> (
+        InMemoryKeyCustody,
+        scp_platform::traits::KeyHandle,
+        String,
+        ed25519_dalek::VerifyingKey,
+    ) {
+        let custody = InMemoryKeyCustody::new();
+        let handle = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
+        let pk = custody.public_key(&handle).await.unwrap();
+        let did = format!("did:dht:z{}", zbase32::encode(pk.as_bytes()));
+        let key =
+            ed25519_dalek::VerifyingKey::from_bytes(pk.as_bytes().try_into().unwrap()).unwrap();
+        (custody, handle, did, key)
+    }
+
+    /// An `outlet_call:OUTLET` token for context `[ctx_byte; 32]` issued by
+    /// `issuer` to `audience`, carrying `nb` (with `origin_kind = Action`, the
+    /// registered outlet's kind) and `prf`, signed by the issuer. `label`
+    /// makes its signing input, and so its CID, unique.
+    #[allow(clippy::too_many_arguments)]
+    async fn caveated_outlet_ucan(
+        ctx_byte: u8,
+        issuer_did: &str,
+        issuer_key: &scp_platform::traits::KeyHandle,
+        custody: &InMemoryKeyCustody,
+        audience: &str,
+        label: &str,
+        mut nb: scp_protocol::trust::caveats::InvocationCaveats,
+        prf: Vec<String>,
+    ) -> UcanToken {
+        let mut token = mint_outlet_ucan(ctx_byte, issuer_did, issuer_key, custody, audience).await;
+        nb.origin_kind = Some(scp_protocol::context::outlets::OutletKind::Action);
+        token.payload.nb = Some(nb);
+        token.payload.prf = prf;
+        let signing_input = format!("hdr.{label}");
+        token.signature = custody
+            .sign(issuer_key, signing_input.as_bytes())
+            .await
+            .unwrap()
+            .into_bytes();
+        token.encoded = format!("{signing_input}.sig");
+        token
+    }
+
+    /// A target state `[ctx_byte; 32]` whose creator is `creator_did` and
+    /// whose store holds `token` under `proof-caveated`, plus a Prepare-B
+    /// request presenting it.
+    async fn caveated_target(
+        ctx_byte: u8,
+        creator_did: &str,
+        token: UcanToken,
+        now_ms: u64,
+    ) -> (
+        scp_runtime_core::context::actor::class_s::ClassSCell,
+        PrepareBRequest,
+    ) {
+        caveated_target_with(ctx_byte, creator_did, token, now_ms, |_| {}).await
+    }
+
+    /// [`caveated_target`] with `edit` applied to the target state.
+    async fn caveated_target_with(
+        ctx_byte: u8,
+        creator_did: &str,
+        token: UcanToken,
+        now_ms: u64,
+        edit: impl FnOnce(&mut PerContextState),
+    ) -> (
+        scp_runtime_core::context::actor::class_s::ClassSCell,
+        PrepareBRequest,
+    ) {
+        let mut st = target_state(ctx_byte, creator_did, CALLER).await;
+        st.xctx_ucan_proofs
+            .proofs
+            .insert("proof-caveated".to_owned(), token);
+        edit(&mut st);
+        let req = prepare_b_request(ctx_byte, Some("proof-caveated".to_owned()), 1, now_ms);
+        (
+            scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st),
+            req,
+        )
+    }
+
+    /// `allowed_target_dids` is compared with the target context's own
+    /// identifier: a token that names this context admits, one that names
+    /// another refuses with `SCP-SAGA-13069` and stages nothing.
+    #[tokio::test]
+    async fn prepare_b_checks_allowed_target_dids_against_its_own_context() {
+        let (custody, handle, creator_did, creator_key) = issuer_identity().await;
+        let deps = build_deps(creator_did.clone(), creator_key, Box::new(OkPersistence)).await;
+        let now_ms = deps.clock.now_millis();
+        for (ctx_byte, target, admits) in [
+            (0x61, DID(hex_context_id(&[0x61; 32])), true),
+            (0x62, DID("did:dht:z6MkSomeOtherTarget".to_owned()), false),
+        ] {
+            let mut nb = scp_protocol::trust::caveats::InvocationCaveats::empty();
+            nb.allowed_target_dids = Some(vec![target]);
+            let token = caveated_outlet_ucan(
+                ctx_byte,
+                &creator_did,
+                &handle,
+                &custody,
+                CALLER,
+                &format!("target-{ctx_byte}"),
+                nb,
+                vec![],
+            )
+            .await;
+            let (mut cell, req) = caveated_target(ctx_byte, &creator_did, token, now_ms).await;
+            let (tx, rx) = oneshot::channel();
+            let _ = prepare_b(&mut cell, &deps, req, tx).await;
+            if admits {
+                let fields = expect_prepared_b(rx.await.unwrap(), "the token names this target");
+                assert!(fields.caveat_binding.is_some());
+                assert_eq!(cell.class_s().saga_pending.len(), 1);
+            } else {
+                let reject = expect_prepare_b_reject(rx.await.unwrap());
+                assert_eq!(reject.code, Some(13069), "{:?}", reject.error);
+                assert!(cell.class_s().saga_pending.is_empty());
+            }
+        }
+    }
+
+    /// The streaming Prepare-B runs the same token layers with the per-chunk
+    /// cost: `allowed_target_dids` naming another context refuses with
+    /// `SCP-SAGA-13069`, one naming this context admits and returns the
+    /// resolved token for the open.
+    #[tokio::test]
+    async fn prepare_b_streaming_checks_allowed_target_dids() {
+        let (custody, handle, creator_did, creator_key) = issuer_identity().await;
+        let deps = build_deps(creator_did.clone(), creator_key, Box::new(OkPersistence)).await;
+        let now_ms = deps.clock.now_millis();
+        for (ctx_byte, target, admits) in [
+            (0x63, DID(hex_context_id(&[0x63; 32])), true),
+            (0x64, DID("did:dht:z6MkSomeOtherTarget".to_owned()), false),
+        ] {
+            let mut nb = scp_protocol::trust::caveats::InvocationCaveats::empty();
+            nb.allowed_target_dids = Some(vec![target]);
+            let token = caveated_outlet_ucan(
+                ctx_byte,
+                &creator_did,
+                &handle,
+                &custody,
+                CALLER,
+                &format!("stream-target-{ctx_byte}"),
+                nb,
+                vec![],
+            )
+            .await;
+            let cid = scp_protocol::crypto::ucan::revoke::compute_revocation_cid(&token.encoded);
+            let (mut cell, req) = caveated_target(ctx_byte, &creator_did, token, now_ms).await;
+            let (tx, rx) = oneshot::channel();
+            let _ = prepare_b_streaming(
+                &mut cell,
+                &deps,
+                req,
+                scp_protocol::economy::types::Amount::new(0),
+                scp_protocol::economy::types::Amount::new(0),
+                [0x07; 16],
+                None,
+                tx,
+            )
+            .await;
+            if admits {
+                let fields = expect_prepared_b(rx.await.unwrap(), "the token names this target");
+                assert_eq!(
+                    fields.caveat_binding.map(|binding| binding.ucan_cid),
+                    Some(cid),
+                    "the open reads the token Prepare-B resolved"
+                );
+            } else {
+                let reject = expect_prepare_b_reject(rx.await.unwrap());
+                assert_eq!(reject.code, Some(13069), "{:?}", reject.error);
+            }
+            assert!(
+                cell.class_s().caveat_counters.is_empty(),
+                "a stream's counters are reserved at the open, not at Prepare-B"
+            );
+        }
+    }
+
+    /// `max_calls = 1` is enforced at the target: the first Prepare-B
+    /// consumes the call in B's counter record and the second is refused with
+    /// `SCP-SAGA-13069`, leaving the record at one call.
+    #[tokio::test]
+    async fn prepare_b_consumes_max_calls_at_the_target() {
+        let (custody, handle, creator_did, creator_key) = issuer_identity().await;
+        let deps = build_deps(creator_did.clone(), creator_key, Box::new(OkPersistence)).await;
+        let now_ms = deps.clock.now_millis();
+        let mut nb = scp_protocol::trust::caveats::InvocationCaveats::empty();
+        nb.max_calls = Some(1);
+        let token = caveated_outlet_ucan(
+            0x65,
+            &creator_did,
+            &handle,
+            &custody,
+            CALLER,
+            "max-calls-1",
+            nb,
+            vec![],
+        )
+        .await;
+        let cid = scp_protocol::crypto::ucan::revoke::compute_revocation_cid(&token.encoded);
+        let (mut cell, req) = caveated_target(0x65, &creator_did, token, now_ms).await;
+
+        let (tx, rx) = oneshot::channel();
+        let _ = prepare_b(&mut cell, &deps, req, tx).await;
+        let _ = expect_prepared_b(rx.await.unwrap(), "the first call is within max_calls");
+        assert_eq!(cell.class_s().caveat_counters[&cid].max_calls_used, 1);
+
+        let mut second = prepare_b_request(0x65, Some("proof-caveated".to_owned()), 1, now_ms);
+        second.saga_id = SagaId("saga-xctx-2".to_owned());
+        second.asserted_nonce = [0x43; 16];
+        let (tx, rx) = oneshot::channel();
+        let _ = prepare_b(&mut cell, &deps, second, tx).await;
+        let reject = expect_prepare_b_reject(rx.await.unwrap());
+        assert_eq!(reject.code, Some(13069), "{:?}", reject.error);
+        assert_eq!(cell.class_s().caveat_counters[&cid].max_calls_used, 1);
+        assert_eq!(
+            cell.class_s().saga_pending.len(),
+            1,
+            "the refused call stages nothing"
+        );
+    }
+
+    /// A token whose `input_schema` requires `{"q": string}` refuses the
+    /// carried `{"a": 1, "b": 2}` at Prepare-B with `SCP-SAGA-13069`, and the
+    /// refused call writes no counter record.
+    #[tokio::test]
+    async fn prepare_b_rejects_input_failing_caveat_schema() {
+        let (custody, handle, creator_did, creator_key) = issuer_identity().await;
+        let deps = build_deps(creator_did.clone(), creator_key, Box::new(OkPersistence)).await;
+        let now_ms = deps.clock.now_millis();
+        let mut nb = scp_protocol::trust::caveats::InvocationCaveats::empty();
+        nb.input_schema = Some(serde_json::json!({
+            "type": "object",
+            "properties": { "q": { "type": "string" } },
+            "required": ["q"]
+        }));
+        nb.max_calls = Some(10);
+        let token = caveated_outlet_ucan(
+            0x66,
+            &creator_did,
+            &handle,
+            &custody,
+            CALLER,
+            "caveat-schema",
+            nb,
+            vec![],
+        )
+        .await;
+        let (mut cell, req) = caveated_target(0x66, &creator_did, token, now_ms).await;
+        let (tx, rx) = oneshot::channel();
+        let _ = prepare_b(&mut cell, &deps, req, tx).await;
+        let reject = expect_prepare_b_reject(rx.await.unwrap());
+        assert_eq!(reject.code, Some(13069), "{:?}", reject.error);
+        assert!(cell.class_s().caveat_counters.is_empty());
+        assert!(cell.class_s().saga_pending.is_empty());
+    }
+
+    /// A child token that widens its parent's caveats (`max_calls` 10 -> 100)
+    /// is refused by the target's §7 validation (`SCP-SAGA-13013`) before its
+    /// caveats reach the invocation guard: no counter record, nothing staged.
+    #[tokio::test]
+    async fn prepare_b_refuses_a_widened_child_before_the_guard() {
+        let (custody, handle, creator_did, creator_key) = issuer_identity().await;
+        let (d_custody, d_handle, delegator_did, delegator_key) = issuer_identity().await;
+        let deps = build_deps_resolving(
+            vec![
+                (creator_did.clone(), creator_key),
+                (delegator_did.clone(), delegator_key),
+            ],
+            Box::new(OkPersistence),
+        )
+        .await;
+        let now_ms = deps.clock.now_millis();
+        let max_calls = |cap| {
+            let mut nb = scp_protocol::trust::caveats::InvocationCaveats::empty();
+            nb.max_calls = Some(cap);
+            nb
+        };
+        let parent = caveated_outlet_ucan(
+            0x67,
+            &creator_did,
+            &handle,
+            &custody,
+            &delegator_did,
+            "widen-parent",
+            max_calls(10),
+            vec![],
+        )
+        .await;
+        let parent_cid =
+            scp_protocol::crypto::ucan::revoke::compute_revocation_cid(&parent.encoded);
+        let child = caveated_outlet_ucan(
+            0x67,
+            &delegator_did,
+            &d_handle,
+            &d_custody,
+            CALLER,
+            "widen-child",
+            max_calls(100),
+            vec![parent_cid.clone()],
+        )
+        .await;
+        let (mut cell, req) = caveated_target_with(0x67, &creator_did, child, now_ms, |st| {
+            st.xctx_ucan_proofs.proofs.insert(parent_cid, parent);
+        })
+        .await;
+        let (tx, rx) = oneshot::channel();
+        let _ = prepare_b(&mut cell, &deps, req, tx).await;
+        let reject = expect_prepare_b_reject(rx.await.unwrap());
+        assert_eq!(reject.code, Some(13013), "{:?}", reject.error);
+        assert!(
+            reject.error.to_string().contains("widens"),
+            "the per-edge caveat attenuation refused the widened max_calls: {:?}",
+            reject.error
+        );
+        assert!(cell.class_s().caveat_counters.is_empty());
+        assert!(cell.class_s().saga_pending.is_empty());
+    }
+
+    /// Runs a unary Prepare-B on a target holding a `max_calls = 5` token,
+    /// with `edit` applied to the target state, `adjust` to the request and
+    /// `before` to the cell, and asserts it refuses with `code`, a check that
+    /// runs after the guard's counter verdict admitted the call. The refused
+    /// call writes no caveat counter record and stages nothing.
+    async fn assert_refused_after_the_counter_verdict(
+        ctx_byte: u8,
+        code: u16,
+        edit: impl FnOnce(&mut PerContextState),
+        adjust: impl FnOnce(&mut PrepareBRequest, u64),
+        before: impl FnOnce(&mut scp_runtime_core::context::actor::class_s::ClassSCell, &ActorDeps),
+    ) {
+        let (custody, handle, creator_did, creator_key) = issuer_identity().await;
+        let deps = build_deps(creator_did.clone(), creator_key, Box::new(OkPersistence)).await;
+        let now_ms = deps.clock.now_millis();
+        let mut nb = scp_protocol::trust::caveats::InvocationCaveats::empty();
+        nb.max_calls = Some(5);
+        let token = caveated_outlet_ucan(
+            ctx_byte,
+            &creator_did,
+            &handle,
+            &custody,
+            CALLER,
+            &format!("after-counter-verdict-{ctx_byte}"),
+            nb,
+            vec![],
+        )
+        .await;
+        let (mut cell, mut req) =
+            caveated_target_with(ctx_byte, &creator_did, token, now_ms, edit).await;
+        adjust(&mut req, now_ms);
+        before(&mut cell, &deps);
+        let (tx, rx) = oneshot::channel();
+        let _ = prepare_b(&mut cell, &deps, req, tx).await;
+        let reject = expect_prepare_b_reject(rx.await.unwrap());
+        assert_eq!(reject.code, Some(code), "{:?}", reject.error);
+        assert!(
+            cell.class_s().caveat_counters.is_empty(),
+            "a call refused after the counter verdict writes no counter record"
+        );
+        assert!(cell.class_s().saga_pending.is_empty());
+    }
+
+    /// A send time outside the §9.14 skew tolerance is refused by the
+    /// freshness check (`SCP-SAGA-13018`), and the token's counters stay
+    /// unwritten.
+    #[tokio::test]
+    async fn prepare_b_freshness_refusal_writes_no_caveat_counter() {
+        assert_refused_after_the_counter_verdict(
+            0x71,
+            13018,
+            |_| {},
+            |req, now_ms| {
+                req.asserted_timestamp_ms =
+                    now_ms.saturating_sub((DEFAULT_CLOCK_SKEW_TOLERANCE_SECS + 1) * 1000);
+            },
+            |_, _| {},
+        )
+        .await;
+    }
+
+    /// An incoming chain depth whose `+1` exceeds the default
+    /// `max_chain_depth` (8) is refused (`SCP-SAGA-13020`), and the token's
+    /// counters stay unwritten.
+    #[tokio::test]
+    async fn prepare_b_chain_depth_refusal_writes_no_caveat_counter() {
+        assert_refused_after_the_counter_verdict(
+            0x72,
+            13020,
+            |_| {},
+            |req, _| req.asserted_chain_depth = 8,
+            |_, _| {},
+        )
+        .await;
+    }
+
+    /// An exhausted inbound window (1 per minute plus the burst of 5, drained)
+    /// refuses the call (`SCP-SAGA-13026`), and the token's counters stay
+    /// unwritten.
+    #[tokio::test]
+    async fn prepare_b_inbound_rate_refusal_writes_no_caveat_counter() {
+        assert_refused_after_the_counter_verdict(
+            0x73,
+            13026,
+            |st| push_inbound_interface(st, 0x73, 1),
+            |req, _| req.caller_source_role = Some("member".to_owned()),
+            |cell, deps| {
+                for i in 0..6 {
+                    consume_inbound_interface_rate_limit(cell.class_c_view(), deps, OUTLET)
+                        .unwrap_or_else(|e| panic!("call {i} within budget: {e:?}"));
+                }
+            },
+        )
+        .await;
+    }
+
+    /// An outlet whose registration declares a capability is gated, so a
+    /// null `ucan_proof_id` is refused with `SCP-SAGA-13012`.
+    #[tokio::test]
+    async fn prepare_b_refuses_a_null_proof_for_a_gated_outlet() {
+        let issuer = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let mut st = target_state(0x68, OTHER, CALLER).await;
+        st.governance_mut().registered_outlets[0].declared_capabilities =
+            vec!["messages:read".to_owned()];
+        let deps = build_deps(
+            OTHER.to_owned(),
+            issuer.verifying_key(),
+            Box::new(OkPersistence),
+        )
+        .await;
+        let now_ms = deps.clock.now_millis();
+        let mut cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
+        let (tx, rx) = oneshot::channel();
+        let _ = prepare_b(
+            &mut cell,
+            &deps,
+            prepare_b_request(0x68, None, 1, now_ms),
+            tx,
+        )
+        .await;
+        let reject = expect_prepare_b_reject(rx.await.unwrap());
+        assert_eq!(reject.code, Some(13012), "{:?}", reject.error);
+        assert!(cell.class_s().saga_pending.is_empty());
+    }
+
+    /// A proof for a gated outlet must cover the outlet's stem and every
+    /// capability the registration declares (spec 06 §6.2.4 "`ucan_proof_id`
+    /// nullability"). For an outlet declaring `messages:read`, a token holding
+    /// only `outlet_call:{id}` and a token holding only `messages:read` are each
+    /// refused with `SCP-SAGA-13013` naming the missing capability, and stage
+    /// nothing; a token holding both is admitted.
+    #[tokio::test]
+    async fn prepare_b_requires_the_outlet_stem_and_every_declared_capability() {
+        let (custody, handle, creator_did, creator_key) = issuer_identity().await;
+        let deps = build_deps(creator_did.clone(), creator_key, Box::new(OkPersistence)).await;
+        let now_ms = deps.clock.now_millis();
+        let stem = format!("outlet_call:{OUTLET}");
+        for (ctx_byte, caps, missing) in [
+            (0x6A, vec![stem.clone()], Some("messages:read")),
+            (0x6B, vec!["messages:read".to_owned()], Some("outlet_call:")),
+            (0x6C, vec![stem.clone(), "messages:read".to_owned()], None),
+        ] {
+            let token =
+                mint_ucan_for(ctx_byte, &creator_did, &handle, &custody, CALLER, &caps).await;
+            let (mut cell, req) =
+                caveated_target_with(ctx_byte, &creator_did, token, now_ms, |st| {
+                    st.role_state
+                        .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new([
+                            Capability::OutletInterface,
+                            Capability::OutletCallAll,
+                            Capability::MessagesRead,
+                        ]))
+                        .expect("well-formed built-in ceiling");
+                    st.governance_mut().registered_outlets[0].declared_capabilities =
+                        vec!["messages:read".to_owned()];
+                })
+                .await;
+            let (tx, rx) = oneshot::channel();
+            let _ = prepare_b(&mut cell, &deps, req, tx).await;
+            if let Some(capability) = missing {
+                let reject = expect_prepare_b_reject(rx.await.unwrap());
+                assert_eq!(reject.code, Some(13013), "{caps:?}: {:?}", reject.error);
+                assert!(
+                    reject.error.to_string().contains(capability),
+                    "the refusal names the missing {capability}: {:?}",
+                    reject.error
+                );
+                assert!(cell.class_s().saga_pending.is_empty());
+            } else {
+                let _ = expect_prepared_b(rx.await.unwrap(), "the token covers both");
+                assert_eq!(cell.class_s().saga_pending.len(), 1);
+            }
+        }
+    }
+
+    /// A Query outlet's proof must cover `outlet_query:{id}`: a token holding
+    /// only `outlet_call:{id}` is refused with `SCP-SAGA-13013` naming the
+    /// query stem, and a token holding `outlet_query:{id}` is admitted.
+    #[tokio::test]
+    async fn prepare_b_requires_the_query_stem_for_a_query_outlet() {
+        let (custody, handle, creator_did, creator_key) = issuer_identity().await;
+        let deps = build_deps(creator_did.clone(), creator_key, Box::new(OkPersistence)).await;
+        let now_ms = deps.clock.now_millis();
+        for (ctx_byte, stem, admits) in [(0x6D, "outlet_call", false), (0x6E, "outlet_query", true)]
+        {
+            let caps = vec![format!("{stem}:{OUTLET}")];
+            let token =
+                mint_ucan_for(ctx_byte, &creator_did, &handle, &custody, CALLER, &caps).await;
+            let (mut cell, req) =
+                caveated_target_with(ctx_byte, &creator_did, token, now_ms, |st| {
+                    st.role_state
+                        .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new([
+                            Capability::OutletInterface,
+                            Capability::OutletCallAll,
+                            Capability::OutletQueryAll,
+                        ]))
+                        .expect("well-formed built-in ceiling");
+                    st.governance_mut().registered_outlets[0].kind =
+                        scp_protocol::context::outlets::OutletKind::Query;
+                })
+                .await;
+            let (tx, rx) = oneshot::channel();
+            let _ = prepare_b(&mut cell, &deps, req, tx).await;
+            if admits {
+                let _ = expect_prepared_b(rx.await.unwrap(), "the token covers the query stem");
+                assert_eq!(cell.class_s().saga_pending.len(), 1);
+            } else {
+                let reject = expect_prepare_b_reject(rx.await.unwrap());
+                assert_eq!(reject.code, Some(13013), "{:?}", reject.error);
+                assert!(
+                    reject.error.to_string().contains("outlet_query:"),
+                    "the refusal names the query stem: {:?}",
+                    reject.error
+                );
+                assert!(cell.class_s().saga_pending.is_empty());
+            }
+        }
+    }
+
+    /// The saga envelope carries no §19.5 spending capability, so an interface
+    /// whose `InboundPolicy.require_spending_ucan` is set refuses with
+    /// `SCP-SAGA-13015` even when a valid invocation proof is presented.
+    #[tokio::test]
+    async fn prepare_b_refuses_require_spending_ucan_with_an_invocation_proof() {
+        use scp_protocol::context::outlets::interface::{InboundPolicy, OutletInterface};
+        let (custody, handle, creator_did, creator_key) = issuer_identity().await;
+        let deps = build_deps(creator_did.clone(), creator_key, Box::new(OkPersistence)).await;
+        let now_ms = deps.clock.now_millis();
+        let token = mint_outlet_ucan(0x69, &creator_did, &handle, &custody, CALLER).await;
+        let (mut cell, req) = caveated_target_with(0x69, &creator_did, token, now_ms, |st| {
+            st.governance_mut().outlet_interfaces.push(OutletInterface {
+                source_context: hex_context_id(&[0x99; 32]),
+                target_context: hex_context_id(&[0x69; 32]),
+                outlet_id: OUTLET.to_owned(),
+                rate_limit: None,
+                inbound_rate_limit: None,
+                per_caller_rate_limit: None,
+                approved_by_source: true,
+                approved_by_target: true,
+                outbound_policy: None,
+                inbound_policy: Some(InboundPolicy {
+                    require_spending_ucan: true,
+                    ..InboundPolicy::default()
+                }),
+            });
+        })
+        .await;
+        let (tx, rx) = oneshot::channel();
+        let _ = prepare_b(&mut cell, &deps, req, tx).await;
+        let reject = expect_prepare_b_reject(rx.await.unwrap());
+        assert_eq!(reject.code, Some(13015), "{:?}", reject.error);
+        assert!(cell.class_s().saga_pending.is_empty());
     }
 
     #[tokio::test]
@@ -5213,7 +6832,7 @@ mod tests {
         let saga = SagaId("saga-same-node-restore".to_owned());
         let (tx, rx) = oneshot::channel();
         let mut st_cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
-        prepare_a(&mut st_cell, &deps, &saga, &[0x6B; 32], &caller, OUTLET, tx).await;
+        run_prepare_a(&mut st_cell, &deps, &saga, &[0x6B; 32], &caller, OUTLET, tx).await;
         let prepared_a = expect_prepared_a(rx.await.unwrap(), "prepared-A");
         let staged = st_cell
             .class_s()
@@ -5443,7 +7062,7 @@ mod tests {
         let output = br#"{"result":42}"#.to_vec();
         let (tx, rx) = oneshot::channel();
         let out =
-            commit_b_settle(&mut st_cell, &deps, &saga, output.clone(), &target_key, tx).await;
+            run_commit_b_settle(&mut st_cell, &deps, &saga, output.clone(), &target_key, tx).await;
         assert!(out.result.is_ok(), "settle: {:?}", out.result);
         let settled = rx.await.unwrap().expect("settled");
 
@@ -5466,6 +7085,197 @@ mod tests {
         assert!(st_cell.class_s().saga_pending.is_empty());
     }
 
+    /// A signer that signs with one key and reports another key's public
+    /// key, so the receipt it signs does not verify under the key it claims.
+    struct MismatchedSigner {
+        signs_with: scp_crypto::LocalEd25519Signer,
+        claims: [u8; 32],
+    }
+
+    impl scp_crypto::DynScpSigner for MismatchedSigner {
+        fn algorithm(&self) -> scp_crypto::SigAlg {
+            scp_crypto::SigAlg::Ed25519
+        }
+        fn public_key(&self) -> Vec<u8> {
+            self.claims.to_vec()
+        }
+        fn sign_boxed<'a>(&'a self, digest: &'a [u8; 32]) -> scp_crypto::SignFuture<'a> {
+            scp_crypto::DynScpSigner::sign_boxed(&self.signs_with, digest)
+        }
+    }
+
+    /// Sets the target interface's inbound policy for `OUTLET` (after
+    /// Prepare-B staged, so only Commit-B reads it).
+    fn set_target_inbound(
+        cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
+        ctx_byte: u8,
+        inbound: scp_protocol::context::outlets::interface::InboundPolicy,
+    ) {
+        use scp_protocol::context::outlets::interface::OutletInterface;
+        cell.class_c_view()
+            .governance_class_c_mut()
+            .outlet_interfaces_mut()
+            .push(OutletInterface {
+                source_context: hex_context_id(&[0x99; 32]),
+                target_context: hex_context_id(&[ctx_byte; 32]),
+                outlet_id: OUTLET.to_owned(),
+                rate_limit: None,
+                inbound_rate_limit: None,
+                per_caller_rate_limit: None,
+                approved_by_source: true,
+                approved_by_target: true,
+                outbound_policy: None,
+                inbound_policy: Some(inbound),
+            });
+    }
+
+    /// A response whose canonical encoding exceeds `max_response_bytes` is
+    /// refused at Commit-B with `SCP-SAGA-13071`: nothing is captured, no
+    /// `OutletInvoked` is appended, and the staged slot stays for the abort.
+    /// `{"result":42}` is 13 canonical bytes.
+    #[tokio::test]
+    async fn b_side_rejects_response_over_max_response_bytes() {
+        use scp_protocol::context::outlets::interface::InboundPolicy;
+        let issuer = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let st = target_state(0xC5, OTHER, CALLER).await;
+        let deps = build_deps(
+            OTHER.to_owned(),
+            issuer.verifying_key(),
+            Box::new(OkPersistence),
+        )
+        .await;
+        let now_ms = deps.clock.now_millis();
+        let saga = SagaId("saga-commit-b-too-large".to_owned());
+        let mut cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
+        stage_prepared_b(&mut cell, &deps, 0xC5, &saga.0, now_ms).await;
+        set_target_inbound(
+            &mut cell,
+            0xC5,
+            InboundPolicy {
+                max_response_bytes: 12,
+                ..InboundPolicy::default()
+            },
+        );
+        // Settle deps: a counting event log, so the test sees whether the
+        // refused settle appended `OutletInvoked`.
+        let outlet_invoked_appends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let settle_deps = build_deps_with_providers(
+            OTHER.to_owned(),
+            issuer.verifying_key(),
+            Box::new(CountingEventLog {
+                outlet_invoked_appends: Arc::clone(&outlet_invoked_appends),
+            }),
+            Box::new(OkPersistence),
+        )
+        .await;
+
+        let (tx, rx) = oneshot::channel();
+        let out = commit_b_settle(
+            &mut cell,
+            &settle_deps,
+            &saga,
+            br#"{"result":42}"#.to_vec(),
+            &test_signer(0x55),
+            true,
+            tx,
+        )
+        .await;
+        assert!(out.result.is_err());
+        match rx.await.unwrap().expect("a refusal replies Ok(Refused)") {
+            CommitBSettleResult::Refused(reject) => {
+                assert_eq!(reject.code, Some(13071), "{:?}", reject.error);
+                // The refusal tells the caller the limit; the refused length
+                // (13) goes to the target's log only.
+                let message = reject.error.to_string();
+                assert!(
+                    message.contains("exceeds max_response_bytes 12"),
+                    "the refusal names the limit: {message}"
+                );
+                assert!(
+                    !message.replace("13071", "").contains("13"),
+                    "the refusal does not carry the refused length: {message}"
+                );
+            }
+            CommitBSettleResult::Settled(_) => panic!("a 13-byte response exceeds 12 bytes"),
+        }
+        assert!(!cell.class_s().xctx_committed_outputs.contains_key(&saga));
+        assert!(cell.class_s().saga_pending.contains_key(&saga));
+        assert_eq!(
+            outlet_invoked_appends.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a refused response appends no OutletInvoked"
+        );
+    }
+
+    /// With `require_provenance` set, a receipt that does not verify under
+    /// the signer's key is refused at Commit-B with `SCP-SAGA-13072` and
+    /// nothing is recorded; with it unset the same response settles.
+    #[tokio::test]
+    async fn b_side_rejects_unprovenanced_response_when_required() {
+        let issuer = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let deps = build_deps(
+            OTHER.to_owned(),
+            issuer.verifying_key(),
+            Box::new(OkPersistence),
+        )
+        .await;
+        let now_ms = deps.clock.now_millis();
+        let signer = CommandSigner::new(Arc::new(MismatchedSigner {
+            signs_with: scp_crypto::LocalEd25519Signer::new(ed25519_dalek::SigningKey::from_bytes(
+                &[0x55; 32],
+            )),
+            claims: ed25519_dalek::SigningKey::from_bytes(&[0x56; 32])
+                .verifying_key()
+                .to_bytes(),
+        }));
+
+        let st = target_state(0xC6, OTHER, CALLER).await;
+        let saga = SagaId("saga-commit-b-unprovenanced".to_owned());
+        let mut cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
+        stage_prepared_b(&mut cell, &deps, 0xC6, &saga.0, now_ms).await;
+        let (tx, rx) = oneshot::channel();
+        let _ = commit_b_settle(
+            &mut cell,
+            &deps,
+            &saga,
+            br#"{"result":42}"#.to_vec(),
+            &signer,
+            true,
+            tx,
+        )
+        .await;
+        match rx.await.unwrap().expect("a refusal replies Ok(Refused)") {
+            CommitBSettleResult::Refused(reject) => {
+                assert_eq!(reject.code, Some(13072), "{:?}", reject.error);
+            }
+            CommitBSettleResult::Settled(_) => {
+                panic!("a receipt that does not verify must be refused")
+            }
+        }
+        assert!(!cell.class_s().xctx_committed_outputs.contains_key(&saga));
+        assert!(cell.class_s().saga_pending.contains_key(&saga));
+
+        let (tx, rx) = oneshot::channel();
+        let _ = commit_b_settle(
+            &mut cell,
+            &deps,
+            &saga,
+            br#"{"result":42}"#.to_vec(),
+            &signer,
+            false,
+            tx,
+        )
+        .await;
+        assert!(
+            matches!(
+                rx.await.unwrap().expect("settles"),
+                CommitBSettleResult::Settled(_)
+            ),
+            "require_provenance unset: the response layers admit"
+        );
+        assert!(cell.class_s().xctx_committed_outputs.contains_key(&saga));
+    }
+
     #[tokio::test]
     async fn commit_b_settle_replay_re_emits_identical_receipt_without_re_append() {
         let issuer = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
@@ -5485,7 +7295,7 @@ mod tests {
         let output = br#"{"result":7}"#.to_vec();
 
         let (tx, rx) = oneshot::channel();
-        commit_b_settle(&mut st_cell, &deps, &saga, output.clone(), &target_key, tx).await;
+        run_commit_b_settle(&mut st_cell, &deps, &saga, output.clone(), &target_key, tx).await;
         let first = rx.await.unwrap().expect("first settle");
         // Capture the durable event id; a replay must reproduce it.
         let captured_event_id = st_cell
@@ -5500,7 +7310,7 @@ mod tests {
         // if the outlet were re-invoked — but the replay re-emits the STORED
         // capture, so the receipt + event id are byte-for-byte identical.
         let (tx, rx) = oneshot::channel();
-        let out = commit_b_settle(
+        let out = run_commit_b_settle(
             &mut st_cell,
             &deps,
             &saga,
@@ -5550,7 +7360,7 @@ mod tests {
         // re-canonicalizes so the receipt's output_jcs is the hashed preimage.
         let output = br#"{ "b": 2, "a": 1 }"#.to_vec();
         let (tx, rx) = oneshot::channel();
-        commit_b_settle(&mut st_cell, &deps, &saga, output, &target_key, tx).await;
+        run_commit_b_settle(&mut st_cell, &deps, &saga, output, &target_key, tx).await;
         let settled = rx.await.unwrap().expect("settled");
         let receipt: CrossContextOutletReceipt =
             serde_json::from_slice(&settled.receipt).expect("receipt json");
@@ -5580,7 +7390,7 @@ mod tests {
         let saga = SagaId("saga-commit-a-1".to_owned());
         let (tx, rx) = oneshot::channel();
         let mut st_cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
-        prepare_a(
+        run_prepare_a(
             &mut st_cell,
             &deps,
             &saga,
@@ -5613,7 +7423,7 @@ mod tests {
         // Replay: a fresh reservation handed back is released (RAII); re-ack
         // without re-settling (the witness short-circuits).
         let (tx2, rx2) = oneshot::channel();
-        prepare_a(
+        run_prepare_a(
             &mut st_cell,
             &deps,
             &saga,
@@ -5668,7 +7478,7 @@ mod tests {
         let saga = SagaId("saga-commit-a-witness-failclose".to_owned());
         let (tx, rx) = oneshot::channel();
         let mut st_cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
-        prepare_a(
+        run_prepare_a(
             &mut st_cell,
             &stage_deps,
             &saga,
@@ -5787,7 +7597,7 @@ mod tests {
         let saga = SagaId("saga-abort-a".to_owned());
         let (tx, rx) = oneshot::channel();
         let mut st_cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
-        prepare_a(
+        run_prepare_a(
             &mut st_cell,
             &deps,
             &saga,
@@ -5855,7 +7665,7 @@ mod tests {
         // persists the deduction once via the spy).
         let (tx, rx) = oneshot::channel();
         let mut st_cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
-        prepare_a(&mut st_cell, &deps, &saga, &[0xC8; 32], &caller, OUTLET, tx).await;
+        run_prepare_a(&mut st_cell, &deps, &saga, &[0xC8; 32], &caller, OUTLET, tx).await;
         let prepared_a = expect_prepared_a(rx.await.unwrap(), "prepared-A");
 
         // Reserve actually moved owned economy state (else the test proves
@@ -5956,7 +7766,7 @@ mod tests {
         // Reservation made at the live generation (0).
         let (tx, rx) = oneshot::channel();
         let mut st_cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
-        prepare_a(
+        run_prepare_a(
             &mut st_cell,
             &deps,
             &SagaId("genmismatch-1".to_owned()),
@@ -5986,7 +7796,7 @@ mod tests {
         // A second reservation, then SIMULATE a despawn+respawn by bumping the
         // live generation. The reservation now carries the STALE generation.
         let (tx, rx) = oneshot::channel();
-        prepare_a(
+        run_prepare_a(
             &mut st_cell,
             &deps,
             &SagaId("genmismatch-2".to_owned()),
@@ -6067,7 +7877,7 @@ mod tests {
         let saga = SagaId("saga-abort-stale-gen".to_owned());
         let (tx, rx) = oneshot::channel();
         let mut st_cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
-        prepare_a(&mut st_cell, &deps, &saga, &[0xD2; 32], &caller, OUTLET, tx).await;
+        run_prepare_a(&mut st_cell, &deps, &saga, &[0xD2; 32], &caller, OUTLET, tx).await;
         let prepared = expect_prepared_a(rx.await.unwrap(), "prepared-A");
         // Prepare-A staged the durable record + moved owned economy.
         assert!(
@@ -6287,7 +8097,7 @@ mod tests {
         )
         .await;
         let (tx, rx) = oneshot::channel();
-        let out = commit_b_settle(
+        let out = run_commit_b_settle(
             &mut st_cell,
             &fail_deps,
             &saga,
@@ -6347,7 +8157,7 @@ mod tests {
         // FIRST settle: the persist fails BEFORE the append — capture rolled back,
         // staged slot restored, and (FIX 3) NO `OutletInvoked` appended.
         let (tx, rx) = oneshot::channel();
-        let out = commit_b_settle(
+        let out = run_commit_b_settle(
             &mut st_cell,
             &settle_deps,
             &saga,
@@ -6373,7 +8183,8 @@ mod tests {
         // RETRY settle on the SAME deps (the persistence now succeeds): capture
         // lands, persist succeeds, and `OutletInvoked` appends EXACTLY ONCE.
         let (tx, rx) = oneshot::channel();
-        let out = commit_b_settle(&mut st_cell, &settle_deps, &saga, output, &signing, tx).await;
+        let out =
+            run_commit_b_settle(&mut st_cell, &settle_deps, &saga, output, &signing, tx).await;
         assert!(
             out.result.is_ok(),
             "retry settle must succeed: {:?}",
@@ -6480,7 +8291,7 @@ mod tests {
         .await;
         let (tx, rx) = oneshot::channel();
         let mut st_cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
-        let out = commit_b_settle(
+        let out = run_commit_b_settle(
             &mut st_cell,
             &fail_deps,
             &saga,
@@ -6617,7 +8428,7 @@ mod tests {
         let saga = SagaId("saga-crash-recovery-refund".to_owned());
         let (tx, rx) = oneshot::channel();
         let mut st_cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
-        prepare_a(&mut st_cell, &deps, &saga, &[0xD8; 32], &caller, OUTLET, tx).await;
+        run_prepare_a(&mut st_cell, &deps, &saga, &[0xD8; 32], &caller, OUTLET, tx).await;
         let prepared_a = expect_prepared_a(rx.await.unwrap(), "prepared-A");
         // The durable record landed.
         assert!(
@@ -6839,7 +8650,7 @@ mod tests {
         let saga = SagaId("saga-live-no-double".to_owned());
         let (tx, rx) = oneshot::channel();
         let mut st_cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
-        prepare_a(&mut st_cell, &deps, &saga, &[0xDA; 32], &caller, OUTLET, tx).await;
+        run_prepare_a(&mut st_cell, &deps, &saga, &[0xDA; 32], &caller, OUTLET, tx).await;
         let prepared_a = expect_prepared_a(rx.await.unwrap(), "prepared-A");
         assert!(
             st_cell
@@ -6927,7 +8738,7 @@ mod tests {
         let saga = SagaId("saga-commit-a-consumes".to_owned());
         let (tx, rx) = oneshot::channel();
         let mut st_cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
-        prepare_a(&mut st_cell, &deps, &saga, &[0xDB; 32], &caller, OUTLET, tx).await;
+        run_prepare_a(&mut st_cell, &deps, &saga, &[0xDB; 32], &caller, OUTLET, tx).await;
         let prepared_a = expect_prepared_a(rx.await.unwrap(), "prepared-A");
         assert!(
             st_cell
@@ -7049,7 +8860,7 @@ mod tests {
         // No panic here ⇒ the recovered ticket was balanced. (Pre-fix this
         // unwinds on the debug_assert in `OutletEconomyTicket::drop`.)
         let mut st_cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
-        let out = prepare_a(&mut st_cell, &deps, &saga, &[0xDC; 32], &caller, OUTLET, tx).await;
+        let out = run_prepare_a(&mut st_cell, &deps, &saga, &[0xDC; 32], &caller, OUTLET, tx).await;
         assert!(
             out.result.is_ok(),
             "prepare_a with a dropped reply receiver must still complete: {:?}",

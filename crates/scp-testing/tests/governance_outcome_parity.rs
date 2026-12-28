@@ -195,6 +195,10 @@ struct Shape {
     /// Parses one entry line into its name, or `None` when the line is not an
     /// entry.
     entry: fn(&str) -> Option<String>,
+    /// Whether the block may also sit on one line, the declaration, then
+    /// `"A", "B"`, then the terminator: the form a formatter writes when the
+    /// whole block fits its line width.
+    inline: bool,
 }
 
 /// Returns the quoted value when `rest` is exactly `"value"` followed by
@@ -270,24 +274,28 @@ const PYTHON: Shape = Shape {
     terminator: "    @classmethod",
     allowed_prefixes: &["    #"],
     entry: python_entry,
+    inline: false,
 };
 const SWIFT: Shape = Shape {
     declaration: "public enum {}: String, Sendable {",
     terminator: "}",
     allowed_prefixes: &["    //"],
     entry: swift_entry,
+    inline: false,
 };
 const KOTLIN: Shape = Shape {
     declaration: "enum class {}(val rawValue: String) {",
     terminator: "    ;",
     allowed_prefixes: &["    //"],
     entry: kotlin_entry,
+    inline: false,
 };
 const TS: Shape = Shape {
     declaration: "export const {} = [",
     terminator: "] as const;",
     allowed_prefixes: &["  //"],
     entry: ts_entry,
+    inline: true,
 };
 /// Swift's `MemberRole`: one bare case per built-in role, then the
 /// `custom(name:)` case that carries a governance-defined role's name.
@@ -296,6 +304,7 @@ const SWIFT_ROLE: Shape = Shape {
     terminator: "}",
     allowed_prefixes: &["    //", "    case custom(name: String)"],
     entry: swift_bare_case_entry,
+    inline: false,
 };
 
 /// Returns the names in `name`'s entry block, in source order.
@@ -304,6 +313,22 @@ const SWIFT_ROLE: Shape = Shape {
 /// line that closes it.
 fn sdk_names(source: &str, shape: &Shape, name: &str) -> Result<Vec<String>, String> {
     let declaration = shape.declaration.replace("{}", name);
+    if shape.inline {
+        let one_line = source.lines().find_map(|l| {
+            l.strip_prefix(declaration.as_str())?
+                .strip_suffix(shape.terminator)
+        });
+        if let Some(items) = one_line {
+            return items
+                .split(", ")
+                .map(|item| {
+                    quoted_then(item, "").ok_or_else(|| {
+                        format!("`{name}` block holds an item that is not an entry: {item:?}")
+                    })
+                })
+                .collect();
+        }
+    }
     let mut lines = source.lines();
     // `any` stops at the declaration, so `lines` resumes on the line after it.
     if !lines.by_ref().any(|l| l == declaration) {
@@ -470,14 +495,7 @@ fn rust_extraction_reads_the_reserved_role_names() -> Result<(), String> {
     )?;
     assert_eq!(
         names,
-        [
-            "admin",
-            "moderator",
-            "member",
-            "observer",
-            "author",
-            "subscriber"
-        ]
+        ["admin", "moderator", "member", "observer", "author"]
     );
     let cases = [
         (r#"const R: &[&str] = &["a", B];"#, "R", "string literal"),
@@ -538,7 +556,14 @@ fn sdk_extraction_reads_each_shape() -> Result<(), String> {
     let swift = "public enum X: String, Sendable {\n    /// doc\n    case a = \"A\"\n    case bC = \"BC\"\n}\n";
     let kt = "enum class X(val rawValue: String) {\n    A(\"A\"),\n    B_C(\"BC\"),\n    ;\n";
     let ts = "export const X = [\n  \"A\",\n  \"BC\",\n] as const;\n";
-    for (source, shape) in [(py, &PYTHON), (swift, &SWIFT), (kt, &KOTLIN), (ts, &TS)] {
+    let ts_one_line = "export const X = [\"A\", \"BC\"] as const;\n";
+    for (source, shape) in [
+        (py, &PYTHON),
+        (swift, &SWIFT),
+        (kt, &KOTLIN),
+        (ts, &TS),
+        (ts_one_line, &TS),
+    ] {
         assert_eq!(sdk_names(source, shape, "X")?, ["A", "BC"], "{source}");
     }
     let role = "public enum X: Sendable, Hashable {\n    /// doc\n    case admin\n    case author\n    case custom(name: String)\n}\n";
@@ -555,12 +580,14 @@ fn sdk_extraction_rejects_a_line_it_cannot_classify() -> Result<(), String> {
     let kt = "enum class X(val rawValue: String) {\n    A(\"A\"), B(\"B\"),\n    ;\n";
     let ts = "export const X = [\n  \"A\", \"B\",\n] as const;\n";
     let unterminated = "export const X = [\n  \"A\",\n";
+    let ts_one_line = "export const X = [\"A\", B] as const;\n";
     let role = "public enum X: Sendable, Hashable {\n    case admin, author\n}\n";
     let cases = [
         (py, &PYTHON, "X", "not an entry"),
         (swift, &SWIFT, "X", "not an entry"),
         (kt, &KOTLIN, "X", "not an entry"),
         (ts, &TS, "X", "not an entry"),
+        (ts_one_line, &TS, "X", "not an entry"),
         (role, &SWIFT_ROLE, "X", "not an entry"),
         (unterminated, &TS, "X", "never reaches"),
         (ts, &TS, "Y", "no line equals"),

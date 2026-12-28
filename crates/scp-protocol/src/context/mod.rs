@@ -163,9 +163,8 @@ pub use reattestation::{
 pub use refusal_reason::{RefusalReason, UnknownRefusalReason};
 pub use roles::{
     CapabilityCeiling, ContextRoleState, RoleAssignment, RoleError, UcanAttestation, UcanToken,
-    assign_role, builtin_admin, builtin_author, builtin_broadcast_roles, builtin_member,
-    builtin_moderator, builtin_observer, builtin_roles, builtin_subscriber, check_ceiling,
-    validate_role_definition,
+    assign_role, builtin_admin, builtin_author, builtin_member, builtin_moderator,
+    builtin_observer, builtin_roles, check_ceiling, validate_role_definition,
 };
 pub use running_extension::{
     CommitAuthor, ContextLeafCommit, ContextLeafCommitKind, ContextLeafKey, ContextLeafReplacement,

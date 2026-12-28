@@ -334,7 +334,7 @@ func checkChildProposalResponse(_ raw: String) throws -> ChildProposalResponse {
 
 /// Role assigned to a member within a context (spec section 5.5).
 ///
-/// The six cases before ``custom(name:)`` carry the six names
+/// The five cases before ``custom(name:)`` carry the five names
 /// `RESERVED_ROLE_NAMES` in `crates/scp-protocol/src/context/roles.rs`
 /// reserves, each case named exactly as the bridge reports it. No custom role
 /// may take any of those names, so a member holding one holds the
@@ -350,8 +350,6 @@ public enum MemberRole: Sendable, Hashable {
     case observer
     /// Broadcast author: writes messages and holds the outlet capabilities.
     case author
-    /// Broadcast subscriber: the role a broadcast subscribe assigns; reads only.
-    case subscriber
     /// A role a context's governance defined, carrying the name governance gave it.
     case custom(name: String)
 }
@@ -373,7 +371,6 @@ extension MemberRole {
         case "member": return .member
         case "observer": return .observer
         case "author": return .author
-        case "subscriber": return .subscriber
         default:
             guard isCustomRoleName(raw) else {
                 throw ScpError.Context(

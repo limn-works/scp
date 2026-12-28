@@ -24,20 +24,9 @@ name: Crate snapshot
 #
 # This is a separate workflow and not part of cache-warm.yml because a cache-warm.yml job
 # compiles nothing when its entry exists, and saves its entry only when the job ends.
-#
-# On a pull request only job `pull-request` runs. ci.yml builds the macOS bridge libraries for
-# a Rust change in the merge queue alone, so no pull request run left the queue anything to
-# start from. This job compiles them beforehand, and nothing waits for it.
 
 on:
   merge_group:
-  pull_request:
-    paths:
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/crate-snapshot.yml"
-      - "scripts/ci-crate-snapshot.py"
 
 permissions:
   contents: read
@@ -59,9 +48,36 @@ env:
   PYO3_PYTHON: python3.12
 
 jobs:
+  changes:
+    name: Does this commit change anything a crate compiles
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      compiles: ${{ steps.files.outputs.compiles }}
+    steps:
+      # A commit that touches prose alone leaves every archive as good as it was, and the
+      # jobs below take a macOS runner each. Prose is what `is_prose` in
+      # scripts/ci-prose-tests.py says it is, because that script's archive is named by a
+      # digest of every other file. An unreadable or cut-off list compiles.
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMPARED: ${{ github.event.merge_group.base_sha }}...${{ github.event.merge_group.head_sha }}
+        run: |
+          compiles=true
+          if files="$(gh api "repos/$GITHUB_REPOSITORY/compare/$COMPARED" --jq '.files[] | .filename, (.previous_filename // empty)')" &&
+            [ -n "$files" ] && [ "$(wc -l <<< "$files")" -lt 300 ] &&
+            ! grep -q '^\.docs/migration/' <<< "$files" &&
+            ! grep -qvE '^(\.docs|\.claude)/|^docs/guides/.*\.md$|^[^/]*\.md$' <<< "$files"; then
+            compiles=false
+          fi
+          echo "compiles=$compiles" >> "$GITHUB_OUTPUT"
+
   snapshot:
     name: Snapshot ${{ matrix.name }}
-    if: github.event_name == 'merge_group'
+    needs: changes
+    if: needs.changes.outputs.compiles == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     # GitHub runs 50 macOS jobs at once for the organization, and up to five queue entries
@@ -146,6 +162,41 @@ jobs:
           - { name: napi-addon, group: workspace-ci-bridge, os: ubuntu-latest }
           - { name: uniffi-cdylib-android, group: android-x86_64-testing, os: ubuntu-latest }
     steps:
+      - &bounded-git
+        name: Bound the checkout's git fetch
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          # Git's own low-speed limit starts only once a connection is up, so a checkout
+          # whose connection never comes up waits about a minute. This stands in for git
+          # until that fetch ends: it stops a silent one, tries again, and lets a third
+          # attempt run unbounded. A shallow fetch takes under 13 s here, a full one 28 s.
+          BOUNDED_GIT: |
+            #!/bin/bash
+            read -r real < "$0.real"
+            case " $* " in
+              *" fetch "*"--no-recurse-submodules "*) ;;
+              *) exec "$real" "$@" ;;
+            esac
+            limit=45
+            case " $* " in *" --depth="*) limit=15 ;; esac
+            # Every later git call in this job goes straight to the real one.
+            ln -sf "$real" "$0"
+            for _ in 1 2; do
+              timeout -k 5 "$limit" "$real" "$@"
+              status=$?
+              case $status in 124 | 137) ;; *) exit "$status" ;; esac
+              echo "::warning::git fetch did not finish in $limit s, so it was stopped and started again"
+            done
+            exec "$real" "$@"
+        run: |
+          [ "$RUNNER_OS" = Linux ] || exit 0
+          mkdir -p "$RUNNER_TEMP/bounded-git"
+          command -v git > "$RUNNER_TEMP/bounded-git/git.real"
+          # The copy is there for its executable mode; the script replaces its content.
+          cp "$(command -v git)" "$RUNNER_TEMP/bounded-git/git"
+          printf '%s' "$BOUNDED_GIT" > "$RUNNER_TEMP/bounded-git/git"
+          echo "$RUNNER_TEMP/bounded-git" >> "$GITHUB_PATH"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
         with:
@@ -248,7 +299,8 @@ jobs:
   # the 8 to 10 s rustup takes. clippy is in it so that one archive serves all of them.
   toolchain:
     name: Snapshot the toolchain (${{ matrix.os }}, ${{ matrix.toolchain-file }})
-    if: github.event_name == 'merge_group'
+    needs: changes
+    if: needs.changes.outputs.compiles == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -259,6 +311,7 @@ jobs:
           - { os: macos-latest, toolchain-file: rust-toolchain.toml }
           - { os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
     steps:
+      - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
         with:
@@ -287,7 +340,8 @@ jobs:
   # Apart from `snapshot` because its cache key holds RUSTFLAGS, which only a job's `env:` may set.
   python-wheel-build:
     name: Snapshot ${{ matrix.name }}
-    if: github.event_name == 'merge_group'
+    needs: changes
+    if: needs.changes.outputs.compiles == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -297,6 +351,7 @@ jobs:
     env:
       RUSTFLAGS: "-D warnings"
     steps:
+      - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/pinned-tool
         with:
@@ -331,7 +386,8 @@ jobs:
 
   standalone-crates:
     name: Snapshot ${{ matrix.name }}
-    if: github.event_name == 'merge_group'
+    needs: changes
+    if: needs.changes.outputs.compiles == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -345,6 +401,7 @@ jobs:
           - { name: standalone-crates-test-3-of-4 }
           - { name: standalone-crates-test-4-of-4 }
     steps:
+      - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
         with:
@@ -369,7 +426,8 @@ jobs:
 
   native-c-windows:
     name: Snapshot native-c-windows
-    if: github.event_name == 'merge_group'
+    needs: changes
+    if: needs.changes.outputs.compiles == 'true'
     runs-on: windows-latest
     timeout-minutes: 20
     # Takes over ten minutes, so a newer queue commit waits for the one that is running.
@@ -407,7 +465,8 @@ jobs:
 
   native-c-universal2:
     name: Snapshot native-c-universal2
-    if: github.event_name == 'merge_group'
+    needs: changes
+    if: needs.changes.outputs.compiles == 'true'
     runs-on: macos-latest
     timeout-minutes: 20
     # Takes over ten minutes, so a newer queue commit waits for the one that is running.
@@ -438,63 +497,4 @@ jobs:
           path: ${{ runner.temp }}/snapshot.tar.zst
           compression-level: 0
           retention-days: 14
-          if-no-files-found: error
-
-  pull-request:
-    name: Compile ${{ matrix.name }} ahead of the merge queue
-    # A fork's archive is never restored; scripts/ci-crate-snapshot.py says where that is checked.
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.draft == false &&
-      github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: macos-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
-    concurrency:
-      group: crate-snapshot-${{ matrix.name }}-${{ github.ref }}
-      cancel-in-progress: true
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: xcframework, group: apple-uniffi-ci-bridge }
-          - { name: pyo3-module-macos, group: apple-parity-ci-bridge }
-    env:
-      GH_TOKEN: ${{ github.token }}
-      SNAPSHOT_NAME: ${{ matrix.name }}
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      - name: Restore what main or this pull request's last run compiled
-        run: python3 scripts/ci-crate-snapshot.py restore --background --name "$SNAPSHOT_NAME" --artifacts "$(python3 scripts/ci-crate-snapshot.py locate)"
-      - name: Create virtualenv and install maturin
-        if: matrix.name == 'pyo3-module-macos'
-        run: |
-          python -m venv .venv
-          source .venv/bin/activate
-          pip install --require-hashes -r .github/requirements/maturin.txt
-      - uses: ./.github/actions/rust-toolchain
-      - uses: ./.github/actions/crate-snapshot-finish
-      - uses: ./.github/actions/rust-cache
-        with:
-          shared-key: ${{ matrix.group }}
-          save-if: false
-      - uses: ./.github/actions/cargo-fetch
-      - run: python3 -m pip install --quiet --require-hashes -r .github/requirements/pyyaml.txt
-      - name: Compile the leg's crates and archive ours
-        if: env.CRATE_SNAPSHOT_CURRENT != 'true'
-        run: python3 scripts/ci-crate-snapshot.py save --ours-only --name "$SNAPSHOT_NAME" --archive "$RUNNER_TEMP/snapshot.tar.zst"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: env.CRATE_SNAPSHOT_CURRENT != 'true'
-        with:
-          name: crate-snapshot-${{ matrix.name }}
-          path: ${{ runner.temp }}/snapshot.tar.zst
-          compression-level: 0
-          retention-days: 3
           if-no-files-found: error

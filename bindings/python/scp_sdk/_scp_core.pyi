@@ -811,17 +811,6 @@ class SCP:
         proof_tokens: Any = ...,
         spending_ucan: Any = ...,
     ) -> Any: ...
-    def outlet_invoke_cross_context(
-        self,
-        source_context_id: Any,
-        target_context_id: Any,
-        outlet_id: Any,
-        input: Any,
-        invoker_did: Any,
-        ucan_token: Any,
-        chain_depth: Any,
-        proof_tokens: Any = ...,
-    ) -> Any: ...
     def outlet_invoke_cross_context_saga(
         self,
         caller_context_id: Any,

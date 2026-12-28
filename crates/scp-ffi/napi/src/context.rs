@@ -10138,7 +10138,7 @@ mod tests {
         assert_eq!(stored, 1, "a refused TTL must store no session");
     }
 
-    /// Outlet invocation, cross-context invocation, session invocation,
+    /// Outlet invocation, session invocation,
     /// exposure and acceptance pass with the ceiling, roles and creator the
     /// supervisor holds. Both handles name
     /// `crate::runtime::KEYLESS_HANDLE_CREATOR`, so a call that took the
@@ -10181,7 +10181,7 @@ mod tests {
             .await
             .expect("grant OutletCallAll to the member holder");
         let mut tokens = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..2 {
             tokens.push(
                 crate::ucan::ucan_mint_on(
                     &bi,
@@ -10219,26 +10219,13 @@ mod tests {
         )
         .await
         .expect("invocation authorizes against the supervisor ceiling and creator");
-        crate::outlets::outlet_invoke_cross_context_on(
-            &bi,
-            &source,
-            target.context_id(),
-            outlet_id.clone(),
-            input.to_owned(),
-            holder_did.clone(),
-            tokens[1].clone(),
-            1,
-            None,
-        )
-        .await
-        .expect("cross-context invocation authorizes against the target's supervisor state");
         crate::outlets::outlet_session_invoke_on(
             &bi,
             &target,
             session_id,
             input.to_owned(),
             holder_did.clone(),
-            tokens[2].clone(),
+            tokens[1].clone(),
             None,
         )
         .await
@@ -10407,40 +10394,6 @@ mod tests {
                     None,
                     None,
                     None,
-                    None,
-                )
-                .await
-                .map(drop),
-            ),
-            (
-                "cross_context source",
-                codes::OUTLET_6010,
-                crate::outlets::outlet_invoke_cross_context_on(
-                    &bi,
-                    &closing,
-                    active.context_id(),
-                    outlet_id.clone(),
-                    input.to_owned(),
-                    owner_did.clone(),
-                    token.clone(),
-                    1,
-                    None,
-                )
-                .await
-                .map(drop),
-            ),
-            (
-                "cross_context target",
-                codes::OUTLET_6011,
-                crate::outlets::outlet_invoke_cross_context_on(
-                    &bi,
-                    &active,
-                    closing.context_id(),
-                    outlet_id.clone(),
-                    input.to_owned(),
-                    owner_did.clone(),
-                    token.clone(),
-                    1,
                     None,
                 )
                 .await

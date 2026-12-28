@@ -87,6 +87,25 @@ impl MemberBudgetTracker {
     /// approved budget. Returns [`BudgetError::BudgetExceeded`] if the
     /// spend would exceed the remaining budget.
     pub fn record_spend(&mut self, did: &DID, amount: Amount) -> Result<(), BudgetError> {
+        let new_spent = self.can_spend(did, amount)?;
+        self.spent.insert(did.clone(), new_spent);
+        Ok(())
+    }
+
+    /// Checks, without recording anything, whether `did` may spend `amount`.
+    ///
+    /// The one budget check: [`Self::record_spend`] calls it before it
+    /// records, and the invocation guard
+    /// (`context::outlets::guard::evaluate_all_layers`) calls it to evaluate
+    /// the member-budget layer. Returns the member's cumulative spend after
+    /// the spend.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BudgetError::NoBudget`] if the member has no governance-
+    /// approved budget, and [`BudgetError::BudgetExceeded`] if the spend
+    /// would exceed the remaining budget.
+    pub fn can_spend(&self, did: &DID, amount: Amount) -> Result<Amount, BudgetError> {
         let limit = self
             .limits
             .get(did)
@@ -103,9 +122,7 @@ impl MemberBudgetTracker {
             });
         }
 
-        let new_spent = current_spent.saturating_add(amount);
-        self.spent.insert(did.clone(), new_spent);
-        Ok(())
+        Ok(current_spent.saturating_add(amount))
     }
 
     /// Returns the remaining budget for a member.
