@@ -2534,7 +2534,9 @@ pub(crate) const fn affected_resources(event: &ContextEvent) -> AffectedResource
         ContextEvent::MessageSent { .. }
         | ContextEvent::MessageReceived { .. }
         | ContextEvent::ContentKeysRotated { .. }
-        | ContextEvent::VoteWithdrawn { .. }
+        | ContextEvent::GovernanceProposalCreated { .. }
+        | ContextEvent::GovernanceVoteCast { .. }
+        | ContextEvent::GovernanceVoteWithdrawn { .. }
         | ContextEvent::ProposalTimedOut { .. }
         | ContextEvent::DeadlockDetected { .. }
         | ContextEvent::AppBound { .. }

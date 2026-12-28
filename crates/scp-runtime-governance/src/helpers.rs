@@ -6563,7 +6563,7 @@ pub fn translate_timeout_events(
             GovernanceEvent::VoteWithdrawn {
                 proposal_id,
                 voter_did,
-            } => ContextEvent::VoteWithdrawn {
+            } => ContextEvent::GovernanceVoteWithdrawn {
                 proposal_id: *proposal_id,
                 voter_did: voter_did.clone(),
             },

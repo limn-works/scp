@@ -17,7 +17,7 @@
 use scp_protocol::context::builder::ContextCreationError;
 use scp_protocol::context::nesting::OnSeverPolicy;
 use scp_protocol::context::roles::{
-    CapabilityCeiling, CeilingEntryError, ContextRoleState, RoleError,
+    CapabilityCeiling, CeilingEntryError, ContextRoleState, RoleError, RoleStateError,
 };
 use scp_protocol::context::templates::{
     TemplateError, validate_against_template, validate_context_params,
@@ -63,9 +63,14 @@ pub enum ParamsRejection {
     /// The running SDK does not satisfy `min_protocol_version`.
     #[error("min_protocol_version unsatisfied: {0}")]
     Version(#[source] ContextError),
-    /// `governance` describes a model no quorum can satisfy.
+    /// `governance` breaks the signer rules creation, import and restore
+    /// share ([`ContextRoleState::check_genesis_signers`]): a repeated or
+    /// unsorted signer, no signer or more than
+    /// [`MAX_SIGNERS`](scp_protocol::context::roles::MAX_SIGNERS), or a
+    /// threshold outside `1..=` the signer count (`05-contexts.md` §5.13.3,
+    /// §5.9 invariant 4).
     #[error("governance invalid: {0}")]
-    GovernanceModel(String),
+    GovernanceModel(#[source] RoleStateError),
     /// `governance` is `Threshold` but `ceiling` lacks `governance:vote`, so no
     /// signer could vote (ADR-031 §6 amendment).
     #[error("governance invalid: a Threshold model needs governance:vote in the ceiling")]
@@ -138,8 +143,8 @@ pub fn validate_params(
     params
         .check_version_compatibility(scp_protocol::envelope::SCP_PROTOCOL_VERSION)
         .map_err(ParamsRejection::Version)?;
-    crate::context::state::validate_governance_model(&params.governance)
-        .map_err(|e| ParamsRejection::GovernanceModel(creation_reason(e)))?;
+    ContextRoleState::check_genesis_signers(&params.governance)
+        .map_err(ParamsRejection::GovernanceModel)?;
     ContextRoleState::check_signer_ceiling(
         ContextRoleState::model_names_signers(&params.governance),
         &ceiling,
@@ -205,16 +210,6 @@ fn check_parents(params: &ContextParams) -> Result<(), ParamsRejection> {
     Ok(())
 }
 
-/// The reason string a `CreationFailed` carries, without the variant's
-/// "context creation failed" prefix, so an import or Welcome refusal does not
-/// claim a creation failed.
-fn creation_reason(error: ContextCreationError) -> String {
-    match error {
-        ContextCreationError::CreationFailed(reason) => reason,
-        other => other.to_string(),
-    }
-}
-
 impl ParamsRejection {
     /// The governance proposal-time refusal for a migration's destination or
     /// a child context whose params fail [`validate_params`]: the typed
@@ -252,7 +247,7 @@ impl From<ParamsRejection> for ContextCreationError {
             ParamsRejection::Params(e) | ParamsRejection::Template(e) => {
                 Self::TemplateValidationFailed(e.to_string())
             }
-            ParamsRejection::GovernanceModel(reason) => Self::CreationFailed(reason),
+            ParamsRejection::GovernanceModel(e) => Self::CreationFailed(e.to_string()),
             ParamsRejection::GenesisOutlets { count } => {
                 Self::StateTransition(ContextError::GenesisOutletsUnsupported { count })
             }
@@ -624,6 +619,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Creation counts the one bound of `05-contexts.md` §5.9 invariant 4 it
+    /// can reach, the `Threshold` signer cap (SCP-332 criterion 8): 64
+    /// signers pass, and 65 are refused with the typed signer-cap error.
+    #[test]
+    fn creation_accepts_64_signers_and_refuses_65() {
+        use scp_did::DID;
+        use scp_protocol::context::governance::GovernanceModelConfig;
+        use scp_protocol::context::roles::{MAX_SIGNERS, RoleStateError};
+        let with_signers = |count: usize| ContextParams {
+            ceiling: vec![Capability::MessagesRead, Capability::GovernanceVote],
+            governance: GovernanceModelConfig::Threshold {
+                signers: (0..count)
+                    .map(|i| DID::from(format!("did:dht:signer-{i:03}")))
+                    .collect(),
+                threshold: 1,
+                voting_window_secs: 86_400,
+            },
+            ..base()
+        };
+        assert_eq!(MAX_SIGNERS, 64);
+        assert!(validate_params(&with_signers(64), ParamsOrigin::Creation).is_ok());
+        let refused = validate_params(&with_signers(65), ParamsOrigin::Creation);
+        assert!(
+            matches!(
+                refused,
+                Err(ParamsRejection::GovernanceModel(
+                    RoleStateError::SignerCountOutOfRange { count: 65 }
+                ))
+            ),
+            "got {refused:?}"
+        );
     }
 
     /// A `Threshold` model whose ceiling lacks `governance:vote` is refused

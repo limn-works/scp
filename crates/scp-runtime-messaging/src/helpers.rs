@@ -250,9 +250,11 @@ pub enum ReceiveRoute {
 /// # Errors
 ///
 /// [`ContextError::GovernanceFailed`] for `GovernanceProposal` (0x06) and
-/// `GovernanceVote` (0x07): `05-contexts.md` §5.9.1 "Receive path" hands
-/// them to the governance engine, which no receive path reaches yet, so the
-/// receiver refuses them before verifying or delivering anything.
+/// `GovernanceVote` (0x07): `05-contexts.md` §5.9.1 sends these to the
+/// running context over the context link (§5.16.5, "Submission") and a
+/// member reads them in its verified chain, never on this member-to-member
+/// path (SCP-333), so the receiver refuses them before verifying or
+/// delivering anything.
 fn receive_route(message_type: MessageType) -> Result<ReceiveRoute, ContextError> {
     match message_type {
         MessageType::Content
@@ -261,7 +263,6 @@ fn receive_route(message_type: MessageType) -> Result<ReceiveRoute, ContextError
         | MessageType::ConsistencyCheckpoint
         | MessageType::Heartbeat => Ok(ReceiveRoute::Application),
         MessageType::Recovery => Ok(ReceiveRoute::Recovery),
-        // Stub — see SCP-332
         MessageType::GovernanceProposal | MessageType::GovernanceVote => {
             Err(ContextError::GovernanceFailed(format!(
                 "no governance intake receives message type {:#04x}",

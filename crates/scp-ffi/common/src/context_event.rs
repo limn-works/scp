@@ -241,7 +241,9 @@ pub fn context_event_wire_string(event: &ContextEvent) -> String {
             reason: text, state_transitioned: num, mls_destroyed: num,
             sender_key_destroyed: num, event_logged: num,
         }
-        VoteWithdrawn { proposal_id: hex, voter_did: text }
+        GovernanceProposalCreated { proposal_id: hex, proposer_did: text }
+        GovernanceVoteCast { proposal_id: hex, voter_did: text, vote: num }
+        GovernanceVoteWithdrawn { proposal_id: hex, voter_did: text }
         ProposalTimedOut { proposal_id: hex, resolution_summary: text, resulting_epoch: opt_num }
         DeadlockDetected { condition_summary: text, resulting_epoch: opt_num }
         AppBound { app_did: text, capabilities: list }

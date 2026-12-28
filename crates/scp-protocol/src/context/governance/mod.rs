@@ -48,7 +48,9 @@ pub mod child_params;
 pub use child_params::{ProposalInput, ProposalInputError};
 pub mod event_leaf;
 pub mod every_member;
+pub mod executability;
 pub mod in_group;
+pub mod intake;
 pub mod majority;
 pub mod mls_integration;
 pub mod multisig;
@@ -1227,9 +1229,11 @@ impl GovernanceAction {
     /// context's governance `model` is not one the action is valid under.
     /// `AddSigner`, `RemoveSigner`, `ModifyThreshold` and
     /// `ReconfigureGovernance` change the signer set or the threshold, which
-    /// only a `Threshold` model keeps; every other action is valid under every
-    /// model. The `match` has no wildcard arm, so a new variant does not
-    /// compile until it is given a row.
+    /// only a `Threshold` model keeps; `TransferAdmin` sets `admin_did`, which
+    /// only a `SingleAdmin` model keeps (ADR-031 §2, "`SingleAdmin` model
+    /// only"); every other action is valid under every model. The `match`
+    /// has no wildcard arm, so a new variant does not compile until it is
+    /// given a row.
     ///
     /// Under `Threshold` a `ModifyCeiling` must keep `governance:vote` in the
     /// ceiling, as context creation requires: a signer votes only while it
@@ -1242,6 +1246,14 @@ impl GovernanceAction {
     /// the model, or [`ContextError::CeilingExcludesSignerCapability`] for a
     /// `Threshold` `ModifyCeiling` whose ceiling lacks `governance:vote`.
     pub fn check_model(&self, model: &GovernanceModelConfig) -> Result<(), ContextError> {
+        if matches!(self, Self::TransferAdmin { .. })
+            && !matches!(model, GovernanceModelConfig::SingleAdmin { .. })
+        {
+            return Err(ContextError::GovernanceModelForbidsAction {
+                action: self.variant_name(),
+                model: model.model_name(),
+            });
+        }
         let threshold_only = match self {
             Self::AddSigner { .. }
             | Self::RemoveSigner { .. }
@@ -2338,6 +2350,56 @@ impl GovernanceContext {
 }
 
 // ---------------------------------------------------------------------------
+// GovernanceLimit
+// ---------------------------------------------------------------------------
+
+/// The limits of `05-contexts.md` §5.9 invariant 4 and
+/// `07-trust-validation-and-capabilities.md` §7.3.1.1 "The approval cap",
+/// each of which [`GovernanceError::LimitExceeded`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GovernanceLimit {
+    /// At most 191 eligible voters under `Majority`, because
+    /// floor(191 / 2) + 1 = 96.
+    MajorityVoters,
+    /// At most 96 eligible voters under `Unanimity`.
+    UnanimityVoters,
+    /// At most 96 members in a context with a TTL, under every model,
+    /// because `ExtendTtl` and `PromoteContext` need every member.
+    TtlMembers,
+    /// At most `MAX_GOVERNANCE_APPROVALS` (96) approvals for one action.
+    MaxGovernanceApprovals,
+}
+
+impl GovernanceLimit {
+    /// The limit's value.
+    #[must_use]
+    pub const fn value(self) -> usize {
+        match self {
+            Self::MajorityVoters => 191,
+            Self::UnanimityVoters | Self::TtlMembers => 96,
+            Self::MaxGovernanceApprovals => wire::MAX_GOVERNANCE_APPROVALS,
+        }
+    }
+
+    /// The limit's name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::MajorityVoters => "Majority eligible voters",
+            Self::UnanimityVoters => "Unanimity eligible voters",
+            Self::TtlMembers => "members of a context with a TTL",
+            Self::MaxGovernanceApprovals => "MAX_GOVERNANCE_APPROVALS",
+        }
+    }
+}
+
+impl std::fmt::Display for GovernanceLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.name(), self.value())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // GovernanceError
 // ---------------------------------------------------------------------------
 
@@ -2448,6 +2510,18 @@ pub enum GovernanceError {
     UnknownVoter {
         /// The unresolvable DID.
         did: String,
+    },
+
+    /// An action would break a limit of `05-contexts.md` §5.9 invariant 4 or
+    /// `07-trust-validation-and-capabilities.md` §7.3.1.1 "The approval cap":
+    /// it would raise the eligible voters past the context's voter limit, add
+    /// a 97th member to a context with a TTL, or need more than
+    /// `MAX_GOVERNANCE_APPROVALS` approvals. The message names the limit and
+    /// its value (§5.9, "The error message MUST include the limit value").
+    #[error("governance limit exceeded: {limit}")]
+    LimitExceeded {
+        /// The limit the action would break.
+        limit: GovernanceLimit,
     },
 
     /// A proposal's action does not hash to its own identifier: the
