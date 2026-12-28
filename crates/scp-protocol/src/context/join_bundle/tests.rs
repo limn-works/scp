@@ -82,9 +82,9 @@ fn confirmation(n: u8) -> FoundingConfirmation {
     }
 }
 
-/// Vector 124's leaf, 303 bytes, as Vector 147 prints it.
+/// Vector 124's leaf, 271 bytes, as Vector 147 prints it.
 fn vector_124_leaf() -> TestResult<Vec<u8>> {
-    spec_bytes("leaf (303 bytes):")
+    spec_bytes("leaf (271 bytes):")
 }
 
 /// Vector 124's leaf at `leaf_index` in a six-leaf tree, with a three-hash

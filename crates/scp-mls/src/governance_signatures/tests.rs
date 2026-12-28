@@ -473,7 +473,9 @@ fn fixture_expand(name: &str, length: usize) -> TestResult<Vec<u8>> {
 #[test]
 fn vector_164_signatures_field() -> TestResult {
     let vote = ApprovalRecord {
-        voter_did: Identifier::from_str("scp:bbxkpyevxkco6odwvddqglufug2a3qj3lacn4olgxtpshuk4a6a")?,
+        voter_did: Identifier::from_str(
+            "scp:bbxkpyevxkco6odwvddqgluf3ug2a3qj3lacn4olgxtpshuk4a6a",
+        )?,
         leaf_key_hash: hex::decode(
             "58fb00a1fd829a41cfe58ec7cb0c622a1eb6d7a20e3821f00854713d7a6e6baa",
         )?

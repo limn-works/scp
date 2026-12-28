@@ -1018,9 +1018,10 @@ fn child_params_limit_is_67164_bytes() -> TestResult {
 
 /// `05-contexts.md` §5.9.1 c4: 16 operators with 64-byte roles and a
 /// 65,536-byte `c_child` make `child_params` of 67,105 bytes, and the record
-/// with `u64::MAX` integers fits 67,453 bytes and decodes to itself.
+/// with `u64::MAX` integers and a 4,730-byte signature fits
+/// 4,847 + 104 + 5 + 67,105 = 72,061 bytes and decodes to itself.
 #[test]
-fn child_record_16_operators_max_c_within_67453() -> TestResult {
+fn child_record_16_operators_max_c_within_72061() -> TestResult {
     let mut ids: Vec<Identifier> = (0..15)
         .map(|i| fixture_identifier(&format!("child operator {i}")))
         .chain([child_admin()])
@@ -1068,11 +1069,11 @@ fn child_record_16_operators_max_c_within_67453() -> TestResult {
     let mut record = fx()?.proposal(child_action_for(&child_params)?, u64::MAX, u64::MAX);
     record.child_params = Some(child_params);
     let bytes = record.encode()?;
-    // §5.9.1's 180 bytes allow a bin16 header for the action; the 104-byte
+    // §5.9.1's 4,847 bytes allow a bin16 header for the action; the 104-byte
     // action takes a bin8 header, one byte less. Then the action, item 7's
     // bin32 header and its 67,105 bytes.
-    assert_eq!(bytes.len(), 180 - 1 + 104 + 5 + 67_105);
-    assert!(bytes.len() <= 67_453, "{} bytes", bytes.len());
+    assert_eq!(bytes.len(), 4_847 - 1 + 104 + 5 + 67_105);
+    assert!(bytes.len() <= 72_061, "{} bytes", bytes.len());
     assert_eq!(bytes, mp(&Value::Array(proposal_items(&record)))?);
     assert_eq!(ProposalRecord::decode(&bytes)?, record);
     Ok(())

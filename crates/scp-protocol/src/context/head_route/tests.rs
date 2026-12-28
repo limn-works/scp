@@ -1667,7 +1667,7 @@ fn mls_opaque(data: &[u8]) -> TestResult<Vec<u8>> {
 fn vector_112_item(leaf_key: &[u8; 32]) -> TestResult<Vec<u8>> {
     use aes_gcm::aead::{Aead, Payload};
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-    let body = spec_bytes("block body (265 bytes):")?;
+    let body = spec_bytes("block body (231 bytes):")?;
     let aad = spec_bytes("block additional data:")?;
     let group_id = spec_bytes("group_id:")?;
     let mut plaintext = u32::try_from(body.len())?.to_be_bytes().to_vec();
