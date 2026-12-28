@@ -2961,6 +2961,104 @@ impl From<OutletKind> for scp_core::context::outlets::OutletKind {
     }
 }
 
+/// A sliding-window rate cap (`07-trust-validation-and-capabilities.md`
+/// §7.3.8 `RateWindow`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct RateWindow {
+    /// Maximum calls within the window.
+    pub max: u32,
+    /// Sliding window length in seconds, in `[1, 86400]`.
+    pub window_secs: u32,
+}
+
+/// The invocation caveats a UCAN mint or delegation signs into the token's
+/// `nb` (`07-trust-validation-and-capabilities.md` §7.3.8, "Caller-supplied
+/// caveats at mint").
+///
+/// Every field defaults to absent. An absent field is absent from a root's
+/// `nb` and inherits the parent's value in a delegation. Swift exposes it as
+/// a struct and Kotlin as a data class, each with every field optional. The
+/// bridge converts it through `scp_ffi_common::caveats::invocation_caveats`,
+/// so the masks, the schema text and the target DIDs refuse exactly as on the
+/// other bridges.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct InvocationCaveats {
+    /// Per-invocation economic ceiling, in the smallest currency unit.
+    #[uniffi(default = None)]
+    pub amount_max_per_call: Option<u64>,
+    /// Cumulative ceiling across invocations, in the smallest currency unit.
+    #[uniffi(default = None)]
+    pub amount_max_cumulative: Option<u64>,
+    /// Unix seconds before which the token is not valid.
+    #[uniffi(default = None)]
+    pub valid_from: Option<u64>,
+    /// Unix seconds after which the token is not valid.
+    #[uniffi(default = None)]
+    pub valid_until: Option<u64>,
+    /// 24-bit UTC-hour mask; a bit at 24 or above refuses with `SCP-OUTLET-6114`.
+    #[uniffi(default = None)]
+    pub hours_of_day: Option<u32>,
+    /// 7-bit weekday mask, bit 0 Sunday; a bit at 7 or above refuses with
+    /// `SCP-OUTLET-6114`.
+    #[uniffi(default = None)]
+    pub days_of_week: Option<u8>,
+    /// Absolute invocation cap.
+    #[uniffi(default = None)]
+    pub max_calls: Option<u64>,
+    /// Sliding-window rate cap.
+    #[uniffi(default = None)]
+    pub rate_window: Option<RateWindow>,
+    /// The JSON text of a JSON Schema narrowing the parent's `input_schema`.
+    #[uniffi(default = None)]
+    pub input_schema: Option<String>,
+    /// Payment adapter identifiers the invocation may use.
+    #[uniffi(default = None)]
+    pub allowed_adapters: Option<Vec<String>>,
+    /// Peer DIDs a cross-context invocation may target.
+    #[uniffi(default = None)]
+    pub allowed_target_dids: Option<Vec<String>>,
+    /// The Query/Action amplification pin.
+    #[uniffi(default = None)]
+    pub origin_kind: Option<OutletKind>,
+}
+
+impl InvocationCaveats {
+    /// Converts this record into the core caveat set, carrying every field
+    /// across unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`ScpError::Permission`] with `SCP-OUTLET-6114` for a mask with a bit
+    /// outside its width, and [`ScpError::Validation`] for schema text that is
+    /// not JSON or a target that is not a DID.
+    fn into_core(self) -> Result<scp_core::trust::caveats::InvocationCaveats, ScpError> {
+        use scp_ffi_common::caveats::{CaveatsInput, CaveatsInputError, invocation_caveats};
+        invocation_caveats(CaveatsInput {
+            amount_max_per_call: self.amount_max_per_call,
+            amount_max_cumulative: self.amount_max_cumulative,
+            valid_from: self.valid_from,
+            valid_until: self.valid_until,
+            hours_of_day: self.hours_of_day,
+            days_of_week: self.days_of_week.map(u32::from),
+            max_calls: self.max_calls,
+            rate_window: self.rate_window.map(|w| (w.max, w.window_secs)),
+            input_schema: self.input_schema,
+            allowed_adapters: self.allowed_adapters,
+            allowed_target_dids: self.allowed_target_dids,
+            origin_kind: self.origin_kind.map(Into::into),
+        })
+        .map_err(|err| match err {
+            CaveatsInputError::MintLimit(mint) => {
+                ScpError::from(scp_core::crypto::ucan::UcanError::CaveatMintLimit(mint))
+            }
+            CaveatsInputError::Invalid { message, code } => ScpError::Validation {
+                msg: message,
+                code: code.to_owned(),
+            },
+        })
+    }
+}
+
 /// One area of context content an outlet's executor reads (spec 05 §5.4.1
 /// `ContextReadAreas`). An outlet definition lists the areas it reads; the
 /// bridge converts the list to the bit set.
@@ -7110,6 +7208,7 @@ async fn ucan_mint_impl(
     member_did: String,
     capabilities: Vec<String>,
     proofs: Option<Vec<String>>,
+    caveats: Option<scp_core::trust::caveats::InvocationCaveats>,
 ) -> Result<Arc<UcanToken>, ScpError> {
     runtime()
         .spawn(async move {
@@ -7169,6 +7268,7 @@ async fn ucan_mint_impl(
                 signing_key_id: None,
                 // The supervisor's ceiling stands as the context declared it.
                 ceiling,
+                caveats,
             };
 
             let token = scp_core::crypto::ucan::mint::mint_ucan(
@@ -7226,6 +7326,7 @@ async fn ucan_delegate_impl(
     delegatee_did: String,
     parent_token: String,
     capabilities: Vec<String>,
+    caveats: Option<scp_core::trust::caveats::InvocationCaveats>,
 ) -> Result<Arc<UcanToken>, ScpError> {
     // Read a delegator's own custody and active signing key out of this
     // instance's registry, which every `identity_create*` path populates. A
@@ -7313,6 +7414,7 @@ async fn ucan_delegate_impl(
                 key_scope: None,
                 signing_key_id: None,
                 ceiling,
+                caveats,
             };
 
             let token = delegate_ucan(&params, &*delegator_custody, &scp_clock::SystemClock)
@@ -16817,12 +16919,18 @@ impl Scp {
     ///
     /// Routes through `&*self.inner`. Rejects any `ContextHandle` whose
     /// `instance_id` does not match this `SCP`'s.
+    ///
+    /// `caveats` is the invocation caveat set the root token signs into its
+    /// `nb` (`07-trust-validation-and-capabilities.md` §7.3.8,
+    /// "Caller-supplied caveats at mint"); a mint-limit violation refuses
+    /// with `SCP-OUTLET-6114`.
     pub async fn ucan_mint(
         &self,
         handle: Arc<ContextHandle>,
         member_did: String,
         capabilities: Vec<String>,
         proofs: Option<Vec<String>>,
+        caveats: Option<InvocationCaveats>,
     ) -> Result<Arc<UcanToken>, ScpError> {
         self.inner
             .core
@@ -16837,12 +16945,14 @@ impl Scp {
                 })?;
             }
         }
+        let caveats = caveats.map(InvocationCaveats::into_core).transpose()?;
         ucan_mint_impl(
             Arc::clone(&self.inner),
             handle,
             member_did,
             capabilities,
             proofs,
+            caveats,
         )
         .await
     }
@@ -16937,6 +17047,11 @@ impl Scp {
     /// Signs each delegation with `delegator_did`'s own key, read from this
     /// instance's identity custody registry. A `delegator_did` that this
     /// instance has not registered returns `SCP-IDENT-1001`.
+    ///
+    /// `caveats` is the child's invocation caveats overlay
+    /// (`07-trust-validation-and-capabilities.md` §7.3.8, "Caller-supplied
+    /// caveats at mint" rule 2): each field it carries replaces the parent's
+    /// value and must narrow it, each field it omits inherits the parent's.
     pub async fn ucan_delegate(
         &self,
         handle: Arc<ContextHandle>,
@@ -16944,6 +17059,7 @@ impl Scp {
         delegatee_did: String,
         parent_token: String,
         capabilities: Vec<String>,
+        caveats: Option<InvocationCaveats>,
     ) -> Result<Arc<UcanToken>, ScpError> {
         self.inner
             .core
@@ -16955,6 +17071,7 @@ impl Scp {
         for cap in &capabilities {
             validate_capability_uri(cap)?;
         }
+        let caveats = caveats.map(InvocationCaveats::into_core).transpose()?;
         ucan_delegate_impl(
             &self.inner,
             handle,
@@ -16962,6 +17079,7 @@ impl Scp {
             delegatee_did,
             parent_token,
             capabilities,
+            caveats,
         )
         .await
     }
@@ -23072,6 +23190,7 @@ mod tests {
                 holder.clone(),
                 vec!["outlet_call:*".to_owned()],
                 None,
+                None,
             ))
             .expect("outlet mint");
         NbFixture {
@@ -23145,6 +23264,7 @@ mod tests {
                 delegatee.clone(),
                 live.clone(),
                 vec![f.cap.clone()],
+                None,
             ))
             .expect("delegate")
             .encoded
@@ -23185,6 +23305,7 @@ mod tests {
                 f.holder.clone(),
                 vec!["messages:write".to_owned()],
                 None,
+                None,
             ))
             .expect("messages mint");
         let plain_cap = plain.data.capabilities[0].clone();
@@ -23196,6 +23317,216 @@ mod tests {
             None,
         ))
         .expect("a messages:write token must validate");
+    }
+
+    /// A caveats record with every field absent.
+    #[cfg(feature = "testing")]
+    const fn no_caveats() -> InvocationCaveats {
+        InvocationCaveats {
+            amount_max_per_call: None,
+            amount_max_cumulative: None,
+            valid_from: None,
+            valid_until: None,
+            hours_of_day: None,
+            days_of_week: None,
+            max_calls: None,
+            rate_window: None,
+            input_schema: None,
+            allowed_adapters: None,
+            allowed_target_dids: None,
+            origin_kind: None,
+        }
+    }
+
+    /// The `nb` the token's signed JWT payload carries.
+    #[cfg(feature = "testing")]
+    fn signed_nb(encoded: &str) -> Option<scp_core::trust::caveats::InvocationCaveats> {
+        scp_core::crypto::ucan::validate::parse_ucan(encoded)
+            .unwrap()
+            .payload
+            .nb
+    }
+
+    /// The debug text of a refusal, which names its code and message.
+    #[cfg(feature = "testing")]
+    fn refusal_text(err: &ScpError) -> String {
+        format!("{err:?}")
+    }
+
+    /// §7.3.8 "Caller-supplied caveats at mint": `ucan_mint` signs every field
+    /// of the `InvocationCaveats` record into the root's `nb` unchanged.
+    #[test]
+    #[cfg(feature = "testing")]
+    fn ucan_mint_signs_the_caveats_record_into_nb_unchanged() {
+        use scp_core::trust::caveats::{DaysOfWeekMask, HoursOfDayMask, RateWindow as CoreRate};
+        let rt = runtime();
+        let f = nb_fixture();
+        let first = InvocationCaveats {
+            amount_max_per_call: Some(100),
+            amount_max_cumulative: Some(u64::MAX),
+            valid_from: Some(1_000),
+            valid_until: Some(4_000_000_000),
+            hours_of_day: Some(0x00FF_FFFF),
+            days_of_week: Some(0x7F),
+            max_calls: Some(50),
+            rate_window: Some(RateWindow {
+                max: 10,
+                window_secs: 60,
+            }),
+            origin_kind: Some(OutletKind::Action),
+            ..no_caveats()
+        };
+        let second = InvocationCaveats {
+            input_schema: Some(r#"{"type":"object","maxLength":64}"#.to_owned()),
+            allowed_adapters: Some(vec!["x402".to_owned()]),
+            allowed_target_dids: Some(vec![f.holder.clone()]),
+            ..no_caveats()
+        };
+        let empty = scp_core::trust::caveats::InvocationCaveats::empty;
+        let expected = [
+            scp_core::trust::caveats::InvocationCaveats {
+                amount_max_per_call: Some(scp_core::economy::Amount::new(100)),
+                amount_max_cumulative: Some(scp_core::economy::Amount::new(u64::MAX)),
+                valid_from: Some(1_000),
+                valid_until: Some(4_000_000_000),
+                hours_of_day: HoursOfDayMask::from_bits(0x00FF_FFFF),
+                days_of_week: DaysOfWeekMask::from_bits(0x7F),
+                max_calls: Some(50),
+                rate_window: Some(CoreRate {
+                    max: 10,
+                    window_secs: 60,
+                }),
+                origin_kind: Some(scp_core::context::outlets::OutletKind::Action),
+                ..empty()
+            },
+            scp_core::trust::caveats::InvocationCaveats {
+                input_schema: Some(serde_json::json!({ "type": "object", "maxLength": 64 })),
+                allowed_adapters: Some(vec!["x402".to_owned()]),
+                allowed_target_dids: Some(vec![scp_did::DID::from(f.holder.as_str())]),
+                ..empty()
+            },
+        ];
+        for (caveats, expected) in [first, second].into_iter().zip(expected) {
+            let token = rt
+                .block_on(f.scp.ucan_mint(
+                    Arc::clone(&f.handle),
+                    f.holder.clone(),
+                    vec!["outlet_call:*".to_owned()],
+                    None,
+                    Some(caveats),
+                ))
+                .expect("caveated mint");
+            assert_eq!(signed_nb(&token.encoded), Some(expected));
+        }
+    }
+
+    /// §7.3.8 rule 2: `ucan_delegate` folds the overlay onto the parent's set
+    /// and refuses one that widens a parent bound.
+    #[test]
+    #[cfg(feature = "testing")]
+    fn ucan_delegate_narrows_the_parent_caveats_by_the_overlay() {
+        let rt = runtime();
+        let f = nb_fixture();
+        let parent = rt
+            .block_on(f.scp.ucan_mint(
+                Arc::clone(&f.handle),
+                f.holder.clone(),
+                vec!["outlet_call:*".to_owned()],
+                None,
+                Some(InvocationCaveats {
+                    max_calls: Some(10),
+                    ..no_caveats()
+                }),
+            ))
+            .expect("parent mint")
+            .encoded
+            .clone();
+        let delegate = |max_calls: u64| {
+            rt.block_on(f.scp.ucan_delegate(
+                Arc::clone(&f.handle),
+                f.holder.clone(),
+                "did:dht:z6MkUniffiCaveatDelegatee".to_owned(),
+                parent.clone(),
+                vec![f.cap.clone()],
+                Some(InvocationCaveats {
+                    max_calls: Some(max_calls),
+                    ..no_caveats()
+                }),
+            ))
+        };
+        let child = delegate(4).expect("narrowing delegation");
+        assert_eq!(
+            signed_nb(&child.encoded),
+            Some(scp_core::trust::caveats::InvocationCaveats {
+                max_calls: Some(4),
+                origin_kind: Some(scp_core::context::outlets::OutletKind::Action),
+                ..scp_core::trust::caveats::InvocationCaveats::empty()
+            })
+        );
+        let err = delegate(11).expect_err("max_calls 11 widens the parent's 10");
+        assert!(
+            refusal_text(&err).contains("caveat narrow violation"),
+            "{err:?}"
+        );
+    }
+
+    /// §7.3.8 rules 3 and 4: a mask bit outside its width and too many
+    /// populated fields refuse with `SCP-OUTLET-6114`, and caveats on a
+    /// non-outlet token with `SCP-PERM-3001`.
+    #[test]
+    #[cfg(feature = "testing")]
+    fn ucan_mint_refuses_caveats_it_cannot_sign_unchanged() {
+        let rt = runtime();
+        let f = nb_fixture();
+        let cases = [
+            (
+                "outlet_call:*",
+                InvocationCaveats {
+                    hours_of_day: Some(0x0100_0000),
+                    ..no_caveats()
+                },
+                "SCP-OUTLET-6114",
+            ),
+            (
+                "outlet_call:*",
+                InvocationCaveats {
+                    amount_max_per_call: Some(1),
+                    amount_max_cumulative: Some(1),
+                    valid_from: Some(1),
+                    valid_until: Some(4_000_000_000),
+                    hours_of_day: Some(1),
+                    days_of_week: Some(1),
+                    max_calls: Some(1),
+                    allowed_adapters: Some(vec!["x402".to_owned()]),
+                    allowed_target_dids: Some(vec![f.holder.clone()]),
+                    ..no_caveats()
+                },
+                "SCP-OUTLET-6114",
+            ),
+            (
+                "messages:write",
+                InvocationCaveats {
+                    max_calls: Some(1),
+                    ..no_caveats()
+                },
+                "SCP-PERM-3001",
+            ),
+        ];
+        for (cap, caveats, code) in cases {
+            let err = rt
+                .block_on(f.scp.ucan_mint(
+                    Arc::clone(&f.handle),
+                    f.holder.clone(),
+                    vec![cap.to_owned()],
+                    None,
+                    Some(caveats),
+                ))
+                .expect_err("these caveats must refuse");
+            assert!(
+                refusal_text(&err).contains(code),
+                "expected {code}: {err:?}"
+            );
+        }
     }
 
     /// The context's creator revokes a token it minted for a member in an
@@ -23221,6 +23552,7 @@ mod tests {
                 Arc::clone(&handle),
                 member.clone(),
                 vec!["messages:write".to_owned()],
+                None,
                 None,
             ))
             .expect("the creator's mint should succeed");
@@ -23314,6 +23646,7 @@ mod tests {
                 "did:dht:z6MkUniffiRevokeClosedMember".to_owned(),
                 vec!["messages:write".to_owned()],
                 None,
+                None,
             ))
             .expect("the creator's mint should succeed")
             .encoded
@@ -23360,6 +23693,7 @@ mod tests {
                 Arc::clone(&handle),
                 audience.clone(),
                 vec!["messages:write".to_owned()],
+                None,
                 None,
             ))
             .expect("the creator's mint should succeed");
@@ -23655,6 +23989,7 @@ mod tests {
                     Arc::clone(&handle),
                     member.clone(),
                     vec!["messages:read".to_owned()],
+                    None,
                     None,
                 ))
                 .expect("the creator may mint a token in its own context");
@@ -24868,6 +25203,7 @@ mod tests {
                 handle,
                 "did:dht:z6MkMember".to_owned(),
                 vec!["messages:read".to_owned()],
+                None,
                 None,
             ))
             .expect_err("a mint under a destroyed signing key must fail");
@@ -26883,6 +27219,7 @@ mod tests {
                 Arc::clone(&handle),
                 holder.clone(),
                 vec!["messages:write".to_owned()],
+                None,
                 None,
             ))
             .expect("ucan_mint");
@@ -30467,6 +30804,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
         let token =
             scp_core::crypto::ucan::mint::mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -30784,6 +31122,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
         // One token per call: the Invoke check spends each token's nonce.
         let mut providers = Vec::new();
@@ -30936,6 +31275,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
         let token =
             scp_core::crypto::ucan::mint::mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -34846,6 +35186,7 @@ mod tests {
             "did:dht:z6MkCallbackMember".to_owned(),
             vec!["messages:write".to_owned()],
             None,
+            None,
         )
         .await
         .expect("ucan_mint over callback custody must succeed");
@@ -34935,6 +35276,7 @@ mod tests {
             "did:dht:z6MkCallbackMember".to_owned(),
             vec!["messages:write".to_owned()],
             None,
+            None,
         )
         .await
         .expect("a mint for a context whose creator this instance hosts must succeed");
@@ -34977,6 +35319,7 @@ mod tests {
             handle,
             "did:dht:z6MkCallbackMember".to_owned(),
             vec!["messages:write".to_owned()],
+            None,
             None,
         )
         .await
@@ -35071,6 +35414,7 @@ mod tests {
             delegator_did.to_owned(),
             vec!["messages:write".to_owned()],
             None,
+            None,
         )
         .await
         .expect("parent ucan_mint over callback custody must succeed");
@@ -35082,6 +35426,7 @@ mod tests {
             "did:dht:z6MkCallbackDelegatee".to_owned(),
             parent.encoded.clone(),
             vec!["messages:write".to_owned()],
+            None,
         )
         .await
         .expect("ucan_delegate over callback custody must succeed");
@@ -35122,6 +35467,7 @@ mod tests {
             delegator_did.to_owned(),
             vec!["messages:write".to_owned()],
             None,
+            None,
         )
         .await
         .expect("parent ucan_mint over callback custody must succeed");
@@ -35133,6 +35479,7 @@ mod tests {
             "did:dht:z6MkDistinctDelegatee".to_owned(),
             parent.encoded.clone(),
             vec!["messages:write".to_owned()],
+            None,
         )
         .await
         .expect("ucan_delegate must succeed for a registered delegator");
@@ -35329,6 +35676,7 @@ mod tests {
             handle,
             "did:dht:z6MkMember".to_owned(),
             vec!["messages:write".to_owned()],
+            None,
             None,
         )
         .await;
@@ -35590,6 +35938,7 @@ mod tests {
             "did:dht:z6MkCeilingMember".to_owned(),
             vec!["messages:write".to_owned()],
             None,
+            None,
         )
         .await
         .expect_err("a mint outside the supervisor's ceiling must fail");
@@ -35605,6 +35954,7 @@ mod tests {
             handle,
             "did:dht:z6MkCeilingMember".to_owned(),
             vec!["messages:read".to_owned()],
+            None,
             None,
         )
         .await
@@ -35646,6 +35996,7 @@ mod tests {
                 Arc::clone(&handle),
                 holder.did(),
                 vec!["messages:write".to_owned()],
+                None,
                 None,
             ))
             .expect("a mint inside the registered ceiling must succeed")
@@ -35723,6 +36074,7 @@ mod tests {
                     "did:dht:z6MkUniffiMovedCeilingDelegatee".to_owned(),
                     token.clone(),
                     vec![cap.clone()],
+                    None,
                 ))
                 .map(drop),
             ),
@@ -35732,6 +36084,7 @@ mod tests {
                     Arc::clone(&handle),
                     holder.did(),
                     vec!["messages:write".to_owned()],
+                    None,
                     None,
                 ))
                 .map(drop),
@@ -35748,6 +36101,7 @@ mod tests {
             Arc::clone(&handle),
             holder.did(),
             vec!["messages:read".to_owned()],
+            None,
             None,
         ))
         .expect("a mint inside the moved ceiling must succeed");
@@ -35813,6 +36167,7 @@ mod tests {
                 Arc::clone(&handle),
                 holder.did(),
                 vec!["outlet:call:*".to_owned()],
+                None,
                 None,
             ))
             .expect("a mint inside the registered ceiling must succeed")
@@ -35902,6 +36257,7 @@ mod tests {
                 holder.did(),
                 vec!["messages:write".to_owned()],
                 None,
+                None,
             ))
             .expect("a mint inside the wide ceiling must succeed")
             .encoded();
@@ -35932,6 +36288,7 @@ mod tests {
                     "did:dht:z6MkUniffiLiveCeilingDelegatee".to_owned(),
                     token.clone(),
                     vec![cap.clone()],
+                    None,
                 ))
                 .map(drop);
             let validation = rt.block_on(scp.ucan_validate(
@@ -35989,6 +36346,7 @@ mod tests {
                 holder.did(),
                 vec!["messages:write".to_owned()],
                 None,
+                None,
             ))
             .expect("a mint by the context creator must succeed")
             .encoded();
@@ -35999,6 +36357,7 @@ mod tests {
             "did:dht:z6MkUniffiLiveCreatorDelegatee".to_owned(),
             token.clone(),
             vec![cap.clone()],
+            None,
         ))
         .expect("the holder's delegation must succeed");
 
@@ -36055,6 +36414,7 @@ mod tests {
             delegator_did.to_owned(),
             vec!["messages:write".to_owned()],
             None,
+            None,
         )
         .await
         .expect("a mint against a live actor must succeed");
@@ -36098,6 +36458,7 @@ mod tests {
             "did:dht:z6MkDespawnDelegatee".to_owned(),
             token.encoded.clone(),
             vec!["messages:write".to_owned()],
+            None,
         )
         .await
         .expect_err("delegate must refuse a context no actor serves");
@@ -36106,6 +36467,7 @@ mod tests {
             Arc::clone(&handle),
             delegator_did.to_owned(),
             vec!["messages:write".to_owned()],
+            None,
             None,
         )
         .await
@@ -36153,6 +36515,7 @@ mod tests {
             "did:dht:z6MkDelegatee".to_owned(),
             "header.payload.signature".to_owned(),
             vec!["messages:write".to_owned()],
+            None,
         )
         .await;
         let Err(err) = result else {

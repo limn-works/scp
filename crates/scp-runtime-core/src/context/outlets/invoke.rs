@@ -5155,6 +5155,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
             .await
@@ -5249,6 +5250,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
         let call_token = mint_ucan(&call_params, &custody, &scp_clock::SystemClock)
             .await
@@ -5268,6 +5270,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
         let query_token = mint_ucan(&query_params, &custody, &scp_clock::SystemClock)
             .await

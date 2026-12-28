@@ -128,6 +128,7 @@ import {
   governanceActionResultFromBridge,
   memberRoleFromBridge,
 } from "./types";
+import { caveatsToNative, type InvocationCaveats } from "./ucan";
 
 /**
  * Stable error code (spec §7.3.2) the core surfaces when a context has no
@@ -3471,15 +3472,21 @@ export class SCP {
 
   /**
    * Mints a UCAN from the context creator to `memberDid`, within the ceiling
-   * the context holds. Throws {@link "./errors".ContextError} carrying `SCP-CTX-2023` when the context is not active.
+   * the context holds. `caveats` is the invocation-caveat set the root token
+   * signs into its `nb` (spec 07 §7.3.8, "Caller-supplied caveats at mint").
+   * Throws {@link "./errors".ContextError} carrying `SCP-CTX-2023` when the context is not active,
+   * {@link "./errors".ValidationError} carrying `SCP-VALID-7005` for a caveat field outside §7.3.8,
+   * and an error carrying `SCP-OUTLET-6114` when the caveats break a mint limit.
    */
   async ucanMint(
     context: Context,
     memberDid: string,
     capabilities: readonly string[],
     proofs?: readonly string[],
+    caveats?: InvocationCaveats,
   ): Promise<unknown> {
     const handle = contextHandle("ucanMint", "context", context);
+    const nativeCaveats = caveatsToNative(caveats);
     try {
       return await (
         this.#native.ucanMint as (
@@ -3487,8 +3494,9 @@ export class SCP {
           d: string,
           c: readonly string[],
           p: readonly string[] | undefined,
+          cv: object | undefined,
         ) => Promise<unknown>
-      )(handle, memberDid, capabilities, proofs);
+      )(handle, memberDid, capabilities, proofs, nativeCaveats);
     } catch (err) {
       throw mapBridgeError(err);
     }
@@ -3496,7 +3504,11 @@ export class SCP {
 
   /**
    * Delegates a subset of `parentToken`'s capabilities from `delegatorDid` to
-   * `delegateeDid`, within the ceiling the context holds. Throws {@link "./errors".ContextError} carrying `SCP-CTX-2023` when the context is not active.
+   * `delegateeDid`, within the ceiling the context holds. `caveats` is the
+   * child's invocation-caveats overlay (spec 07 §7.3.8, "Caller-supplied
+   * caveats at mint"): each field it sets replaces the parent's value and must
+   * narrow it, and each field it leaves out inherits the parent's value.
+   * Throws {@link "./errors".ContextError} carrying `SCP-CTX-2023` when the context is not active.
    */
   async ucanDelegate(
     context: Context,
@@ -3504,8 +3516,10 @@ export class SCP {
     delegateeDid: string,
     parentToken: string,
     capabilities: readonly string[],
+    caveats?: InvocationCaveats,
   ): Promise<unknown> {
     const handle = contextHandle("ucanDelegate", "context", context);
+    const nativeCaveats = caveatsToNative(caveats);
     try {
       return await (
         this.#native.ucanDelegate as (
@@ -3514,8 +3528,9 @@ export class SCP {
           to: string,
           parent: string,
           caps: readonly string[],
+          cv: object | undefined,
         ) => Promise<unknown>
-      )(handle, delegatorDid, delegateeDid, parentToken, capabilities);
+      )(handle, delegatorDid, delegateeDid, parentToken, capabilities, nativeCaveats);
     } catch (err) {
       throw mapBridgeError(err);
     }

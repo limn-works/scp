@@ -1117,6 +1117,7 @@ fn ucan_mint_rejects_empty_context() {
             "did:key:someone",
             vec!["messages:write".to_owned()],
             None,
+            None,
         );
         assert!(result.is_err());
     });
@@ -3264,7 +3265,14 @@ fn establish_xctx_streaming_saga_preconditions(
     // the `invoker` audience), granting `outlet_call:*`. The streaming-saga open
     // validates it at the bridge against B (the "UCAN check locus").
     let ucan = scp
-        .ucan_mint(py, &ctx_b, &invoker, vec!["outlet_call:*".to_owned()], None)
+        .ucan_mint(
+            py,
+            &ctx_b,
+            &invoker,
+            vec!["outlet_call:*".to_owned()],
+            None,
+            None,
+        )
         .expect("mint the outlet_call invocation UCAN in B")
         .encoded;
 
@@ -3489,7 +3497,14 @@ fn outlet_stream_open_path_wired_and_control_plane_not_found() {
         // Creator-issued outlet_call UCAN delegated to the invoker (root
         // issuer == context creator).
         let ucan = scp
-            .ucan_mint(py, &ctx, &invoker, vec!["outlet_call:*".to_owned()], None)
+            .ucan_mint(
+                py,
+                &ctx,
+                &invoker,
+                vec!["outlet_call:*".to_owned()],
+                None,
+                None,
+            )
             .unwrap();
 
         let input = PyDict::new(py);
@@ -3706,7 +3721,14 @@ fn outlet_stream_live_poll_next_drains_to_terminal_without_gil_deadlock() {
 
         // Creator-issued outlet_call UCAN delegated to the member invoker.
         let ucan = scp
-            .ucan_mint(py, &ctx, &invoker, vec!["outlet_call:*".to_owned()], None)
+            .ucan_mint(
+                py,
+                &ctx,
+                &invoker,
+                vec!["outlet_call:*".to_owned()],
+                None,
+                None,
+            )
             .unwrap();
 
         let input = PyDict::new(py);
@@ -3942,7 +3964,14 @@ fn ucan_validate_evaluate_and_delegate_compare_against_the_supervisor_ceiling() 
         rt.block_on(async move { sup.register_local_did(creator).await });
 
         let token = scp
-            .ucan_mint(py, &wide, &holder, vec!["messages:write".to_owned()], None)
+            .ucan_mint(
+                py,
+                &wide,
+                &holder,
+                vec!["messages:write".to_owned()],
+                None,
+                None,
+            )
             .expect("a mint inside the wide ceiling must succeed")
             .encoded;
 
@@ -3966,10 +3995,26 @@ fn ucan_validate_evaluate_and_delegate_compare_against_the_supervisor_ceiling() 
             "evaluate must report the narrow supervisor ceiling"
         );
 
-        scp.ucan_delegate(py, &wide, &holder, &delegatee, &token, vec![cap.clone()])
-            .expect("a delegation inside the wide ceiling must succeed");
+        scp.ucan_delegate(
+            py,
+            &wide,
+            &holder,
+            &delegatee,
+            &token,
+            vec![cap.clone()],
+            None,
+        )
+        .expect("a delegation inside the wide ceiling must succeed");
         let delegate_err = scp
-            .ucan_delegate(py, &narrow, &holder, &delegatee, &token, vec![cap.clone()])
+            .ucan_delegate(
+                py,
+                &narrow,
+                &holder,
+                &delegatee,
+                &token,
+                vec![cap.clone()],
+                None,
+            )
             .expect_err("the narrow supervisor ceiling must refuse the delegation")
             .to_string()
             .to_lowercase();
@@ -4049,6 +4094,7 @@ fn ucan_validate_and_evaluate_anchor_on_the_supervisor_creator() {
                 &anchored,
                 &holder,
                 vec!["messages:write".to_owned()],
+                None,
                 None,
             )
             .expect("a mint by the supervisor's creator must succeed")
@@ -4155,7 +4201,14 @@ fn nb_fixture(py: Python<'_>) -> NbFixture {
         handle_context_id(py, &handle)
     };
     let root = scp
-        .ucan_mint(py, &ctx, &holder, vec!["outlet_call:*".to_owned()], None)
+        .ucan_mint(
+            py,
+            &ctx,
+            &holder,
+            vec!["outlet_call:*".to_owned()],
+            None,
+            None,
+        )
         .unwrap();
     let cap = root.capabilities[0].clone();
     NbFixture {
@@ -4234,6 +4287,7 @@ fn ucan_validate_admits_a_delegated_outlet_token_inside_its_time_box() {
                 &delegatee,
                 &live,
                 vec![f.cap.clone()],
+                None,
             )
             .unwrap()
             .encoded;
@@ -4273,6 +4327,7 @@ fn ucan_validate_leaves_a_non_outlet_token_unaffected() {
                 &f.holder,
                 vec!["messages:write".to_owned()],
                 None,
+                None,
             )
             .unwrap();
         f.scp
@@ -4285,6 +4340,242 @@ fn ucan_validate_leaves_a_non_outlet_token_unaffected() {
                 None,
             )
             .expect("a messages:write token must validate");
+    });
+}
+
+/// The `nb` the token's signed JWT payload carries.
+#[cfg(feature = "testing")]
+fn signed_nb(encoded: &str) -> Option<scp_core::trust::caveats::InvocationCaveats> {
+    scp_core::crypto::ucan::validate::parse_ucan(encoded)
+        .unwrap()
+        .payload
+        .nb
+}
+
+/// §7.3.8 "Caller-supplied caveats at mint": `ucan_mint` signs every key of
+/// the caveats dict into the root's `nb` unchanged, and the validator enforces
+/// the signed `valid_until`.
+#[cfg(feature = "testing")]
+#[test]
+fn ucan_mint_signs_the_caveats_dict_into_nb_unchanged() {
+    use scp_core::trust::caveats::{DaysOfWeekMask, HoursOfDayMask, InvocationCaveats, RateWindow};
+    Python::with_gil(|py| {
+        let f = nb_fixture(py);
+        let window = PyDict::new(py);
+        window.set_item("max", 10_u32).unwrap();
+        window.set_item("window_secs", 60_u32).unwrap();
+        let first = PyDict::new(py);
+        first.set_item("amount_max_per_call", 100_u64).unwrap();
+        first.set_item("amount_max_cumulative", u64::MAX).unwrap();
+        first.set_item("valid_from", 1_000_u64).unwrap();
+        first.set_item("valid_until", 4_000_000_000_u64).unwrap();
+        first.set_item("hours_of_day", 0x00FF_FFFF_u32).unwrap();
+        first.set_item("days_of_week", 0x7F_u32).unwrap();
+        first.set_item("max_calls", 50_u64).unwrap();
+        first.set_item("rate_window", window).unwrap();
+        first.set_item("origin_kind", "Action").unwrap();
+        let second = PyDict::new(py);
+        second
+            .set_item("input_schema", r#"{"type":"object","maxLength":64}"#)
+            .unwrap();
+        second.set_item("allowed_adapters", vec!["x402"]).unwrap();
+        second
+            .set_item("allowed_target_dids", vec![f.holder.as_str()])
+            .unwrap();
+        second.set_item("origin_kind", py.None()).unwrap();
+        let expected = [
+            InvocationCaveats {
+                amount_max_per_call: Some(scp_core::economy::Amount::new(100)),
+                amount_max_cumulative: Some(scp_core::economy::Amount::new(u64::MAX)),
+                valid_from: Some(1_000),
+                valid_until: Some(4_000_000_000),
+                hours_of_day: HoursOfDayMask::from_bits(0x00FF_FFFF),
+                days_of_week: DaysOfWeekMask::from_bits(0x7F),
+                max_calls: Some(50),
+                rate_window: Some(RateWindow {
+                    max: 10,
+                    window_secs: 60,
+                }),
+                origin_kind: Some(scp_core::context::outlets::OutletKind::Action),
+                ..InvocationCaveats::empty()
+            },
+            InvocationCaveats {
+                input_schema: Some(serde_json::json!({ "type": "object", "maxLength": 64 })),
+                allowed_adapters: Some(vec!["x402".to_owned()]),
+                allowed_target_dids: Some(vec![scp_did::DID::from(f.holder.as_str())]),
+                ..InvocationCaveats::empty()
+            },
+        ];
+        for (dict, expected) in [first, second].iter().zip(expected) {
+            let token = f
+                .scp
+                .ucan_mint(
+                    py,
+                    &f.ctx,
+                    &f.holder,
+                    vec!["outlet_call:*".to_owned()],
+                    None,
+                    Some(dict),
+                )
+                .unwrap();
+            assert_eq!(signed_nb(&token.encoded), Some(expected));
+        }
+
+        // A root minted with a lapsed valid_until fails Step 11b.
+        let lapsed = PyDict::new(py);
+        let now = scp_clock::Clock::now_secs(&scp_clock::SystemClock);
+        lapsed.set_item("valid_until", now - 60).unwrap();
+        let token = f
+            .scp
+            .ucan_mint(
+                py,
+                &f.ctx,
+                &f.holder,
+                vec!["outlet_call:*".to_owned()],
+                None,
+                Some(&lapsed),
+            )
+            .unwrap();
+        let err = f
+            .scp
+            .ucan_validate(py, &f.ctx, &token.encoded, &f.cap, &f.holder, None)
+            .expect_err("a root minted past its valid_until must not validate")
+            .to_string();
+        assert!(err.contains("caveat time-box violation"), "{err}");
+    });
+}
+
+/// §7.3.8 rule 2: `ucan_delegate` folds the child's caveats overlay onto the
+/// parent's set, and refuses an overlay that widens a parent bound.
+#[cfg(feature = "testing")]
+#[test]
+fn ucan_delegate_narrows_the_parent_caveats_by_the_overlay() {
+    Python::with_gil(|py| {
+        let f = nb_fixture(py);
+        let delegatee = published_identity_did(py, &f.scp);
+        let parent_caveats = PyDict::new(py);
+        parent_caveats.set_item("max_calls", 10_u64).unwrap();
+        let parent = f
+            .scp
+            .ucan_mint(
+                py,
+                &f.ctx,
+                &f.holder,
+                vec!["outlet_call:*".to_owned()],
+                None,
+                Some(&parent_caveats),
+            )
+            .unwrap()
+            .encoded;
+        let overlay = PyDict::new(py);
+        overlay.set_item("max_calls", 4_u64).unwrap();
+        overlay.set_item("amount_max_per_call", 7_u64).unwrap();
+        let child = f
+            .scp
+            .ucan_delegate(
+                py,
+                &f.ctx,
+                &f.holder,
+                &delegatee,
+                &parent,
+                vec![f.cap.clone()],
+                Some(&overlay),
+            )
+            .unwrap();
+        assert_eq!(
+            signed_nb(&child.encoded),
+            Some(scp_core::trust::caveats::InvocationCaveats {
+                max_calls: Some(4),
+                amount_max_per_call: Some(scp_core::economy::Amount::new(7)),
+                origin_kind: Some(scp_core::context::outlets::OutletKind::Action),
+                ..scp_core::trust::caveats::InvocationCaveats::empty()
+            })
+        );
+
+        let widening = PyDict::new(py);
+        widening.set_item("max_calls", 11_u64).unwrap();
+        let err = f
+            .scp
+            .ucan_delegate(
+                py,
+                &f.ctx,
+                &f.holder,
+                &delegatee,
+                &parent,
+                vec![f.cap.clone()],
+                Some(&widening),
+            )
+            .expect_err("max_calls 11 widens the parent's 10")
+            .to_string();
+        assert!(err.contains("caveat narrow violation"), "{err}");
+    });
+}
+
+/// §7.3.8 rules 4 and 5: a mask bit outside its width refuses with
+/// `SCP-OUTLET-6114`, and a key outside the twelve, a `bool` count, or
+/// caveats on a non-outlet token refuse, each before anything is signed.
+#[cfg(feature = "testing")]
+#[test]
+fn ucan_mint_refuses_caveats_it_cannot_sign_unchanged() {
+    Python::with_gil(|py| {
+        let f = nb_fixture(py);
+        let mint = |dict: &Bound<'_, PyDict>, cap: &str| {
+            f.scp
+                .ucan_mint(
+                    py,
+                    &f.ctx,
+                    &f.holder,
+                    vec![cap.to_owned()],
+                    None,
+                    Some(dict),
+                )
+                .expect_err("these caveats must refuse")
+                .to_string()
+        };
+        let hours = PyDict::new(py);
+        hours.set_item("hours_of_day", 0x0100_0000_u32).unwrap();
+        let err = mint(&hours, "outlet_call:*");
+        assert!(err.contains("SCP-OUTLET-6114"), "{err}");
+
+        let too_many = PyDict::new(py);
+        for (key, value) in [
+            ("amount_max_per_call", 1_u64),
+            ("amount_max_cumulative", 1),
+            ("valid_from", 1),
+            ("valid_until", 4_000_000_000),
+            ("hours_of_day", 1),
+            ("days_of_week", 1),
+            ("max_calls", 1),
+        ] {
+            too_many.set_item(key, value).unwrap();
+        }
+        too_many.set_item("allowed_adapters", vec!["x402"]).unwrap();
+        too_many
+            .set_item("allowed_target_dids", vec![f.holder.as_str()])
+            .unwrap();
+        let err = mint(&too_many, "outlet_call:*");
+        assert!(
+            err.contains("SCP-OUTLET-6114") && err.contains("caveat-mint-limit-exceeded"),
+            "{err}"
+        );
+
+        let unknown = PyDict::new(py);
+        unknown.set_item("max_spend", 1_u64).unwrap();
+        let err = mint(&unknown, "outlet_call:*");
+        assert!(
+            err.contains("SCP-VALID-7005") && err.contains("max_spend"),
+            "{err}"
+        );
+
+        let boolean = PyDict::new(py);
+        boolean.set_item("max_calls", true).unwrap();
+        let err = mint(&boolean, "outlet_call:*");
+        assert!(err.contains("SCP-VALID-7005"), "{err}");
+
+        let non_outlet = PyDict::new(py);
+        non_outlet.set_item("max_calls", 1_u64).unwrap();
+        let err = mint(&non_outlet, "messages:write");
+        assert!(err.contains("SCP-PERM-3001"), "{err}");
     });
 }
 
@@ -4339,6 +4630,7 @@ fn ucan_mint_enforces_the_supervisor_ceiling_not_the_registration_ceiling() {
                 &audience,
                 vec!["outlet_call:*".to_owned()],
                 None,
+                None,
             )
             .expect_err("the supervisor ceiling omits outlet_call, so the mint must refuse");
         let message = err.to_string().to_lowercase();
@@ -4354,6 +4646,7 @@ fn ucan_mint_enforces_the_supervisor_ceiling_not_the_registration_ceiling() {
             &ctx_id,
             &audience,
             vec!["messages:read".to_owned()],
+            None,
             None,
         )
         .expect("a mint inside the supervisor's ceiling must succeed");
@@ -4504,7 +4797,14 @@ fn supervisor_only_member_context(
     }
 
     let ucan = scp
-        .ucan_mint(py, &ctx_id, invoker, vec!["outlet_call:*".to_owned()], None)
+        .ucan_mint(
+            py,
+            &ctx_id,
+            invoker,
+            vec!["outlet_call:*".to_owned()],
+            None,
+            None,
+        )
         .expect("mint the invocation UCAN")
         .encoded;
 
@@ -4682,6 +4982,7 @@ fn session_invoke_validates_the_ucan_against_the_supervisor_ceiling() {
                 &ctx_id,
                 &invoker,
                 vec!["outlet_call:*".to_owned()],
+                None,
                 None,
             )
             .expect("the supervisor ceiling carries outlet_call, so the mint succeeds")

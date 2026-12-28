@@ -19421,6 +19421,7 @@ async fn xctx_saga_prepare_b_confused_deputy_aborts_no_execution() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
     let token = scp_runtime_types::crypto::ucan::mint::mint_ucan(
         &params,

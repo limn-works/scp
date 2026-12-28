@@ -332,7 +332,7 @@ from scp_sdk.types import (
     SessionId,
     SourceType,
 )
-from scp_sdk.ucan import UcanToken
+from scp_sdk.ucan import InvocationCaveats, RateWindow, UcanToken
 
 __version__ = "0.1.0"
 
@@ -445,6 +445,7 @@ __all__ = [
     "InMemoryStorage",
     "InvalidGrant",
     "InviteMemberOutcome",
+    "InvocationCaveats",
     "InvocationHandle",
     "InvokeCrossContextSagaOptions",
     "InvokeCrossContextStreamingSagaOptions",
@@ -495,6 +496,7 @@ __all__ = [
     "Provenance",
     "ProvenanceQuality",
     "PublishResult",
+    "RateWindow",
     "Reach",
     "ReachDomain",
     "ReachLocal",

@@ -95,8 +95,13 @@ pub const fn ucan_error_code(err: &UcanError) -> &'static str {
         | UcanError::RevocationUnauthorized(_)
         | UcanError::RevocationFailed(_) => codes::PERM_3001,
 
-        // Capability URI parsing.
-        UcanError::InvalidCapabilityUri(_) => codes::PERM_3001,
+        // Capability URI parsing, and a caveat set given for a token that
+        // grants no outlet capability (§7.3.8 outlet scope).
+        UcanError::InvalidCapabilityUri(_) | UcanError::CaveatsOnNonOutletToken => codes::PERM_3001,
+
+        // A caller-supplied caveat set failed a §7.3.8 mint-time check: the
+        // attenuation sub-class code the variant carries (`SCP-OUTLET-6114`).
+        UcanError::CaveatMintLimit(err) => err.code(),
 
         // A key custody call failed while signing the token: the custody
         // code, not a UCAN validation code.
@@ -174,6 +179,8 @@ mod tests {
             UcanError::RevocationFailed("store write failed".to_owned()),
             // Capability URI parsing
             UcanError::InvalidCapabilityUri("*".to_owned()),
+            // Caveats on a token with no outlet stem
+            UcanError::CaveatsOnNonOutletToken,
         ];
 
         for variant in variants {
@@ -181,6 +188,34 @@ mod tests {
                 ucan_error_code(variant),
                 codes::PERM_3001,
                 "variant {variant:?} did not return PERM_3001",
+            );
+        }
+    }
+
+    /// A caveat set that fails a §7.3.8 mint-time check carries the
+    /// attenuation sub-class code `SCP-OUTLET-6114`, not `SCP-PERM-3001`, for
+    /// every variant of the mint error.
+    #[test]
+    fn caveat_mint_refusals_route_to_outlet_6114() {
+        use scp_protocol::context::outlets::OutletKind;
+        use scp_protocol::trust::caveats::CaveatMintError;
+        let refusals = [
+            CaveatMintError::TooManyCaveats {
+                populated: 9,
+                cap: 8,
+            },
+            CaveatMintError::HoursOfDayHighBitsSet { bits: 0x0100_0000 },
+            CaveatMintError::DaysOfWeekHighBitSet { bits: 0x80 },
+            CaveatMintError::OriginKindStemMismatch {
+                declared: OutletKind::Query,
+                inferred: OutletKind::Action,
+            },
+            CaveatMintError::OriginKindMixedStemRoot,
+        ];
+        for refusal in refusals {
+            assert_eq!(
+                ucan_error_code(&UcanError::CaveatMintLimit(refusal)),
+                "SCP-OUTLET-6114"
             );
         }
     }

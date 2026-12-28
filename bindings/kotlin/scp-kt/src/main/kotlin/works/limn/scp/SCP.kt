@@ -35,6 +35,7 @@ import uniffi.scp.DidDocument
 import uniffi.scp.Event
 import uniffi.scp.Identity
 import uniffi.scp.InviteMemberOutcome
+import uniffi.scp.InvocationCaveats
 import uniffi.scp.KeyCustodyProvider
 import uniffi.scp.McpAllowlistState
 import uniffi.scp.McpInvokeResult
@@ -2413,13 +2414,22 @@ class SCP internal constructor(
         )
     }
 
-    /** Forwards to [NativeScp.ucanDelegate] on [inner]. */
+    /**
+     * Forwards to [NativeScp.ucanDelegate] on [inner].
+     *
+     * [caveats] is the child's invocation-caveats overlay (spec 07 §7.3.8,
+     * "Caller-supplied caveats at mint"): each field it sets replaces the
+     * parent's value and must narrow it, and each field it leaves `null`
+     * inherits the parent's value.
+     */
+    @Suppress("LongParameterList")
     suspend fun ucanDelegate(
         handle: ContextHandle,
         delegatorDid: String,
         delegateeDid: String,
         parentToken: String,
         capabilities: List<String>,
+        caveats: InvocationCaveats? = null,
     ): UcanToken =
         inner.ucanDelegate(
             handle = handle,
@@ -2427,20 +2437,29 @@ class SCP internal constructor(
             delegateeDid = delegateeDid,
             parentToken = parentToken,
             capabilities = capabilities,
+            caveats = caveats,
         )
 
-    /** Forwards to [NativeScp.ucanMint] on [inner]. */
+    /**
+     * Forwards to [NativeScp.ucanMint] on [inner].
+     *
+     * [caveats] is the invocation-caveat set the root token signs into its
+     * `nb` (spec 07 §7.3.8, "Caller-supplied caveats at mint"); a set that
+     * breaks a mint limit throws `SCP-OUTLET-6114`.
+     */
     suspend fun ucanMint(
         handle: ContextHandle,
         memberDid: String,
         capabilities: List<String>,
         proofs: List<String>?,
+        caveats: InvocationCaveats? = null,
     ): UcanToken =
         inner.ucanMint(
             handle = handle,
             memberDid = memberDid,
             capabilities = capabilities,
             proofs = proofs,
+            caveats = caveats,
         )
 
     /**

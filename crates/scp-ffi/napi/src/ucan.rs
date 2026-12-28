@@ -479,6 +479,129 @@ pub(crate) async fn ucan_evaluate_on(
     Ok(NapiCapabilityValidation::from(result))
 }
 
+// ---------------------------------------------------------------------------
+// NapiInvocationCaveats — the §7.3.8 caveat set a mint or delegation signs
+// ---------------------------------------------------------------------------
+
+/// A sliding-window rate cap (§7.3.8 `RateWindow`). Surfaced to TypeScript as
+/// `RateWindow`.
+#[napi(object, js_name = "RateWindow")]
+#[derive(Debug, Clone, Copy)]
+pub struct NapiRateWindow {
+    /// Maximum calls within the window.
+    pub max: u32,
+    /// Sliding window length in seconds, in `[1, 86400]`.
+    pub window_secs: u32,
+}
+
+/// The invocation caveats a UCAN mint or delegation signs into `nb`.
+///
+/// Spec `07-trust-validation-and-capabilities.md` §7.3.8, "Caller-supplied
+/// caveats at mint". Surfaced to TypeScript as `InvocationCaveats`.
+///
+/// Every field is optional; an absent field is absent from a root's `nb` and
+/// inherits the parent's value in a delegation. The `u64` fields cross as JS
+/// `bigint` so the whole range round-trips exactly. The bridge converts the
+/// object through `scp_ffi_common::caveats::invocation_caveats`, so the masks,
+/// the schema text and the target DIDs refuse exactly as on the other bridges.
+#[napi(object, js_name = "InvocationCaveats")]
+pub struct NapiInvocationCaveats {
+    /// Per-invocation economic ceiling, in the smallest currency unit.
+    pub amount_max_per_call: Option<napi::bindgen_prelude::BigInt>,
+    /// Cumulative ceiling across invocations, in the smallest currency unit.
+    pub amount_max_cumulative: Option<napi::bindgen_prelude::BigInt>,
+    /// Unix seconds before which the token is not valid.
+    pub valid_from: Option<napi::bindgen_prelude::BigInt>,
+    /// Unix seconds after which the token is not valid.
+    pub valid_until: Option<napi::bindgen_prelude::BigInt>,
+    /// 24-bit UTC-hour mask; a bit at 24 or above refuses with `SCP-OUTLET-6114`.
+    pub hours_of_day: Option<u32>,
+    /// 7-bit weekday mask, bit 0 Sunday; a bit at 7 or above refuses with
+    /// `SCP-OUTLET-6114`.
+    pub days_of_week: Option<u32>,
+    /// Absolute invocation cap.
+    pub max_calls: Option<napi::bindgen_prelude::BigInt>,
+    /// Sliding-window rate cap.
+    pub rate_window: Option<NapiRateWindow>,
+    /// The JSON text of a JSON Schema narrowing the parent's `inputSchema`.
+    pub input_schema: Option<String>,
+    /// Payment adapter identifiers the invocation may use.
+    pub allowed_adapters: Option<Vec<String>>,
+    /// Peer DIDs a cross-context invocation may target.
+    pub allowed_target_dids: Option<Vec<String>>,
+    /// The Query/Action amplification pin.
+    pub origin_kind: Option<crate::outlets::NapiOutletKind>,
+}
+
+/// Converts a JS `bigint` caveat field to an exact `u64`, refusing a negative
+/// value or one past `u64` with `SCP-VALID-7005`.
+fn caveat_u64(
+    value: Option<&napi::bindgen_prelude::BigInt>,
+    field: &str,
+) -> Result<Option<u64>, scp_ffi_common::caveats::CaveatsInputError> {
+    value
+        .map(|big| {
+            let (signed, value, lossless) = big.get_u64();
+            if signed || !lossless {
+                return Err(scp_ffi_common::caveats::invalid_caveat_field(
+                    field,
+                    "a non-negative bigint below 2n ** 64n",
+                ));
+            }
+            Ok(value)
+        })
+        .transpose()
+}
+
+/// Converts the caveats object a JS caller passes to `ucanMint` or
+/// `ucanDelegate` into the core `InvocationCaveats`, carrying every field
+/// across unchanged.
+///
+/// # Errors
+///
+/// `SCP-OUTLET-6114` for a mask with a bit outside its width, and
+/// `SCP-VALID-7002` / `SCP-VALID-7005` for schema text that is not JSON, a
+/// target that is not a DID, or a `bigint` outside `u64`.
+pub(crate) fn invocation_caveats_from_napi(
+    caveats: NapiInvocationCaveats,
+) -> napi::Result<scp_core::trust::caveats::InvocationCaveats> {
+    use scp_ffi_common::caveats::{CaveatsInput, CaveatsInputError, invocation_caveats};
+
+    let convert = || -> Result<_, CaveatsInputError> {
+        invocation_caveats(CaveatsInput {
+            amount_max_per_call: caveat_u64(
+                caveats.amount_max_per_call.as_ref(),
+                "amountMaxPerCall",
+            )?,
+            amount_max_cumulative: caveat_u64(
+                caveats.amount_max_cumulative.as_ref(),
+                "amountMaxCumulative",
+            )?,
+            valid_from: caveat_u64(caveats.valid_from.as_ref(), "validFrom")?,
+            valid_until: caveat_u64(caveats.valid_until.as_ref(), "validUntil")?,
+            hours_of_day: caveats.hours_of_day,
+            days_of_week: caveats.days_of_week,
+            max_calls: caveat_u64(caveats.max_calls.as_ref(), "maxCalls")?,
+            rate_window: caveats.rate_window.map(|w| (w.max, w.window_secs)),
+            input_schema: caveats.input_schema.clone(),
+            allowed_adapters: caveats.allowed_adapters.clone(),
+            allowed_target_dids: caveats.allowed_target_dids.clone(),
+            origin_kind: caveats.origin_kind.map(Into::into),
+        })
+    };
+    convert().map_err(|err| {
+        napi::Error::from(match err {
+            CaveatsInputError::MintLimit(mint) => {
+                ScpNapiError::from(CoreUcanError::CaveatMintLimit(mint))
+            }
+            CaveatsInputError::Invalid { message, code } => ScpNapiError::Validation {
+                message,
+                code: code.to_owned(),
+            },
+        })
+    })
+}
+
 /// Per-bridge-instance implementation of [`Scp::ucan_mint`](crate::scp::Scp::ucan_mint).
 #[allow(clippy::needless_pass_by_value)] // napi-rs requires owned String/Vec/Option<Vec>
 pub(crate) async fn ucan_mint_on(
@@ -487,6 +610,7 @@ pub(crate) async fn ucan_mint_on(
     member_did: String,
     capabilities: Vec<String>,
     proofs: Option<Vec<String>>,
+    caveats: Option<NapiInvocationCaveats>,
 ) -> napi::Result<NapiUcanToken> {
     crate::napi_check_handle!(&bi.core, handle);
     validate_did(&member_did).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
@@ -495,6 +619,7 @@ pub(crate) async fn ucan_mint_on(
             validate_ucan_token(t).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
         }
     }
+    let caveats = caveats.map(invocation_caveats_from_napi).transpose()?;
 
     // The supervisor must report `Active` before this bridge issues a token for
     // the context, because a context the supervisor stopped serving grants no
@@ -556,6 +681,7 @@ pub(crate) async fn ucan_mint_on(
         key_scope: None,
         signing_key_id: None,
         ceiling,
+        caveats,
     };
 
     // Sign the token by delegating to the retained `KeyCustody` via scp-core.
@@ -591,6 +717,7 @@ pub(crate) async fn ucan_delegate_on(
     delegatee_did: String,
     parent_token: String,
     capabilities: Vec<String>,
+    caveats: Option<NapiInvocationCaveats>,
 ) -> napi::Result<NapiUcanToken> {
     crate::napi_check_handle!(&bi.core, handle);
     validate_did(&delegator_did).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
@@ -599,6 +726,7 @@ pub(crate) async fn ucan_delegate_on(
     for cap in &capabilities {
         validate_capability_uri(cap).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
     }
+    let caveats = caveats.map(invocation_caveats_from_napi).transpose()?;
 
     use scp_core::crypto::ucan::Attenuation;
     use scp_core::crypto::ucan::mint::{DelegateParams, delegate_ucan};
@@ -688,6 +816,7 @@ pub(crate) async fn ucan_delegate_on(
             key_scope: None,
             signing_key_id: None,
             ceiling: ceiling.clone(),
+            caveats: caveats.clone(),
         };
 
         // napi-rs async functions run on the tokio runtime, but
@@ -1245,6 +1374,7 @@ mod tests {
                 AUDIENCE_DID.to_owned(),
                 vec!["messages:write".to_owned()],
                 None,
+                None,
             )
             .await
             .expect("ucan_mint_on should succeed");
@@ -1358,6 +1488,7 @@ mod tests {
                 &handle,
                 AUDIENCE_DID.to_owned(),
                 vec!["messages:write".to_owned()],
+                None,
                 None,
             )
             .await
@@ -1521,6 +1652,7 @@ mod tests {
                 delegator_did.clone(),
                 vec!["messages:write".to_owned()],
                 None,
+                None,
             )
             .await
             .expect("ucan_mint_on should succeed");
@@ -1532,6 +1664,7 @@ mod tests {
                 DELEGATEE_DID.to_owned(),
                 parent.encoded.clone(),
                 vec!["messages:write".to_owned()],
+                None,
             )
             .await
             .expect("ucan_delegate_on should succeed for a parent token's audience");
@@ -1849,6 +1982,7 @@ mod tests {
             "did:dht:z6MkMember".to_owned(),
             vec!["messages:write".to_owned()],
             None,
+            None,
         )
         .await;
 
@@ -1902,6 +2036,7 @@ mod tests {
             &handle,
             "did:dht:z6MkMember".to_owned(),
             vec!["messages:write".to_owned()],
+            None,
             None,
         )
         .await

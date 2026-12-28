@@ -7037,6 +7037,7 @@ mod tests {
                     "did:dht:z6MkMember",
                     vec!["messages:write".to_owned()],
                     None,
+                    None,
                 )
                 .expect_err("a mint under a destroyed signing key must fail")
                 .to_string();

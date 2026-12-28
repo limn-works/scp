@@ -543,7 +543,8 @@ func opUcanMint(_ req: BridgeRequest) async throws -> [String: JSONValue] {
         handle: handle,
         memberDid: memberDid,
         capabilities: capabilities,
-        proofs: nil
+        proofs: nil,
+        caveats: nil
     )
     return [
         "issuer": .string(token.issuer()),
@@ -655,7 +656,8 @@ func opUcanEvaluateStructured(_ req: BridgeRequest) async throws -> [String: JSO
         handle: handle,
         memberDid: memberDid,
         capabilities: capabilities,
-        proofs: nil
+        proofs: nil,
+        caveats: nil
     )
     let required = "scp:ctx:\(handle.contextId())/\(requiredCap)"
     let result = try await scp.ucanEvaluate(

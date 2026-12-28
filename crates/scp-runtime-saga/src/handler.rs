@@ -5055,6 +5055,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
         mint_ucan(&params, custody, &scp_clock::SystemClock)
             .await

@@ -1450,7 +1450,7 @@
       "gate": "gate-caveats",
       "priority": "P0",
       "severity": "major",
-      "status": "pending",
+      "status": "done",
       "files": [
         ".docs/specs/07-trust-validation-and-capabilities.md",
         "crates/scp-protocol/src/crypto/ucan/mod.rs",

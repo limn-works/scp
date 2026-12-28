@@ -3805,6 +3805,7 @@ mod tests {
                 key_scope: None,
                 signing_key_id: None,
                 ceiling: None,
+                caveats: None,
             };
             crate::runtime()
                 .unwrap()
