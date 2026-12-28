@@ -4420,13 +4420,12 @@ mod tests {
         assert_eq!(cell.ttl().timer.deadline_unix_secs, deadline_before);
     }
 
-    /// A broadcast unsubscribe drops the subscriber's approval from an
-    /// `Approved` extension that has not executed, as a member's departure
-    /// does: the second member subscribes, approves, unsubscribes and
-    /// subscribes again, and the execute refuses because its earlier approval
-    /// no longer counts.
+    /// A broadcast unsubscribe changes only the author's subscriber registry
+    /// (spec 05 §5.14.3, §5.6.1): a member who also subscribed keeps the
+    /// roster entry and the approval it gave an `Approved` extension that has
+    /// not executed, because a subscription is not membership.
     #[tokio::test]
-    async fn an_unsubscribe_drops_an_approval_from_an_approved_unexecuted_extension() {
+    async fn an_unsubscribe_leaves_a_members_roster_entry_and_approval() {
         let (state, ctx_hex) = two_member_governed_state();
         let fixture = merkle_fixture(&ctx_hex).await;
         let mut cell = ClassSCell::new_for_test(state);
@@ -4434,6 +4433,8 @@ mod tests {
             .await
             .expect("the second member subscribes");
         let id = approved_unexecuted_extension(&mut cell, &fixture, &ctx_hex).await;
+        let approvers_before = approvers(&cell, &id);
+        assert_eq!(approvers_before.len(), 2, "{approvers_before:?}");
 
         crate::helpers::unsubscribe_broadcast(
             &mut cell,
@@ -4444,26 +4445,16 @@ mod tests {
         )
         .await
         .expect("unsubscribe");
-        assert_eq!(approvers(&cell, &id), vec![CREATOR_DID.to_owned()]);
 
-        dispatch_subscribe(&mut cell, &fixture.deps, &ctx_hex, None)
-            .await
-            .expect("the second member subscribes again");
-        let refused = scp_runtime_governance::testing_access::execute_governance_action(
-            &mut cell,
-            &fixture.deps,
-            &ctx_hex,
-            &id,
-            None,
-            None,
-            None,
-        )
-        .await;
+        assert_eq!(approvers(&cell, &id), approvers_before);
+        assert!(cell.membership.contains(SECOND_MEMBER_DID));
         assert!(
-            matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("1 of 2 members")),
-            "{refused:?}"
+            !cell
+                .broadcast_context
+                .as_ref()
+                .expect("broadcast context")
+                .is_subscriber(SECOND_MEMBER_DID)
         );
-        assert!(fixture.ttl_extended().is_empty(), "nothing extended");
     }
 
     /// The second member approves `proposal_id` through the production vote
