@@ -46,6 +46,7 @@
 //!   [`ChunkPayload`] / [`StreamTerminalStatus`] -- §5.4.5 streaming wire
 //!   types. (Re-exported from [`stream`].)
 
+pub mod chain_hop;
 pub mod cross_context_saga;
 pub mod error_codes;
 pub mod errors;

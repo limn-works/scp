@@ -496,7 +496,7 @@ impl<'a> SharedClassS<'a> {
     /// The ONLY accessor — a shared `&ClassSState` read. There is deliberately no
     /// `&mut` counterpart, so a Class-S mutation through this wrapper is a COMPILE
     /// error by construction.
-    pub(crate) const fn get(&self) -> &ClassSState {
+    pub(crate) const fn get(&self) -> &'a ClassSState {
         self.0
     }
 }
@@ -2297,8 +2297,12 @@ impl<'a> ClassCMut<'a> {
     /// dual-use `ContextRoleState.ceiling` / `suspended_capabilities` pair is now
     /// covered by a complementary structural guarantee — privatized + GROW-confined
     /// to the consequence-only view, see the module section above.)
+    ///
+    /// The read lives as long as the view's borrow of the state, not the
+    /// borrow of the view, so it can be held while the view hands out a
+    /// field-granular `&mut` to Class-C state.
     #[must_use]
-    pub const fn class_s(&self) -> &ClassSState {
+    pub const fn class_s(&self) -> &'a ClassSState {
         self.class_s.get()
     }
 

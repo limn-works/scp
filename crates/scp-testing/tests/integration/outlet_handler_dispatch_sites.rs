@@ -27,6 +27,15 @@
 //! finds no registry or no site at all (the check went blind), and when a named
 //! function does not take the route its row names: its body calls the guarded
 //! entry point, or it returns the handler to a consumer whose body calls it.
+//!
+//! A second check pins the guard input each guarded path builds: every call of
+//! a `GuardInput` or `ResponseGuardInput` constructor sits in the function, and
+//! under the match arm, that [`PATH_CONSTRUCTORS`] names for that constructor,
+//! and every row has its call. A path that calls another path's constructor
+//! skips a layer it carries, so it fails the check. Every reference counts
+//! (a call, a qualified `<GuardInput>::` path, a function value), and a
+//! renaming `use` or a type alias of either type fails it, since a reference
+//! through another name would escape.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -985,5 +994,393 @@ fn production_source_excludes_test_targets_and_test_modules() -> Result<(), Stri
     ));
     let runtime = workspace_root()?.join("crates/scp-runtime");
     assert!(!is_production_source(&runtime.join("examples/outlets.rs")));
+    Ok(())
+}
+
+/// Each guarded path's guard-input constructor (`scp_protocol` `guard.rs`):
+/// the file under `crates/`, the function that builds the input, the match-arm
+/// pattern identifier the call sits under when the function serves two paths
+/// (`None` when it serves one), the type and the constructor. A constructor
+/// fixes the layers its path does not carry, so a path that calls another
+/// path's constructor skips a layer it carries.
+const PATH_CONSTRUCTORS: &[(&str, &str, Option<&str>, &str, &str)] = &[
+    // Same-context unary reserve, and the unary Prepare-A through the same
+    // reserve (its `ReserveLayers::CallerInterface` arm).
+    (
+        "scp-runtime-outlets/src/helpers.rs",
+        "reserve_outlet_economy",
+        Some("SameContext"),
+        "GuardInput",
+        "same_context_reserve",
+    ),
+    (
+        "scp-runtime-outlets/src/helpers.rs",
+        "reserve_outlet_economy",
+        Some("CallerInterface"),
+        "GuardInput",
+        "prepare_a",
+    ),
+    // Same-context stream open.
+    (
+        "scp-runtime-core/src/context/shared/outlets.rs",
+        "build_stream_post_input_hook",
+        None,
+        "GuardInput",
+        "same_context_stream_open",
+    ),
+    // Streaming Prepare-A.
+    (
+        "scp-runtime-saga/src/handler.rs",
+        "prepare_a_streaming",
+        None,
+        "GuardInput",
+        "prepare_a_stream",
+    ),
+    // Prepare-B, unary and streaming.
+    (
+        "scp-runtime-saga/src/handler.rs",
+        "validate_inbound_policy",
+        Some("Unary"),
+        "GuardInput",
+        "prepare_b_unary",
+    ),
+    (
+        "scp-runtime-saga/src/handler.rs",
+        "validate_inbound_policy",
+        Some("Streaming"),
+        "GuardInput",
+        "prepare_b_stream",
+    ),
+    // Commit-B before signing, then the provenance layers after it, and the
+    // streaming seal's chunk checks.
+    (
+        "scp-runtime-saga/src/handler.rs",
+        "commit_b_first_settle",
+        None,
+        "ResponseGuardInput",
+        "commit_b_before_signing",
+    ),
+    (
+        "scp-runtime-saga/src/handler.rs",
+        "receipt_provenance_refusal",
+        None,
+        "ResponseGuardInput",
+        "with_provenance",
+    ),
+    (
+        "scp-runtime-core/src/context/outlets/invoke.rs",
+        "run_streaming_saga_seal_task",
+        None,
+        "ResponseGuardInput",
+        "with_provenance",
+    ),
+];
+
+/// One reference to a guard-input constructor (a call, or the constructor
+/// taken as a function value): the enclosing function, the identifiers of the
+/// match-arm patterns it sits under, the type, the constructor.
+type ConstructorCall = (String, BTreeSet<String>, String, String);
+
+/// The two guard-input types whose constructors the table pins.
+const GUARD_INPUT_TYPES: [&str; 2] = ["GuardInput", "ResponseGuardInput"];
+
+/// Collects every reference to `GuardInput::<ctor>` / `ResponseGuardInput::<ctor>`
+/// outside test-only code, through a plain or a qualified (`<GuardInput>::`)
+/// path, and every other name the code gives either type (a renaming `use`
+/// or a type alias), under which a constructor reference would escape.
+#[derive(Default)]
+struct ConstructorCollector {
+    impl_stack: Vec<String>,
+    fn_stack: Vec<String>,
+    arm_stack: Vec<BTreeSet<String>>,
+    calls: Vec<ConstructorCall>,
+    aliases: Vec<String>,
+}
+
+/// The name of the last segment of a type path, if `ty` is one.
+fn type_path_name(ty: &syn::Type) -> Option<String> {
+    match ty {
+        syn::Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+        _ => None,
+    }
+}
+
+impl<'ast> Visit<'ast> for ConstructorCollector {
+    fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
+        if !attrs_gated(&m.attrs) {
+            syn::visit::visit_item_mod(self, m);
+        }
+    }
+
+    fn visit_item_impl(&mut self, i: &'ast syn::ItemImpl) {
+        if attrs_gated(&i.attrs) {
+            return;
+        }
+        self.impl_stack.push(self_type_name(&i.self_ty));
+        syn::visit::visit_item_impl(self, i);
+        self.impl_stack.pop();
+    }
+
+    fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
+        if attrs_gated(&f.attrs) {
+            return;
+        }
+        self.fn_stack.push(f.sig.ident.to_string());
+        syn::visit::visit_item_fn(self, f);
+        self.fn_stack.pop();
+    }
+
+    fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
+        if attrs_gated(&f.attrs) {
+            return;
+        }
+        let owner = self.impl_stack.last().cloned().unwrap_or_default();
+        self.fn_stack.push(format!("{owner}::{}", f.sig.ident));
+        syn::visit::visit_impl_item_fn(self, f);
+        self.fn_stack.pop();
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        let mut idents = BTreeSet::new();
+        token_idents(quote::ToTokens::to_token_stream(&arm.pat), &mut idents);
+        self.arm_stack.push(idents);
+        syn::visit::visit_arm(self, arm);
+        self.arm_stack.pop();
+    }
+
+    // A call's callee is an `ExprPath` too, so this records calls and
+    // function values alike.
+    fn visit_expr_path(&mut self, p: &'ast syn::ExprPath) {
+        let mut segments: Vec<String> = p
+            .path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect();
+        // `<GuardInput>::ctor`: the type sits in the qualified self.
+        if let Some(qself) = &p.qself
+            && qself.position == 0
+            && let Some(ty) = type_path_name(&qself.ty)
+        {
+            segments.insert(0, ty);
+        }
+        if let [.., ty, ctor] = segments.as_slice()
+            && GUARD_INPUT_TYPES.contains(&ty.as_str())
+        {
+            let function = self
+                .fn_stack
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "<no enclosing fn>".to_owned());
+            let arms = self.arm_stack.iter().flatten().cloned().collect();
+            self.calls.push((function, arms, ty.clone(), ctor.clone()));
+        }
+        syn::visit::visit_expr_path(self, p);
+    }
+
+    fn visit_use_rename(&mut self, r: &'ast syn::UseRename) {
+        let name = r.ident.to_string();
+        if GUARD_INPUT_TYPES.contains(&name.as_str()) && r.rename != r.ident {
+            self.aliases.push(format!("`use … {name} as {}`", r.rename));
+        }
+        syn::visit::visit_use_rename(self, r);
+    }
+
+    fn visit_item_type(&mut self, t: &'ast syn::ItemType) {
+        if let Some(name) = type_path_name(&t.ty)
+            && GUARD_INPUT_TYPES.contains(&name.as_str())
+        {
+            self.aliases.push(format!("`type {} = {name}`", t.ident));
+        }
+        syn::visit::visit_item_type(self, t);
+    }
+}
+
+fn constructor_calls(file: &syn::File) -> ConstructorCollector {
+    let mut collector = ConstructorCollector::default();
+    if !attrs_gated(&file.attrs) {
+        collector.visit_file(file);
+    }
+    collector
+}
+
+/// The ways the constructor references in `parsed` differ from `table`, one
+/// line each: another name for a guard-input type, a reference no row names
+/// (a path using another path's constructor, or a new guarded path), and a
+/// row no reference matches (the table went stale).
+fn constructor_faults(
+    parsed: &BTreeMap<String, syn::File>,
+    table: &[(&str, &str, Option<&str>, &str, &str)],
+) -> Vec<String> {
+    let mut faults = Vec::new();
+    let mut matched = vec![false; table.len()];
+    for (rel, file) in parsed {
+        let collected = constructor_calls(file);
+        for alias in collected.aliases {
+            faults.push(format!(
+                "crates/{rel}: {alias} names a guard-input type another way, under which its \
+                 constructors escape this check"
+            ));
+        }
+        for (function, arms, ty, ctor) in collected.calls {
+            let row = table.iter().position(|(f, func, arm, t, c)| {
+                f == rel
+                    && *func == function
+                    && *t == ty
+                    && *c == ctor
+                    && arm.is_none_or(|a| arms.contains(a))
+            });
+            match row {
+                Some(i) => matched[i] = true,
+                None => faults.push(format!(
+                    "crates/{rel}: `{function}` uses `{ty}::{ctor}` under arms {arms:?}, which no \
+                     row names"
+                )),
+            }
+        }
+    }
+    for (row, hit) in table.iter().zip(matched) {
+        if !hit {
+            faults.push(format!(
+                "crates/{}: `{}` does not call `{}::{}` under arm {:?}",
+                row.0, row.1, row.3, row.4, row.2
+            ));
+        }
+    }
+    faults
+}
+
+/// Every production call of a guard-input constructor sits in the function and
+/// match arm of the path the constructor is named for, and every guarded
+/// path calls its constructor.
+#[test]
+fn each_guarded_path_builds_its_guard_input_with_its_constructor() -> Result<(), String> {
+    let crates_dir = workspace_root()?.join("crates");
+    let sources = production_sources(&crates_dir)?;
+    let mut parsed = BTreeMap::new();
+    parse_naming(
+        &sources,
+        // Any mention, so a file that names a type only through an alias is
+        // parsed and its alias reported.
+        &BTreeSet::from(["GuardInput".to_owned()]),
+        &PATH_CONSTRUCTORS.iter().map(|row| row.0).collect(),
+        &mut parsed,
+    )?;
+    let faults = constructor_faults(&parsed, PATH_CONSTRUCTORS);
+    assert!(
+        faults.is_empty(),
+        "a guarded path builds its guard input with a constructor its row does not name \
+         (spec 07 §7.3.8: each path's constructor fixes the layers that path does not \
+         carry):\n{}",
+        faults.join("\n")
+    );
+    Ok(())
+}
+
+/// The constructor check fails when a path calls another path's constructor,
+/// when an arm calls the other arm's constructor, and when a row's call is
+/// gone, whether the reference is a plain path, a qualified `<GuardInput>::`
+/// path or a function value, and when a renaming `use` or a type alias gives
+/// a guard-input type another name; a comment or string naming a constructor
+/// is not a reference.
+#[test]
+fn constructor_check_rejects_another_paths_constructor() -> syn::Result<()> {
+    const TABLE: &[(&str, &str, Option<&str>, &str, &str)] = &[
+        (
+            "f.rs",
+            "prepare_b",
+            Some("Unary"),
+            "GuardInput",
+            "prepare_b_unary",
+        ),
+        (
+            "f.rs",
+            "prepare_b",
+            Some("Streaming"),
+            "GuardInput",
+            "prepare_b_stream",
+        ),
+        (
+            "f.rs",
+            "open",
+            None,
+            "GuardInput",
+            "same_context_stream_open",
+        ),
+    ];
+    let faults = |src: &str| -> syn::Result<usize> {
+        let parsed = BTreeMap::from([("f.rs".to_owned(), syn::parse_file(src)?)]);
+        Ok(constructor_faults(&parsed, TABLE).len())
+    };
+    let good = r#"
+        fn prepare_b(c: Charge) {
+            match c {
+                Charge::Unary => guard::GuardInput::prepare_b_unary(a),
+                Charge::Streaming { .. } => GuardInput::prepare_b_stream(a),
+            };
+        }
+        fn open() { let _ = GuardInput::same_context_stream_open(a); }
+        // GuardInput::prepare_a
+        fn named_only() { let s = "GuardInput::prepare_a"; }
+        #[cfg(test)]
+        mod tests { fn t() { GuardInput::prepare_a(a); } }
+    "#;
+    assert_eq!(faults(good)?, 0);
+    // A same-context open built with Prepare-B's constructor: one call no row
+    // names, and one row with no call.
+    let wrong_path = good.replace(
+        "GuardInput::same_context_stream_open(a)",
+        "GuardInput::prepare_b_stream(a)",
+    );
+    assert_eq!(faults(&wrong_path)?, 2);
+    // The unary arm built with the streaming constructor.
+    let wrong_arm = good.replace(
+        "Charge::Unary => guard::GuardInput::prepare_b_unary(a)",
+        "Charge::Unary => guard::GuardInput::prepare_b_stream(a)",
+    );
+    assert_eq!(faults(&wrong_arm)?, 2);
+    // A response constructor is a different type.
+    let wrong_type = good.replace(
+        "GuardInput::same_context_stream_open(a)",
+        "ResponseGuardInput::same_context_stream_open(a)",
+    );
+    assert_eq!(faults(&wrong_type)?, 2);
+    // A qualified path is a reference like any other: the right constructor
+    // matches its row, another path's does not.
+    let qualified = good.replace(
+        "GuardInput::same_context_stream_open(a)",
+        "<GuardInput>::same_context_stream_open(a)",
+    );
+    assert_eq!(faults(&qualified)?, 0);
+    let qualified_wrong = good.replace(
+        "GuardInput::same_context_stream_open(a)",
+        "<GuardInput>::prepare_b_stream(a)",
+    );
+    assert_eq!(faults(&qualified_wrong)?, 2);
+    // Another path's constructor taken as a function value and called
+    // through a local.
+    let function_value = good.replace(
+        "let _ = GuardInput::same_context_stream_open(a);",
+        "let f = GuardInput::prepare_b_stream; let _ = f(a);",
+    );
+    assert_eq!(faults(&function_value)?, 2);
+    // A renaming `use`, and a type alias: the other name is a fault, and the
+    // open's row, whose call goes through it, has no reference.
+    for other_name in [
+        "use scp_protocol::context::outlets::guard::GuardInput as G;",
+        "type G = scp_protocol::context::outlets::guard::GuardInput<'static>;",
+    ] {
+        let aliased = format!(
+            "{other_name}\n{}",
+            good.replace(
+                "GuardInput::same_context_stream_open(a)",
+                "G::same_context_stream_open(a)",
+            )
+        );
+        assert_eq!(faults(&aliased)?, 2, "{other_name}");
+    }
+    // A `use` that keeps the name is no alias.
+    let plain_use = format!("use scp_protocol::context::outlets::guard::GuardInput;\n{good}");
+    assert_eq!(faults(&plain_use)?, 0);
     Ok(())
 }

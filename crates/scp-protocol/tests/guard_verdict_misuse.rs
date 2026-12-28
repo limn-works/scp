@@ -2,60 +2,86 @@
 //! (`07-trust-validation-and-capabilities.md` §7.3.8 "The invocation guard").
 //!
 //! A verdict literal does not build: the `compile_fail,E0603` doctest on
-//! `evaluate_all_layers` writes `CounterVerdict(())`. `cargo nextest` runs no
-//! doctest, so this file holds the positive control: the verdicts a caller
-//! obtains from their evaluators build, and the guard evaluates them.
+//! `evaluate_all_layers` writes `CounterVerdict(())`, and the
+//! `compile_fail,E0451` doctests on `PresentedCaveats` and `StreamCaveats`
+//! write their fields. `cargo nextest` runs no doctest, so this file holds
+//! the positive control: the caveats a caller obtains from the token's own
+//! verdicts build, and the guard evaluates them.
 
 use scp_did::DID;
 use scp_protocol::context::outlets::guard::{
-    CaveatLayer, CounterVerdict, EconomyLayer, GuardInput, GuardLayer, InboundLayer, OutboundLayer,
-    ValueVerdict, evaluate_all_layers,
+    CounterVerdict, GuardInput, GuardLayer, Invocation, StreamCaveats, ValueVerdict,
+    evaluate_all_layers,
 };
 use scp_protocol::economy::types::Amount;
-use scp_protocol::trust::caveats::InvocationCaveats;
+use scp_protocol::trust::caveats::{InvocationCaveatBinding, InvocationCaveats};
 
-/// A value verdict from `ValueVerdict::check` and a counter verdict from
-/// `CounterVerdict::consume_on` reach the guard; a refused value caveat is the
-/// guard's denial.
+/// A value verdict from `ValueVerdict::check` and the presented caveats
+/// `CounterVerdict::consume_on` builds from it reach the guard through the
+/// unary Prepare-B constructor, and `StreamCaveats::reserved_at_open` through
+/// the streaming one; a refused value caveat is the guard's denial on both.
 #[test]
 fn evaluator_verdicts_reach_the_guard() {
     let invoker = DID("did:dht:z6MkGuardVerdictInvoker".to_owned());
     let mut caveats = InvocationCaveats::empty();
     caveats.allowed_target_dids = Some(vec![DID("did:dht:z6MkAllowedTarget".to_owned())]);
+    let binding = InvocationCaveatBinding {
+        caveats,
+        ucan_cid: "cid-guard-verdict".to_owned(),
+        ancestors: Vec::new(),
+    };
     let input = serde_json::json!({});
-    let cost = Amount::new(0);
+    let call = Invocation {
+        now_secs: 0,
+        invoker: &invoker,
+        input: &input,
+        cost: Amount::new(0),
+    };
+    let records = std::collections::HashMap::new();
     for (target, admits) in [
         ("did:dht:z6MkAllowedTarget", true),
         ("did:dht:z6MkOtherTarget", false),
     ] {
         let target = DID(target.to_owned());
-        let value = ValueVerdict::check(&caveats, &input, cost, None, Some(&target));
-        let (counters, _) = CounterVerdict::consume_on(
-            &std::collections::HashMap::new(),
-            "cid-guard-verdict",
-            &caveats,
-            &[],
-            cost,
-            0,
+        let expected = if admits {
+            Ok(())
+        } else {
+            Err(GuardLayer::CaveatValue)
+        };
+        let (presented, staged) = CounterVerdict::consume_on(
+            ValueVerdict::check(&binding, call, None, Some(&target)),
+            &records,
         );
-        let verdict = evaluate_all_layers(&GuardInput {
-            now_secs: 0,
-            invoker: &invoker,
-            input: &input,
-            cost,
-            caveats: CaveatLayer::presented(&caveats, value, counters),
-            outbound: OutboundLayer::enforced_by_caller(),
-            inbound: InboundLayer::carried(None, None),
-            economy: EconomyLayer::charged_by_caller(),
-        });
+        assert!(
+            staged.is_none(),
+            "no counter-bearing caveat stages no record"
+        );
+        let unary = evaluate_all_layers(&GuardInput::prepare_b_unary(
+            call,
+            Some(presented),
+            None,
+            None,
+        ));
         assert_eq!(
-            verdict.map_err(|denial| denial.layer),
-            if admits {
-                Ok(())
-            } else {
-                Err(GuardLayer::CaveatValue)
-            },
-            "target {target:?}"
+            unary.map_err(|d| d.layer),
+            expected,
+            "unary, target {target:?}"
+        );
+        let stream = evaluate_all_layers(&GuardInput::prepare_b_stream(
+            call,
+            Some(StreamCaveats::reserved_at_open(ValueVerdict::check(
+                &binding,
+                call,
+                None,
+                Some(&target),
+            ))),
+            None,
+            None,
+        ));
+        assert_eq!(
+            stream.map_err(|d| d.layer),
+            expected,
+            "stream, target {target:?}"
         );
     }
 }

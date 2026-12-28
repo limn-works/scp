@@ -496,14 +496,16 @@ pub(crate) async fn outlet_stream_open_on(
                 code: codes::PERM_3001.to_owned(),
             })
         })?;
-    let ucan_cid = scp_core::crypto::ucan::revoke::compute_revocation_cid(&invocation_ucan.encoded);
-    let caveats = {
-        use scp_core::crypto::ucan::validate::CaveatResolver as _;
-        scp_core::crypto::ucan::validate::TokenNbCaveatResolver
-            .resolve_caveats(&invocation_ucan)
-            .unwrap_or_else(scp_core::trust::caveats::InvocationCaveats::empty)
-    };
-    let has_caveats = caveats != scp_core::trust::caveats::InvocationCaveats::empty();
+    let value_caveat_binding =
+        scp_ffi_common::invocation_caveat_binding(&invocation_ucan, proof_tokens.as_deref())
+            .map_err(|e| {
+                napi::Error::from(ScpNapiError::Permission {
+                    message: format!("invocation UCAN chain for '{outlet_id}': {e}"),
+                    code: codes::PERM_3001.to_owned(),
+                })
+            })?;
+    let ucan_cid = value_caveat_binding.ucan_cid.clone();
+    let caveats = value_caveat_binding.caveats.clone();
 
     // §5.4.5 caveats binding. The runtime RECOMPUTES this at open from
     // `(ucan_cid, request_id, invoker_did, declared_estimate.unwrap_or(0),
@@ -621,7 +623,7 @@ pub(crate) async fn outlet_stream_open_on(
         reserved_escrow: scp_core::economy::Amount::new(0),
         declared_estimated_chunk_count: estimated_chunk_count,
         credit_window: 0,
-        caveats: caveats.clone(),
+        caveats,
         invoker_pk,
         operator_signer,
         stream_credit_stall_secs: 0,
@@ -633,25 +635,10 @@ pub(crate) async fn outlet_stream_open_on(
         economic_policy_snapshot: None,
     };
 
-    // The §7.3.8 value-caveat binding drives the post-input hook + counter
-    // reservation. `None` when the token narrows to nothing.
-    let value_caveat_binding = if has_caveats {
-        Some(
-            scp_ffi_common::invocation_caveat_binding(
-                &invocation_ucan,
-                caveats,
-                proof_tokens.as_deref(),
-            )
-            .map_err(|e| {
-                napi::Error::from(ScpNapiError::Permission {
-                    message: format!("invocation UCAN chain for '{outlet_id}': {e}"),
-                    code: codes::PERM_3001.to_owned(),
-                })
-            })?,
-        )
-    } else {
-        None
-    };
+    // The §7.3.8 value-caveat binding drives the post-input hook and the
+    // counter reservation; a token whose `nb` carries no caveat presents
+    // empty caveats, which admit and reserve nothing.
+    let value_caveat_binding = Some(value_caveat_binding);
 
     let outlet_id_typed: scp_core::context::outlets::OutletId = outlet_id.clone();
     let invoker_did_typed: scp_did::DID = caller_did.clone().into();
@@ -1370,13 +1357,15 @@ pub(crate) async fn outlet_streaming_saga_open_on(
                 code: codes::PERM_3001.to_owned(),
             })
         })?;
-    let ucan_cid = scp_core::crypto::ucan::revoke::compute_revocation_cid(&invocation_ucan.encoded);
-    let caveats = {
-        use scp_core::crypto::ucan::validate::CaveatResolver as _;
-        scp_core::crypto::ucan::validate::TokenNbCaveatResolver
-            .resolve_caveats(&invocation_ucan)
-            .unwrap_or_else(scp_core::trust::caveats::InvocationCaveats::empty)
-    };
+    let scp_core::trust::caveats::InvocationCaveatBinding {
+        caveats, ucan_cid, ..
+    } = scp_ffi_common::invocation_caveat_binding(&invocation_ucan, proof_tokens.as_deref())
+        .map_err(|e| {
+            napi::Error::from(ScpNapiError::Permission {
+                message: format!("invocation UCAN chain for '{outlet_registration_id}': {e}"),
+                code: codes::PERM_3001.to_owned(),
+            })
+        })?;
 
     // §5.4.5 caveats binding. The runtime RECOMPUTES this at open from
     // `(ucan_cid, request_id, invoker_did, declared_estimate.unwrap_or(0),

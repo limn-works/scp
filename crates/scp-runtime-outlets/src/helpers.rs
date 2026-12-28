@@ -51,7 +51,7 @@
 //! off-lock-executor invariant the legacy lock-split protected, expressed
 //! in the actor model.
 
-use scp_runtime_core::context::outlets::invoke::InvocationCaveatBinding;
+use scp_protocol::trust::caveats::InvocationCaveatBinding;
 use scp_runtime_core::context::shared::outlets::{
     OutletEconomyReservation, OutletEconomyTicket, OutletSettleOutcome, OutletSettleRequest,
     SCP_OUTLET_6089_MARKER, StreamEconomyReservation, authorize_and_capture_stream_billed,
@@ -62,14 +62,15 @@ use std::collections::HashMap;
 use scp_did::DID;
 use scp_protocol::context::ContextError;
 use scp_protocol::context::ContextState;
+use scp_protocol::context::outlets::guard::{
+    CounterVerdict, GuardDenial, GuardDetail, GuardInput, GuardLayer, Invocation, PresentedCaveats,
+    RateExhausted, ValueVerdict, evaluate_all_layers,
+};
+use scp_protocol::context::outlets::interface::{OutboundPolicy, RateVerdict};
 use scp_protocol::economy::policy::ObservableMetrics;
 use scp_protocol::economy::types::{Amount, PaymentAdapterRef};
 use scp_protocol::trust::CaveatKind;
-
-use scp_protocol::context::outlets::guard::{
-    CaveatLayer, CounterVerdict, EconomyLayer, GuardDenial, GuardDetail, GuardInput, GuardLayer,
-    InboundLayer, OutboundLayer, RateExhausted, ValueVerdict, evaluate_all_layers,
-};
+use scp_protocol::trust::caveat_counters::StagedCounters;
 use scp_runtime_core::context::ContextHandle;
 use scp_runtime_core::context::actor::deps::ActorDeps;
 use scp_runtime_core::context::domains::{ReserveOutletEconomyRequest, ReservePath};
@@ -414,25 +415,6 @@ pub async fn reserve_outlet_economy(
     let clock = deps.clock.as_ref();
     let payment_adapter = deps.payment_adapter.clone();
 
-    // The counter records of every chain holder (the invocation token and
-    // each ancestor carrying a counter-bearing cap), copied so the guard's
-    // counter verdict is computed on copies (spec §7.3.8 "The invocation
-    // guard": no counter is written until every layer admits; "Caveat
-    // counters": a cap bounds its token's subtree).
-    let counter_records: HashMap<String, scp_protocol::trust::caveat_counters::CaveatCounters> =
-        caveat_binding
-            .map(|binding| {
-                binding
-                    .counter_holders()
-                    .filter_map(|(ucan_cid, _)| {
-                        cell.class_s()
-                            .caveat_counters
-                            .get(ucan_cid)
-                            .map(|record| (ucan_cid.to_owned(), record.clone()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
     // The target of a same-context invocation is this context (spec 07
     // §7.3.8 "The invocation guard").
     let same_context_target = DID(context_id.to_owned());
@@ -444,6 +426,9 @@ pub async fn reserve_outlet_economy(
     let economic_policy;
     let action_cost;
     let staged_counters;
+    // What the counter consume took, which a settle of an outlet that never
+    // ran returns.
+    let consumed_counters;
     // The caller interface's windows as the consume found them, returned by
     // every failure that follows the consume.
     let windows_taken;
@@ -463,8 +448,11 @@ pub async fn reserve_outlet_economy(
         // windows. The supervisor proved the interface exists before the saga
         // began (`SCP-SAGA-13062`) and Prepare-A re-checked it in this actor
         // turn, so a missing row is refused, never admitted unbounded.
-        let (outbound_policy, outbound_rate) = match path {
-            ReservePath::SameContext { .. } => (None, None),
+        // `None` on the same-context path, which crosses no interface.
+        let layers = match path {
+            ReservePath::SameContext { caveat_binding } => {
+                ReserveLayers::SameContext { caveat_binding }
+            }
             ReservePath::CrossContextCaller {
                 outlet_registration_id,
             } => {
@@ -481,10 +469,10 @@ pub async fn reserve_outlet_economy(
                         ),
                     )));
                 };
-                (
-                    Some(interface.outbound_policy.clone()),
-                    Some(interface.outbound_rate_verdict(invoker_did, clock)),
-                )
+                ReserveLayers::CallerInterface {
+                    outbound_policy: interface.outbound_policy.clone(),
+                    rate: interface.outbound_rate_verdict(invoker_did, clock),
+                }
             }
         };
 
@@ -563,6 +551,8 @@ pub async fn reserve_outlet_economy(
         // `&economic_policy` / `&message_pricing` — the disjoint borrows the
         // cost and the guard need at once; scoped so it drops before the
         // rollback below (NLL).
+        // The token records the counter verdict reads, under the token's CID.
+        let counter_records = &view.class_s().caveat_counters;
         let guarded = {
             let borrows = view.governance_class_c_mut().economy_pre_check_borrows();
             let economy = OutletEconomyContext {
@@ -583,53 +573,57 @@ pub async fn reserve_outlet_economy(
             outlet_action_cost(&economy, invoker_did)
                 .map_err(|err| ReserveOutletError::Failed(invocation_error_to_context(err)))
                 .and_then(|cost| {
-                    // The §7.3.8 counter verdict, staged on copies of every
-                    // chain holder's record: nothing is written until every
-                    // layer admits. A chain with no counter-bearing caveat
-                    // stages nothing.
-                    let mut staged = Vec::new();
-                    let adapter: Option<PaymentAdapterRef> =
-                        payment_adapter.as_ref().map(|a| a.adapter_id().to_owned());
-                    let caveats = match (caveat_binding, path) {
-                        (_, ReservePath::CrossContextCaller { .. }) => CaveatLayer::run_at_target(),
-                        (Some(binding), ReservePath::SameContext { .. }) => {
-                            let (counters, chain_staged) =
-                                consume_caveat_counters(&counter_records, binding, cost, now_secs);
-                            staged = chain_staged;
-                            // The §7.3.8 synchronous local caveat check, for
-                            // the guard's value layer; it consumes nothing.
-                            let value = ValueVerdict::check(
-                                &binding.caveats,
-                                input,
-                                cost,
-                                adapter.as_ref(),
-                                Some(&same_context_target),
-                            );
-                            CaveatLayer::presented(&binding.caveats, value, counters)
+                    let invocation = Invocation {
+                        now_secs,
+                        invoker: invoker_did,
+                        input,
+                        cost,
+                    };
+                    let mut staged = None;
+                    let guard_input = match layers {
+                        // The presented token's caveat layers: the value
+                        // verdict from its own caveats (the §7.3.8
+                        // synchronous local check, which consumes nothing),
+                        // then the counter verdict on copies of the records
+                        // of its token and of every capped ancestor. Nothing
+                        // is written until every layer admits.
+                        ReserveLayers::SameContext { caveat_binding } => {
+                            let adapter: Option<PaymentAdapterRef> =
+                                payment_adapter.as_ref().map(|a| a.adapter_id().to_owned());
+                            let presented = caveat_binding.map(|binding| {
+                                let value = ValueVerdict::check(
+                                    binding,
+                                    invocation,
+                                    adapter.as_ref(),
+                                    Some(&same_context_target),
+                                );
+                                let (presented, consumed) =
+                                    consume_caveat_counters(value, counter_records);
+                                staged = consumed;
+                                presented
+                            });
+                            GuardInput::same_context_reserve(
+                                invocation,
+                                presented,
+                                spending_ucan,
+                                economy.budget_tracker,
+                            )
                         }
-                        (None, ReservePath::SameContext { .. }) => CaveatLayer::none_presented(),
-                    };
-                    let (outbound, inbound) = match (outbound_policy.as_ref(), outbound_rate) {
-                        (Some(policy), Some(rate)) => (
-                            OutboundLayer::carried(policy.as_ref(), rate),
-                            InboundLayer::enforced_by_target(),
+                        // Prepare-A: the target resolves the token and runs
+                        // its caveat layers.
+                        ReserveLayers::CallerInterface {
+                            ref outbound_policy,
+                            rate,
+                        } => GuardInput::prepare_a(
+                            invocation,
+                            outbound_policy.as_ref(),
+                            rate,
+                            spending_ucan,
+                            economy.budget_tracker,
                         ),
-                        _ => (OutboundLayer::same_context(), InboundLayer::same_context()),
                     };
-                    guard_reserve(
-                        &GuardInput {
-                            now_secs,
-                            invoker: invoker_did,
-                            input,
-                            cost,
-                            caveats,
-                            outbound,
-                            inbound,
-                            economy: EconomyLayer::carried(spending_ucan, economy.budget_tracker),
-                        },
-                        caveat_binding,
-                    )
-                    .map(|()| (cost, staged))
+                    guard_reserve(&guard_input, invoker_did, cost, caveat_binding)
+                        .map(|()| (cost, staged))
                 })
         };
         // The guard admitted: consume the caller interface's two §6.2.0.2
@@ -672,7 +666,9 @@ pub async fn reserve_outlet_economy(
         match guarded {
             Ok((cost, staged, taken)) => {
                 action_cost = cost;
-                staged_counters = staged;
+                let (staged_records, consumed) = staged.map(StagedCounters::into_parts).unzip();
+                staged_counters = staged_records.unwrap_or_default();
+                consumed_counters = consumed;
                 windows_taken = taken;
             }
             Err(err) => {
@@ -924,6 +920,9 @@ pub async fn reserve_outlet_economy(
         policy_for_capture: economic_policy,
         metrics_for_capture: metrics,
         needs_hard_rate_limit_refund: true,
+        // The counters a same-context reserve consumed above, which a settle
+        // of an outlet that never ran returns.
+        consumed_counters: consumed_counters.map(Box::new),
         consumed: false,
     };
 
@@ -2302,6 +2301,25 @@ pub async fn settle_outlet_economy(
             rollback_outlet_economy(cell.class_c_view(), deps, ticket).await;
             Ok(OutletSettleOutcome::default())
         }
+        OutletSettleRequest::NotRun { mut ticket, .. } => {
+            // The outlet never ran: reverse the reservation, then return the
+            // caveat counters the reserve consumed (spec 07 §7.3.8, "a denied
+            // call consumes none of them") under the same fail-closed persist
+            // that consumed them.
+            let counters = ticket.consumed_counters.take();
+            rollback_outlet_economy(cell.class_c_view(), deps, ticket).await;
+            if let Some(counters) = counters {
+                cell.commit_class_s_keep(deps, context_id, |mut view| {
+                    scp_protocol::trust::caveat_counters::return_unrun_call(
+                        &mut view.rest_mut().class_s_mut().caveat_counters,
+                        *counters,
+                    );
+                    Ok(())
+                })
+                .await?;
+            }
+            Ok(OutletSettleOutcome::default())
+        }
     }
 }
 
@@ -2309,32 +2327,40 @@ pub async fn settle_outlet_economy(
 // §7.3.8 value-caveat counter enforcement (reserve-phase helpers)
 // ---------------------------------------------------------------------------
 
-/// Stages one invocation's consume on the counters of the binding's token and
-/// of every capped ancestor (spec 07 §7.3.8 "Caveat counters": a cap bounds
-/// its token's subtree), through the guard's counter verdict.
+/// The presented caveats of a same-context unary reserve: `value`, the
+/// token's value verdict, and the counter verdict of consuming every
+/// counter-bearing §7.3.8 caveat on copies of the records `records` holds
+/// under the CIDs of the token and of every capped ancestor (spec 07 §7.3.8
+/// "Caveat counters": a cap bounds its token's subtree).
 ///
-/// **All-or-nothing.** The consume runs on copies of `records`; the staged
-/// records come back only when every level admits, and the caller writes
-/// them inside a `commit_class_s_keep`-family closure (ADR-049 §9) only once
-/// every other layer admits too, so a coalesce-window crash cannot
-/// un-consume a cap. A refusal at any level stages nothing.
-fn consume_caveat_counters(
+/// **All-or-nothing.** The consume runs on copies; the staged records come
+/// back only when every level admits, and the reserve writes them inside a
+/// `commit_class_s_keep`-family combinator (ADR-049 §9) only once every other
+/// layer admits too, so a coalesce-window crash cannot un-consume a cap. A
+/// refusal at any level stages nothing.
+///
+/// Field→counter map (§7.3.8): `max_calls` = `try_consume(MaxCalls, 1, cap)`;
+/// `amount_max_cumulative` = `try_consume(AmountCumulative, action_cost, cap)`;
+/// `rate_window` = `try_consume(RateWindow, 0, max, window_secs)`.
+fn consume_caveat_counters<'a>(
+    value: ValueVerdict<'a>,
     records: &HashMap<String, scp_protocol::trust::caveat_counters::CaveatCounters>,
-    binding: &InvocationCaveatBinding,
-    action_cost: Amount,
-    now_secs: u64,
-) -> (
-    CounterVerdict,
-    Vec<(String, scp_protocol::trust::caveat_counters::CaveatCounters)>,
-) {
-    CounterVerdict::consume_on(
-        records,
-        &binding.ucan_cid,
-        &binding.caveats,
-        &binding.ancestors,
-        action_cost,
-        now_secs,
-    )
+) -> (PresentedCaveats<'a>, Option<StagedCounters>) {
+    CounterVerdict::consume_on(value, records)
+}
+
+/// The layers of a reserve that differ by its path: a same-context reserve
+/// carries the presented token's caveats; the caller side of a cross-context
+/// invocation carries the caller interface's `OutboundPolicy` and its window
+/// verdict.
+enum ReserveLayers<'b> {
+    SameContext {
+        caveat_binding: Option<&'b InvocationCaveatBinding>,
+    },
+    CallerInterface {
+        outbound_policy: Option<OutboundPolicy>,
+        rate: RateVerdict,
+    },
 }
 
 /// Runs the invocation guard (spec §7.3.8 "The invocation guard") for the
@@ -2343,6 +2369,8 @@ fn consume_caveat_counters(
 /// denial nothing was written.
 fn guard_reserve(
     input: &GuardInput<'_>,
+    invoker: &DID,
+    cost: Amount,
     caveat_binding: Option<&InvocationCaveatBinding>,
 ) -> Result<(), ReserveOutletError> {
     evaluate_all_layers(input).map_err(|denial| {
@@ -2356,8 +2384,8 @@ fn guard_reserve(
         );
         ReserveOutletError::Denied {
             denial,
-            invoker: input.invoker.clone(),
-            cost: input.cost,
+            invoker: invoker.clone(),
+            cost,
         }
     })
 }
@@ -2815,6 +2843,7 @@ mod tests {
     /// no-rollback (KEEP-on-persist-failure) guarantee.
     #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     mod caveat_enforcement {
+        use std::collections::HashMap;
         use std::sync::Arc;
 
         use scp_clock::Clock as _;
@@ -2830,10 +2859,10 @@ mod tests {
         use scp_protocol::context::ContextError;
         use scp_protocol::context::ContextState;
         use scp_protocol::trust::caveat_counters::CaveatCounters;
+        use scp_protocol::trust::caveats::InvocationCaveatBinding;
         use scp_runtime_core::context::actor::class_s::ClassSCell;
         use scp_runtime_core::context::actor::deps::ActorDeps;
         use scp_runtime_core::context::actor::state::PerContextState;
-        use scp_runtime_core::context::outlets::invoke::InvocationCaveatBinding;
         use scp_runtime_core::context::outlets::invoke::InvocationError;
 
         /// SCP-OUT-031 PR-2a root-cause proof: the runtime → `ContextError`
@@ -3023,6 +3052,64 @@ mod tests {
             let mut c = InvocationCaveats::empty();
             c.max_calls = Some(cap);
             c
+        }
+
+        // -------------------------------------------------------------------
+        // Pure `consume_caveat_counters` helper
+        // -------------------------------------------------------------------
+
+        /// The staging helper consumes on a copy of the record stored under
+        /// the token's own CID and reports the counter kind that has no
+        /// capacity left: `amount_max_cumulative` (already 3 of 3) refuses,
+        /// so the guard denies on the counter layer, nothing is staged and
+        /// the stored record is untouched.
+        #[test]
+        fn consume_caveat_counters_reports_the_exhausted_kind() {
+            use scp_protocol::context::outlets::guard::{
+                GuardDetail, GuardInput, GuardLayer, Invocation, ValueVerdict, evaluate_all_layers,
+            };
+            let mut caveats = InvocationCaveats::empty();
+            caveats.max_calls = Some(5);
+            caveats.amount_max_cumulative = Some(Amount::new(3));
+            let binding = InvocationCaveatBinding {
+                caveats,
+                ucan_cid: "cid-exhausted".to_owned(),
+                ancestors: Vec::new(),
+            };
+            let records = HashMap::from([(
+                binding.ucan_cid.clone(),
+                CaveatCounters {
+                    amount_cumulative_used: 3,
+                    ..Default::default()
+                },
+            )]);
+            let invoker = DID(INVOKER.to_owned());
+            let input = serde_json::json!({});
+            let call = Invocation {
+                now_secs: 1_000,
+                invoker: &invoker,
+                input: &input,
+                cost: Amount::new(1),
+            };
+            let (presented, staged) = super::super::consume_caveat_counters(
+                ValueVerdict::check(&binding, call, None, None),
+                &records,
+            );
+            let budget = scp_protocol::economy::budget::MemberBudgetTracker::new();
+            let denial = evaluate_all_layers(&GuardInput::same_context_reserve(
+                call,
+                Some(presented),
+                None,
+                &budget,
+            ))
+            .expect_err("amount cap already met — the consume must refuse");
+            assert_eq!(denial.layer, GuardLayer::CaveatCounter);
+            assert!(matches!(
+                denial.detail,
+                GuardDetail::CounterExhausted(CaveatKind::AmountCumulative)
+            ));
+            assert!(staged.is_none(), "a refusal stages nothing");
+            assert_eq!(records["cid-exhausted"].max_calls_used, 0);
         }
 
         /// A guard counter denial maps to the Authorization-class
@@ -3456,6 +3543,100 @@ mod tests {
                 1,
                 "exactly one call consumed"
             );
+        }
+
+        /// A settle of an outlet that never ran (`NotRun`: the pre-run check,
+        /// the MCP Invoke check, refused a call the reserve admitted, as a
+        /// replay) returns what the reserve took: the `max_calls` slot, so the
+        /// next call admits, and the hard-rate token. A settle of an outlet
+        /// that may have run (`Rollback`) returns the hard-rate token and keeps
+        /// the counter consumed.
+        #[tokio::test]
+        async fn not_run_settle_returns_the_counters_and_the_hard_rate_token() {
+            use scp_runtime_core::context::shared::outlets::OutletSettleRequest;
+            let deps = build_deps(Box::new(OkPersistence)).await;
+            let invoker = DID(INVOKER.to_owned());
+            let caveats = max_calls_caveats(1);
+            let binding = InvocationCaveatBinding {
+                caveats: caveats.clone(),
+                ucan_cid: "cid-not-run".to_owned(),
+                ancestors: Vec::new(),
+            };
+            let input = serde_json::json!({});
+            let now = 1_700_000_100;
+            let context_id = ctx_key();
+            // The hard-rate tokens a bucket holds for INVOKER at `now`,
+            // counted by draining it.
+            let drain = |cell: &mut ClassSCell| {
+                let mut n = 0u32;
+                while n < 1_000
+                    && super::super::try_consume_hard_rate_limit(cell.class_c_view(), &invoker, now)
+                {
+                    n += 1;
+                }
+                n
+            };
+            let full = drain(&mut ClassSCell::new_for_test(active_state()));
+            assert!(full > 0, "the default bucket admits a call");
+
+            for (not_run, used_after, admits_again) in [(true, 0, true), (false, 1, false)] {
+                let mut cell = ClassSCell::new_for_test(active_state());
+                let request = || ReserveOutletEconomyRequest {
+                    context_id: &context_id,
+                    invoker_did: &invoker,
+                    spending_ucan: None,
+                    path: ReservePath::SameContext {
+                        caveat_binding: Some(&binding),
+                    },
+                    input: &input,
+                    now_secs: now,
+                };
+                let reservation = super::super::reserve_outlet_economy(&mut cell, &deps, request())
+                    .await
+                    .expect("the first call within max_calls=1 admits");
+                assert_eq!(
+                    cell.class_s().caveat_counters["cid-not-run"].max_calls_used,
+                    1
+                );
+                let settle = if not_run {
+                    OutletSettleRequest::NotRun {
+                        generation: reservation.generation,
+                        ticket: reservation.ticket,
+                    }
+                } else {
+                    OutletSettleRequest::Rollback {
+                        generation: reservation.generation,
+                        ticket: reservation.ticket,
+                    }
+                };
+                super::super::settle_outlet_economy(
+                    &mut cell,
+                    &deps,
+                    &context_id,
+                    &invoker,
+                    settle,
+                )
+                .await
+                .expect("the settle runs on the reserving actor");
+                assert_eq!(
+                    cell.class_s().caveat_counters["cid-not-run"].max_calls_used,
+                    used_after,
+                    "not_run={not_run}"
+                );
+                let again = super::super::reserve_outlet_economy(&mut cell, &deps, request()).await;
+                assert_eq!(again.is_ok(), admits_again, "not_run={not_run}");
+                if let Ok(reservation) = again {
+                    reservation.ticket.void_external_and_consume(None).await;
+                    // The admitted call holds one token; give it back so the
+                    // drain counts the bucket the settle left.
+                    super::super::refund_hard_rate_limit(cell.class_c_view(), &invoker);
+                }
+                assert_eq!(
+                    drain(&mut cell),
+                    full,
+                    "not_run={not_run}: the settle returned the token"
+                );
+            }
         }
 
         /// Counters are keyed by `ucan_cid`, and a guard denial writes none:

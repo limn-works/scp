@@ -78,9 +78,24 @@
 //! use scp_core::context::outlets::invoke::invoke_outlet_cross_context;
 //! ```
 //!
-//! ```compile_fail,E0599
-//! fn open(supervisor: &std::sync::Arc<scp_core::context::supervisor::Supervisor>) {
-//!     let _ = supervisor.open_outlet_stream_cross_context();
+//! The Supervisor entry has no method of that name, whatever its parameters:
+//! the call below resolves to the local trait only while `Supervisor` has no
+//! inherent method `open_outlet_stream_cross_context`. An inherent method takes
+//! precedence over a trait method, so a returned one with any signature
+//! breaks this example. (A `compile_fail` call with no arguments would also
+//! fail on a returned method that takes arguments, for the wrong reason.)
+//!
+//! ```
+//! use std::sync::Arc;
+//! use scp_core::context::supervisor::Supervisor;
+//! trait Deleted {
+//!     fn open_outlet_stream_cross_context(&self) -> u8 {
+//!         0
+//!     }
+//! }
+//! impl Deleted for Arc<Supervisor> {}
+//! fn open(supervisor: &Arc<Supervisor>) -> u8 {
+//!     supervisor.open_outlet_stream_cross_context()
 //! }
 //! ```
 //!
@@ -306,9 +321,6 @@ pub mod context {
     }
     pub mod outlets {
         pub use scp_protocol::context::outlets::*;
-        // §7.3.8 caveat/CID coupling minted by the FFI bridges (see
-        // `Supervisor::invoke_outlet_with_economy`).
-        pub use scp_runtime_core::context::InvocationCaveatBinding;
         pub use scp_runtime_core::context::outlets::invoke;
         pub use scp_runtime_core::context::outlets::invoke::{
             InvocationError, has_outlet_call_capability, has_outlet_invocation_capability,

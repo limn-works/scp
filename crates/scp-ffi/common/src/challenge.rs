@@ -685,6 +685,7 @@ async fn invoke_evaluator_outlet(
                     None,
                     None,
                     Some(timeout_ms),
+                    || Ok(()),
                     executor,
                 )
                 .await

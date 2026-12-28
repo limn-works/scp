@@ -843,9 +843,7 @@ fn prepare_a_streaming(
         Result<scp_runtime_core::context::actor::commands::PrepareAStreamingOutcome, ContextError>,
     >,
 ) -> Outcome<()> {
-    use scp_protocol::context::outlets::guard::{
-        CaveatLayer, EconomyLayer, GuardInput, InboundLayer, OutboundLayer, evaluate_all_layers,
-    };
+    use scp_protocol::context::outlets::guard::{GuardInput, Invocation, evaluate_all_layers};
     use scp_runtime_core::context::actor::commands::PrepareAStreamingOutcome;
 
     let refuse = |reply: tokio::sync::oneshot::Sender<_>, rej: SagaReject, mutated: bool| {
@@ -875,16 +873,16 @@ fn prepare_a_streaming(
             .find(|i| i.outlet_id == outlet_registration_id);
         let rate = interface.map(|i| i.outbound_rate_verdict(caller_did, deps.clock.as_ref()));
         match (interface, rate) {
-            (Some(interface), Some(rate)) => evaluate_all_layers(&GuardInput {
-                now_secs: deps.clock.now_secs(),
-                invoker: caller_did,
-                input: &fields.input,
-                cost: zero,
-                caveats: CaveatLayer::run_at_target(),
-                outbound: OutboundLayer::carried(interface.outbound_policy.as_ref(), rate),
-                inbound: InboundLayer::enforced_by_target(),
-                economy: EconomyLayer::charged_from_stream_escrow(),
-            }),
+            (Some(interface), Some(rate)) => evaluate_all_layers(&GuardInput::prepare_a_stream(
+                Invocation {
+                    now_secs: deps.clock.now_secs(),
+                    invoker: caller_did,
+                    input: &fields.input,
+                    cost: zero,
+                },
+                interface.outbound_policy.as_ref(),
+                rate,
+            )),
             _ => {
                 return refuse(
                     reply,
@@ -1517,12 +1515,12 @@ fn receipt_provenance_refusal(
     };
     let provenance =
         ResponseProvenance::of_receipt(receipt, target_signer.verifying_key().ok().as_ref());
-    evaluate_response_layers(&ResponseGuardInput {
-        output_jcs_len: receipt.output_jcs.len(),
-        inbound: None,
+    evaluate_response_layers(&ResponseGuardInput::with_provenance(
+        receipt.output_jcs.len(),
+        None,
         require_provenance,
         provenance,
-    })
+    ))
     .err()
     .map(|denial| {
         saga_reject!(
@@ -1635,7 +1633,7 @@ enum PrepareBCharge {
 struct PrepareBAdmitted {
     /// The token B resolved and validated: its caveats and CID. `None` for an
     /// ungated outlet.
-    caveat_binding: Option<scp_runtime_core::context::outlets::invoke::InvocationCaveatBinding>,
+    caveat_binding: Option<scp_protocol::trust::caveats::InvocationCaveatBinding>,
     /// The counter records of the token and of every capped ancestor after
     /// this invocation's consume, computed on copies, keyed by each token's
     /// CID; empty when nothing is consumed at staging.
@@ -1794,6 +1792,13 @@ fn validate_ucan_rebind(
 
     for required_cap in &required_caps {
         validate_ucan(&token, required_cap, &mut ctx).map_err(|e| {
+            if let Some(reject) =
+                query_origin_refusal(state, req, registration, &target_hex, |stem| {
+                    validate_ucan(&token, stem, &mut ctx).is_ok()
+                })
+            {
+                return reject;
+            }
             saga_reject!(
                 13013,
                 PermissionDenied,
@@ -1821,14 +1826,7 @@ fn prepare_b_charge(
     registration: &scp_protocol::context::outlets::registration::OutletRegistrationTerms,
     req: &PrepareBRequest,
     charge: PrepareBCharge,
-) -> Result<
-    (
-        scp_protocol::economy::types::Amount,
-        scp_protocol::context::outlets::guard::EconomyLayer<'static>,
-    ),
-    SagaReject,
-> {
-    use scp_protocol::context::outlets::guard::EconomyLayer;
+) -> Result<scp_protocol::economy::types::Amount, SagaReject> {
     let registered = registration
         .cost
         .as_ref()
@@ -1836,9 +1834,9 @@ fn prepare_b_charge(
             cost.amount
         });
     match charge {
-        PrepareBCharge::Unary => Ok((registered, EconomyLayer::charged_by_caller())),
+        PrepareBCharge::Unary => Ok(registered),
         PrepareBCharge::Streaming { cost_per_chunk } if cost_per_chunk == registered => {
-            Ok((cost_per_chunk, EconomyLayer::charged_from_stream_escrow()))
+            Ok(cost_per_chunk)
         }
         PrepareBCharge::Streaming { cost_per_chunk } => Err(saga_reject!(
             13067,
@@ -1879,15 +1877,14 @@ fn validate_inbound_policy(
     charge: PrepareBCharge,
 ) -> Result<PrepareBAdmitted, SagaReject> {
     use scp_protocol::context::outlets::guard::{
-        CaveatLayer, CounterVerdict, GuardInput, InboundLayer, OutboundLayer, ValueVerdict,
-        evaluate_all_layers,
+        CounterVerdict, GuardInput, Invocation, StreamCaveats, ValueVerdict, evaluate_all_layers,
     };
 
     let registration = target_registration(state, req)?;
     let caveat_binding = token
         .map(|token| resolved_caveat_binding(state, token))
         .transpose()?;
-    let (cost, economy) = prepare_b_charge(registration, req, charge)?;
+    let cost = prepare_b_charge(registration, req, charge)?;
     let now_secs = deps.clock.now_secs();
     let target = DID(hex_context_id(&state.context_id));
     let adapter: Option<scp_protocol::economy::types::PaymentAdapterRef> = deps
@@ -1895,51 +1892,52 @@ fn validate_inbound_policy(
         .as_ref()
         .map(|adapter| adapter.adapter_id().to_owned());
 
-    let mut staged_counters = Vec::new();
-    let caveats = caveat_binding
-        .as_ref()
-        .map_or_else(CaveatLayer::none_presented, |binding| {
-            let value = ValueVerdict::check(
-                &binding.caveats,
-                &req.input,
-                cost,
-                adapter.as_ref(),
-                Some(&target),
-            );
-            let counters = match charge {
-                PrepareBCharge::Streaming { .. } => CounterVerdict::reserved_at_stream_open(),
-                PrepareBCharge::Unary => {
-                    let (verdict, staged) = CounterVerdict::consume_on(
-                        &state.class_s().caveat_counters,
-                        &binding.ucan_cid,
-                        &binding.caveats,
-                        &binding.ancestors,
-                        cost,
-                        now_secs,
-                    );
-                    staged_counters = staged;
-                    verdict
-                }
-            };
-            CaveatLayer::presented(&binding.caveats, value, counters)
-        });
     let inbound_policy = state
         .governance()
         .outlet_interfaces
         .iter()
         .find(|i| i.outlet_id == req.outlet_registration_id)
         .and_then(|i| i.inbound_policy.as_ref());
-
-    let verdict = evaluate_all_layers(&GuardInput {
+    let call = Invocation {
         now_secs,
         invoker: &req.caller_did,
         input: &req.input,
         cost,
-        caveats,
-        outbound: OutboundLayer::enforced_by_caller(),
-        inbound: InboundLayer::carried(inbound_policy, req.caller_source_role.as_deref()),
-        economy,
-    });
+    };
+    let caller_source_role = req.caller_source_role.as_deref();
+    // The resolved token's value verdict, from its own caveats; the counter
+    // consume reads the records under its own CID and its capped ancestors'.
+    let value_of = |binding| ValueVerdict::check(binding, call, adapter.as_ref(), Some(&target));
+
+    let mut staged_counters = Vec::new();
+    let verdict = match charge {
+        PrepareBCharge::Streaming { .. } => evaluate_all_layers(&GuardInput::prepare_b_stream(
+            call,
+            caveat_binding
+                .as_ref()
+                .map(|binding| StreamCaveats::reserved_at_open(value_of(binding))),
+            inbound_policy,
+            caller_source_role,
+        )),
+        PrepareBCharge::Unary => {
+            let presented = caveat_binding.as_ref().map(|binding| {
+                let (presented, staged) =
+                    CounterVerdict::consume_on(value_of(binding), &state.class_s().caveat_counters);
+                // The records only: a cross-context call is not returned by
+                // a pre-run refusal.
+                staged_counters = staged
+                    .map(|staged| staged.into_parts().0)
+                    .unwrap_or_default();
+                presented
+            });
+            evaluate_all_layers(&GuardInput::prepare_b_unary(
+                call,
+                presented,
+                inbound_policy,
+                caller_source_role,
+            ))
+        }
+    };
     if let Err(denial) = verdict {
         return Err(prepare_b_denial(&denial, req));
     }
@@ -1950,33 +1948,25 @@ fn validate_inbound_policy(
 }
 
 /// The token Prepare-B resolved, as the binding its guard and the stream
-/// open read: its §7.3.8 caveats from its `nb` (`TokenNbCaveatResolver`, the
-/// resolver every outlet-invocation site uses; a token whose `nb` carries no
-/// caveat-level constraint resolves to `None`, read as no caveats), its CID,
-/// and the ancestors in its chain that carry a counter-bearing cap, walked
-/// through B's own proof store, the resolver `validate_ucan_rebind` used
-/// (spec 07 §7.3.8 "Caveat counters"). A chain the walk cannot follow is
-/// refused with `SCP-SAGA-13012`, like an unresolvable proof.
+/// open read (`InvocationCaveatBinding::of_token`): its §7.3.8 caveats from
+/// its `nb`, empty when it carries none, its CID, and the ancestors in its
+/// chain that carry a counter-bearing cap, walked through B's own proof
+/// store, the resolver `validate_ucan_rebind` used (spec 07 §7.3.8 "Caveat
+/// counters"). A chain the walk cannot follow is refused with
+/// `SCP-SAGA-13012`, like an unresolvable proof.
 fn resolved_caveat_binding(
     state: &PerContextState,
     token: &UcanToken,
-) -> Result<scp_runtime_core::context::outlets::invoke::InvocationCaveatBinding, SagaReject> {
-    use scp_protocol::crypto::ucan::validate::CaveatResolver as _;
-    scp_runtime_core::context::outlets::invoke::InvocationCaveatBinding::new(
-        token,
-        TokenNbCaveatResolver
-            .resolve_caveats(token)
-            .unwrap_or_else(scp_protocol::trust::caveats::InvocationCaveats::empty),
-        &state.xctx_ucan_proofs,
-    )
-    .map_err(|e| {
-        saga_reject!(
-            13012,
-            PermissionDenied,
-            "invocation token's delegation chain cannot be walked for its counters: {}",
-            e
-        )
-    })
+) -> Result<scp_protocol::trust::caveats::InvocationCaveatBinding, SagaReject> {
+    scp_protocol::trust::caveats::InvocationCaveatBinding::of_token(token, &state.xctx_ucan_proofs)
+        .map_err(|e| {
+            saga_reject!(
+                13012,
+                PermissionDenied,
+                "invocation token's delegation chain cannot be walked for its counters: {}",
+                e
+            )
+        })
 }
 
 /// Maps a Prepare-B guard denial to its typed saga reject: a required
@@ -2147,26 +2137,89 @@ fn validate_freshness(
     Ok(())
 }
 
-/// (6) Chain-depth enforcement (spec §6.2.4). Rejects if the re-derived inbound
-/// depth (`asserted + 1`) would exceed the context-configured `max_chain_depth`
-/// (default 8 via
-/// [`effective_max_chain_depth`](scp_protocol::provenance::attach::effective_max_chain_depth)).
-fn validate_chain_depth(state: &PerContextState, req: &PrepareBRequest) -> Result<(), SagaReject> {
-    use scp_protocol::provenance::attach::effective_max_chain_depth;
+/// A token that fails an Action outlet's stem but fully validates for the
+/// outlet's Query stem is a Query-origin chain at an Action hop: the
+/// amplification rule refuses it (spec 05 §5.4.2), with the origin read from
+/// that full validation, which `validates_for` runs for a capability. `None`
+/// for any other token.
+fn query_origin_refusal(
+    state: &PerContextState,
+    req: &PrepareBRequest,
+    registration: &scp_protocol::context::outlets::registration::OutletRegistrationTerms,
+    target_hex: &str,
+    validates_for: impl FnOnce(&scp_protocol::crypto::ucan::capability::CapabilityUri) -> bool,
+) -> Option<SagaReject> {
+    use scp_protocol::context::outlets::OutletKind;
+    use scp_protocol::crypto::ucan::capability::CapabilityUri;
+    if registration.kind != OutletKind::Action {
+        return None;
+    }
+    let query_stem = CapabilityUri::new(
+        target_hex.to_owned(),
+        "outlet_query",
+        req.outlet_registration_id.clone(),
+    );
+    if !validates_for(&query_stem) {
+        return None;
+    }
+    scp_protocol::context::outlets::chain_hop::admit_chain_hop(
+        OutletKind::Query,
+        registration.kind,
+        req.asserted_chain_depth,
+        max_chain_depth(state),
+    )
+    .err()
+    .map(|refusal| chain_hop_reject(refusal, req))
+}
 
-    let max_depth = effective_max_chain_depth(state.handle.params().max_chain_depth);
-    // B re-derives depth = incoming + 1; reject if that would exceed the cap.
-    if u16::from(req.asserted_chain_depth) + 1 > u16::from(max_depth) {
-        return Err(saga_reject!(
+/// The target context's `max_chain_depth` (default 8 via
+/// [`effective_max_chain_depth`](scp_protocol::provenance::attach::effective_max_chain_depth)).
+const fn max_chain_depth(state: &PerContextState) -> u8 {
+    scp_protocol::provenance::attach::effective_max_chain_depth(
+        state.handle.params().max_chain_depth,
+    )
+}
+
+/// A refused hop as Prepare-B's rejection: `SCP-SAGA-13022` for the
+/// amplification rule, `SCP-SAGA-13020` for the hop kind's depth budget.
+fn chain_hop_reject(
+    refusal: scp_protocol::context::outlets::chain_hop::ChainHopRefusal,
+    req: &PrepareBRequest,
+) -> SagaReject {
+    use scp_protocol::context::outlets::chain_hop::ChainHopRefusal;
+    match refusal {
+        ChainHopRefusal::AmplificationViolation => saga_reject!(
+            13022,
+            PermissionDenied,
+            "outlet '{}': {}",
+            req.outlet_registration_id,
+            refusal
+        ),
+        ChainHopRefusal::ChainDepthExceeded { .. } => saga_reject!(
             13020,
             PermissionDenied,
-            "chain depth {} +1 exceeds max_chain_depth {} for outlet '{}'",
-            req.asserted_chain_depth,
-            max_depth,
-            req.outlet_registration_id
-        ));
+            "outlet '{}': {}",
+            req.outlet_registration_id,
+            refusal
+        ),
     }
-    Ok(())
+}
+
+/// (6) The chain rules of this hop (spec 05 §5.4.2, spec 06 §6.2.4
+/// "Chain-depth enforcement"): the asserted incoming depth must be below the
+/// budget of the invoked outlet's kind. Step (1) proved the chain's origin
+/// kind equals the outlet's kind: a gated outlet's token validated for the
+/// outlet's own stem, and an ungated outlet carries no chain.
+fn validate_chain_depth(state: &PerContextState, req: &PrepareBRequest) -> Result<(), SagaReject> {
+    let hop_kind = target_registration(state, req)?.kind;
+    scp_protocol::context::outlets::chain_hop::admit_chain_hop(
+        hop_kind,
+        hop_kind,
+        req.asserted_chain_depth,
+        max_chain_depth(state),
+    )
+    .map(|_| ())
+    .map_err(|refusal| chain_hop_reject(refusal, req))
 }
 
 // ---------------------------------------------------------------------------
@@ -2405,13 +2458,10 @@ async fn commit_b_first_settle(
     let inbound = target_inbound_policy(cell, &peek.outlet_registration_id);
     let output_jcs = canonical_output_jcs(output_bytes).map_err(|e| (false, e))?;
     if let Err(denial) = scp_protocol::context::outlets::guard::evaluate_response_layers(
-        &scp_protocol::context::outlets::guard::ResponseGuardInput {
-            output_jcs_len: output_jcs.len(),
-            inbound: inbound.as_ref(),
-            require_provenance,
-            provenance:
-                scp_protocol::context::outlets::guard::ResponseProvenance::checked_after_signing(),
-        },
+        &scp_protocol::context::outlets::guard::ResponseGuardInput::commit_b_before_signing(
+            output_jcs.len(),
+            inbound.as_ref(),
+        ),
     ) {
         tracing::info!(
             saga_id = %saga_id.0,
@@ -6676,6 +6726,52 @@ mod tests {
         }
     }
 
+    /// A token that fully validates for an outlet's Query stem presented at
+    /// that outlet registered as an Action is a Query-origin chain at an
+    /// Action hop: the amplification rule refuses it with `SCP-SAGA-13022`
+    /// before anything is staged (spec 05 §5.4.2). A token whose chain does
+    /// not validate for either stem stays the re-validation refusal 13013.
+    #[tokio::test]
+    async fn prepare_b_refuses_a_query_origin_chain_at_an_action_outlet() {
+        let (custody, handle, creator_did, creator_key) = issuer_identity().await;
+        let deps = build_deps(creator_did.clone(), creator_key, Box::new(OkPersistence)).await;
+        let now_ms = deps.clock.now_millis();
+        for (ctx_byte, cap, code) in [
+            (0x7B, format!("outlet_query:{OUTLET}"), 13022),
+            (0x7C, "messages:read".to_owned(), 13013),
+        ] {
+            let token =
+                mint_ucan_for(ctx_byte, &creator_did, &handle, &custody, CALLER, &[cap]).await;
+            let (mut cell, req) =
+                caveated_target_with(ctx_byte, &creator_did, token, now_ms, |st| {
+                    st.role_state
+                        .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new([
+                            Capability::OutletInterface,
+                            Capability::OutletCallAll,
+                            Capability::OutletQueryAll,
+                            Capability::MessagesRead,
+                        ]))
+                        .expect("well-formed built-in ceiling");
+                    st.governance_mut().registered_outlets[0].kind =
+                        scp_protocol::context::outlets::OutletKind::Action;
+                })
+                .await;
+            let (tx, rx) = oneshot::channel();
+            let _ = prepare_b(&mut cell, &deps, req, tx).await;
+            let reject = expect_prepare_b_reject(rx.await.unwrap());
+            assert_eq!(reject.code, Some(code), "{:?}", reject.error);
+            if code == 13022 {
+                assert!(
+                    reject.error.to_string().contains("amplification-violation"),
+                    "{:?}",
+                    reject.error
+                );
+            }
+            assert!(cell.class_s().saga_pending.is_empty());
+            assert!(cell.class_s().caveat_counters.is_empty());
+        }
+    }
+
     /// The saga envelope carries no §19.5 spending capability, so an interface
     /// whose `InboundPolicy.require_spending_ucan` is set refuses with
     /// `SCP-SAGA-13015` even when a valid invocation proof is presented.
@@ -6932,6 +7028,56 @@ mod tests {
         assert!(
             matches!(reject.error, ContextError::PermissionDenied(m) if m.contains("SCP-SAGA-13020"))
         );
+    }
+
+    /// The depth budget follows the invoked outlet's kind (spec 05 §5.4.2):
+    /// with the default `max_chain_depth` 8, an Action outlet admits an
+    /// incoming depth below 4 and a Query outlet one below 8, so the fifth
+    /// Action hop (incoming 4) is refused with `SCP-SAGA-13020` where a Query
+    /// hop at that depth runs.
+    #[tokio::test]
+    async fn prepare_b_depth_budget_follows_the_outlet_kind() {
+        use scp_protocol::context::outlets::OutletKind;
+        let issuer = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let deps = build_deps(
+            OTHER.to_owned(),
+            issuer.verifying_key(),
+            Box::new(OkPersistence),
+        )
+        .await;
+        let now_ms = deps.clock.now_millis();
+        for (kind, depth, admits) in [
+            (OutletKind::Action, 3, true),
+            (OutletKind::Action, 4, false),
+            (OutletKind::Query, 4, true),
+            (OutletKind::Query, 7, true),
+            (OutletKind::Query, 8, false),
+        ] {
+            let mut st = target_state(0x7A, OTHER, CALLER).await;
+            st.governance_mut().registered_outlets[0].kind = kind;
+            let mut cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
+            let (tx, rx) = oneshot::channel();
+            let _ = prepare_b(
+                &mut cell,
+                &deps,
+                prepare_b_request(0x7A, None, depth, now_ms),
+                tx,
+            )
+            .await;
+            if admits {
+                let _ = expect_prepared_b(rx.await.unwrap(), "within the kind's depth budget");
+                assert_eq!(cell.class_s().saga_pending.len(), 1, "{kind:?} at {depth}");
+            } else {
+                let reject = expect_prepare_b_reject(rx.await.unwrap());
+                assert_eq!(
+                    reject.code,
+                    Some(13020),
+                    "{kind:?} at {depth}: {:?}",
+                    reject.error
+                );
+                assert!(cell.class_s().saga_pending.is_empty());
+            }
+        }
     }
 
     #[tokio::test]

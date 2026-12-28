@@ -15555,7 +15555,7 @@ impl Supervisor {
         context_id: &str,
         invoker_did: &DID,
         spending_ucan: Option<&scp_protocol::crypto::ucan::UcanToken>,
-        caveat_binding: Option<crate::context::outlets::invoke::InvocationCaveatBinding>,
+        caveat_binding: Option<scp_protocol::trust::caveats::InvocationCaveatBinding>,
         input: serde_json::Value,
         now_secs: u64,
     ) -> Result<crate::context::shared::outlets::OutletEconomyReservation, ContextError> {
@@ -16056,13 +16056,21 @@ impl Supervisor {
     /// per-context lock is held across the executor — the actor is free
     /// to process other commands while a outlet executes.
     ///
+    /// `pre_run` runs after the reserve admits and before the executor: a
+    /// check of the caller's that must see the guard's admission first (the
+    /// MCP Invoke check records the agent token's nonce). Its refusal runs no
+    /// outlet, so the settle returns everything the reserve took, the caveat
+    /// counters included, and the call fails with `PermissionDenied`
+    /// carrying the refusal. A caller with no such check passes
+    /// `|| Ok(())`.
+    ///
     /// # Errors
     ///
     /// Propagates every error variant the reserve / settle handlers and
     /// the executor emit (`ContextNotRegistered`, `PermissionDenied`,
     /// `RateLimited`, schema/economy/UCAN failures).
     #[allow(clippy::too_many_arguments)] // matches legacy signature 1:1
-    pub async fn invoke_outlet_with_economy<F, Fut>(
+    pub async fn invoke_outlet_with_economy<P, F, Fut>(
         &self,
         context_id: &str,
         registry: &scp_protocol::context::outlets::registry::OutletRegistry,
@@ -16070,11 +16078,13 @@ impl Supervisor {
         input: serde_json::Value,
         invoker_did: &DID,
         spending_ucan: Option<&scp_protocol::crypto::ucan::UcanToken>,
-        caveat_binding: Option<crate::context::outlets::invoke::InvocationCaveatBinding>,
+        caveat_binding: Option<scp_protocol::trust::caveats::InvocationCaveatBinding>,
         timeout_ms: Option<u32>,
+        pre_run: P,
         executor: F,
     ) -> Result<crate::context::shared::outlets::ManagedOutletInvocationOutput, ContextError>
     where
+        P: FnOnce() -> Result<(), String>,
         F: FnOnce(serde_json::Value) -> Fut,
         Fut: std::future::Future<Output = Result<serde_json::Value, String>>,
     {
@@ -16126,6 +16136,7 @@ impl Supervisor {
             },
             // Phase 3 — settle (capture / rollback) via the actor mailbox.
             |request| self.settle_outlet_economy_via_actor(context_id, invoker_did, request),
+            pre_run,
             executor,
         )
         .await
@@ -16205,7 +16216,7 @@ impl Supervisor {
             Arc<dyn crate::context::outlets::invoke::QueryMisdeclarationSink>,
         >,
         handler_panic_sink: Option<Arc<dyn crate::context::outlets::invoke::HandlerPanicSink>>,
-        caveat_binding: Option<crate::context::outlets::invoke::InvocationCaveatBinding>,
+        caveat_binding: Option<scp_protocol::trust::caveats::InvocationCaveatBinding>,
         params: crate::context::outlets::dispatch::OpenStreamParams,
     ) -> Result<
         crate::context::outlets::dispatch::StreamSessionHandle,
@@ -16268,7 +16279,7 @@ impl Supervisor {
             Arc<dyn crate::context::outlets::invoke::QueryMisdeclarationSink>,
         >,
         handler_panic_sink: Option<Arc<dyn crate::context::outlets::invoke::HandlerPanicSink>>,
-        caveat_binding: Option<crate::context::outlets::invoke::InvocationCaveatBinding>,
+        caveat_binding: Option<scp_protocol::trust::caveats::InvocationCaveatBinding>,
         params: crate::context::outlets::dispatch::OpenStreamParams,
     ) -> Result<
         crate::context::outlets::dispatch::StreamSessionHandle,
@@ -16403,14 +16414,14 @@ impl Supervisor {
     /// taxonomy, a §7.3.8 hook build rejection; or the transport-fault admission
     /// slug when the hosting context vanished between the reserve and the
     /// authoritative caps read.
-    /// The streaming open's §7.3.8 gate for `caveats`: the synchronous
+    /// The streaming open's §7.3.8 gate for the presented token's `binding`: the synchronous
     /// local-check hook (against the hosting context's configured payment
     /// adapter and `target_did`) and the counter reservation on the
     /// actor-owned durable caveat-counter store, which routes the counter CAS
     /// onto the hosting context's Class-S `caveat_counters` via the mailbox.
     fn stream_caveat_gate(
         self: &Arc<Self>,
-        binding: &crate::context::outlets::invoke::InvocationCaveatBinding,
+        binding: &scp_protocol::trust::caveats::InvocationCaveatBinding,
         cost_per_chunk: scp_protocol::economy::types::Amount,
         target_did: Option<DID>,
         invoker: &DID,
@@ -16441,7 +16452,7 @@ impl Supervisor {
         spawner: &TrackedSpawner,
         context_id: &str,
         invoker_did: &DID,
-        caveat_binding: Option<&crate::context::outlets::invoke::InvocationCaveatBinding>,
+        caveat_binding: Option<&scp_protocol::trust::caveats::InvocationCaveatBinding>,
         mut params: crate::context::outlets::dispatch::OpenStreamParams,
     ) -> Result<OutletStreamPhase1, crate::context::outlets::invoke::OutletStreamOpenError> {
         use crate::context::outlets::dispatch;
@@ -20427,7 +20438,7 @@ pub struct OutletStreamOpenForTest<'a, E: ?Sized> {
     /// See [`Supervisor::open_outlet_stream_with_spawner`].
     pub handler_panic_sink: Option<Arc<dyn crate::context::outlets::invoke::HandlerPanicSink>>,
     /// See [`Supervisor::open_outlet_stream_with_spawner`].
-    pub caveat_binding: Option<crate::context::outlets::invoke::InvocationCaveatBinding>,
+    pub caveat_binding: Option<scp_protocol::trust::caveats::InvocationCaveatBinding>,
     /// See [`Supervisor::open_outlet_stream_with_spawner`].
     pub params: crate::context::outlets::dispatch::OpenStreamParams,
 }

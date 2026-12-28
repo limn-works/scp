@@ -2243,7 +2243,7 @@ pub enum OutletsCommand {
         /// no invocation caveats). `narrow()` folds every parent's value-caveats
         /// into the leaf, so the leaf `nb` IS the effective narrowed set. The
         /// caveats and CID are bundled into one
-        /// [`InvocationCaveatBinding`](crate::context::outlets::invoke::InvocationCaveatBinding)
+        /// [`InvocationCaveatBinding`](scp_protocol::trust::caveats::InvocationCaveatBinding)
         /// so "caveats present ⟹ cid present" holds by construction — a
         /// counter-bearing caveat can never reach the gate without its counter
         /// key. The bundle is an internal runtime-API param: the SDK-facing FFI
@@ -2251,7 +2251,7 @@ pub enum OutletsCommand {
         /// caveat set without forging the invocation UCAN. `None` when the
         /// invocation UCAN carried no caveats. Boxed to keep the variant payload
         /// pointer-sized.
-        caveat_binding: Option<Box<crate::context::outlets::invoke::InvocationCaveatBinding>>,
+        caveat_binding: Option<Box<scp_protocol::trust::caveats::InvocationCaveatBinding>>,
         /// The invocation input, checked against the caveat's `input_schema`
         /// by the §7.3.8 synchronous local gate. Boxed to keep the variant
         /// payload pointer-sized.
@@ -2390,7 +2390,7 @@ pub enum OutletsCommand {
     /// `reserve_chain` back through this command
     /// via `crate::context::outlets::stream_counter_adapter::ActorClassSCaveatCounterAdapter`.
     ///
-    /// The handler runs [`scp_protocol::context::outlets::guard::CounterVerdict::consume_on`] against
+    /// The handler runs [`scp_protocol::context::outlets::guard::CounterVerdict::reserve_at_stream_open`] against
     /// the owned `ClassSState.caveat_counters` records of the token and of
     /// every capped ancestor (spec 07 §7.3.8 "Caveat counters"). An ADMITTED
     /// reservation rides a fail-closed `commit_class_s_keep` (durable via the
@@ -2996,7 +2996,7 @@ pub struct PreparedBFields {
     /// `ucan_proof_id` and validated: its caveats and CID. `None` for an
     /// ungated outlet. The streaming open builds its §7.3.8 check and counter
     /// reservation from it (spec 06 §6.2.0.1, the streaming paragraph).
-    pub caveat_binding: Option<crate::context::outlets::invoke::InvocationCaveatBinding>,
+    pub caveat_binding: Option<scp_protocol::trust::caveats::InvocationCaveatBinding>,
 }
 
 /// Carrier for a §6.2.4 saga POLICY rejection that rides the Prepare-phase

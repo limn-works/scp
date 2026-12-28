@@ -6392,20 +6392,10 @@ impl McpUniFfiBridgeProvider {
         };
         let token = scp_core::crypto::ucan::validate::parse_ucan(jwt)
             .map_err(|e| format!("invalid invocation UCAN for outlet '{outlet_name}': {e}"))?;
-        let caveat_binding = {
-            use scp_core::crypto::ucan::validate::CaveatResolver as _;
-            scp_core::crypto::ucan::validate::TokenNbCaveatResolver
-                .resolve_caveats(&token)
-                .map(|caveats| {
-                    scp_ffi_common::invocation_caveat_binding(
-                        &token,
-                        caveats,
-                        self.agent_proof_tokens.as_deref(),
-                    )
-                })
-                .transpose()
-                .map_err(|e| format!("invocation UCAN chain for outlet '{outlet_name}': {e}"))?
-        };
+        let caveat_binding = Some(
+            scp_ffi_common::invocation_caveat_binding(&token, self.agent_proof_tokens.as_deref())
+                .map_err(|e| format!("invocation UCAN chain for outlet '{outlet_name}': {e}"))?,
+        );
         let supervisor = bi
             .context_manager_expect()
             .map_err(|e| format!("outlet '{outlet_name}' cannot run: {e}"))?;
@@ -6417,9 +6407,10 @@ impl McpUniFfiBridgeProvider {
         // The handler runs on its own thread; the supervisor bounds the wait by
         // `outlet_timeout_ms` (matching the PyO3 pattern, issue #123).
         // The Invoke check records the agent token's nonce, so it is the
-        // executor's first step: the supervisor calls the executor only after
-        // the guard admits, and every refusal before it records nothing. Its
-        // refusal is kept here and returned as the call's refusal.
+        // supervisor's pre-run check: it runs only after the guard admits, so
+        // every refusal before it records nothing, and its refusal runs no
+        // outlet, so the settle returns what the reserve took. Its refusal is
+        // kept here and returned as the call's refusal.
         let refusal: std::sync::Mutex<Option<scp_mcp::server::AccessRefusal>> =
             std::sync::Mutex::new(None);
         let (output, output_hash, elapsed_ms) =
@@ -6427,15 +6418,16 @@ impl McpUniFfiBridgeProvider {
                 let (handler, output_schema) = dispatch;
                 let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
                 let refusal = &refusal;
+                let pre_run = move || {
+                    authorize().map_err(|refused| {
+                        *refusal
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(refused);
+                        "the Invoke check refused the outlet run".to_owned()
+                    })
+                };
                 let executor = move |input: serde_json::Value| {
-                    let authorized = authorize();
                     async move {
-                        if let Err(refused) = authorized {
-                            *refusal
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(refused);
-                            return Err("the Invoke check refused the outlet run".to_owned());
-                        }
                         let (tx, rx) = tokio::sync::oneshot::channel();
                         std::thread::spawn(move || {
                             // A dropped receiver (the wait timed out) makes the
@@ -6468,6 +6460,7 @@ impl McpUniFfiBridgeProvider {
                             None,
                             caveat_binding,
                             Some(timeout_ms),
+                            pre_run,
                             executor,
                         )
                         .await
@@ -14408,7 +14401,7 @@ impl Scp {
                 // value-caveats into the leaf, so the leaf's `nb` IS the
                 // effective, validated-narrowed caveat set. Parsed from the
                 // same token string `validate_outlet_ucan_uniffi` validated
-                // above; `ucan_cid` (present iff caveats are) keys the owned
+                // above; `ucan_cid` (present with the caveats) keys the owned
                 // Class-S counters to this invocation delegation's revocation
                 // CID.
                 let invocation_ucan_token =
@@ -14418,29 +14411,18 @@ impl Scp {
                             code: codes::PERM_3001.to_owned(),
                         }
                     })?;
-                // Mint the caveats and their counter key TOGETHER, from the ONE
-                // validated invocation token, into a single
-                // `InvocationCaveatBinding` — the `ucan_cid` is computed only
-                // inside `.map` over the resolved caveats, so the runtime
-                // receives "caveats present ⟹ cid present" by construction
-                // (§7.3.8 fail-closed coupling), not as a bridge-side convention.
-                let caveat_binding = {
-                    use scp_core::crypto::ucan::validate::CaveatResolver as _;
-                    scp_core::crypto::ucan::validate::TokenNbCaveatResolver
-                        .resolve_caveats(&invocation_ucan_token)
-                        .map(|caveats| {
-                            scp_ffi_common::invocation_caveat_binding(
-                                &invocation_ucan_token,
-                                caveats,
-                                proof_tokens.as_deref(),
-                            )
-                        })
-                        .transpose()
-                        .map_err(|e| ScpError::Permission {
-                            msg: format!("invocation UCAN chain for outlet '{outlet_id}': {e}"),
-                            code: codes::PERM_3001.to_owned(),
-                        })?
-                };
+                // The caveats, their counter key and the capped ancestors come together from the one validated
+                // invocation token (§7.3.8): empty caveats when its `nb` carries none.
+                let caveat_binding = Some(
+                    scp_ffi_common::invocation_caveat_binding(
+                        &invocation_ucan_token,
+                        proof_tokens.as_deref(),
+                    )
+                    .map_err(|e| ScpError::Permission {
+                        msg: format!("invocation UCAN chain for outlet '{outlet_id}': {e}"),
+                        code: codes::PERM_3001.to_owned(),
+                    })?,
+                );
 
                 // Snapshot the bridge-owned outlet registry and (optionally) the
                 // registered handler closure BEFORE entering the runtime call.
@@ -14522,6 +14504,7 @@ impl Scp {
                         spending_ucan_token.as_ref(),
                         caveat_binding,
                         None,
+                        || Ok(()),
                         executor,
                     )
                     .await
