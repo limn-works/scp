@@ -6,20 +6,23 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use scp_crypto::p256::sign_prehash_rfc6979;
 use scp_did::{DID, NodeUrl};
 
 use super::*;
+use crate::crypto::class_arm::ClassArmError;
 use crate::identity::attestation::{
     ATTESTATION_TYPE_IDENTITY_LINK, AttestationClaim, AttestationEvidence, IdentityLinkAttestation,
     VerificationMethod,
 };
+use crate::identity::attestation_p256::identity_link_digest;
 use crate::node::service::{
-    IDENTITY_LINK_ATTESTATION_TYPE, IdentityLinkEntryError, MAX_IDENTITY_LINK_ENTRIES,
-    identity_link_entries,
+    IDENTITY_LINK_ATTESTATION_TYPE, IdentityLinkEntryError, IdentityLinkError,
+    MAX_IDENTITY_LINK_ENTRIES, identity_link_entries, verify_identity_link,
 };
-use crate::test_kel::{Identity, TestResult, incept};
+use crate::test_kel::{Identity, TestResult, incept, key};
 use crate::trust::attestation::RevocationStatus;
 
 fn url(name: &str) -> TestResult<NodeUrl> {
@@ -37,6 +40,16 @@ fn log_of(events: u8) -> TestResult<Identity> {
 
 fn units(log: &Identity) -> Vec<&[u8]> {
     log.units().iter().map(Vec::as_slice).collect()
+}
+
+/// The chain digests `served` carries, folded blob by blob as a publisher
+/// folds a page.
+fn held_in(log: &Identity, digests: &[[u8; 32]], served: &[Vec<u8>]) -> HashSet<[u8; 32]> {
+    let chain: HashSet<[u8; 32]> = digests.iter().copied().collect();
+    served
+        .iter()
+        .flat_map(|blob| own_digests_in(&log.identifier, blob, &chain))
+        .collect()
 }
 
 /// Twenty events cut into a frame of `MAX_EVENTS_PER_FRAME` and a frame of
@@ -90,16 +103,22 @@ fn plan_opens_at_the_first_lacking_event() -> TestResult {
     let digests = chain_digests(&chain)?;
     let entry = url("a")?;
     let held_three = vec![encode_key_event_frame(&log.identifier, 0, &chain[..3])?];
-    let held = held_digests(&log.identifier, &held_three);
+    let held = held_in(&log, &digests, &held_three);
     let none = HashSet::new();
     let facts = EntryFacts {
         url: &entry,
         routing_id: [7; 32],
         held: &held,
+        exhausted: true,
+        discarded: &none,
         declared_ceiling: None,
         non_conforming: &none,
     };
-    let EntryPlan::Send(frames) = plan_entry(&log.identifier, &chain, &digests, &facts)? else {
+    let EntryPlan::Send {
+        frames,
+        short: None,
+    } = plan_entry(&log.identifier, &chain, &digests, &facts)?
+    else {
         return Err("the plan sends nothing".into());
     };
     assert_eq!(frames.len(), 1);
@@ -109,8 +128,9 @@ fn plan_opens_at_the_first_lacking_event() -> TestResult {
         3
     );
 
-    let all = held_digests(
-        &log.identifier,
+    let all = held_in(
+        &log,
+        &digests,
         &[encode_key_event_frame(&log.identifier, 0, &chain)?],
     );
     let facts = EntryFacts {
@@ -142,6 +162,8 @@ fn plan_skips_a_frame_recorded_non_conforming() -> TestResult {
         url: entry,
         routing_id: routing,
         held: &empty,
+        exhausted: true,
+        discarded: &empty,
         declared_ceiling: None,
         non_conforming: &refused,
     };
@@ -151,8 +173,121 @@ fn plan_skips_a_frame_recorded_non_conforming() -> TestResult {
     );
     assert!(matches!(
         plan_entry(&log.identifier, &chain, &digests, &at(&b))?,
-        EntryPlan::Send(_)
+        EntryPlan::Send { short: None, .. }
     ));
+    Ok(())
+}
+
+/// After an unexhausted walk that served events 0 and 2 of five, the plan
+/// opens after event 2, the last one served; after an exhausted walk it
+/// opens at event 1, the first one lacking.
+///
+/// Mutant: plan an unexhausted walk from its first gap.
+#[test]
+fn plan_after_an_unexhausted_walk_opens_after_the_last_served_event() -> TestResult {
+    let log = log_of(5)?;
+    let chain = units(&log);
+    let digests = chain_digests(&chain)?;
+    let entry = url("a")?;
+    let held: HashSet<[u8; 32]> = [digests[0], digests[2]].into();
+    let none = HashSet::new();
+    let facts = EntryFacts {
+        url: &entry,
+        routing_id: [7; 32],
+        held: &held,
+        exhausted: false,
+        discarded: &none,
+        declared_ceiling: None,
+        non_conforming: &none,
+    };
+    let opens = |facts: &EntryFacts<'_>| -> TestResult<usize> {
+        match plan_entry(&log.identifier, &chain, &digests, facts)? {
+            EntryPlan::Send { frames, .. } => Ok(frames[0].first),
+            other => Err(format!("the plan sends nothing: {other:?}").into()),
+        }
+    };
+    assert_eq!(opens(&facts)?, 3);
+    assert_eq!(
+        opens(&EntryFacts {
+            exhausted: true,
+            ..facts
+        })?,
+        1
+    );
+    Ok(())
+}
+
+/// A recorded own discard at event 3 of five stops the plan before it: an
+/// entry holding events 0 and 1 is sent event 2 and then reads
+/// `OwnEventDiscarded`, and an entry holding events 0 to 2 is sent nothing
+/// and reads `OwnEventDiscarded`.
+///
+/// Mutant: frame the discarded event again.
+#[test]
+fn plan_stops_before_a_discarded_own_event() -> TestResult {
+    let log = log_of(5)?;
+    let chain = units(&log);
+    let digests = chain_digests(&chain)?;
+    let entry = url("a")?;
+    let discarded: HashSet<[u8; 32]> = [digests[3]].into();
+    let two: HashSet<[u8; 32]> = digests[..2].iter().copied().collect();
+    let none = HashSet::new();
+    let facts = EntryFacts {
+        url: &entry,
+        routing_id: [7; 32],
+        held: &two,
+        exhausted: true,
+        discarded: &discarded,
+        declared_ceiling: None,
+        non_conforming: &none,
+    };
+    let EntryPlan::Send {
+        frames,
+        short: Some(NotSentReason::OwnEventDiscarded),
+    } = plan_entry(&log.identifier, &chain, &digests, &facts)?
+    else {
+        return Err("the plan does not stop at the discarded event".into());
+    };
+    assert_eq!(frames.len(), 1);
+    assert_eq!((frames[0].first, frames[0].end), (2, 3));
+    let three: HashSet<[u8; 32]> = digests[..3].iter().copied().collect();
+    assert_eq!(
+        plan_entry(
+            &log.identifier,
+            &chain,
+            &digests,
+            &EntryFacts {
+                held: &three,
+                ..facts
+            }
+        )?,
+        EntryPlan::NotSent(NotSentReason::OwnEventDiscarded)
+    );
+    Ok(())
+}
+
+/// A served frame folds into the chain digests it carries and nothing
+/// else: a frame of another identifier, and an event of a fork the chain
+/// does not hold, add no digest.
+///
+/// Mutant: keep every digest a frame of the identifier carries.
+#[test]
+fn a_served_frame_folds_into_chain_digests_only() -> TestResult {
+    let log = log_of(3)?;
+    let chain = units(&log);
+    let digests = chain_digests(&chain)?;
+    let set: HashSet<[u8; 32]> = digests.iter().copied().collect();
+    let fork = log_of(2)?.rotate(0x7a)?;
+    let fork_units = units(&fork);
+    let fork_frame = encode_key_event_frame(&log.identifier, 0, &fork_units)?;
+    assert_eq!(
+        own_digests_in(&log.identifier, &fork_frame, &set),
+        digests[..2].to_vec()
+    );
+    let other = incept(0x51, 0x52, 0x53)?;
+    let other_frame = encode_key_event_frame(&other.identifier, 0, &units(&other))?;
+    assert!(own_digests_in(&log.identifier, &other_frame, &set).is_empty());
+    assert!(own_digests_in(&log.identifier, b"not a frame", &set).is_empty());
     Ok(())
 }
 
@@ -203,54 +338,77 @@ fn counter_measures_the_wait_from_the_oldest_send() -> TestResult {
     Ok(())
 }
 
-fn attestation(issuer: &DID, platform: &str, handle: &str) -> IdentityLinkAttestation {
-    IdentityLinkAttestation {
-        id: IdentityLinkAttestation::compute_id(issuer, platform, handle, 1_000),
+/// An attestation of `log`'s identifier for `platform` and `handle`, with
+/// the registry's method for that platform, signed by `log`'s `#active`
+/// key `active`.
+fn attestation(
+    log: &Identity,
+    active: u8,
+    platform: &str,
+    handle: &str,
+) -> TestResult<IdentityLinkAttestation> {
+    let issuer = DID::from(log.identifier.to_string());
+    let mut attestation = IdentityLinkAttestation {
+        id: IdentityLinkAttestation::compute_id(&issuer, platform, handle, 1_000),
         attestation_type: Cow::Borrowed(ATTESTATION_TYPE_IDENTITY_LINK),
         issuer: issuer.clone(),
-        subject: issuer.clone(),
+        subject: issuer,
         issued_at: 1_000,
         expires_at: None,
         claim: AttestationClaim::new(platform.to_owned(), handle.to_owned(), None),
         evidence: AttestationEvidence {
-            method: VerificationMethod::Oauth,
+            method: crate::identity::attestation::registry_verification_method(platform)
+                .unwrap_or(VerificationMethod::Oauth),
             proof: "proof".to_owned(),
             verified_at: 1_000,
             verifier_did: None,
         },
         revocation_status: RevocationStatus::Active,
         signature: Vec::new(),
-    }
+    };
+    sign(&mut attestation, active)?;
+    Ok(attestation)
 }
 
+/// Signs `attestation` with the key of `seed`.
+fn sign(attestation: &mut IdentityLinkAttestation, seed: u8) -> TestResult {
+    attestation.signature =
+        sign_prehash_rfc6979(&key(seed), identity_link_digest(attestation)?.as_bytes())?.to_vec();
+    Ok(())
+}
+
+/// The `#active` seed of [`log_of`]'s identity.
+const ACTIVE_SEED: u8 = 0x32;
+
 /// Each active attestation becomes one entry indexed per platform; a
-/// revoked one becomes none; a foreign issuer and a 65th active attestation
-/// are refused.
+/// revoked one becomes none; a 65th active attestation is refused.
 ///
 /// Mutant: index across platforms rather than within one.
 #[test]
 fn identity_link_entries_index_per_platform() -> TestResult {
     let log = log_of(1)?;
+    let state = log.resolved()?;
+    let now = SystemTime::now();
     let text = log.identifier.to_string();
-    let did = DID::from(text.clone());
-    let mut revoked = attestation(&did, "github", "gone");
+    let mut revoked = attestation(&log, ACTIVE_SEED, "github.com", "gone")?;
     revoked.revocation_status = RevocationStatus::Revoked {
         revoked_at: 2_000,
         reason: String::new(),
-        revoked_by: did.clone(),
+        revoked_by: revoked.issuer.clone(),
     };
+    sign(&mut revoked, ACTIVE_SEED)?;
     let list = [
-        attestation(&did, "github", "octocat"),
-        attestation(&did, "mastodon", "a"),
+        attestation(&log, ACTIVE_SEED, "github.com", "octocat")?,
+        attestation(&log, ACTIVE_SEED, "mastodon", "a")?,
         revoked,
-        attestation(&did, "mastodon", "b"),
+        attestation(&log, ACTIVE_SEED, "mastodon", "b")?,
     ];
-    let entries = identity_link_entries(&log.identifier, &list)?;
+    let entries = identity_link_entries(&log.identifier, &state, &list, now)?;
     let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
     assert_eq!(
         ids,
         vec![
-            format!("{text}#attestation-github--0"),
+            format!("{text}#attestation-github.com--0"),
             format!("{text}#attestation-mastodon--0"),
             format!("{text}#attestation-mastodon--1"),
         ]
@@ -262,20 +420,156 @@ fn identity_link_entries_index_per_platform() -> TestResult {
     );
     assert_eq!(entries[1].service_endpoint, list[1].id);
 
-    let other = DID::from(incept(0x51, 0x52, 0x53)?.identifier.to_string());
-    assert_eq!(
-        identity_link_entries(&log.identifier, &[attestation(&other, "github", "x")]),
-        Err(IdentityLinkEntryError::ForeignIssuer(0))
-    );
-
     let many: Vec<IdentityLinkAttestation> = (0..=MAX_IDENTITY_LINK_ENTRIES)
-        .map(|n| attestation(&did, "github", &format!("h{n}")))
-        .collect();
+        .map(|n| attestation(&log, ACTIVE_SEED, "github.com", &format!("h{n}")))
+        .collect::<TestResult<_>>()?;
     assert_eq!(
-        identity_link_entries(&log.identifier, &many),
+        identity_link_entries(&log.identifier, &state, &many, now),
         Err(IdentityLinkEntryError::TooMany(
             MAX_IDENTITY_LINK_ENTRIES + 1
         ))
+    );
+    Ok(())
+}
+
+/// The builder refuses, each with its typed error: another identity's
+/// attestation, an `id` copied from another handle, a signature by a key
+/// that is not `#active`, an unregistered platform, a platform carrying a
+/// fragment delimiter, a method the registry does not name, a subject other
+/// than the issuer, and an expired attestation.
+///
+/// Mutants: skip any one check.
+#[test]
+fn identity_link_entries_refuse_an_unverified_attestation() -> TestResult {
+    let log = log_of(1)?;
+    let state = log.resolved()?;
+    let now = SystemTime::now();
+    let check = |attestation: &IdentityLinkAttestation| {
+        identity_link_entries(
+            &log.identifier,
+            &state,
+            std::slice::from_ref(attestation),
+            now,
+        )
+    };
+    let refused = |error| Err(IdentityLinkEntryError::Refused { index: 0, error });
+
+    let other = incept(0x51, 0x52, 0x53)?;
+    assert_eq!(
+        check(&attestation(&other, 0x52, "github.com", "x")?),
+        refused(IdentityLinkError::ForeignIssuer)
+    );
+
+    let mut copied = attestation(&log, ACTIVE_SEED, "github.com", "octocat")?;
+    copied.id = attestation(&log, ACTIVE_SEED, "github.com", "someone")?.id;
+    sign(&mut copied, ACTIVE_SEED)?;
+    assert_eq!(check(&copied), refused(IdentityLinkError::IdMismatch));
+
+    let foreign_signer = attestation(&log, 0x31, "github.com", "octocat")?;
+    assert!(matches!(
+        check(&foreign_signer),
+        Err(IdentityLinkEntryError::Refused {
+            index: 0,
+            error: IdentityLinkError::Signature(_)
+        })
+    ));
+
+    assert_eq!(
+        check(&attestation(&log, ACTIVE_SEED, "myspace", "tom")?),
+        refused(IdentityLinkError::PlatformUnregistered)
+    );
+    assert_eq!(
+        check(&attestation(&log, ACTIVE_SEED, "mastodon:a#b", "tom")?),
+        refused(IdentityLinkError::PlatformUnregistered)
+    );
+
+    let mut wrong_method = attestation(&log, ACTIVE_SEED, "github.com", "octocat")?;
+    wrong_method.evidence.method = VerificationMethod::Oauth;
+    sign(&mut wrong_method, ACTIVE_SEED)?;
+    assert_eq!(
+        check(&wrong_method),
+        refused(IdentityLinkError::MethodMismatch)
+    );
+
+    let mut other_subject = attestation(&log, ACTIVE_SEED, "github.com", "octocat")?;
+    other_subject.subject = DID::from(other.identifier.to_string());
+    sign(&mut other_subject, ACTIVE_SEED)?;
+    assert_eq!(
+        check(&other_subject),
+        refused(IdentityLinkError::SubjectNotIssuer)
+    );
+
+    let mut expired = attestation(&log, ACTIVE_SEED, "github.com", "octocat")?;
+    expired.expires_at = Some(1_500);
+    sign(&mut expired, ACTIVE_SEED)?;
+    assert_eq!(check(&expired), refused(IdentityLinkError::Expired));
+
+    assert_eq!(
+        verify_identity_link(
+            &log.identifier,
+            &attestation(&log, ACTIVE_SEED, "github.com", "octocat")?,
+            &state,
+            now
+        ),
+        Ok(())
+    );
+    Ok(())
+}
+
+/// A revoked attestation gets no entry and refuses nothing else, while
+/// `verify_identity_link` refuses it with `Revoked`; an attestation checked
+/// under another identity's `ResolvedState` is refused at the key, and the
+/// expiry second itself is expired (§3.5.3, §3.5.4 step 4).
+///
+/// Mutants: drop the revocation check; take the key from any state handed
+/// in; expire only after `expires_at`.
+#[test]
+fn identity_link_checks_refuse_revoked_foreign_state_and_the_expiry_second() -> TestResult {
+    let log = log_of(1)?;
+    let state = log.resolved()?;
+    let now = SystemTime::now();
+    let mut revoked = attestation(&log, ACTIVE_SEED, "github.com", "octocat")?;
+    revoked.revocation_status = RevocationStatus::Revoked {
+        revoked_at: 1_200,
+        reason: String::new(),
+        revoked_by: DID::from(log.identifier.to_string()),
+    };
+    sign(&mut revoked, ACTIVE_SEED)?;
+    let kept = attestation(&log, ACTIVE_SEED, "mastodon", "a")?;
+    let entries = identity_link_entries(
+        &log.identifier,
+        &state,
+        &[revoked.clone(), kept.clone()],
+        now,
+    )?;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].service_endpoint, kept.id);
+    assert_eq!(
+        verify_identity_link(&log.identifier, &revoked, &state, now),
+        Err(IdentityLinkError::Revoked)
+    );
+
+    let other = incept(0x51, 0x52, 0x53)?;
+    assert_eq!(
+        verify_identity_link(&log.identifier, &kept, &other.resolved_at(now)?, now),
+        Err(IdentityLinkError::Signature(ClassArmError::Key(
+            crate::crypto::anchored_key::AnchoredKeyError::IdentityMismatch
+        )))
+    );
+
+    let mut expiring = attestation(&log, ACTIVE_SEED, "github.com", "octocat")?;
+    let now_secs = now.duration_since(std::time::UNIX_EPOCH)?.as_secs();
+    expiring.expires_at = Some(now_secs);
+    sign(&mut expiring, ACTIVE_SEED)?;
+    assert_eq!(
+        verify_identity_link(&log.identifier, &expiring, &state, now),
+        Err(IdentityLinkError::Expired)
+    );
+    expiring.expires_at = Some(now_secs + 1);
+    sign(&mut expiring, ACTIVE_SEED)?;
+    assert_eq!(
+        verify_identity_link(&log.identifier, &expiring, &state, now),
+        Ok(())
     );
     Ok(())
 }
@@ -329,10 +623,13 @@ fn planned_frames_go_out_through_the_port() -> TestResult {
         url: &entry,
         routing_id: [5; 32],
         held: &none,
+        exhausted: true,
+        discarded: &none,
         declared_ceiling: None,
         non_conforming: &none,
     };
-    let EntryPlan::Send(frames) = plan_entry(&log.identifier, &chain, &digests, &facts)? else {
+    let EntryPlan::Send { frames, .. } = plan_entry(&log.identifier, &chain, &digests, &facts)?
+    else {
         return Err("the plan sends nothing".into());
     };
     let port = Recorder::default();

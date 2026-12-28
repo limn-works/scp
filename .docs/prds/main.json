@@ -25,7 +25,8 @@
         "SCP-015",
         "SCP-016",
         "SCP-017",
-        "SCP-400"
+        "SCP-400",
+        "SCP-417"
       ]
     },
     {
@@ -831,7 +832,9 @@
         "crates/scp-identity/src/network/mod.rs",
         "crates/scp-identity/src/backend.rs",
         "crates/scp-transport/src/native/node_reader.rs",
-        "crates/scp-testing/tests/integration/identity_publish.rs"
+        "crates/scp-testing/tests/integration/identity_publish.rs",
+        "crates/scp-identity/src/kel/error.rs",
+        "crates/scp-identity/src/network/observe.rs"
       ],
       "description": "Implement publishing an identity's key-event log and service record to SCP nodes through `NodeNetwork` (`03-identity.md` §3.10.5, §3.10.10). A publisher splits the chain into frame-sized segments and publishes them to every entry of the publication set: the identity's own `SCPNode` entries and the fallback set. A conforming node honors the PUBLISH's `retain` flag and gives the record no TTL (`09-security-model.md` §9.10.12). Confirmed publication is durable self-retention plus acceptance by any publication-set entry; every cycle still sends to every fallback-set entry, and `PublishOutcome.fallback_reached` reports whether one accepted (`09-security-model.md` §9.7.4.2 R10). The self-observation cadence criteria this story carried moved to SCP-370, and the resolution, cache and observation criteria moved to SCP-378. SCP-008 and SCP-400 compose the events the cadence re-publishes, and SCP-305 carries the recovery entry points. `NodeNetwork` in `scp-identity` implements `IdentityBackend::publish` and `publish_service_record` over a `NodePublisher` port, and the decisions it takes live in `scp-protocol`'s `node::publish` so the browser client can take them too. The registry, actor and bridge operations that call these methods are SCP-371's, SCP-313's and SCP-314's (`03-identity.md` §3.10.10: no `dispatch_identity_*` method exists).",
       "acceptanceCriteria": [
@@ -854,7 +857,20 @@
         "The publication logic this story builds (segmentation, the first event an entry lacks, the per-entry answer, the retry schedule, the publisher's rate counter and the identity-link entries) compiles for `wasm32-unknown-unknown` in `scp-protocol`, takes every node query through the `NodeListSource` port that the native transport and the browser transport each implement and every PUBLISH through the `NodePublisher` port, and pulls in no `tokio` with the \"full\" feature set: the CI wasm job runs `cargo check --target wasm32-unknown-unknown` on `scp-protocol`, and the `cargo tree` test on that crate for the wasm32 target shows no `tokio` \"full\" feature and no `mio`",
         "Publish tests run against `AdversarialNode` (SCP-367) and no in-memory or always-accept publisher exists on any build",
         "No `unwrap()` or `expect()` in library code",
-        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+        "CI-feature `cargo clippy` over the touched crates and their tests passes",
+        "The publisher holds no served blob past the page it reads: each `scp:did:` page folds into the chain's own event digests its frames carry, and each `scp:svc:` page into whether a blob equals the record frame, so one entry costs one page plus 32 bytes per chain event; a test with a node that serves to `MAX_RETAINED_BYTES` asserts the walk kept no blob and the held set holds at most the chain's digests (`03-identity.md` §3.10.5)",
+        "Each entry's run (walk, `read_policy` read and every frame) completes within `PUBLISH_ENTRY_DEADLINE_SECS`; an entry past it is `Unreachable` and the other entries' results are unaffected: a test with an entry that declares a one-event frame ceiling and answers each frame just inside the per-frame deadline (`03-identity.md` §3.10.5)",
+        "A frame the publisher's own check discards is terminal: the discarded event's digest persists in the instance store, later cycles frame only up to it and give an entry lacking it `NotSent { reason: OwnEventDiscarded }` with the event in `discarded_own`, and `publish_until_accepted` returns on an outcome whose `discarded_own` is not empty: a test across two cycles sends the frame once (`03-identity.md` §3.10.5, `09-security-model.md` §9.7.4.2 R10)",
+        "`identity_link_entries` admits an attestation only after the §3.5.3 builder checks under the identifier's `ResolvedState` (issuer, subject equal to issuer, recomputed `id`, a registered platform of letters, digits, `.`, `-`, `_` and `:`, the registry's method, expiry, and the `#active` signature) and refuses any other failure with `IdentityLinkEntryError`; `verify_identity_link_entry` binds an entry read from a node to its record's identifier, the attestation's `id` and the fragment's platform: tests for a copied `id`, a foreign signer and an unregistered platform (`03-identity.md` §3.5.3, §3.5.4)",
+        "`NodeNetwork::read_identity_links` reads the record from the nodes and returns, for each `ScpIdentityLinkAttestation` entry, `IdentityLinkError::AttestationStoreAbsent` until SCP-417 builds the attestation store; it accepts no entry (`03-identity.md` §3.5.3)",
+        "A non-conforming record expires after `NON_CONFORMING_RETENTION_SECS` and holds at most 64 refusal keys per entry and 4,096 per identity, dropping that entry's oldest first: unit tests (`03-identity.md` §3.10.5)",
+        "An entry whose walk ended unexhausted is framed from the event after the last chain event it served: a unit test (`03-identity.md` §3.10.5)",
+        "`observe_self` returns its observation with `republish_failure` set when a store record cannot be read or written during re-publication: a test (`03-identity.md` §3.10.10)",
+        "`publish_service_record` retains and publishes a record only where its sequence exceeds the retained one's, under the record lock, and refuses a lower sequence or the same sequence with other bytes with `IdentityError::ServiceRecordNotNewer` (SCP-IDENT-1139): a test (`03-identity.md` §3.10.10)",
+        "`verify_identity_link_entry` returns `IdentityLinkVerdict::Verified` only for a Class 1 method and `IdentityLinkVerdict::Unverified` for a Class 2 method (§3.5.3, §3.5.0), so no caller reads a Reference link as verified",
+        "One expiry predicate, `IdentityLinkAttestation::is_time_expired`, rejects at `now >= expires_at` (§3.5.4 step 4), and `verify_identity_link` calls it",
+        "Tests show `identity_link_entries` skipping a revoked attestation, `verify_identity_link_entry` refusing a revoked one with `Revoked`, and another identity's `ResolvedState` refused",
+        "An entry whose first QUERY page fails still has its policy read and is sent the chain's frames, with `EntryOutcome.read_failed` set (§3.10.5)"
       ],
       "actionItems": [
         "Implement `IdentityBackend::publish` in `crates/scp-identity/src/network/publish.rs`: split the chain into frame-sized segments and publish to every publication-set entry in sequence order with `retain: true`",
@@ -888,13 +904,61 @@
         {
           "file": ".docs/specs/10-infrastructure-and-self-hosting.md",
           "section": "### 10.4.1 Node Wire Protocol"
+        },
+        {
+          "file": ".docs/specs/03-identity.md",
+          "section": "### 3.5.3 Service-Record Attestation Entry"
+        },
+        {
+          "file": ".docs/specs/03-identity.md",
+          "section": "### 3.5.4 Verification"
         }
       ],
       "details": {
         "republishStrategy": "A conforming node stores a `retain` PUBLISH and gives it no TTL, which `09-security-model.md` §9.10.12 states, so no republication cycle makes the record permanent there; §9.7.4.2 R9 states that a node may stop holding what it once held on terms its operator declares, and §9.7.4.2 R10 states which of the five relations an entry's head can hold to the controller's own retained log carry a publication and what each one publishes. The cadence that runs R10 is SCP-370's. The retry schedule this story's criteria name is the implementation's own and states no protocol rule, because a story is downstream of a spec.",
         "moved": "Criteria 9-15, 17 and 18 (the self-observation cadence) moved to SCP-370; criteria 19-30, 32-34 and 37-39 (resolution, cache and observation) moved to SCP-378, with the resolve half of criterion 28; the publish half of criterion 28 is the `AdversarialNode` criterion here."
       },
-      "result": "Done. `scp-protocol` `node::publish` holds the wasm-safe publication logic (segmentation, the first lacking event, the per-entry plan, the rate counter, the retry schedule and the `NodePublisher` port) and `node::service` the identity-link entries. `NodeNetwork` in `scp-identity` implements `IdentityBackend::publish`, `publish_service_record` and `observe_self` over the publication set, records non-conforming entries and the own service record in the instance store, and `publish_until_accepted` drives the retry schedule and the degraded warning. `NodeReader` implements `NodePublisher` over `NodeClient`. `crates/scp-testing/tests/integration/identity_publish.rs` tests every criterion against `AdversarialNode`. The identity registry, the actor, the bridge exports and the SDK wrappers belong to SCP-371, SCP-313 and SCP-314 (`03-identity.md` \u00a73.10.10); the legacy did:dht `InMemoryRelayPublisher` is removed with `RepublishManager` by SCP-406."
+      "result": "Done. `scp-protocol` `node::publish` holds the wasm-safe publication logic (segmentation, the first lacking event, the per-entry plan, the rate counter, the retry schedule and the `NodePublisher` port) and `node::service` the identity-link entries. `NodeNetwork` in `scp-identity` implements `IdentityBackend::publish`, `publish_service_record` and `observe_self` over the publication set, records non-conforming entries and the own service record in the instance store, and `publish_until_accepted` drives the retry schedule and the degraded warning. `NodeReader` implements `NodePublisher` over `NodeClient`. `crates/scp-testing/tests/integration/identity_publish.rs` tests every criterion against `AdversarialNode`. The identity registry, the actor, the bridge exports and the SDK wrappers belong to SCP-371, SCP-313 and SCP-314 (`03-identity.md` §3.10.10); the legacy did:dht `InMemoryRelayPublisher` is removed with `RepublishManager` by SCP-406. The review fixes bound the publisher's memory and each entry's run, make an own discard terminal, verify identity-link attestations before they enter a record, and add a reader-side binding whose attestation fetch is SCP-417's."
+    },
+    {
+      "id": "SCP-417",
+      "title": "Store identity link attestations at an identity's SCPNode nodes and fetch them for a service-record reader",
+      "gate": "gate-1",
+      "priority": "P1",
+      "severity": "major",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/node/service.rs",
+        "crates/scp-identity/src/network/publish.rs",
+        "crates/scp-testing/tests/integration/identity_publish.rs"
+      ],
+      "description": "`03-identity.md` §3.5.3 says a consumer looks up the full `IdentityLinkAttestation` an `ScpIdentityLinkAttestation` entry names \"from the attestation store on the identity's `SCPNode` nodes\", and no routing kind, node admission rule or fetch for that store exists on main. SCP-007 builds the builder's checks, the pure reader binding `verify_identity_link_entry`, and `NodeNetwork::read_identity_links`, which returns `IdentityLinkError::AttestationStoreAbsent` per entry (`// Stub — see SCP-417`). This story first writes the store into the spec (its routing id, the node's validation of what it stores as defense in depth, and the reader's fetch), then builds it and replaces that refusal with the fetched attestation run through `verify_identity_link_entry`.",
+      "acceptanceCriteria": [
+        "`03-identity.md` §3.5.3 names the attestation store's routing id and record frame, and `09-security-model.md` §9.10.12 the node's admission of it, before any code",
+        "Publishing an identity's service record publishes each attestation its identity-link entries name to the attestation store on the same publication set",
+        "`NodeNetwork::read_identity_links` fetches the attestation each entry names from the identity's `SCPNode` nodes and returns `verify_identity_link_entry`'s verdict for it; `IdentityLinkError::AttestationStoreAbsent` and its stub are gone",
+        "A test resolves the record from a node, fetches each attestation from a node, and verifies each entry against the issuer's `#active` key in the `ResolvedState`; a test where a node serves an attestation with another identity's `id` refuses that entry",
+        "For an entry whose method is Class 2 (`SignedPost`, `DnsRecord`), `read_identity_links` takes the consumer's §3.5.4 step-2 outcome (`confirmed` or `not_fetched`) as a required input and returns `IdentityLinkVerdict::Verified` only on `confirmed`; a test reads `Unverified` for `not_fetched`"
+      ],
+      "actionItems": [
+        "Write the store into spec 03 and spec 09",
+        "Add the routing kind and frame",
+        "Fetch and verify in `read_identity_links`"
+      ],
+      "blockedBy": [
+        "SCP-007"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/03-identity.md",
+          "section": "### 3.5.3 Service-Record Attestation Entry"
+        },
+        {
+          "file": ".docs/specs/03-identity.md",
+          "section": "### 3.5.4 Verification"
+        }
+      ],
+      "details": {}
     },
     {
       "id": "SCP-008",

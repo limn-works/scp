@@ -51,6 +51,14 @@ use scp_did::{Identifier, NodeUrl, ServiceKeyDesignationError, designated_servic
 use scp_kel::constants::MAX_SERVICE_RECORD_ENTRIES;
 use scp_kel::{ContestedBasis, ResolvedState, RetainedChain};
 use sha2::{Digest, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::crypto::class_arm::ClassArmError;
+use crate::identity::attestation::{
+    AttestationClass, IdentityLinkAttestation, registry_verification_method,
+};
+use crate::identity::attestation_p256::verify_identity_link_p256;
+use crate::trust::attestation::RevocationStatus;
 
 use super::frame::{FramePrefixError, MAX_RECORD_FRAME_VALUE_LEN, join_frame, split_frame};
 use crate::bytes::{Reader, put_var};
@@ -115,52 +123,165 @@ impl ServiceEntry {
     }
 }
 
+/// Why an identity link attestation does not hold as the identity's own
+/// claim (`03-identity.md` §3.5.3, §3.5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum IdentityLinkError {
+    /// The attestation names another issuer than the record's identifier.
+    #[error("the attestation names another issuer than the record's identifier")]
+    ForeignIssuer,
+    /// The subject is not the issuer: an identity link is a self-attestation.
+    #[error("the attestation's subject is not its issuer")]
+    SubjectNotIssuer,
+    /// `id` is not hex(SHA-256(issuer ‖ platform ‖ handle ‖ `issued_at`)).
+    #[error("the attestation's id is not the one its fields derive")]
+    IdMismatch,
+    /// `platform` names no §3.5.1 registry row, or carries a byte other than
+    /// an ASCII letter or digit, `.`, `-`, `_` or `:`.
+    #[error("the attestation's platform is not a registered platform")]
+    PlatformUnregistered,
+    /// `evidence.method` is not the method the platform's registry row names.
+    #[error("the attestation's method is not its platform's")]
+    MethodMismatch,
+    /// The attestation is revoked.
+    #[error("the attestation is revoked")]
+    Revoked,
+    /// The attestation's `expires_at` has passed.
+    #[error("the attestation expired")]
+    Expired,
+    /// The signature does not verify under the issuer's current `#active`
+    /// key in the resolved key state.
+    #[error("the attestation's signature does not verify: {0}")]
+    Signature(ClassArmError),
+    /// The entry is not of type `ScpIdentityLinkAttestation`.
+    #[error("the entry is not an identity link entry")]
+    NotIdentityLinkEntry,
+    /// The entry is not in the record, its fragment names another
+    /// identifier or platform, or its `serviceEndpoint` is not the
+    /// attestation's `id`.
+    #[error("the entry is not bound to the record and the attestation")]
+    EntryUnbound,
+    /// No attestation store holds the attestation the entry names: the
+    /// store on the identity's `SCPNode` nodes is not built.
+    #[error("no attestation store serves identity link attestations")]
+    AttestationStoreAbsent,
+}
+
 /// Why [`identity_link_entries`] builds no entries.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum IdentityLinkEntryError {
-    /// The attestation at this index names another issuer than the
-    /// identity whose record carries it (§3.5.2: issuer and subject are the
-    /// identity itself).
-    #[error("the attestation at {0} names another issuer")]
-    ForeignIssuer(usize),
+    /// The attestation at `index` fails a §3.5.3 builder check.
+    #[error("the attestation at {index} is refused: {error}")]
+    Refused {
+        /// Its position in the list handed in.
+        index: usize,
+        /// The check it fails.
+        error: IdentityLinkError,
+    },
     /// More active attestations than [`MAX_IDENTITY_LINK_ENTRIES`]; it
     /// carries the count.
     #[error("{0} active identity link attestations, more than the cap")]
     TooMany(usize),
 }
 
-/// One `ScpIdentityLinkAttestation` entry for each of `attestations` that
-/// is not revoked, in the order given (§3.5.3).
+/// Whether `platform` can stand in an entry's fragment: ASCII letters,
+/// digits, `.`, `-`, `_` and `:` only, so the fragment parses as one
+/// DID-URL fragment (§3.5.3).
+fn fragment_safe(platform: &str) -> bool {
+    !platform.is_empty()
+        && platform
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-:".contains(&byte))
+}
+
+/// Runs the §3.5.3 builder checks on `attestation` as a claim of
+/// `identifier`.
 ///
-/// Each entry's `id` is
-/// `<identifier>#attestation-<platform>--<index>`, where `<index>` counts
-/// from zero the earlier attestations of that platform, and
-/// `serviceEndpoint` is the attestation's `id`. A revoked attestation gets
-/// no entry, because §3.5.3's lifecycle removes it from the record.
+/// It checks under `issuer_state`, the identifier's resolved key state,
+/// at `now`: issuer, subject, derived `id`, registered platform and its
+/// method, revocation, expiry, then the signature under the `#active` key
+/// (§3.5.4 Class 1 steps 1 to 4). Freshness of `evidence.verified_at`
+/// degrades trust and refuses nothing (§3.5.4 step 5).
 ///
 /// # Errors
 ///
-/// [`IdentityLinkEntryError::ForeignIssuer`] for an attestation whose
-/// issuer is not `identifier`, and [`IdentityLinkEntryError::TooMany`] for
-/// more than [`MAX_IDENTITY_LINK_ENTRIES`] active attestations.
+/// The [`IdentityLinkError`] of the first check that fails.
+pub fn verify_identity_link(
+    identifier: &Identifier,
+    attestation: &IdentityLinkAttestation,
+    issuer_state: &ResolvedState,
+    now: SystemTime,
+) -> Result<(), IdentityLinkError> {
+    let issuer: &str = attestation.issuer.as_ref();
+    if issuer != identifier.to_string() {
+        return Err(IdentityLinkError::ForeignIssuer);
+    }
+    if attestation.subject != attestation.issuer {
+        return Err(IdentityLinkError::SubjectNotIssuer);
+    }
+    let claim = &attestation.claim;
+    if !fragment_safe(&claim.platform) {
+        return Err(IdentityLinkError::PlatformUnregistered);
+    }
+    let method = registry_verification_method(&claim.platform)
+        .ok_or(IdentityLinkError::PlatformUnregistered)?;
+    if attestation.evidence.method != method {
+        return Err(IdentityLinkError::MethodMismatch);
+    }
+    let derived = IdentityLinkAttestation::compute_id(
+        &attestation.issuer,
+        &claim.platform,
+        &claim.platform_handle,
+        attestation.issued_at,
+    );
+    if attestation.id != derived {
+        return Err(IdentityLinkError::IdMismatch);
+    }
+    if !matches!(attestation.revocation_status, RevocationStatus::Active) {
+        return Err(IdentityLinkError::Revoked);
+    }
+    let now_secs = now
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    if attestation.is_time_expired(now_secs) {
+        return Err(IdentityLinkError::Expired);
+    }
+    // Stub — see PQ-014: the attestation verifies under the P-256 `#active`
+    // key, the form main's identity signatures take.
+    verify_identity_link_p256(attestation, issuer_state, now).map_err(IdentityLinkError::Signature)
+}
+
+/// One `ScpIdentityLinkAttestation` entry for each of `attestations` that
+/// is not revoked, in the order given, each verified first (§3.5.3).
+///
+/// Each attestation passes [`verify_identity_link`] as a claim of
+/// `identifier` under `issuer_state` at `now` before it gets an entry. Each
+/// entry's `id` is `<identifier>#attestation-<platform>--<index>`, where
+/// `<index>` counts from zero the earlier attestations of that platform,
+/// and `serviceEndpoint` is the attestation's `id`. A revoked attestation of
+/// `identifier` gets no entry, because §3.5.3's lifecycle removes it from
+/// the record.
+///
+/// # Errors
+///
+/// [`IdentityLinkEntryError::Refused`] for the first attestation that fails
+/// a check, and [`IdentityLinkEntryError::TooMany`] for more than
+/// [`MAX_IDENTITY_LINK_ENTRIES`] active attestations.
 pub fn identity_link_entries(
     identifier: &Identifier,
-    attestations: &[crate::identity::attestation::IdentityLinkAttestation],
+    issuer_state: &ResolvedState,
+    attestations: &[IdentityLinkAttestation],
+    now: SystemTime,
 ) -> Result<Vec<ServiceEntry>, IdentityLinkEntryError> {
     let text = identifier.to_string();
     let mut per_platform: std::collections::BTreeMap<&str, usize> =
         std::collections::BTreeMap::new();
     let mut entries = Vec::new();
     for (index, attestation) in attestations.iter().enumerate() {
-        let issuer: &str = attestation.issuer.as_ref();
-        if issuer != text {
-            return Err(IdentityLinkEntryError::ForeignIssuer(index));
-        }
-        if !matches!(
-            attestation.revocation_status,
-            crate::trust::attestation::RevocationStatus::Active
-        ) {
-            continue;
+        match verify_identity_link(identifier, attestation, issuer_state, now) {
+            Ok(()) => {}
+            Err(IdentityLinkError::Revoked) => continue,
+            Err(error) => return Err(IdentityLinkEntryError::Refused { index, error }),
         }
         let platform = attestation.claim.platform.as_str();
         let seen = per_platform.entry(platform).or_insert(0);
@@ -175,6 +296,70 @@ pub fn identity_link_entries(
         return Err(IdentityLinkEntryError::TooMany(entries.len()));
     }
     Ok(entries)
+}
+
+/// What a bound identity-link entry is (§3.5.3, §3.5.0).
+///
+/// Only a Class 1 method's link is verified; a Class 2 method's link waits on the
+/// consumer's fetch of its proof resource and carries zero trust until then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityLinkVerdict {
+    /// Bound to the identity, and its method (`Oauth`, `ChallengeResponse`)
+    /// is Class 1: the `#active` signature is the whole proof (§3.5.4
+    /// Class 1 step 6).
+    Verified,
+    /// Bound to the identity, and its method (`SignedPost`, `DnsRecord`) is
+    /// Class 2: §3.5.4 step 3's unverified state, which a consumer treats as
+    /// no attestation until its own fetch of the proof resource confirms it.
+    Unverified,
+}
+
+/// Verifies `entry` of `record` as the identity's claim to `attestation`.
+///
+/// `attestation` is the one the entry's `serviceEndpoint` names (§3.5.3 "A
+/// reader binds each entry to the record"), and the verdict says whether
+/// the bound link is verified or, for a Class 2 method, unverified.
+///
+/// The entry must be an `ScpIdentityLinkAttestation` entry the record
+/// carries, its fragment must name the record's identifier and the
+/// attestation's platform, its `serviceEndpoint` must be the attestation's
+/// `id`, and the attestation must pass [`verify_identity_link`] as a claim
+/// of the record's identifier under `issuer_state` at `now`, a revoked
+/// attestation refused.
+///
+/// # Errors
+///
+/// The [`IdentityLinkError`] of the first check that fails.
+pub fn verify_identity_link_entry(
+    record: &VerifiedServiceRecord,
+    entry: &ServiceEntry,
+    attestation: &IdentityLinkAttestation,
+    issuer_state: &ResolvedState,
+    now: SystemTime,
+) -> Result<IdentityLinkVerdict, IdentityLinkError> {
+    if entry.entry_type != IDENTITY_LINK_ATTESTATION_TYPE {
+        return Err(IdentityLinkError::NotIdentityLinkEntry);
+    }
+    if !record.entries().contains(entry) {
+        return Err(IdentityLinkError::EntryUnbound);
+    }
+    let identifier = record.identifier();
+    let fragment_platform = entry
+        .id
+        .strip_prefix(&format!("{identifier}#attestation-"))
+        .and_then(|rest| rest.rsplit_once("--"))
+        .filter(|(_, index)| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
+        .map(|(platform, _)| platform);
+    if fragment_platform != Some(attestation.claim.platform.as_str())
+        || entry.service_endpoint != attestation.id
+    {
+        return Err(IdentityLinkError::EntryUnbound);
+    }
+    verify_identity_link(&identifier, attestation, issuer_state, now)?;
+    Ok(match attestation.evidence.method.attestation_class() {
+        AttestationClass::Cryptographic => IdentityLinkVerdict::Verified,
+        AttestationClass::Reference => IdentityLinkVerdict::Unverified,
+    })
 }
 
 /// The record a writer encodes, `(identifier, sequence, entries)`
