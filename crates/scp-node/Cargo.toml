@@ -214,8 +214,6 @@ testing = [
 cloud-blobs = ["scp-transport/postgres-blob", "scp-transport/s3-blob"]
 quic = ["scp-transport/quic", "dep:quinn"]
 http3 = ["scp-transport/http3"]
-udp = ["scp-transport/udp"]
-coap = ["scp-transport/coap"]
 upnp = ["scp-transport/upnp"]
 
 [lints]
