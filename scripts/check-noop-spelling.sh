@@ -79,7 +79,8 @@
 # and a hump after an acronym) MUST be flagged, and six benign lines — the
 # canonical spelling, the bare word in prose, a SCREAMING_SNAKE_CASE constant,
 # the lowerCamel spelling, and the letters inside a longer lowercase word and
-# inside a longer all-caps word — MUST NOT be. It touches only a temp dir. CI runs it before the
+# inside a longer all-caps word — MUST NOT be. It also proves that a failed git
+# search fails the check. It touches only a temp dir. CI runs it before the
 # real check.
 set -euo pipefail
 
@@ -112,8 +113,10 @@ find_violations() {
         sed -E 's/:[^A-Z:]([Nn][Oo][Oo][Pp][A-Z])$/:\1/'
 }
 
+# git grep exits 1 when no file holds the letters. Any other failure means the tree was not
+# searched, and `pipefail` carries it out of the pipeline so the gate fails.
 scan_tree() {
-    { git grep -I -l -z -i -F --untracked --exclude-standard "$CANONICAL" -- . || true; } |
+    { git grep -I -l -z -i -F --untracked --exclude-standard "$CANONICAL" -- . || [ "$?" -eq 1 ]; } |
         xargs -0 -r grep -IHnoE "$SCAN_RE" --
 }
 
@@ -163,6 +166,14 @@ self_test() {
         echo "  got:" >&2
         printf '%s\n' "$found" >&2
         rc=1
+    fi
+
+    # A search that did not run must not read as a clean tree.
+    if (git() { return 128; }; find_violations scan_tree) >/dev/null; then
+        echo "  [FAIL] self-test: a failed git search passed." >&2
+        rc=1
+    else
+        echo "  [ok] a failed git search fails the check"
     fi
 
     rm -rf "$tmp"

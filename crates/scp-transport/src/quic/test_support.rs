@@ -84,7 +84,8 @@ pub fn start_test_listener() -> (
     let (server_config, certs) = test_server_config();
     let storage = Arc::new(InMemoryBlobStorage::new());
     let subscriptions = subscription::new_registry();
-    let publish_rate_limiter = PublishRateLimiter::new(100);
+    let publish_rate_limiter =
+        PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT);
     let connection_tracker = rate_limit::new_connection_tracker();
 
     let config = QuicListenerConfig {

@@ -22,6 +22,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -533,7 +534,8 @@ impl SessionTable {
     }
 
     /// Handles a `BRIDGE_DATA` from `conn` (§10.12.4 **Data**,
-    /// **Backpressure**).
+    /// **Backpressure**): an empty payload, or one beyond the sender's
+    /// credit, closes the session with `4035` on both legs.
     ///
     /// # Errors
     ///
@@ -549,6 +551,13 @@ impl SessionTable {
         };
         let mut out = Vec::new();
         let len = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+        // An empty payload carries no frame and costs no credit, so it is a
+        // flow violation: without this a sender could queue frames that cost
+        // nothing against any buffer (§10.12.4 **Backpressure**).
+        if payload.is_empty() {
+            self.close_by_bridge(key, code::BRIDGE_FLOW_VIOLATION, &mut out);
+            return Ok(out);
+        }
         if payload.len() > self.caps.max_payload {
             self.close_by_bridge(key, code::BLOB_TOO_LARGE, &mut out);
             return Ok(out);
@@ -830,6 +839,7 @@ pub struct WriterFrame {
 pub struct BridgeHub {
     table: Mutex<SessionTable>,
     writers: Mutex<HashMap<u64, mpsc::UnboundedSender<WriterFrame>>>,
+    encode_failures: AtomicU64,
 }
 
 impl BridgeHub {
@@ -839,7 +849,33 @@ impl BridgeHub {
         Self {
             table: Mutex::new(SessionTable::new(caps)),
             writers: Mutex::new(HashMap::new()),
+            encode_failures: AtomicU64::new(0),
         }
+    }
+
+    /// The session frames the bridge built and could not encode; each closed
+    /// its session with `5000` on both legs.
+    #[must_use]
+    pub fn encode_failures(&self) -> u64 {
+        self.encode_failures.load(Ordering::Relaxed)
+    }
+
+    /// Counts a frame that did not encode and closes its session with `5000`
+    /// (`INTERNAL_ERROR`) on both legs, so no session waits on a frame the
+    /// bridge never sent. Returns the close frames.
+    fn encode_failed(
+        &self,
+        table: &mut SessionTable,
+        frame: &Outbound,
+        error: &dyn std::fmt::Display,
+    ) -> Vec<Outbound> {
+        self.encode_failures.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(conn = frame.conn, %error, "a bridge session frame did not encode");
+        let mut out = Vec::new();
+        if let Some(ticket) = &frame.ticket {
+            table.close_by_bridge(ticket.key, code::INTERNAL_ERROR, &mut out);
+        }
+        out
     }
 
     /// Runs `f` on the table under its lock.
@@ -905,9 +941,14 @@ impl BridgeHub {
             return;
         }
         let writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut closes = Vec::new();
         for frame in out {
-            let Ok(bytes) = frame.msg.to_bytes() else {
-                continue;
+            let bytes = match frame.msg.to_bytes() {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    closes.extend(self.encode_failed(table, &frame, &error));
+                    continue;
+                }
             };
             if let Some(writer) = writers.get(&frame.conn)
                 && writer
@@ -921,6 +962,9 @@ impl BridgeHub {
                 table.enqueued(&frame);
             }
         }
+        drop(writers);
+        // A close frame carries no payload and encodes; the recursion ends.
+        self.send(table, closes);
     }
 }
 

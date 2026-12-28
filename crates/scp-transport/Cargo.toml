@@ -60,9 +60,9 @@ startup = ["dep:tracing-subscriber", "push-store"]
 
 [dependencies]
 # The traits the runtime calls a transport through, and the well-known document types.
-# Not `scp-core`: that edge made this crate wait for the whole runtime to compile
-# (ADR-070, amendment of 2026-12-28).
-scp-runtime-types = { workspace = true }
+# No runtime crate and not MLS: this crate would wait for each to compile (ADR-070,
+# amendments of 2026-12-28).
+scp-transport-api = { workspace = true }
 scp-identity = { path = "../scp-identity", version = "=0.1.0-beta.2" }
 # The wasm-safe leaf that owns the DID-record relay frame (DidRecordV1,
 # §9.10.12), which TransportRelayPublisher encodes, and the node-list record.

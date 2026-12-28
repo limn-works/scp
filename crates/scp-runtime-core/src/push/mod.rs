@@ -350,7 +350,7 @@ impl From<PushPublishError> for PushError {
 // Publisher
 // ---------------------------------------------------------------------------
 
-pub use scp_runtime_types::push::{PushPublishError, PushRelayPublisher};
+pub use scp_transport_api::push::{PushPublishError, PushRelayPublisher};
 
 // ---------------------------------------------------------------------------
 // Signing key

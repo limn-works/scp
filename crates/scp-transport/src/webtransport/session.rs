@@ -914,7 +914,8 @@ mod tests {
     ) -> WebTransportSessionHandler<InMemoryBlobStorage> {
         let subscriptions = crate::relay::subscription::new_registry();
         let token = CancellationToken::new();
-        let rate_limiter = PublishRateLimiter::new(100);
+        let rate_limiter =
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT);
         WebTransportSessionHandler::new(
             SessionId(1),
             WebTransportSessionConfig::defaults(push_gate::test_relay_url()),
@@ -976,7 +977,8 @@ mod tests {
         let storage = Arc::new(InMemoryBlobStorage::new());
         let subscriptions = crate::relay::subscription::new_registry();
         let token = CancellationToken::new();
-        let rate_limiter = PublishRateLimiter::new(100);
+        let rate_limiter =
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT);
 
         let mut handler = WebTransportSessionHandler::new(
             SessionId(42),
@@ -1001,7 +1003,8 @@ mod tests {
         let storage = Arc::new(InMemoryBlobStorage::new());
         let subscriptions = crate::relay::subscription::new_registry();
         let token = CancellationToken::new();
-        let rate_limiter = PublishRateLimiter::new(100);
+        let rate_limiter =
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT);
 
         let routing_id = [0xAA; 32];
         let (tx, _rx) = mpsc::channel(16);
@@ -1011,7 +1014,7 @@ mod tests {
             let mut reg = subscriptions.write().await;
             reg.entry(routing_id).or_default().push(SubscriberEntry {
                 owner_id: 99,
-                tx: tx.clone(),
+                tx: tx.clone().into(),
             });
         }
 
@@ -1045,7 +1048,8 @@ mod tests {
         let storage = Arc::new(InMemoryBlobStorage::new());
         let subscriptions = crate::relay::subscription::new_registry();
         let token = CancellationToken::new();
-        let rate_limiter = PublishRateLimiter::new(100);
+        let rate_limiter =
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT);
 
         let routing_id = [0xBB; 32];
         let (tx_this, _rx_this) = mpsc::channel(16);
@@ -1057,11 +1061,11 @@ mod tests {
             let entries = reg.entry(routing_id).or_default();
             entries.push(SubscriberEntry {
                 owner_id: 10,
-                tx: tx_this.clone(),
+                tx: tx_this.clone().into(),
             });
             entries.push(SubscriberEntry {
                 owner_id: 20,
-                tx: tx_other,
+                tx: tx_other.into(),
             });
         }
 
@@ -1412,7 +1416,8 @@ mod tests {
         let storage = Arc::new(InMemoryBlobStorage::new());
         let subscriptions = crate::relay::subscription::new_registry();
         let token = CancellationToken::new();
-        let rate_limiter = PublishRateLimiter::new(100);
+        let rate_limiter =
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT);
 
         let routing_id = [0x77; 32];
         let (tx, mut rx) = mpsc::channel::<RelayMessage>(16);
@@ -1420,9 +1425,10 @@ mod tests {
         // Register a subscriber for the routing ID.
         {
             let mut reg = subscriptions.write().await;
-            reg.entry(routing_id)
-                .or_default()
-                .push(SubscriberEntry { owner_id: 999, tx });
+            reg.entry(routing_id).or_default().push(SubscriberEntry {
+                owner_id: 999,
+                tx: tx.into(),
+            });
         }
 
         let mut handler = WebTransportSessionHandler::new(
@@ -1508,7 +1514,7 @@ mod tests {
             Arc::clone(&storage),
             crate::relay::subscription::new_registry(),
             CancellationToken::new(),
-            PublishRateLimiter::new(100),
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
         );
         handler.mark_active();
@@ -1567,7 +1573,10 @@ mod tests {
                 Arc::new(InMemoryBlobStorage::new()),
                 crate::relay::subscription::new_registry(),
                 CancellationToken::new(),
-                PublishRateLimiter::new(100),
+                PublishRateLimiter::new(
+                    100,
+                    crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT,
+                ),
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
             );
             handler.mark_active();

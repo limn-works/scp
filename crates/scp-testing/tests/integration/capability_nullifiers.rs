@@ -536,7 +536,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "PushRelayPublisher",
-                crates: &["scp-runtime-types"],
+                crates: &["scp-transport-api"],
                 methods: &[("publish", OK)],
             },
         ],

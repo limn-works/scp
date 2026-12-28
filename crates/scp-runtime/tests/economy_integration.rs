@@ -55,7 +55,7 @@ use scp_runtime_types::economy::adapter::{
     PaymentReceipt, RefundConfirmation, VerificationResult,
 };
 use scp_runtime_types::economy::receipt::{ReceiptFilter, payment_history};
-use scp_runtime_types::well_known::{RelayConfig, RelayEconomicConfig, WellKnownScp};
+use scp_transport_api::well_known::{RelayConfig, RelayEconomicConfig, WellKnownScp};
 
 // ===========================================================================
 // Test adapter -- in-memory, no real money, for integration tests

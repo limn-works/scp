@@ -57,7 +57,8 @@
       "scp-runtime-ttl-close",
       "scp-runtime-types",
       "scp-sqlite-pools",
-      "scp-transport"
+      "scp-transport",
+      "scp-transport-api"
     ],
     "permitted_features": [
       "scp-alloc/default",
@@ -120,6 +121,7 @@
       "scp-runtime-types/default",
       "scp-runtime/default",
       "scp-sqlite-pools/default",
+      "scp-transport-api/default",
       "scp-transport/default",
       "scp-transport/push-store",
       "scp-transport/redb-blob",

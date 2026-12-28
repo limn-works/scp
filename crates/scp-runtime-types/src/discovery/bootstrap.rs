@@ -18,8 +18,8 @@
 use scp_did::DID;
 use serde::{Deserialize, Serialize};
 
-use crate::well_known::{WellKnownScp, WellKnownValidationError};
 use scp_identity::DidMethod;
+use scp_transport_api::well_known::{WellKnownScp, WellKnownValidationError};
 
 use scp_protocol::discovery::{ContextId, DiscoveryError};
 

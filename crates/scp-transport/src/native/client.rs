@@ -43,6 +43,7 @@ use scp_relay_client::{relay_error_text, sanitize_relay_text};
 
 use zeroize::Zeroizing;
 
+use super::bridge_session::{BridgeSession, BridgeSessionError, PeerSessions};
 use crate::backoff::ReconnectBackoff;
 use crate::error::TransportError;
 use crate::subscription::TransportSubscriptionMap;
@@ -241,6 +242,10 @@ pub struct NativeRelayClient {
     keepalive_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// Shutdown signal sender.
     shutdown_tx: Arc<Mutex<Option<tokio::sync::broadcast::Sender<()>>>>,
+    /// The sessions this connection holds as a peer of a bridge node
+    /// (§10.12.4 **Sessions**), which the reader routes the bridge's session
+    /// frames to.
+    peer_sessions: Arc<PeerSessions>,
 }
 
 /// Type alias for the WebSocket write half.
@@ -248,6 +253,46 @@ type WsSink = futures::stream::SplitSink<
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     Message,
 >;
+
+/// Where the reader sends the bridge's session frames: the sessions this
+/// connection holds as a peer, and the sink a flow-violation close goes out
+/// on.
+struct SessionRoute {
+    sessions: Arc<PeerSessions>,
+    ws_sink: Arc<Mutex<Option<WsSink>>>,
+}
+
+impl SessionRoute {
+    /// Routes one session frame and writes the close it calls for, if any.
+    async fn deliver(&self, frame: RelayMessage) {
+        if let Some(reply) = self.sessions.route(frame) {
+            self.write(&reply).await;
+        }
+    }
+
+    /// Writes `BRIDGE_SESSION_CLOSE` `0` for every session whose handle was
+    /// dropped since the last call (§10.12.4 **Closing**).
+    async fn close_dropped(&self) {
+        for session_id in self.sessions.take_dropped() {
+            self.write(&ClientMessage::BridgeSessionClose {
+                ref_id: None,
+                session_id,
+                code: 0,
+            })
+            .await;
+        }
+    }
+
+    async fn write(&self, frame: &ClientMessage) {
+        let Ok(bytes) = frame.to_bytes() else {
+            tracing::warn!("a bridge session frame did not serialize");
+            return;
+        };
+        if let Some(sink) = self.ws_sink.lock().await.as_mut() {
+            let _ = sink.send(Message::Binary(bytes)).await;
+        }
+    }
+}
 
 /// Type alias for the WebSocket read half.
 type WsSource = futures::stream::SplitStream<
@@ -403,6 +448,7 @@ impl NativeRelayClient {
             reader_handle: Arc::new(Mutex::new(None)),
             keepalive_handle: Arc::new(Mutex::new(None)),
             shutdown_tx: Arc::new(Mutex::new(Some(shutdown_tx))),
+            peer_sessions: Arc::new(PeerSessions::default()),
         };
 
         client.establish_connection().await?;
@@ -472,6 +518,10 @@ impl NativeRelayClient {
             source,
             Arc::clone(&self.inner),
             Arc::clone(&self.subscriptions),
+            SessionRoute {
+                sessions: Arc::clone(&self.peer_sessions),
+                ws_sink: Arc::clone(&self.ws_sink),
+            },
             shutdown_rx,
         ));
         *self.reader_handle.lock().await = Some(reader_handle);
@@ -488,12 +538,26 @@ impl NativeRelayClient {
     }
 
     /// Background task that reads from the WebSocket and dispatches relay
-    /// messages to pending requests or subscription channels.
+    /// messages to pending requests or subscription channels, and session
+    /// frames to the bridge sessions this connection holds. When it stops,
+    /// every one of those sessions ends (§10.12.4 **Connection loss**).
     #[tracing::instrument(skip_all)]
     async fn reader_loop(
-        mut source: WsSource,
+        source: WsSource,
         inner: Arc<RwLock<ClientInner>>,
         subscriptions: Arc<TransportSubscriptionMap<SubscriptionState>>,
+        route: SessionRoute,
+        shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+    ) {
+        Self::read_frames(source, &inner, &subscriptions, &route, shutdown_rx).await;
+        route.sessions.connection_lost();
+    }
+
+    async fn read_frames(
+        mut source: WsSource,
+        inner: &Arc<RwLock<ClientInner>>,
+        subscriptions: &Arc<TransportSubscriptionMap<SubscriptionState>>,
+        route: &SessionRoute,
         mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
     ) {
         loop {
@@ -510,11 +574,17 @@ impl NativeRelayClient {
                     };
 
                     match msg {
-                        Message::Binary(data) => {
-                            if let Ok(relay_msg) = RelayMessage::from_bytes(&data) {
-                                Self::dispatch_relay_message(&inner, &subscriptions, relay_msg).await;
+                        Message::Binary(data) => match RelayMessage::from_bytes(&data) {
+                            Ok(
+                                frame @ (RelayMessage::BridgeData { .. }
+                                | RelayMessage::BridgeSessionCredit { .. }
+                                | RelayMessage::BridgeSessionClose { .. }),
+                            ) => route.deliver(frame).await,
+                            Ok(relay_msg) => {
+                                Self::dispatch_relay_message(inner, subscriptions, relay_msg).await;
                             }
-                        }
+                            Err(_) => {}
+                        },
                         Message::Close(_) => {
                             inner.write().await.connected = false;
                             break;
@@ -524,6 +594,7 @@ impl NativeRelayClient {
                         _ => {}
                     }
                 }
+                () = route.sessions.dropped() => route.close_dropped().await,
                 () = async { let _ = shutdown_rx.recv().await; } => {
                     break;
                 }
@@ -690,7 +761,9 @@ impl NativeRelayClient {
                 }
             }
 
-            // PONG acknowledges keepalive; this client opens no bridge session.
+            // PONG acknowledges keepalive. A bridge opens sessions only to a
+            // registered node, never to this client, and the reader routes
+            // the other session frames to `SessionRoute::deliver`.
             RelayMessage::Pong { .. }
             | RelayMessage::BridgeSessionOpen { .. }
             | RelayMessage::BridgeData { .. }
@@ -739,7 +812,7 @@ impl NativeRelayClient {
     ///
     /// [`TransportError::SendFailed`] on a serialize or write failure, and
     /// [`TransportError::NotConnected`] with no socket.
-    async fn send_frame(&self, msg: &ClientMessage) -> Result<(), TransportError> {
+    pub(crate) async fn send_frame(&self, msg: &ClientMessage) -> Result<(), TransportError> {
         let bytes = msg
             .to_bytes()
             .map_err(|e| TransportError::SendFailed(e.to_string()))?;
@@ -1357,6 +1430,27 @@ impl NativeRelayClient {
             received,
             end,
         })
+    }
+
+    /// Opens a session through the bridge node this client is connected to,
+    /// to the self-hosted node registered for `target_routing_id`
+    /// (§10.12.4 **Opening**).
+    ///
+    /// # Errors
+    ///
+    /// The [`BridgeSessionError`] variant of the bridge's refusal, or
+    /// [`BridgeSessionError::ConnectionLost`] /
+    /// [`BridgeSessionError::OpenTimedOut`] when no answer arrives.
+    pub async fn open_bridge_session(
+        &self,
+        target_routing_id: [u8; 32],
+    ) -> Result<BridgeSession, BridgeSessionError> {
+        BridgeSession::open(self.clone(), target_routing_id).await
+    }
+
+    /// The sessions this connection holds as a peer.
+    pub(crate) fn peer_sessions(&self) -> &PeerSessions {
+        &self.peer_sessions
     }
 
     /// Returns whether the client is currently connected.

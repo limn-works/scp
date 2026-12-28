@@ -50,6 +50,7 @@ use zeroize::Zeroizing;
 
 use scp_relay_client::{ClientMessage, NodeEvent, RelayMessage};
 
+use super::bridge_session::{BridgeSession, BridgeSessionError};
 use super::client::{NativeRelayClient, SubscriptionMessage};
 use crate::cover_traffic::{
     CoverAction, CoverTrafficConfig, CoverTrafficGenerator, CoverTrafficSender,
@@ -446,6 +447,26 @@ impl NativeRelayAdapter {
     /// close, end of stream, or a read error.
     pub async fn is_connected(&self) -> bool {
         self.client.is_connected().await
+    }
+
+    /// Opens a session through the bridge node this adapter is connected to,
+    /// to the self-hosted node registered for `target_routing_id`
+    /// (`10-infrastructure-and-self-hosting.md` §10.12.4 **Sessions**).
+    ///
+    /// The returned [`BridgeSession`] carries ADR-004 client frames to that
+    /// node and the node's frames back, in order, and grants and honours
+    /// the session's credit itself.
+    ///
+    /// # Errors
+    ///
+    /// The [`BridgeSessionError`] of the bridge's refusal (`4030`, `4031`,
+    /// `4032`, `4003` or another code), or of a connection that dropped or
+    /// an open the bridge did not answer.
+    pub async fn open_bridge_session(
+        &self,
+        target_routing_id: [u8; 32],
+    ) -> Result<BridgeSession, BridgeSessionError> {
+        self.client.open_bridge_session(target_routing_id).await
     }
 
     /// Test-only handle to the underlying [`HeartbeatMonitor`], so tests can

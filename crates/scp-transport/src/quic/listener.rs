@@ -1248,7 +1248,8 @@ mod tests {
         let (server_config, certs) = test_server_config();
         let storage = Arc::new(InMemoryBlobStorage::new());
         let subscriptions = subscription::new_registry();
-        let publish_rate_limiter = PublishRateLimiter::new(100);
+        let publish_rate_limiter =
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT);
         let connection_tracker = rate_limit::new_connection_tracker();
 
         let config = QuicListenerConfig {
@@ -2136,7 +2137,7 @@ mod tests {
             },
             Arc::clone(&storage),
             subscription::new_registry(),
-            PublishRateLimiter::new(100),
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT),
             rate_limit::new_connection_tracker(),
         );
         let (handle, addr) = listener.start(server_config).unwrap();
@@ -2278,7 +2279,7 @@ mod tests {
             },
             Arc::new(InMemoryBlobStorage::new()),
             subscription::new_registry(),
-            PublishRateLimiter::new(100),
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT),
             rate_limit::new_connection_tracker(),
         );
         let (handle, addr) = listener.start(server_config).unwrap();
@@ -2405,7 +2406,7 @@ mod tests {
             },
             Arc::clone(&storage),
             Arc::clone(&subscriptions),
-            PublishRateLimiter::new(100),
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT),
             rate_limit::new_connection_tracker(),
         );
         let (_ws_handle, ws_addr) = ws.start().await.unwrap();
@@ -2418,7 +2419,7 @@ mod tests {
             },
             Arc::clone(&storage),
             Arc::clone(&subscriptions),
-            PublishRateLimiter::new(100),
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT),
             rate_limit::new_connection_tracker(),
         )
         .start(server_config)
@@ -2535,7 +2536,7 @@ mod tests {
             },
             Arc::clone(&storage),
             subscription::new_registry(),
-            PublishRateLimiter::new(100),
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT),
             rate_limit::new_connection_tracker(),
         );
         let (handle, addr) = listener.start(server_config).unwrap();
@@ -2626,7 +2627,7 @@ mod tests {
             },
             Arc::clone(&storage),
             subscription::new_registry(),
-            PublishRateLimiter::new(100),
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT),
             rate_limit::new_connection_tracker(),
         );
         let (handle, addr) = listener.start(server_config).unwrap();
@@ -2692,7 +2693,10 @@ mod tests {
                 },
                 Arc::new(InMemoryBlobStorage::new()),
                 subscription::new_registry(),
-                PublishRateLimiter::new(100),
+                PublishRateLimiter::new(
+                    100,
+                    crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT,
+                ),
                 rate_limit::new_connection_tracker(),
             );
             let (handle, addr) = listener.start(server_config).unwrap();

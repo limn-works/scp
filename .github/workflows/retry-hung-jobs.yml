@@ -4,6 +4,10 @@ name: Retry hung jobs
 # GitHub stopped a job at its time limit or lost the machine under it.
 # scripts/ci-retry-hung-jobs.py says how it tells those from a real failure.
 #
+# It also records each second run in an issue, those of the merge queue included, and opens
+# an issue for a job that hangs again, because a second run that passes hides a test that
+# deadlocks now and then.
+#
 # A job cannot do this itself: GitHub accepts a re-run only after the whole run has ended.
 # A workflow_run event runs this file and the script from `main`, never from a branch.
 
@@ -37,6 +41,7 @@ jobs:
       contents: read
       checks: read # reads why GitHub ended each job
       actions: write # runs the jobs again
+      issues: write # records which jobs hung
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Run the hung jobs again when nothing else failed
@@ -44,3 +49,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
         run: python3 scripts/ci-retry-hung-jobs.py "$RUN_ID"
+
+  record-queue:
+    name: Record hung jobs of the merge queue
+    # Job `ci` of the queue's run started the second run. It ran a branch's code, so its
+    # token writes no issues.
+    if: github.event.workflow_run.event == 'merge_group' && github.event.workflow_run.name == 'CI'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: read # reads why GitHub ended each job
+      actions: read # looks for the second run
+      issues: write # records which jobs hung
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Record the hung jobs when they ran again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: python3 scripts/ci-retry-hung-jobs.py --record-queue "$RUN_ID"

@@ -38,7 +38,7 @@ use scp_protocol::context::{ContextError, ContextParams};
 use scp_protocol::crypto::envelope_seal::derive_key_package_routing_id;
 use scp_protocol::envelope::OuterEnvelope;
 use scp_protocol::envelope::outer::BlobTtl;
-use scp_runtime_types::context::transport_provider::ContextTransportProvider;
+use scp_transport_api::context::ContextTransportProvider;
 
 use crate::traits::{BlobId, TransportAdapter};
 
@@ -209,7 +209,8 @@ impl<A: TransportAdapter + Send + Sync + 'static> ContextTransportProvider
         kp_bytes: &[u8],
     ) -> Result<(), ContextError> {
         // Route the published KeyPackage under the CANONICAL per-DID routing id
-        // `derive_key_package_routing_id(owner_did)` (spec §5.12.3), so a peer
+        // `derive_key_package_routing_id(owner_did)` (`09-security-model.md`
+        // §9.7.4 **KeyPackage routing ID**), so a peer
         // fetches this identity's KeyPackages with the SAME id the canonical
         // fetcher computes from the owner DID. The bytes land on this adapter's
         // own connection — there is no per-relay-URL fan-out. The
@@ -243,6 +244,8 @@ mod tests {
         fail_send: AtomicBool,
         /// `blob_ttl` of the last envelope passed to `send`.
         last_blob_ttl: AtomicU32,
+        /// `routing_id` of the last envelope passed to `send`.
+        last_routing_id: std::sync::Mutex<Vec<u8>>,
     }
 
     impl TestAdapter {
@@ -252,6 +255,7 @@ mod tests {
                 delete_count: AtomicUsize::new(0),
                 fail_send: AtomicBool::new(false),
                 last_blob_ttl: AtomicU32::new(0),
+                last_routing_id: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
@@ -264,6 +268,9 @@ mod tests {
             self.send_count.fetch_add(1, Ordering::Relaxed);
             self.last_blob_ttl
                 .store(envelope.blob_ttl, Ordering::Relaxed);
+            envelope
+                .routing_id
+                .clone_into(&mut self.last_routing_id.lock().unwrap());
             if self.fail_send.load(Ordering::Relaxed) {
                 Box::pin(async {
                     Err(crate::TransportError::SendFailed(
@@ -306,6 +313,31 @@ mod tests {
             self.delete_count.fetch_add(1, Ordering::Relaxed);
             Box::pin(async { Ok(()) })
         }
+    }
+
+    /// A `KeyPackage` is published at the routing ID `09-security-model.md`
+    /// §9.7.4 **`KeyPackage` routing ID** defines:
+    /// `SHA-256(BE32(len(did)) || did || "scp-key-packages")`, computed here
+    /// from the definition and not through the function the provider calls.
+    #[tokio::test]
+    async fn publish_key_package_routes_at_the_security_model_routing_id() {
+        use sha2::{Digest, Sha256};
+        let did = "did:scp:EKeyPackageFixtureIdentifier0123456789abcdef";
+        let mut hasher = Sha256::new();
+        hasher.update(u32::try_from(did.len()).unwrap().to_be_bytes());
+        hasher.update(did.as_bytes());
+        hasher.update(b"scp-key-packages");
+        let want: [u8; 32] = hasher.finalize().into();
+
+        let provider = RelayTransportProvider::new(TestAdapter::new());
+        provider
+            .publish_key_package(did, b"key-package-bytes")
+            .await
+            .unwrap();
+        assert_eq!(
+            *provider.adapter.last_routing_id.lock().unwrap(),
+            want.to_vec()
+        );
     }
 
     #[tokio::test]

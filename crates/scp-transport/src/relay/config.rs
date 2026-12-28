@@ -5,13 +5,13 @@
 //! carries per-action costs, accepted payment adapters, and the payee
 //! DID. Absence of economic configuration means the relay is free.
 //!
-//! Re-exports the canonical type from `scp_runtime_types::well_known` and
+//! Re-exports the canonical type from `scp_transport_api::well_known` and
 //! provides transport-layer helpers for cost comparison and relay
 //! classification.
 //!
 //! See ADR-033 acceptance criterion 12 and spec section 19.8.
 
-pub use scp_runtime_types::well_known::RelayEconomicConfig;
+pub use scp_transport_api::well_known::RelayEconomicConfig;
 
 use scp_protocol::economy::types::Amount;
 

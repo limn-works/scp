@@ -1,8 +1,7 @@
 //! The transport operations a context calls (`05-contexts.md`, ADR-008).
 //!
-//! The trait sits in this crate and not beside the builder that calls it, so that
-//! `scp-transport`, which implements it, compiles without waiting for `scp-runtime-core`
-//! and the crates above it (ADR-070, amendment of 2026-12-28).
+//! `scp-runtime-core`'s context builder and actors call the trait, and
+//! `scp-transport` implements it.
 
 use scp_protocol::context::builder::ContextCreationError;
 use scp_protocol::context::{ContextError, ContextParams};
@@ -103,8 +102,9 @@ pub trait ContextTransportProvider: Send + Sync {
     /// `KeyPackageStoreActor` calls this for each pooled KP not yet published.
     ///
     /// `owner_did` is the DID that owns the `KeyPackage`. The relay routing id
-    /// is the canonical `derive_key_package_routing_id(owner_did)` (spec
-    /// §5.12.3) so a peer can fetch this identity's published `KeyPackage`s with
+    /// is the canonical `derive_key_package_routing_id(owner_did)`
+    /// (`09-security-model.md` §9.7.4 **`KeyPackage` routing ID**) so a peer can
+    /// fetch this identity's published `KeyPackage`s with
     /// the SAME id the canonical fetcher computes from the owner's DID. The id
     /// MUST be per-DID: a relay-URL-only id collides every identity onto one
     /// bucket and makes published KPs unfetchable by the canonical path.
