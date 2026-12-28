@@ -6,8 +6,9 @@ description: Put Python 3.12, the packages docs-checks imports and the generated
 # .github/requirements/docs-checks.txt, and what scripts/gen-test-vectors-p256.py prints,
 # which its source alone decides. scripts/check-test-vectors-p256.py reads the latter from
 # TEST_VECTORS_DIR, and runs the generator when it is absent.
-# .github/workflows/docs-checks-setup.yml saves both on `main`. A run that finds nothing
-# saved installs the packages itself.
+# .github/workflows/docs-checks-setup.yml saves both on `main`. A job may have restored them
+# already, with its copy of the repository. A run that finds nothing saved installs the
+# packages itself.
 #
 # Python is the copy the runner image holds. ./.github/actions/toolcache-setup would find the
 # same one, but downloading its three actions and running them takes 2 to 3 s.
@@ -23,7 +24,8 @@ outputs:
 runs:
   using: composite
   steps:
-    - shell: bash
+    - id: python
+      shell: bash
       run: |
         python=$(find "$RUNNER_TOOL_CACHE/Python" -maxdepth 1 -name '3.12.*' | sort -V | tail -n 1)/x64
         "$python/bin/python3.12" --version
@@ -33,11 +35,20 @@ runs:
           echo "PYTHONPATH=$RUNNER_TEMP/docs-checks/packages"
           echo "TEST_VECTORS_DIR=$RUNNER_TEMP/docs-checks/test-vectors"
         } >> "$GITHUB_ENV"
+        # The packages are current when the requirements they came from are, and the check
+        # names the test vectors by the generator's digest.
+        restored=$(cat "$RUNNER_TEMP/docs-checks/requirements" 2>/dev/null || true)
+        if [ -n "$restored" ] && [ "$restored" = "$(shasum -a 256 < .github/requirements/docs-checks.txt)" ]; then
+          echo "present=true" >> "$GITHUB_OUTPUT"
+        else
+          rm -rf "$RUNNER_TEMP/docs-checks"
+        fi
     - id: restore
+      if: steps.python.outputs.present != 'true'
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ${{ runner.temp }}/docs-checks
         key: docs-checks-${{ hashFiles('.github/requirements/docs-checks.txt', 'scripts/gen-test-vectors-p256.py') }}
-    - if: steps.restore.outputs.cache-hit != 'true'
+    - if: steps.python.outputs.present != 'true' && steps.restore.outputs.cache-hit != 'true'
       shell: bash
       run: python3.12 -m pip install --require-hashes --target "$PYTHONPATH" -r .github/requirements/docs-checks.txt

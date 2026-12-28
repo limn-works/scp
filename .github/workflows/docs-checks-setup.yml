@@ -1,8 +1,13 @@
 name: Docs checks setup
 
-# Saves what ./.github/actions/docs-checks-setup restores for ci.yml job docs-checks, when a
-# push to `main` changes it: the packages that job imports and the generated test vectors.
-# Nothing waits for this workflow: without the saved copy docs-checks makes both itself.
+# Saves what the jobs of ci.yml that a docs-only change waits for would otherwise fetch or make.
+# Nothing waits for this workflow: a job that finds nothing saved does the work itself.
+#
+#   docs-checks-*  the packages job docs-checks imports and the generated test vectors, named
+#                  by what decides them, which ./.github/actions/docs-checks-setup restores.
+#   job-start-*    the same two and a shallow copy of the repository, which a job restores
+#                  before its checkout. The checkout then fetches what changed since, which
+#                  takes 1 s against 3 to 4 s for all of it. The copy need not be recent.
 
 on:
   push:
@@ -12,6 +17,9 @@ on:
       - .github/requirements/docs-checks.txt
       - .github/actions/docs-checks-setup/action.yml
       - .github/workflows/docs-checks-setup.yml
+  schedule:
+    # The older the copy of the repository, the more a job still fetches.
+    - cron: "11 */6 * * *"
   workflow_dispatch:
 
 permissions:
@@ -27,6 +35,9 @@ jobs:
     name: Save what docs-checks restores
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # Two runs at once would save two copies.
+    concurrency:
+      group: docs-checks-setup
     steps:
       - &bounded-git
         name: Bound the checkout's git fetch
@@ -35,8 +46,10 @@ jobs:
         env:
           # Git's own low-speed limit starts only once a connection is up, so a checkout
           # whose connection never comes up waits about a minute. This stands in for git
-          # until that fetch ends: it stops a silent one, tries again, and lets a third
-          # attempt run unbounded. A shallow fetch takes under 13 s here, a full one 28 s.
+          # until that fetch ends. It stops one that has written nothing after 5 s, or has
+          # not ended in time, and tries again; a fifth attempt runs unbounded. A shallow
+          # fetch writes its first bytes within 0.5 s and ends within 5 s here, a full one
+          # within 2 s and 28 s.
           BOUNDED_GIT: |
             #!/bin/bash
             read -r real < "$0.real"
@@ -44,15 +57,30 @@ jobs:
               *" fetch "*"--no-recurse-submodules "*) ;;
               *) exec "$real" "$@" ;;
             esac
-            limit=45
-            case " $* " in *" --depth="*) limit=15 ;; esac
+            silent=50 limit=45
+            case " $* " in *" --depth="*) limit=10 ;; esac
+            packs() { compgen -G ".git/objects/pack/tmp_pack_*" | wc -l; }
             # Every later git call in this job goes straight to the real one.
             ln -sf "$real" "$0"
-            for _ in 1 2; do
-              timeout -k 5 "$limit" "$real" "$@"
+            for _ in 1 2 3 4; do
+              # A stopped attempt can leave its unfinished pack behind.
+              before=$(packs)
+              timeout -k 2 "$limit" "$real" "$@" &
+              fetch=$! waited=0 stopped=
+              while kill -0 "$fetch" 2>/dev/null && [ "$(packs)" -le "$before" ]; do
+                if [ "$waited" -ge "$silent" ]; then
+                  stopped="wrote nothing in $((silent / 10)) s"
+                  kill "$fetch"
+                  break
+                fi
+                sleep 0.1
+                waited=$((waited + 1))
+              done
+              wait "$fetch"
               status=$?
-              case $status in 124 | 137) ;; *) exit "$status" ;; esac
-              echo "::warning::git fetch did not finish in $limit s, so it was stopped and started again"
+              case $status in 124 | 137) stopped=${stopped:-"did not finish in $limit s"} ;; esac
+              [ -n "$stopped" ] || exit "$status"
+              echo "::warning::git fetch $stopped, so it was stopped and started again"
             done
             exec "$real" "$@"
         run: |
@@ -64,6 +92,8 @@ jobs:
           printf '%s' "$BOUNDED_GIT" > "$RUNNER_TEMP/bounded-git/git"
           echo "$RUNNER_TEMP/bounded-git" >> "$GITHUB_PATH"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false # the copy of `.git` holds no token
       - id: setup
         uses: ./.github/actions/docs-checks-setup
       # check-test-vectors-p256.py looks for the file under this name.
@@ -77,3 +107,15 @@ jobs:
         with:
           path: ${{ runner.temp }}/docs-checks
           key: ${{ steps.setup.outputs.cache-key }}
+      # actions/checkout deletes every branch it finds, and a fetch tells GitHub only what
+      # some ref reaches, so the copy keeps its commit under a name checkout leaves alone.
+      - run: |
+          git update-ref refs/cached/main HEAD
+          shasum -a 256 < .github/requirements/docs-checks.txt > "$RUNNER_TEMP/docs-checks/requirements"
+      - if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            .git
+            ${{ runner.temp }}/docs-checks
+          key: job-start-${{ github.run_id }}
