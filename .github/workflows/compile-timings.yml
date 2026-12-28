@@ -98,6 +98,8 @@ jobs:
           - { name: nostrip-cgu64, set: "CI_RUSTC_THREADS=4 CARGO_PROFILE_DEV_STRIP=none CARGO_PROFILE_DEV_CODEGEN_UNITS=64" }
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
+      RUSTUP_AUTO_INSTALL: "0"
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
