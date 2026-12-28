@@ -70,9 +70,9 @@ enforces two inclusions:
    tests copy its output.
 
 8. Each vector number heads one section of spec 25: two `### Vector N`
-   headings with one N fail, because a citation of "Vector N" then names two
-   sets of bytes and checks 1 to 3, which compare values, not numbers, pass
-   both.
+   headings, or bold `**Vector N:` lines, with one N fail, because a
+   citation of "Vector N" then names two sets of bytes and checks 1 to 3,
+   which compare values, not numbers, pass both.
 
 The check fails when either inclusion finds no candidate at all, so an empty
 generator run or a renamed test file cannot pass it.
@@ -298,7 +298,9 @@ RUST_CONTINUATION_RE = re.compile(r"\\\n\s*")
 SPEC_HEX_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{16,})\s*$")
 SPEC_HEX_TOKEN_RE = re.compile(r"(?<![0-9A-Za-z])([0-9a-fA-F]{32,})(?![0-9A-Za-z])")
 SPEC_HEADING_RE = re.compile(r"^#{2,} ")
-VECTOR_HEADING_RE = re.compile(r"^#{2,} Vector (\d+)\b", re.MULTILINE)
+# A vector's section opens with a `### Vector N:` heading, or, for Vectors 1
+# to 4 of §25.1, a bold `**Vector N:` line.
+VECTOR_HEADING_RE = re.compile(r"^(?:#{2,} |\*\*)Vector (\d+)\b", re.MULTILINE)
 # Vector headings whose bytes spec 25 says no script generates.
 NOT_GENERATED = ("### Vector 58:",)
 WHITESPACE_RE = re.compile(r"\s")
