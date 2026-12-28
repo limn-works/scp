@@ -25,13 +25,13 @@ also reads GITHUB_REF, GITHUB_SHA and BASE_SHA.
 
 A second run that passes hides a test that deadlocks now and then, so every re-run is
 recorded in the open issue titled LOG_TITLE: one comment, naming each job that hung. A job
-an earlier comment of the last REPEAT_DAYS days names gets an open issue of its own. A
-job whose machine was lost is recorded too, and never counts as a repeat, because GitHub
+that also reached its time limit in an earlier comment of the last REPEAT_DAYS days gets an
+open issue of its own. A job whose machine was lost is recorded too, and never counts as a repeat, because GitHub
 lost it. Job `ci` cannot record its re-run, since its token writes no issues, so
 retry-hung-jobs.yml passes `--record-queue` for each merge-queue run that ended.
 
-Reads GITHUB_REPOSITORY, and calls `gh api`, whose token needs `actions: write`,
-`checks: read` and, without `--in-queue`, `issues: write`.
+Reads GITHUB_REPOSITORY, and calls `gh api`, whose token needs `checks: read`, `actions:
+write` (`read` with `--record-queue`) and, without `--in-queue`, `issues: write`.
 """
 
 import argparse
@@ -66,15 +66,15 @@ def gh(*args: str) -> str:
     return subprocess.run(["gh", "api", *args], check=True, stdout=subprocess.PIPE, text=True).stdout
 
 
-def read(path: str):
-    """The JSON at `path`, read again after a pause when GitHub refuses it, as it does
-    while the repository's workflows are over their shared rate limit."""
+def read(*args: str):
+    """The JSON GitHub answers, asked for again after a pause when GitHub refuses, as it
+    does while the repository's workflows are over their shared rate limit."""
     for _ in range(READ_ATTEMPTS - 1):
         try:
-            return json.loads(gh(path))
+            return json.loads(gh(*args))
         except subprocess.CalledProcessError:
             time.sleep(READ_PAUSE_SECONDS)
-    return json.loads(gh(path))
+    return json.loads(gh(*args))
 
 
 def jobs_of(run: str) -> list[dict]:
@@ -114,24 +114,32 @@ def open_issue(repository: str, title: str) -> dict | None:
     return next((issue for issue in issues if issue["title"] == title), None)
 
 
-def log_line(job: dict) -> str:
-    how = "reached its time limit" if job["timed_out"] else "lost its machine"
-    return f"- `{job['name']}` {how}: {job['html_url']}"
+def write(path: str, **fields: str) -> dict:
+    arguments = [argument for name, value in fields.items() for argument in ("-f", f"{name}={value}")]
+    return read("--method", "POST", path, *arguments)
 
 
-def record(repository: str, run_url: str, hung: list[dict]) -> None:
+def record(repository: str, run: dict, hung: list[dict]) -> None:
     """Add the hung jobs to the log issue, and open an issue for each that hung before."""
+    # Two workflows can each have a job of one name.
+    names = {job["id"]: f"{run['name']} / {job['name']}" for job in hung}
+    lines = {
+        job["id"]: f"- `{names[job['id']]}` "
+        f"{'reached its time limit' if job['timed_out'] else 'lost its machine'}: {job['html_url']}"
+        for job in hung
+    }
     log = open_issue(repository, LOG_TITLE)
     if log is None:
         body = (
             "CI runs a job again, once, when it reached its time limit or lost its machine and"
-            " nothing else failed. Each comment names the jobs of one such run. A job that"
-            f" reaches its time limit twice within {REPEAT_DAYS} days gets an issue of its own."
+            " nothing else failed. Each comment names the jobs of one such run. A job whose time"
+            f" limit two of these runs of the last {REPEAT_DAYS} days reached gets an issue of its own."
         )
-        log = json.loads(
-            gh("--method", "POST", f"{repository}/issues", "-f", f"title={LOG_TITLE}", "-f", f"body={body}{FOOTER}")
-        )
+        log = write(f"{repository}/issues", title=LOG_TITLE, body=body + FOOTER)
     comments = f"{repository}/issues/{log['number']}/comments"
+    # Written before the earlier ones are read, so that of two records made at once at
+    # least one reads the other.
+    own = write(comments, body=f"{run['html_url']} ran these again:\n\n" + "\n".join(lines.values()) + FOOTER)
     since = datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=REPEAT_DAYS)
     earlier: list[str] = []
     page = 1
@@ -140,35 +148,35 @@ def record(repository: str, run_url: str, hung: list[dict]) -> None:
         earlier += [
             line
             for comment in batch
-            if comment["user"]["login"] == BOT  # anyone can comment on a public repository
+            # Anyone can comment on an issue of a public repository.
+            if comment["user"]["login"] == BOT and comment["id"] != own["id"]
             for line in comment["body"].splitlines()
         ]
         if len(batch) < 100:
             break
         page += 1
-    lines = "\n".join(log_line(job) for job in hung)
-    gh("--method", "POST", comments, "-f", f"body={run_url} ran these again:\n\n{lines}{FOOTER}")
 
     for job in hung:
         if not job["timed_out"]:
             continue
-        seen = [line for line in earlier if line.startswith(f"- `{job['name']}` reached its time limit: ")]
+        name = names[job["id"]]
+        seen = [line for line in earlier if line.startswith(f"- `{name}` reached its time limit: ")]
         if not seen:
             continue
-        title = f"CI job hangs repeatedly: {job['name']}"
+        title = f"CI job hangs repeatedly: {name}"
         print(f"::warning::{title}")
         if repeat := open_issue(repository, title):
-            gh(
-                "--method", "POST", f"{repository}/issues/{repeat['number']}/comments",
-                "-f", f"body=It hung again:\n\n{log_line(job)}{FOOTER}",
+            write(
+                f"{repository}/issues/{repeat['number']}/comments",
+                body=f"It hung again:\n\n{lines[job['id']]}{FOOTER}",
             )
             continue
         body = (
-            f"This job reached its time limit {len(seen) + 1} times in {REPEAT_DAYS} days, and each"
-            " time CI ran it again. The second runs may hide a deadlock. The last lines of each log"
-            " name the step that was running.\n\n" + "\n".join([*seen, log_line(job)])
+            f"This job reached its time limit in {len(seen) + 1} runs of the last {REPEAT_DAYS} days,"
+            " and CI ran it again each time. The second runs may hide a deadlock. The last lines of"
+            " each log name the step that was running.\n\n" + "\n".join([*seen, lines[job["id"]]])
         )
-        gh("--method", "POST", f"{repository}/issues", "-f", f"title={title}", "-f", f"body={body}{FOOTER}")
+        write(f"{repository}/issues", title=title, body=body + FOOTER)
 
 
 def poll(path: str) -> dict:
@@ -225,7 +233,7 @@ def main() -> int:
         if not read(second)["workflow_runs"]:
             print("this run started no second run")
         elif hung := hung_jobs(repository, run_path):
-            record(repository, run["html_url"], hung)
+            record(repository, run, hung)
         return 0
     hung = hung_jobs(repository, run_path)
     if not hung:
@@ -237,7 +245,7 @@ def main() -> int:
         return 0
     gh("--method", "POST", f"{run_path}/rerun-failed-jobs")
     print(f"::notice::a hang is all that failed this run, so its failed jobs run again: {run['html_url']}")
-    record(repository, run["html_url"], hung)
+    record(repository, run, hung)
     return 0
 
 

@@ -34,8 +34,13 @@ elif "repos/o/r/issues" in sys.argv or re.match(r"repos/o/r/issues[?/]", path) o
         found = issues[int(comments[1])]["comments"] if comments else issues
         print(json.dumps(found))
         sys.exit()
+    if os.path.exists(f"{work}/refuse"):
+        os.remove(f"{work}/refuse")
+        sys.exit("gh: API rate limit exceeded for installation (HTTP 403)")
     if comments:
-        issues[int(comments[1])]["comments"].append({"body": fields["body"], "user": {"login": "github-actions[bot]"}})
+        kept = issues[int(comments[1])]["comments"]
+        kept.append({"id": len(kept), "body": fields["body"], "user": {"login": "github-actions[bot]"}})
+        print(json.dumps(kept[-1]))
     else:
         issues.append({"number": len(issues), "comments": [], **fields})
         print(json.dumps(issues[-1]))
@@ -65,7 +70,7 @@ elif match := re.fullmatch(r"repos/o/r/check-runs/(\d+)/annotations", path):
     print(json.dumps([{"message": m} for m in jobs[int(match[1])][2:]]))
 elif path == run:
     print(json.dumps({"head_repository": {"full_name": "o/r"}, "head_branch": "a/b",
-                      "head_sha": "s1", "html_url": "https://example.com/7"}))
+                      "name": os.environ.get("STUB_WORKFLOW", "CI"), "head_sha": "s1", "html_url": "https://example.com/7"}))
 elif path == "repos/o/r/git/ref/heads/a/b":
     print(json.dumps({"object": {"sha": os.environ["STUB_HEAD"]}}))
 else:
@@ -125,13 +130,19 @@ expect_queue 1 0 "a real failure starts no second run" success "[$TIMED_OUT,$BRO
 expect_queue 1 0 "a failure no job explains starts no second run" success "[$OPEN_CI]"
 
 # expect_issues <what> <issues as "title:comments", one a line> <second run's conclusion, or
-# none> <jobs JSON>...: each jobs JSON is one merge-queue run, in order.
+# none> <jobs JSON>...: each jobs JSON is one merge-queue run, in order. `refuse` before one
+# makes GitHub refuse its first write, and `docs` makes it a run of another workflow.
 expect_issues() {
     rm -f "$WORK/issues.json"
     local what="$1" want="$2" second="$3" out got
     shift 3
+    local workflow=CI
     for jobs in "$@"; do
-        out=$(PATH="$WORK/bin:$PATH" STUB_WORK="$WORK" STUB_SECOND="$second" STUB_JOBS="$jobs" GITHUB_REPOSITORY=o/r \
+        case "$jobs" in
+            refuse) touch "$WORK/refuse"; continue ;;
+            docs) workflow="SDK Docs"; continue ;;
+        esac
+        out=$(PATH="$WORK/bin:$PATH" STUB_WORK="$WORK" STUB_SECOND="$second" STUB_JOBS="$jobs" STUB_WORKFLOW="$workflow" GITHUB_REPOSITORY=o/r \
             CI_RETRY_POLL_SECONDS=0 python3 "$ROOT/scripts/ci-retry-hung-jobs.py" --record-queue 7 2>&1) ||
             { echo "FAIL: record: $what: $out"; failed=1; return; }
     done
@@ -139,11 +150,12 @@ expect_issues() {
 path = sys.argv[1]
 for i in json.load(open(path)) if os.path.exists(path) else []:
     print(i["title"], len(i["comments"]), sep=":")' "$WORK/issues.json")
+    [[ ! -e $WORK/refuse ]] || { echo "FAIL: record: $what: the stub refused no write"; failed=1; }
     if [[ $got == "$want" ]]; then echo "PASS: record: $what"; else echo "FAIL: record: $what: got $got; $out"; failed=1; fi
 }
 
 LOG="CI jobs that hung and ran again"
-REPEAT="CI job hangs repeatedly: wasm"
+REPEAT="CI job hangs repeatedly: CI / wasm"
 PASSED_CI='["ci","success"]'
 expect_issues "a first hang is logged and opens no issue of its own" "$LOG:1" success "[$TIMED_OUT,$PASSED_CI]"
 expect_issues "a second hang opens the job's issue" "$LOG:2
@@ -152,6 +164,10 @@ expect_issues "a third hang comments on the job's issue" "$LOG:3
 $REPEAT:1" success "[$TIMED_OUT,$PASSED_CI]" "[$TIMED_OUT,$PASSED_CI]" "[$TIMED_OUT,$PASSED_CI]"
 expect_issues "two different jobs that hang are no repeat" "$LOG:2" success \
     "[$TIMED_OUT,$PASSED_CI]" "[${TIMED_OUT/wasm/docs},$PASSED_CI]"
+expect_issues "a third hang after a write GitHub refuses once is recorded" "$LOG:3
+$REPEAT:1" success "[$TIMED_OUT,$PASSED_CI]" "[$TIMED_OUT,$PASSED_CI]" refuse "[$TIMED_OUT,$PASSED_CI]"
+expect_issues "jobs of one name in two workflows are no repeat" "$LOG:2" success \
+    "[$TIMED_OUT,$PASSED_CI]" docs "[$TIMED_OUT,$PASSED_CI]"
 expect_issues "a job that loses its machine twice is no repeat" "$LOG:2" success "[$LOST,$PASSED_CI]" "[$LOST,$PASSED_CI]"
 expect_issues "a run that started no second run is not logged" "" none "[$TIMED_OUT,$PASSED_CI]"
 expect_issues "a run a person started again by hand is not logged" "" success "[$PASSED_CI]"

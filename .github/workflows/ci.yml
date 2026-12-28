@@ -7746,7 +7746,7 @@ jobs:
       - run: bash scripts/tests/publish-swift-package/run-tests.sh
       # cache-prune.yml runs this script only after a push to `main`.
       - run: bash scripts/tests/prune-superseded-caches/run-tests.sh
-      # retry-hung-jobs.yml runs this script only after a run fails.
+      # retry-hung-jobs.yml runs this script only after a run ended.
       - run: bash scripts/tests/ci-retry-hung-jobs/run-tests.sh
       # The criterion that decides whether the native-c-* jobs run.
       - run: bash scripts/tests/native-c-lock-change/run-tests.sh
