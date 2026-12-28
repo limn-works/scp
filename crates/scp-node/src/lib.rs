@@ -3611,6 +3611,7 @@ pub(crate) async fn build_domain_inner<D: DidMethod + 'static, S: Storage + 'sta
     // fallible step in this builder, so no `?` leaves arms to tear down.
     let republish = start_node_republish_cycle(&did_method, &live_state).await;
 
+    let ipv6_source_prefix = relay_config.ipv6_source_prefix;
     let state = Arc::new(http::NodeState {
         did: identity.did.clone(),
         live_state: live_state.clone(),
@@ -3632,6 +3633,7 @@ pub(crate) async fn build_domain_inner<D: DidMethod + 'static, S: Storage + 'sta
         cors_origins,
         projection_rate_limiter: scp_transport::relay::rate_limit::PublishRateLimiter::new(
             projection_rate_limit,
+            ipv6_source_prefix,
         ),
         projection_ucan_cache: std::sync::RwLock::new(projection::ProjectionUcanCache::new()),
         tls_config: Some(tls_server_config),
@@ -3935,6 +3937,7 @@ pub(crate) async fn build_no_domain_inner<D: DidMethod + 'static, S: Storage + '
         ))
     };
 
+    let ipv6_source_prefix = relay_config.ipv6_source_prefix;
     let state = Arc::new(http::NodeState {
         did: identity.did.clone(),
         live_state: live_state.clone(),
@@ -3956,6 +3959,7 @@ pub(crate) async fn build_no_domain_inner<D: DidMethod + 'static, S: Storage + '
         cors_origins,
         projection_rate_limiter: scp_transport::relay::rate_limit::PublishRateLimiter::new(
             projection_rate_limit,
+            ipv6_source_prefix,
         ),
         projection_ucan_cache: std::sync::RwLock::new(projection::ProjectionUcanCache::new()),
         tls_config: None,

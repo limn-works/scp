@@ -1505,6 +1505,7 @@ mod tests {
             cors_origins,
             projection_rate_limiter: scp_transport::relay::rate_limit::PublishRateLimiter::new(
                 1000,
+                scp_transport::relay::source_prefix::Ipv6SourcePrefix::DEFAULT,
             ),
             projection_ucan_cache: std::sync::RwLock::new(
                 crate::projection::ProjectionUcanCache::new(),
@@ -1517,7 +1518,10 @@ mod tests {
             hostname_index: RwLock::new(HashMap::new()),
             default_site_routing_id: std::sync::RwLock::new(None),
             #[cfg(feature = "quic")]
-            publish_rate_limiter: scp_transport::relay::rate_limit::PublishRateLimiter::new(100),
+            publish_rate_limiter: scp_transport::relay::rate_limit::PublishRateLimiter::new(
+                100,
+                scp_transport::relay::source_prefix::Ipv6SourcePrefix::DEFAULT,
+            ),
             #[cfg(feature = "quic")]
             quic_server_config: None,
             #[cfg(feature = "quic")]
@@ -1872,6 +1876,7 @@ mod vhost_tests {
             cors_origins: None,
             projection_rate_limiter: scp_transport::relay::rate_limit::PublishRateLimiter::new(
                 1000,
+                scp_transport::relay::source_prefix::Ipv6SourcePrefix::DEFAULT,
             ),
             projection_ucan_cache: std::sync::RwLock::new(
                 crate::projection::ProjectionUcanCache::new(),
@@ -1884,7 +1889,10 @@ mod vhost_tests {
             hostname_index: RwLock::new(hostname_index),
             default_site_routing_id: std::sync::RwLock::new(None),
             #[cfg(feature = "quic")]
-            publish_rate_limiter: scp_transport::relay::rate_limit::PublishRateLimiter::new(100),
+            publish_rate_limiter: scp_transport::relay::rate_limit::PublishRateLimiter::new(
+                100,
+                scp_transport::relay::source_prefix::Ipv6SourcePrefix::DEFAULT,
+            ),
             #[cfg(feature = "quic")]
             quic_server_config: None,
             #[cfg(feature = "quic")]
