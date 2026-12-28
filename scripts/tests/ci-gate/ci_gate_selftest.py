@@ -16792,7 +16792,7 @@ def check_uniffi_bindgen_script() -> None:
     argument_cases = [
         (
             "a generate naming another language",
-            ["--library", "lib.so", "--language", "swift", "--out-dir", "out"],
+            ["--library", "lib.so", "--language", "python", "--out-dir", "out"],
             "pass exactly --language kotlin",
         ),
         (
@@ -16848,6 +16848,19 @@ def check_uniffi_bindgen_script() -> None:
             and "wrote no" in result.stderr,
             f"exit {result.returncode}, stdout {result.stdout!r}, stderr {result.stderr!r}",
         )
+    # The planted tool writes scp.kt alone.
+    result, _ = run_bindgen_script(
+        matching,
+        root,
+        args=["--library", "lib.a", "--language", "swift", "--out-dir", "out"],
+    )
+    check(
+        "uniffi-bindgen.sh: a Swift generate that leaves no scp.swift fails with 1",
+        result.returncode == 1
+        and "tool ran" in result.stdout
+        and "wrote no out/scp.swift" in result.stderr,
+        f"exit {result.returncode}, stdout {result.stdout!r}, stderr {result.stderr!r}",
+    )
     result, _ = run_bindgen_script(matching, root, {"GITHUB_ACTIONS": "true"})
     check(
         "uniffi-bindgen.sh: under GitHub Actions the digest is a `::notice` annotation, "
