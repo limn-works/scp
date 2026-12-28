@@ -63,9 +63,9 @@ jobs:
           # Git's own low-speed limit starts only once a connection is up, so a checkout
           # whose connection never comes up waits about a minute. This stands in for git
           # until that fetch ends. It stops one that has written nothing after 5 s, or has
-          # not ended in time, and tries again; a fifth attempt runs unbounded. A shallow
-          # fetch writes its first bytes within 0.5 s and ends within 5 s here, a full one
-          # within 2 s and 28 s.
+          # not ended in 7 s (10 s from the second attempt on), and tries again; a fifth
+          # attempt runs unbounded. The slowest healthy fetch took 5.4 s here. A fetch of
+          # the whole history takes 8 to 14 s, so no job these workflows run asks for one.
           BOUNDED_GIT: |
             #!/bin/bash
             read -r real < "$0.real"
@@ -73,12 +73,11 @@ jobs:
               *" fetch "*"--no-recurse-submodules "*) ;;
               *) exec "$real" "$@" ;;
             esac
-            silent=50 limit=45
-            case " $* " in *" --depth="*) limit=10 ;; esac
+            silent=50
             packs() { compgen -G ".git/objects/pack/tmp_pack_*" | wc -l; }
             # Every later git call in this job goes straight to the real one.
             ln -sf "$real" "$0"
-            for _ in 1 2 3 4; do
+            for limit in 7 10 10 10; do
               # A stopped attempt can leave its unfinished pack behind.
               before=$(packs)
               timeout -k 2 "$limit" "$real" "$@" &

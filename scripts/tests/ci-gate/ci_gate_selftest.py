@@ -16898,6 +16898,7 @@ def check_bounded_git(documents: list[tuple[Path, dict]]) -> None:
         if path.name not in BOUNDED_GIT_WORKFLOWS:
             continue
         unbounded = []
+        whole = []
         for job_id, job in sorted(doc["jobs"].items()):
             if re.match(r"macos|windows", str(job.get("runs-on", ""))):
                 continue
@@ -16905,6 +16906,8 @@ def check_bounded_git(documents: list[tuple[Path, dict]]) -> None:
             for index, step in enumerate(steps):
                 if not str(step.get("uses", "")).startswith("actions/checkout@"):
                     continue
+                if str((step.get("with") or {}).get("fetch-depth", 1)) == "0":
+                    whole.append(job_id)
                 before = steps[index - 1] if index else {}
                 if before.get("name") == BOUNDED_GIT_STEP:
                     scripts.add((before["run"], before["env"]["BOUNDED_GIT"]))
@@ -16915,11 +16918,16 @@ def check_bounded_git(documents: list[tuple[Path, dict]]) -> None:
             not unbounded,
             f"no `*bounded-git` step directly before the checkout in {unbounded}",
         )
+        check(
+            f"{path.name} fetches the whole history in no Linux job, which outlasts that bound",
+            not whole,
+            f"`fetch-depth: 0` in {whole}",
+        )
     check("the workflows share one bounded-git script", len(scripts) == 1, str(len(scripts)))
     if len(scripts) != 1:
         return
     # A stub git that hangs for its first $HANGS fetches, writing nothing or, under
-    # $WRITES, the start of a pack; and limits of 0.5 s for 5 and 1 s for 10.
+    # $WRITES, the start of a pack; and limits of 0.5 s for 5 and 1 s for 7 and 10.
     install, wrapper_text = scripts.pop()
     stub = (
         "#!/bin/bash\n"
@@ -16945,7 +16953,7 @@ def check_bounded_git(documents: list[tuple[Path, dict]]) -> None:
             (root / "bin/git").chmod(0o755)
             environment = {
                 "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
-                "BOUNDED_GIT": wrapper_text.replace("limit=10", "limit=1").replace(
+                "BOUNDED_GIT": wrapper_text.replace("7 10 10 10", "1 1 1 1").replace(
                     "silent=50", "silent=5"
                 ),
                 "RUNNER_OS": "Linux",
