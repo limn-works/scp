@@ -3572,7 +3572,7 @@ SHA-256: 0x466bc55299db1093288a27ad50fd8a1fe5dc72d255ab32908473b854cbc0b5a8
 
 ### Vector 112: a close notice
 
-Vector 111's context closes by its TTL close at chain position 3, the Commit after the founding Commit, sent in epoch 1 by the context leaf at leaf index 0. The item is not a Commit any member could merge: its two MLS-encrypted fields are fixed bytes, `encrypted_sender_data` the fixture "encrypted sender data" and the content ciphertext SHA-256(`SCP test vector private message ciphertext`) twice. `group_id` is SHA-256("SCP-MLS-GROUP-ID-V1:" ‖ `genesis_hash` ‖ `context_metadata_key`) over Vector 111's genesis record and `c` (`05-contexts.md` §5.16.2, "Start"), the governance-leaf key SHA-256(`SCP test vector governance leaf key`), all 32 bytes, in place of the exporter output, and the block nonce the first 12 bytes of SHA-256(`SCP test vector governance leaf nonce`). The vector covers the governance block, the item, its chain entry, the notice, its seal, and check 11's replay: the generator opens the seal, reads `group_id` and `epoch` from the item, rebuilds the block's additional data, opens the block under the notice's key, checks the zero padding and the canonical body, finds exactly one `ContextExpired` leaf, and checks that a key with one bit changed fails the AEAD check. The notice travels in one blob, so it is sealed as `0x00 ‖ notice` (`05-contexts.md` §5.16.7, "Records larger than one blob"), and the replay reads the notice after that form byte. The seal's salt is the fixture "close notice seal salt". A notice longer than one blob seals each chunk under CLOSE-CHUNK (`SCP-CONTEXT-CLOSE-CHUNK-SEAL-V1`); the vector pins that label with its seal key under the salt fixture "close notice chunk seal salt". The block body and the chain entry are printed in full, so an implementation rebuilds the item from them and the fixtures.
+Vector 111's context closes by its TTL close at chain position 3, the Commit after the founding Commit, sent in epoch 1 by the context leaf at leaf index 0. The item is not a Commit any member could merge: its two MLS-encrypted fields are fixed bytes, `encrypted_sender_data` the fixture "encrypted sender data" and the content ciphertext SHA-256(`SCP test vector private message ciphertext`) twice. `group_id` is SHA-256("SCP-MLS-GROUP-ID-V1:" ‖ `genesis_hash` ‖ `context_metadata_key`) over Vector 111's genesis record and `c` (`05-contexts.md` §5.16.2, "Start"), the governance-leaf key SHA-256(`SCP test vector governance leaf key`), all 32 bytes, in place of the exporter output, and the block nonce the first 12 bytes of SHA-256(`SCP test vector governance leaf nonce`). The vector covers the governance block, the item, its chain entry, the notice, its seal, and check 11's replay: the generator opens the seal, reads `group_id` and `epoch` from the item, rebuilds the block's additional data, opens the block under the notice's key, checks the zero padding and the canonical body, finds exactly one `ContextExpired` leaf, and checks that a key with one bit changed fails the AEAD check. The notice travels in one blob, so it is sealed as `0x00 ‖ notice` (`05-contexts.md` §5.16.7, "Records larger than one blob"), and the replay reads the notice after that form byte. The seal's salt is the fixture "close notice seal salt". A notice longer than one blob seals each chunk under CLOSE-CHUNK (`SCP-CONTEXT-CLOSE-CHUNK-SEAL-V1`); the vector pins that label with its seal key under the salt fixture "close notice chunk seal salt". The item's `side` is 16 zero bytes, an empty `welcome`, `reseat_request`, `rejoin_proofs` and `signatures` (`05-contexts.md` §5.16.5, "Submission"). The block body and the chain entry are printed in full, so an implementation rebuilds the item from them and the fixtures.
 
 A vector built from the Rust implementation must cover what this one cannot: a TTL-close Commit of a group its context leaf founded, processed by a second member, with the governance-leaf key taken from that group's MLS exporter before the merge and the notice built from that member's state; and the founding Commit's item at position 2, whose `entry_digest_2` replaces Vector 103's fixture.
 
@@ -3593,29 +3593,29 @@ block additional data:
   534350470100000020e8956c44dc29827edd260f9db2661d0b3cd5a4358dc867b7810a4b383b5a61a3000000000000000100000000
 governance block: 32805 bytes, SHA-256
   0xe000d5327fe533e7e6330469d98d3938d5edae5c6e51be517f891cda276deafe
-mls: 32954 bytes; item: 32975 bytes
+mls: 32954 bytes; item: 32979 bytes
 item_hash:
-  0x9d695a653b1ef28f0da585dc57275c00673829ffa0f7dcf51cdee8cf56979ac2
+  0x01bc9cf6120eb612ef72919840ac002f4d8da8e9de116c2e23934f3ba6170d5b
 entry_digest_3:
-  0xae92054b4b384d9cb086286659e983325b5b55c8e47ff622fa34747739edb276
+  0xfeda328e390e46ff46f691a1796469821f6b7f98945062e5179d82d19f82b96b
 chain entry: 430 bytes, SHA-256
-  0xcd52d3fe3427c0566192f04a8c924e7b26d37ab71718cefed805580c5c0f512a
+  0xc6b96a60808f35a5c6d9061a8c2f06b185672b6e5771999f0c24d0a29cd20943
 chain entry (430 bytes):
-  e84534c48028487af2f57f52b971aef3cb6e4c45cd2ac366679da24403105e1200000000000000039d695a653b1ef28f0da585dc57275c00673829ffa0f7dcf5
-  1cdee8cf56979ac2e44033964f27d0246091c804c8a851cd71f911fa6b1ca4ee762f61297f66aac100000002142516f4db11b332ec8b26c5c241726e66993f9e
+  e84534c48028487af2f57f52b971aef3cb6e4c45cd2ac366679da24403105e12000000000000000301bc9cf6120eb612ef72919840ac002f4d8da8e9de116c2e
+  23934f3ba6170d5be44033964f27d0246091c804c8a851cd71f911fa6b1ca4ee762f61297f66aac100000002142516f4db11b332ec8b26c5c241726e66993f9e
   473589bcd0bfff073143cd4003ccb236e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c97baa60666438799244bdc285f830059f419b35
-  a0918eb77771e493217b2fbc089b34bdcc9bc1e50950ab6fef2208ef7dda17f1da216d2403e8392ef1975b941a07964bc7e3d7e98d287ccb0d4fb93ac702969d
-  db4606ee47ab734cfc73ce9a2a441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d239103c68778428c14523e6b1ee0a0e46dfb3097cb
-  cb385e485ce12908de822877d25e9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db193c9da5f26f9870e24fea0707f94b9f8a678
-  df8aafc9dc993c4a1160efdbbc4216a00bc73a2b94a28ba7bc1bef9f4684faab150891698059dab0d952eaf1f38b
-notice: 33857 bytes, SHA-256
-  0x0b892ba47e2d86f22b7fd94c7f8c8eab7913cfe70b9cf3ff3d6c7db47e0c9b80
+  a0918eb77771e493217b2fbc0883569a3a56c5c598df008472b5c4d559dd3d9e99d43d12e2b542205f3c2302dc7d78edaed07eaf82998ba9c10dce50f5a84270
+  ed6c1f78d50b738f1d79656e73441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d239103c68778428c14523e6b1ee0a0e46dfb3097cb
+  cb385e485ce12908de822877d25e9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1a50d2746723f031a88768f269ebe670f71e5
+  9fbd1b626a93799882852cbd22a2079701177b4188311b43fba9b94bb5d07ec1db8a46d33a89b014a295079484e4
+notice: 33861 bytes, SHA-256
+  0xd27a2308b9b84ce6bea49ea41cfd84da45bd90df1aed6bfc459bac951d22af5f
 seal key:
   0xc9647da5d8394e33a8a24f86346978596cba87393925ae47f11b14fb3c9eb195
 CLOSE-CHUNK seal key:
   0xa5b4383147abe0ba3379d0239028edb734f1627bb5359039d7074b780d7501e2
-sealed notice 0x00 ‖ notice: 33906 bytes, SHA-256
-  0x6f2ebb6990e6573b873dd75904a87fefde0f2b0194f710ce642fe1eaa3dfb967
+sealed notice 0x00 ‖ notice: 33910 bytes, SHA-256
+  0x8cb8402ea76fd4114ffcfd9abad643c7f5e9cb5a37b5358075f55b37bf5eed87
 ```
 
 ### Vector 113: founding evidence over an off-shape baseline
@@ -3777,41 +3777,41 @@ The head record (`05-contexts.md` §5.16.7, "Heads") names position 3 of Vector 
 
 ```
 head record head_digest:
-  0xb402eb58a53932dc59da6557ce945a9498ca25a302d87f93e4daa0417b0c1578
+  0xfdf963f3b6f743f413e8127cca2d127ce3c15b7fcb077600523928942080675b
 head record signature:
-  09c08938c60b772810b6fe63b042af5b335508a6db12ac30ccd3826db4fd68b030c3d557bb9735f4bc569324e9c9838356f14fa2b036d58ecd16ab86689dfae9
+  bf22ca5009bfd5ff952c6ef5001f26f6d2fef3e15a715f798b83e309e7fcc8b05ba6baef39534b303eb6eb5c6efc7915de89b34d8f91b170eadf48002116c5fe
 head record (614 bytes):
-  0000000000000003ae92054b4b384d9cb086286659e983325b5b55c8e47ff622fa34747739edb2760000000000000007142516f4db11b332ec8b26c5c241726e
-  66993f9e473589bcd0bfff073143cd40000000017baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc0809c08938c60b772810b6fe63
-  b042af5b335508a6db12ac30ccd3826db4fd68b030c3d557bb9735f4bc569324e9c9838356f14fa2b036d58ecd16ab86689dfae9000001aee84534c48028487a
-  f2f57f52b971aef3cb6e4c45cd2ac366679da24403105e1200000000000000039d695a653b1ef28f0da585dc57275c00673829ffa0f7dcf51cdee8cf56979ac2
+  0000000000000003feda328e390e46ff46f691a1796469821f6b7f98945062e5179d82d19f82b96b0000000000000007142516f4db11b332ec8b26c5c241726e
+  66993f9e473589bcd0bfff073143cd40000000017baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc08bf22ca5009bfd5ff952c6ef5
+  001f26f6d2fef3e15a715f798b83e309e7fcc8b05ba6baef39534b303eb6eb5c6efc7915de89b34d8f91b170eadf48002116c5fe000001aee84534c48028487a
+  f2f57f52b971aef3cb6e4c45cd2ac366679da24403105e12000000000000000301bc9cf6120eb612ef72919840ac002f4d8da8e9de116c2e23934f3ba6170d5b
   e44033964f27d0246091c804c8a851cd71f911fa6b1ca4ee762f61297f66aac100000002142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff07
   3143cd4003ccb236e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c97baa60666438799244bdc285f830059f419b35a0918eb77771e493
-  217b2fbc089b34bdcc9bc1e50950ab6fef2208ef7dda17f1da216d2403e8392ef1975b941a07964bc7e3d7e98d287ccb0d4fb93ac702969ddb4606ee47ab734c
-  fc73ce9a2a441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d239103c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908
-  de822877d25e9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db193c9da5f26f9870e24fea0707f94b9f8a678df8aafc9dc993c4a
-  1160efdbbc4216a00bc73a2b94a28ba7bc1bef9f4684faab150891698059dab0d952eaf1f38b
+  217b2fbc0883569a3a56c5c598df008472b5c4d559dd3d9e99d43d12e2b542205f3c2302dc7d78edaed07eaf82998ba9c10dce50f5a84270ed6c1f78d50b738f
+  1d79656e73441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d239103c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908
+  de822877d25e9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1a50d2746723f031a88768f269ebe670f71e59fbd1b626a937998
+  82852cbd22a2079701177b4188311b43fba9b94bb5d07ec1db8a46d33a89b014a295079484e4
 head record sealed under HEAD (663 bytes):
-  3af879e7a98b6ea854bda2f3d065c4e8268922349d6bf20d31627febb3ecae138340a153186e63437174b941a084147d7afbc3cf2f669a02afa025554a6e1ac4
-  a19b016a8aa017788b98b8406048294406ae7078bf9ce0a5ad7f89de790545d4a5c2b568657d7a101dc4abb953ee5d5fd49be33ae4309523fd36b900e3255585
-  bc6a032838dbaf329ccc09e54001119aac7b25442d3f42ce5dc56f7c6e78910873d12b9c0a56acd84bb67d44de71d1f531e131174f3072ef3da9cc2a00f58076
-  292b531e5d340b2a44f8084b864165982b5ef7d61f4e8fc878bbea0372fe36163313e4e47fe3787602044dab531fe87de47f78354485466fd0da91a14f5ed82e
-  221a544b551161fcc7a2cb3aadbc9cc8f1c1497456dbe683f7942d80e0d4bc704ca7223394519651b80de45417b55f4918344c72c1799cec79476de0dbf3ebff
+  3af879e7a98b6ea854bda2f3d065c4e8268922349d6bf20d31627febb3ecae138340a153186e63437124f17665f62276190db376e84617e81fe4157f1a1e3550
+  6676a89c2c0678739698b8406048294406ae7078bf9ce0a5ad7f89de790545d4a5c2b568657d7a101dc4abb953ee5d5fd49be33ae4309523fd36b900e3255585
+  bc6a032838dbaf329ccc09e54001119aac7b25442d89a08d350adbdeb9fd0b98e5617615a7b707230c371eb79736819455b230b74f5b1780852b0854c477600e
+  51ac66e4cbbc73d6abc7af2f7866ac7bad177ce9084e8fc878bbea0372fe36163313e4e47fe3787602044dab531fe87de47f78354485466fd0da91a14f5ed82e
+  2286818dc63871b85a401c2ee9ab1794deebfcf540a500332cab602714243ce7d5a7223394519651b80de45417b55f4918344c72c1799cec79476de0dbf3ebff
   8bdd70375b00ee6e90bbe12783b272bf8f3d069deba6e8ee72d2970f48f151e31b945db508437bfe51681ea62b0b1f7234a2e509b7e524df9ef34496a8d9268b
-  6cecb3753b735a7f62f1a49c44b3acb8541dae5ec765951d80d20cddf7e2157e6e68f4259a0d8d42290a37cfe9b7843fef3de54e205f9026ea91fff9cc1f2609
-  eb1852dac2d65a2808fbedbfbcc33abb19049fbed98fcd118e758dbcbc5046f54a5e7c237a4ca448e9031d0d369ee46e7d75d7480ace80d2e7b95edc3c32191f
+  6cecb3753b735a7f62f1a49c44b3acb8541dae5ec765951d80d20cddf7e2157e6e68f4259a0d95200efcfacbc9260b9404a072821a7b970c85d20aa9fafe7b72
+  e5b6f9a2541020c6ae92de16facc8b4c7bc8ddc9b3bd67c56343a7a52ac2e6f589bf76888e15a448e9031d0d369ee46e7d75d7480ace80d2e7b95edc3c32191f
   47a25d92ee02b445b94591a9de62c394c47e6138eecbf8db0e0e3118f6c12bc804ec2e5a0b1b605d4820d2c11c09fb470fcbca382c688e900049fb819484dd32
-  9018f4c75e3b99228310c854866c6ab3c9e194989cac01b9098acd28c7d3eaad76e4368fa8d279a4a23eb35e0f90cfee51c529fc99be18f653718a7690190fee
-  0712f52546dc76497a95c3424f8a28ef6a6f017d5cdde8
+  9018f4c75e3b991447edd10040e87e1f41cec279b672f66e94cafa9c6c65e0e8a477d34cce4c99b59534631f658c5c7eb5829baa4d4d4c7239bf08a12aa3df84
+  a36932c823ab19857cefd4154ced6f5d65df8c7bc35434
 divergence post sealed under DIVERGENCE (483 bytes):
   eff40322c358fae15b318517a76b601b5e886f104dc856cbe269293c63dbd166207d4fe4fefd4d660a0cbfb0a95d3400cbfe95129e7cef03ae5f107d112fc580
-  ae508bdea5eb6e764968cc9a9e746bb8760a830629107d8a5e43a82145fff45cfc4810a368725dbd8358c7c2b1317cae9f8f115ec042e28af077214722482d91
+  ae508bdea5eb6e764968cc9a9ee8be7ee5239342b4f2aa9e1a54237d6ad541ddea36f613b34d101a77a8475528317cae9f8f115ec042e28af077214722482d91
   12ace4205685498c8d17fb839b9b8c8fcd7d9e477e20108bb2def84d8c78b58a0ce3aff6fc8f3628684201d53770195609d9047fb4856dc0d5a2b9cf343bc5fe
-  e0efddb0ac0b99d5c030e4e7ca7371da75c4c39d2e798db106f3e5e14c1730e637f5dca931f7bc4a087a3c219063e00622b8d201830e1174bdcc986e7f40ea2b
-  53e6f5bc6c6327cf3081ee5b42bb6e596247b19fc94bb37da3ace255b339d278f1ef14a788033a1e194e8f0350da0bf0e1299bfa2c14f508583107d900b37a01
+  e0efddb0ac0b99d5c030e4e7ca7371da75c4c39d2e798db106f3e5e14c1730e637f5dca931f7bc4a087a3c219063e00622b8ca63a4f8dc709d5d17c594dd7de7
+  69c2f2960320d29f0660b3204c15c521f481cb716f2280d4e5a353a2d1f5900f9bddbe73653510078fdc2f03933b015b15709bfa2c14f508583107d900b37a01
   95f2738d77d61cc7dc2e7cf802c3207f299c772f877d89890013b50bf3b2eb14fe1fe036b00f86fc991c72af7cffc0752da28e433825eb24800c735de3085068
-  25088c68813586f54e57679922b98c64990ae5ce9e89d597f9d385c30c3d11dcc2108fc5c61e37ff15e6ea5164dcc483a7d2766c6c6e85da7b46aa9f3d7b8c7d
-  a25379ef6e9d7fa4ea1b1f2579c4cd545ce6cca71525f030e418759797aca4b652a879
+  25088c68813586f54e57679922b98c64990ae5f85a74ccc33f57916f8412473de8ce78125b5e004bbe50e014b64f2140c14c967d5b64559b115a390fd93c3e2b
+  76a02d6b0453fd7350a1cf4fddbf0ab93991a312d6edd695834f07a9fded87ede81707
 ```
 
 ### Vector 122: context records
@@ -4109,7 +4109,7 @@ The application message is kind 0x02, class 0, from the member operator's leaf 1
 
 The resubmission is kind 0x05 (`05-contexts.md` §5.16.5): the admin operator's leaf 0 resubmits the application message, with `class` and `sender_seq` 0, an empty `mls`, and the application message's submission bytes whole as its `side`. A refusal of it names its own `submission_hash`; a receipt names the inner one, the application message's `submission_hash`.
 
-The Commit is kind 0x01, class 3, `sender_seq` 1. Its `side` carries the 23-byte ASCII `welcome` `SCP test vector welcome`, an empty `reseat_request` and an empty `rejoin_proofs`.
+The Commit is kind 0x01, class 3, `sender_seq` 1. Its `side` carries the 23-byte ASCII `welcome` `SCP test vector welcome`, an empty `reseat_request`, an empty `rejoin_proofs` and an empty `signatures`, because its block names no digest.
 
 ```
 genesis_hash:
@@ -4145,13 +4145,13 @@ resubmission submission_hash, which a refusal names:
   0x2917e0fce15cf6f73472edcffe1dc1d3c5a77eae26b74adc841775b6d44c9d8d
 inner submission_hash, which a receipt names:
   0x023ceb914c08ed9909b445c75cdf2362c32ef51d22895183e22e269467e98d6b
-Commit side (35 bytes):
-  00000017534350207465737420766563746f722077656c636f6d650000000000000000
+Commit side (39 bytes):
+  00000017534350207465737420766563746f722077656c636f6d65000000000000000000000000
 Commit side_hash:
-  0xb742dba4902efa035ed9771ba34e5b74074e043f07ea43ce0d616f66dfb9f793
+  0x8ec4f66611246034a3e15317c3ad2aadd37f23a03f66bfe68f290e4b33230c5f
 Commit ad (99 bytes):
   5343502d5355424d49542d41442d56313a0103000000000000000263f17911181dfb60f9dc80475018164d8645729d67e26c3dac98251d4283f5350000000000
-  000001b742dba4902efa035ed9771ba34e5b74074e043f07ea43ce0d616f66dfb9f793
+  0000018ec4f66611246034a3e15317c3ad2aadd37f23a03f66bfe68f290e4b33230c5f
 ```
 
 ### Vector 116: a subscriber envelope

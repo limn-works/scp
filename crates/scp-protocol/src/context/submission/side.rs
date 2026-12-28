@@ -6,6 +6,7 @@
 //! side            = BE32(len(welcome)) ‖ welcome
 //!                   ‖ BE32(len(reseat_request)) ‖ reseat_request
 //!                   ‖ BE32(len(rejoin_proofs)) ‖ rejoin_proofs
+//!                   ‖ BE32(len(signatures)) ‖ signatures
 //! rejoin_proofs   = empty | BE32(n) ‖ n × (BE32(len(proof)) ‖ proof), n ≥ 1
 //! proof           = BE64(leaf_index) ‖ BE64(tree_size) ‖ BE8(m) ‖ m × hash (32)
 //! reseat_request  = identifier (32) ‖ BE32(lost_leaf_index) ‖ BE64(anchor_seq)
@@ -17,11 +18,20 @@
 //! length prefix never allocates beyond the input. These readers check form
 //! only: verifying a proof against `predecessor_root` and the `welcome`
 //! rules read state.
+//!
+//! `signatures` is the encrypted field of
+//! `07-trust-validation-and-capabilities.md` §7.3.1.1, "Signatures beside
+//! the block". The reader refuses one longer than
+//! [`MAX_SIGNATURES_FIELD_BYTES`] from its length prefix, before it reads the
+//! field, and keeps the rest as ciphertext: it needs the block's key, so
+//! `scp_mls::governance_signatures::open_signatures` opens it against the
+//! digests the Commit's block names.
 
 use scp_did::Identifier;
 
 use super::read_var;
 use crate::bytes::{Reader, put_var};
+use crate::context::governance::wire::MAX_SIGNATURES_FIELD_BYTES;
 use crate::context::inclusion_path::{InclusionPath, InclusionPathError};
 
 /// A field of a Commit's `side` or of a re-seat request, named in a
@@ -50,6 +60,10 @@ pub enum SideField {
     Proof,
     /// A proof's audit path, `m × hash`.
     ProofPath,
+    /// `BE32(len(signatures))`.
+    SignaturesLength,
+    /// `signatures`.
+    Signatures,
     /// A re-seat request's `identifier`.
     Identifier,
     /// `BE32(lost_leaf_index)`.
@@ -93,6 +107,14 @@ pub enum SideError {
     /// A field is too long for its length prefix.
     #[error("{0:?} is longer than its length prefix holds")]
     FieldTooLong(SideField),
+    /// `signatures` is longer than [`MAX_SIGNATURES_FIELD_BYTES`]
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1, "Signatures
+    /// beside the block").
+    #[error("signatures is {len} bytes, over the {MAX_SIGNATURES_FIELD_BYTES}-byte bound")]
+    SignaturesTooLong {
+        /// The field's length, as its prefix or the encoder's input states.
+        len: u64,
+    },
 }
 
 /// A rejoin proof: the [`InclusionPath`] that an Add's joiner is a leaf
@@ -206,6 +228,11 @@ pub struct CommitSide {
     /// One proof per Add, in Add order, in a class-2 Commit into a
     /// successor that is not a re-seat; empty otherwise.
     pub rejoin_proofs: Vec<InclusionPath>,
+    /// The encrypted vote records and signatures the Commit's block names by
+    /// digest, empty when it names none, at most
+    /// [`MAX_SIGNATURES_FIELD_BYTES`] bytes. `scp_mls`'s `seal_signatures`
+    /// builds it and `open_signatures` reads it.
+    pub signatures: Vec<u8>,
 }
 
 impl CommitSide {
@@ -215,8 +242,11 @@ impl CommitSide {
     ///
     /// [`SideError::Truncated`] naming the field the bytes end inside,
     /// [`SideError::TrailingBytes`] when bytes follow a structure's last
-    /// field, and [`SideError::ZeroProofCount`] for a non-empty
-    /// `rejoin_proofs` that holds no proof.
+    /// field, [`SideError::ZeroProofCount`] for a non-empty
+    /// `rejoin_proofs` that holds no proof, and
+    /// [`SideError::SignaturesTooLong`] when the `signatures` prefix names
+    /// more than [`MAX_SIGNATURES_FIELD_BYTES`] bytes, before any of them is
+    /// read.
     pub fn decode(bytes: &[u8]) -> Result<Self, SideError> {
         use SideError::Truncated as Cut;
         use SideField as F;
@@ -232,6 +262,7 @@ impl CommitSide {
             Cut(F::RejoinProofsLength),
             Cut(F::RejoinProofs),
         )?;
+        let signatures = read_signatures(&mut reader)?;
         if reader.remaining() != 0 {
             return Err(SideError::TrailingBytes {
                 after: F::Side,
@@ -247,6 +278,7 @@ impl CommitSide {
             welcome: welcome.to_vec(),
             reseat_request,
             rejoin_proofs: decode_rejoin_proofs(rejoin_proofs)?,
+            signatures: signatures.to_vec(),
         })
     }
 
@@ -255,8 +287,14 @@ impl CommitSide {
     /// # Errors
     ///
     /// [`SideError::FieldTooLong`] when a field is longer than its length
-    /// prefix holds.
+    /// prefix holds, and [`SideError::SignaturesTooLong`] when `signatures`
+    /// is longer than [`MAX_SIGNATURES_FIELD_BYTES`].
     pub fn encode(&self) -> Result<Vec<u8>, SideError> {
+        if self.signatures.len() > MAX_SIGNATURES_FIELD_BYTES {
+            return Err(SideError::SignaturesTooLong {
+                len: u64::try_from(self.signatures.len()).unwrap_or(u64::MAX),
+            });
+        }
         let reseat_request = match &self.reseat_request {
             Some(request) => request.encode()?,
             None => Vec::new(),
@@ -271,14 +309,36 @@ impl CommitSide {
                     .ok_or(SideError::FieldTooLong(SideField::Proof))?;
             }
         }
-        let mut out =
-            Vec::with_capacity(12 + self.welcome.len() + reseat_request.len() + proofs.len());
+        let mut out = Vec::with_capacity(
+            16 + self.welcome.len() + reseat_request.len() + proofs.len() + self.signatures.len(),
+        );
         put_var(&mut out, &self.welcome).ok_or(SideError::FieldTooLong(SideField::Welcome))?;
         put_var(&mut out, &reseat_request)
             .ok_or(SideError::FieldTooLong(SideField::ReseatRequest))?;
         put_var(&mut out, &proofs).ok_or(SideError::FieldTooLong(SideField::RejoinProofs))?;
+        put_var(&mut out, &self.signatures)
+            .ok_or(SideError::FieldTooLong(SideField::Signatures))?;
         Ok(out)
     }
+}
+
+/// `BE32(len(signatures)) ‖ signatures`, refusing a length above
+/// [`MAX_SIGNATURES_FIELD_BYTES`] before the field's bytes are read.
+fn read_signatures<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], SideError> {
+    let len = reader
+        .be32()
+        .ok_or(SideError::Truncated(SideField::SignaturesLength))?;
+    let len_usize = usize::try_from(len).map_err(|_| SideError::SignaturesTooLong {
+        len: u64::from(len),
+    })?;
+    if len_usize > MAX_SIGNATURES_FIELD_BYTES {
+        return Err(SideError::SignaturesTooLong {
+            len: u64::from(len),
+        });
+    }
+    reader
+        .take(len_usize)
+        .ok_or(SideError::Truncated(SideField::Signatures))
 }
 
 /// `rejoin_proofs`: zero bytes, or `BE32(n) ‖ n × (BE32(len) ‖ proof)` with

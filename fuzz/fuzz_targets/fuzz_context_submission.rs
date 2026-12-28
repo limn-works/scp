@@ -17,7 +17,8 @@
 //! fixed-width fields and exact length prefixes with no byte after the last
 //! field. Each `authenticated_data` reader accepts an input exactly when its
 //! length is its form's one length, and a member Commit's `ad` and block
-//! are its first 99 and last 32,805 bytes. A checked submission holds the
+//! are its first 99 and last 32,805 bytes. A decoded Commit `side` holds a
+//! `signatures` field of at most 502,532 bytes. A checked submission holds the
 //! submission and SHA-256 of its bytes; a checked resubmission carries, as
 //! its `side`, an inner submission that re-encodes to it, and its receipt
 //! names SHA-256(`side`).
@@ -42,6 +43,7 @@ use scp_protocol::context::{
     MessageAad, MlsMessageHeader, ReceiptSubject, ReseatRequest, SUBMIT_AD_LEN, SenderRole,
     Submission, SubmissionError, SubmitAd, SubscriberEnvelope, SubscriberSignatureError,
 };
+use scp_protocol::context::governance::wire::MAX_SIGNATURES_FIELD_BYTES;
 use scp_protocol::test_kel::incept;
 use sha2::{Digest, Sha256};
 
@@ -144,6 +146,7 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     if let Ok(side) = CommitSide::decode(data) {
+        assert!(side.signatures.len() <= MAX_SIGNATURES_FIELD_BYTES);
         assert_eq!(side.encode().unwrap(), data);
     }
     if let Ok(request) = ReseatRequest::decode(data) {

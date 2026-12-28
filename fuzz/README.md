@@ -120,7 +120,7 @@ Highest priority. Raw bytes + dictionary. Any of these panicking is a P0 securit
 | `fuzz_context_records` | B2 | Raw bytes after a selector byte: 0, a kind-0x11 context record; 1, a signed baseline frame; 2, a join bundle; one that decodes re-encodes to its input (I1) | `context_records.dict` | 256 KiB |
 | `fuzz_context_evidence` | B2 | Raw bytes | `context_evidence.dict` | 256 KiB |
 | `fuzz_misconduct_attestation` | B2 | Raw bytes | `misconduct_attestation.dict` | 4 KiB |
-| `fuzz_context_submission` | B1 | Raw bytes | `fuzz_context_submission.dict` | 128 KiB |
+| `fuzz_context_submission` | B1 | Raw bytes | `fuzz_context_submission.dict` | 512 KiB |
 | `fuzz_context_chain` | B1 | Raw bytes | `fuzz_context_chain.dict` | 8 KiB |
 | `fuzz_context_answers` | B1 | Raw bytes | `fuzz_context_answers.dict` | 8 KiB |
 | `fuzz_node_list_record` | B1 | Raw bytes | `node_list_record.dict` | 4 KiB |
