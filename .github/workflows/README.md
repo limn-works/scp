@@ -19,7 +19,7 @@ runbook otherwise cannot tell that its triggers never fire.
 | [`cache-warm.yml`](cache-warm.yml) | Pushes to `main`, manual dispatch | Write every cache entry that `ci.yml` jobs restore, apart from the bridge artifacts and the Docker layer cache |
 | [`cache-prune.yml`](cache-prune.yml) | After each `cache-warm.yml` run on `main`, manual dispatch | Delete the cache entries on `main` that a newer entry replaced, so the current ones stay under GitHub's 10 GB cap |
 | [`retry-hung-jobs.yml`](retry-hung-jobs.yml) | After each `ci.yml`, `docs.yml` and `codeql.yml` run of a pull request or of `main` that did not succeed | Run the failed jobs again, once, when each of them hit its time limit or lost its machine |
-| [`codeql.yml`](codeql.yml) | Pushes to `main`, PRs to `main`, Sundays at 00:00 UTC | CodeQL analysis of the JavaScript/TypeScript, Python and Rust sources |
+| [`codeql.yml`](codeql.yml) | Pushes to `main`, PRs to `main` that change more than prose, Sundays at 00:00 UTC | CodeQL analysis of the JavaScript/TypeScript, Python and Rust sources |
 | [`build-matrix.yml`](build-matrix.yml) | Release tags (`scp-*@*`), called by `release.yml` | Build platform-specific release artifacts for all SDKs |
 | [`release.yml`](release.yml) | Manual dispatch | 7-step release pipeline: conformance, compiler parity, changelog, build, sign, publish |
 | [`toolchain-parity.yml`](toolchain-parity.yml) | Called by `release.yml`, PRs touching `rust-toolchain.toml`, `.github/ci-nightly/`, `.config/nextest.toml` or the comparison itself, manual dispatch | Run every `rust-test` shard on the shipping compiler and on the CI nightly, and fail unless each test has the same outcome on both |
