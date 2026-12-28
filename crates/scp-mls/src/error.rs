@@ -451,6 +451,13 @@ pub enum MlsError {
     #[error("the group already holds a pending commit")]
     CommitAlreadyPending,
 
+    /// A committer asked to merge or discard its staged Commit holds none:
+    /// no Commit was staged, or another Commit for its epoch merged first
+    /// and discarded it (`07-trust-validation-and-capabilities.md` §7.3.1.1
+    /// "Commit order", "The committer").
+    #[error("the group holds no staged commit of this member")]
+    NoStagedCommit,
+
     /// The tree-key arm rejected an in-group signature
     /// (`09-security-model.md` §9.7.1, "Tree-key arm").
     #[error("tree-key arm: {0}")]
