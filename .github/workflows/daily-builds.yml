@@ -1,0 +1,129 @@
+name: Daily builds
+
+# Compiles once a day, on `main`, what no pull request compiles the way a release does, and
+# opens an issue when that fails, so that a break is known within a day and not at the release.
+# Nothing here is in the way of a merge.
+#
+# ci.yml compiles the libraries its Mac jobs test on Linux (scripts/apple-cross/), and it
+# compiles nothing for iOS or an Intel Mac. A change that breaks only Apple's own compiler or
+# linker, or only one of those targets, passes it. build-matrix.yml compiles them all, but
+# runs for a release alone; the jobs here run its commands.
+#
+# A job added here goes into `needs` of job `report` too.
+
+on:
+  schedule:
+    - cron: "41 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-builds
+  cancel-in-progress: false
+
+env:
+  # ci.yml's copy of these two says why.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "15"
+  CARGO_TERM_COLOR: always
+  RUSTUP_AUTO_INSTALL: "0"
+
+jobs:
+  # The commands and platform floors of build-matrix.yml's job swift-xcframework.
+  libraries:
+    name: Library (${{ matrix.target }})
+    runs-on: macos-26
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+          - aarch64-apple-ios
+          - aarch64-apple-ios-sim
+          - x86_64-apple-ios
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: ${{ matrix.target }}
+      - uses: ./.github/actions/cargo-fetch
+      - run: cargo build --release --target ${{ matrix.target }} -p scp-ffi-uniffi --features vendored-openssl
+
+  # A developer builds the bridge library with this command, and ci.yml runs only the part
+  # of the script that a Linux machine takes.
+  xcframework:
+    name: XCFramework (build-xcframework.sh on a Mac)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: aarch64-apple-darwin
+      - uses: ./.github/actions/cargo-fetch
+      - name: Build the XCFramework and its Swift bindings
+        run: bindings/swift/build-xcframework.sh --dev --profile ci-bridge
+
+  # The macOS leg of build-matrix.yml's job python-wheels, for one Python version.
+  wheel:
+    name: Python wheel (universal2-apple-darwin)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      - uses: ./.github/actions/pinned-tool
+        with:
+          tool: maturin
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: ./.github/actions/cargo-fetch
+      - name: Build the wheel and import it
+        working-directory: bindings/python
+        run: |
+          maturin build --release --out dist --target universal2-apple-darwin -i python3.12
+          python3.12 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --no-deps dist/*.whl
+          cd "$RUNNER_TEMP"
+          venv/bin/python -c "import scp_sdk._scp_core as module; print(module.__file__)"
+
+  report:
+    name: Open an issue
+    needs: [libraries, xcframework, wheel]
+    if: failure() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue, or comment on the open one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: A daily build fails on main
+          FAILED: ${{ toJSON(needs) }}
+          COMMIT: ${{ github.sha }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          failed=$(jq -r '[to_entries[] | select(.value.result == "failure") | .key] | join(", ")' <<< "$FAILED")
+          body="Failed at $COMMIT: $failed. $RUN"
+          issues="repos/$GITHUB_REPOSITORY/issues"
+          open=$(gh api --paginate "$issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
+            --jq '.[] | select(.title == env.TITLE) | .number' | head -n 1)
+          if [ -n "$open" ]; then
+            gh api "$issues/$open/comments" -f body="$body" --jq .html_url
+          else
+            gh api "$issues" -f title="$TITLE" -f body="$body" --jq .html_url
+          fi
