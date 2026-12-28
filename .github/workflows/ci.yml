@@ -433,9 +433,12 @@ jobs:
           echo "$RUNNER_TEMP/bounded-git" >> "$GITHUB_PATH"
       # Depth 2: a pull_request run checks out the merge commit, whose first parent is
       # the base branch's head, and step native-c reads the base's Cargo.lock from it.
+      # Every other job waits for this one, whose steps read the history, the lockfiles and
+      # `scripts` alone. `sparse-checkout` also leaves the content of other files on the server.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 2
+          sparse-checkout: scripts
       # The paths filters below compare with this commit. Given a token they ask GitHub for a
       # pull request's files instead, and this job failed whenever the repository's runs had
       # spent the API requests they share for the hour. The action warns that it ignores `base`
@@ -926,6 +929,8 @@ jobs:
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         continue-on-error: true
+        with:
+          sparse-checkout: scripts
       # `locate` warns and prints `{}` when the lookup fails, and each job then compiles
       # every crate.
       - id: locate
