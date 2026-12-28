@@ -3574,30 +3574,37 @@ mod tests {
     /// kind never matters on this path;
     /// `invoke_outlet_records_the_token_nonce_and_refuses_its_replay` proves
     /// that `invoke_outlet` passes the Invoke check.
+    ///
+    /// `run_outlet` asks the check only after the token parse and the
+    /// invocation guard admit, so its half presents a token.
     #[test]
+    #[cfg(feature = "testing")]
     fn refused_invoke_check_runs_no_outlet() {
         let creator = "did:dht:z6MkCreatorRefusedInvoke";
         let bi = __bi();
         let ctx_id = setup_test_context(&bi, creator, true);
         hold_on_actor(&bi, &ctx_id, creator, &["messages:read", "outlet:call:*"]);
         register_sum_handler(&bi, &ctx_id);
-        let provider = FfiBridgeProvider {
+        let provider_with = |agent_ucan_token: Option<String>| FfiBridgeProvider {
             bi: Arc::downgrade(&bi),
             agent_did: creator.to_owned(),
             context_ids: vec![ctx_id.clone()],
             outlet_timeout_ms: FFI_OUTLET_TIMEOUT_MS,
-            agent_ucan_token: None,
+            agent_ucan_token,
             agent_proof_tokens: None,
         };
         let args = serde_json::json!({"a": 1, "b": 2});
-        let refused = provider.run_outlet(&ctx_id, "calculator", args.clone(), || {
-            Err(scp_mcp::server::AccessRefusal::Denied("replay".to_owned()))
-        });
+        let refused = provider_with(Some(presented_agent_token(creator))).run_outlet(
+            &ctx_id,
+            "calculator",
+            args.clone(),
+            || Err(scp_mcp::server::AccessRefusal::Denied("replay".to_owned())),
+        );
         assert!(matches!(
             refused,
             Err(scp_mcp::server::OutletInvokeError::Refused(_))
         ));
-        let refused = provider.invoke_outlet(&ctx_id, "calculator", args);
+        let refused = provider_with(None).invoke_outlet(&ctx_id, "calculator", args);
         assert!(
             matches!(
                 &refused,

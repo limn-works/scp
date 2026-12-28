@@ -4550,18 +4550,26 @@ fn session_invoke_admits_a_supervisor_only_capability_holder() {
             .expect("the supervisor grants the capability, so the session invocation proceeds");
         let output: serde_json::Value =
             serde_json::from_str(&output_json).expect("the result is JSON text");
+        // The session invocation runs the guarded same-context invocation, so
+        // the text carries that path's echo-mode output, and the session
+        // counts the call.
         assert_eq!(
             output,
             serde_json::json!({
                 "outlet": outlet_id,
-                "session_id": session_id,
+                "context": ctx_id,
                 "status": "validated",
-                "call_count": 1,
-                "session_state": null,
+                "input_valid": true,
+                "invoker_did": invoker,
                 "validated_input": {"a": "x", "b": "y"},
             }),
             "the JSON text carries the echo-mode output unchanged"
         );
+        let call_count = runtime::with_context(scp.bridge_instance(), &ctx_id, |rt| {
+            Ok(rt.session_store.get(&session_id).map(|s| s.call_count))
+        })
+        .expect("the context is registered");
+        assert_eq!(call_count, Some(1), "the session counts the admitted call");
     });
 }
 
