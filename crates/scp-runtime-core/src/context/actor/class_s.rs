@@ -379,10 +379,34 @@ impl<'a> ClassSMut<'a> {
 
     /// `&mut` access to the governance Class-S sub-struct ([`GovernanceClassS`]):
     /// `executed_proposals`, `threshold_value`, and the
-    /// `spending_nonce_tracker` (ADR-049 §9). Reached through the `governance`
+    /// `ucan_nonce_tracker` (ADR-049 §9). Reached through the `governance`
     /// field; the owning combinator persists fail-closed.
     pub const fn governance_class_s_mut(&mut self) -> &mut GovernanceClassS {
         &mut self.state.governance.class_s
+    }
+
+    /// Gated broadcast admission (spec 07 §7.2.1, "Broadcast admission"): the
+    /// broadcast registry's field-granular view and the context's UCAN nonce
+    /// tracker's admission partition, borrowed together, so the gate records
+    /// the presented `messages:read` grant's nonce in the same step that adds
+    /// the subscriber, against a capacity counted apart from every other
+    /// boundary's. `None` when the actor is not a broadcast context. The
+    /// combinator that hands out this view persists the record fail-closed.
+    pub fn broadcast_admission_mut(
+        &mut self,
+    ) -> Option<(
+        BroadcastContextClassCMut<'_>,
+        scp_protocol::crypto::ucan::nonce::AdmissionNonces<
+            '_,
+            std::sync::Arc<dyn scp_clock::Clock>,
+        >,
+    )> {
+        let state = &mut *self.state;
+        let tracker = &mut state.governance.class_s.ucan_nonce_tracker;
+        state
+            .broadcast_context
+            .as_mut()
+            .map(|bc| (BroadcastContextClassCMut::new(bc), tracker.admission()))
     }
 
     /// `&mut` access to the rest of [`PerContextState`] (and, in principle, the
@@ -712,18 +736,17 @@ impl<'a> BroadcastContextClassCMut<'a> {
     /// # Errors
     ///
     /// See [`BroadcastContextClassCParts::subscribe`].
-    pub fn subscribe<D, N, R, P, S>(
+    pub fn subscribe<D, R, P, S>(
         &mut self,
         subscriber_did: &str,
         ucan: Option<&scp_protocol::crypto::ucan::UcanToken>,
         timestamp: u64,
         validation_ctx: Option<
-            &mut scp_protocol::crypto::ucan::validate::ValidationContext<'_, D, N, R, P, S>,
+            &mut scp_protocol::crypto::ucan::validate::ValidationContext<'_, D, R, P, S>,
         >,
     ) -> Result<SubscriptionResult, ContextError>
     where
         D: scp_protocol::crypto::ucan::validate::DidResolver,
-        N: scp_protocol::crypto::ucan::validate::NonceTracker,
         R: scp_protocol::crypto::ucan::validate::RevocationChecker,
         P: scp_protocol::crypto::ucan::validate::ProofResolver,
         S: std::hash::BuildHasher,
@@ -2451,6 +2474,38 @@ impl AppendOutcomeError {
     }
 }
 
+/// Runs a [`ClassSCell::commit_class_s_keep_compensating`] compensation
+/// unless the persist landed: on the persist-failure arm, and from `Drop` when
+/// the caller drops the combinator's future during the persist.
+struct CompensateUnlessPersisted<'s, 'd, X, F>
+where
+    F: FnOnce(X, ClassCMut<'_>, &ActorDeps),
+{
+    state: &'s mut PerContextState,
+    deps: &'d ActorDeps,
+    pending: Option<(X, F)>,
+}
+
+impl<X, F> CompensateUnlessPersisted<'_, '_, X, F>
+where
+    F: FnOnce(X, ClassCMut<'_>, &ActorDeps),
+{
+    fn compensate(&mut self) {
+        if let Some((external, on_persist_failure)) = self.pending.take() {
+            on_persist_failure(external, ClassCMut::new(self.state), self.deps);
+        }
+    }
+}
+
+impl<X, F> Drop for CompensateUnlessPersisted<'_, '_, X, F>
+where
+    F: FnOnce(X, ClassCMut<'_>, &ActorDeps),
+{
+    fn drop(&mut self) {
+        self.compensate();
+    }
+}
+
 /// Owns one [`PerContextState`] and gates every mutation behind a
 /// persistence combinator (ADR-049 §9 Class S).
 ///
@@ -2808,9 +2863,12 @@ impl ClassSCell {
     ///    - On persist SUCCESS return `Ok(value)` — the external effect committed,
     ///      nothing to compensate.
     ///    - On persist FAILURE run
-    ///      `on_persist_failure(external, ClassCMut, deps).await` to undo the
+    ///      `on_persist_failure(external, ClassCMut, deps)` to undo the
     ///      Class-C / external effect (the Class-S mutation is KEPT — NOT
     ///      restored), then return the persist error.
+    ///    - When the caller drops this future during the persist (a handler
+    ///      timeout), the same compensation runs from the drop, so memory keeps
+    ///      no Class-C effect of a command answered as a failure.
     ///
     /// # Errors
     ///
@@ -2822,22 +2880,33 @@ impl ClassSCell {
         deps: &ActorDeps,
         context_id: &str,
         f: impl FnOnce(ClassSMut) -> Result<(T, X), ContextError>,
-        // An `AsyncFnOnce` (see `commit_class_s_compensating`) — written
-        // `async |..|` at the call site — so the returned future may BORROW the
-        // `ClassCMut` view and `&ActorDeps` for the call's lifetime. The view
-        // borrows `&mut self.state`, so the future is held only across the
-        // immediate `.await` below.
-        on_persist_failure: impl AsyncFnOnce(X, ClassCMut<'_>, &ActorDeps),
+        // Synchronous, so it can run from a drop guard: a caller that drops
+        // this future during the persist (a handler timeout) gets the
+        // compensation too, and memory never keeps a Class-C effect whose
+        // command was answered as a failure.
+        on_persist_failure: impl FnOnce(X, ClassCMut<'_>, &ActorDeps),
     ) -> Result<T, ContextError> {
         // No Class-S snapshot: keep-direction leaves the Class-S mutation in
         // place on persist failure, so there is nothing to restore.
         let (value, external) = f(ClassSMut::new(&mut self.state))?;
         // Keep-direction: the Class-S mutation stays in memory on either arm.
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
-        match persist_state_fail_closed(&self.state, deps, context_id).await {
-            Ok(()) => Ok(value),
+        // The persist future owns its snapshot and does not borrow the state,
+        // so the guard can hold `&mut self.state` across the await.
+        let persist = persist_state_fail_closed(&self.state, deps, context_id);
+        let mut guard = CompensateUnlessPersisted {
+            state: &mut self.state,
+            deps,
+            pending: Some((external, on_persist_failure)),
+        };
+        let persisted = persist.await;
+        match persisted {
+            Ok(()) => {
+                guard.pending = None;
+                Ok(value)
+            }
             Err(persist_err) => {
-                on_persist_failure(external, ClassCMut::new(&mut self.state), deps).await;
+                guard.compensate();
                 Err(persist_err)
             }
         }
@@ -3099,7 +3168,7 @@ impl ClassSCell {
     }
 
     /// Restore both Class-S sub-structs from their snapshots. The governance
-    /// restore needs the clock from `deps` to rebuild the `spending_nonce_tracker`.
+    /// restore needs the clock from `deps` to rebuild the `ucan_nonce_tracker`.
     fn restore_class_s(
         &mut self,
         class_s_snap: super::state::ClassSStateSnapshot,

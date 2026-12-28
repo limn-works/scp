@@ -1348,7 +1348,7 @@ pub async fn join_context(
     // ADR-049 §9 Class S (BLACK-001): a PAID join consumed a spending-UCAN
     // nonce in Phase 1 (`enforce_join_economy` → `enforce_economy` →
     // `commit_spending_ucan_nonce`, mutating the actor-owned
-    // `spending_nonce_tracker`) — the same Class-S monotonic state the
+    // `ucan_nonce_tracker`) — the same Class-S monotonic state the
     // message-send and outlet-invoke paths persist fail-closed. A best-effort
     // persist here would let an actor crash in the ≤50ms coalesce window roll
     // the nonce-consume back, freshening the spending UCAN's nonce after the
@@ -1844,8 +1844,9 @@ pub async fn create_context(
             // fresh on create; cross-node import DROPS them (caller economy is
             // local — a foreign saga must never drive local reversal).
             xctx_caller_reservations: std::collections::HashMap::new(),
-            xctx_nonce_dedup: scp_protocol::crypto::sender_keys::NonceDedup::with_ttl(
+            xctx_nonce_dedup: scp_protocol::crypto::ucan::replay::CrossContextNonceCache::new(
                 scp_runtime_core::context::actor::state::SAGA_NONCE_DEDUP_TTL_SECS,
+                Arc::clone(&deps.clock),
             ),
             // §7.3.8 value-caveat counters: fresh on create.
             caveat_counters: HashMap::new(),
@@ -2488,7 +2489,7 @@ pub async fn import_context(
             // authorization decision (a revoked spending UCAN must STAY revoked)
             // and it is bound into the SIGNED export preimage, so dropping it
             // would re-admit a token whose revocation the export attests. Unlike
-            // the nonce tracker / proposal timestamps (local-instance C3 wipe),
+            // the proposal timestamps (local-instance C3 wipe),
             // a revocation is authorization state that must not regress.
             revoked_spending_ucan_cids: export.snapshot.revoked_spending_ucan_cids,
             // C3: Wipe `proposal_timestamps`.
@@ -2504,12 +2505,19 @@ pub async fn import_context(
                         .collect()
                 },
                 threshold_value: export.snapshot.threshold_value,
-                // IMPORT path (not restore): start with a FRESH spending-
-                // nonce tracker.
-                spending_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker::new(
-                    context_id.clone(),
-                    Arc::clone(&deps.clock),
-                ),
+                // The import keeps every nonce its export carries, the spending
+                // nonces and the broadcast admission nonces, so a context that
+                // moves admits no token a second time (spec 05 §5.16.2,
+                // "Move", step 4; spec 07 §7.2.1, "Broadcast admission").
+                // `from_snapshot_with_admission` drops the entries past
+                // retention.
+                ucan_nonce_tracker:
+                    scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot_with_admission(
+                        context_id.clone(),
+                        Arc::clone(&deps.clock),
+                        export.snapshot.ucan_nonce_tracker_state,
+                        export.snapshot.ucan_admission_nonce_state,
+                    ),
             },
         },
         epoch: EpochState {
@@ -2563,8 +2571,9 @@ pub async fn import_context(
             // fresh on create; cross-node import DROPS them (caller economy is
             // local — a foreign saga must never drive local reversal).
             xctx_caller_reservations: std::collections::HashMap::new(),
-            xctx_nonce_dedup: scp_protocol::crypto::sender_keys::NonceDedup::with_ttl(
+            xctx_nonce_dedup: scp_protocol::crypto::ucan::replay::CrossContextNonceCache::new(
                 scp_runtime_core::context::actor::state::SAGA_NONCE_DEDUP_TTL_SECS,
+                Arc::clone(&deps.clock),
             ),
             // §7.3.8 value-caveat counters: fresh on create.
             caveat_counters: HashMap::new(),
@@ -3226,11 +3235,12 @@ pub async fn restore_context(
                             .collect()
                     },
                     threshold_value: ctx_snapshot.threshold_value,
-                    spending_nonce_tracker:
-                        scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot(
+                    ucan_nonce_tracker:
+                        scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot_with_admission(
                             context_id.to_owned(),
                             Arc::clone(&deps.clock),
-                            ctx_snapshot.spending_nonce_tracker_state,
+                            ctx_snapshot.ucan_nonce_tracker_state,
+                            ctx_snapshot.ucan_admission_nonce_state,
                         ),
                 },
             },
@@ -3280,9 +3290,10 @@ pub async fn restore_context(
                 // than the freshness skew tolerance) so the restored window matches the
                 // live one — see `SAGA_NONCE_DEDUP_TTL_SECS` (BLACK-XCTX-01).
                 xctx_nonce_dedup:
-                    scp_protocol::crypto::sender_keys::NonceDedup::from_entries_with_ttl(
+                    scp_protocol::crypto::ucan::replay::CrossContextNonceCache::from_entries(
                         ctx_snapshot.xctx_nonce_dedup,
                         scp_runtime_core::context::actor::state::SAGA_NONCE_DEDUP_TTL_SECS,
+                        Arc::clone(&deps.clock),
                     ),
                 // ADR-049 §9 Class S (line 144): same-node restore REHYDRATES the
                 // durable Commit-B output captures (spec §6.2.4 "Exactly-once execution

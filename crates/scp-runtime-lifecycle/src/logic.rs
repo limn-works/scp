@@ -222,7 +222,7 @@ pub fn enforce_join_economy(
             context_id,
             clock: &*deps.clock,
             pricing,
-            nonce_tracker: &mut governance.class_s.spending_nonce_tracker,
+            nonce_tracker: &mut governance.class_s.ucan_nonce_tracker,
             revoked_spending_ucan_cids: &governance.revoked_spending_ucan_cids,
             key_resolver: &deps.key_resolver,
         },

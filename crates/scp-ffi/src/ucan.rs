@@ -375,7 +375,7 @@ impl crate::scp::PyScp {
 
             let mut ctx = ValidationContext {
                 did_resolver: &did_resolver,
-                nonce_tracker: &mut nonce_adapter,
+                replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_adapter),
                 revocation_checker: &revocation_checker,
                 proof_resolver: &proof_resolver,
                 ceiling: &ceiling_strings,
@@ -530,7 +530,7 @@ impl crate::scp::PyScp {
 
             let ctx = ValidationContext {
                 did_resolver: &did_resolver,
-                nonce_tracker: &mut nonce_adapter,
+                replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_adapter),
                 revocation_checker: &revocation_checker,
                 proof_resolver: &proof_resolver,
                 ceiling: &ceiling_strings,

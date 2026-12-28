@@ -446,6 +446,32 @@
       "gating": "production",
       "impl_count": 1,
       "methods": [
+        "check_replay",
+        "record"
+      ],
+      "reason": "delegates every method to nonce::NonceTracker, and reports each accepted record for the bridge's persist",
+      "trait": "NonceTracker",
+      "type": "BridgeNonceTracker<'_, C>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/common/src/resolvers.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "methods": [
+        "check_replay",
+        "record"
+      ],
+      "reason": "delegates every method to nonce::NonceTracker; a probe check runs the tracker's replay check in place of the record",
+      "trait": "NonceTracker",
+      "type": "OutletGrantNonceTracker<'_, C>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/common/src/resolvers.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "methods": [
         "resolve_proof"
       ],
       "reason": "a proof-CID map; a miss returns DelegationChainBroken",
@@ -1537,6 +1563,32 @@
       "type": "Arc<T>"
     },
     {
+      "classification": "real-backend",
+      "file": "crates/scp-protocol/src/crypto/ucan/nonce.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "methods": [
+        "check_replay",
+        "record"
+      ],
+      "reason": "delegates every method to nonce::NonceTracker, recording into its broadcast admission partition",
+      "trait": "NonceTracker",
+      "type": "AdmissionNonces<'_, C>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-protocol/src/crypto/ucan/nonce.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "methods": [
+        "check_replay",
+        "record"
+      ],
+      "reason": "the per-context tracker of ADR-016 step 9",
+      "trait": "NonceTracker",
+      "type": "NonceTracker<C>"
+    },
+    {
       "file": "crates/scp-protocol/src/crypto/ucan/validate.rs",
       "gating": "testing-gated",
       "impl_count": 1,
@@ -1546,6 +1598,17 @@
       ],
       "trait": "DidResolver",
       "type": "InMemoryDidResolver"
+    },
+    {
+      "file": "crates/scp-protocol/src/crypto/ucan/validate.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "methods": [
+        "check_replay",
+        "record"
+      ],
+      "trait": "NonceTracker",
+      "type": "InMemoryNonceTracker"
     },
     {
       "classification": "real-backend",
@@ -2206,6 +2269,7 @@
     "MonotonicClock",
     "MultiRelayQuerier",
     "NextSetCustody",
+    "NonceTracker",
     "OpenMlsStorageAdapter",
     "PaymentAdapter",
     "PaymentVerifier",

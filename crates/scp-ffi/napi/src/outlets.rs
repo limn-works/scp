@@ -112,7 +112,7 @@ fn validate_ucan_for_outlet_in_memory(
 
         let mut ctx = scp_core::crypto::ucan::validate::ValidationContext {
             did_resolver: &did_resolver,
-            nonce_tracker: &mut nonce_adapter,
+            replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_adapter),
             revocation_checker: &revocation_checker,
             proof_resolver,
             ceiling: &ceiling_strings,

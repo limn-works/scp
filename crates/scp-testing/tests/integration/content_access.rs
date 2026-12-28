@@ -19,9 +19,8 @@ use scp_core::crypto::access_keys::wrapping::{unwrap_cek, unwrap_content, wrap_c
 use scp_core::crypto::access_keys::{
     ContentAccessState, ContentEncryptionKey, generate_access_key,
 };
-use scp_core::crypto::ucan::UcanError;
 use scp_core::crypto::ucan::validate::{
-    InMemoryDidResolver, InMemoryProofResolver, InMemoryRevocationChecker, NonceTracker,
+    InMemoryDidResolver, InMemoryProofResolver, InMemoryRevocationChecker,
 };
 use scp_core::identity::block_list::{BlockListEvent, BlockListState};
 use scp_did::DID;
@@ -34,18 +33,6 @@ fn did(s: &str) -> DID {
     DID::from(s)
 }
 
-struct StubNonceTracker;
-
-impl NonceTracker for StubNonceTracker {
-    fn check_replay(&self, _nonce: &str, _token_expiry: u64) -> Result<(), UcanError> {
-        Ok(())
-    }
-
-    fn record(&mut self, _nonce: &str, _token_expiry: u64) -> Result<(), UcanError> {
-        Ok(())
-    }
-}
-
 /// Subscribe to an open broadcast context without a UCAN.
 fn subscribe_open(
     ctx: &mut BroadcastContext,
@@ -54,7 +41,6 @@ fn subscribe_open(
 ) -> Result<(), scp_core::context::ContextError> {
     ctx.subscribe::<
         InMemoryDidResolver,
-        StubNonceTracker,
         InMemoryRevocationChecker,
         InMemoryProofResolver,
         RandomState,
@@ -417,7 +403,13 @@ fn broadcast_block_denies_key_request() {
     let (subscriber_wrapping, _secret) = scp_core::crypto::sender_keys::generate_wrapping_keypair();
 
     // Before blocking: key request should be granted.
-    let decision = ctx.handle_key_request(author_did, subscriber_did, &subscriber_wrapping);
+    let decision = ctx.handle_key_request(
+        author_did,
+        subscriber_did,
+        &subscriber_wrapping,
+        &scp_protocol::crypto::ucan::validate::InMemoryRevocationChecker::new(),
+        0,
+    );
     assert!(
         matches!(decision, KeyRequestDecision::Grant { .. }),
         "subscriber should be granted before block"
@@ -427,7 +419,13 @@ fn broadcast_block_denies_key_request() {
     ctx.block_subscriber(author_did, subscriber_did).unwrap();
 
     // After blocking: key request should be denied.
-    let decision = ctx.handle_key_request(author_did, subscriber_did, &subscriber_wrapping);
+    let decision = ctx.handle_key_request(
+        author_did,
+        subscriber_did,
+        &subscriber_wrapping,
+        &scp_protocol::crypto::ucan::validate::InMemoryRevocationChecker::new(),
+        0,
+    );
     assert!(
         matches!(decision, KeyRequestDecision::Deny { .. }),
         "blocked subscriber should be denied"
@@ -460,7 +458,13 @@ fn sender_key_rotation_on_block() {
     let (wrapping_b, _secret_b) = scp_core::crypto::sender_keys::generate_wrapping_keypair();
 
     // Get the initial epoch.
-    let initial_decision = ctx.handle_key_request(author_did, subscriber_a, &wrapping_a);
+    let initial_decision = ctx.handle_key_request(
+        author_did,
+        subscriber_a,
+        &wrapping_a,
+        &scp_protocol::crypto::ucan::validate::InMemoryRevocationChecker::new(),
+        0,
+    );
     let initial_epoch = match &initial_decision {
         KeyRequestDecision::Grant { epoch, .. } => *epoch,
         KeyRequestDecision::Deny { reason } => panic!("expected Grant, got Deny: {reason}"),
@@ -479,7 +483,13 @@ fn sender_key_rotation_on_block() {
     );
 
     // subscriber_a (not blocked) should still get access at the new epoch.
-    let post_block_decision = ctx.handle_key_request(author_did, subscriber_a, &wrapping_a);
+    let post_block_decision = ctx.handle_key_request(
+        author_did,
+        subscriber_a,
+        &wrapping_a,
+        &scp_protocol::crypto::ucan::validate::InMemoryRevocationChecker::new(),
+        0,
+    );
     match &post_block_decision {
         KeyRequestDecision::Grant { epoch, .. } => {
             assert_eq!(*epoch, 1, "non-blocked subscriber should see epoch 1");
@@ -490,7 +500,13 @@ fn sender_key_rotation_on_block() {
     }
 
     // subscriber_b (blocked) should be denied.
-    let denied = ctx.handle_key_request(author_did, subscriber_b, &wrapping_b);
+    let denied = ctx.handle_key_request(
+        author_did,
+        subscriber_b,
+        &wrapping_b,
+        &scp_protocol::crypto::ucan::validate::InMemoryRevocationChecker::new(),
+        0,
+    );
     assert!(
         matches!(denied, KeyRequestDecision::Deny { .. }),
         "blocked subscriber should be denied after key rotation"

@@ -69,17 +69,11 @@ fn build_context<'a, S: std::hash::BuildHasher>(
     ceiling: &'a HashSet<String, S>,
     context_creator_did: &'a str,
     presenting_agent_did: &'a str,
-) -> ValidationContext<
-    'a,
-    InMemoryDidResolver,
-    InMemoryNonceTracker,
-    InMemoryRevocationChecker,
-    InMemoryProofResolver,
-    S,
-> {
+) -> ValidationContext<'a, InMemoryDidResolver, InMemoryRevocationChecker, InMemoryProofResolver, S>
+{
     ValidationContext {
         did_resolver,
-        nonce_tracker,
+        replay: scp_protocol::crypto::ucan::replay::ReplayDefense::Tracked(nonce_tracker),
         revocation_checker,
         proof_resolver,
         caveat_resolver: &TOKEN_NB_RESOLVER,
@@ -2703,7 +2697,7 @@ async fn mint_delegate_validate_outlet(
 
     let mut ctx = ValidationContext {
         did_resolver: &resolver,
-        nonce_tracker: &mut nonce_tracker,
+        replay: scp_protocol::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_tracker),
         revocation_checker: &revocation_checker,
         proof_resolver: &proof_resolver,
         caveat_resolver: &TOKEN_NB_RESOLVER,
@@ -2840,7 +2834,7 @@ async fn hand_built_delegated_outlet_token_with_nb_none_is_still_rejected() {
 
     let mut ctx = ValidationContext {
         did_resolver: &resolver,
-        nonce_tracker: &mut nonce_tracker,
+        replay: scp_protocol::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_tracker),
         revocation_checker: &revocation_checker,
         proof_resolver: &proof_resolver,
         caveat_resolver: &TOKEN_NB_RESOLVER,

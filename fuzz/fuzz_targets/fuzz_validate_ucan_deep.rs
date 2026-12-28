@@ -30,6 +30,7 @@ use scp_fuzz::FixedClock;
 use scp_clock::Clock;
 use scp_protocol::crypto::ucan::capability::CapabilityUri;
 use scp_protocol::crypto::ucan::revoke::compute_revocation_cid;
+use scp_protocol::crypto::ucan::replay::ReplayDefense;
 use scp_protocol::crypto::ucan::validate::{
     DEFAULT_CLOCK_SKEW_TOLERANCE_SECS, InMemoryDidResolver, InMemoryNonceTracker,
     InMemoryProofResolver, InMemoryRevocationChecker, TokenNbCaveatResolver, ValidationContext,
@@ -198,7 +199,7 @@ fuzz_target!(|input: FuzzValidationInput| {
 
     let mut ctx = ValidationContext {
         did_resolver: &did_resolver,
-        nonce_tracker: &mut nonce_tracker,
+        replay: ReplayDefense::Tracked(&mut nonce_tracker),
         revocation_checker: &rev_checker,
         proof_resolver: &proof_resolver,
         ceiling: &ceiling,

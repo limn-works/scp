@@ -19,8 +19,6 @@
 //! RPITIT and cannot cross the mailbox as a trait object. During the migration
 //! window publish dispatch stays on the generic supervisor shim.
 
-use std::hash::BuildHasher;
-
 use scp_did::DID;
 use scp_protocol::context::ContextError;
 use scp_protocol::context::broadcast::{
@@ -29,12 +27,9 @@ use scp_protocol::context::broadcast::{
 use scp_protocol::context::membership::ContextEvent;
 use scp_protocol::context::roles::Capability;
 use scp_protocol::crypto::sender_keys::BroadcastEnvelope;
-use scp_protocol::crypto::ucan::UcanToken;
-use scp_protocol::crypto::ucan::validate::{
-    DidResolver, NonceTracker, ProofResolver, RevocationChecker, ValidationContext,
-};
+use scp_protocol::crypto::ucan::validate::NonceTracker;
 
-use scp_runtime_core::context::actor::class_s::ClassSCell;
+use scp_runtime_core::context::actor::class_s::{BroadcastContextClassCMut, ClassSCell};
 use scp_runtime_core::context::actor::deps::ActorDeps;
 use scp_runtime_core::context::actor::signer::CommandSigner;
 use scp_runtime_core::context::actor::state::PerContextState;
@@ -52,29 +47,41 @@ use scp_runtime_core::context::state::{context_id_to_bytes, require_active, stri
 /// §5.6.1), and no event-log leaf and no local `ContextEvent` records it
 /// (§5.14.3, §5.14.10; ADR-066 decision 38 amendment).
 ///
+/// Under gated admission the registry add and the record of the presented
+/// `messages:read` grant's nonce (spec 07 §7.2.1, "Broadcast admission") run
+/// in one fail-closed Class-S commit: a persist failure keeps the nonce
+/// record, removes the registry entry, and refuses the admission, so a token
+/// is admitted once even when its first admission did not land (ADR-049 §9).
+/// Under open admission no token is validated and the registry add persists
+/// best-effort.
+///
+/// `validation_ctx` is the registry add: given the registry view and, under
+/// gated admission, the context's UCAN nonce tracker, it runs
+/// [`BroadcastContextClassCMut::subscribe`] with a `ValidationContext` whose
+/// step 9 records into that tracker. Under open admission it receives no
+/// tracker.
+///
 /// # Errors
 ///
 /// - [`ContextError::ContextNotActive`] if the context is not `Active`.
 /// - [`ContextError::MembershipFailed`] if the actor is not a broadcast
 ///   context or the subscriber is already registered.
 /// - [`ContextError::PermissionDenied`] if the context is gated and no valid
-///   `messagesRead` UCAN is supplied.
-pub async fn subscribe_broadcast<D, N, R, P, S>(
+///   `messagesRead` UCAN is supplied, or the grant's nonce was recorded
+///   before or is past its freshness window.
+/// - [`ContextError::PersistenceFailed`] if the gated admission's record did
+///   not persist.
+pub async fn subscribe_broadcast(
     cell: &mut ClassSCell,
     deps: &ActorDeps,
     context_id: &str,
     subscriber_did: &DID,
-    ucan: Option<&UcanToken>,
-    timestamp: u64,
-    validation_ctx: Option<&mut ValidationContext<'_, D, N, R, P, S>>,
-) -> Result<SubscriptionResult, ContextError>
-where
-    D: DidResolver + Send + Sync,
-    N: NonceTracker + Send + Sync,
-    R: RevocationChecker + Send + Sync,
-    P: ProofResolver + Send + Sync,
-    S: BuildHasher + Send + Sync,
-{
+    validation_ctx: impl FnOnce(
+        &mut BroadcastContextClassCMut<'_>,
+        Option<&mut (dyn NonceTracker + Send)>,
+    ) -> Result<SubscriptionResult, ContextError>
+    + Send,
+) -> Result<SubscriptionResult, ContextError> {
     require_active(&cell.handle)?;
     cell.handle
         .params()
@@ -117,22 +124,59 @@ where
         ));
     }
 
-    // The registry ADD is Class-C with the best-effort persist below, routed
-    // through the non-persisting Class-C view (ADR-049 §9): the registry
-    // carries no key secrecy, and a coalesce-window rollback at most drops a
-    // registration the subscriber re-sends.
-    let result = {
-        let mut view = cell.class_c_view();
-        let mut bc = view
-            .broadcast_class_c_mut()
-            .ok_or_else(|| ContextError::MembershipFailed("not a broadcast context".into()))?;
-
-        bc.subscribe(subscriber_did, ucan, timestamp, validation_ctx)?
+    let not_broadcast = || ContextError::MembershipFailed("not a broadcast context".into());
+    let admission = cell
+        .broadcast_context
+        .as_ref()
+        .map(BroadcastContext::admission)
+        .ok_or_else(not_broadcast)?;
+    let result = match admission {
+        // Gated: the nonce record is Class-S (it decides whether a token is
+        // admitted again), so the registry add and the record commit together
+        // fail-closed. Keep-direction: on a persist failure the record stays,
+        // and the compensation removes the registry entry the failed
+        // admission added.
+        BroadcastAdmission::Gated => {
+            cell.commit_class_s_keep_compensating(
+                deps,
+                context_id,
+                |mut view| {
+                    let (mut bc, mut tracker) =
+                        view.broadcast_admission_mut().ok_or_else(not_broadcast)?;
+                    validation_ctx(&mut bc, Some(&mut tracker)).map(|r| (r, ()))
+                },
+                |(), mut view, _| {
+                    if let Some(Err(e)) = view
+                        .broadcast_class_c_mut()
+                        .map(|mut bc| bc.unsubscribe(subscriber_did.as_ref(), false))
+                    {
+                        tracing::warn!(
+                            context_id = %context_id,
+                            error = %e,
+                            "subscribe: removing the registry entry of an admission whose persist failed"
+                        );
+                    }
+                },
+            )
+            .await?
+        }
+        // Open: no token is validated, and the registry add is Class-C with
+        // a best-effort persist, routed through the non-persisting Class-C
+        // view (ADR-049 §9): the registry carries no key secrecy, and a
+        // coalesce-window rollback at most drops a registration the
+        // subscriber re-sends.
+        BroadcastAdmission::Open => {
+            let result = {
+                let mut view = cell.class_c_view();
+                let mut bc = view.broadcast_class_c_mut().ok_or_else(not_broadcast)?;
+                validation_ctx(&mut bc, None)?
+            };
+            // Broadcast registry state rides the Class-S `ContextSnapshot`;
+            // the whole-snapshot best-effort persist covers it (§9 carve).
+            persist_state_best_effort(cell, deps, context_id).await;
+            result
+        }
     };
-
-    // Broadcast registry state rides the Class-S `ContextSnapshot`; the
-    // whole-snapshot best-effort persist below covers it (§9 carve).
-    persist_state_best_effort(cell, deps, context_id).await;
 
     Ok(result)
 }
