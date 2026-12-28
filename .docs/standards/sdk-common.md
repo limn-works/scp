@@ -425,8 +425,9 @@ enforcement mechanism.)
 | `SCP-STORAGE-8014` | SDK `suspend` (all bridges) | `suspend` did not suspend: a context snapshot did not persist, or the flush missed the caller's deadline, so the instance stays running with its transport connected; a retried `suspend` flushes the unflushed contexts again (ADR-049 Decision 9) |
 | `SCP-STORAGE-8015` | SDK `shutdown` (all bridges) | `shutdown` shut the instance down and released its store, but a context snapshot did not persist within the deadline; the unflushed contexts restore from their last persisted snapshot (ADR-048 `suspend()` amendment) |
 | `SCP-STORAGE-8016` | UniFFI store-set hosts (`SyncedStoreProvider`, `CredentialBlobProvider`) | A store-set host call failed: the platform store did not answer a `get`, `put`, `read_blob` or `write_blob`. The host throws it as `ScpError.Storage` with the platform's error text, and the Rust adapter reads only that text (ADR-054 §Assertion-arm and store-set host interfaces) |
+| `SCP-STORAGE-8017` | `scp-client-wasm` (browser participant) | A conditional write was refused: another holder of the store wrote the record after this client read it (`17-persistence-and-storage.md` §17.6, "Browser Clients Run Storage In-Process"); the node-list reader then holds the stored state, and a context is poisoned |
 
-The browser participant codes (`8010-8013`) start at `8010` specifically to avoid
+The browser participant codes (`8010-8013`, and `8017`) start at `8010` specifically to avoid
 colliding with the Android backend's `8001-8003`, which were allocated first.
 
 The selection layer owns `8000` and `8004`, and shares `8005` with each bridge's SDK `shutdown` and its translation of `PlatformError::StorageLockHeld`, whether that error arrives bare or wrapped in a `CustodyFailure`. `8000` reports that the caller
