@@ -555,24 +555,38 @@ mod tests {
     /// verifies, so the lengths belong to working signatures.
     #[test]
     fn sizes_hold_over_1000_signatures() -> TestResult {
-        for key_index in 0..10u8 {
-            let key = CompositeSigningKey::generate()?;
+        let check_key = |key_index: u8| -> Result<(), String> {
+            let key = CompositeSigningKey::generate().map_err(|e| e.to_string())?;
             let public = key.public_key();
             for message_index in 0..100u8 {
                 let message = [key_index, message_index, 0x5a];
-                let signature = key.sign(&message, LEAF_CONTEXT)?;
+                let signature = key
+                    .sign(&message, LEAF_CONTEXT)
+                    .map_err(|e| e.to_string())?;
                 let len = signature.as_bytes().len();
                 assert!(
                     (MLDSA87_SIGNATURE_LEN + MIN_DER_LEN..=MAX_SIGNATURE_LEN).contains(&len),
                     "signature length {len}"
                 );
-                let parsed = der_to_signature(der_part(signature.as_bytes())?)?;
+                let der = der_part(signature.as_bytes()).map_err(|e| e.to_string())?;
+                let parsed = der_to_signature(der).map_err(|e| e.to_string())?;
                 assert!(!bool::from(parsed.s().is_high()), "high s returned");
                 if message_index == 0 {
-                    verify(&public, &message, LEAF_CONTEXT, signature.as_bytes())?;
+                    verify(&public, &message, LEAF_CONTEXT, signature.as_bytes())
+                        .map_err(|e| e.to_string())?;
                 }
             }
-        }
+            Ok(())
+        };
+        // One thread per key: signing takes about 12 s of one core in a debug build.
+        std::thread::scope(|s| {
+            let mut keys = Vec::new();
+            for key_index in 0..10u8 {
+                keys.push(s.spawn(move || check_key(key_index)));
+            }
+            keys.into_iter()
+                .try_for_each(|key| key.join().map_err(|_| "a signing thread panicked")?)
+        })?;
         assert_eq!(MAX_SIGNATURE_LEN, 4730);
         Ok(())
     }

@@ -22,7 +22,7 @@ use scp_platform::traits::Storage;
 
 use scp_did::DID;
 use scp_runtime_types::economy::credentials::{
-    AdapterCredential, AdapterCredentialStore, CredentialError,
+    AdapterCredential, AdapterCredentialStore, CredentialError, CredentialFuture,
 };
 
 use super::{ProtocolRepository, StoreError};
@@ -350,26 +350,25 @@ impl<S: Storage> AdapterCredentialStore for ProtocolRepository<S> {
     fn store_adapter_credential(
         &self,
         credential: &AdapterCredential,
-    ) -> impl std::future::Future<Output = Result<(), CredentialError>> + Send {
+    ) -> CredentialFuture<'_, Result<(), CredentialError>> {
         let credential = credential.clone();
-        async move {
+        Box::pin(async move {
             let data = rmp_serde::to_vec(&credential)
                 .map_err(|e| CredentialError::SerializationFailed(e.to_string()))?;
             self.store_adapter_credentials(&credential.identity, &credential.adapter_id, &data)
                 .await
                 .map_err(|e| CredentialError::StorageError(e.to_string()))
-        }
+        })
     }
 
     fn load_adapter_credential(
         &self,
         identity: &DID,
         adapter_id: &str,
-    ) -> impl std::future::Future<Output = Result<Option<AdapterCredential>, CredentialError>> + Send
-    {
+    ) -> CredentialFuture<'_, Result<Option<AdapterCredential>, CredentialError>> {
         let identity = identity.clone();
         let adapter_id = adapter_id.to_owned();
-        async move {
+        Box::pin(async move {
             let data = self
                 .load_adapter_credentials(&identity, &adapter_id)
                 .await
@@ -382,33 +381,33 @@ impl<S: Storage> AdapterCredentialStore for ProtocolRepository<S> {
                 }
                 None => Ok(None),
             }
-        }
+        })
     }
 
     fn list_adapter_credentials(
         &self,
         identity: &DID,
-    ) -> impl std::future::Future<Output = Result<Vec<String>, CredentialError>> + Send {
+    ) -> CredentialFuture<'_, Result<Vec<String>, CredentialError>> {
         let identity = identity.clone();
-        async move {
+        Box::pin(async move {
             Self::list_adapter_credentials(self, &identity)
                 .await
                 .map_err(|e| CredentialError::StorageError(e.to_string()))
-        }
+        })
     }
 
     fn remove_adapter_credential(
         &self,
         identity: &DID,
         adapter_id: &str,
-    ) -> impl std::future::Future<Output = Result<(), CredentialError>> + Send {
+    ) -> CredentialFuture<'_, Result<(), CredentialError>> {
         let identity = identity.clone();
         let adapter_id = adapter_id.to_owned();
-        async move {
+        Box::pin(async move {
             self.remove_adapter_credentials(&identity, &adapter_id)
                 .await
                 .map_err(|e| CredentialError::StorageError(e.to_string()))
-        }
+        })
     }
 }
 
