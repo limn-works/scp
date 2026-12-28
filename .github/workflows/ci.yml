@@ -1955,12 +1955,14 @@ jobs:
   # differ in one crate. cache-warm.yml's `clippy-packages` job writes the entry they all
   # restore by running every command.
   #
-  # ── Why the workspace sweep runs on three legs ──────────────────────────────
+  # ── Why the workspace sweep runs on four legs ──────────────────────────────
   #
   # `cargo clippy --workspace` took 160 s in merge-queue run 52192252824 on a change to
   # scp-protocol. The bridges start after every other crate, and scp-ffi's tests alone took
   # the last 60 s. The bridges' two legs check their dependencies without those crates'
-  # tests, and the `workspace` leg lints everything else.
+  # tests. The other crates then took 117 s in merge-queue run 52220116626, where the
+  # crates above scp-runtime started 68 s in, so `workspace-runtime` lints those and
+  # `workspace` lints the crates scp-runtime is built from.
   # scripts/check-test-shard-features.py fails unless the legs lint every member once, with
   # the features `--workspace` resolves for it. Job rust-doctest is split the same way.
   #
@@ -1984,7 +1986,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: ["workspace", "workspace-ffi", "workspace-bridges", "examples", "examples-2", "examples-3", "packages-network", "packages-node-network", "packages-platform", "packages-testing", "packages-runtime-core", "packages-blob", "packages-push", "packages-storage", "packages-cloud", "packages-relay-cloud", "packages-node-lib", "packages-node-lib-tests"]
+        leg: ["workspace", "workspace-runtime", "workspace-ffi", "workspace-bridges", "examples", "examples-2", "examples-3", "packages-network", "packages-node-network", "packages-platform", "packages-testing", "packages-runtime-core", "packages-blob", "packages-push", "packages-storage", "packages-cloud", "packages-relay-cloud", "packages-node-lib", "packages-node-lib-tests"]
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -2028,7 +2030,7 @@ jobs:
       # mode under the workspace feature resolution, so it is the group's producer;
       # rust-doc reads the group for its `cargo doc`.
       - uses: ./.github/actions/rust-cache
-        if: matrix.leg == 'workspace' || matrix.leg == 'workspace-ffi' || matrix.leg == 'workspace-bridges'
+        if: matrix.leg == 'workspace' || matrix.leg == 'workspace-runtime' || matrix.leg == 'workspace-ffi' || matrix.leg == 'workspace-bridges'
         with:
           shared-key: workspace-check
           save-if: false
@@ -2053,16 +2055,18 @@ jobs:
           shared-key: clippy-packages
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-      - name: Run clippy over the workspace
+      - name: Run clippy over the crates scp-runtime is built from
         if: matrix.leg == 'workspace'
         run: |
           PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          # Enable testing for scp-ffi-uniffi so that the
-          # in-memory custody code paths are lint-checked. Mobile production
-          # builds (iOS XCFramework, Android .aar) MUST NOT enable this
-          # feature. See GitHub issue #88.
-          cargo clippy -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-testing -p scp-core -p scp-mls -p scp-event-log -p scp-protocol -p scp-runtime -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-node -p scp-transport -p scp-mcp -p scp-media -p scp-client -p scp-relay-mock -p scp-client-wasm -p scp-relay --features scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint --all-targets -- -D warnings
+          cargo clippy -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-mls -p scp-event-log -p scp-protocol -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-transport -p scp-client -p scp-relay-mock -p scp-client-wasm --features scp-dht/production-dht,scp-identity/production-dht,scp-runtime-core/outlet-capability-test-grant,scp-runtime-core/saga-witness-test-mint,scp-runtime-messaging/outlet-capability-test-grant,scp-transport/push-store,scp-transport/redb-blob,scp-transport/sqlite-blob,scp-transport/startup,scp-transport/testing,scp-transport/webpush --all-targets -- -D warnings
+      - name: Run clippy over scp-runtime and the crates that use it
+        if: matrix.leg == 'workspace-runtime'
+        run: |
+          PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          cargo clippy -p scp-testing -p scp-core -p scp-runtime -p scp-node -p scp-mcp -p scp-media -p scp-relay --features scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint --all-targets -- -D warnings
       - name: Run clippy over the PyO3 bridge and the code the bridges share
         if: matrix.leg == 'workspace-ffi'
         run: |
@@ -2310,7 +2314,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: ["bridge-pyo3", "bridge-napi", "bridge-uniffi", "runtime", "runtime-parts", "testing", "platform", "protocol", "protocol-2", "identity", "transport", "network"]
+        leg: ["bridge-pyo3", "bridge-napi", "bridge-uniffi", "runtime", "runtime-parts", "testing", "testing-2", "platform", "protocol", "protocol-2", "identity", "identity-2", "transport", "network"]
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -2400,10 +2404,16 @@ jobs:
         if: matrix.leg == 'runtime-parts'
         run: |
           cargo nextest run --no-tests=fail -p scp-runtime-types -p scp-runtime-core -p scp-runtime-broadcast -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close --features serde_json/raw_value,serde_json/unbounded_depth,tracing/log,scp-dht/production-dht,scp-identity/production-dht,scp-platform/file,scp-platform/sqlite,tokio-util/codec,tokio-util/io,scp-runtime-core/testing,scp-runtime-core/context-store,scp-runtime-core/outlet-capability-test-grant,scp-runtime-core/saga-witness-test-mint,scp-runtime-messaging/outlet-capability-test-grant
-      - name: Run scp-testing's tests
+      # The crate's 1,258 tests ran for 36 s after a 68 s compile, so each leg compiles them
+      # all and runs half.
+      - name: Run the first half of scp-testing's tests
         if: matrix.leg == 'testing'
         run: |
-          cargo nextest run --no-tests=fail -p scp-testing --features openmls_basic_credential/test-utils,serde_json/unbounded_depth,scp-core/outlet-capability-test-grant,tokio/test-util,scp-runtime/outlet-capability-test-grant,scp-runtime/saga-witness-test-mint,scp-platform/filesystem,scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing
+          cargo nextest run --no-tests=fail -p scp-testing --features openmls_basic_credential/test-utils,serde_json/unbounded_depth,scp-core/outlet-capability-test-grant,tokio/test-util,scp-runtime/outlet-capability-test-grant,scp-runtime/saga-witness-test-mint,scp-platform/filesystem,scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing --partition count:1/2
+      - name: Run the second half of scp-testing's tests
+        if: matrix.leg == 'testing-2'
+        run: |
+          cargo nextest run --no-tests=fail -p scp-testing --features openmls_basic_credential/test-utils,serde_json/unbounded_depth,scp-core/outlet-capability-test-grant,tokio/test-util,scp-runtime/outlet-capability-test-grant,scp-runtime/saga-witness-test-mint,scp-platform/filesystem,scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing --partition count:2/2
       - name: Run scp-platform's tests
         if: matrix.leg == 'platform'
         run: |
@@ -2418,10 +2428,16 @@ jobs:
         if: matrix.leg == 'protocol-2'
         run: |
           cargo nextest run --no-tests=fail -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth --partition count:2/2
-      - name: Run the tests of the identity, cryptography and client crates
+      # These crates' 2,319 tests compiled in 44 s and ran for 49 s in merge-queue run
+      # 52220116626, so each leg compiles them all and runs half.
+      - name: Run the first half of the tests of the identity, cryptography and client crates
         if: matrix.leg == 'identity'
         run: |
-          cargo nextest run --no-tests=fail -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-kel -p scp-dht -p scp-identity -p scp-event-log -p scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,scp-sqlite-pools/testing
+          cargo nextest run --no-tests=fail -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-kel -p scp-dht -p scp-identity -p scp-event-log -p scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,scp-sqlite-pools/testing --partition count:1/2
+      - name: Run the second half of the tests of the identity, cryptography and client crates
+        if: matrix.leg == 'identity-2'
+        run: |
+          cargo nextest run --no-tests=fail -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-kel -p scp-dht -p scp-identity -p scp-event-log -p scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,scp-sqlite-pools/testing --partition count:2/2
       - name: Run the tests of the transport and media crates
         if: matrix.leg == 'transport'
         run: |
@@ -3906,7 +3922,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: ["workspace", "workspace-bridges"]
+        leg: ["workspace", "workspace-ffi", "workspace-bridges"]
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -3947,12 +3963,18 @@ jobs:
           PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           cargo test --doc -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-testing -p scp-core -p scp-mls -p scp-event-log -p scp-protocol -p scp-runtime -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-node -p scp-transport -p scp-mcp -p scp-media -p scp-client -p scp-relay-mock -p scp-client-wasm -p scp-relay --features scp-runtime-core/context-store,scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-node/cloud-blobs,scp-relay/cloud-blobs
-      - name: Run the bridges' doc tests
+      - name: Run the PyO3 bridge's and the shared bridge crate's doc tests
+        if: matrix.leg == 'workspace-ffi'
+        run: |
+          PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          cargo test --doc -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,scp-ffi/outlet-capability-test-grant
+      - name: Run the NAPI and UniFFI bridges' doc tests
         if: matrix.leg == 'workspace-bridges'
         run: |
           PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          cargo test --doc -p scp-ffi -p scp-ffi-common -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant
+          cargo test --doc -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant
       - uses: ./.github/actions/crate-snapshot-save
 
   rust-doc:
@@ -4682,6 +4704,7 @@ jobs:
           # installs is read: every module under bindings/python/scp_sdk imports
           # the standard library and `scp_sdk` alone.
           name: pyo3-module-linux
+          compression-level: 1 # level 6 takes 5 s, and a job waits for this
           path: bindings/python/scp_sdk/_scp_core*.so
           retention-days: 30
           if-no-files-found: error
@@ -4798,6 +4821,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: napi-addon-linux
+          compression-level: 1 # level 6 takes 5 s, and a job waits for this
           path: target/ci-bridge/libscp_ffi_napi.so
           retention-days: 30
           if-no-files-found: error
@@ -5196,7 +5220,7 @@ jobs:
           cd bindings/python
           # Parity tests require Bun/Kotlin/Swift runners that are not
           # available in this job — they run in dedicated parity jobs below.
-          PYTHONPATH=. pytest tests/ -v -m "not parity"
+          PYTHONPATH=. pytest tests/ -v -m "not parity" -n auto --dist worksteal
       # The examples call the public SCP methods, which take the SDK's Context and
       # Identity objects. Context._raw_handle and Identity._raw_handle carry the
       # native stub types, so an example that passes one where a method expects
