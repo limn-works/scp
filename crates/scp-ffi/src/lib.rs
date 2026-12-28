@@ -243,6 +243,13 @@ pub fn scp_core_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     media::register_media(m)?;
     p256_host::register_p256_host(m)?;
     mlkem1024p384_host::register_mlkem1024p384_host(m)?;
+    // The composite signing helpers a host custody signs with (PQ-011
+    // criterion 7, `09-security-model.md` §9.5 "Keys from seeds").
+    custody::register_composite_host(m)?;
+    // The testing-only key-event seed helpers (`17-persistence-and-storage.md`
+    // §17.8); never in a release wheel, which builds without `testing`.
+    #[cfg(feature = "testing")]
+    custody::register_testing_key_event(m)?;
     push::register_push(m)?;
     sqlite_page_cache::register_sqlite_page_cache(m)?;
 

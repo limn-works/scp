@@ -8,16 +8,18 @@
 //! from a length with `u32::try_from`, never an `as` cast, and no pointer-width
 //! integer or float reaches the bytes.
 
+use scp_crypto::composite::PUBLIC_KEY_LEN as COMPOSITE_PUBLIC_KEY_LEN;
+use scp_crypto::key_id::SigningAlgorithm;
+use scp_crypto::slh_dsa::{PUBLIC_KEY_LEN as SLH_DSA_PUBLIC_KEY_LEN, SlhDsaPublicKey};
 use scp_did::{
     CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
-    KeyCondition, KeyEntry, KeyRole, UnknownDiscriminator,
+    KeyCondition, KeyRole, UnknownDiscriminator,
 };
 use sha2::{Digest, Sha256};
 
 use crate::constants::{
-    KEL_EVENT_SEPARATOR, KEL_ID_SEPARATOR, KEL_SEAL_SEPARATOR, MAX_AUTHENTICATOR_DATA_BYTES,
-    MAX_CLIENT_DATA_JSON_BYTES, MAX_EVENT_BYTES, MAX_NEXT_SET_SIZE, MAX_ROOT_SET_SIZE,
-    PREROTATION_SEPARATOR, RAW_SIGNATURE_BYTES,
+    HOST_KEY_FINGERPRINT_SEPARATOR, KEL_EVENT_SEPARATOR, KEL_ID_SEPARATOR, KEL_SEAL_SEPARATOR,
+    MAX_EVENT_BYTES, MAX_NEXT_SET_SIZE, MAX_ROOT_SET_SIZE, PREROTATION_SEPARATOR,
 };
 use crate::error::{
     BodyError, BodyField, BodyList, DecodeError, DeriveIdentifierError, DidDiscriminatorField,
@@ -25,25 +27,24 @@ use crate::error::{
     SignerList,
 };
 use crate::event::{
-    Continuation, EventKind, EventPreimage, InstalledRootSet, KeyStateSnapshot, SignatureForm,
-    SignerGroup, SignerGroupRole, StandingRootDeclaration, signer_group_roles,
+    Continuation, EventKind, EventPreimage, InstalledKey, InstalledRootSet, KeyStateSnapshot,
+    SignerGroup, SignerGroupRole, SnapshotEntry, StandingRootDeclaration, signer_group_roles,
 };
 use crate::event_codec::{EventHeader, HeaderGroup, HeaderPrefix, NamedSigner};
+use crate::signature::signature_len;
 
-/// A 33-byte SEC1 compressed point.
-const POINT_BYTES: usize = 33;
-/// A 32-byte digest or identifier.
+/// A 32-byte digest, identifier or `key_id`.
 const DIGEST_BYTES: usize = 32;
-/// One snapshot key entry of every role but `Host`: key 33, role 1,
+/// One snapshot key entry of every role but `Host`: `key_id` 32, role 1,
 /// condition 1, `compromised_from` 8, custody 1, algorithm 1 (§9.7.4.2, the
-/// key-state snapshot's order). A `Host` entry carries its 33-byte
-/// `host_wrap_key` after these, so this is also the smallest entry, which
-/// the key-list count check reads.
-const KEY_ENTRY_BYTES: usize = 45;
+/// key-state snapshot's order). A `Host` entry carries its 32-byte
+/// `host_wrap_key_id` after these, 76 bytes in all, so this is also the
+/// smallest entry, which the key-list count check reads.
+const KEY_ENTRY_BYTES: usize = 44;
 /// One continuation commitment entry: commitment 32, custody 1, algorithm 1
 /// (§9.7.4.2 field 12).
 const COMMITMENT_ENTRY_BYTES: usize = 34;
-/// The four-byte `BE32(0)` absent sentinel of fields 9, 10 and 12.
+/// The four-byte `BE32(0)` absent sentinel of fields 9, 10, 12 and 13.
 const COMPOSITE_SENTINEL: [u8; 4] = [0; 4];
 
 /// The absent byte of field 5.
@@ -76,50 +77,38 @@ const fn count_cap(list: ListField) -> Option<u32> {
         // §9.18.17 `MAX_ROOT_SET_SIZE`, read by "§9.7.4.2 R3's defect list;
         // the installed-root-set field of the key-event preimage".
         ListField::Body(BodyList::InstalledRootSet) => Some(MAX_ROOT_SET_SIZE),
-        // No §9.18.17 row names these lists. The snapshot key list is bounded
-        // by `MAX_EVENT_BYTES` (R3: "an event whose encoded length exceeds
-        // `MAX_EVENT_BYTES`, which is what bounds the snapshot's key list").
-        // The other signer groups' index lists, every form list and the
-        // revealed keys reach R3 as defects.
+        // No §9.18.17 row names these lists. The snapshot key list and the
+        // installed keys are bounded by `MAX_EVENT_BYTES` (R3: "an event
+        // whose encoded length exceeds `MAX_EVENT_BYTES`, which is what
+        // bounds the snapshot's key list"). The other signer groups' index
+        // lists, every algorithm list and the revealed keys reach R3 as
+        // defects.
         ListField::Signer(
             SignerList::Indices(
                 SignerGroupRole::Root
                 | SignerGroupRole::ReplacementRoot
                 | SignerGroupRole::StandingRoot,
             )
-            | SignerList::Forms(_),
+            | SignerList::Algorithms(_),
         )
-        | ListField::Body(BodyList::RevealedKeys | BodyList::SnapshotKeys | BodyList::Seals) => {
-            None
-        }
-    }
-}
-
-/// The ceiling §9.18.17 reserves for one `WebAuthnAssertion` indexed
-/// signature: 4 + `MAX_AUTHENTICATOR_DATA_BYTES` + 4 +
-/// `MAX_CLIENT_DATA_JSON_BYTES` + 64 = 840 bytes.
-const ASSERTION_CEILING: usize = 4
-    + MAX_AUTHENTICATOR_DATA_BYTES as usize
-    + 4
-    + MAX_CLIENT_DATA_JSON_BYTES as usize
-    + RAW_SIGNATURE_BYTES as usize;
-
-/// The ceiling §9.18.17 reserves for one named index whose form is `form`:
-/// 64 bytes for `Raw` and 840 for `WebAuthnAssertion`.
-const fn index_ceiling(form: SignatureForm) -> u64 {
-    match form {
-        SignatureForm::Raw => RAW_SIGNATURE_BYTES as u64,
-        SignatureForm::WebAuthnAssertion => ASSERTION_CEILING as u64,
+        | ListField::Body(
+            BodyList::RevealedKeys
+            | BodyList::SnapshotKeys
+            | BodyList::Seals
+            | BodyList::InstalledKeys,
+        ) => None,
     }
 }
 
 /// An event's encoded length (§9.18.17 `MAX_EVENT_BYTES`; §9.7.4.2 step
 /// 4): the length of its signed preimage, separator included, plus, for
-/// each named signer, the ceiling of its form. No term is a length a relay
-/// controls: the forms and indices are fields 6 and 7.
+/// each named signer, the signature length of its algorithm, 4,732 bytes
+/// for `MlDsa87EcdsaP384Sha512` and 16,224 for `SlhDsaSha2_192s`. No term is
+/// a length a node controls: the algorithms and indices are fields 6 and 7.
 ///
-/// It takes paired groups, so it is defined only where every form list is
-/// as long as its index list, which §9.18.17 requires. It is the one
+/// It takes paired groups, so it is defined only where every algorithm list
+/// is as long as its index list and names only algorithms its group admits,
+/// which §9.18.17 requires. It is the one
 /// computation of that length: the encoder and the header decode both call
 /// it, so the encoder cannot emit an event the decoder rejects for its
 /// length.
@@ -128,13 +117,14 @@ const fn index_ceiling(form: SignatureForm) -> u64 {
 /// fits a `u32` length prefix and names at most one index per byte, so the
 /// sum stays under 2^42 where a 32-bit `usize` would overflow.
 pub fn encoded_event_len(signed_len: usize, groups: &[HeaderGroup]) -> u64 {
-    let ceilings: u64 = groups
+    let signatures: u64 = groups
         .iter()
         .flat_map(HeaderGroup::signers)
-        .map(|signer| index_ceiling(signer.form()))
+        // Each length is at most 16,224, which every `u64` holds.
+        .map(|signer| signature_len(signer.algorithm()) as u64)
         .sum();
     // `usize` is at most 64 bits on every target Rust supports.
-    signed_len as u64 + ceilings
+    signed_len as u64 + signatures
 }
 
 /// Whether an encoded length is within `MAX_EVENT_BYTES` (§9.18.17).
@@ -167,21 +157,6 @@ const fn standing_root_byte(declaration: StandingRootDeclaration) -> u8 {
     match declaration {
         StandingRootDeclaration::CoSigns => 0x01,
         StandingRootDeclaration::Lost => 0x02,
-    }
-}
-
-const fn form_byte(form: SignatureForm) -> u8 {
-    match form {
-        SignatureForm::Raw => 0x01,
-        SignatureForm::WebAuthnAssertion => 0x02,
-    }
-}
-
-const fn form_from_byte(byte: u8) -> Option<SignatureForm> {
-    match byte {
-        0x01 => Some(SignatureForm::Raw),
-        0x02 => Some(SignatureForm::WebAuthnAssertion),
-        _ => None,
     }
 }
 
@@ -226,14 +201,13 @@ impl EncodedPreimage {
     }
 
     /// The signed preimage `"SCP-KEL-EVENT-V1:" ‖ fields`: the bytes every
-    /// signature, digest and identifier derivation reads, and the bytes
-    /// spec 25 prints as each vector's preimage (§9.7.4.2 R13).
+    /// signature, digest and identifier derivation reads (§9.7.4.2 R13).
     #[must_use]
     pub fn signed_preimage(&self) -> Vec<u8> {
         signed_preimage_of(&self.fields)
     }
 
-    /// The twelve field bytes, without the separator: what
+    /// The thirteen field bytes, without the separator: what
     /// [`decode_preimage`] reads (§9.7.4.2 field order).
     #[must_use]
     pub fn fields(&self) -> &[u8] {
@@ -279,8 +253,9 @@ impl EncodedPreimage {
 ///
 /// [`EncodeError`] exactly where [`decode_preimage`] would reject the bytes
 /// or decode them to a different preimage: a list over its §9.18.17 maximum
-/// or too long for its count, a form list whose length differs from its
-/// index list, an encoded event length over `MAX_EVENT_BYTES`, a signer
+/// or too long for its count, an algorithm list whose length differs from
+/// its index list or that names an algorithm its group does not admit, an
+/// encoded event length over `MAX_EVENT_BYTES`, a signer
 /// group count its kind does not name, a field
 /// whose value would encode as that field's absent sentinel, a nonzero
 /// `compromised_from` on an entry that is not `Compromised`.
@@ -329,11 +304,44 @@ pub fn derive_identifier(preimage: &EventPreimage) -> Result<Identifier, DeriveI
 }
 
 /// A next-set member's commitment,
-/// `SHA-256("SCP-PREROTATION-COMMITMENT-V1:" ‖ point)` over the 33-byte SEC1
-/// compressed point with no length prefix (§9.7.4.2 definitions).
+/// `SHA-256("SCP-PREROTATION-COMMITMENT-V1:" ‖ public_key)` over the 48-byte
+/// SLH-DSA-SHA2-192s public key with no length prefix (§9.7.4.2
+/// definitions).
 #[must_use]
-pub fn prerotation_commitment(point: &[u8; 33]) -> [u8; 32] {
-    sha256(&[PREROTATION_SEPARATOR, point])
+pub fn prerotation_commitment(public_key: &SlhDsaPublicKey) -> [u8; 32] {
+    commitment_of(public_key.as_bytes())
+}
+
+/// The commitment construction over any public key's bytes: what R3's rule
+/// "a key the event installs, in any role, whose commitment equals a
+/// commitment fixed on the chain" computes for an installed composite key.
+pub fn commitment_of(public_key: &[u8]) -> [u8; 32] {
+    sha256(&[PREROTATION_SEPARATOR, public_key])
+}
+
+/// A host key's fingerprint, the first 20 bytes of
+/// `SHA-256("SCP-HOST-KEY-FINGERPRINT-V1:" ‖ operator ‖ host_key_id ‖
+/// host_wrap_key_id)` (`05-contexts.md` §5.16.5; §9.18.2).
+///
+/// `operator` is the identity that lists the pair, `host_key_id` the host
+/// key's `key_id` and `host_wrap_key_id` the host wrapping key's
+/// `wrapping_key_id` (§9.5), so a device that confirms a key event computes
+/// the fingerprint from that event's bytes.
+#[must_use]
+pub fn host_key_fingerprint(
+    operator: &[u8; 32],
+    host_key_id: &[u8; 32],
+    host_wrap_key_id: &[u8; 32],
+) -> [u8; 20] {
+    let digest = sha256(&[
+        HOST_KEY_FINGERPRINT_SEPARATOR,
+        operator,
+        host_key_id,
+        host_wrap_key_id,
+    ]);
+    let mut fingerprint = [0; 20];
+    fingerprint.copy_from_slice(&digest[..20]);
+    fingerprint
 }
 
 /// A key-event seal over a sealed event's digest,
@@ -356,7 +364,7 @@ fn put_count(out: &mut Vec<u8>, list: ListField, len: usize) -> Result<(), Encod
     Ok(())
 }
 
-/// Writes fields 1 through 12 and returns the signer groups paired, which
+/// Writes fields 1 through 13 and returns the signer groups paired, which
 /// the encoded length reads.
 fn write_fields(
     preimage: &EventPreimage,
@@ -389,16 +397,18 @@ fn write_fields(
         out.extend_from_slice(&group.indices);
     }
     for (group, role) in preimage.signer_groups.iter().zip(roles) {
-        put_count(out, SignerList::Forms(*role).into(), group.forms.len())?;
-        out.extend(group.forms.iter().map(|form| form_byte(*form)));
+        put_count(
+            out,
+            SignerList::Algorithms(*role).into(),
+            group.algorithms.len(),
+        )?;
+        out.extend(group.algorithms.iter().map(|algorithm| algorithm.to_byte()));
     }
-    // Step 4's order: each count's cap, then each group's pairing.
+    // Step 4's order: each count's cap, then each group's pairing and
+    // admission.
     let mut groups = Vec::new();
     for (group, role) in preimage.signer_groups.iter().zip(roles) {
-        groups.push(
-            HeaderGroup::pair(*role, &group.indices, &group.forms)
-                .map_err(EncodeError::FormListLength)?,
-        );
+        groups.push(HeaderGroup::pair(*role, &group.indices, &group.algorithms)?);
     }
 
     // Field 8.
@@ -408,7 +418,7 @@ fn write_fields(
         preimage.revealed_keys.len(),
     )?;
     for key in &preimage.revealed_keys {
-        out.extend_from_slice(key);
+        out.extend_from_slice(key.as_bytes());
     }
 
     // Field 9: `BE32(0)` alone where absent, with no threshold after it.
@@ -449,6 +459,16 @@ fn write_fields(
             out.extend_from_slice(&commitment.next_threshold.to_be_bytes());
         }
     }
+
+    // Field 13: `BE32(0)` where the event installs no signing key.
+    put_count(
+        out,
+        BodyList::InstalledKeys.into(),
+        preimage.installed_keys.len(),
+    )?;
+    for key in &preimage.installed_keys {
+        out.extend_from_slice(key.as_bytes());
+    }
     Ok(groups)
 }
 
@@ -485,14 +505,14 @@ fn write_snapshot(snapshot: &KeyStateSnapshot, out: &mut Vec<u8>) -> Result<(), 
                 compromised_from: entry.compromised_from,
             });
         }
-        out.extend_from_slice(&entry.key);
+        out.extend_from_slice(&entry.key_id);
         out.push(entry.role.kind().to_byte());
         out.push(entry.condition.to_byte());
         out.extend_from_slice(&entry.compromised_from.to_be_bytes());
         out.push(entry.custody_type.to_byte());
         out.push(entry.key_algorithm.to_byte());
-        if let EntryRole::Host { wrap_key } = &entry.role {
-            out.extend_from_slice(wrap_key);
+        if let EntryRole::Host { wrap_key_id } = &entry.role {
+            out.extend_from_slice(wrap_key_id);
         }
     }
     out.push(snapshot.service_key_role.to_byte());
@@ -504,13 +524,14 @@ fn write_snapshot(snapshot: &KeyStateSnapshot, out: &mut Vec<u8>) -> Result<(), 
 // Decoding
 // ---------------------------------------------------------------------------
 
-/// Decodes the twelve field bytes, without the separator, over an exact
+/// Decodes the thirteen field bytes, without the separator, over an exact
 /// slice (§9.7.4.2), into the preimage and its bytes.
 ///
 /// It runs the parse `decode_event` runs: fields 1 through 7 and step 4's
-/// checks on them (the form-list lengths, then the encoded length, the
-/// signed preimage plus each named index's form ceiling, against
-/// `MAX_EVENT_BYTES`), then fields 8 through 12 from where field 7 ended.
+/// checks on them (the algorithm-list lengths and admission, then the
+/// encoded length, the signed preimage plus each named index's signature
+/// length, against `MAX_EVENT_BYTES`), then fields 8 through 13 from where
+/// field 7 ended.
 /// Every count is checked against the bound `count_cap` gives it and
 /// against the bytes remaining before any element is read, and no allocation
 /// is sized from a wire count (§9.7.4.2, the count-bound rule). The decoder
@@ -521,14 +542,14 @@ fn write_snapshot(snapshot: &KeyStateSnapshot, out: &mut Vec<u8>) -> Result<(), 
 /// otherwise".
 ///
 /// Field 12's absent sentinel `BE32(0)` and its abandonment byte `0x00` are
-/// told apart by where the slice ends, so the slice must hold exactly one
-/// preimage.
+/// told apart by the length field 13 leaves after them, so the slice must
+/// hold exactly one preimage.
 ///
 /// # Errors
 ///
 /// [`DecodeError::SignedPreimage`] where the slice still begins with the
 /// separator, [`DecodeError::Header`] where step 4 fails, and
-/// [`DecodeError::Body`] where fields 8 through 12 do not decode.
+/// [`DecodeError::Body`] where fields 8 through 13 do not decode.
 pub fn decode_preimage(bytes: &[u8]) -> Result<EncodedPreimage, DecodeError> {
     // No field byte string begins with the separator: its first byte, `S`,
     // is no event kind.
@@ -575,7 +596,7 @@ pub fn identifier_of(fields: &[u8]) -> Identifier {
 }
 
 /// The one parse of an event's fields: fields 1 through 7 and step 4's
-/// checks on them (§9.7.4.2), then fields 8 through 12 from where field 7
+/// checks on them (§9.7.4.2), then fields 8 through 13 from where field 7
 /// ended. `signed_len` is the signed preimage's length, separator included,
 /// which the encoded length starts from.
 ///
@@ -597,16 +618,14 @@ pub fn read_event(
 }
 
 /// Field 8, the revealed keys, read after fields 1 through 7 where the
-/// header decodes and field 8 itself decodes, whatever fields 9 through 12
+/// header decodes and field 8 itself decodes, whatever fields 9 through 13
 /// hold. §9.7.4.2's sub-check 7a reads field 8 alone: "this step decodes
 /// field 8, the revealed keys, when it reads the reveal group, and a field 8
 /// that does not decode yields no matching reveal".
-pub fn read_revealed_keys(fields: &[u8], signed_len: usize) -> Option<Vec<[u8; POINT_BYTES]>> {
+pub fn read_revealed_keys(fields: &[u8], signed_len: usize) -> Option<Vec<SlhDsaPublicKey>> {
     let mut reader = Reader { rest: fields };
     read_header(&mut reader, signed_len).ok()?;
-    reader
-        .points(BodyField::RevealedKeys, BodyList::RevealedKeys)
-        .ok()
+    reader.revealed_keys().ok()
 }
 
 /// Fields 1 through 4 as bytes: the reads the header and the inception zero
@@ -661,8 +680,9 @@ pub struct HeaderFailure {
     pub predecessor: Option<[u8; DIGEST_BYTES]>,
 }
 
-/// Step 4: fields 1 through 7 decode, then each form list pairs with its
-/// index list, then the encoded length is within `MAX_EVENT_BYTES`.
+/// Step 4: fields 1 through 7 decode, then each algorithm list pairs with
+/// its index list and names only algorithms its group admits, then the
+/// encoded length is within `MAX_EVENT_BYTES`.
 fn read_header(reader: &mut Reader<'_>, signed_len: usize) -> Result<EventHeader, HeaderFailure> {
     let leading = read_leading(reader).map_err(|field| HeaderFailure {
         error: HeaderError::Truncated { field },
@@ -704,25 +724,30 @@ fn read_header_after_leading(
         let count = reader.count(HeaderField::SignerIndices, SignerList::Indices(*role), 1)?;
         index_lists.push(reader.bytes(count, HeaderField::SignerIndices)?);
     }
-    let mut form_lists = Vec::new();
+    let mut algorithm_lists = Vec::new();
     for role in roles {
-        let count = reader.count(HeaderField::SignatureForms, SignerList::Forms(*role), 1)?;
-        let mut forms = Vec::new();
-        for &value in reader.bytes(count, HeaderField::SignatureForms)? {
-            forms.push(
-                form_from_byte(value).ok_or(HeaderError::UnknownDiscriminator {
-                    field: HeaderDiscriminator::SignatureForm,
+        let count = reader.count(
+            HeaderField::SignatureAlgorithms,
+            SignerList::Algorithms(*role),
+            1,
+        )?;
+        let mut algorithms = Vec::new();
+        for &value in reader.bytes(count, HeaderField::SignatureAlgorithms)? {
+            algorithms.push(SigningAlgorithm::from_byte(value).ok_or(
+                HeaderError::UnknownDiscriminator {
+                    field: HeaderDiscriminator::SignatureAlgorithm,
                     value,
-                })?,
-            );
+                },
+            )?);
         }
-        form_lists.push(forms);
+        algorithm_lists.push(algorithms);
     }
 
-    // Fields 1 through 7 decoded; now the form-list lengths, in group order.
+    // Fields 1 through 7 decoded; now each group's algorithm list, in group
+    // order.
     let mut groups = Vec::new();
-    for ((role, indices), forms) in roles.iter().zip(index_lists).zip(&form_lists) {
-        groups.push(HeaderGroup::pair(*role, indices, forms).map_err(HeaderError::FormListLength)?);
+    for ((role, indices), algorithms) in roles.iter().zip(index_lists).zip(&algorithm_lists) {
+        groups.push(HeaderGroup::pair(*role, indices, algorithms)?);
     }
     EventHeader::new(
         HeaderPrefix {
@@ -737,9 +762,9 @@ fn read_header_after_leading(
     )
 }
 
-/// Fields 8 through 12, from where field 7 ended, into the whole preimage.
+/// Fields 8 through 13, from where field 7 ended, into the whole preimage.
 fn read_body(reader: &mut Reader<'_>, header: &EventHeader) -> Result<EventPreimage, BodyError> {
-    let revealed_keys = reader.points(BodyField::RevealedKeys, BodyList::RevealedKeys)?;
+    let revealed_keys = reader.revealed_keys()?;
     let installed_root_set = read_installed_root_set(reader)?;
     let key_state = read_snapshot(reader)?;
     let seal_count = reader.count(BodyField::Seals, BodyList::Seals, DIGEST_BYTES)?;
@@ -747,7 +772,7 @@ fn read_body(reader: &mut Reader<'_>, header: &EventHeader) -> Result<EventPreim
     for _ in 0..seal_count {
         seals.push(reader.array(BodyField::Seals)?);
     }
-    let continuation = read_continuation(reader)?;
+    let (continuation, installed_keys) = read_continuation_and_keys(reader)?;
 
     Ok(EventPreimage {
         kind: header.kind(),
@@ -760,7 +785,7 @@ fn read_body(reader: &mut Reader<'_>, header: &EventHeader) -> Result<EventPreim
             .iter()
             .map(|group| SignerGroup {
                 indices: group.signers().iter().map(NamedSigner::index).collect(),
-                forms: group.signers().iter().map(NamedSigner::form).collect(),
+                algorithms: group.signers().iter().map(NamedSigner::algorithm).collect(),
             })
             .collect(),
         revealed_keys,
@@ -768,12 +793,13 @@ fn read_body(reader: &mut Reader<'_>, header: &EventHeader) -> Result<EventPreim
         key_state,
         seals,
         continuation,
+        installed_keys,
     })
 }
 
 fn read_installed_root_set(reader: &mut Reader<'_>) -> Result<Option<InstalledRootSet>, BodyError> {
     let field = BodyField::InstalledRootSet;
-    let count = reader.count(field, BodyList::InstalledRootSet, POINT_BYTES)?;
+    let count = reader.count(field, BodyList::InstalledRootSet, DIGEST_BYTES)?;
     if count == 0 {
         // The four-byte sentinel: no members and no threshold.
         return Ok(None);
@@ -810,9 +836,9 @@ fn read_snapshot(reader: &mut Reader<'_>) -> Result<Option<KeyStateSnapshot>, Bo
     }))
 }
 
-fn read_key_entry(reader: &mut Reader<'_>, entry_index: usize) -> Result<KeyEntry, BodyError> {
+fn read_key_entry(reader: &mut Reader<'_>, entry_index: usize) -> Result<SnapshotEntry, BodyError> {
     let field = BodyField::KeyState;
-    let key = reader.array(field)?;
+    let key_id = reader.array(field)?;
     let role = discriminator::<KeyRole>(reader, field, DidDiscriminatorField::Role)?;
     let condition = discriminator::<KeyCondition>(reader, field, DidDiscriminatorField::Condition)?;
     let compromised_from = u64::from_be_bytes(reader.array(field)?);
@@ -827,17 +853,18 @@ fn read_key_entry(reader: &mut Reader<'_>, entry_index: usize) -> Result<KeyEntr
         discriminator::<CustodyType>(reader, field, DidDiscriminatorField::CustodyType)?;
     let key_algorithm =
         discriminator::<KeyAlgorithm>(reader, field, DidDiscriminatorField::KeyAlgorithm)?;
-    // A `Host` entry carries its wrap key after the 45 bytes every entry
-    // carries, and no other role carries one.
+    // A `Host` entry carries its `host_wrap_key_id` after the 44 bytes every
+    // entry carries, and no other role carries one.
     let role = match role {
         KeyRole::RootMember => EntryRole::RootMember,
         KeyRole::Active => EntryRole::Active,
         KeyRole::Host => EntryRole::Host {
-            wrap_key: reader.array(field)?,
+            wrap_key_id: reader.array(field)?,
         },
+        KeyRole::Device => EntryRole::Device,
     };
-    Ok(KeyEntry {
-        key,
+    Ok(SnapshotEntry {
+        key_id,
         role,
         condition,
         compromised_from,
@@ -846,34 +873,69 @@ fn read_key_entry(reader: &mut Reader<'_>, entry_index: usize) -> Result<KeyEntr
     })
 }
 
-fn read_continuation(reader: &mut Reader<'_>) -> Result<Option<Continuation>, BodyError> {
+/// Fields 12 and 13, which end the preimage.
+///
+/// Field 12's absent sentinel `BE32(0)` and its abandonment byte `0x00` both
+/// begin with `0x00`, and field 13 follows either. Field 13 is a count then
+/// 2,689 bytes per key, so after the sentinel the field bytes are exactly
+/// `8 + 2,689·n` long, with `n` the count at bytes 4 to 8, and after the
+/// abandonment byte exactly `5 + 2,689·m`. No length is both, so the
+/// sentinel reading holds where its length and its count agree and the
+/// abandonment reading holds otherwise.
+fn read_continuation_and_keys(
+    reader: &mut Reader<'_>,
+) -> Result<(Option<Continuation>, Vec<InstalledKey>), BodyError> {
     let rest = reader.rest;
-    if let Some((sentinel, trailing)) = rest.split_first_chunk::<4>()
-        && *sentinel == COMPOSITE_SENTINEL
-    {
-        return trailing_free(trailing).map(|()| None);
-    }
-    match rest.split_first() {
-        None => Err(BodyError::Truncated {
-            field: BodyField::Continuation,
-        }),
-        Some((&CONTINUATION_ABANDONS, trailing)) => {
-            // One to three zero bytes are a cut-off sentinel; anything else
-            // after the abandonment byte trails it.
-            if !trailing.is_empty() && trailing.iter().all(|byte| *byte == 0) {
-                return Err(BodyError::Truncated {
-                    field: BodyField::Continuation,
-                });
+    let continuation = match rest.split_first() {
+        None => {
+            return Err(BodyError::Truncated {
+                field: BodyField::Continuation,
+            });
+        }
+        Some((&CONTINUATION_ABANDONS, after)) => {
+            if let Some((sentinel, keys)) = rest.split_first_chunk::<4>()
+                && *sentinel == COMPOSITE_SENTINEL
+                && installed_keys_fit_exactly(keys)
+            {
+                reader.rest = keys;
+                None
+            } else {
+                reader.rest = after;
+                Some(Continuation::Abandons)
             }
-            trailing_free(trailing).map(|()| Some(Continuation::Abandons))
         }
         Some((&CONTINUATION_FIXES_COMMITMENT, after)) => {
             reader.rest = after;
-            let commitment = read_commitment(reader)?;
-            trailing_free(reader.rest).map(|()| Some(Continuation::FixesCommitment(commitment)))
+            Some(Continuation::FixesCommitment(read_commitment(reader)?))
         }
-        Some((&value, _)) => Err(BodyError::UnknownContinuation { value }),
+        Some((&value, _)) => return Err(BodyError::UnknownContinuation { value }),
+    };
+    let installed_keys = read_installed_keys(reader)?;
+    trailing_free(reader.rest)?;
+    Ok((continuation, installed_keys))
+}
+
+/// Whether `bytes` is exactly one field 13: a count `n`, then `n` keys of
+/// 2,689 bytes, and nothing after.
+fn installed_keys_fit_exactly(bytes: &[u8]) -> bool {
+    bytes.split_first_chunk::<4>().is_some_and(|(count, keys)| {
+        usize::try_from(u32::from_be_bytes(*count))
+            .ok()
+            .and_then(|count| count.checked_mul(COMPOSITE_PUBLIC_KEY_LEN))
+            == Some(keys.len())
+    })
+}
+
+/// Field 13, each key as the 2,689 bytes the field carries; R3's content
+/// check validates them.
+fn read_installed_keys(reader: &mut Reader<'_>) -> Result<Vec<InstalledKey>, BodyError> {
+    let field = BodyField::InstalledKeys;
+    let count = reader.count(field, BodyList::InstalledKeys, COMPOSITE_PUBLIC_KEY_LEN)?;
+    let mut keys = Vec::new();
+    for _ in 0..count {
+        keys.push(InstalledKey::from_bytes(&reader.array(field)?));
     }
+    Ok(keys)
 }
 
 fn read_commitment(reader: &mut Reader<'_>) -> Result<FixedCommitment, BodyError> {
@@ -1056,12 +1118,17 @@ impl<'a> Reader<'a> {
         Ok(count)
     }
 
-    fn points(&mut self, field: BodyField, list: BodyList) -> Result<Vec<[u8; 33]>, BodyError> {
-        let count = self.count(field, list, POINT_BYTES)?;
-        let mut points = Vec::new();
+    /// Field 8: a count, then one 48-byte SLH-DSA-SHA2-192s public key per
+    /// entry. Every 48-byte string is such a key (§9.5 "Key validation"), so
+    /// a key fails only where the bytes end inside it.
+    fn revealed_keys(&mut self) -> Result<Vec<SlhDsaPublicKey>, BodyError> {
+        let field = BodyField::RevealedKeys;
+        let count = self.count(field, BodyList::RevealedKeys, SLH_DSA_PUBLIC_KEY_LEN)?;
+        let mut keys = Vec::new();
         for _ in 0..count {
-            points.push(self.array(field)?);
+            let bytes: [u8; SLH_DSA_PUBLIC_KEY_LEN] = self.array(field)?;
+            keys.push(SlhDsaPublicKey::from_bytes(&bytes).map_err(|_| field.truncated())?);
         }
-        Ok(points)
+        Ok(keys)
     }
 }

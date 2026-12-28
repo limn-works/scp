@@ -1,9 +1,9 @@
 //! The participation signing seed, its wrap, and the derive-and-compare check.
 //!
 //! `07-trust-validation-and-capabilities.md` §7.3.2.1, "Seed custody and admin
-//! rotation", defines both. The seed is sealed under HPKE base mode, DHKEM(P-256, HKDF-SHA256),
-//! HKDF-SHA256, AES-128-GCM, to the holding admin's `scp_wrapping_key`
-//! (`0xFF01`) MLS leaf key, with
+//! rotation", defines both. The seed is sealed under HPKE base mode,
+//! MLKEM1024-P384, HKDF-SHA384, AES-256-GCM (`09-security-model.md` §9.5), to
+//! the holding admin's `scp_wrapping_key` (`0xFF01`) MLS leaf key, with
 //! `info = "scp-participation-seed-wrap:" || context_id` (UTF-8, no length
 //! prefix) and an empty AAD (§9.18.3 of the security-model spec registers the
 //! prefix; spec 25 §25.32 Vector 67 pins the bytes).
@@ -11,9 +11,16 @@
 //! HPKE base mode authenticates no sender: anyone who holds the recipient's
 //! public `0xFF01` key can seal a seed of their own choosing to it. So
 //! [`open_participation_seed`] returns no seed until it has derived the
-//! participation signing key from it ([`P256SecretKey::from_participation_seed`])
-//! and found that key's public half equal to the `signer_public_key` the
-//! context publishes.
+//! participation signing key from it ([`participation_signer_key`]) and found
+//! that key's public half equal to the `signer_public_key` the context
+//! publishes.
+//!
+//! The participation signing key is the composite key (`09-security-model.md`
+//! §9.5) that §9.5 "Keys from seeds" derives from the 32-byte `signer_seed`,
+//! and §7.3.2.1 derives `signer_seed` from the seed and the `context_id`:
+//! `prk = HKDF-Extract(SHA-256("SCP-PARTICIPATION-SIGNER-V1"), seed)`, then
+//! `signer_seed = HKDF-Expand(prk, "scp-participation-signer:" ‖ context_id,
+//! 32)`, HKDF over SHA-256 ([`participation_signer_seed`]).
 //!
 //! What the types enforce:
 //!
@@ -31,8 +38,8 @@
 //! - Outside the crate the seed bytes are reachable only through the derivation
 //!   the producer signs with: [`ParticipationSeed::signer`].
 //!
-//! What the types do not enforce: [`P256SecretKey::from_participation_seed`]
-//! (scp-crypto) and `custody::open_with_external_dh` (this crate's HPKE module)
+//! What the types do not enforce: [`participation_signer_key`] and
+//! `custody::open_with_shared_secret` (this crate's HPKE module)
 //! stay public, so a caller that opens a wrap with the raw HPKE call holds
 //! plaintext bytes and can derive a signer from them. Neither path yields a
 //! [`ParticipationSeed`], so neither can seal a wrap through this module.
@@ -54,22 +61,20 @@
 //! The seal takes no `context_id` to wrap under:
 //!
 //! ```compile_fail,E0061
-//! use scp_crypto::p256::P256SecretKey;
-//! use scp_protocol::crypto::hpke::p256::P256Point;
+//! use scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey;
 //! use scp_protocol::trust::participation_seed::{ParticipationSeed, seal_participation_seed};
 //! let seed = ParticipationSeed::generate("context-alpha").unwrap();
-//! let recipient = P256Point::from(&P256SecretKey::random(&mut rand::rngs::OsRng).public_key());
+//! let recipient = MlKem1024P384PrivateKey::generate().unwrap().public_key();
 //! let _ = seal_participation_seed(&seed, &recipient, "context-beta");
 //! ```
 //!
 //! The positive control, which compiles and runs:
 //!
 //! ```
-//! use scp_crypto::p256::P256SecretKey;
-//! use scp_protocol::crypto::hpke::p256::P256Point;
+//! use scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey;
 //! use scp_protocol::trust::participation_seed::{ParticipationSeed, seal_participation_seed};
 //! let seed = ParticipationSeed::generate("context-alpha")?;
-//! let recipient = P256Point::from(&P256SecretKey::random(&mut rand::rngs::OsRng).public_key());
+//! let recipient = MlKem1024P384PrivateKey::generate()?.public_key();
 //! let wrapped = seal_participation_seed(&seed, &recipient)?;
 //! assert_eq!(wrapped.recipient_wrapping_key, recipient);
 //! assert_eq!(seed.context_id(), "context-alpha");
@@ -77,16 +82,22 @@
 //! ```
 //!
 //! The opener's wrapping private key never reaches this module:
-//! [`open_participation_seed`] takes the DHKEM `DH(skR, enc)` output, which a
-//! caller obtains from `KeyCustody::dh_agree` on its custody-held wrapping key.
+//! [`open_participation_seed`] takes the KEM shared secret, which a caller
+//! obtains from `KeyCustody::decapsulate` on its custody-held wrapping key
+//! (ADR-073 decision 7).
 
+use hkdf::Hkdf;
 use rand::RngCore;
-use scp_crypto::p256::{P256PublicKey, P256SecretKey};
+use scp_crypto::composite::{CompositePublicKey, CompositeSigningKey};
+use scp_crypto::seed::CompositeSeed;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use scp_crypto::mlkem1024p384::{KemSharedSecret, MlKem1024P384Enc, MlKem1024P384PublicKey};
+
 use crate::crypto::hpke::HpkeError;
-use crate::crypto::hpke::p256::{self as hpke_p256, P256Point, ValidatedEnc, custody};
+use crate::crypto::hpke::mlkem1024p384::{self as hpke_kem, custody, serde_enc, serde_public_key};
 
 /// The HPKE `info` prefix of the participation seed wrap (§7.3.2.1, §9.18.3).
 /// The full `info` is this prefix followed by the `context_id`'s UTF-8 bytes,
@@ -101,17 +112,71 @@ const SEED_WRAP_AAD: &[u8] = b"";
 /// Length of a `participation_signing_seed` (§7.3.2.1: `CSPRNG(32)`).
 pub const PARTICIPATION_SEED_LEN: usize = 32;
 
+/// The label whose SHA-256 is the `signer_seed` derivation's HKDF salt
+/// (§7.3.2.1: `salt = SHA-256("SCP-PARTICIPATION-SIGNER-V1")`).
+pub const PARTICIPATION_SIGNER_SALT_LABEL: &[u8] = b"SCP-PARTICIPATION-SIGNER-V1";
+
+/// The `signer_seed` derivation's HKDF `info` prefix, followed by the
+/// `context_id`'s UTF-8 bytes (§7.3.2.1).
+pub const PARTICIPATION_SIGNER_INFO_PREFIX: &[u8] = b"scp-participation-signer:";
+
+/// The 32-byte `signer_seed` of §7.3.2.1 for `seed` and `context_id`.
+///
+/// It is `HKDF-Expand(HKDF-Extract(SHA-256(PARTICIPATION_SIGNER_SALT_LABEL),
+/// seed), PARTICIPATION_SIGNER_INFO_PREFIX ‖ context_id, 32)` over SHA-256.
+///
+/// # Errors
+///
+/// [`ParticipationSeedError::SignerDerivation`] if HKDF refuses the output
+/// length, which 32 ≤ 255 · `HashLen` rules out.
+pub fn participation_signer_seed(
+    seed: &[u8; PARTICIPATION_SEED_LEN],
+    context_id: &str,
+) -> Result<Zeroizing<[u8; 32]>, ParticipationSeedError> {
+    let salt = Sha256::digest(PARTICIPATION_SIGNER_SALT_LABEL);
+    let hkdf = Hkdf::<Sha256>::new(Some(salt.as_slice()), seed);
+    let mut signer_seed = Zeroizing::new([0u8; 32]);
+    hkdf.expand_multi_info(
+        &[PARTICIPATION_SIGNER_INFO_PREFIX, context_id.as_bytes()],
+        signer_seed.as_mut(),
+    )
+    .map_err(|_| ParticipationSeedError::SignerDerivation)?;
+    Ok(signer_seed)
+}
+
+/// The context's participation signing key: the composite key §9.5 "Keys
+/// from seeds" derives from [`participation_signer_seed`] (§7.3.2.1:
+/// `signer_keypair = composite_keypair_from_seed(signer_seed)`).
+///
+/// # Errors
+///
+/// [`ParticipationSeedError::SignerDerivation`] when `signer_seed` is 32
+/// zero bytes, which §9.5 refuses, or the composite key cannot be built.
+pub fn participation_signer_key(
+    seed: &[u8; PARTICIPATION_SEED_LEN],
+    context_id: &str,
+) -> Result<CompositeSigningKey, ParticipationSeedError> {
+    CompositeSeed::from_bytes(&participation_signer_seed(seed, context_id)?)
+        .map_err(|_| ParticipationSeedError::SignerDerivation)?
+        .signing_key()
+        .map_err(|_| ParticipationSeedError::SignerDerivation)
+}
+
 /// A `participation_signing_seed` sealed to one holder's `scp_wrapping_key`
 /// (`0xFF01`) leaf key (§7.3.2.1).
 ///
-/// `Debug` prints the two public points and the ciphertext's length, never the
+/// `Debug` prints the two public values and the ciphertext's length, never the
 /// ciphertext.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WrappedParticipationSeed {
-    /// The `scp_wrapping_key` the seed is sealed to: HPKE's `pkR`.
-    pub recipient_wrapping_key: P256Point,
-    /// The HPKE encapsulated key.
-    pub enc: P256Point,
+    /// The `scp_wrapping_key` the seed is sealed to: HPKE's `pkR`, 1,665
+    /// bytes (§9.5), refused on decode at any other length.
+    #[serde(with = "serde_public_key")]
+    pub recipient_wrapping_key: MlKem1024P384PublicKey,
+    /// The HPKE encapsulated key, 1,665 bytes (§9.5), refused on decode at
+    /// any other length or with an invalid P-384 part.
+    #[serde(with = "serde_enc")]
+    pub enc: MlKem1024P384Enc,
     /// The AEAD ciphertext and tag: 48 bytes for a 32-byte seed.
     #[serde(with = "serde_bytes")]
     pub ciphertext: Vec<u8>,
@@ -140,7 +205,7 @@ impl core::fmt::Debug for WrappedParticipationSeed {
 pub struct ParticipationSeed {
     seed: Zeroizing<[u8; PARTICIPATION_SEED_LEN]>,
     context_id: String,
-    signer: P256SecretKey,
+    signer: CompositeSigningKey,
 }
 
 impl ParticipationSeed {
@@ -166,19 +231,27 @@ impl ParticipationSeed {
         let mut seed = Zeroizing::new([0u8; PARTICIPATION_SEED_LEN]);
         rng.try_fill_bytes(seed.as_mut())
             .map_err(ParticipationSeedError::Randomness)?;
-        Ok(Self::from_checked(seed, context_id))
+        Self::from_checked(seed, context_id)
     }
 
     /// Binds `seed` to a non-empty `context_id` the caller has already checked,
     /// deriving the signer under it. Private: every caller is a constructor
     /// above or [`open_participation_seed`] after its compare.
-    fn from_checked(seed: Zeroizing<[u8; PARTICIPATION_SEED_LEN]>, context_id: &str) -> Self {
-        let signer = P256SecretKey::from_participation_seed(&seed, context_id);
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// [`ParticipationSeedError::SignerDerivation`] from
+    /// [`participation_signer_key`].
+    fn from_checked(
+        seed: Zeroizing<[u8; PARTICIPATION_SEED_LEN]>,
+        context_id: &str,
+    ) -> Result<Self, ParticipationSeedError> {
+        let signer = participation_signer_key(&seed, context_id)?;
+        Ok(Self {
             seed,
             context_id: context_id.to_owned(),
             signer,
-        }
+        })
     }
 
     /// The `context_id` this seed was generated for or checked under; a seal
@@ -192,7 +265,7 @@ impl ParticipationSeed {
     /// [`context_id`](Self::context_id). Its public half is the context's
     /// `signer_public_key`.
     #[must_use]
-    pub const fn signer(&self) -> &P256SecretKey {
+    pub const fn signer(&self) -> &CompositeSigningKey {
         &self.signer
     }
 }
@@ -225,7 +298,7 @@ pub enum ParticipationSeedError {
     /// names, so the wrap is not addressed to it.
     #[error("participation seed wrap is addressed to another recipient_wrapping_key")]
     WrongRecipient,
-    /// The HPKE open failed: a wrong `DH` output, a wrap made for another
+    /// The HPKE open failed: a wrong KEM shared secret, a wrap made for another
     /// `context_id`, or a tampered `enc`, ciphertext or recipient field.
     #[error("participation seed wrap did not open")]
     Open(#[source] HpkeError),
@@ -238,6 +311,10 @@ pub enum ParticipationSeedError {
         "opened participation seed derives a signer key other than the context's signer_public_key"
     )]
     SignerKeyMismatch,
+    /// The seed derives no composite signing key: its `signer_seed` is 32 zero
+    /// bytes, which §9.5 refuses, or the key could not be built.
+    #[error("participation seed derives no composite signing key")]
+    SignerDerivation,
 }
 
 /// Seals `seed` to `recipient` (a holder's `scp_wrapping_key` leaf key) under
@@ -249,24 +326,29 @@ pub enum ParticipationSeedError {
 /// [`ParticipationSeedError::Seal`] if HPKE fails.
 pub fn seal_participation_seed(
     seed: &ParticipationSeed,
-    recipient: &P256Point,
+    recipient: &MlKem1024P384PublicKey,
 ) -> Result<WrappedParticipationSeed, ParticipationSeedError> {
-    seal_with(seed, recipient, hpke_p256::seal)
+    seal_with(seed, recipient, hpke_kem::seal)
 }
 
 /// The body of [`seal_participation_seed`] over an injected HPKE seal, so the
 /// Vector 67 test runs this same `info` and AAD construction under its fixed
-/// ephemeral key.
+/// encapsulation randomness.
 fn seal_with(
     seed: &ParticipationSeed,
-    recipient: &P256Point,
-    seal: impl FnOnce(&P256Point, &[u8], &[u8], &[u8]) -> Result<(P256Point, Vec<u8>), HpkeError>,
+    recipient: &MlKem1024P384PublicKey,
+    seal: impl FnOnce(
+        &MlKem1024P384PublicKey,
+        &[u8],
+        &[u8],
+        &[u8],
+    ) -> Result<(MlKem1024P384Enc, Vec<u8>), HpkeError>,
 ) -> Result<WrappedParticipationSeed, ParticipationSeedError> {
     let info = seed_wrap_info(&seed.context_id)?;
     let (enc, ciphertext) = seal(recipient, &info, SEED_WRAP_AAD, seed.seed.as_ref())
         .map_err(ParticipationSeedError::Seal)?;
     Ok(WrappedParticipationSeed {
-        recipient_wrapping_key: *recipient,
+        recipient_wrapping_key: recipient.clone(),
         enc,
         ciphertext,
     })
@@ -275,10 +357,10 @@ fn seal_with(
 /// Opens `wrapped` for `context_id` and runs the §7.3.2.1 derive-and-compare check.
 ///
 /// `expected_signer_public_key` is the `signer_public_key` the context
-/// currently publishes, taken from the opener's own state. `dh` is
-/// `KeyCustody::dh_agree(h, wrapped.enc.as_bytes())` for the custody handle `h`
-/// of the opener's wrapping key, and `recipient` is that key's public half. The
-/// wrapping private key never leaves custody. The returned seed is bound to
+/// currently publishes, taken from the opener's own state. `shared` is
+/// `KeyCustody::decapsulate(h, wrapped.enc.as_bytes())` for the custody handle
+/// `h` of the opener's wrapping key, and `recipient` is that key's public half.
+/// The wrapping private key never leaves custody. The returned seed is bound to
 /// `context_id`.
 ///
 /// # Errors
@@ -286,39 +368,33 @@ fn seal_with(
 /// - [`ParticipationSeedError::EmptyContextId`] for an empty `context_id`.
 /// - [`ParticipationSeedError::WrongRecipient`] when `recipient` is not
 ///   `wrapped.recipient_wrapping_key`; checked before any HPKE work.
-/// - [`ParticipationSeedError::Open`] when HPKE fails: another `DH` output,
+/// - [`ParticipationSeedError::Open`] when HPKE fails: another shared secret,
 ///   another `context_id`, or a tampered wrap.
 /// - [`ParticipationSeedError::InvalidSeedLength`] when the plaintext is not
 ///   32 bytes.
 /// - [`ParticipationSeedError::SignerKeyMismatch`] when the seed derives a key
 ///   other than `expected_signer_public_key`.
 pub fn open_participation_seed(
-    dh: &[u8; 32],
-    recipient: &P256Point,
+    shared: &KemSharedSecret,
+    recipient: &MlKem1024P384PublicKey,
     wrapped: &WrappedParticipationSeed,
     context_id: &str,
-    expected_signer_public_key: &P256PublicKey,
+    expected_signer_public_key: &CompositePublicKey,
 ) -> Result<ParticipationSeed, ParticipationSeedError> {
     let info = seed_wrap_info(context_id)?;
-    // Both points are public, so the comparison needs no constant time.
+    // Both keys are public, so the comparison needs no constant time.
     if *recipient != wrapped.recipient_wrapping_key {
         return Err(ParticipationSeedError::WrongRecipient);
     }
-    let plaintext = custody::open_with_external_dh(
-        dh,
-        recipient.as_bytes(),
-        &ValidatedEnc::from(wrapped.enc),
-        &info,
-        SEED_WRAP_AAD,
-        &wrapped.ciphertext,
-    )
-    .map_err(ParticipationSeedError::Open)?;
+    let plaintext =
+        custody::open_with_shared_secret(shared, &info, SEED_WRAP_AAD, &wrapped.ciphertext)
+            .map_err(ParticipationSeedError::Open)?;
     if plaintext.len() != PARTICIPATION_SEED_LEN {
         return Err(ParticipationSeedError::InvalidSeedLength(plaintext.len()));
     }
     let mut seed = Zeroizing::new([0u8; PARTICIPATION_SEED_LEN]);
     seed.copy_from_slice(&plaintext);
-    let opened = ParticipationSeed::from_checked(seed, context_id);
+    let opened = ParticipationSeed::from_checked(seed, context_id)?;
     if opened.signer.public_key() != *expected_signer_public_key {
         return Err(ParticipationSeedError::SignerKeyMismatch);
     }
@@ -344,7 +420,7 @@ fn seed_wrap_info(context_id: &str) -> Result<Vec<u8>, ParticipationSeedError> {
 mod tests {
     use std::error::Error as _;
 
-    use scp_crypto::p256::ecdh_p256;
+    use scp_crypto::mlkem1024p384::{MlKem1024P384PrivateKey, decapsulate};
 
     use super::*;
 
@@ -354,21 +430,24 @@ mod tests {
     const OTHER_CONTEXT: &str = "context-beta";
     /// §25.32: the seed `00` through `1f`.
     const VECTOR_SEED: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
-    /// §25.32 Vector 66 `signer_public_key`, compressed.
-    const VECTOR_SIGNER_PK: &str =
-        "02ae8181b600262629a7d73b40f05cb6785e5ae6e34f816db22d260ec50d1ea887";
-    /// §25.2 reference private scalar: Vector 67's recipient.
-    const REFERENCE_SCALAR: &str =
-        "6f0712104c3f61ba04526a822836d3f4a13be12e09a8c3c7586b2da0c795998b";
-    /// §25.2 secondary private scalar: Vector 67's fixed ephemeral.
-    const SECONDARY_SCALAR: &str =
-        "0fed5549df222a5cf0b537e423fbd60875c6fb2b334b381a0c0a6c89eae9ac6a";
-    /// §25.32 Vector 67 `enc`.
-    const VECTOR_ENC: &str = "0423702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412b20a\
-                              ead0992a08064d996d9268dc511c7430f3a4e614871d4a888b52a8dbecb56d6da6";
-    /// §25.32 Vector 67 ciphertext.
-    const VECTOR_CT: &str = "56c81f506f32f056c2a8e7242e8afc476e846ba65b54e1b496bc2345837d4bd1\
-                             3807770941f5a06f0a4d1916612b4b02";
+    /// The §7.3.2.1 `signer_seed` of [`VECTOR_SEED`] under [`CONTEXT`]:
+    /// HKDF-SHA256 with salt `SHA-256("SCP-PARTICIPATION-SIGNER-V1")` and
+    /// info `"scp-participation-signer:context-alpha"`, computed outside this
+    /// crate from RFC 5869's definition.
+    const VECTOR_SIGNER_SEED: &str =
+        "94b394743b1d0d7f09077136f9f6480fbc6a48595db3784e02090535632139f6";
+    /// The Vector 67 recipient's 32-byte KEM seed (§9.5 "A private key is a
+    /// 32-byte seed"): the §25.2 reference private scalar's bytes.
+    const RECIPIENT_SEED: &str = "6f0712104c3f61ba04526a822836d3f4a13be12e09a8c3c7586b2da0c795998b";
+    /// The Vector 67 encapsulation randomness: the 80 bytes `00` through
+    /// `4f`, standing in for a real sender's fresh draw.
+    fn vector_randomness() -> Zeroizing<[u8; 80]> {
+        let mut bytes = [0u8; 80];
+        for (index, byte) in (0u8..).zip(bytes.iter_mut()) {
+            *byte = index;
+        }
+        Zeroizing::new(bytes)
+    }
 
     fn arr<const N: usize>(s: &str) -> Result<[u8; N], Box<dyn std::error::Error>> {
         hex::decode(s)?
@@ -376,45 +455,43 @@ mod tests {
             .map_err(|v: Vec<u8>| format!("expected {N} bytes, got {}", v.len()).into())
     }
 
-    fn key(scalar: &str) -> Result<P256SecretKey, Box<dyn std::error::Error>> {
-        Ok(P256SecretKey::from_scalar_bytes(&arr(scalar)?)?)
-    }
-
     /// A seed of fixed bytes for `context_id`, through the module's private
     /// constructor, which no caller outside this module reaches.
-    fn fixed_seed(bytes: [u8; 32], context_id: &str) -> ParticipationSeed {
+    fn fixed_seed(
+        bytes: [u8; 32],
+        context_id: &str,
+    ) -> Result<ParticipationSeed, ParticipationSeedError> {
         ParticipationSeed::from_checked(Zeroizing::new(bytes), context_id)
     }
 
     /// A holder whose wrapping private key stands in for custody: `agree` is
-    /// what `KeyCustody::dh_agree` returns for the wrap's `enc`.
+    /// what the software custody's `KeyCustody::decapsulate` returns for the
+    /// wrap's `enc`.
     struct Holder {
-        sk: P256SecretKey,
+        sk: MlKem1024P384PrivateKey,
     }
 
     impl Holder {
         fn new(byte: u8) -> Self {
             Self {
-                sk: P256SecretKey::from_seed(
-                    scp_crypto::p256::SeedLabel::TestVectorKey,
-                    &[byte; 32],
-                ),
+                sk: MlKem1024P384PrivateKey::from_seed(&Zeroizing::new([byte | 0x80; 32]))
+                    .unwrap_or_else(|_| unreachable!("a nonzero seed names a key")),
             }
         }
 
-        fn point(&self) -> P256Point {
-            P256Point::from(&self.sk.public_key())
+        fn point(&self) -> MlKem1024P384PublicKey {
+            self.sk.public_key()
         }
 
-        fn agree(&self, wrapped: &WrappedParticipationSeed) -> Zeroizing<[u8; 32]> {
-            ecdh_p256(&self.sk, ValidatedEnc::from(wrapped.enc).point())
+        fn agree(&self, wrapped: &WrappedParticipationSeed) -> KemSharedSecret {
+            decapsulate(&self.sk, &wrapped.enc)
         }
 
         fn open(
             &self,
             wrapped: &WrappedParticipationSeed,
             context_id: &str,
-            expected: &P256PublicKey,
+            expected: &CompositePublicKey,
         ) -> Result<ParticipationSeed, ParticipationSeedError> {
             open_participation_seed(
                 &self.agree(wrapped),
@@ -426,8 +503,45 @@ mod tests {
         }
     }
 
-    fn signer_pk(seed: &[u8; 32], context_id: &str) -> P256PublicKey {
-        P256SecretKey::from_participation_seed(seed, context_id).public_key()
+    fn signer_pk(
+        seed: &[u8; 32],
+        context_id: &str,
+    ) -> Result<CompositePublicKey, ParticipationSeedError> {
+        Ok(participation_signer_key(seed, context_id)?.public_key())
+    }
+
+    /// PQ-014 criterion 4: the participation signer is the composite key §9.5
+    /// derives from the §7.3.2.1 `signer_seed`, which this vector fixes; one
+    /// seed under two contexts derives two keys.
+    #[test]
+    fn participation_signer_derives_from_the_signer_seed() -> TestResult {
+        let bytes: [u8; 32] = arr(VECTOR_SEED)?;
+        let signer_seed = participation_signer_seed(&bytes, CONTEXT)?;
+        assert_eq!(hex::encode(*signer_seed), VECTOR_SIGNER_SEED);
+        let from_seed = CompositeSeed::from_bytes(&signer_seed)?.signing_key()?;
+        assert_eq!(
+            participation_signer_key(&bytes, CONTEXT)?.public_key(),
+            from_seed.public_key()
+        );
+        let public = from_seed.public_key();
+        assert_eq!(public.as_bytes().len(), 2689);
+        assert_eq!(
+            hex::encode(Sha256::digest(public.as_bytes())),
+            "e7d1d51641f7b01833d6f68f1178c463d27a8d96e1774b7c952ccf561b76bb8d"
+        );
+        assert_eq!(
+            hex::encode(&public.as_bytes()[2592..]),
+            "045dba1ad06ae4b3c6fee317d2b57cd93fe471bdeec9613b7fbae0dd04a0597104186948f3d169c7101d2aa84eaaa30dbf2c106f149ad6ca4297e17806a613b731b31cc34c841dfd72fe24373928b771ad430f11a14402ebf13201894edc163f71"
+        );
+        assert_eq!(
+            hex::encode(public.key_id().as_bytes()),
+            "53ad439b8c179aebaeb9455e8d3d74730624750d84429e72e07b810850df6cfe"
+        );
+        assert_ne!(
+            signer_pk(&bytes, CONTEXT)?,
+            signer_pk(&bytes, OTHER_CONTEXT)?
+        );
+        Ok(())
     }
 
     /// A random source whose every draw fails, as `OsRng` does when the
@@ -449,18 +563,21 @@ mod tests {
         }
     }
 
+    /// PQ-007 criterion 1, the participation seed: a seed sealed to a
+    /// generated MLKEM1024-P384 key opens through custody decapsulation.
     #[test]
-    fn seed_wrap_round_trips() -> TestResult {
+    fn participation_seed_hpke_round_trips_mlkem1024p384() -> TestResult {
         let holder = Holder::new(1);
         let bytes = [0x5au8; 32];
-        let seed = fixed_seed(bytes, CONTEXT);
+        let seed = fixed_seed(bytes, CONTEXT)?;
         let wrapped = seal_participation_seed(&seed, &holder.point())?;
         assert_eq!(wrapped.recipient_wrapping_key, holder.point());
+        assert_eq!(wrapped.enc.as_bytes().len(), 1665);
         assert_eq!(wrapped.ciphertext.len(), 48);
-        let opened = holder.open(&wrapped, CONTEXT, &signer_pk(&bytes, CONTEXT))?;
+        let opened = holder.open(&wrapped, CONTEXT, &signer_pk(&bytes, CONTEXT)?)?;
         assert_eq!(*opened.seed, bytes);
         assert_eq!(opened.context_id(), CONTEXT);
-        assert_eq!(opened.signer().public_key(), signer_pk(&bytes, CONTEXT));
+        assert_eq!(opened.signer().public_key(), signer_pk(&bytes, CONTEXT)?);
         Ok(())
     }
 
@@ -472,7 +589,10 @@ mod tests {
         let second = ParticipationSeed::generate(CONTEXT)?;
         assert_ne!(*first.seed, *second.seed);
         assert_eq!(first.context_id(), CONTEXT);
-        assert_eq!(first.signer().public_key(), signer_pk(&first.seed, CONTEXT));
+        assert_eq!(
+            first.signer().public_key(),
+            signer_pk(&first.seed, CONTEXT)?
+        );
         assert!(matches!(
             ParticipationSeed::generate(""),
             Err(ParticipationSeedError::EmptyContextId)
@@ -504,8 +624,8 @@ mod tests {
         let outgoing = Holder::new(1);
         let incoming = Holder::new(2);
         let bytes = [0x5au8; 32];
-        let published = signer_pk(&bytes, CONTEXT);
-        let wrapped = seal_participation_seed(&fixed_seed(bytes, CONTEXT), &outgoing.point())?;
+        let published = signer_pk(&bytes, CONTEXT)?;
+        let wrapped = seal_participation_seed(&fixed_seed(bytes, CONTEXT)?, &outgoing.point())?;
         let opened = outgoing.open(&wrapped, CONTEXT, &published)?;
 
         let rewrapped = seal_participation_seed(&opened, &incoming.point())?;
@@ -514,7 +634,11 @@ mod tests {
         assert_eq!(reopened.context_id(), CONTEXT);
         assert_eq!(reopened.signer().public_key(), published);
 
-        let elsewhere = incoming.open(&rewrapped, OTHER_CONTEXT, &signer_pk(&bytes, OTHER_CONTEXT));
+        let elsewhere = incoming.open(
+            &rewrapped,
+            OTHER_CONTEXT,
+            &signer_pk(&bytes, OTHER_CONTEXT)?,
+        );
         assert!(
             matches!(
                 elsewhere,
@@ -533,8 +657,8 @@ mod tests {
     fn seed_wrap_rejects_other_context() -> TestResult {
         let holder = Holder::new(1);
         let bytes = [0x5au8; 32];
-        let wrapped = seal_participation_seed(&fixed_seed(bytes, CONTEXT), &holder.point())?;
-        let result = holder.open(&wrapped, OTHER_CONTEXT, &signer_pk(&bytes, OTHER_CONTEXT));
+        let wrapped = seal_participation_seed(&fixed_seed(bytes, CONTEXT)?, &holder.point())?;
+        let result = holder.open(&wrapped, OTHER_CONTEXT, &signer_pk(&bytes, OTHER_CONTEXT)?);
         assert!(
             matches!(
                 result,
@@ -552,8 +676,8 @@ mod tests {
         let holder = Holder::new(1);
         let other = Holder::new(2);
         let bytes = [0x5au8; 32];
-        let wrapped = seal_participation_seed(&fixed_seed(bytes, CONTEXT), &holder.point())?;
-        let result = other.open(&wrapped, CONTEXT, &signer_pk(&bytes, CONTEXT));
+        let wrapped = seal_participation_seed(&fixed_seed(bytes, CONTEXT)?, &holder.point())?;
+        let result = other.open(&wrapped, CONTEXT, &signer_pk(&bytes, CONTEXT)?);
         assert!(
             matches!(result, Err(ParticipationSeedError::WrongRecipient)),
             "{result:?}"
@@ -563,15 +687,16 @@ mod tests {
 
     /// A wrap whose `recipient_wrapping_key` field was rewritten to name
     /// another holder passes the field compare and still fails HPKE, because
-    /// `kem_context` binds the `pkR` the seal used.
+    /// the ML-KEM ciphertext and the P-384 share were made for the `pkR` the
+    /// seal used, so the other key decapsulates another secret.
     #[test]
     fn seed_wrap_rejects_rewritten_recipient_field() -> TestResult {
         let holder = Holder::new(1);
         let other = Holder::new(2);
         let bytes = [0x5au8; 32];
-        let mut wrapped = seal_participation_seed(&fixed_seed(bytes, CONTEXT), &holder.point())?;
+        let mut wrapped = seal_participation_seed(&fixed_seed(bytes, CONTEXT)?, &holder.point())?;
         wrapped.recipient_wrapping_key = other.point();
-        let result = other.open(&wrapped, CONTEXT, &signer_pk(&bytes, CONTEXT));
+        let result = other.open(&wrapped, CONTEXT, &signer_pk(&bytes, CONTEXT)?);
         assert!(
             matches!(
                 result,
@@ -586,8 +711,8 @@ mod tests {
     fn seed_wrap_rejects_tampered_ct() -> TestResult {
         let holder = Holder::new(1);
         let bytes = [0x5au8; 32];
-        let expected = signer_pk(&bytes, CONTEXT);
-        let wrapped = seal_participation_seed(&fixed_seed(bytes, CONTEXT), &holder.point())?;
+        let expected = signer_pk(&bytes, CONTEXT)?;
+        let wrapped = seal_participation_seed(&fixed_seed(bytes, CONTEXT)?, &holder.point())?;
         for i in 0..wrapped.ciphertext.len() {
             let mut tampered = wrapped.clone();
             tampered.ciphertext[i] ^= 0x01;
@@ -613,13 +738,13 @@ mod tests {
         let info = seed_wrap_info(CONTEXT)?;
         for len in [0usize, 31, 33, 64] {
             let (enc, ciphertext) =
-                hpke_p256::seal(&holder.point(), &info, SEED_WRAP_AAD, &vec![0x5a; len])?;
+                hpke_kem::seal(&holder.point(), &info, SEED_WRAP_AAD, &vec![0x5a; len])?;
             let wrapped = WrappedParticipationSeed {
                 recipient_wrapping_key: holder.point(),
                 enc,
                 ciphertext,
             };
-            let result = holder.open(&wrapped, CONTEXT, &signer_pk(&[0x5a; 32], CONTEXT));
+            let result = holder.open(&wrapped, CONTEXT, &signer_pk(&[0x5a; 32], CONTEXT)?);
             assert!(
                 matches!(result, Err(ParticipationSeedError::InvalidSeedLength(l)) if l == len),
                 "{len}: {result:?}"
@@ -628,35 +753,90 @@ mod tests {
         Ok(())
     }
 
-    /// §25.32 Vector 67, both directions: the pinned `enc` and ciphertext open
-    /// under the §25.2 reference key to the Vector 66 seed (which passes the
-    /// compare against Vector 66's key), and sealing that seed under the
-    /// fixed secondary ephemeral reproduces them.
+    /// §25.32 Vector 67's construction: the Vector 66 seed sealed to the
+    /// recipient [`RECIPIENT_SEED`] names, under [`vector_randomness`], opens
+    /// to that seed and passes the compare against Vector 66's key, and a
+    /// second seal under the same randomness gives the same bytes, so the
+    /// vector reproduces.
     #[test]
     fn seed_wrap_matches_spec25_vector() -> TestResult {
-        let recipient_sk = key(REFERENCE_SCALAR)?;
-        let recipient = P256Point::from(&recipient_sk.public_key());
+        let recipient_sk =
+            MlKem1024P384PrivateKey::from_seed(&Zeroizing::new(arr(RECIPIENT_SEED)?))?;
+        let recipient = recipient_sk.public_key();
         let bytes: [u8; 32] = arr(VECTOR_SEED)?;
-        let expected = P256PublicKey::from_sec1(&hex::decode(VECTOR_SIGNER_PK)?)?;
-        let wrapped = WrappedParticipationSeed {
-            recipient_wrapping_key: recipient,
-            enc: P256Point::try_from(arr::<65>(VECTOR_ENC)?)?,
-            ciphertext: hex::decode(VECTOR_CT)?,
+        let expected = signer_pk(&bytes, CONTEXT)?;
+        let seal_fixed = |seed: &ParticipationSeed| {
+            seal_with(seed, &recipient, |r, info, aad, pt| {
+                hpke_kem::seal_with_randomness(r, &vector_randomness(), info, aad, pt)
+            })
         };
-
-        let dh = ecdh_p256(&recipient_sk, ValidatedEnc::from(wrapped.enc).point());
         assert_eq!(
-            hex::encode(*dh),
-            "39cc00defd06eb2704dc5604630f54f7196fa7f402f8236214fb5fbac9e6f4ad"
+            hex::encode(Sha256::digest(recipient.as_bytes())),
+            "32935802346a7e3778d02f7bf4fcbef1132be92b4e861206d04e3b1320fa4580"
         );
-        let opened = open_participation_seed(&dh, &recipient, &wrapped, CONTEXT, &expected)?;
+        let wrapped = seal_fixed(&fixed_seed(bytes, CONTEXT)?)?;
+        assert_eq!(wrapped.enc.as_bytes().len(), 1665);
+        assert_eq!(
+            hex::encode(Sha256::digest(wrapped.enc.as_bytes())),
+            "4c74e2bbf0e9bafdb8ec8292b1a6ac353127f26f4cb5995f1dbc2220f0744eba",
+            "Vector 67 enc"
+        );
+        assert_eq!(wrapped.ciphertext.len(), 48);
+        assert_eq!(
+            hex::encode(&wrapped.ciphertext),
+            "61be41055cc2803f91a4f001f96830ca9b0f3c73d35d9e35a7bc2f5f74b8ec3dbaa31f56a100bf91de56ba1fbbb62f17",
+            "Vector 67 ciphertext"
+        );
+        let shared = decapsulate(&recipient_sk, &wrapped.enc);
+        let opened = open_participation_seed(&shared, &recipient, &wrapped, CONTEXT, &expected)?;
         assert_eq!(*opened.seed, bytes);
+        assert_eq!(seal_fixed(&opened)?, wrapped);
+        Ok(())
+    }
 
-        let ephemeral = key(SECONDARY_SCALAR)?;
-        let resealed = seal_with(&opened, &recipient, |r, info, aad, pt| {
-            hpke_p256::seal_with_fixed_ephemeral(&ephemeral, r, info, aad, pt)
-        })?;
-        assert_eq!(resealed, wrapped);
+    /// PQ-007 criterion 3: a wrap's `recipient_wrapping_key` and `enc` are
+    /// 1,665 bytes each, and a `MessagePack` wrap carrying either at another
+    /// length is refused on decode.
+    #[test]
+    fn wrapped_seed_refuses_keys_of_another_length() -> TestResult {
+        #[derive(Serialize)]
+        struct Raw {
+            #[serde(with = "serde_bytes")]
+            recipient_wrapping_key: Vec<u8>,
+            #[serde(with = "serde_bytes")]
+            enc: Vec<u8>,
+            #[serde(with = "serde_bytes")]
+            ciphertext: Vec<u8>,
+        }
+        let holder = Holder::new(1);
+        let wrapped = seal_participation_seed(&fixed_seed([0x5a; 32], CONTEXT)?, &holder.point())?;
+        let key = wrapped.recipient_wrapping_key.as_bytes().to_vec();
+        let enc = wrapped.enc.as_bytes().to_vec();
+        let encode = |key: &[u8], enc: &[u8]| {
+            rmp_serde::to_vec_named(&Raw {
+                recipient_wrapping_key: key.to_vec(),
+                enc: enc.to_vec(),
+                ciphertext: wrapped.ciphertext.clone(),
+            })
+        };
+        let decoded: WrappedParticipationSeed = rmp_serde::from_slice(&encode(&key, &enc)?)?;
+        assert_eq!(decoded, wrapped);
+        for len in [65usize, 1664, 1666] {
+            let mut resized_key = key.clone();
+            resized_key.resize(len, 0);
+            let mut resized_enc = enc.clone();
+            resized_enc.resize(len, 0);
+            assert!(
+                rmp_serde::from_slice::<WrappedParticipationSeed>(&encode(&resized_key, &enc)?)
+                    .is_err(),
+                "key of {len} bytes"
+            );
+            assert!(
+                rmp_serde::from_slice::<WrappedParticipationSeed>(&encode(&key, &resized_enc)?)
+                    .is_err(),
+                "enc of {len} bytes"
+            );
+        }
         Ok(())
     }
 
@@ -666,7 +846,7 @@ mod tests {
     fn open_seed_rejects_seed_not_matching_signer_public_key() -> TestResult {
         let holder = Holder::new(1);
         let context_seed = [0x5au8; 32];
-        let published = signer_pk(&context_seed, CONTEXT);
+        let published = signer_pk(&context_seed, CONTEXT)?;
 
         let attacker_seed = ParticipationSeed::generate(CONTEXT)?;
         let forged = seal_participation_seed(&attacker_seed, &holder.point())?;
@@ -677,7 +857,8 @@ mod tests {
         );
 
         // Positive control: the context's own seed passes the same compare.
-        let genuine = seal_participation_seed(&fixed_seed(context_seed, CONTEXT), &holder.point())?;
+        let genuine =
+            seal_participation_seed(&fixed_seed(context_seed, CONTEXT)?, &holder.point())?;
         holder.open(&genuine, CONTEXT, &published)?;
         Ok(())
     }
@@ -686,9 +867,9 @@ mod tests {
     fn empty_context_id_is_refused() -> TestResult {
         let holder = Holder::new(1);
         let bytes = [0x5au8; 32];
-        let wrapped = seal_participation_seed(&fixed_seed(bytes, CONTEXT), &holder.point())?;
+        let wrapped = seal_participation_seed(&fixed_seed(bytes, CONTEXT)?, &holder.point())?;
         assert!(matches!(
-            holder.open(&wrapped, "", &signer_pk(&bytes, CONTEXT)),
+            holder.open(&wrapped, "", &signer_pk(&bytes, CONTEXT)?),
             Err(ParticipationSeedError::EmptyContextId)
         ));
         Ok(())
@@ -699,7 +880,7 @@ mod tests {
     #[test]
     fn seal_and_open_errors_chain_their_hpke_source() -> TestResult {
         let holder = Holder::new(1);
-        let seed = fixed_seed([0x5a; 32], CONTEXT);
+        let seed = fixed_seed([0x5a; 32], CONTEXT)?;
         let seal_error = seal_with(&seed, &holder.point(), |_, _, _, _| {
             Err(HpkeError::SealFailed("inner seal text".into()))
         })
@@ -730,11 +911,11 @@ mod tests {
     fn debug_and_display_print_no_secret_bytes() -> TestResult {
         let holder = Holder::new(1);
         let bytes: [u8; 32] = arr(VECTOR_SEED)?;
-        let wrapped = seal_participation_seed(&fixed_seed(bytes, CONTEXT), &holder.point())?;
-        let opened = holder.open(&wrapped, CONTEXT, &signer_pk(&bytes, CONTEXT))?;
-        let scalar = opened.signer().to_scalar_bytes();
+        let wrapped = seal_participation_seed(&fixed_seed(bytes, CONTEXT)?, &holder.point())?;
+        let opened = holder.open(&wrapped, CONTEXT, &signer_pk(&bytes, CONTEXT)?)?;
+        let signer_seed = participation_signer_seed(&bytes, CONTEXT)?;
 
-        let secrets: [&[u8]; 3] = [&bytes, &wrapped.ciphertext, scalar.as_ref()];
+        let secrets: [&[u8]; 3] = [&bytes, &wrapped.ciphertext, signer_seed.as_ref()];
         let mut outputs = vec![format!("{wrapped:?}"), format!("{opened:?}")];
         for error in [
             ParticipationSeedError::EmptyContextId,
@@ -744,6 +925,7 @@ mod tests {
             ParticipationSeedError::Open(HpkeError::OpenFailed("x".into())),
             ParticipationSeedError::InvalidSeedLength(31),
             ParticipationSeedError::SignerKeyMismatch,
+            ParticipationSeedError::SignerDerivation,
         ] {
             outputs.push(format!("{error:?}"));
             outputs.push(error.to_string());
@@ -752,7 +934,7 @@ mod tests {
         let mut tampered = wrapped.clone();
         tampered.ciphertext[0] ^= 1;
         let open_error = holder
-            .open(&tampered, CONTEXT, &signer_pk(&bytes, CONTEXT))
+            .open(&tampered, CONTEXT, &signer_pk(&bytes, CONTEXT)?)
             .err()
             .ok_or("tampered wrap opened")?;
         outputs.push(format!("{open_error:?}"));

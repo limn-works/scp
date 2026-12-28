@@ -113,9 +113,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use scp_clock::Clock;
+use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
 use scp_did::DID;
 use scp_protocol::context::ContextError;
-use scp_protocol::crypto::hpke::p256::P256Point;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
@@ -742,7 +742,7 @@ pub enum KeyPackageCommand {
         /// consumed reservation is [`ContextError::InvalidState`]; a
         /// KeyPackage without `0xFF01`, or an unreadable signer state, is
         /// [`ContextError::InvalidKeyPackage`].
-        reply: oneshot::Sender<Result<P256Point, ContextError>>,
+        reply: oneshot::Sender<Result<MlKem1024P384PublicKey, ContextError>>,
     },
     /// Test-only fault-injection seam: panic the actor task so the watchdog's
     /// crash/poison/respawn path can be exercised deterministically. Gated
@@ -1802,7 +1802,7 @@ impl KeyPackageStoreActor {
     async fn handle_reserved_wrapping_key(
         &self,
         reservation_id: ReservationId,
-    ) -> Result<P256Point, ContextError> {
+    ) -> Result<MlKem1024P384PublicKey, ContextError> {
         let Some(reserved) = self.reserved.get(&reservation_id) else {
             return Err(ContextError::InvalidState(
                 "unknown or already-consumed reservation".to_owned(),
@@ -2318,7 +2318,7 @@ impl KeyPackageStoreActor {
         // The identity's wrapping public key, published as the `0xFF01` leaf
         // extension. The supervisor's entry never changes once inserted, so
         // every KeyPackage this store generates carries the same key.
-        let wrapping_public_key = *self.wrapping_key.public();
+        let wrapping_public_key = self.wrapping_key.public().clone();
         let attested_by = signer.active_key().to_bytes();
         self.minting = Some(MintTask {
             attested_by,

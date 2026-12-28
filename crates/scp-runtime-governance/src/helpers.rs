@@ -2870,8 +2870,8 @@ pub async fn execute_rotate_content_keys(
                 // the leaf (spec 09 §9.16.1); with none loaded it fails closed.
                 // Behavior otherwise unchanged (content-key rotation does not
                 // touch the `mls_epoch` mirror).
-                let wrapping_public_key = *deps.my_wrapping_key()?.public();
-                let epoch_out = state.advance_epoch(wrapping_public_key, deps.clock.as_ref())?;
+                let wrapping_public_key = deps.my_wrapping_key()?.public().clone();
+                let epoch_out = state.advance_epoch(&wrapping_public_key, deps.clock.as_ref())?;
 
                 let member_dids: Vec<String> = state
                     .membership
@@ -8175,26 +8175,6 @@ mod commit_broadcast_retry_tests {
             CommandSigner::local_ed25519(key_for(voter))
         }
 
-        /// Reports P-256 and counts every sign it is asked for.
-        struct P256Probe {
-            signs: Arc<AtomicUsize>,
-        }
-
-        impl ScpSigner for P256Probe {
-            fn algorithm(&self) -> SigAlg {
-                SigAlg::EcdsaP256Sha256
-            }
-
-            fn public_key(&self) -> Vec<u8> {
-                vec![0x04; 65]
-            }
-
-            async fn sign(&self, _digest: &[u8; 32]) -> Result<[u8; 64], SignError> {
-                self.signs.fetch_add(1, Ordering::SeqCst);
-                Ok([0; 64])
-            }
-        }
-
         fn ceiling() -> Vec<Capability> {
             [
                 "messages:read",
@@ -8385,32 +8365,6 @@ mod commit_broadcast_retry_tests {
                 ),
                 "the gate fails with the read error; got {err:?}"
             );
-        }
-
-        /// A vote signature is Ed25519 (spec 07), so a P-256 custody fails the
-        /// vote with the key-type error and custody is never asked to sign.
-        #[tokio::test]
-        async fn p256_signer_fails_vote_before_custody() {
-            let (deps, clock, _) = deps_and_clock().await;
-            let mut cell = majority_cell(&clock);
-            let pid = propose(&mut cell, &deps, A, &local(A)).await;
-            let signs = Arc::new(AtomicUsize::new(0));
-            let p256 = CommandSigner::new(Arc::new(P256Probe {
-                signs: Arc::clone(&signs),
-            }));
-
-            let err = vote(&mut cell, &deps, &pid, B, &p256)
-                .await
-                .expect_err("a P-256 signer cannot sign a vote");
-
-            assert!(
-                matches!(
-                    &err,
-                    scp_protocol::context::ContextError::CryptoFailed(m) if m.contains("not Ed25519")
-                ),
-                "{err:?}"
-            );
-            assert_eq!(signs.load(Ordering::SeqCst), 0, "custody is never asked");
         }
 
         /// A `RegisterOutlet` proposal from an eligible proposer is refused

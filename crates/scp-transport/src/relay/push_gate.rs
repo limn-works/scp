@@ -1197,7 +1197,7 @@ pub(crate) fn tier3_fixture() -> Result<Tier3Fixture, Box<dyn std::error::Error>
     const BRIDGE_URL: &str = "wss://bridge.example.com/scp/v1";
     let mut target = [0u8; 32];
     hex::decode_to_slice(
-        "94eb996a4f3a053fe478587b4e2360352f1151a0698e660e1287953aeb57a34a",
+        "12de2f623eb40ac3fd26c36710f3c8ba5d46229168d408749004bdba50dadc2a",
         &mut target,
     )?;
     let target = scp_did::BridgeTarget::new(target)?;
@@ -1211,7 +1211,7 @@ pub(crate) fn tier3_fixture() -> Result<Tier3Fixture, Box<dyn std::error::Error>
     let entry_b = entry("wss://bridge-two.example.net/scp/v1")?;
     let bridge_own_id = PushReservation::new(BRIDGE_URL)?.push_routing_id();
     if hex::encode(entry_a.push_routing_id())
-        != "c2dfbc3abb9778b00d92a9af594818575c37dc177f497877c955c3f0af3de703"
+        != "fea8408fb738327d468c006f78bb6d181c2fb6bca05a4bc6acc8caf1ed295394"
         || hex::encode(bridge_own_id)
             != "e47cce36c946ac50a2ee3dbc40f0416d7012bf82344c8f24a756c0f62242eea1"
     {
@@ -1564,7 +1564,7 @@ mod tests {
     async fn test_service(
         dir: &std::path::Path,
         registrant: &str,
-        key: &scp_crypto::p256::P256SecretKey,
+        key: &scp_crypto::composite::CompositeSigningKey,
     ) -> PushServiceConfig {
         use crate::relay::push::{ApnsConfig, ApnsEnvironment, ApnsSender};
         let sender = ApnsSender::new(ApnsConfig {
@@ -1597,9 +1597,39 @@ mod tests {
     #[cfg(feature = "push-store")]
     const GATE_NOW: u64 = 1_700_000_000;
 
+    /// The composite `#active` key whose seed is `[seed; 32]`.
     #[cfg(feature = "push-store")]
-    fn gate_key() -> scp_crypto::p256::P256SecretKey {
-        scp_crypto::p256::P256SecretKey::from_scalar_bytes(&[7; 32]).unwrap()
+    fn composite_key(seed: u8) -> scp_crypto::composite::CompositeSigningKey {
+        scp_crypto::seed::CompositeSeed::from_bytes(&zeroize::Zeroizing::new([seed; 32]))
+            .unwrap()
+            .signing_key()
+            .unwrap()
+    }
+
+    /// The registrant's composite `#active` key.
+    #[cfg(feature = "push-store")]
+    fn gate_key() -> scp_crypto::composite::CompositeSigningKey {
+        composite_key(7)
+    }
+
+    /// An empty signature field, which a message holds until it is signed.
+    #[cfg(feature = "push-store")]
+    fn unsigned() -> scp_crypto::signature_field::ScpSignature {
+        scp_crypto::signature_field::ScpSignature::decode(
+            &[0; scp_crypto::signature_field::SCP_SIGNATURE_BYTES],
+        )
+        .unwrap()
+    }
+
+    /// `key`'s `#active` signature over the whole `preimage` (§9.5.2).
+    #[cfg(feature = "push-store")]
+    fn active_signature(
+        key: &scp_crypto::composite::CompositeSigningKey,
+        preimage: &[u8],
+    ) -> Result<scp_crypto::signature_field::ScpSignature, Box<dyn std::error::Error>> {
+        Ok(scp_crypto::signature_field::ScpSignature::from_composite(
+            &key.sign(preimage, scp_crypto::SignatureContext::Active)?,
+        )?)
     }
 
     /// A registration (`deregister` false) or deregistration for the APNs
@@ -1615,19 +1645,14 @@ mod tests {
         use scp_protocol::discovery::push::{
             push_deregistration_signing_bytes, push_registration_signing_bytes,
         };
-        use sha2::{Digest, Sha256};
-
-        let sign = |preimage: Vec<u8>| {
-            let digest: [u8; 32] = Sha256::digest(preimage).into();
-            scp_crypto::p256::sign_prehash_rfc6979(&gate_key(), &digest).unwrap()
-        };
+        let sign = |preimage: Vec<u8>| active_signature(&gate_key(), &preimage).unwrap();
         if deregister {
             let mut msg = PushDeregistration {
                 registrant: scp_did::DID::from(GATE_REGISTRANT),
                 platform: PushPlatform::Apns,
                 token: b"tok".to_vec(),
                 timestamp,
-                signature: [0; 64],
+                signature: unsigned(),
             };
             msg.signature = sign(push_deregistration_signing_bytes(&msg, relay).unwrap());
             rmp_serde::to_vec_named(&msg).unwrap()
@@ -1638,7 +1663,7 @@ mod tests {
                 token: b"tok".to_vec(),
                 routing_ids: vec![[0x11; 32]],
                 timestamp,
-                signature: [0; 64],
+                signature: unsigned(),
             };
             msg.signature = sign(push_registration_signing_bytes(&msg, relay).unwrap());
             rmp_serde::to_vec_named(&msg).unwrap()
@@ -1961,12 +1986,6 @@ mod tests {
     mod webpush {
         use std::sync::Arc;
 
-        use scp_protocol::discovery::push::{
-            PushDeregistration, PushPlatform, PushRegistration, push_deregistration_signing_bytes,
-            push_registration_signing_bytes,
-        };
-        use sha2::{Digest, Sha256};
-
         use super::super::super::push::PushSender;
         use super::super::super::push_dispatch::PushService;
         use super::super::super::push_store::{PushRegistrationKey, PushRegistrationStore};
@@ -1975,7 +1994,13 @@ mod tests {
         use super::super::{
             LiveRelayUrl, PushPublishGate, PushReservation, PushServiceConfig, handle,
         };
-        use super::{GATE_NOW, GATE_REGISTRANT, gate_key};
+        use super::{
+            GATE_NOW, GATE_REGISTRANT, active_signature, composite_key, gate_key, unsigned,
+        };
+        use scp_protocol::discovery::push::{
+            PushDeregistration, PushPlatform, PushRegistration, push_deregistration_signing_bytes,
+            push_registration_signing_bytes,
+        };
 
         const RELAY: &str = "wss://relay.example/scp/v1";
 
@@ -2014,15 +2039,8 @@ mod tests {
             forged: bool,
         ) -> TestResult<Vec<u8>> {
             let relay = PushReservation::new(RELAY)?;
-            let key = if forged {
-                scp_crypto::p256::P256SecretKey::from_scalar_bytes(&[9; 32])?
-            } else {
-                gate_key()
-            };
-            let sign = |preimage: Vec<u8>| -> TestResult<[u8; 64]> {
-                let digest: [u8; 32] = Sha256::digest(preimage).into();
-                Ok(scp_crypto::p256::sign_prehash_rfc6979(&key, &digest)?)
-            };
+            let key = if forged { composite_key(9) } else { gate_key() };
+            let sign = |preimage: Vec<u8>| active_signature(&key, &preimage);
             let registrant = scp_did::DID::from(GATE_REGISTRANT);
             Ok(if deregister {
                 let mut msg = PushDeregistration {
@@ -2030,7 +2048,7 @@ mod tests {
                     platform: PushPlatform::WebPush,
                     token: token.to_vec(),
                     timestamp,
-                    signature: [0; 64],
+                    signature: unsigned(),
                 };
                 msg.signature = sign(push_deregistration_signing_bytes(&msg, relay.push_relay())?)?;
                 rmp_serde::to_vec_named(&msg)?
@@ -2041,7 +2059,7 @@ mod tests {
                     token: token.to_vec(),
                     routing_ids: vec![[0x11; 32]],
                     timestamp,
-                    signature: [0; 64],
+                    signature: unsigned(),
                 };
                 msg.signature = sign(push_registration_signing_bytes(&msg, relay.push_relay())?)?;
                 rmp_serde::to_vec_named(&msg)?

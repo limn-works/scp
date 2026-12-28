@@ -11,7 +11,9 @@
 
 use std::time::SystemTime;
 
-use scp_crypto::p256::{SIGNATURE_LEN, verify_prehash_strict};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite;
+use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature};
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
@@ -35,12 +37,12 @@ pub const HEAD_REATTESTATION_HEADER_LEN: usize = 8 + 32 + 4;
 
 /// The bytes of one `head_reattestation` entry:
 /// `operator ‖ key_state_head ‖ signature`.
-pub const REATTEST_SIG_LEN: usize = 32 + 32 + SIGNATURE_LEN;
+pub const REATTEST_SIG_LEN: usize = 32 + 32 + SCP_SIGNATURE_BYTES;
 
 const _: () = assert!(HEAD_REATTESTATION_HEADER_LEN == 44);
-const _: () = assert!(REATTEST_SIG_LEN == 128);
+const _: () = assert!(REATTEST_SIG_LEN == 4796);
 
-/// `reattest_digest`, which an operator's `#active` key signs.
+/// `reattest_digest`, SHA-256 of [`head_reattest_preimage`].
 #[must_use]
 pub fn head_reattest_digest(
     genesis_hash: &[u8; 32],
@@ -49,27 +51,51 @@ pub fn head_reattest_digest(
     operator: &Identifier,
     key_state_head: &[u8; 32],
 ) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(HEAD_REATTEST_TAG);
-    hasher.update(genesis_hash);
-    hasher.update(position.to_be_bytes());
-    hasher.update(entry_digest);
-    hasher.update(operator.as_bytes());
-    hasher.update(key_state_head);
-    hasher.finalize().into()
+    Sha256::digest(head_reattest_preimage(
+        genesis_hash,
+        position,
+        entry_digest,
+        operator,
+        key_state_head,
+    ))
+    .into()
+}
+
+/// The head reattestation preimage, the bytes an operator signs.
+///
+/// It is `"SCP-CONTEXT-HEAD-REATTEST-V1:" ‖ genesis_hash ‖ BE64(position) ‖
+/// entry_digest ‖ operator ‖ key_state_head`, which the operator's
+/// `#active` key signs under `SCP-ACTIVE-SIGNATURE-V1`
+/// (`09-security-model.md` §9.5).
+#[must_use]
+pub fn head_reattest_preimage(
+    genesis_hash: &[u8; 32],
+    position: u64,
+    entry_digest: &[u8; 32],
+    operator: &Identifier,
+    key_state_head: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEAD_REATTEST_TAG.len() + 136);
+    out.extend_from_slice(HEAD_REATTEST_TAG);
+    out.extend_from_slice(genesis_hash);
+    out.extend_from_slice(&position.to_be_bytes());
+    out.extend_from_slice(entry_digest);
+    out.extend_from_slice(operator.as_bytes());
+    out.extend_from_slice(key_state_head);
+    out
 }
 
 /// One entry of a `head_reattestation`. Its fields are public because every
 /// value of them is well formed; [`HeadReattestation::verify`] decides
 /// whether it counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ReattestSig {
     /// The signing operator.
     pub operator: Identifier,
     /// The key-state head of the operator's log whose `#active` key signs.
     pub key_state_head: [u8; 32],
-    /// The signature over `reattest_digest`.
-    pub signature: [u8; SIGNATURE_LEN],
+    /// The signature over the preimage of `reattest_digest`.
+    pub signature: ScpSignature,
 }
 
 /// Why a head re-attestation was refused.
@@ -77,9 +103,13 @@ pub struct ReattestSig {
 /// No variant carries bytes from the input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ReattestError {
-    /// The bytes are not `44 + 128k` long for the `k` they state.
-    #[error("head_reattestation is not 44 + 128k bytes for its k")]
+    /// The bytes are not `44 + 4796k` long for the `k` they state.
+    #[error("head_reattestation is not 44 + 4796k bytes for its k")]
     Length,
+    /// An entry's signature field breaks a rule of `09-security-model.md`
+    /// §9.5 "The signature field".
+    #[error("head_reattestation entry signature field: {0}")]
+    SignatureField(scp_crypto::signature_field::SignatureFieldError),
     /// More than `MAX_OPERATORS` entries.
     #[error("head_reattestation has more than MAX_OPERATORS entries")]
     TooManyEntries,
@@ -186,7 +216,8 @@ impl HeadReattestation {
     /// # Errors
     ///
     /// [`ReattestError::Length`], [`ReattestError::TooManyEntries`],
-    /// [`ReattestError::OutOfOrder`] and [`ReattestError::RepeatedOperator`].
+    /// [`ReattestError::SignatureField`], [`ReattestError::OutOfOrder`] and
+    /// [`ReattestError::RepeatedOperator`].
     pub fn decode(bytes: &[u8]) -> Result<Self, ReattestError> {
         let (header, body) = bytes
             .split_at_checked(HEAD_REATTESTATION_HEADER_LEN)
@@ -208,13 +239,14 @@ impl HeadReattestation {
             .map(|chunk| {
                 let (operator, rest) = chunk.split_at(32);
                 let (key_state_head, signature) = rest.split_at(32);
-                ReattestSig {
+                Ok(ReattestSig {
                     operator: Identifier::from_bytes(to_array(operator)),
                     key_state_head: to_array(key_state_head),
-                    signature: to_array(signature),
-                }
+                    signature: ScpSignature::decode(signature)
+                        .map_err(ReattestError::SignatureField)?,
+                })
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, ReattestError>>()?;
         check_order(&sigs)?;
         Ok(Self {
             position: u64::from_be_bytes(to_array(position)),
@@ -223,7 +255,7 @@ impl HeadReattestation {
         })
     }
 
-    /// The re-attestation's `44 + 128k` bytes.
+    /// The re-attestation's `44 + 4796k` bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out =
@@ -239,7 +271,7 @@ impl HeadReattestation {
         for sig in &self.sigs {
             out.extend_from_slice(sig.operator.as_bytes());
             out.extend_from_slice(&sig.key_state_head);
-            out.extend_from_slice(&sig.signature);
+            out.extend_from_slice(sig.signature.as_bytes());
         }
         out
     }
@@ -303,7 +335,7 @@ impl HeadReattestation {
             let sig = ReattestSig {
                 operator: post.operator,
                 key_state_head: post.key_state_head,
-                signature: post.signature,
+                signature: post.signature.clone(),
             };
             if signing_key(genesis, position, &entry_digest, &sig, state, now).is_none() {
                 continue;
@@ -490,15 +522,21 @@ fn signing_key(
         AnchoredKey::Uncompromised(key) => (key, HostKeyStanding::Uncompromised),
         AnchoredKey::Compromised { key, from } => (key, HostKeyStanding::Compromised { from }),
     };
-    let digest = head_reattest_digest(
+    let preimage = head_reattest_preimage(
         genesis.genesis_hash(),
         position,
         entry_digest,
         &sig.operator,
         &sig.key_state_head,
     );
-    verify_prehash_strict(&key, &digest, &sig.signature).ok()?;
-    Some((standing, digest))
+    composite::verify(
+        &key,
+        &preimage,
+        SignatureContext::Active,
+        sig.signature.signature(),
+    )
+    .ok()?;
+    Some((standing, Sha256::digest(&preimage).into()))
 }
 
 /// Entries in strictly ascending byte order of operators.

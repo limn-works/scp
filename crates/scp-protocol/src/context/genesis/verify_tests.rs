@@ -12,12 +12,16 @@
 use std::num::NonZeroU32;
 use std::time::SystemTime;
 
-use scp_crypto::p256::{sign_prehash_rfc6979, verify_prehash_lenient, verify_prehash_strict};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite;
+use scp_crypto::signature_field::ScpSignature;
 use scp_did::{DID, Identifier, KeyCondition};
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
 
-use super::record_tests::{vector_101_record, vector_111_params};
+use super::record_tests::{
+    VECTOR_101_ADMIN_SEED, VECTOR_101_MEMBER_SEED, vector_101_record, vector_111_params,
+};
 use super::*;
 use crate::context::first_seen::FirstSeenSet;
 use crate::context::outlets::{HeldGenesisOutletTerm, OutletContext, OutletRegistrationHeader};
@@ -25,10 +29,9 @@ use crate::context::params::{ContextMetadataKey, ContextParams, GenesisParams, V
 use crate::context::submission::{
     CheckInput, HeaderField, HeldGenesis, SenderRole, Submission, SubmissionError, SubmissionKind,
 };
-use crate::context::test_fixtures::{
-    REFERENCE_SCALAR, SECONDARY_SCALAR, TestOperator, high_s, scalar_key, two_operators,
-};
+use crate::context::test_fixtures::{TestOperator, sign_active, two_operators};
 use crate::crypto::anchored_key::AnchoredKeyError;
+use crate::crypto::forgeries::Forgery;
 use crate::test_kel;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -92,22 +95,35 @@ fn unsigned(
     )
 }
 
-/// A signature over `digest` by `test_kel`'s key of `seed`.
-fn sign(seed: u8, digest: &[u8; 32]) -> TestResult<[u8; 64]> {
-    Ok(sign_prehash_rfc6979(&test_kel::key(seed), digest)?)
+/// `test_kel`'s key of `seed` signing `preimage` whole under
+/// `SCP-ACTIVE-SIGNATURE-V1`.
+fn sign(seed: u8, preimage: &[u8]) -> TestResult<ScpSignature> {
+    sign_active(seed, preimage)
 }
 
-/// `unsigned` signed over its `genesis_hash` by the `#active` key of each
-/// of `signers`, in order, with `consent`.
+/// Whether `signature` verifies under `seed`'s public key over `preimage`
+/// under `SCP-ACTIVE-SIGNATURE-V1`.
+fn verifies(seed: u8, preimage: &[u8], signature: &ScpSignature) -> TestResult<bool> {
+    Ok(composite::verify(
+        &test_kel::public_key(seed)?,
+        preimage,
+        SignatureContext::Active,
+        signature.signature(),
+    )
+    .is_ok())
+}
+
+/// `unsigned` signed over the preimage of its `genesis_hash` by the
+/// `#active` key of each of `signers`, in order, with `consent`.
 fn signed(
     unsigned: UnsignedGenesis,
     signers: &[&TestOperator],
     consent: Option<ConsentTail>,
 ) -> TestResult<GenesisRecord> {
-    let hash = unsigned.genesis_hash();
+    let preimage = unsigned.signed_preimage();
     let signatures = signers
         .iter()
-        .map(|op| sign(op.active, &hash))
+        .map(|op| sign(op.active, &preimage))
         .collect::<TestResult<Vec<_>>>()?;
     Ok(unsigned.into_record(signatures, consent)?)
 }
@@ -120,18 +136,18 @@ fn pair_digest_of(lo: &TestOperator, hi: &TestOperator) -> [u8; 32] {
     Sha256::digest(&preimage).into()
 }
 
-/// SHA-256(`"SCP-STANDING-CONSENT-V1:"` ‖ `genesis_hash` ‖ `id_lo` ‖
-/// `key_state_head`), assembled here.
-fn consent_digest_of(
+/// `"SCP-STANDING-CONSENT-V1:"` ‖ `genesis_hash` ‖ `id_lo` ‖
+/// `key_state_head`, the consent's signed preimage, assembled here.
+fn consent_preimage_of(
     genesis_hash: &[u8; 32],
     id_lo: &Identifier,
     key_state_head: &[u8; 32],
-) -> [u8; 32] {
+) -> Vec<u8> {
     let mut preimage = b"SCP-STANDING-CONSENT-V1:".to_vec();
     preimage.extend_from_slice(genesis_hash);
     preimage.extend_from_slice(id_lo.as_bytes());
     preimage.extend_from_slice(key_state_head);
-    Sha256::digest(&preimage).into()
+    preimage
 }
 
 /// `id_lo`'s consent tail at its log's head over `unsigned`'s
@@ -141,10 +157,14 @@ fn consent_by(
     id_lo: &TestOperator,
     unsigned: &UnsignedGenesis,
 ) -> TestResult<ConsentTail> {
-    let digest = consent_digest_of(&unsigned.genesis_hash(), &id_lo.operator(), &id_lo.id.head);
+    let preimage = consent_preimage_of(&unsigned.genesis_hash(), &id_lo.operator(), &id_lo.id.head);
+    assert_eq!(
+        standing_consent_preimage(&unsigned.genesis_hash(), &id_lo.operator(), &id_lo.id.head),
+        preimage
+    );
     Ok(ConsentTail {
         key_state_head: id_lo.id.head,
-        consent: sign(signer.active, &digest)?,
+        consent: sign(signer.active, &preimage)?,
     })
 }
 
@@ -194,22 +214,27 @@ fn three() -> TestResult<([TestOperator; 2], TestOperator)> {
     Ok((two_operators(0x10, 0x20)?, TestOperator::new(0x30)?))
 }
 
-/// Vector 101's two signatures verify over its `genesis_hash` under the
-/// §25.2 keys, the member's under the secondary key and the admin's under
-/// the reference key, and not under each other's.
+/// Vector 101's two signatures verify over the preimage of its
+/// `genesis_hash` (`"SCP-CONTEXT-GENESIS-V1:"` ‖ `set_digest` ‖
+/// `rest_digest`) under `SCP-ACTIVE-SIGNATURE-V1`, the member's under its
+/// key and the admin's under its, and not under each other's, nor over the
+/// 32-byte `genesis_hash` itself.
 #[test]
-fn vector_101_signatures_verify_under_section_25_2_keys() -> TestResult {
+fn vector_101_signatures_verify_over_the_genesis_preimage() -> TestResult {
     let record = vector_101_record()?;
-    let hash = record.genesis_hash();
-    let member = scalar_key(SECONDARY_SCALAR)?.public_key();
-    let admin = scalar_key(REFERENCE_SCALAR)?.public_key();
+    let preimage = genesis_signed_preimage(&record.set_digest(), &record.rest_digest());
     let [member_sig, admin_sig] = record.signatures() else {
         return Err("Vector 101 carries two signatures".into());
     };
-    verify_prehash_strict(&member, &hash, member_sig)?;
-    verify_prehash_strict(&admin, &hash, admin_sig)?;
-    assert!(verify_prehash_strict(&admin, &hash, member_sig).is_err());
-    assert!(verify_prehash_strict(&member, &hash, admin_sig).is_err());
+    assert!(verifies(VECTOR_101_MEMBER_SEED, &preimage, member_sig)?);
+    assert!(verifies(VECTOR_101_ADMIN_SEED, &preimage, admin_sig)?);
+    assert!(!verifies(VECTOR_101_ADMIN_SEED, &preimage, member_sig)?);
+    assert!(!verifies(VECTOR_101_MEMBER_SEED, &preimage, admin_sig)?);
+    assert!(!verifies(
+        VECTOR_101_ADMIN_SEED,
+        &record.genesis_hash(),
+        admin_sig
+    )?);
     Ok(())
 }
 
@@ -238,10 +263,10 @@ fn operator_signatures_verify_log_anchored() -> TestResult {
 fn signature_by_unnamed_key_is_rejected() -> TestResult {
     let ([a, b], third) = three()?;
     let unsigned = unsigned(&[&a, &b], a.operator(), [0; 32])?;
-    let hash = unsigned.genesis_hash();
-    let forged = sign(third.active, &hash)?;
-    verify_prehash_strict(&test_kel::key(third.active).public_key(), &hash, &forged)?;
-    let record = unsigned.into_record(vec![sign(a.active, &hash)?, forged], None)?;
+    let preimage = unsigned.signed_preimage();
+    let forged = sign(third.active, &preimage)?;
+    assert!(verifies(third.active, &preimage, &forged)?);
+    let record = unsigned.into_record(vec![sign(a.active, &preimage)?, forged], None)?;
     let states = [a.state()?, b.state()?];
     assert_eq!(
         record.verify(not_a_pair(&states)),
@@ -250,25 +275,54 @@ fn signature_by_unnamed_key_is_rejected() -> TestResult {
     Ok(())
 }
 
-/// Operator 1's signature replaced by its high-`s` twin `(r, n − s)`, which
-/// a lenient check accepts, is refused (`09-security-model.md` §9.5), so a
-/// third party cannot re-sign a verified record into other bytes.
-///
-/// Mutant killed: `verify_prehash_lenient` for the operator signatures.
-#[test]
-fn high_s_operator_signature_is_rejected() -> TestResult {
+/// Operator 1's signature made by its own `#active` key as `forgery` over
+/// the record's preimage is refused, where its genuine signature verifies
+/// (`09-security-model.md` §9.5: the whole preimage under
+/// `SCP-ACTIVE-SIGNATURE-V1`, never a digest of it, and both parts).
+fn operator_signature_forgery_is_rejected(forgery: Forgery) -> TestResult {
     let ([a, b], _) = three()?;
     let unsigned = unsigned(&[&a, &b], a.operator(), [0; 32])?;
-    let hash = unsigned.genesis_hash();
-    let twin = high_s(&sign(b.active, &hash)?);
-    verify_prehash_lenient(&test_kel::key(b.active).public_key(), &hash, &twin)?;
-    let record = unsigned.into_record(vec![sign(a.active, &hash)?, twin], None)?;
+    let preimage = unsigned.signed_preimage();
+    let first = sign(a.active, &preimage)?;
     let states = [a.state()?, b.state()?];
+    let genuine = unsigned
+        .clone()
+        .into_record(vec![first.clone(), sign(b.active, &preimage)?], None)?;
+    assert!(genuine.verify(not_a_pair(&states)).is_ok());
+    let forged = forgery.sign(
+        &test_kel::key(b.active)?,
+        &preimage,
+        SignatureContext::Active,
+    )?;
+    let record = unsigned.into_record(vec![first, forged], None)?;
     assert_eq!(
         record.verify(not_a_pair(&states)),
-        Err(GenesisRecordError::OperatorSignature { index: 1 })
+        Err(GenesisRecordError::OperatorSignature { index: 1 }),
+        "{forgery:?}"
     );
     Ok(())
+}
+
+/// Operator 1's signature over the preimage's SHA-256 is refused.
+///
+/// Mutant killed: the verifier hashing the preimage first.
+#[test]
+fn operator_signature_over_digest_is_rejected() -> TestResult {
+    operator_signature_forgery_is_rejected(Forgery::OverDigest)
+}
+
+/// Operator 1's signature under another context string is refused.
+///
+/// Mutant killed: the verifier verifying under `SignatureContext::Host`.
+#[test]
+fn operator_signature_under_other_context_is_rejected() -> TestResult {
+    operator_signature_forgery_is_rejected(Forgery::OtherContext)
+}
+
+/// Operator 1's signature whose P-384 part alone verifies is refused.
+#[test]
+fn operator_signature_p384_part_only_is_rejected() -> TestResult {
+    operator_signature_forgery_is_rejected(Forgery::P384Only)
 }
 
 /// A state of another identity in operator 1's place is refused before its
@@ -277,9 +331,9 @@ fn high_s_operator_signature_is_rejected() -> TestResult {
 fn operator_state_of_another_identity_is_rejected() -> TestResult {
     let ([a, b], third) = three()?;
     let unsigned = unsigned(&[&a, &b], a.operator(), [0; 32])?;
-    let hash = unsigned.genesis_hash();
+    let preimage = unsigned.signed_preimage();
     let record = unsigned.into_record(
-        vec![sign(a.active, &hash)?, sign(third.active, &hash)?],
+        vec![sign(a.active, &preimage)?, sign(third.active, &preimage)?],
         None,
     )?;
     let states = [a.state()?, third.state()?];
@@ -404,7 +458,7 @@ fn pair_consent_verifies_log_anchored() -> TestResult {
 
     let unsigned_hi = unsigned(&[&hi], hi.operator(), digest)?;
     let tail = consent_by(&lo, &lo, &unsigned_hi)?;
-    let record = signed(unsigned_hi, &[&hi], Some(tail))?;
+    let record = signed(unsigned_hi, &[&hi], Some(tail.clone()))?;
     let states = [hi.state()?];
     let verified = record.verify(as_pair(&states, &lo, &hi, &lo_state))?;
     assert_eq!(verified.record().consent(), Some(&tail));
@@ -546,7 +600,7 @@ fn consent_by_other_key_is_rejected() -> TestResult {
         key_state_head: lo.id.head,
         consent: sign(
             lo.active,
-            &consent_digest_of(&[0x09; 32], &lo.operator(), &lo.id.head),
+            &consent_preimage_of(&[0x09; 32], &lo.operator(), &lo.id.head),
         )?,
     };
     let record = signed(unsigned_hi, &[&hi], Some(wrong))?;
@@ -557,32 +611,48 @@ fn consent_by_other_key_is_rejected() -> TestResult {
     Ok(())
 }
 
-/// `id_lo`'s consent replaced by its high-`s` twin, which a lenient check
-/// accepts, is refused (`09-security-model.md` §9.5).
-///
-/// Mutant killed: `verify_prehash_lenient` for the consent.
-#[test]
-fn high_s_consent_is_rejected() -> TestResult {
+/// `id_lo`'s consent made by its own key as `forgery` over the consent's
+/// preimage is refused (`09-security-model.md` §9.5).
+fn consent_forgery_is_rejected(forgery: Forgery) -> TestResult {
     let ([lo, hi], _) = three()?;
     let (states, lo_state) = ([hi.state()?], lo.state()?);
     let unsigned_hi = unsigned(&[&hi], hi.operator(), pair_digest_of(&lo, &hi))?;
-    let digest = consent_digest_of(&unsigned_hi.genesis_hash(), &lo.operator(), &lo.id.head);
-    let tail = consent_by(&lo, &lo, &unsigned_hi)?;
-    let twin = ConsentTail {
-        consent: high_s(&tail.consent),
-        ..tail
+    let preimage = consent_preimage_of(&unsigned_hi.genesis_hash(), &lo.operator(), &lo.id.head);
+    let forged = ConsentTail {
+        key_state_head: lo.id.head,
+        consent: forgery.sign(
+            &test_kel::key(lo.active)?,
+            &preimage,
+            SignatureContext::Active,
+        )?,
     };
-    verify_prehash_lenient(
-        &test_kel::key(lo.active).public_key(),
-        &digest,
-        &twin.consent,
-    )?;
-    let record = signed(unsigned_hi, &[&hi], Some(twin))?;
+    let record = signed(unsigned_hi, &[&hi], Some(forged))?;
     assert_eq!(
         record.verify(as_pair(&states, &lo, &hi, &lo_state)),
-        Err(GenesisRecordError::ConsentSignature)
+        Err(GenesisRecordError::ConsentSignature),
+        "{forgery:?}"
     );
     Ok(())
+}
+
+/// `id_lo`'s consent over the consent preimage's SHA-256 is refused.
+///
+/// Mutant killed: the consent verifier hashing the preimage first.
+#[test]
+fn consent_over_its_digest_is_rejected() -> TestResult {
+    consent_forgery_is_rejected(Forgery::OverDigest)
+}
+
+/// `id_lo`'s consent under another context string is refused.
+#[test]
+fn consent_under_other_context_is_rejected() -> TestResult {
+    consent_forgery_is_rejected(Forgery::OtherContext)
+}
+
+/// `id_lo`'s consent whose P-384 part alone verifies is refused.
+#[test]
+fn consent_p384_part_only_is_rejected() -> TestResult {
+    consent_forgery_is_rejected(Forgery::P384Only)
 }
 
 /// A consent at a `key_state_head` off `id_lo`'s chain is refused with the
@@ -745,7 +815,7 @@ fn verified_genesis_derives_its_ids_from_its_genesis_hash() -> TestResult {
     assert_eq!(verified.mls_group_id(), mls_group_id(&hash, &key));
     assert_eq!(
         hex::encode(verified.mls_group_id()),
-        "e8956c44dc29827edd260f9db2661d0b3cd5a4358dc867b7810a4b383b5a61a3"
+        "de694bac97e7eaf5d4959e477a17149cda6b5e78e3197171a53a163d45d7bbd1"
     );
     assert_ne!(verified.mls_group_id(), mls_group_id(&rest, &key));
     Ok(())
@@ -779,7 +849,7 @@ const VECTOR_101_SET_DIGEST: &str =
 
 /// Vector 111's `rest_digest_0`.
 const VECTOR_111_REST_DIGEST_0: &str =
-    "28f98dc94b84ba2db74befb9aafbb4bf70f2068cfe60cfecb84a41c665670aa9";
+    "1ae3ca9865052c0ac84fc8673c1ccf677ccbf7c1de6d6236876b123aab7200a0";
 
 fn hex32(text: &str) -> TestResult<[u8; 32]> {
     Ok(hex::decode(text)?.try_into().map_err(|_| "not 32 bytes")?)
@@ -862,8 +932,8 @@ fn held_genesis_comes_from_the_verified_record() -> TestResult {
 
 /// Criterion 9: Vector 111's genesis term derives through
 /// `HeldGenesisOutletTerm::from_verified` from Vector 101's record under
-/// Vector 111's `c`, and Vector 111's header digest under it verifies
-/// under the reference key.
+/// Vector 111's `c`, and Vector 111's header digest is SHA-256 of the
+/// header's V3 preimage under it.
 ///
 /// Mutants killed: `rest_digest_0` over `params_hash` in place of
 /// `params_hash_0`, and over the whole record in place of `genesis_rest`.
@@ -880,25 +950,24 @@ fn vector_111_genesis_term_derives_from_the_verified_record() -> TestResult {
     );
     assert_eq!(
         hex::encode(held.term()),
-        "c2565810987fa2731794e9a9f001f1ee0f62a9c668dabab1cb610f7c5225cd16"
+        "590269d8364d67a796b54d20c6a46ad07afb8d0442336b0f175dffe1fba5c681"
     );
     let header = vector_111_header()?;
-    let digest = header.digest(&OutletContext::Genesis(held));
+    let context = OutletContext::Genesis(held);
+    let digest = header.digest(&context);
     assert_eq!(
         hex::encode(digest),
-        "5a6427abd31c9a92beb837c37e58dc6391ffcbc684a3823930a751295d71d9e3"
+        "838482363007d3e909735b67c5f42d27e1f6a72ed2c2a163f6364ae7b4b19f80"
     );
-    verify_prehash_strict(
-        &scalar_key(REFERENCE_SCALAR)?.public_key(),
-        &digest,
-        header.signature(),
-    )?;
+    let expected: [u8; 32] = Sha256::digest(header.preimage(&context)).into();
+    assert_eq!(digest, expected);
     Ok(())
 }
 
 /// Criterion 9: a genesis record of another context, the same `c` and
 /// operators with another `nonce`, yields another term, under which
-/// Vector 111's header signature does not verify.
+/// Vector 111's header has another preimage, so the operator's signature
+/// over its own context's preimage verifies nothing here.
 ///
 /// Mutant killed: a term computed from `set_digest` alone.
 #[test]
@@ -908,25 +977,29 @@ fn another_contexts_term_refuses_vector_111s_header() -> TestResult {
         ..super::record_tests::vector_101_fields()?
     };
     let unsigned = UnsignedGenesis::new(fields)?;
-    let hash = unsigned.genesis_hash();
+    let preimage = unsigned.signed_preimage();
     let signatures = vec![
-        sign_prehash_rfc6979(&scalar_key(SECONDARY_SCALAR)?, &hash)?,
-        sign_prehash_rfc6979(&scalar_key(REFERENCE_SCALAR)?, &hash)?,
+        sign(VECTOR_101_MEMBER_SEED, &preimage)?,
+        sign(VECTOR_101_ADMIN_SEED, &preimage)?,
     ];
     let other = VerifiedGenesis::for_testing(unsigned.into_record(signatures, None)?);
     let held = HeldGenesisOutletTerm::from_verified(&other);
     let own = HeldGenesisOutletTerm::from_verified(&vector_101_verified()?);
     assert_ne!(held.term(), own.term());
     let header = vector_111_header()?;
-    let digest = header.digest(&OutletContext::Genesis(held));
-    assert!(
-        verify_prehash_strict(
-            &scalar_key(REFERENCE_SCALAR)?.public_key(),
-            &digest,
-            header.signature()
-        )
-        .is_err()
+    let other_context = OutletContext::Genesis(held);
+    let own_context =
+        OutletContext::Genesis(HeldGenesisOutletTerm::from_verified(&vector_101_verified()?));
+    assert_ne!(
+        header.preimage(&other_context),
+        header.preimage(&own_context)
     );
+    let own_signature = sign(VECTOR_101_ADMIN_SEED, &header.preimage(&own_context))?;
+    assert!(!verifies(
+        VECTOR_101_ADMIN_SEED,
+        &header.preimage(&other_context),
+        &own_signature
+    )?);
     Ok(())
 }
 

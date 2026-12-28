@@ -951,8 +951,9 @@ fn context_id_bytes(context_id: &str) -> [u8; 32] {
 pub struct ContextCreator<'a> {
     /// The creator's DID.
     pub did: &'a str,
-    /// The creator identity's 65-byte wrapping public key.
-    pub wrapping_public_key: &'a [u8; 65],
+    /// The creator identity's MLKEM1024-P384 wrapping public key
+    /// (`09-security-model.md` §9.16.2).
+    pub wrapping_public_key: &'a scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
 }
 
 /// Executes the two-phase context creation flow.
@@ -1433,9 +1434,10 @@ mod tests {
             &TestEventLog,
             ContextCreator {
                 did: TEST_DID,
-                wrapping_public_key: scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
-                    .0
-                    .as_bytes(),
+                wrapping_public_key: &scp_protocol::crypto::sender_keys::generate_wrapping_keypair(
+                )
+                .expect("wrapping keypair")
+                .0,
             },
             1_700_000_000,
         )
@@ -1491,9 +1493,10 @@ mod tests {
             &provider,
             ContextCreator {
                 did: TEST_DID,
-                wrapping_public_key: scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
-                    .0
-                    .as_bytes(),
+                wrapping_public_key: &scp_protocol::crypto::sender_keys::generate_wrapping_keypair(
+                )
+                .expect("wrapping keypair")
+                .0,
             },
             CREATION_TS,
         )
@@ -1628,9 +1631,10 @@ mod tests {
             &provider,
             ContextCreator {
                 did: TEST_DID,
-                wrapping_public_key: scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
-                    .0
-                    .as_bytes(),
+                wrapping_public_key: &scp_protocol::crypto::sender_keys::generate_wrapping_keypair(
+                )
+                .expect("wrapping keypair")
+                .0,
             },
             creation_ts,
         )
@@ -1803,9 +1807,10 @@ mod tests {
             &provider,
             ContextCreator {
                 did: TEST_DID,
-                wrapping_public_key: scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
-                    .0
-                    .as_bytes(),
+                wrapping_public_key: &scp_protocol::crypto::sender_keys::generate_wrapping_keypair(
+                )
+                .expect("wrapping keypair")
+                .0,
             },
             1_000,
         )

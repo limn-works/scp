@@ -4,15 +4,16 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use scp_crypto::composite::CompositePublicKey;
+use scp_crypto::key_id::SigningPublicKey;
 use scp_did::{EntryRole, Identifier, KeyCondition, StandingCommitment};
 
 use super::change::ValidatedChange;
 use super::check::{Accepted, Signing, check_successor};
 use super::defect::Discarded;
 use super::verdicts::Strict;
-use crate::{
-    EventKind, InstalledRootSet, KeyStateSnapshot, StandingRootDeclaration, prerotation_commitment,
-};
+use crate::preimage::commitment_of;
+use crate::{EventKind, InstalledRootSet, KeyStateSnapshot, StandingRootDeclaration};
 
 /// One event of a valid chain and the state standing after it. The three
 /// states are shared with every chain that holds the event, so a fork or a
@@ -49,56 +50,76 @@ pub(super) struct ChainEvent {
 /// reader of the key state re-derives it fallibly: the one `Current` key in
 /// the service role, which must be `#active`, and the count of `Current`
 /// root members, which R3 bounds at `MAX_ROOT_SET_SIZE`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ResolvedKeys {
-    /// The one `Current` `#active` key.
-    pub(super) active: [u8; 33],
+    /// The one `Current` `#active` key, as the event that installed it
+    /// carried it in field 13.
+    pub(super) active: CompositePublicKey,
     /// The count of `Current` `RootMember` entries.
     pub(super) root_count: u32,
 }
 
-/// What an earlier event listed a P-256 point as. Keys and host wrapping
-/// keys are one space of points on a chain (§9.7.4.2 **Installation**), so
-/// a chain answers "listed earlier" for a point whatever field it sat in.
+/// What an earlier event listed a signing key's `key_id` as (§9.7.4.2
+/// **Installation**: "A key or a host wrapping key enters a chain once").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ListedPoint {
-    /// A key, installed in this role, a `Host` role with the `host_wrap_key`
-    /// listed beside it at installation. R3 discards a later snapshot that
-    /// lists the key in another role ("a key listed in a role other than the
-    /// one it was installed in") or with another wrap key ("a `Host` entry
-    /// whose `host_wrap_key` differs from the one listed when its key was
-    /// installed").
+pub(super) enum ListedKey {
+    /// A key, installed in this role, a `Host` role with the
+    /// `host_wrap_key_id` listed beside it at installation. R3 discards a
+    /// later snapshot that lists the key in another role ("a key listed in a
+    /// role other than the one it was installed in") or with another wrap key
+    /// ("a `Host` entry whose `host_wrap_key_id` differs from the one listed
+    /// when its key was installed").
     Key(EntryRole),
-    /// A `Host` entry's `host_wrap_key`.
-    HostWrapKey,
     /// A next-set key a reveal revealed.
     Revealed,
 }
 
-/// Every point an event of the chain listed, as a key in any role, as a
-/// `host_wrap_key`, or as a revealed next-set key, each at the first
-/// listing position, and the same points by their pre-rotation commitment,
-/// which commitment freshness reads (§9.7.4.2 **Installation**,
-/// **Commitment freshness**). R3 discards any second listing of a point
-/// in another field, so each point carries one [`ListedPoint`].
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct ListedPoints {
-    by_point: BTreeMap<[u8; 33], (ListedPoint, u64)>,
-    by_commitment: BTreeMap<[u8; 32], (ListedPoint, u64)>,
+/// One signing key an event of the chain listed: what it was listed as, the
+/// first listing position, and its public key, read from the field 13 that
+/// installed it or from the field 8 that revealed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListedSigningKey {
+    listed: ListedKey,
+    position: u64,
+    key: SigningPublicKey,
 }
 
-impl ListedPoints {
-    fn record(&mut self, point: [u8; 33], listed: ListedPoint, position: u64) {
-        self.by_point.entry(point).or_insert((listed, position));
+/// Every key an event of the chain listed, each at the first listing
+/// position, in the three spaces the rules compare within (§9.7.4.2
+/// **Installation**): signing keys by `key_id`, host wrapping keys by
+/// `host_wrap_key_id`, and device wrapping keys by `wrapping_key_id`. "A
+/// signing key and a wrapping key are keys of different algorithms, so no
+/// rule compares one with the other." The signing keys are kept again by
+/// their commitment, which commitment freshness reads (**Commitment
+/// freshness**).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ListedKeys {
+    signing: BTreeMap<[u8; 32], ListedSigningKey>,
+    wraps: BTreeMap<[u8; 32], u64>,
+    devices: BTreeMap<[u8; 32], u64>,
+    by_commitment: BTreeMap<[u8; 32], (ListedKey, u64)>,
+}
+
+impl ListedKeys {
+    fn record_signing(&mut self, key: &SigningPublicKey, listed: ListedKey, position: u64) {
+        self.signing
+            .entry(*key.key_id().as_bytes())
+            .or_insert_with(|| ListedSigningKey {
+                listed,
+                position,
+                key: key.clone(),
+            });
         self.by_commitment
-            .entry(prerotation_commitment(&point))
+            .entry(commitment_of(key.as_bytes()))
             .or_insert((listed, position));
     }
 
-    /// The points events through `position` listed, for the chain's prefix.
+    /// The keys events through `position` listed, for the chain's prefix.
     fn through(&self, position: u64) -> Self {
         Self {
-            by_point: filter_positions(&self.by_point, position, |(_, at)| *at),
+            signing: filter_positions(&self.signing, position, |listed| listed.position),
+            wraps: filter_positions(&self.wraps, position, |at| *at),
+            devices: filter_positions(&self.devices, position, |at| *at),
             by_commitment: filter_positions(&self.by_commitment, position, |(_, at)| *at),
         }
     }
@@ -141,7 +162,7 @@ pub(super) struct StandingState<'c> {
     /// The standing commitment at the position (R8, R4).
     pub(super) commitment: &'c StandingCommitment,
     /// What R3 resolved in the snapshot.
-    pub(super) resolved: ResolvedKeys,
+    pub(super) resolved: &'c ResolvedKeys,
 }
 
 impl<'c> StandingState<'c> {
@@ -151,7 +172,7 @@ impl<'c> StandingState<'c> {
             sequence: event.sequence,
             snapshot: &event.snapshot,
             commitment: &event.commitment,
-            resolved: event.resolved,
+            resolved: &event.resolved,
         }
     }
 }
@@ -206,23 +227,26 @@ struct State {
     identifier: Identifier,
     inception: ChainEvent,
     later: Vec<ChainEvent>,
-    /// Every point an event listed: each installed key, each installed
-    /// `Host` entry's `host_wrap_key`, and each revealed key. A host key
-    /// keeps its installed wrapping key (R3), so these are every wrapping
-    /// key the chain has listed.
-    points: ListedPoints,
+    /// Every key an event listed: each installed signing key with its
+    /// public key, each installed `Host` entry's `host_wrap_key_id`, each
+    /// installed `Device` entry's `wrapping_key_id`, and each revealed key. A
+    /// host key keeps its installed wrapping key (R3), so these are every
+    /// wrapping key the chain has listed. Every public key a later event's
+    /// snapshot names by `key_id` is here, so replay (R8) reads a key entry's
+    /// `public_key` from the one event that carried it.
+    keys: ListedKeys,
     /// Every commitment an event fixed, at the first fixing position.
     fixed: BTreeMap<[u8; 32], u64>,
-    /// Every key an event dropped `Compromised{from}`: the key, then `from`
+    /// Every key an event dropped `Compromised{from}`, by `key_id`: `from`
     /// and the dropping event's position. A key list names a dropped key
     /// only in the event that drops it (R8), so this is the one place a
     /// reader finds the entry once later events stand above it.
-    compromised: BTreeMap<[u8; 33], (u64, u64)>,
+    compromised: BTreeMap<[u8; 32], (u64, u64)>,
     /// Every key an event dropped, in any condition other than `Current`,
-    /// and the dropping event's position. A key list names a dropped key
-    /// only in the event that drops it (R8), and a key's drop is final in
-    /// every role (§9.7.4.2 **Installation**), so each key has one.
-    dropped: BTreeMap<[u8; 33], u64>,
+    /// by `key_id`, and the dropping event's position. A key list names a
+    /// dropped key only in the event that drops it (R8), and a key's drop is
+    /// final in every role (§9.7.4.2 **Installation**), so each key has one.
+    dropped: BTreeMap<[u8; 32], u64>,
 }
 
 /// A `RootRecovery` on a chain: its sequence and its preimage digest
@@ -243,7 +267,7 @@ impl ValidatedChain {
                 identifier,
                 inception: accepted.event.clone(),
                 later: Vec::new(),
-                points: ListedPoints::default(),
+                keys: ListedKeys::default(),
                 fixed: BTreeMap::new(),
                 compromised: BTreeMap::new(),
                 dropped: BTreeMap::new(),
@@ -261,62 +285,70 @@ impl ValidatedChain {
 
     fn record(&mut self, accepted: &Accepted) {
         let position = accepted.event.sequence;
-        let points = &mut self.state.points;
-        for (key, role) in &accepted.installed {
-            points.record(*key, ListedPoint::Key(*role), position);
-            if let Some(wrap) = role.wrap_key() {
-                points.record(wrap, ListedPoint::HostWrapKey, position);
+        let keys = &mut self.state.keys;
+        for (entry, verified) in &accepted.installed {
+            if let Some(verified) = verified {
+                keys.record_signing(verified.key(), ListedKey::Key(entry.role), position);
+            } else {
+                keys.devices.entry(entry.key_id).or_insert(position);
+            }
+            if let Some(wrap) = entry.role.wrap_key_id() {
+                keys.wraps.entry(wrap).or_insert(position);
             }
         }
         for key in &accepted.revealed {
-            points.record(*key, ListedPoint::Revealed, position);
+            keys.record_signing(
+                &SigningPublicKey::SlhDsaSha2_192s(*key),
+                ListedKey::Revealed,
+                position,
+            );
         }
         for commitment in &accepted.fixed {
             self.state.fixed.entry(*commitment).or_insert(position);
         }
         for entry in &accepted.effect.dropped_keys {
-            self.state.dropped.entry(entry.key).or_insert(position);
+            self.state.dropped.entry(entry.key_id).or_insert(position);
             if entry.condition == KeyCondition::Compromised {
                 self.state
                     .compromised
-                    .entry(entry.key)
+                    .entry(entry.key_id)
                     .or_insert((entry.compromised_from, position));
             }
         }
     }
 
     /// The `from` of the `Compromised` entry an event of the chain lists for
-    /// `key`, a SEC1 compressed point, wherever on the chain that event
+    /// the key whose `key_id` is `key_id`, wherever on the chain that event
     /// sits (`09-security-model.md` §9.7.1, "The class reads that entry
-    /// wherever on the chain it sits"), or `None` when no event drops `key`
-    /// `Compromised`. One map lookup, whatever the chain's length.
+    /// wherever on the chain it sits"), or `None` when no event drops that
+    /// key `Compromised`. One map lookup, whatever the chain's length.
     #[must_use]
-    pub fn compromised_from(&self, key: &[u8; 33]) -> Option<u64> {
-        self.state.compromised.get(key).map(|(from, _)| *from)
+    pub fn compromised_from(&self, key_id: &[u8; 32]) -> Option<u64> {
+        self.state.compromised.get(key_id).map(|(from, _)| *from)
     }
 
     /// Whether the event at `position` is the event of the chain that drops
-    /// `key`, a SEC1 compressed point, from `Current`: the state-carrying
+    /// the key whose `key_id` is `key_id` from `Current`: the state-carrying
     /// event whose key list first names it in another condition (§9.7.4.2
     /// R8). An event that carries no key list, such as a
     /// `CommitmentRollover`, drops no key. One map lookup, whatever the
     /// chain's length.
     #[must_use]
-    pub(crate) fn drops_at(&self, key: &[u8; 33], position: u64) -> bool {
-        self.state.dropped.get(key) == Some(&position)
+    pub(crate) fn drops_at(&self, key_id: &[u8; 32], position: u64) -> bool {
+        self.state.dropped.get(key_id) == Some(&position)
     }
 
-    /// The position of the event of the chain that drops `key`, a SEC1
-    /// compressed point, in a condition other than `Current`, when that
+    /// The position of the event of the chain that drops the key whose
+    /// `key_id` is `key_id`, in a condition other than `Current`, when that
     /// position is above `after`; `None` otherwise, `after` at or past the
     /// head included. A key list names a dropped key only in the event that
     /// drops it (§9.7.4.2 R8), so that event is the first one that lists the
     /// key other than `Current`. One map lookup, whatever the chain's length.
     #[must_use]
-    pub(crate) fn first_drop_after(&self, key: &[u8; 33], after: u64) -> Option<u64> {
+    pub(crate) fn first_drop_after(&self, key_id: &[u8; 32], after: u64) -> Option<u64> {
         self.state
             .dropped
-            .get(key)
+            .get(key_id)
             .copied()
             .filter(|position| *position > after)
     }
@@ -501,20 +533,43 @@ impl ValidatedChain {
         self.head().sequence.saturating_add(1)
     }
 
-    /// What an event of the chain listed `point` as, in any field.
-    pub(super) fn listed(&self, point: &[u8; 33]) -> Option<ListedPoint> {
+    /// What an event of the chain listed the signing key whose `key_id` is
+    /// `key_id` as.
+    pub(super) fn listed_signing(&self, key_id: &[u8; 32]) -> Option<ListedKey> {
         self.state
-            .points
-            .by_point
-            .get(point)
-            .map(|(listed, _)| *listed)
+            .keys
+            .signing
+            .get(key_id)
+            .map(|listed| listed.listed)
     }
 
-    /// What an event of the chain listed the point whose pre-rotation
-    /// commitment is `commitment` as, in any field.
-    pub(super) fn listed_commitment(&self, commitment: &[u8; 32]) -> Option<ListedPoint> {
+    /// The public key of the signing key whose `key_id` is `key_id`, as the
+    /// event of the chain that installed or revealed it carried it.
+    pub(super) fn signing_key(&self, key_id: &[u8; 32]) -> Option<&SigningPublicKey> {
         self.state
-            .points
+            .keys
+            .signing
+            .get(key_id)
+            .map(|listed| &listed.key)
+    }
+
+    /// Whether an event of the chain listed `wrap_key_id` as a `Host`
+    /// entry's `host_wrap_key_id`.
+    pub(super) fn listed_wrap(&self, wrap_key_id: &[u8; 32]) -> bool {
+        self.state.keys.wraps.contains_key(wrap_key_id)
+    }
+
+    /// Whether an event of the chain listed `key_id` as a `Device` entry's
+    /// `wrapping_key_id`.
+    pub(super) fn listed_device(&self, key_id: &[u8; 32]) -> bool {
+        self.state.keys.devices.contains_key(key_id)
+    }
+
+    /// What an event of the chain listed the signing key whose commitment,
+    /// the commitment construction over its encoding, is `commitment` as.
+    pub(super) fn listed_commitment(&self, commitment: &[u8; 32]) -> Option<ListedKey> {
+        self.state
+            .keys
             .by_commitment
             .get(commitment)
             .map(|(listed, _)| *listed)
@@ -568,7 +623,7 @@ impl ValidatedChain {
                     .filter(|event| event.sequence <= position)
                     .cloned()
                     .collect(),
-                points: self.state.points.through(position),
+                keys: self.state.keys.through(position),
                 fixed: filter_positions(&self.state.fixed, position, |at| *at),
                 compromised: filter_positions(&self.state.compromised, position, |(_, at)| *at),
                 dropped: filter_positions(&self.state.dropped, position, |at| *at),
@@ -594,181 +649,13 @@ impl ValidatedChain {
 
 /// The entries of `map` whose position, which `at` reads from the value,
 /// is at or before `position`: the state a prefix through `position` holds.
-fn filter_positions<K: Ord + Copy, V: Copy>(
+fn filter_positions<K: Ord + Copy, V: Clone>(
     map: &BTreeMap<K, V>,
     position: u64,
     at: impl Fn(&V) -> u64,
 ) -> BTreeMap<K, V> {
     map.iter()
         .filter(|(_, value)| at(value) <= position)
-        .map(|(key, value)| (*key, *value))
+        .map(|(key, value)| (*key, value.clone()))
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-
-    use super::{RootRecoveryAt, ValidatedChain};
-    use crate::{EntryVerdict, EventKind, validate_entry};
-
-    /// Spec 25 Vector 41's preimage.
-    const V41_PREIMAGE: &str = concat!(
-        "5343502d4b454c2d4556454e542d56313a010000000000000000000000000000",
-        "0000000000000000000000000000000000000000000000000000000000000000",
-        "0000000000000000000000000000000000000000000000000000000000000100",
-        "00000001010000000000000001033b1cac23f45cf1cdfdf0b32f8f777b99166c",
-        "1b69649c2295b1517883d47f3027000000010000000100000002033b1cac23f4",
-        "5cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f30270101000000",
-        "000000000001010223702a648232f2d00713de9289753c2fbd4c4efa7e1e3390",
-        "5e3723a412b20aea020100000000000000000101020000000000000000000000",
-        "000000000000000000000000000000000000000000000000000100000001421b",
-        "e508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb0101",
-        "00000001",
-    );
-    /// Spec 25 Vector 41's raw signature.
-    const V41_SIGNATURE: &str = concat!(
-        "8d5c42a8f3082785c0edf45ab32a83281a6aab252cbad008388a6ea7bf52da05",
-        "35819066579126c5f4f369fbbe38e8c1a7be35abc913219e517265455a0e9f59",
-    );
-    /// Spec 25 Vector 41's identifier.
-    const V41_IDENTIFIER: &str = "ebc1e8772eea5bd4c8c6e7a6f4e741f1e944a585fd40f9bae2e14749355c7e1f";
-    /// Spec 25 Vector 54's preimage: `RootRecovery{CoSigns}` on Vector 41.
-    const V54_PREIMAGE: &str = concat!(
-        "5343502d4b454c2d4556454e542d56313a04ebc1e8772eea5bd4c8c6e7a6f4e7",
-        "41f1e944a585fd40f9bae2e14749355c7e1f0000000000000001c339ba3c070f",
-        "c055d1d5818108d2d246097338f745991112a2a170e6d7845e08010000000100",
-        "0000000100000000010000000001010000000101000000010100000001026fc6",
-        "523b7b1e22ff3fbce8740cfbb7cbc816501864bf40f683db69c860d1a6700000",
-        "0001034c3e84e8da62f05b0a280d5a0426e24bde13c6fa023c567333bece3bc1",
-        "497c53000000010000000100000004034c3e84e8da62f05b0a280d5a0426e24b",
-        "de13c6fa023c567333bece3bc1497c53010100000000000000000101026188be",
-        "77992cb98024f995da162f844f534e4a7f8fca8dc7b1d0cb4b54ce4c64020100",
-        "000000000000000101033b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c",
-        "2295b1517883d47f30270102000000000000000001010223702a648232f2d007",
-        "13de9289753c2fbd4c4efa7e1e33905e3723a412b20aea020200000000000000",
-        "0001010200000000000000000000000000000000000000000000000000000000",
-        "0000000000000000010000000141def207e7438655edf2766aa2fe0c96ef5f89",
-        "8233fb5ba16c56a3f7765aa8bd010100000001",
-    );
-    /// Spec 25 Vector 54's signature field.
-    const V54_SIGNATURE_FIELD: &str = concat!(
-        "5f9fa7fae82dfbfce83ff79e0aa55515825f95b934be3e8116b0ceffe9b8a00c",
-        "60687affb344e491604c5c7c3c9cbb0525b4968a02098b6cb6067712553c26b8",
-        "091d998f4779e52e2b80803dd6539a150aabb3919146fcef6f758badecf32fa6",
-        "0f825eb890fd326acc65a4d7e1ad5b58762b8ac930e0dd9ff4c3135fb9b8094e",
-        "9853f4b6fc7575984c18e4d7b8e803137c596476351abd737595774fc479949a",
-        "61c4abb2b5cd9c9c195aab49a109b479bb94818122d429b579a0f7ab945203ae",
-    );
-    /// Spec 25 Vector 55's preimage: `RootRecovery{Lost}` on Vector 41.
-    const V55_PREIMAGE: &str = concat!(
-        "5343502d4b454c2d4556454e542d56313a04ebc1e8772eea5bd4c8c6e7a6f4e7",
-        "41f1e944a585fd40f9bae2e14749355c7e1f0000000000000001c339ba3c070f",
-        "c055d1d5818108d2d246097338f745991112a2a170e6d7845e08020000000100",
-        "00000001000000000101000000010100000001026fc6523b7b1e22ff3fbce874",
-        "0cfbb7cbc816501864bf40f683db69c860d1a67000000001026bf1355bb40ab8",
-        "6b1f3d2e776e08da67e754a5dfeeb706b67d7483d09451c4ce00000001000000",
-        "0100000004026bf1355bb40ab86b1f3d2e776e08da67e754a5dfeeb706b67d74",
-        "83d09451c4ce01010000000000000000010103b7fe460356f0d94ff2bb085ed1",
-        "6157ae327b7769f2823ca829077110f05fb4a502010000000000000000010103",
-        "3b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f3027",
-        "0102000000000000000001010223702a648232f2d00713de9289753c2fbd4c4e",
-        "fa7e1e33905e3723a412b20aea02020000000000000000010102000000000000",
-        "0000000000000000000000000000000000000000000000000000000000000100",
-        "000001cb05862aec3a89bd73c5e2d10a61d6483d945c72036bdf62dd880a9ff7",
-        "d4d6f0010100000001",
-    );
-    /// Spec 25 Vector 55's signature field.
-    const V55_SIGNATURE_FIELD: &str = concat!(
-        "9a4a671c018b358aaa38ed03679599a92742c2ffeec6cb80f424aa13fce42f2d",
-        "28ac61a8ca9508812ab4ed13df39f771899b4ccc39da65adfa12c2d5ea80465f",
-        "a50bb861091e32b49a4ab915f92ffa4e31ebb3005d43512ec91009beb3c37d08",
-        "05d20bb0c46e4550264e24080515691d128cafe9f42429c2cce43bd63a2aec38",
-    );
-
-    fn unit(preimage_hex: &str, signature_hex: &str) -> Vec<u8> {
-        let preimage = hex::decode(preimage_hex).unwrap();
-        let mut unit = u32::try_from(preimage.len())
-            .unwrap()
-            .to_be_bytes()
-            .to_vec();
-        unit.extend_from_slice(&preimage);
-        unit.extend_from_slice(&hex::decode(signature_hex).unwrap());
-        unit
-    }
-
-    /// Vector 41 followed by the unit, validated as one chain.
-    fn on_v41(successor: &[u8]) -> (ValidatedChain, usize) {
-        let identifier = scp_did::Identifier::from_bytes(
-            hex::decode(V41_IDENTIFIER).unwrap().try_into().unwrap(),
-        );
-        let v41 = unit(V41_PREIMAGE, V41_SIGNATURE);
-        let units: [&[u8]; 2] = [&v41, successor];
-        let validation = validate_entry(&identifier, &units);
-        assert!(
-            validation.discarded.is_empty(),
-            "{:?}",
-            validation.discarded
-        );
-        let chain = match &validation.verdict {
-            EntryVerdict::Valid { chains } => chains.single().cloned(),
-            EntryVerdict::InceptionInvalid { .. } | EntryVerdict::NoInception => None,
-        };
-        (chain.expect("one valid chain"), v41.len())
-    }
-
-    #[test]
-    fn vector_54_revealing_event_is_root_cosigned() {
-        let v54 = unit(V54_PREIMAGE, V54_SIGNATURE_FIELD);
-        let (chain, v41_len) = on_v41(&v54);
-        let events: Vec<_> = chain.events().collect();
-        assert_eq!(events.len(), 2);
-        assert!(
-            !events[0].reveal_root_cosigned,
-            "the inception has no predecessor"
-        );
-        assert_eq!(events[0].unit.len(), v41_len);
-        assert_eq!(events[1].kind, EventKind::RootRecovery);
-        assert!(events[1].reveal_root_cosigned);
-        assert_eq!(events[1].unit, v54.as_slice());
-    }
-
-    #[test]
-    fn vector_55_lost_recovery_is_not_root_cosigned() {
-        let v55 = unit(V55_PREIMAGE, V55_SIGNATURE_FIELD);
-        let (chain, _) = on_v41(&v55);
-        let events: Vec<_> = chain.events().collect();
-        assert_eq!(events[1].kind, EventKind::RootRecovery);
-        assert!(!events[1].reveal_root_cosigned);
-        assert_eq!(events[1].unit, v55.as_slice());
-    }
-
-    #[test]
-    fn latest_root_recovery_at_names_the_recovery_event() {
-        let v54 = unit(V54_PREIMAGE, V54_SIGNATURE_FIELD);
-        let (chain, _) = on_v41(&v54);
-        let digest = chain.head_digest();
-        assert_eq!(
-            chain.latest_root_recovery_at(),
-            Some(RootRecoveryAt {
-                sequence: 1,
-                digest
-            })
-        );
-        let v41 = chain.prefix(0).unwrap();
-        assert_eq!(v41.latest_root_recovery_at(), None);
-    }
-
-    #[test]
-    fn shared_prefix_len_reads_digests() {
-        let (v54, _) = on_v41(&unit(V54_PREIMAGE, V54_SIGNATURE_FIELD));
-        let (v55, _) = on_v41(&unit(V55_PREIMAGE, V55_SIGNATURE_FIELD));
-        assert_eq!(v54.shared_prefix_len(&v55), 1);
-        assert_eq!(v54.shared_prefix_len(&v54), 2);
-        let v41 = v54.prefix(0).unwrap();
-        assert_eq!(v41.shared_prefix_len(&v55), 1);
-        assert_eq!(v55.shared_prefix_len(&v41), 1);
-        assert_eq!(v41.len(), 1);
-        assert_eq!(v54.len(), 2);
-    }
 }

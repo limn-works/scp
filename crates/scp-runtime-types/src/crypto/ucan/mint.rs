@@ -14,28 +14,40 @@
 //!
 //! [`delegate_ucan`] creates a delegated UCAN from an existing parent token.
 //! Delegation enforces attenuation (capabilities can only narrow, never widen)
-//! and links to the parent via its CID in the proof chain.
+//! and links to the parent via its identifier in the proof chain.
 //!
-//! # CID computation
+//! # Identifier
 //!
-//! [`compute_cid`] produces a content identifier for a UCAN token, used as the
-//! key in proof chains (`prf`) and revocation lists. The CID is a SHA-256 hash
-//! of the encoded JWT, multibase-encoded with a `bafyrei` prefix following the
-//! CID v1 / raw codec / sha2-256 convention.
+//! [`compute_cid`] returns a token's UCAN identifier, the one identifier
+//! `scp_protocol::crypto::ucan::revoke::ucan_identifier` computes over the JWS
+//! signing input (`09-security-model.md` §9.5.2). Proof chains (`prf`),
+//! proof resolvers and revocation lists all key a token by it.
+//!
+//! # Composite signing
+//!
+//! [`unsigned_ucan_composite`] builds the same token under the composite
+//! header of `09-security-model.md` §9.5.2 (`alg` `SCP-MLDSA87-ES384`, `kid`
+//! `#active`) for a signer that holds the identity's composite `#active` key;
+//! [`UnsignedCompositeUcan::signed`] assembles the token from that key's
+//! signature over the whole signing preimage.
 //!
 //! See ADR-009 in `.docs/adrs/phase-2.md` and ADR-016 in `.docs/adrs/phase-3.md`.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use sha2::{Digest, Sha256};
 
 use scp_clock::Clock;
 use scp_platform::traits::{KeyCustody, KeyHandle};
 
 use std::collections::HashSet;
 
+use scp_crypto::signature_field::ScpSignature;
 use scp_did::SigningKeyId;
+use scp_protocol::crypto::canonical::SignedPreimage;
 use scp_protocol::crypto::ucan::capability::{CapabilityUri, verify_ceiling_compliance};
+use scp_protocol::crypto::ucan::composite::{
+    ACTIVE_KID, assemble_composite_token, composite_signing_input,
+};
 use scp_protocol::crypto::ucan::nonce::generate_nonce;
 use scp_protocol::crypto::ucan::{Attenuation, UcanError, UcanHeader, UcanPayload, UcanToken};
 
@@ -544,42 +556,93 @@ impl UnsignedUcan {
     }
 }
 
-/// Builds the UCAN [`mint_ucan`] builds, with the ES256 header, for a P-256
-/// signer to sign.
+/// A UCAN built, checked and encoded under the composite header, waiting for
+/// the composite `#active` signature over
+/// [`UnsignedCompositeUcan::signing_input`] (`09-security-model.md` §9.5.2).
+#[derive(Debug, Clone)]
+pub struct UnsignedCompositeUcan {
+    header: UcanHeader,
+    payload: UcanPayload,
+    signing_input: SignedPreimage,
+}
+
+impl UnsignedCompositeUcan {
+    /// The §9.5.2 signing preimage the composite `#active` key signs whole
+    /// under `SCP-ACTIVE-SIGNATURE-V1`.
+    #[must_use]
+    pub const fn signing_input(&self) -> &SignedPreimage {
+        &self.signing_input
+    }
+
+    /// The header the signing input encodes.
+    #[must_use]
+    pub const fn header(&self) -> &UcanHeader {
+        &self.header
+    }
+
+    /// The payload the signing input encodes.
+    #[must_use]
+    pub const fn payload(&self) -> &UcanPayload {
+        &self.payload
+    }
+
+    /// The token carrying `signature`, the composite signature field over
+    /// the signing input.
+    ///
+    /// # Errors
+    ///
+    /// [`UcanError::MalformedToken`] when the token cannot be assembled.
+    pub fn signed(self, signature: &ScpSignature) -> Result<UcanToken, UcanError> {
+        assemble_composite_token(&self.header, &self.payload, signature)
+            .map_err(|e| UcanError::MalformedToken(e.to_string()))
+    }
+}
+
+/// Builds the UCAN [`mint_ucan`] builds, with the composite header, for a
+/// signer holding the composite `#active` key to sign.
 ///
-/// The header is [`UcanHeader::es256`] (`09-security-model.md` §9.5, "UCAN
-/// signing"; SCP-407 criterion 6). `params.issuer_key` is not read: the
-/// signer holds the key.
+/// The header is [`UcanHeader::composite`] (`09-security-model.md` §9.5.2,
+/// "UCAN signing"). `params.issuer_key` is not read: the signer holds the
+/// key.
 ///
 /// # Errors
 ///
 /// [`mint_ucan`]'s validation errors, and
 /// [`UcanError::KeyScopeMismatch`] when `params.signing_key_id` or
-/// `params.key_scope` names a key other than `#active`, because an ES256
+/// `params.key_scope` names a key other than `#active`, because a composite
 /// UCAN is signed under `#active` only.
-pub fn unsigned_ucan_es256(
+pub fn unsigned_ucan_composite(
     params: &MintParams<'_>,
     clock: &dyn Clock,
-) -> Result<UnsignedUcan, UcanError> {
+) -> Result<UnsignedCompositeUcan, UcanError> {
     if let Some(signing_key_id) = params.signing_key_id.as_ref()
         && *signing_key_id != SigningKeyId::Active
     {
         return Err(UcanError::KeyScopeMismatch {
-            expected_scope: scp_protocol::crypto::ucan::ES256_KID.to_owned(),
+            expected_scope: ACTIVE_KID.to_owned(),
             actual_kid: signing_key_id.as_fragment().to_owned(),
         });
     }
     if let Some(key_scope) = params.key_scope
         && key_scope != SigningKeyId::Active
     {
-        // The ES256 header names `kid` `#active`; a token whose
+        // The composite header names `kid` `#active`; a token whose
         // `scp_key_scope` names another key fails validation's kid check.
         return Err(UcanError::KeyScopeMismatch {
             expected_scope: key_scope.as_fragment().to_owned(),
-            actual_kid: scp_protocol::crypto::ucan::ES256_KID.to_owned(),
+            actual_kid: ACTIVE_KID.to_owned(),
         });
     }
-    build_unsigned(params, UcanHeader::es256(), clock)
+    let UnsignedUcan {
+        header, payload, ..
+    } = build_unsigned(params, UcanHeader::composite(), clock)?;
+    let signing_input = composite_signing_input(&header, &payload)
+        .map_err(|e| UcanError::MalformedToken(e.to_string()))?;
+    Ok(UnsignedCompositeUcan {
+        header,
+        payload,
+        signing_input,
+    })
 }
 
 /// Every check and encoding step of [`mint_ucan`] except the signature.
@@ -699,33 +762,17 @@ fn build_unsigned(
 // CID computation
 // ---------------------------------------------------------------------------
 
-/// Computes the content identifier (CID) for a UCAN token.
+/// The UCAN identifier of `token`, the key of proof chains (`prf`), proof
+/// resolvers and revocation lists.
 ///
-/// The CID is used as the key in proof chains (`prf` field) and revocation
-/// lists. It is computed as the SHA-256 hash of the encoded JWT string,
-/// hex-encoded with a `bafyrei` prefix following the CID v1 / raw codec /
-/// sha2-256 convention used throughout SCP.
-///
-/// # Determinism
-///
-/// The CID is deterministic: the same encoded token always produces the same
-/// CID. This is critical for revocation (a revoked CID must match the token
-/// it was computed from) and proof chain integrity.
-///
-/// See ADR-016 acceptance criteria 4 and 5.
+/// It is [`ucan_identifier`](scp_protocol::crypto::ucan::revoke::ucan_identifier)
+/// of the encoded token: 64 lowercase hex characters of the SHA-256 of the JWS
+/// signing input, which leaves the signature out (`09-security-model.md`
+/// §9.5.2). A token's identifier is the same whatever signature it carries,
+/// so a revocation matches every signature over the same claims.
 #[must_use]
 pub fn compute_cid(token: &UcanToken) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(token.encoded.as_bytes());
-    let hash = hasher.finalize();
-
-    let hex = hash.iter().fold(String::with_capacity(64), |mut acc, b| {
-        use std::fmt::Write;
-        let _ = write!(acc, "{b:02x}");
-        acc
-    });
-
-    format!("bafyrei{hex}")
+    scp_protocol::crypto::ucan::revoke::ucan_identifier(&token.encoded)
 }
 
 // ---------------------------------------------------------------------------
@@ -1332,7 +1379,7 @@ mod tests {
     // -------------------------------------------------------------------
 
     #[tokio::test]
-    async fn compute_cid_returns_bafyrei_prefix() {
+    async fn compute_cid_is_the_ucan_identifier_over_the_signing_input() {
         let (custody, key_handle, issuer_did) = setup_custody().await;
         let caps = vec!["messages:write".to_owned()];
 
@@ -1357,10 +1404,16 @@ mod tests {
             .unwrap();
         let cid = compute_cid(&token);
 
-        assert!(
-            cid.starts_with("bafyrei"),
-            "CID must start with 'bafyrei' prefix, got: {cid}"
+        assert_eq!(
+            cid,
+            scp_protocol::crypto::ucan::revoke::ucan_identifier(&token.encoded)
         );
+        // The identifier leaves the signature out: another signature segment
+        // over the same signing input keeps it.
+        let (signing_input, _signature) = token.encoded.rsplit_once('.').unwrap();
+        let mut resigned = token.clone();
+        resigned.encoded = format!("{signing_input}.AAAA");
+        assert_eq!(compute_cid(&resigned), cid);
     }
 
     #[tokio::test]
@@ -1456,14 +1509,11 @@ mod tests {
             .unwrap();
         let cid = compute_cid(&token);
 
-        // "bafyrei" (7 chars) + 64 hex chars (SHA-256) = 71 chars total.
-        assert_eq!(cid.len(), 7 + 64, "CID must be 'bafyrei' + 64 hex chars");
-
-        // The hex portion must be valid hex.
-        let hex_part = &cid[7..];
+        // 64 lowercase hex characters of a SHA-256 digest.
+        assert_eq!(cid.len(), 64, "the identifier is 64 hex characters");
         assert!(
-            hex_part.chars().all(|c| c.is_ascii_hexdigit()),
-            "CID hex portion must be valid hex"
+            cid.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+            "the identifier is lowercase hex"
         );
     }
 

@@ -26,8 +26,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
 use scp_did::DID;
-use scp_protocol::crypto::hpke::p256::P256Point;
+use scp_protocol::crypto::hpke::mlkem1024p384 as hpke;
 
 // ContextManager type deleted in ADR-049 §15; recovery binds to
 // the supervisor directly.
@@ -306,19 +307,61 @@ pub struct ContactNotification {
 /// Includes the set of enrolled device public keys (to distribute the new PSK
 /// via HPKE) and optionally a compromised device to exclude.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "PskRotationParamsWire", into = "PskRotationParamsWire")]
 pub struct PskRotationParams {
     /// The identity DID. Bound into the HPKE `info` for each wrapped PSK
     /// (`"scp-private-state-v1" || len(did) || did || "psk-rotate"`, §3.7.2),
     /// preventing a wrap intended for one identity from opening under another.
     pub did: String,
 
-    /// `DHKEM(P-256)` public keys (65-byte uncompressed points) of all
-    /// enrolled devices. Decoding validates each point (§9.5).
-    pub enrolled_device_pubkeys: Vec<P256Point>,
+    /// MLKEM1024-P384 public keys (1,665 bytes each) of all enrolled
+    /// devices. Decoding validates each key (§9.5).
+    pub enrolled_device_pubkeys: Vec<MlKem1024P384PublicKey>,
 
-    /// If the compromise involved a device, its `DHKEM(P-256)` public key to
+    /// If the compromise involved a device, its MLKEM1024-P384 public key to
     /// exclude from new PSK distribution.
-    pub compromised_device_pubkey: Option<P256Point>,
+    pub compromised_device_pubkey: Option<MlKem1024P384PublicKey>,
+}
+
+/// [`PskRotationParams`] on the wire: each device key as its 1,665-byte
+/// encoding, validated on decode (§9.5).
+#[derive(Serialize, Deserialize)]
+struct PskRotationParamsWire {
+    did: String,
+    enrolled_device_pubkeys: Vec<WireDeviceKey>,
+    compromised_device_pubkey: Option<WireDeviceKey>,
+}
+
+/// One device key on the wire.
+#[derive(Serialize, Deserialize)]
+struct WireDeviceKey(#[serde(with = "hpke::serde_public_key")] MlKem1024P384PublicKey);
+
+impl From<PskRotationParamsWire> for PskRotationParams {
+    fn from(wire: PskRotationParamsWire) -> Self {
+        Self {
+            did: wire.did,
+            enrolled_device_pubkeys: wire
+                .enrolled_device_pubkeys
+                .into_iter()
+                .map(|key| key.0)
+                .collect(),
+            compromised_device_pubkey: wire.compromised_device_pubkey.map(|key| key.0),
+        }
+    }
+}
+
+impl From<PskRotationParams> for PskRotationParamsWire {
+    fn from(params: PskRotationParams) -> Self {
+        Self {
+            did: params.did,
+            enrolled_device_pubkeys: params
+                .enrolled_device_pubkeys
+                .into_iter()
+                .map(WireDeviceKey)
+                .collect(),
+            compromised_device_pubkey: params.compromised_device_pubkey.map(WireDeviceKey),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -730,8 +773,9 @@ const PSK_HPKE_INFO_PREFIX: &[u8] = b"scp-private-state-v1";
 /// Purpose string for PSK rotation re-wraps (§3.7.2, spec edit S5).
 const PSK_PURPOSE_ROTATE: &[u8] = b"psk-rotate";
 
-/// Wire length of a wrapped PSK: HPKE `enc` (65) || `ct` (48) = 113 bytes.
-const WRAPPED_PSK_LEN: usize = 65 + 48;
+/// Wire length of a wrapped PSK: HPKE `enc` (1,665) || `ct` (48) = 1,713
+/// bytes.
+const WRAPPED_PSK_LEN: usize = hpke::ENC_LEN + 32 + hpke::TAG_LEN;
 
 /// Builds the §3.7.2 PSK HPKE `info`:
 /// `"scp-private-state-v1" || BE32(len(did)) || did || purpose`.
@@ -740,37 +784,50 @@ const WRAPPED_PSK_LEN: usize = 65 + 48;
 /// fixed-version UTF-8 string with no length prefix. The `aad` is empty — the
 /// `info` binds the DID and a fresh HPKE context is used per device, so there
 /// is no cross-recipient substitution surface.
-fn build_psk_hpke_info(did: &str, purpose: &[u8]) -> Vec<u8> {
-    let did_bytes = did.as_bytes();
-    let mut info =
-        Vec::with_capacity(PSK_HPKE_INFO_PREFIX.len() + 4 + did_bytes.len() + purpose.len());
-    info.extend_from_slice(PSK_HPKE_INFO_PREFIX);
-    #[allow(clippy::cast_possible_truncation)] // DID length << u32::MAX
-    let did_len = did_bytes.len() as u32;
-    info.extend_from_slice(&did_len.to_be_bytes());
-    info.extend_from_slice(did_bytes);
-    info.extend_from_slice(purpose);
-    info
-}
-
-/// Wraps a 32-byte PSK for a single device via RFC 9180 HPKE Base mode
-/// (§3.7.2) over the §9.5 suite: `DHKEM(P-256, HKDF-SHA256)`, `HKDF-SHA256`,
-/// `AES-128-GCM`.
-///
-/// Returns `wrapped` = `enc(65) || ct(48)` = 113 bytes. The `info` binds the
-/// identity `did` and the `purpose` string (`"psk-rotate"` for rotation
-/// re-wraps); `aad` is empty.
 ///
 /// # Errors
 ///
-/// The [`HpkeError`](scp_protocol::crypto::hpke::HpkeError) of the seal.
+/// [`HpkeError::SealFailed`](scp_protocol::crypto::hpke::HpkeError::SealFailed)
+/// for a DID of 2^32 bytes or more.
+fn build_psk_hpke_info(
+    did: &str,
+    purpose: &[u8],
+) -> Result<Vec<u8>, scp_protocol::crypto::hpke::HpkeError> {
+    let did_bytes = did.as_bytes();
+    let did_len = u32::try_from(did_bytes.len()).map_err(|_| {
+        scp_protocol::crypto::hpke::HpkeError::SealFailed(format!(
+            "DID of {} bytes exceeds the 4-byte length prefix",
+            did_bytes.len()
+        ))
+    })?;
+    let mut info =
+        Vec::with_capacity(PSK_HPKE_INFO_PREFIX.len() + 4 + did_bytes.len() + purpose.len());
+    info.extend_from_slice(PSK_HPKE_INFO_PREFIX);
+    info.extend_from_slice(&did_len.to_be_bytes());
+    info.extend_from_slice(did_bytes);
+    info.extend_from_slice(purpose);
+    Ok(info)
+}
+
+/// Wraps a 32-byte PSK for a single device via RFC 9180 HPKE Base mode
+/// (§3.7.2) over the §9.5 suite: MLKEM1024-P384, HKDF-SHA384, AES-256-GCM.
+///
+/// Returns `wrapped` = `enc(1,665) || ct(48)` = 1,713 bytes. The `info` binds
+/// the identity `did` and the `purpose` string (`"psk-rotate"` for rotation
+/// re-wraps); `aad` is empty. The device opens it through its custody's
+/// `decapsulate` (ADR-073 decision 7).
+///
+/// # Errors
+///
+/// The [`HpkeError`](scp_protocol::crypto::hpke::HpkeError) of the `info` or
+/// the seal.
 fn wrap_psk_for_device(
     psk: &[u8; 32],
-    device_pk: &P256Point,
+    device_pk: &MlKem1024P384PublicKey,
     did: &str,
 ) -> Result<Vec<u8>, scp_protocol::crypto::hpke::HpkeError> {
-    let info = build_psk_hpke_info(did, PSK_PURPOSE_ROTATE);
-    let (enc, ct) = scp_protocol::crypto::hpke::p256::seal(device_pk, &info, &[], psk)?;
+    let info = build_psk_hpke_info(did, PSK_PURPOSE_ROTATE)?;
+    let (enc, ct) = hpke::seal(device_pk, &info, &[], psk)?;
 
     let mut wrapped = Vec::with_capacity(WRAPPED_PSK_LEN);
     wrapped.extend_from_slice(enc.as_bytes());
@@ -1223,16 +1280,16 @@ impl RecoveryBackend for ProductionRecoveryBackend {
         // Step 6: Rotate the PSK and re-encrypt identity private state.
         //
         // Generate a fresh 32-byte PSK, then wrap it for each enrolled
-        // device's DHKEM(P-256) public key (excluding the compromised device
-        // if specified) with HPKE Base mode, the §9.5 suite the sender key
-        // wrapping of §9.16.2 also uses.
+        // device's MLKEM1024-P384 public key (excluding the compromised
+        // device if specified) with HPKE Base mode, the §9.5 suite the sender
+        // key wrapping of §9.16.2 also uses.
         // The wrapped PSKs are distributed as a recovery notification.
 
         use rand::RngCore as _;
         use zeroize::Zeroizing;
 
         // Filter out the compromised device, if any.
-        let eligible_devices: Vec<&P256Point> = params
+        let eligible_devices: Vec<&MlKem1024P384PublicKey> = params
             .enrolled_device_pubkeys
             .iter()
             .filter(|pk| params.compromised_device_pubkey.as_ref() != Some(*pk))
@@ -1251,13 +1308,13 @@ impl RecoveryBackend for ProductionRecoveryBackend {
         rand::rngs::OsRng.fill_bytes(new_psk.as_mut());
 
         // For each eligible device, wrap the new PSK via RFC 9180 HPKE Base
-        // mode (§3.7.2): DHKEM(P-256, HKDF-SHA256) Encap to the device key,
-        // AES-128-GCM seal under info "scp-private-state-v1" || len(did) ||
-        // did || "psk-rotate". Output is enc(65) || ct(48) = 113 bytes; the
+        // mode (§3.7.2): MLKEM1024-P384 Encap to the device key, AES-256-GCM
+        // seal under info "scp-private-state-v1" || len(did) || did ||
+        // "psk-rotate". Output is enc(1,665) || ct(48) = 1,713 bytes; the
         // AEAD nonce is internal per RFC 9180. Only the holder of the device's
-        // P-256 private key (in its custody) can complete Decap and unwrap
-        // the PSK. Each device key was validated as a P-256 point when the
-        // params were built or decoded.
+        // private key (in its custody) can decapsulate and unwrap the PSK.
+        // Each device key was validated under §9.5 when the params were built
+        // or decoded.
         let mut wrapped_psks: Vec<Vec<u8>> = Vec::with_capacity(eligible_devices.len());
         for device_pk in &eligible_devices {
             // `&new_psk` deref-coerces `&Zeroizing<[u8; 32]>` to `&[u8; 32]`.
@@ -1315,10 +1372,11 @@ impl RecoveryBackend for ProductionRecoveryBackend {
 mod tests {
     use super::*;
 
-    /// A valid P-256 device key, distinct per `seed`.
-    fn device_key(seed: u8) -> P256Point {
-        P256Point::try_from(scp_crypto::p256::testing::valid_uncompressed_point(seed))
-            .expect("valid point")
+    /// A valid MLKEM1024-P384 device key, distinct per `seed`.
+    fn device_key(seed: u8) -> MlKem1024P384PublicKey {
+        scp_crypto::mlkem1024p384::derive_key_pair(&[seed; 32])
+            .expect("derived device key")
+            .public_key()
     }
 
     fn did(s: &str) -> DID {
@@ -2096,36 +2154,37 @@ mod tests {
     // wrap_psk_for_device unit tests (RFC 9180, §3.7.2)
     //
     // These verify the PRODUCTION wrap path (`wrap_psk_for_device`, called by
-    // `rotate_psk`) against a device whose P-256 key lives in custody: the
-    // open computes `DH(skR, enc)` through the custody's `dh_agree` and
-    // completes HPKE Open with `p256::custody::open_with_external_dh`,
-    // rebuilding the §3.7.2 `info` with the same `build_psk_hpke_info` the
-    // wrap uses. Every negative is ciphertext-level: a real AEAD failure.
+    // `rotate_psk`) against a device whose MLKEM1024-P384 key lives in
+    // custody: the open decapsulates `enc` through the custody's
+    // `decapsulate` and completes HPKE Open with
+    // `mlkem1024p384::custody::open_with_shared_secret`, rebuilding the
+    // §3.7.2 `info` with the same `build_psk_hpke_info` the wrap uses. Every
+    // negative is ciphertext-level: a real AEAD failure.
     // -----------------------------------------------------------------------
 
-    /// A device: its custody, the handle of its `HpkeP256` key, and the
-    /// key's public point.
+    /// A device: its counting custody, the handle of its
+    /// `HpkeMlKem1024P384` key, and the key's public key.
     struct Device {
-        custody: scp_platform::testing::InMemoryKeyCustody,
+        custody: scp_runtime_types::crypto::kem_counting_custody::KemCountingCustody,
         handle: scp_platform::traits::KeyHandle,
-        public: P256Point,
+        public: MlKem1024P384PublicKey,
     }
 
     async fn new_device() -> Device {
         use scp_platform::traits::{KeyCustody as _, KeyType};
-        let custody = scp_platform::testing::InMemoryKeyCustody::new();
+        let custody = scp_runtime_types::crypto::kem_counting_custody::KemCountingCustody::new();
         let handle = custody
-            .generate_keypair(KeyType::HpkeP256)
+            .generate_keypair(KeyType::HpkeMlKem1024P384)
             .await
             .expect("generate device key");
-        let public = P256Point::try_from(
+        let public = MlKem1024P384PublicKey::from_bytes(
             custody
                 .public_key(&handle)
                 .await
                 .expect("device public key")
                 .as_bytes(),
         )
-        .expect("device key is a P-256 point");
+        .expect("device key is an MLKEM1024-P384 key");
         Device {
             custody,
             handle,
@@ -2134,38 +2193,26 @@ mod tests {
     }
 
     /// Device-side open of a wrapped PSK, as a device receiving a
-    /// `PskRotated` entry does: split `enc(65) || ct(48)`, agree through its
-    /// custody, rebuild the §3.7.2 `info`, and finish HPKE Open.
+    /// `PskRotated` entry does: split `enc(1,665) || ct(48)`, decapsulate
+    /// through its custody, rebuild the §3.7.2 `info`, and finish HPKE Open.
     ///
     /// Returns `None` on wrong wire length, an invalid `enc`, a refused
-    /// agreement, or any AEAD failure (wrong device, wrong `did`, tampering).
+    /// decapsulation, or any AEAD failure (wrong device, wrong `did`,
+    /// tampering).
     async fn open_wrapped_psk(wrapped: &[u8], device: &Device, did: &str) -> Option<[u8; 32]> {
         use scp_platform::traits::KeyCustody as _;
         if wrapped.len() != super::WRAPPED_PSK_LEN {
             return None;
         }
-        let (enc, ct) = wrapped.split_at(65);
-        let enc = scp_protocol::crypto::hpke::p256::validate_enc(enc).ok()?;
-        let dh = device
-            .custody
-            .dh_agree(&device.handle, enc.as_bytes())
-            .await
-            .ok()?;
-        let info = super::build_psk_hpke_info(did, super::PSK_PURPOSE_ROTATE);
-        let plaintext = scp_protocol::crypto::hpke::p256::custody::open_with_external_dh(
-            dh.as_bytes(),
-            device.public.as_bytes(),
-            &enc,
-            &info,
-            &[],
-            ct,
-        )
-        .ok()?;
+        let (enc, ct) = wrapped.split_at(hpke::ENC_LEN);
+        let shared = device.custody.decapsulate(&device.handle, enc).await.ok()?;
+        let info = super::build_psk_hpke_info(did, super::PSK_PURPOSE_ROTATE).ok()?;
+        let plaintext = hpke::custody::open_with_shared_secret(&shared, &info, &[], ct).ok()?;
         plaintext.as_slice().try_into().ok()
     }
 
     #[tokio::test]
-    async fn psk_wrapping_is_113_bytes_with_fresh_enc() {
+    async fn psk_wrapping_is_1713_bytes_with_fresh_enc() {
         let device = new_device().await;
         let psk = [0xABu8; 32];
         let did = "did:dht:zPskTest";
@@ -2173,21 +2220,22 @@ mod tests {
         let wrapped1 = super::wrap_psk_for_device(&psk, &device.public, did).expect("wrap 1");
         let wrapped2 = super::wrap_psk_for_device(&psk, &device.public, did).expect("wrap 2");
 
-        // Wire layout: enc(65) || ct(48) = 113 bytes. No external nonce.
-        assert_eq!(wrapped1.len(), 113);
-        assert_eq!(wrapped2.len(), 113);
-        assert_eq!(wrapped1[0], 0x04, "enc is an uncompressed P-256 point");
+        // Wire layout: enc(1,665) || ct(48) = 1,713 bytes. No external nonce.
+        assert_eq!(wrapped1.len(), 1713);
+        assert_eq!(wrapped2.len(), 1713);
 
-        // Each wrap uses a fresh ephemeral key, so `enc` differs every time.
+        // Each wrap encapsulates afresh, so `enc` differs every time.
         assert_ne!(
-            &wrapped1[..65],
-            &wrapped2[..65],
+            &wrapped1[..hpke::ENC_LEN],
+            &wrapped2[..hpke::ENC_LEN],
             "enc must be fresh per wrap"
         );
     }
 
+    /// PQ-007 criterion 1: a PSK wrapped to a device key opens through one
+    /// `KeyCustody::decapsulate` of the device's custody.
     #[tokio::test]
-    async fn psk_wrapped_to_a_p256_device_key_opens_with_the_device_custody() {
+    async fn recovery_hpke_round_trips_mlkem1024p384() {
         let device = new_device().await;
         let psk = [0x42u8; 32];
         let did = "did:dht:zPskTest";
@@ -2198,6 +2246,7 @@ mod tests {
             .await
             .expect("the device custody opens the wrapped PSK");
         assert_eq!(recovered, psk, "roundtrip mismatch");
+        assert_eq!(device.custody.decapsulate_calls(), 1);
     }
 
     #[tokio::test]
@@ -2234,7 +2283,7 @@ mod tests {
 
         // Tampered ciphertext.
         let mut tampered = wrapped.clone();
-        tampered[80] ^= 0x01;
+        tampered[hpke::ENC_LEN + 8] ^= 0x01;
         assert!(
             open_wrapped_psk(&tampered, &device, did).await.is_none(),
             "tampered ciphertext must fail"
@@ -2242,10 +2291,31 @@ mod tests {
 
         // Wrong length.
         assert!(
-            open_wrapped_psk(&wrapped[..112], &device, did)
+            open_wrapped_psk(&wrapped[..wrapped.len() - 1], &device, did)
                 .await
                 .is_none(),
             "wrong length must fail"
+        );
+    }
+
+    /// A device key round-trips through the params' wire form, and the
+    /// compromised key with it.
+    #[test]
+    fn psk_rotation_params_round_trip_their_device_keys() {
+        let params = PskRotationParams {
+            did: "did:dht:zPskTest".to_owned(),
+            enrolled_device_pubkeys: vec![device_key(1), device_key(2)],
+            compromised_device_pubkey: Some(device_key(2)),
+        };
+        let parsed: PskRotationParams =
+            serde_json::from_slice(&serde_json::to_vec(&params).expect("encode")).expect("decode");
+        assert_eq!(
+            parsed.enrolled_device_pubkeys,
+            params.enrolled_device_pubkeys
+        );
+        assert_eq!(
+            parsed.compromised_device_pubkey,
+            params.compromised_device_pubkey
         );
     }
 
@@ -2258,7 +2328,7 @@ mod tests {
         });
         assert!(
             serde_json::from_value::<PskRotationParams>(json).is_err(),
-            "a 32-byte X25519-sized key is not a P-256 point"
+            "a 32-byte key is not an MLKEM1024-P384 key"
         );
     }
 }

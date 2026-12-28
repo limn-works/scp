@@ -262,12 +262,13 @@ pub struct PublishableKeyDestructionAttestation {
     /// is crate-private so that no consumer can read the declared value in
     /// place of the method those clauses produce.
     pub(crate) method: DestructionMethod,
-    /// P-256 signature over [`Self::signing_digest`] under the member's
-    /// `#active` key at `key_state_head`.
+    /// The member's `#active` key's 4,732-byte signature field
+    /// (`09-security-model.md` §9.5) over the preimage
+    /// [`Self::signing_digest`] returns, under `SCP-ACTIVE-SIGNATURE-V1`,
+    /// at `key_state_head`.
     ///
-    /// Stored as `Vec<u8>` (always 64 bytes) because `[u8; 64]` does not
-    /// implement `Serialize`/`Deserialize` in serde without additional
-    /// configuration.
+    /// Stored as `Vec<u8>` for serde; [`Self::verify_log_anchored`] decodes
+    /// it as an `ScpSignature` and refuses any other length.
     pub signature: Vec<u8>,
 }
 
@@ -323,13 +324,13 @@ impl PublishableKeyDestructionAttestation {
         }
     }
 
-    /// Validates that the signature field is the correct length (64 bytes).
+    /// Whether the signature field is the §9.5 field's 4,732 bytes.
     #[must_use]
     pub const fn has_valid_signature_length(&self) -> bool {
-        self.signature.len() == 64
+        self.signature.len() == scp_crypto::signature_field::SCP_SIGNATURE_BYTES
     }
 
-    /// The `"SCP-KEY-DESTRUCTION-V1:"` preimage digest of
+    /// The `"SCP-KEY-DESTRUCTION-V1:"` preimage the member signs, of
     /// `09-security-model.md` §9.5.2 over its six fields: `context_id`,
     /// `member_did`, `destroyed_at`, `key_state_head`, `method` (one byte,
     /// `0x00` software-only, `0x01` hardware-backed), and
@@ -343,9 +344,9 @@ impl PublishableKeyDestructionAttestation {
     /// length-prefix ceiling.
     pub fn signing_digest(
         &self,
-    ) -> Result<crate::crypto::canonical::PreimageDigest, crate::crypto::canonical::CanonicalError>
+    ) -> Result<crate::crypto::canonical::SignedPreimage, crate::crypto::canonical::CanonicalError>
     {
-        use crate::crypto::canonical::{CanonicalField, PreimageDigest};
+        use crate::crypto::canonical::{CanonicalField, SignedPreimage};
 
         let method = match self.method {
             DestructionMethod::SoftwareOnly => 0x00,
@@ -369,7 +370,7 @@ impl PublishableKeyDestructionAttestation {
                 Ok::<_, crate::crypto::canonical::CanonicalError>(raw)
             })
             .transpose()?;
-        PreimageDigest::canonical(
+        SignedPreimage::canonical(
             "SCP-KEY-DESTRUCTION-V1:",
             &[
                 CanonicalField::VarBytes(self.context_id.as_bytes()),
@@ -391,7 +392,7 @@ impl PublishableKeyDestructionAttestation {
     /// [`ClassArmError::Key`] (`IdentityMismatch`) when `member_did` is not
     /// `member`'s text form; [`ClassArmError::PreimageUnencodable`] when the
     /// preimage cannot be built; [`ClassArmError::SignatureInvalid`] when the
-    /// signature is not 64 bytes or does not verify; otherwise
+    /// signature is no §9.5 signature field or does not verify; otherwise
     /// [`verify_log_anchored_arm`]'s errors.
     ///
     /// [`ClassArmError::Key`]: crate::crypto::class_arm::ClassArmError::Key
@@ -414,10 +415,7 @@ impl PublishableKeyDestructionAttestation {
         let digest = self
             .signing_digest()
             .map_err(|_| ClassArmError::PreimageUnencodable)?;
-        let signature: &[u8; 64] = self
-            .signature
-            .as_slice()
-            .try_into()
+        let signature = scp_crypto::signature_field::ScpSignature::decode(&self.signature)
             .map_err(|_| ClassArmError::SignatureInvalid)?;
         verify_log_anchored_arm(
             member,
@@ -426,7 +424,7 @@ impl PublishableKeyDestructionAttestation {
             &self.key_state_head,
             first_seen,
             &digest,
-            signature,
+            &signature,
         )
     }
 }
@@ -1084,7 +1082,7 @@ mod tests {
                 platform: "android-keystore".to_owned(),
             }),
             method: DestructionMethod::HardwareBacked,
-            signature: vec![0xAA; 64],
+            signature: vec![0xAA; scp_crypto::signature_field::SCP_SIGNATURE_BYTES],
         };
         let json = serde_json::to_string(&attestation).unwrap();
         let deserialized: PublishableKeyDestructionAttestation =
@@ -1101,7 +1099,7 @@ mod tests {
             key_state_head: [0x11; 32],
             platform_attestation: None,
             method: DestructionMethod::SoftwareOnly,
-            signature: vec![0x00; 64],
+            signature: vec![0x00; scp_crypto::signature_field::SCP_SIGNATURE_BYTES],
         };
         assert!(attestation.has_valid_signature_length());
     }
@@ -1129,7 +1127,7 @@ mod tests {
             key_state_head: [0x11; 32],
             platform_attestation: None,
             method: DestructionMethod::SoftwareOnly,
-            signature: vec![0x00; 64],
+            signature: vec![0x00; scp_crypto::signature_field::SCP_SIGNATURE_BYTES],
         };
         assert_eq!(
             attestation.signing_digest().unwrap(),
@@ -1146,7 +1144,7 @@ mod tests {
             key_state_head: [0x11; 32],
             platform_attestation: None,
             method: DestructionMethod::SoftwareOnly,
-            signature: vec![0xFF; 64],
+            signature: vec![0xFF; scp_crypto::signature_field::SCP_SIGNATURE_BYTES],
         };
         assert!(attestation.platform_attestation.is_none());
         assert_eq!(

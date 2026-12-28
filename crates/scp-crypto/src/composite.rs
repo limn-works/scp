@@ -347,6 +347,12 @@ impl CompositeSigningKey {
         self.public.clone()
     }
 
+    /// The public key, borrowed.
+    #[must_use]
+    pub const fn public_key_ref(&self) -> &CompositePublicKey {
+        &self.public
+    }
+
     /// Signs `message` under `context` (RFC 10073 §3.2). An MLS-layer
     /// signature passes [`SignatureContext::MlsSignContent`], and a signature
     /// over a §9.5.1 preimage the context of the signing key's role (§9.5).

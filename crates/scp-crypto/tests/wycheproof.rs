@@ -1,4 +1,6 @@
-//! Wycheproof conformance for the P-256 primitives in `scp_crypto::p256`.
+//! Wycheproof conformance for the P-256 primitives in `scp_crypto::p256`: the
+//! ECDH of Web Push message encryption, and the ES256 verifiers of the push
+//! provider tokens, each over the case's message.
 //!
 //! The vector files are vendored verbatim from C2SP/wycheproof at commit
 //! [`UPSTREAM_COMMIT`], path `testvectors_v1/`. Each file's SHA-256 is pinned
@@ -11,10 +13,8 @@
 
 use std::path::{Path, PathBuf};
 
-use scp_crypto::p256::{
-    P256Error, P256PublicKey, P256SecretKey, der_to_raw, ecdh_p256, verify_prehash_lenient,
-    verify_prehash_strict,
-};
+use scp_crypto::p256::jose::{es256_verify_lenient, es256_verify_strict};
+use scp_crypto::p256::{P256Error, P256PublicKey, P256SecretKey, ecdh_p256};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -28,10 +28,6 @@ const ECDH_FILE: (&str, &str) = (
 const P1363_FILE: (&str, &str) = (
     "ecdsa_secp256r1_sha256_p1363_test.json",
     "c60de693930e386c3a5472d08081623ef8504decc54b38ac01ec6b2a2575c986",
-);
-const DER_FILE: (&str, &str) = (
-    "ecdsa_secp256r1_sha256_test.json",
-    "182db4f3e230f6f9fa9f800d2a614dede30284b8e8438bbfe1171905402e9332",
 );
 
 /// Reads a vendored file, checks its pinned SHA-256, and returns the parsed
@@ -103,12 +99,13 @@ fn ecdh_secp256r1_ecpoint() {
     assert_eq!(ran, declared);
 }
 
-/// Checks one signature both ways. Wycheproof's `valid` follows plain ECDSA,
-/// which admits high `s`, so the lenient verifier must agree with it exactly,
-/// and the strict verifier must agree except that it rejects high `s`.
-fn check_signature(pk: &P256PublicKey, digest: &[u8; 32], sig: &[u8], valid: bool, id: &Value) {
-    let lenient = verify_prehash_lenient(pk, digest, sig);
-    let strict = verify_prehash_strict(pk, digest, sig);
+/// Checks one signature over `msg` both ways. Wycheproof's `valid` follows
+/// plain ECDSA, which admits high `s`, so the lenient ES256 verifier must agree
+/// with it exactly, and the strict one must agree except that it rejects high
+/// `s`.
+fn check_signature(pk: &P256PublicKey, msg: &[u8], sig: &[u8], valid: bool, id: &Value) {
+    let lenient = es256_verify_lenient(pk, msg, sig);
+    let strict = es256_verify_strict(pk, msg, sig);
     if valid {
         lenient.unwrap_or_else(|e| panic!("tcId {id}: lenient rejected a valid signature: {e}"));
         // Fixed-width big-endian byte order is integer order, so this compares
@@ -150,41 +147,18 @@ fn ecdsa_secp256r1_sha256_p1363() {
     let mut ran = 0;
     for (g, t) in tests(&json) {
         ran += 1;
-        let digest: [u8; 32] = Sha256::digest(hexf(&t["msg"])).into();
         let valid = match t["result"].as_str().unwrap() {
             "valid" => true,
             "invalid" => false,
             other => panic!("unexpected result {other}"),
         };
-        check_signature(&group_key(g), &digest, &hexf(&t["sig"]), valid, &t["tcId"]);
-    }
-    assert_eq!(ran, declared);
-}
-
-#[test]
-fn ecdsa_secp256r1_sha256_der() {
-    let (json, declared) = load(DER_FILE);
-    let mut ran = 0;
-    for (g, t) in tests(&json) {
-        ran += 1;
-        let id = &t["tcId"];
-        let digest: [u8; 32] = Sha256::digest(hexf(&t["msg"])).into();
-        let raw = der_to_raw(&hexf(&t["sig"]));
-        match t["result"].as_str().unwrap() {
-            "valid" => {
-                let raw = raw.unwrap_or_else(|e| panic!("tcId {id}: strict DER rejected: {e}"));
-                check_signature(&group_key(g), &digest, &raw, true, id);
-            }
-            // An invalid case fails either at the strict DER parse (BER,
-            // missing or extra zeros, wrong types, trailing data) or at
-            // verification.
-            "invalid" => {
-                if let Ok(raw) = raw {
-                    check_signature(&group_key(g), &digest, &raw, false, id);
-                }
-            }
-            other => panic!("tcId {id}: unexpected result {other}"),
-        }
+        check_signature(
+            &group_key(g),
+            &hexf(&t["msg"]),
+            &hexf(&t["sig"]),
+            valid,
+            &t["tcId"],
+        );
     }
     assert_eq!(ran, declared);
 }

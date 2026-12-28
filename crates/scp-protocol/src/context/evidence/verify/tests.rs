@@ -110,12 +110,7 @@ fn ctx_at(threshold: u32) -> TestResult<Ctx> {
 
 /// A record signature of `op` under its host key `host` at its head.
 fn sig_of(record: &dyn SignedRecord, op: &TestOperator, host: u8) -> TestResult<RecordSig> {
-    Ok(RecordSig::sign_for_testing(
-        record,
-        op.operator(),
-        &key(host),
-        op.id.head,
-    )?)
+    RecordSig::sign_for_testing(record, op.operator(), &key(host)?, op.id.head)
 }
 
 impl Ctx {
@@ -481,9 +476,9 @@ fn record_digests(evidence: &Evidence) -> TestResult<Vec<[u8; 32]>> {
 fn proof_assignment_not_under_active_refused() -> TestResult {
     let c = ctx_at(1)?;
     let mut assignment = c.ops[1].assignment(&c.genesis_hash, 0)?;
-    assignment.signature = scp_crypto::p256::sign_prehash_rfc6979(
-        &key(c.ops[1].host.0),
-        &assignment.assignment_digest(&c.genesis_hash),
+    assignment.signature = crate::context::test_fixtures::sign_active(
+        c.ops[1].host.0,
+        &assignment.signed_preimage(&c.genesis_hash),
     )?;
     assert_eq!(
         not_verified_of(&verify_error(&c, &with_second(&c, assignment)?)?),
@@ -549,7 +544,7 @@ fn proof_repeated_assignment_refused() -> TestResult {
     let evidence = c.equivocation()?;
     let first = c.ops[0].assignment(&c.genesis_hash, 0)?;
     let resigned = c.ops[0].assignment(&c.genesis_hash, 1)?;
-    for repeated in [[first, first], [first, resigned]] {
+    for repeated in [[first.clone(), first.clone()], [first, resigned]] {
         let mut tail = repeated.to_vec();
         tail.push(c.ops[1].assignment(&c.genesis_hash, 0)?);
         assert_eq!(

@@ -358,7 +358,7 @@ fn put_mark(out: &mut Vec<u8>, held: &HeldMark) -> Result<(), Malformed> {
             .to_be_bytes(),
     );
     out.extend_from_slice(frame);
-    out.extend_from_slice(mark.designated_key());
+    out.extend_from_slice(mark.designated_key_id());
     put_instant(out, mark.accepted_at())?;
     out.extend_from_slice(mark.anchor_head());
     out.extend_from_slice(&mark.anchor_sequence().to_be_bytes());
@@ -601,13 +601,13 @@ impl<'a> Reader<'a> {
     fn mark(&mut self) -> Result<HeldMark, Malformed> {
         let len = usize::try_from(self.u32()?).map_err(|_| Malformed("a frame past its bound"))?;
         let frame = self.take(len)?;
-        let designated_key: [u8; 33] = self.array()?;
+        let designated_key_id: [u8; 32] = self.array()?;
         let accepted_at = self.instant()?;
         let anchor_head: [u8; 32] = self.array()?;
         let anchor_sequence = self.u64()?;
         let mark = ServiceRecordMark::restore(
             frame,
-            designated_key,
+            designated_key_id,
             accepted_at,
             anchor_head,
             anchor_sequence,

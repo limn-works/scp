@@ -59,20 +59,11 @@ pub enum TreeKeyError {
     /// and the context string `SCP-LEAF-SIGNATURE-V1` (§9.5).
     #[error("the record's signature does not verify under the sender leaf's signature_key")]
     LeafSignatureInvalid,
-    /// A member's leaf a Commit carries names a composite signature under
-    /// its `#active` key, which this verifier cannot check yet: the leaf map
-    /// records the P-256 `active_key`.
-    // Stub — see PQ-014.
-    #[error("a member leaf's composite #active signature is not verified yet")]
-    ActiveSignaturePending,
     /// The payload's `signing_key_id` is not `#active`.
     #[error("signing_key_id is not #active")]
     NotActive,
-    /// The entry's `active_key` is not a valid SEC1 P-256 point.
-    #[error("the leaf's attested active_key is not a valid P-256 point")]
-    ActiveKeyInvalid,
     /// The signature does not verify under the leaf's `active_key` over the
-    /// recomputed digest.
+    /// recomputed preimage.
     #[error("the signature does not verify under the leaf's active_key")]
     SignatureInvalid,
     /// An inner envelope's `epoch` field is not the MLS epoch whose secrets
@@ -125,6 +116,10 @@ pub enum LeafMapDecodeError {
     /// An entry's `closed` byte is not 0 or 1.
     #[error("leaf map closed byte {0} is not 0 or 1")]
     ClosedFlag(u8),
+    /// An entry's `active_key` fails the composite key validation of
+    /// `09-security-model.md` §9.5.
+    #[error("a leaf map active_key is not a valid composite public key")]
+    Key,
 }
 
 /// A map for this epoch is already held: a map is written once, by the

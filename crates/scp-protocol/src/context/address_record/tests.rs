@@ -1,28 +1,31 @@
-//! Address record tests (`05-contexts.md` §5.16.5 "Address record"), with
-//! known answers from spec 25 Vector 118 (`.docs/specs/25-test-vectors.md`
-//! §25.38), which reads Vectors 70c, 101, 109 and 111.
+//! Address record tests (`05-contexts.md` §5.16.5 "Address record"). The
+//! route fields are spec 25 Vector 118's (`.docs/specs/25-test-vectors.md`
+//! §25.38), which no key enters; the record bytes carry randomized
+//! composite signatures, so the tests check their layout and digest
+//! preimage structurally.
 
 use crate::crypto::anchored_key::{AnchoredKeyError, FreshState};
-use scp_crypto::p256::P256PublicKey;
 use scp_did::{BridgeEndpoint, BridgeTarget, KeyCondition};
 use std::time::SystemTime;
 
 use super::*;
 use crate::context::chain::ENTRY0_PREVIOUS;
-use crate::context::host_assignment::{AssignmentKeyField, HOST_ASSIGNMENT_LEN, VoidCause};
+use crate::context::host_assignment::{HOST_ASSIGNMENT_LEN, VoidCause};
 use crate::context::node_address::NodeBridge;
 use crate::context::test_fixtures::{
-    CarryingRecord, TestOperator, VECTOR_111_ADMIN_ASSIGNMENT, VECTOR_111_MEMBER_ASSIGNMENT,
-    VECTOR_118_BRIDGE_TARGET, VECTOR_118_BRIDGED_DIGEST, VECTOR_118_BRIDGED_RECORD,
-    VECTOR_118_BRIDGED_ROUTE, VECTOR_118_DIRECT_DIGEST, VECTOR_118_DIRECT_RECORD,
-    VECTOR_118_DIRECT_ROUTE, VECTOR_118_WRAPPING_KEY, fixture, two_operators,
-    vector_101_genesis_hash, vector_111_signers,
+    CarryingRecord, TestOperator, VECTOR_118_BRIDGE_TARGET, VECTOR_118_BRIDGED_ROUTE_HEAD,
+    VECTOR_118_DIRECT_ROUTE, VECTOR_118_WRAPPING_KEY_SEED, fixture, sign_active, two_operators,
+    vector_101_genesis_hash,
 };
 use crate::node::service::{
     ServiceEntry, ServiceRecord, decode_service_record_frame, encode_service_record,
     encode_service_record_frame,
 };
-use crate::test_kel::{TestResult, incept, key};
+use crate::test_kel::{TestResult, incept, key, wrap_key};
+
+/// The MLS ciphersuite the test records carry (`09-security-model.md`
+/// §9.5, "The suite table").
+const SUITE: u16 = 0xF014;
 
 fn array<const N: usize>(hex_text: &str) -> TestResult<[u8; N]> {
     Ok(hex::decode(hex_text)?
@@ -34,81 +37,213 @@ fn direct(url: &str) -> TestResult<NodeAddress> {
     Ok(NodeAddress::direct(NodeUrl::new(url)?))
 }
 
+/// Vector 118's MLKEM1024-P384 fixture `wrapping_key`.
+fn vector_118_wrapping_key() -> TestResult<scp_crypto::mlkem1024p384::MlKem1024P384PublicKey> {
+    Ok(
+        scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey::from_seed(&zeroize::Zeroizing::new(
+            array(VECTOR_118_WRAPPING_KEY_SEED)?,
+        ))?
+        .public_key(),
+    )
+}
+
 fn vector_bridged() -> TestResult<NodeAddress> {
     Ok(NodeAddress::bridged(
         BridgeEndpoint::new("wss://bridge.example.com/scp/v1")?,
         NodeBridge {
             bridge_target: BridgeTarget::new(array(VECTOR_118_BRIDGE_TARGET)?)?,
-            wrapping_key: P256PublicKey::from_sec1(&hex::decode(VECTOR_118_WRAPPING_KEY)?)?,
+            wrapping_key: vector_118_wrapping_key()?,
         },
     ))
 }
 
-/// Vector 118's record over `route`, built and signed by both Vector 111
-/// operators at the heads their assignments name.
-fn vector_record(route: NodeAddress) -> TestResult<AddressRecord> {
-    let mut record = AddressRecord::new(AddressRecordConfig {
-        genesis_hash: vector_101_genesis_hash()?,
+/// The two operators of the fixed records, in ascending byte order; the
+/// first is the leaf operator, whose host wrapping key the record carries.
+fn fixed_operators() -> TestResult<[TestOperator; 2]> {
+    two_operators(0x10, 0x20)
+}
+
+/// A record over `route` of Vector 101's context at sequence 1, carrying
+/// both fixed operators' assignments and the leaf operator's host wrapping
+/// key, with no record signature.
+fn unsigned_record(route: NodeAddress) -> TestResult<AddressRecord> {
+    let genesis_hash = vector_101_genesis_hash()?;
+    let ops = fixed_operators()?;
+    Ok(AddressRecord::new(AddressRecordConfig {
+        genesis_hash,
         sequence: 1,
+        suite: SUITE,
         assignments: vec![
-            HostAssignment::decode(&hex::decode(VECTOR_111_MEMBER_ASSIGNMENT)?)?,
-            HostAssignment::decode(&hex::decode(VECTOR_111_ADMIN_ASSIGNMENT)?)?,
+            ops[1].assignment(&genesis_hash, 0)?,
+            ops[0].assignment(&genesis_hash, 0)?,
         ],
+        host_wrap_key: wrap_key(ops[0].host.1)?,
         route,
-    })?;
-    for (assignment, host) in vector_111_signers()?.iter().rev() {
+    })?)
+}
+
+/// [`unsigned_record`] signed by both fixed operators' host keys at the
+/// heads their assignments name.
+fn vector_record(route: NodeAddress) -> TestResult<AddressRecord> {
+    let mut record = unsigned_record(route)?;
+    for op in fixed_operators()?.iter().rev() {
         record.push_signature(RecordSig::sign_for_testing(
             &record,
-            assignment.operator,
-            host,
-            assignment.key_state_head,
+            op.operator(),
+            &key(op.host.0)?,
+            op.id.head,
         )?)?;
     }
     Ok(record)
 }
 
-fn matches_vector(route: &NodeAddress, route_hex: &str, digest: &str, bytes: &str) -> TestResult {
-    assert_eq!(hex::encode(route.to_bytes()?), route_hex);
+/// `SHA-256("SCP-CONTEXT-ADDRESS-V5:" ‖ genesis_hash ‖ BE64(sequence) ‖
+/// BE16(suite) ‖ BE32(m) ‖ m × assignment_digest ‖ host_wrap_key ‖
+/// BE32(len(route_field)) ‖ route_field)`, computed here from the fields.
+fn expected_digest(record: &AddressRecord, route_field: &[u8]) -> TestResult<[u8; 32]> {
+    let genesis_hash = vector_101_genesis_hash()?;
+    let mut preimage = b"SCP-CONTEXT-ADDRESS-V5:".to_vec();
+    preimage.extend_from_slice(&genesis_hash);
+    preimage.extend_from_slice(&1u64.to_be_bytes());
+    preimage.extend_from_slice(&SUITE.to_be_bytes());
+    let assignments = record.fields.assignments.as_slice();
+    preimage.extend_from_slice(&u32::try_from(assignments.len())?.to_be_bytes());
+    for assignment in assignments {
+        preimage.extend_from_slice(&assignment.assignment_digest(&genesis_hash));
+    }
+    preimage.extend_from_slice(wrap_key(fixed_operators()?[0].host.1)?.as_bytes());
+    preimage.extend_from_slice(&u32::try_from(route_field.len())?.to_be_bytes());
+    preimage.extend_from_slice(route_field);
+    Ok(<sha2::Sha256 as sha2::Digest>::digest(&preimage).into())
+}
+
+fn matches_vector(route: &NodeAddress, route_hex: &str) -> TestResult {
+    let route_field = route.to_bytes()?;
+    assert_eq!(hex::encode(&route_field), route_hex);
     let built = vector_record(route.clone())?;
-    assert_eq!(hex::encode(built.address_digest()), digest);
+    assert_eq!(ADDRESS_TAG, b"SCP-CONTEXT-ADDRESS-V5:");
+    assert_eq!(
+        built.address_digest(),
+        expected_digest(&built, &route_field)?
+    );
     assert_eq!(
         built.signer_rule(),
         SignerRule::Carried(built.fields.assignments.as_slice())
     );
     let encoded = built.encode();
-    assert_eq!(hex::encode(&encoded), bytes);
+    assert_eq!(
+        encoded.len(),
+        32 + 8
+            + 2
+            + 4
+            + 2 * HOST_ASSIGNMENT_LEN
+            + HOST_WRAP_KEY_LEN
+            + 4
+            + route_field.len()
+            + 4
+            + 2 * RECORD_SIG_LEN
+    );
+    let wrap_at = 46 + 2 * HOST_ASSIGNMENT_LEN;
+    assert_eq!(encoded[40..42], SUITE.to_be_bytes());
+    assert_eq!(
+        &encoded[wrap_at..wrap_at + HOST_WRAP_KEY_LEN],
+        wrap_key(fixed_operators()?[0].host.1)?
+            .as_bytes()
+            .as_slice()
+    );
     let read = ReceivedAddressRecord::decode(&encoded)?;
     assert_eq!(read.route(), route);
     assert_eq!(read.sequence(), 1);
+    assert_eq!(read.suite(), SUITE);
     assert_eq!(read.assignments(), built.fields.assignments.as_slice());
     assert_eq!(read.address_digest(), built.address_digest());
     assert_eq!(read.encode(), encoded);
+    let ops = fixed_operators()?;
     for sig in read.record_sigs() {
-        sig.verify_own_key(&read)?;
+        let signer = ops
+            .iter()
+            .find(|op| op.operator() == sig.operator)
+            .ok_or("a fixed operator signed")?;
+        sig.verify_under_key(&read, &crate::test_kel::public_key(signer.host.0)?)?;
     }
     Ok(())
 }
 
-/// Criterion 3: Vector 118's direct record.
+/// Criterion 3: a direct record over Vector 118's direct route.
 #[test]
-fn address_record_direct_matches_vector_118() -> TestResult {
+fn address_record_direct_matches_vector_118_route() -> TestResult {
     matches_vector(
         &direct("wss://node.example.com/scp/v1")?,
         VECTOR_118_DIRECT_ROUTE,
-        VECTOR_118_DIRECT_DIGEST,
-        VECTOR_118_DIRECT_RECORD,
     )
 }
 
-/// Criterion 3: Vector 118's bridged record.
+/// Criterion 3: a bridged record over Vector 118's bridged route.
 #[test]
-fn address_record_bridged_matches_vector_118() -> TestResult {
-    matches_vector(
-        &vector_bridged()?,
-        VECTOR_118_BRIDGED_ROUTE,
-        VECTOR_118_BRIDGED_DIGEST,
-        VECTOR_118_BRIDGED_RECORD,
-    )
+fn address_record_bridged_matches_vector_118_route() -> TestResult {
+    let route = format!(
+        "{VECTOR_118_BRIDGED_ROUTE_HEAD}{}",
+        hex::encode(vector_118_wrapping_key()?.as_bytes())
+    );
+    matches_vector(&vector_bridged()?, &route)
+}
+
+/// PQ-015: `AddressRecord::new` refuses a host wrapping key whose
+/// `wrapping_key_id` no carried assignment names, and the reader refuses
+/// one that a carried assignment names but the leaf operator's does not.
+#[test]
+fn address_record_host_wrap_key_must_be_the_leaf_operators() -> TestResult {
+    let genesis_hash = vector_101_genesis_hash()?;
+    let ops = fixed_operators()?;
+    let config = |host_wrap_key| -> TestResult<AddressRecordConfig> {
+        Ok(AddressRecordConfig {
+            genesis_hash,
+            sequence: 1,
+            suite: SUITE,
+            assignments: vec![
+                ops[0].assignment(&genesis_hash, 0)?,
+                ops[1].assignment(&genesis_hash, 0)?,
+            ],
+            host_wrap_key,
+            route: direct("wss://node.example.com/scp/v1")?,
+        })
+    };
+    assert_eq!(
+        AddressRecord::new(config(wrap_key(0x7e)?)?),
+        Err(AddressRecordError::HostWrapKeyNotAssigned)
+    );
+    let c = ctx()?;
+    let mut record = AddressRecord::new(AddressRecordConfig {
+        genesis_hash: c.genesis_hash,
+        sequence: 1,
+        suite: SUITE,
+        assignments: c.assignments()?,
+        host_wrap_key: wrap_key(c.ops[1].host.1)?,
+        route: direct("wss://node.example.com/scp/v1")?,
+    })?;
+    for op in &c.ops {
+        record.push_signature(RecordSig::sign_for_testing(
+            &record,
+            op.operator(),
+            &key(op.host.0)?,
+            op.id.head,
+        )?)?;
+    }
+    assert_eq!(
+        c.accept(
+            ReceivedAddressRecord::decode(&record.encode())?,
+            &c.states()?,
+            &[],
+            &[]
+        ),
+        Err(AddressRecordError::HostWrapKeyMismatch)
+    );
+    let accepted = c.accept(c.honest(1)?, &c.states()?, &[], &[])?;
+    assert_eq!(
+        accepted.host_wrap_key().as_bytes(),
+        wrap_key(c.ops[0].host.1)?.as_bytes()
+    );
+    Ok(())
 }
 
 proptest::proptest! {
@@ -119,15 +254,18 @@ proptest::proptest! {
     fn address_record_round_trips(sequence in proptest::prelude::any::<u64>(), m in 1usize..=2, bridged in proptest::prelude::any::<bool>(), signed in proptest::prelude::any::<bool>()) {
         let built = (|| -> TestResult<(Vec<u8>, ReceivedAddressRecord, AddressRecord)> {
             let route = if bridged { vector_bridged()? } else { direct("wss://node.example.com/scp/v1")? };
+            let ops = fixed_operators()?;
             let mut record = AddressRecord::new(AddressRecordConfig {
                 genesis_hash: vector_101_genesis_hash()?,
                 sequence,
-                assignments: vector_record(route.clone())?.fields.assignments.as_slice()[..m].to_vec(),
+                suite: SUITE,
+                assignments: unsigned_record(route.clone())?.fields.assignments.as_slice()[..m].to_vec(),
+                host_wrap_key: wrap_key(ops[0].host.1)?,
                 route,
             })?;
             if signed {
-                for (assignment, host) in vector_111_signers()?.iter().take(m) {
-                    record.push_signature(RecordSig::sign_for_testing(&record, assignment.operator, host, assignment.key_state_head)?)?;
+                for op in ops.iter().take(m) {
+                    record.push_signature(RecordSig::sign_for_testing(&record, op.operator(), &key(op.host.0)?, op.id.head)?)?;
                 }
             }
             let bytes = record.encode();
@@ -143,24 +281,33 @@ proptest::proptest! {
 }
 
 fn direct_bytes() -> TestResult<Vec<u8>> {
-    Ok(hex::decode(VECTOR_118_DIRECT_RECORD)?)
+    Ok(vector_record(direct("wss://node.example.com/scp/v1")?)?.encode())
 }
 
-/// The offset of `record_sigs` in Vector 118's direct record.
+/// The offset of the first assignment: `genesis_hash` ‖ `BE64(sequence)`
+/// ‖ `BE16(suite)` ‖ `BE32(m)`.
+const ASSIGNMENTS_AT: usize = 32 + 8 + 2 + 4;
+
+/// The offset of `BE32(len(route_field))` in a two-assignment record.
+const ROUTE_AT: usize = ASSIGNMENTS_AT + 2 * HOST_ASSIGNMENT_LEN + HOST_WRAP_KEY_LEN;
+
+/// The offset of `record_sigs` in the direct record.
 fn sigs_at() -> TestResult<usize> {
-    Ok(32 + 8 + 4 + 2 * HOST_ASSIGNMENT_LEN + 4 + hex::decode(VECTOR_118_DIRECT_ROUTE)?.len())
+    Ok(ROUTE_AT + 4 + hex::decode(VECTOR_118_DIRECT_ROUTE)?.len())
 }
 
 /// D1: a record ending inside each field names that field.
 #[test]
 fn address_record_truncated_in_each_field() -> TestResult {
     let bytes = direct_bytes()?;
-    let route_at = 32 + 8 + 4 + 2 * HOST_ASSIGNMENT_LEN;
+    let route_at = ROUTE_AT;
     for (len, field) in [
         (10, AddressField::GenesisHash),
         (36, AddressField::Sequence),
-        (42, AddressField::AssignmentCount),
-        (44 + 100, AddressField::Assignment),
+        (41, AddressField::Suite),
+        (44, AddressField::AssignmentCount),
+        (ASSIGNMENTS_AT + 100, AddressField::Assignment),
+        (route_at - 10, AddressField::HostWrapKey),
         (route_at + 2, AddressField::RouteLength),
         (route_at + 10, AddressField::RouteField),
         (sigs_at()? + 1, AddressField::SignatureCount),
@@ -175,28 +322,32 @@ fn address_record_truncated_in_each_field() -> TestResult {
     Ok(())
 }
 
-/// D2: `m` = 17 and `m` = `u32::MAX` are refused with no assignment byte
-/// present to read; `AddressRecord::new` refuses 17 assignments.
+/// D2: `m` = 9 and `m` = `u32::MAX` are refused with no assignment byte
+/// present to read; `AddressRecord::new` refuses 9 assignments.
 #[test]
 fn address_record_with_too_many_assignments_rejected() -> TestResult {
-    for m in [17, u32::MAX] {
+    for m in [9, u32::MAX] {
         let mut bytes = vector_101_genesis_hash()?.to_vec();
         bytes.extend_from_slice(&1u64.to_be_bytes());
+        bytes.extend_from_slice(&SUITE.to_be_bytes());
         bytes.extend_from_slice(&m.to_be_bytes());
         assert_eq!(
             ReceivedAddressRecord::decode(&bytes),
             Err(AddressRecordError::TooManyAssignments(m))
         );
     }
-    let one = HostAssignment::decode(&hex::decode(VECTOR_111_MEMBER_ASSIGNMENT)?)?;
+    let leaf = &fixed_operators()?[0];
+    let one = leaf.assignment(&vector_101_genesis_hash()?, 0)?;
     assert_eq!(
         AddressRecord::new(AddressRecordConfig {
             genesis_hash: vector_101_genesis_hash()?,
             sequence: 1,
-            assignments: vec![one; 17],
+            suite: SUITE,
+            assignments: vec![one; 9],
+            host_wrap_key: wrap_key(leaf.host.1)?,
             route: direct("wss://node.example.com/scp/v1")?,
         }),
-        Err(AddressRecordError::TooManyAssignments(17))
+        Err(AddressRecordError::TooManyAssignments(9))
     );
     Ok(())
 }
@@ -209,6 +360,7 @@ fn address_record_with_too_many_assignments_rejected() -> TestResult {
 fn address_record_with_no_assignments_rejected() -> TestResult {
     let mut bytes = vector_101_genesis_hash()?.to_vec();
     bytes.extend_from_slice(&1u64.to_be_bytes());
+    bytes.extend_from_slice(&SUITE.to_be_bytes());
     bytes.extend_from_slice(&0u32.to_be_bytes());
     assert_eq!(
         ReceivedAddressRecord::decode(&bytes),
@@ -218,7 +370,9 @@ fn address_record_with_no_assignments_rejected() -> TestResult {
         AddressRecord::new(AddressRecordConfig {
             genesis_hash: vector_101_genesis_hash()?,
             sequence: 1,
+            suite: SUITE,
             assignments: Vec::new(),
+            host_wrap_key: wrap_key(fixed_operators()?[0].host.1)?,
             route: direct("wss://node.example.com/scp/v1")?,
         }),
         Err(AddressRecordError::NoAssignments)
@@ -226,16 +380,26 @@ fn address_record_with_no_assignments_rejected() -> TestResult {
     Ok(())
 }
 
-/// D3: an assignment whose `host_key` is no point.
+/// D3: an assignment whose signature field counts more bytes than a
+/// composite signature has, and a host wrapping key that is no
+/// MLKEM1024-P384 public key.
 #[test]
-fn address_record_with_off_curve_host_key_rejected() -> TestResult {
+fn address_record_with_malformed_assignment_or_wrap_key_rejected() -> TestResult {
     let mut bytes = direct_bytes()?;
-    bytes[44 + 40] = 0x05;
-    assert_eq!(
+    let field_at = ASSIGNMENTS_AT + 136;
+    bytes[field_at..field_at + 2].copy_from_slice(&0xFFFFu16.to_be_bytes());
+    assert!(matches!(
         ReceivedAddressRecord::decode(&bytes),
         Err(AddressRecordError::Assignment(
-            HostAssignmentError::NotAPoint(AssignmentKeyField::HostKey)
+            HostAssignmentError::SignatureField(_)
         ))
+    ));
+    let mut bytes = direct_bytes()?;
+    let wrap_at = ROUTE_AT - HOST_WRAP_KEY_LEN;
+    bytes[wrap_at..ROUTE_AT].fill(0xFF);
+    assert_eq!(
+        ReceivedAddressRecord::decode(&bytes),
+        Err(AddressRecordError::HostWrapKeyInvalid)
     );
     Ok(())
 }
@@ -244,7 +408,7 @@ fn address_record_with_off_curve_host_key_rejected() -> TestResult {
 /// route byte copied; a bridge beside a `ws` URL is refused as the route.
 #[test]
 fn address_record_route_length_and_plaintext_bridge_rejected() -> TestResult {
-    let route_at = 32 + 8 + 4 + 2 * HOST_ASSIGNMENT_LEN;
+    let route_at = ROUTE_AT;
     let mut bytes = direct_bytes()?;
     bytes[route_at..route_at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
     assert_eq!(
@@ -281,10 +445,10 @@ fn address_record_signature_list_rejected() -> TestResult {
     let (head, sigs) = bytes.split_at(at + 4);
     let (first, second) = sigs.split_at(RECORD_SIG_LEN);
     let mut many = bytes[..at].to_vec();
-    many.extend_from_slice(&17u32.to_be_bytes());
+    many.extend_from_slice(&9u32.to_be_bytes());
     assert_eq!(
         ReceivedAddressRecord::decode(&many),
-        Err(AddressRecordError::TooManySignatures(17))
+        Err(AddressRecordError::TooManySignatures(9))
     );
     assert_eq!(
         ReceivedAddressRecord::decode(&[head, second, first].concat()),
@@ -308,13 +472,13 @@ fn address_record_signature_list_rejected() -> TestResult {
 #[test]
 fn push_signature_by_uncarried_host_key_refused() -> TestResult {
     let mut record = vector_record(direct("wss://node.example.com/scp/v1")?)?;
-    let [(assignment, host), _] = vector_111_signers()?;
+    let [op, _] = fixed_operators()?;
     assert_eq!(
         record.push_signature(RecordSig::sign_for_testing(
             &record,
-            assignment.operator,
-            &key(0x77),
-            assignment.key_state_head,
+            op.operator(),
+            &key(0x77)?,
+            op.id.head,
         )?),
         Err(AddressRecordError::SignerNotCarried)
     );
@@ -322,14 +486,15 @@ fn push_signature_by_uncarried_host_key_refused() -> TestResult {
     assert_eq!(
         record.push_signature(RecordSig::sign_for_testing(
             &other,
-            assignment.operator,
-            &host,
-            assignment.key_state_head,
+            op.operator(),
+            &key(op.host.0)?,
+            op.id.head,
         )?),
         Err(AddressRecordError::SignatureForOtherRecord)
     );
+    let first = record.record_sigs()[0].clone();
     assert_eq!(
-        record.push_signature(record.record_sigs()[0]),
+        record.push_signature(first),
         Err(AddressRecordError::DuplicateOperator)
     );
     assert_eq!(record.record_sigs().len(), 2);
@@ -394,14 +559,16 @@ impl Ctx {
         let mut record = AddressRecord::new(AddressRecordConfig {
             genesis_hash: self.genesis_hash,
             sequence,
+            suite: SUITE,
             assignments,
+            host_wrap_key: wrap_key(self.ops[0].host.1)?,
             route: direct(url)?,
         })?;
         for op in signers {
             record.push_signature(RecordSig::sign_for_testing(
                 &record,
                 op.operator(),
-                &key(op.host.0),
+                &key(op.host.0)?,
                 op.id.head,
             )?)?;
         }
@@ -474,7 +641,8 @@ fn honest_address_record_accepted() -> TestResult {
 fn address_record_rejects_forged_assignment_signature() -> TestResult {
     let c = ctx()?;
     let mut assignments = c.assignments()?;
-    assignments[0].signature[20] ^= 0x01;
+    assignments[0].signature =
+        crate::context::test_fixtures::flipped(&assignments[0].signature, 20)?;
     let record = c.record(
         1,
         assignments,
@@ -637,18 +805,20 @@ fn address_record_naming_one_operator_twice_rejected() -> TestResult {
         AddressRecord::new(AddressRecordConfig {
             genesis_hash: c.genesis_hash,
             sequence: 1,
+            suite: SUITE,
             assignments,
+            host_wrap_key: wrap_key(c.ops[0].host.1)?,
             route: direct("wss://node.example.com/scp/v1")?,
         }),
         Err(AddressRecordError::DuplicateAssignmentOperator)
     );
     let bytes = direct_bytes()?;
-    let first = &bytes[44..44 + HOST_ASSIGNMENT_LEN];
+    let first = &bytes[ASSIGNMENTS_AT..ASSIGNMENTS_AT + HOST_ASSIGNMENT_LEN];
     let twice = [
-        &bytes[..44],
+        &bytes[..ASSIGNMENTS_AT],
         first,
         first,
-        &bytes[44 + 2 * HOST_ASSIGNMENT_LEN..],
+        &bytes[ASSIGNMENTS_AT + 2 * HOST_ASSIGNMENT_LEN..],
     ]
     .concat();
     assert_eq!(
@@ -660,39 +830,47 @@ fn address_record_naming_one_operator_twice_rejected() -> TestResult {
 
 /// D2: assignments out of ascending operator order are refused at decode;
 /// `AddressRecord::new` sorts a caller's reversed list into the one
-/// encoding, Vector 118's.
+/// encoding.
 ///
 /// Mutant (run, then restored): the decoder's order check removed.
 #[test]
 fn address_record_with_assignments_out_of_order_rejected() -> TestResult {
     let bytes = direct_bytes()?;
     let (first, second) = (
-        &bytes[44..44 + HOST_ASSIGNMENT_LEN],
-        &bytes[44 + HOST_ASSIGNMENT_LEN..44 + 2 * HOST_ASSIGNMENT_LEN],
+        &bytes[ASSIGNMENTS_AT..ASSIGNMENTS_AT + HOST_ASSIGNMENT_LEN],
+        &bytes[ASSIGNMENTS_AT + HOST_ASSIGNMENT_LEN..ASSIGNMENTS_AT + 2 * HOST_ASSIGNMENT_LEN],
     );
     let swapped = [
-        &bytes[..44],
+        &bytes[..ASSIGNMENTS_AT],
         second,
         first,
-        &bytes[44 + 2 * HOST_ASSIGNMENT_LEN..],
+        &bytes[ASSIGNMENTS_AT + 2 * HOST_ASSIGNMENT_LEN..],
     ]
     .concat();
     assert_eq!(
         ReceivedAddressRecord::decode(&swapped),
         Err(AddressRecordError::AssignmentOrder)
     );
+    let genesis_hash = vector_101_genesis_hash()?;
+    let ops = fixed_operators()?;
     let reversed = AddressRecord::new(AddressRecordConfig {
-        genesis_hash: vector_101_genesis_hash()?,
+        genesis_hash,
         sequence: 1,
+        suite: SUITE,
         assignments: vec![
-            HostAssignment::decode(&hex::decode(VECTOR_111_ADMIN_ASSIGNMENT)?)?,
-            HostAssignment::decode(&hex::decode(VECTOR_111_MEMBER_ASSIGNMENT)?)?,
+            ops[1].assignment(&genesis_hash, 0)?,
+            ops[0].assignment(&genesis_hash, 0)?,
         ],
+        host_wrap_key: wrap_key(ops[0].host.1)?,
         route: direct("wss://node.example.com/scp/v1")?,
     })?;
     assert_eq!(
-        hex::encode(reversed.address_digest()),
-        VECTOR_118_DIRECT_DIGEST
+        reversed.fields.assignments.as_slice()[0].operator,
+        ops[0].operator()
+    );
+    assert_eq!(
+        reversed.address_digest(),
+        unsigned_record(direct("wss://node.example.com/scp/v1")?)?.address_digest()
     );
     Ok(())
 }
@@ -713,11 +891,7 @@ fn address_record_carrying_a_held_assignment_signed_again_accepted() -> TestResu
         &FreshState::check(&c.ops[0].state()?, SystemTime::now())?,
     )?];
     let again = HostAssignment {
-        signature: scp_crypto::p256::testing::sign_prehash_hedged(
-            &key(c.ops[0].active),
-            &held_copy.assignment_digest(&c.genesis_hash),
-            [0x5a; 32],
-        )?,
+        signature: sign_active(c.ops[0].active, &held_copy.signed_preimage(&c.genesis_hash))?,
         ..held_copy
     };
     assert_ne!(again.signature, held_copy.signature);
@@ -773,17 +947,19 @@ fn record_naming_a_removed_operator_not_selected() -> TestResult {
         let mut record = AddressRecord::new(AddressRecordConfig {
             genesis_hash,
             sequence,
+            suite: SUITE,
             assignments: members
                 .iter()
                 .map(|op| op.assignment(&genesis_hash, 1))
                 .collect::<TestResult<_>>()?,
+            host_wrap_key: wrap_key(ops[0].host.1)?,
             route: direct(&format!("wss://seq{sequence}.example.com/scp/v1"))?,
         })?;
         for op in &members[..2] {
             record.push_signature(RecordSig::sign_for_testing(
                 &record,
                 op.operator(),
-                &key(op.host.0),
+                &key(op.host.0)?,
                 op.id.head,
             )?)?;
         }
@@ -917,7 +1093,7 @@ fn assignment_in_rejected_record_counts_for_nothing() -> TestResult {
             let pool: Vec<VerifiedAssignment> = held
                 .iter()
                 .filter(|v| v.assignment().operator == op.operator())
-                .copied()
+                .cloned()
                 .collect();
             Ok(current_assignment(
                 ReaderGenesis::Held(&c.genesis),
@@ -931,7 +1107,7 @@ fn assignment_in_rejected_record_counts_for_nothing() -> TestResult {
         genesis_hash: c.genesis_hash,
         assignments: current
             .iter()
-            .map(|current| *current.assignment())
+            .map(|current| current.assignment().clone())
             .collect(),
         digest: fixture("link digest"),
     };
@@ -940,7 +1116,7 @@ fn assignment_in_rejected_record_counts_for_nothing() -> TestResult {
         .iter()
         .map(|op| {
             let sig =
-                RecordSig::sign_for_testing(&link, op.operator(), &key(op.host.0), op.id.head)?;
+                RecordSig::sign_for_testing(&link, op.operator(), &key(op.host.0)?, op.id.head)?;
             Ok(ReceivedRecordSig::decode(&sig.encode())?)
         })
         .collect::<TestResult<Vec<_>>>()?;
@@ -1074,8 +1250,7 @@ fn service(op: &TestOperator, urls: &[NodeUrl]) -> TestResult<VerifiedServiceRec
             .collect(),
     };
     let encoded = encode_service_record(&record)?;
-    let signature =
-        scp_crypto::p256::sign_prehash_rfc6979(&key(op.active), &encoded.signing_digest())?;
+    let signature = sign_active(op.active, encoded.signed_preimage().as_bytes())?;
     let signed = encode_service_record_frame(encoded, &signature, &op.id.retained()?)?;
     Ok(decode_service_record_frame(signed.frame())?.verify(&op.state()?)?)
 }

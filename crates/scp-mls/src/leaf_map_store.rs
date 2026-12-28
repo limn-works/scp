@@ -67,13 +67,11 @@ pub enum LeafMapError {
         /// Why the attestation does not decode.
         error: LeafAttestationDecodeError,
     },
-    /// An occupied leaf's attested `active_key` is not under ECDSA P-256 with
-    /// SHA-256, the only algorithm a leaf-map entry holds, or its
+    /// An occupied leaf's attested `active_key_algorithm` is not the
+    /// composite's (`0x01`), the only algorithm a leaf-map entry holds, or its
     /// ratchet-tree `signature_key` is not a 2,689-byte composite key.
-    #[error(
-        "leaf {leaf_index}'s attested active_key is not P-256 or its signature_key is not composite"
-    )]
-    LeafKeyNotP256 {
+    #[error("leaf {leaf_index}'s attested active_key or its signature_key is not a composite key")]
+    LeafKeyNotComposite {
         /// The leaf's index.
         leaf_index: u32,
     },
@@ -242,7 +240,7 @@ pub(crate) fn attested_leaves(
             .public_group()
             .leaf(LeafNodeIndex::new(leaf_index))
             .ok_or(LeafMapError::LeafNotAttested { leaf_index })?;
-        let attestation = LeafAttestation::extract(leaf.extensions())
+        let attestation = LeafAttestation::extract(leaf)
             .map_err(|error| LeafMapError::LeafAttestation { leaf_index, error })?
             .ok_or(LeafMapError::LeafNotAttested { leaf_index })?;
         leaves.push((leaf_index, attestation));
@@ -251,7 +249,7 @@ pub(crate) fn attested_leaves(
 }
 
 /// The `signature_key` of the leaf at `leaf_index` in the group's own
-/// ratchet tree, `None` when it is not a 65-byte uncompressed P-256 point
+/// ratchet tree, `None` when it is not 2,689 bytes, a composite key's length
 /// (`05-contexts.md` §5.9.1 check 2 reads it from the verifier's own tree).
 fn leaf_signature_key(
     group: &ScpMlsGroup,
@@ -319,14 +317,14 @@ fn tree_map(
         if attestation.role == LeafRole::Host {
             continue;
         }
-        let not_p256 = || LeafMapError::LeafKeyNotP256 {
+        let not_composite = || LeafMapError::LeafKeyNotComposite {
             leaf_index: *leaf_index,
         };
-        let signature_key = leaf_signature_key(group, *leaf_index)?.ok_or_else(not_p256)?;
+        let signature_key = leaf_signature_key(group, *leaf_index)?.ok_or_else(not_composite)?;
         let entry = LeafMapEntry::from_attested(attestation.attested_key(), signature_key, |key| {
             standing(key, &tree)
         })
-        .ok_or_else(not_p256)?;
+        .ok_or_else(not_composite)?;
         entries.insert(*leaf_index, entry);
     }
     Ok((LeafMap::new(entries), tree))
@@ -359,9 +357,9 @@ fn check_positions_hash(
 /// [`LeafMapError::KeyPositionsMismatch`] when the group context commits no
 /// hash of `positions`; [`LeafMapError::EpochAlreadyMapped`] when the epoch
 /// already has a map; [`LeafMapError::LeafNotAttested`],
-/// [`LeafMapError::LeafAttestation`] or [`LeafMapError::LeafKeyNotP256`]
+/// [`LeafMapError::LeafAttestation`] or [`LeafMapError::LeafKeyNotComposite`]
 /// for an occupied leaf whose attestation is absent, undecodable or not
-/// under P-256; [`LeafMapError::ContextLeafCount`] when the tree does not
+/// under the composite; [`LeafMapError::ContextLeafCount`] when the tree does not
 /// hold exactly one `#host` leaf. Nothing is then written.
 ///
 /// Crate-private: outside this crate a tree is installed only through
@@ -434,8 +432,8 @@ pub(crate) fn install_leaf_map(
 ///   through an own Update proposal, whose key pair `check_held` confirmed
 ///   before the merge, and a member F removed has no own leaf and passes;
 /// - [`LeafMapError::LeafNotAttested`], [`LeafMapError::LeafAttestation`]
-///   and [`LeafMapError::LeafKeyNotP256`] need an occupied leaf whose
-///   `0xFF03` is absent, undecodable or not under P-256, which
+///   and [`LeafMapError::LeafKeyNotComposite`] need an occupied leaf whose
+///   `0xFF03` is absent, undecodable or not under the composite, which
 ///   [`crate::leaf_checks::check_leaf_key_state_free`] refuses at every
 ///   leaf-entry site;
 /// - [`LeafMapError::ContextLeafCount`] needs a merged tree that does not

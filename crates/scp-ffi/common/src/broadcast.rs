@@ -9,13 +9,14 @@
 //!    serializes it to JSON. The hand-populated `author_did` / `context_id`
 //!    echo is a drift hazard if each bridge open-codes it.
 //! 2. **Sealed JSON → raw key.** On open the bridge deserializes the
-//!    [`SealedBroadcastKey`], validates the 32-byte P-256 wrapping scalar, and calls
-//!    [`open_broadcast_key`] to recover the raw broadcast key.
+//!    [`SealedBroadcastKey`], expands the 32-byte MLKEM1024-P384 wrapping
+//!    seed, decapsulates the sealed `enc`, and calls [`open_broadcast_key`]
+//!    to recover the raw broadcast key.
 //!
 //! 3. **Request → wrapping public key.** Before dispatching a key request the
 //!    bridge parses the requester's `wrapping_pubkey` with
-//!    [`parse_wrapping_pubkey`]: exactly 65 bytes, a valid uncompressed P-256
-//!    point (§9.5).
+//!    [`parse_wrapping_pubkey`]: a valid 1,665-byte MLKEM1024-P384 public key
+//!    (§9.5 "Key validation").
 //!
 //! All three seams are pure value-shape logic with no per-bridge state, so they live
 //! here once. Each bridge keeps its own `#[pyo3]` / `#[uniffi::export]` /
@@ -26,19 +27,16 @@
 
 use scp_core::context::broadcast::{BroadcastAdmission, KeyRequestDecision, SealedBroadcastKey};
 use scp_core::crypto::sender_keys::broadcast::open_broadcast_key;
-use scp_protocol::crypto::hpke::p256::P256Point;
+use scp_crypto::mlkem1024p384::{
+    MlKem1024P384PrivateKey, MlKem1024P384PublicKey, PUBLIC_KEY_LEN, SEED_LEN, decapsulate,
+};
 
-/// The exact byte length of a legitimate wrapping secret: the DHKEM(P-256)
-/// scalar (§9.5).
-const WRAPPING_SECRET_LEN: usize = 32;
-
-/// The exact byte length of a wrapping public key: the uncompressed
-/// DHKEM(P-256) point (§9.5).
-const WRAPPING_PUBKEY_LEN: usize = 65;
-
-/// A requester's `wrapping_pubkey` that is not a 65-byte uncompressed P-256
-/// point (§9.5): wrong length, wrong tag, a coordinate at or above the field
-/// prime, or off the curve.
+/// A requester's `wrapping_pubkey` that is not a valid MLKEM1024-P384 public
+/// key (§9.5 "Key validation").
+///
+/// That is a length other than 1,665 bytes, an ML-KEM-1024 part that fails
+/// the FIPS 203 modulus check, or a P-384 part that is not a valid
+/// uncompressed point.
 ///
 /// Every bridge reports it as a validation error with [`Self::error_code`].
 #[derive(Debug)]
@@ -61,8 +59,8 @@ impl core::fmt::Display for WrappingPubkeyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "wrapping_pubkey must be a {WRAPPING_PUBKEY_LEN}-byte uncompressed P-256 point, got \
-             {} bytes: {}",
+            "wrapping_pubkey must be a {PUBLIC_KEY_LEN}-byte MLKEM1024-P384 public key, got {} \
+             bytes: {}",
             self.actual, self.detail
         )
     }
@@ -72,14 +70,16 @@ impl std::error::Error for WrappingPubkeyError {}
 
 /// Parses a broadcast key requester's wrapping public key (§5.14.2, §9.5).
 ///
-/// The key must be a 65-byte uncompressed P-256 point, so a malformed key fails
-/// at the bridge with a validation error instead of reaching the author's seal.
+/// The key must be a valid MLKEM1024-P384 public key, so a malformed key
+/// fails at the bridge with a validation error instead of reaching the
+/// author's seal.
 ///
 /// # Errors
 ///
-/// Returns [`WrappingPubkeyError`] for any value [`P256Point`] rejects.
-pub fn parse_wrapping_pubkey(bytes: &[u8]) -> Result<P256Point, WrappingPubkeyError> {
-    P256Point::try_from(bytes).map_err(|e| WrappingPubkeyError {
+/// Returns [`WrappingPubkeyError`] for any value
+/// [`MlKem1024P384PublicKey::from_bytes`] rejects.
+pub fn parse_wrapping_pubkey(bytes: &[u8]) -> Result<MlKem1024P384PublicKey, WrappingPubkeyError> {
+    MlKem1024P384PublicKey::from_bytes(bytes).map_err(|e| WrappingPubkeyError {
         actual: bytes.len(),
         detail: e.to_string(),
     })
@@ -134,7 +134,8 @@ pub enum OpenSealedKeyError {
         /// serde-supplied parse detail.
         detail: String,
     },
-    /// The wrapping secret was not exactly 32 bytes.
+    /// The wrapping secret was not exactly 32 bytes, or its seed is one
+    /// §9.5 refuses (a P-384 scalar of zero or not below the order).
     InvalidSecretLength {
         /// The actual length supplied.
         actual: usize,
@@ -177,9 +178,13 @@ impl OpenSealedKeyError {
 
 impl std::error::Error for OpenSealedKeyError {}
 
-/// Opens an HPKE-sealed broadcast key (§5.14.2) from its wire JSON using a
-/// software-held 32-byte DHKEM(P-256) wrapping scalar, returning the raw 32-byte
-/// AES-256 broadcast key bytes.
+/// Opens an HPKE-sealed broadcast key (§5.14.2) from its wire JSON with a
+/// software-held MLKEM1024-P384 wrapping seed.
+///
+/// The 32-byte seed (09 §9.5 "A private key is a 32-byte seed") expands to
+/// the private key, which decapsulates the sealed `enc`; the shared secret
+/// opens the ciphertext, and the function returns the raw 32-byte AES-256
+/// broadcast key bytes.
 ///
 /// `sealed_json` is the JSON produced by [`seal_decision_to_json`] on grant;
 /// `wrapping_secret` must match the `wrapping_pubkey` presented on the request.
@@ -198,11 +203,16 @@ pub fn open_sealed_broadcast_key(
         serde_json::from_str(sealed_json).map_err(|e| OpenSealedKeyError::InvalidJson {
             detail: e.to_string(),
         })?;
-    let secret = wrapping_secret_array(wrapping_secret)?;
+    let seed = wrapping_secret_array(wrapping_secret)?;
+    let private_key = MlKem1024P384PrivateKey::from_seed(&seed).map_err(|_| {
+        OpenSealedKeyError::InvalidSecretLength {
+            actual: wrapping_secret.len(),
+        }
+    })?;
+    let shared = decapsulate(&private_key, &sealed.enc);
     let key = open_broadcast_key(
         &sealed.ct,
-        &sealed.enc,
-        &secret,
+        &shared,
         &sealed.context_id,
         &sealed.author_did,
         sealed.epoch,
@@ -228,13 +238,13 @@ pub const fn broadcast_admission_name(admission: BroadcastAdmission) -> &'static
     }
 }
 
-/// Copies the caller's wrapping scalar into a [`Zeroizing`](zeroize::Zeroizing) array, so the one
+/// Copies the caller's wrapping seed into a [`Zeroizing`](zeroize::Zeroizing) array, so the one
 /// copy this module makes is wiped when it drops.
 fn wrapping_secret_array(
     wrapping_secret: &[u8],
-) -> Result<zeroize::Zeroizing<[u8; WRAPPING_SECRET_LEN]>, OpenSealedKeyError> {
-    let mut secret = zeroize::Zeroizing::new([0u8; WRAPPING_SECRET_LEN]);
-    if wrapping_secret.len() != WRAPPING_SECRET_LEN {
+) -> Result<zeroize::Zeroizing<[u8; SEED_LEN]>, OpenSealedKeyError> {
+    let mut secret = zeroize::Zeroizing::new([0u8; SEED_LEN]);
+    if wrapping_secret.len() != SEED_LEN {
         return Err(OpenSealedKeyError::InvalidSecretLength {
             actual: wrapping_secret.len(),
         });
@@ -277,20 +287,20 @@ mod tests {
     const AUTHOR: &str = "did:dht:z6MkBroadcastAuthorCommonTest";
 
     /// Builds a real granted decision by sealing a freshly generated broadcast
-    /// key to a known DHKEM(P-256) keypair, so the round-trip exercises real
-    /// crypto.
-    fn grant_for(wrapping_pub: &P256Point, epoch: u64) -> KeyRequestDecision {
+    /// key to a known MLKEM1024-P384 wrapping key, so the round-trip
+    /// exercises real crypto.
+    fn grant_for(wrapping_pub: &MlKem1024P384PublicKey, epoch: u64) -> KeyRequestDecision {
         let key = generate_broadcast_key(AUTHOR);
         let (ct, enc) =
             seal_broadcast_key_to_subscriber(key.key(), wrapping_pub, CTX, AUTHOR, epoch).unwrap();
         KeyRequestDecision::Grant { enc, ct, epoch }
     }
 
-    /// A fresh DHKEM(P-256) wrapping keypair: the 32-byte scalar and its
-    /// 65-byte uncompressed public point.
-    fn wrapping_keypair() -> ([u8; 32], P256Point) {
-        let (public, secret) = generate_wrapping_keypair();
-        (*secret, public)
+    /// A fresh MLKEM1024-P384 wrapping key: its 32-byte seed and its
+    /// 1,665-byte public key.
+    fn wrapping_keypair() -> ([u8; 32], MlKem1024P384PublicKey) {
+        let (public, private) = generate_wrapping_keypair().unwrap();
+        (*private.seed(), public)
     }
 
     #[test]
@@ -302,8 +312,10 @@ mod tests {
         assert!(out.is_none());
     }
 
+    /// PQ-007 criterion 4: a grant seals the broadcast key to the
+    /// requester's MLKEM1024-P384 key and its 32-byte seed opens it.
     #[test]
-    fn grant_seals_then_opens_roundtrip() {
+    fn broadcast_hpke_round_trips_mlkem1024p384() {
         let (secret, public) = wrapping_keypair();
         let decision = grant_for(&public, 3);
         let json = seal_decision_to_json(decision, AUTHOR, CTX)
@@ -351,12 +363,25 @@ mod tests {
     /// message names the length the caller supplied.
     #[test]
     fn parse_wrapping_pubkey_rejects_every_invalid_encoding_with_valid_7007() {
-        for (case, bytes) in scp_crypto::p256::testing::invalid_point_encodings(5) {
+        let (_secret, public) = wrapping_keypair();
+        let valid = public.as_bytes().to_vec();
+        let mut bad_point = valid.clone();
+        // The P-384 part's SEC1 tag (§9.5): 0x04 for an uncompressed point.
+        bad_point[PUBLIC_KEY_LEN - 97] = 0x02;
+        let cases = [
+            ("empty", Vec::new()),
+            ("one byte short", valid[..PUBLIC_KEY_LEN - 1].to_vec()),
+            ("one byte long", [valid.as_slice(), &[0]].concat()),
+            ("65 bytes", vec![0x04; 65]),
+            ("P-384 tag", bad_point),
+            ("all 0xFF", vec![0xFF; PUBLIC_KEY_LEN]),
+        ];
+        for (case, bytes) in cases {
             let err = parse_wrapping_pubkey(&bytes).unwrap_err();
             assert_eq!(err.error_code(), crate::error_codes::VALID_7007, "{case}");
             let message = err.to_string();
             assert!(
-                message.contains("must be a 65-byte uncompressed P-256 point"),
+                message.contains("must be a 1665-byte MLKEM1024-P384 public key"),
                 "{case}: {message}"
             );
             assert!(
@@ -397,7 +422,7 @@ mod tests {
         let json = seal_decision_to_json(grant_for(&public, 0), AUTHOR, CTX)
             .unwrap()
             .unwrap();
-        // A different valid P-256 scalar cannot open the sealed key.
+        // Another valid wrapping seed cannot open the sealed key.
         let (wrong, _wrong_public) = wrapping_keypair();
         let err = open_sealed_broadcast_key(&json, &wrong).unwrap_err();
         assert!(matches!(err, OpenSealedKeyError::OpenFailed { .. }));

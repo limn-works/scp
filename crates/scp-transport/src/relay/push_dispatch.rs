@@ -1490,7 +1490,10 @@ mod enabled {
     mod tests {
         use std::time::Instant;
 
-        use scp_crypto::p256::{P256SecretKey, sign_prehash_rfc6979};
+        use scp_crypto::SignatureContext;
+        use scp_crypto::composite::CompositeSigningKey;
+        use scp_crypto::seed::CompositeSeed;
+        use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature};
         use scp_did::DID;
         use scp_identity::push_verify::TestPushVerifier;
         use scp_protocol::discovery::push::{PushRegistration, push_registration_signing_bytes};
@@ -1522,8 +1525,9 @@ mod enabled {
             "did:dht:push-d",
         ];
 
-        fn key(seed: u8) -> Result<P256SecretKey, Box<dyn std::error::Error>> {
-            Ok(P256SecretKey::from_scalar_bytes(&[seed; 32])?)
+        /// The composite `#active` key whose seed is `[seed; 32]`.
+        fn key(seed: u8) -> Result<CompositeSigningKey, Box<dyn std::error::Error>> {
+            Ok(CompositeSeed::from_bytes(&zeroize::Zeroizing::new([seed; 32]))?.signing_key()?)
         }
 
         /// The signature-checking test verifier of PUSH-005, holding
@@ -1597,16 +1601,17 @@ mod enabled {
                 token: token.to_vec(),
                 routing_ids: routing_ids.to_vec(),
                 timestamp: now,
-                signature: [0; 64],
+                signature: ScpSignature::decode(&[0; SCP_SIGNATURE_BYTES])?,
             };
             let relay_url = test_relay_url();
             let reserved_urls = relay_url.current();
             let [current] = reserved_urls.as_slice() else {
                 return Err("the test relay reserves one URL".into());
             };
-            let digest: [u8; 32] =
-                Sha256::digest(push_registration_signing_bytes(&msg, current.push_relay())?).into();
-            msg.signature = sign_prehash_rfc6979(&signer, &digest)?;
+            // The whole §9.5.2 preimage, under `SCP-ACTIVE-SIGNATURE-V1`.
+            let preimage = push_registration_signing_bytes(&msg, current.push_relay())?;
+            msg.signature =
+                ScpSignature::from_composite(&signer.sign(&preimage, SignatureContext::Active)?)?;
             let blob = rmp_serde::to_vec_named(&msg)?;
             let reserved = current.push_routing_id();
             let decision = gate_publish(&relay_url, push, &reserved, &blob, now).await;
@@ -3333,13 +3338,14 @@ pub(crate) mod wake_harness {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use scp_crypto::p256::{P256SecretKey, sign_prehash_rfc6979};
+    use scp_crypto::SignatureContext;
+    use scp_crypto::seed::CompositeSeed;
+    use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature};
     use scp_did::DID;
     use scp_identity::push_verify::TestPushVerifier;
     use scp_protocol::discovery::push::{
         PushPlatform, PushRegistration, push_registration_signing_bytes,
     };
-    use sha2::{Digest, Sha256};
     use tempfile::TempDir;
 
     use super::PushService;
@@ -3431,7 +3437,8 @@ pub(crate) mod wake_harness {
         routing_ids: &[[u8; 32]],
     ) -> Result<(PushRole, TempDir), Error> {
         let dir = tempfile::tempdir()?;
-        let signer = P256SecretKey::from_scalar_bytes(&[0x5A; 32])?;
+        let signer =
+            CompositeSeed::from_bytes(&zeroize::Zeroizing::new([0x5A; 32]))?.signing_key()?;
         let service = PushService::start(PushServiceConfig {
             store: PushRegistrationStore::open_sqlite(
                 &scp_sqlite_pools::ConnectionFence::new()?,
@@ -3453,16 +3460,17 @@ pub(crate) mod wake_harness {
             token: token.to_vec(),
             routing_ids: routing_ids.to_vec(),
             timestamp: now,
-            signature: [0; 64],
+            signature: ScpSignature::decode(&[0; SCP_SIGNATURE_BYTES])?,
         };
         let relay_url = test_relay_url();
         let reserved_urls = relay_url.current();
         let [current] = reserved_urls.as_slice() else {
             return Err("the test relay reserves one URL".into());
         };
-        let digest: [u8; 32] =
-            Sha256::digest(push_registration_signing_bytes(&msg, current.push_relay())?).into();
-        msg.signature = sign_prehash_rfc6979(&signer, &digest)?;
+        // The whole §9.5.2 preimage, under `SCP-ACTIVE-SIGNATURE-V1`.
+        let preimage = push_registration_signing_bytes(&msg, current.push_relay())?;
+        msg.signature =
+            ScpSignature::from_composite(&signer.sign(&preimage, SignatureContext::Active)?)?;
         let reserved = current.push_routing_id();
         let blob = rmp_serde::to_vec_named(&msg)?;
         let decision = gate_publish(&relay_url, &push, &reserved, &blob, now).await;

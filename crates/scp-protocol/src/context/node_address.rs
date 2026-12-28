@@ -8,15 +8,16 @@
 //!
 //! ```text
 //! BE32(len(url)) ‖ url ‖ BE32(len(body)) ‖ body
-//! body = bridge_target (32) ‖ wrapping_key (33)   when bridge is present
-//! body = SHA-256(0x00)                             when bridge is absent
+//! body = bridge_target (32) ‖ wrapping_key (1,665)   when bridge is present
+//! body = SHA-256(0x00)                                when bridge is absent
 //! ```
 //!
 //! The decode rules of §9.5.2 give every valid address one encoding: a
-//! canonical URL, a 65-byte or sentinel body, a target other than the
-//! sentinel, a wrapping key on P-256, and `wss` beside a bridge.
+//! canonical URL, a 1,697-byte or sentinel body, a target other than the
+//! sentinel, a wrapping key that passes §9.5's MLKEM1024-P384 key
+//! validation, and `wss` beside a bridge.
 
-use scp_crypto::p256::{COMPRESSED_POINT_LEN, P256PublicKey};
+use scp_crypto::mlkem1024p384::{MlKem1024P384PublicKey, PUBLIC_KEY_LEN};
 use scp_did::{BridgeEndpoint, BridgeTarget, DidError, NodeEntryUrlError, NodeUrl};
 
 use crate::bytes::Reader;
@@ -24,15 +25,15 @@ use crate::crypto::canonical::{
     ABSENT_SENTINEL, CanonicalError, CanonicalField, canonical_hash_bytes,
 };
 
-/// The length of a present `bridge` body: `bridge_target` (32) and
-/// `wrapping_key` (33).
-pub const NODE_BRIDGE_LEN: usize = 65;
+/// The length of a present `bridge` body, 1,697 bytes: `bridge_target` (32)
+/// and `wrapping_key` (1,665).
+pub const NODE_BRIDGE_LEN: usize = 32 + PUBLIC_KEY_LEN;
 
 /// The bridge through which peers reach a node that has no URL of its own
 /// (`10-infrastructure-and-self-hosting.md` §10.12.4).
 ///
 /// Each field is a checked type, so a value holds a target other than the
-/// sentinel and a wrapping key on P-256.
+/// sentinel and a wrapping key that passed §9.5 key validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeBridge {
     /// The identity routing ID the node registered at the bridge node the
@@ -41,17 +42,17 @@ pub struct NodeBridge {
     /// The stable wrapping key (§9.16) of the operator's device that runs the
     /// node. A party checks it against the operator's key state at each use
     /// (§9.5.2 "A party checks `wrapping_key` at each use"); this type checks
-    /// only that it is a point.
-    pub wrapping_key: P256PublicKey,
+    /// only that it passes §9.5's key validation.
+    pub wrapping_key: MlKem1024P384PublicKey,
 }
 
 impl NodeBridge {
-    /// The 65 body bytes: `bridge_target ‖ wrapping_key`.
+    /// The 1,697 body bytes: `bridge_target ‖ wrapping_key`.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; NODE_BRIDGE_LEN] {
         let mut out = [0u8; NODE_BRIDGE_LEN];
         out[..32].copy_from_slice(&self.bridge_target.to_bytes());
-        out[32..].copy_from_slice(&self.wrapping_key.to_compressed());
+        out[32..].copy_from_slice(self.wrapping_key.as_bytes());
         out
     }
 }
@@ -89,8 +90,8 @@ pub enum NodeAddressError {
     /// `url` is a node URL but not in its canonical spelling.
     #[error("node address url is not in canonical form")]
     UrlNotCanonical,
-    /// The `bridge` length is neither 65 nor 32.
-    #[error("node address bridge is {0} bytes, expected 65 or 32")]
+    /// The `bridge` length is neither 1,697 nor 32.
+    #[error("node address bridge is {0} bytes, expected 1,697 or 32")]
     BridgeLength(u32),
     /// A 32-byte `bridge` body that is not `SHA-256(0x00)`.
     #[error("node address absent bridge is not SHA-256(0x00)")]
@@ -98,9 +99,9 @@ pub enum NodeAddressError {
     /// A present bridge's `bridge_target` is `SHA-256(0x00)`.
     #[error("node address bridge_target is the absent sentinel")]
     SentinelBridgeTarget,
-    /// A present bridge's `wrapping_key` is not a compressed SEC1 point on
-    /// P-256 (§9.5 point validation).
-    #[error("node address wrapping_key is not a compressed point on P-256")]
+    /// A present bridge's `wrapping_key` fails §9.5's MLKEM1024-P384 key
+    /// validation.
+    #[error("node address wrapping_key is not a valid MLKEM1024-P384 public key")]
     WrappingKey,
     /// A bridge beside a `ws` URL; a node behind a bridge is reached over TLS.
     #[error("node address bridge needs a wss url")]
@@ -108,15 +109,6 @@ pub enum NodeAddressError {
     /// The encoding could not be length-prefixed.
     #[error("node address encoding: {0}")]
     Encoding(#[from] CanonicalError),
-}
-
-/// Decodes 33 bytes as a compressed SEC1 point on P-256, refusing the
-/// uncompressed tag `from_sec1` would accept at another length.
-fn compressed_point(bytes: &[u8; COMPRESSED_POINT_LEN]) -> Option<P256PublicKey> {
-    match bytes[0] {
-        0x02 | 0x03 => P256PublicKey::from_sec1(bytes).ok(),
-        _ => None,
-    }
 }
 
 fn node_url(url: &str) -> Result<NodeUrl, NodeAddressError> {
@@ -200,8 +192,11 @@ impl NodeAddress {
                 let target = reader.array().ok_or(NodeAddressError::Truncated)?;
                 let bridge_target = BridgeTarget::new(target)
                     .map_err(|_| NodeAddressError::SentinelBridgeTarget)?;
-                let key = reader.array().ok_or(NodeAddressError::Truncated)?;
-                let wrapping_key = compressed_point(&key).ok_or(NodeAddressError::WrappingKey)?;
+                let key = reader
+                    .array::<PUBLIC_KEY_LEN>()
+                    .ok_or(NodeAddressError::Truncated)?;
+                let wrapping_key = MlKem1024P384PublicKey::from_bytes(&key)
+                    .map_err(|_| NodeAddressError::WrappingKey)?;
                 let url = BridgeEndpoint::new(url.as_str()).map_err(|e| match e {
                     DidError::InvalidNodeUrl {
                         reason: NodeEntryUrlError::PlaintextBridge,
@@ -248,7 +243,18 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::*;
-    use crate::test_kel::{TestResult, key};
+    use crate::test_kel::TestResult;
+
+    /// The MLKEM1024-P384 wrapping key whose seed is `seed` repeated, the
+    /// key a node's bridge body carries (§9.5.2).
+    fn wrapping_key(seed: u8) -> TestResult<MlKem1024P384PublicKey> {
+        Ok(
+            scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey::from_seed(
+                &zeroize::Zeroizing::new([seed; 32]),
+            )?
+            .public_key(),
+        )
+    }
 
     fn direct() -> TestResult<NodeAddress> {
         Ok(NodeAddress::direct(NodeUrl::new(
@@ -261,7 +267,7 @@ mod tests {
             BridgeEndpoint::new("wss://bridge.example.com/scp/v1")?,
             NodeBridge {
                 bridge_target: BridgeTarget::new([0x55; 32])?,
-                wrapping_key: key(7).public_key(),
+                wrapping_key: wrapping_key(7)?,
             },
         ))
     }
@@ -280,37 +286,41 @@ mod tests {
         Ok(())
     }
 
+    /// PQ-007 criterion 3: a present bridge body is 1,697 bytes, the
+    /// target and the 1,665-byte wrapping key.
     #[test]
-    fn node_address_round_trip_65() -> TestResult {
+    fn node_address_round_trip_1697() -> TestResult {
         let node = bridged()?;
         let bytes = node.to_bytes()?;
         let url = b"wss://bridge.example.com/scp/v1";
         let body_at = 4 + url.len();
-        assert_eq!(&bytes[body_at..body_at + 4], &65u32.to_be_bytes());
-        assert_eq!(bytes.len(), body_at + 4 + 65);
+        assert_eq!(NODE_BRIDGE_LEN, 1697);
+        assert_eq!(&bytes[body_at..body_at + 4], &1697u32.to_be_bytes());
+        assert_eq!(bytes.len(), body_at + 4 + 1697);
         assert_eq!(&bytes[body_at + 4..body_at + 36], &[0x55; 32]);
-        assert_eq!(&bytes[body_at + 36..], &key(7).public_key().to_compressed());
+        assert_eq!(&bytes[body_at + 36..], wrapping_key(7)?.as_bytes());
         assert_eq!(NodeAddress::from_bytes(&bytes)?, node);
         Ok(())
     }
 
-    /// The body that carried `via` before it (32 bytes ahead of the target)
-    /// is 97 bytes, a length §9.5.2 names for no body.
+    /// The P-256 body (a 33-byte key, 65 bytes in all), the body that
+    /// carried `via` ahead of the target (97 and 1,729 bytes), and one byte
+    /// either side of 1,697 are lengths §9.5.2 names for no body.
     #[test]
-    fn node_address_rejects_97_byte_bridge() -> TestResult {
+    fn node_address_rejects_other_bridge_lengths() -> TestResult {
         let url = b"wss://bridge.example.com/scp/v1";
-        let mut body = vec![0x44; 32];
-        body.extend_from_slice(&[0x55; 32]);
-        body.extend_from_slice(&key(7).public_key().to_compressed());
-        assert_eq!(body.len(), 97);
-        let mut bytes = u32::try_from(url.len())?.to_be_bytes().to_vec();
-        bytes.extend_from_slice(url);
-        bytes.extend_from_slice(&u32::try_from(body.len())?.to_be_bytes());
-        bytes.extend_from_slice(&body);
-        assert_eq!(
-            NodeAddress::from_bytes(&bytes),
-            Err(NodeAddressError::BridgeLength(97))
-        );
+        for len in [65usize, 97, 1696, 1698, 1729] {
+            let body = vec![0x55; len];
+            let mut bytes = u32::try_from(url.len())?.to_be_bytes().to_vec();
+            bytes.extend_from_slice(url);
+            bytes.extend_from_slice(&u32::try_from(len)?.to_be_bytes());
+            bytes.extend_from_slice(&body);
+            assert_eq!(
+                NodeAddress::from_bytes(&bytes),
+                Err(NodeAddressError::BridgeLength(u32::try_from(len)?)),
+                "{len}"
+            );
+        }
         Ok(())
     }
 
@@ -366,8 +376,8 @@ mod tests {
         let url = b"wss://bridge.example.com/scp/v1";
         // A body of another length.
         assert_eq!(
-            NodeAddress::from_bytes(&encode(url, &good_body[..64])),
-            Err(NodeAddressError::BridgeLength(64))
+            NodeAddress::from_bytes(&encode(url, &good_body[..1696])),
+            Err(NodeAddressError::BridgeLength(1696))
         );
         // A 32-byte body other than the sentinel.
         assert_eq!(
@@ -381,9 +391,9 @@ mod tests {
             NodeAddress::from_bytes(&encode(url, &body)),
             Err(NodeAddressError::SentinelBridgeTarget)
         );
-        // A wrapping key with the uncompressed tag.
+        // A wrapping key whose P-384 part is off the curve.
         let mut body = good_body;
-        body[32] = 0x04;
+        body[NODE_BRIDGE_LEN - 1] ^= 0x01;
         assert!(matches!(
             NodeAddress::from_bytes(&encode(url, &body)),
             Err(NodeAddressError::WrappingKey)

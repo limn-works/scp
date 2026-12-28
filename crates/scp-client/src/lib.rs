@@ -77,7 +77,7 @@
 //!
 //! Members share their §9.16 sender keys **in-tab**, over the MLS
 //! `scp_wrapping_key` leaf extension — there is no out-of-band hand-off. Each
-//! member publishes a stable DHKEM(P-256) **wrapping key** in its `KeyPackage` / creator
+//! member publishes a stable MLKEM1024-P384 **wrapping key** (§9.5) in its `KeyPackage` / creator
 //! leaf; peers HPKE-seal their per-member sender keys to it and deliver the
 //! sealed key as an MLS-authenticated **management message** (SCPM-tagged,
 //! §9.16.1) over the same wire path as an application message. The wrapping-key
@@ -94,7 +94,7 @@
 //!    third trigger; without it members silently cannot decrypt each other).
 //!
 //! A member installs an incoming distribution by HPKE-opening it with its
-//! wrapping secret in [`ScpClient::receive_message`]; only the sealed-to member
+//! wrapping key in [`ScpClient::receive_message`]; only the sealed-to member
 //! can open it. [`ScpClient::rotate_sender_key`] re-distributes a fresh key
 //! (§9.16.5). Residuals (out of scope, pending the pull path): a signed
 //! `SenderKeyEpochAdvance`, block-triggered auto-rotation, and re-driving a push
@@ -119,6 +119,7 @@ pub use client::{AddMemberOutput, ContextStatus, ReceiveOutput, ScpClient, ScpCl
 pub use context::{EVENT_BUFFER_CAP, PerContextState};
 pub use crypto_state::{
     ContextCryptoState, INITIAL_SENDER_KEY_EPOCH, Inbound, RecvChannel, SenderKeyDistribution,
+    serde_wrapping_directory,
 };
 pub use error::ClientError;
 pub use member::{

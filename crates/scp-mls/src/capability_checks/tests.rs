@@ -11,11 +11,9 @@ use openmls::prelude::{
 };
 use openmls_traits::OpenMlsProvider as _;
 use scp_clock::SystemClock;
-use scp_crypto::SigAlg;
-use scp_crypto::p256::{P256SecretKey, SeedLabel};
 use scp_did::{DID, Identifier};
 use scp_platform::testing::InMemoryKeyCustody;
-use scp_platform::{CustodySigner, KeyCustody, KeyType};
+use scp_platform::{CompositeCustodySigner, KeyCustody, KeyType};
 use scp_protocol::context::key_positions::{KeyPositions, LeafRole};
 use scp_protocol::context::params::{CeilingPolicy, ContextMode};
 use scp_protocol::context::roles::{Capability, CapabilityCeiling};
@@ -38,12 +36,11 @@ type TestResult = Result<(), BoxError>;
 const BLOCK: GovernanceLeafBlockInput<'static> =
     GovernanceLeafBlockInput::empty("ctx:capabilities");
 
-type Custody = CustodySigner<InMemoryKeyCustody>;
+type Custody = CompositeCustodySigner<InMemoryKeyCustody>;
 
-fn wrapping_key() -> [u8; 65] {
-    P256SecretKey::from_seed(SeedLabel::TestVectorKey, &rand::random())
-        .public_key()
-        .to_uncompressed()
+/// A fresh MLKEM1024-P384 wrapping key.
+fn wrapping_key() -> scp_crypto::mlkem1024p384::MlKem1024P384PublicKey {
+    crate::test_wrapping::fresh_wrapping_key()
 }
 
 fn context_extension() -> Result<ActorContextExtension, BoxError> {
@@ -71,8 +68,8 @@ fn context_extension() -> Result<ActorContextExtension, BoxError> {
 /// that key's port.
 async fn founded() -> Result<(ScpMlsGroup, Custody), BoxError> {
     let custody = Arc::new(InMemoryKeyCustody::new());
-    let handle = custody.generate_keypair(KeyType::P256Signing).await?;
-    let port = CustodySigner::new(custody, handle, SigAlg::EcdsaP256Sha256).await?;
+    let handle = custody.generate_keypair(KeyType::CompositeSigning).await?;
+    let port = CompositeCustodySigner::new(custody, handle).await?;
     let group = found_attested_group(ContextLeafFounding {
         leaf_operator: &Identifier::from_bytes(rand::random()),
         wrapping_key: &wrapping_key(),

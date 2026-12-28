@@ -1,6 +1,6 @@
 //! Key custody conformance test macro.
 //!
-//! The `key_custody_conformance` macro generates 30 test cases that validate
+//! The `key_custody_conformance` macro generates 26 test cases that validate
 //! any `KeyCustody` implementation against the
 //! protocol specification (ADR-006):
 //!
@@ -9,80 +9,80 @@
 //!    later generates never return the destroyed id
 //! 3. `distinct_handles` — generate two keypairs, handles are different
 //! 4. `sign_with_invalid_handle_errors` — sign with non-existent handle -> `KeyNotFound`
-//! 5. `p256_generate_sign_verify` — P-256 signing key: 33-byte public key;
-//!    signatures over 64 distinct 32-byte digests all verify strictly
-//!    (low-`s`); data that is not 32 bytes is refused with `CustodyError`
-//! 6. `hpke_p256_dh_agree_matches_ecdh` — HPKE P-256 key: 65-byte public key,
-//!    `dh_agree` equals `ecdh_p256` from the peer side
-//! 7. `hpke_p256_dh_agree_rejects_off_curve_peer` — a 65-byte point off the
-//!    curve is refused with `CustodyError`
-//! 8. `p256_wrong_key_type` — signing with an HPKE key, or key agreement with
-//!    a signing key, yields `WrongKeyType`
-//! 9. `hpke_p256_dh_agree_rejects_non_uncompressed_peer` — valid coordinates
-//!    under a `0x05` or `0x02` prefix, and the 33-byte compressed point, are
-//!    refused with `CustodyError` (RFC 9180 §7.1.1)
-//! 10. `p256_destroy_prevents_use` — destroyed P-256 keys of both types can
-//!     no longer sign, agree, or report a public key: each is `KeyNotFound`
-//! 11. `identity_keys_derive` — an identity key, generated or imported (or,
-//!     for a custody expanded with `imports: false`, generated, with the
-//!     import refused as `Unsupported`), derives the same v1 and v2
-//!     pseudonyms on every call
-//! 12. `derive_from_operational_key_is_not_identity_key` — an operational
-//!     key of every type is refused as a derivation source with
-//!     `NotIdentityKey`, and the operational Ed25519 key still signs
-//! 13. `destroyed_identity_derives_key_not_found` — after an identity is
+//! 5. `composite_generate_sign_verify` — composite signing key: 2,689-byte
+//!    public key; a `sign_composite` signature verifies over the message and
+//!    context given and over no other; the recovery context is refused with
+//!    `CustodyError`; `sign_composite` refuses an Ed25519 key and `sign` a
+//!    composite key, each with `WrongKeyType` (§9.5)
+//! 6. `wrong_key_type` — `sign` or `sign_composite` with an MLKEM1024-P384
+//!    key, or `decapsulate` with a composite signing key, yields
+//!    `WrongKeyType`
+//! 7. `destroy_prevents_use` — a destroyed composite signing key and
+//!    MLKEM1024-P384 key can no longer sign, decapsulate, or report a public
+//!    key: each is `KeyNotFound`
+//! 8. `identity_keys_derive` — an identity key, generated or imported (or,
+//!    for a custody expanded with `imports: false`, generated, with the
+//!    import refused as `Unsupported`), derives the same v1 and v2
+//!    pseudonyms on every call
+//! 9. `derive_from_operational_key_is_not_identity_key` — an operational
+//!    key of every type is refused as a derivation source with
+//!    `NotIdentityKey`, and the operational Ed25519 key still signs
+//! 10. `destroyed_identity_derives_key_not_found` — after an identity is
 //!     destroyed, its v1 and v2 derivations fail with `KeyNotFound`, and a
 //!     bystander identity still derives the same points (§9.10.4.A)
 //!
 //! The key-event cases (spec 16 §16.12.3; SCP-345) run on a handle from
-//! `generate_key_event_keypair` unless they name another:
+//! `generate_key_event_keypair` unless they name another. An expansion with
+//! `key_events: false`, for a custody that holds no key-event key (a key
+//! file, `17-persistence-and-storage.md` §17.8), instead requires that mint,
+//! `sign_change` and `sign_probe` each to be refused as `Unsupported`, and
+//! every case that names a key-event refusal then requires `Unsupported`:
 //!
-//! 14. `key_event_refuses_sign` — raw `sign` is `WrongKeyType`
-//! 15. `key_event_refuses_dh_agree` — `dh_agree` is `WrongKeyType`
-//! 16. `key_event_refuses_derive_pseudonym` — v1 derivation is
+//! 11. `key_event_refuses_sign` — `sign` and `sign_composite` are each
+//!     `WrongKeyType`
+//! 12. `key_event_refuses_derive_pseudonym` — v1 derivation is
 //!     `NotIdentityKey`
-//! 17. `key_event_refuses_derive_rotatable_pseudonym` — v2 derivation is
+//! 13. `key_event_refuses_derive_rotatable_pseudonym` — v2 derivation is
 //!     `NotIdentityKey`
-//! 18. `key_event_not_minted_by_generate_keypair` —
-//!     `generate_keypair(P256KeyEvent)` is `WrongKeyType`
-//! 19. `identity_mint_never_key_event` — an identity handle refuses
+//! 14. `key_event_not_minted_by_generate_keypair` —
+//!     `generate_keypair(CompositeKeyEvent)` is `WrongKeyType`
+//! 15. `identity_mint_never_key_event` — an identity handle refuses
 //!     `sign_change` with `WrongKeyType` and signs Ed25519
-//! 20. `key_event_signs_change` — `sign_change` over Vector 41 verifies
-//!     strictly over its digest `D` under the handle's 33-byte public key
-//! 21. `signing_key_refuses_sign_change` — a `P256Signing` handle refuses
+//! 16. `key_event_signs_change` — `sign_change` under `Root` over a fixed
+//!     inception verifies through `scp_kel::verify_indexed` under the
+//!     handle's 2,689-byte composite public key; under `Active` it signs a
+//!     signature that does not verify as a key-event signature; under
+//!     `Recovery` it is `WrongKeyType` (§9.5)
+//! 17. `signing_key_refuses_sign_change` — a `CompositeSigning` handle refuses
 //!     `sign_change` and `sign_probe` with `WrongKeyType`
-//! 22. `no_import_as_key_event` — an imported key, if the custody imports at
+//! 18. `no_import_as_key_event` — an imported key, if the custody imports at
 //!     all, refuses `sign_change` with `WrongKeyType`
-//! 23. `key_event_signs_probe` — `sign_probe` verifies over the probe's raw
-//!     digest
-//! 24. `destroyed_key_event_handle_refuses_sign_change` — after a destroy,
+//! 19. `key_event_signs_probe` — `sign_probe` verifies through
+//!     `ProbeSignature::verify` over the probe's message, and fails over
+//!     another probe
+//! 20. `destroyed_key_event_handle_refuses_sign_change` — after a destroy,
 //!     `sign_change` and `sign_probe` are `MemberNotFound`
-//! 25. `dh_agree_accepts_own_public_key` — an HPKE P-256 key agrees with its
-//!     own public key, returning the same 32 bytes on every call and bytes
-//!     other than its agreement with another key: the self-agreement that
-//!     wraps a running context's storage key (`05-contexts.md` §5.16.2
-//!     item 8)
 //!
 //! The MLKEM1024-P384 cases (ADR-073 decision 7, `09-security-model.md` §9.5):
 //!
-//! 26. `mlkem1024p384_decapsulate_matches_encapsulation` — a generated
+//! 21. `mlkem1024p384_decapsulate_matches_encapsulation` — a generated
 //!     `HpkeMlKem1024P384` key has a 1,665-byte public key, and `decapsulate`
 //!     of an encapsulation to it returns the encapsulation's shared secret,
 //!     the one input of the HPKE key schedule that opens a seal to the key
-//! 27. `decapsulate_refuses_other_key_types` — an Ed25519, P-256 signing and
-//!     HPKE P-256 handle are each refused with `WrongKeyType`
-//! 28. `key_event_refuses_decapsulate` — a key-event handle is refused with
+//! 22. `decapsulate_refuses_other_key_types` — an Ed25519 and a composite
+//!     signing handle are each refused with `WrongKeyType`
+//! 23. `key_event_refuses_decapsulate` — a key-event handle is refused with
 //!     `WrongKeyType`
-//! 29. `decapsulate_refuses_malformed_enc` — an `enc` of 1,664 or 1,666 bytes,
+//! 24. `decapsulate_refuses_malformed_enc` — an `enc` of 1,664 or 1,666 bytes,
 //!     and one whose P-384 part is not a point, are refused with `InvalidEnc`
-//! 30. `decapsulate_checks_enc_before_reading_any_key` — a malformed `enc`
+//! 25. `decapsulate_checks_enc_before_reading_any_key` — a malformed `enc`
 //!     under a destroyed key is `InvalidEnc`, not `KeyNotFound`
-//! 31. `destroyed_mlkem1024p384_key_refuses_decapsulate` — after a destroy,
+//! 26. `destroyed_mlkem1024p384_key_refuses_decapsulate` — after a destroy,
 //!     `decapsulate` and `public_key` are `KeyNotFound`
 //!
 //! See ADR-006 in `.docs/adrs/phase-1.md` for the platform adapter design.
 
-/// Generates 31 conformance tests for a `KeyCustody` implementation.
+/// Generates 26 conformance tests for a `KeyCustody` implementation.
 ///
 /// # Arguments
 ///
@@ -96,6 +96,10 @@
 /// `identity_keys_derive` then requires that refusal and derives from the
 /// generated identity alone. Every other expansion requires the import.
 ///
+/// A custody that holds no key-event key adds `, key_events: false` (after
+/// `imports:` when both are given); its key-event cases then require the
+/// `Unsupported` refusal of the mint and of both `KeyEventSigner` methods.
+///
 /// # Example
 ///
 /// ```ignore
@@ -108,9 +112,15 @@
 #[macro_export]
 macro_rules! key_custody_conformance {
     ($factory:expr) => {
-        $crate::key_custody_conformance!($factory, imports: true);
+        $crate::key_custody_conformance!($factory, imports: true, key_events: true);
     };
     ($factory:expr, imports: $imports:literal) => {
+        $crate::key_custody_conformance!($factory, imports: $imports, key_events: true);
+    };
+    ($factory:expr, key_events: $key_events:literal) => {
+        $crate::key_custody_conformance!($factory, imports: true, key_events: $key_events);
+    };
+    ($factory:expr, imports: $imports:literal, key_events: $key_events:literal) => {
         #[allow(
             clippy::unwrap_used,
             clippy::expect_used,
@@ -120,79 +130,19 @@ macro_rules! key_custody_conformance {
         mod key_custody_conformance {
             use super::*;
 
-            use scp_platform::{
-                CustodyProbe, IndexedSignature, KeyCustody, KeyEventSignError, KeyEventSigner,
-                KeyHandle, KeyType, PlatformError,
-            };
+            use scp_platform::{KeyCustody, KeyHandle, KeyType, PlatformError};
             use $crate::conformance::key_custody::test_helpers::assert_key_not_found;
-            use $crate::conformance::key_custody::v41_signing_change;
 
             #[tokio::test]
             async fn key_event_refuses_sign() {
                 let custody = $factory;
-                let handle = custody
-                    .generate_key_event_keypair()
-                    .await
-                    .expect("generate_key_event_keypair should succeed");
-                let result = custody.sign(&handle, &[0u8; 32]).await;
-                assert!(
-                    matches!(
-                        result,
-                        Err(PlatformError::WrongKeyType {
-                            actual: KeyType::P256KeyEvent,
-                            ..
-                        })
-                    ),
-                    "raw sign with a key-event key must be WrongKeyType, got {:?}",
-                    result.map(|_| ())
-                );
-            }
-
-            #[tokio::test]
-            async fn key_event_refuses_dh_agree() {
-                let custody = $factory;
-                let handle = custody
-                    .generate_key_event_keypair()
-                    .await
-                    .expect("generate_key_event_keypair should succeed");
-                // A valid uncompressed peer, so only the key type can refuse.
-                let peer = $crate::conformance::key_custody::test_helpers::generator_point();
-                let result = custody.dh_agree(&handle, &peer).await;
-                assert!(
-                    matches!(
-                        result,
-                        Err(PlatformError::WrongKeyType {
-                            actual: KeyType::P256KeyEvent,
-                            ..
-                        })
-                    ),
-                    "dh_agree with a key-event key must be WrongKeyType, got {:?}",
-                    result.map(|_| ())
-                );
+                $crate::conformance::key_custody::cases::key_event_refuses_sign(&custody, $key_events).await;
             }
 
             #[tokio::test]
             async fn key_event_refuses_decapsulate() {
                 let custody = $factory;
-                let handle = custody
-                    .generate_key_event_keypair()
-                    .await
-                    .expect("generate_key_event_keypair should succeed");
-                // A well-formed enc, so only the key type can refuse.
-                let enc = $crate::conformance::key_custody::test_helpers::mlkem1024p384_enc()
-                    .expect("a well-formed enc");
-                let result = custody.decapsulate(&handle, &enc).await;
-                assert!(
-                    matches!(
-                        result,
-                        Err(PlatformError::WrongKeyType {
-                            expected: KeyType::HpkeMlKem1024P384,
-                            actual: KeyType::P256KeyEvent,
-                        })
-                    ),
-                    "decapsulate with a key-event key must be WrongKeyType, got {:?}",
-                    result.map(|_| ())
-                );
+                $crate::conformance::key_custody::cases::key_event_refuses_decapsulate(&custody, $key_events).await;
             }
 
             #[tokio::test]
@@ -231,7 +181,7 @@ macro_rules! key_custody_conformance {
                 let custody = $factory;
                 let enc = $crate::conformance::key_custody::test_helpers::mlkem1024p384_enc()
                     .expect("a well-formed enc");
-                for key_type in [KeyType::Ed25519, KeyType::P256Signing, KeyType::HpkeP256] {
+                for key_type in [KeyType::Ed25519, KeyType::CompositeSigning] {
                     let handle = custody
                         .generate_keypair(key_type)
                         .await
@@ -348,197 +298,55 @@ macro_rules! key_custody_conformance {
             #[tokio::test]
             async fn key_event_refuses_derive_pseudonym() {
                 let custody = $factory;
-                let handle = custody
-                    .generate_key_event_keypair()
-                    .await
-                    .expect("generate_key_event_keypair should succeed");
-                let result = custody.derive_pseudonym(&handle, b"ctx").await;
-                assert!(
-                    matches!(result, Err(PlatformError::NotIdentityKey)),
-                    "v1 derivation from a key-event key must be NotIdentityKey, got {result:?}"
-                );
+                $crate::conformance::key_custody::cases::key_event_refuses_derive_pseudonym(&custody, $key_events).await;
             }
 
             #[tokio::test]
             async fn key_event_refuses_derive_rotatable_pseudonym() {
                 let custody = $factory;
-                let handle = custody
-                    .generate_key_event_keypair()
-                    .await
-                    .expect("generate_key_event_keypair should succeed");
-                let result = custody.derive_rotatable_pseudonym(&handle, b"ctx", 3).await;
-                assert!(
-                    matches!(result, Err(PlatformError::NotIdentityKey)),
-                    "v2 derivation from a key-event key must be NotIdentityKey, got {result:?}"
-                );
+                $crate::conformance::key_custody::cases::key_event_refuses_derive_rotatable_pseudonym(&custody, $key_events).await;
             }
 
             #[tokio::test]
             async fn key_event_not_minted_by_generate_keypair() {
                 let custody = $factory;
-                let result = custody.generate_keypair(KeyType::P256KeyEvent).await;
-                assert!(
-                    matches!(
-                        result,
-                        Err(PlatformError::WrongKeyType {
-                            actual: KeyType::P256KeyEvent,
-                            ..
-                        })
-                    ),
-                    "generate_keypair(P256KeyEvent) must be WrongKeyType, got {result:?}"
-                );
+                $crate::conformance::key_custody::cases::key_event_not_minted_by_generate_keypair(&custody, $key_events).await;
             }
 
             #[tokio::test]
             async fn identity_mint_never_key_event() {
                 let custody = $factory;
-                let identity = custody
-                    .generate_identity_keypair()
-                    .await
-                    .expect("generate_identity_keypair should succeed");
-                let result = custody.sign_change(&identity, &v41_signing_change()).await;
-                assert_eq!(
-                    result.map(|_| ()),
-                    Err(KeyEventSignError::WrongKeyType),
-                    "an identity key is no key-event key"
-                );
-                let public_key = custody
-                    .public_key(&identity)
-                    .await
-                    .expect("public_key should succeed");
-                let signature = custody
-                    .sign(&identity, b"identity")
-                    .await
-                    .expect("an identity key signs");
-                $crate::conformance::key_custody::test_helpers::verify_ed25519_signature(
-                    public_key.as_bytes(),
-                    b"identity",
-                    signature.as_bytes(),
-                );
+                $crate::conformance::key_custody::cases::identity_mint_never_key_event(&custody, $key_events).await;
             }
 
             #[tokio::test]
             async fn key_event_signs_change() {
                 let custody = $factory;
-                let handle = custody
-                    .generate_key_event_keypair()
-                    .await
-                    .expect("generate_key_event_keypair should succeed");
-                let public_key = custody
-                    .public_key(&handle)
-                    .await
-                    .expect("public_key should succeed");
-                let change = v41_signing_change();
-                let signed = custody
-                    .sign_change(&handle, &change)
-                    .await
-                    .expect("a key-event key signs a change");
-                let IndexedSignature::Raw { signature } = signed else {
-                    panic!("a raw-arm custody signs the raw form, got {signed:?}");
-                };
-                $crate::conformance::key_custody::test_helpers::verify_p256_prehash_strict(
-                    public_key.as_bytes(),
-                    &change.digest(),
-                    &signature,
-                )
-                .expect("the key-event signature verifies strictly over D");
+                $crate::conformance::key_custody::cases::key_event_signs_change(&custody, $key_events).await;
             }
 
             #[tokio::test]
             async fn signing_key_refuses_sign_change() {
                 let custody = $factory;
-                let handle = custody
-                    .generate_keypair(KeyType::P256Signing)
-                    .await
-                    .expect("generate_keypair(P256Signing) should succeed");
-                assert_eq!(
-                    custody
-                        .sign_change(&handle, &v41_signing_change())
-                        .await
-                        .map(|_| ()),
-                    Err(KeyEventSignError::WrongKeyType),
-                    "a P-256 signing key is no key-event key"
-                );
-                let probe = CustodyProbe::fresh().expect("the OS RNG draws a nonce");
-                assert_eq!(
-                    custody.sign_probe(&handle, &probe).await.map(|_| ()),
-                    Err(KeyEventSignError::WrongKeyType),
-                    "a P-256 signing key signs no custody probe"
-                );
+                $crate::conformance::key_custody::cases::signing_key_refuses_sign_change(&custody, $key_events).await;
             }
 
             #[tokio::test]
             async fn no_import_as_key_event() {
                 let custody = $factory;
-                let seed = $crate::conformance::key_custody::test_helpers::import_seed();
-                match custody.import_ed25519_signing_key(&seed).await {
-                    Err(PlatformError::Unsupported(_)) => {}
-                    Err(other) => panic!("import must succeed or be Unsupported, got {other:?}"),
-                    Ok(imported) => assert_eq!(
-                        custody
-                            .sign_change(&imported, &v41_signing_change())
-                            .await
-                            .map(|_| ()),
-                        Err(KeyEventSignError::WrongKeyType),
-                        "an imported key is no key-event key"
-                    ),
-                }
+                $crate::conformance::key_custody::cases::no_import_as_key_event(&custody, $key_events).await;
             }
 
             #[tokio::test]
             async fn key_event_signs_probe() {
                 let custody = $factory;
-                let handle = custody
-                    .generate_key_event_keypair()
-                    .await
-                    .expect("generate_key_event_keypair should succeed");
-                let public_key = custody
-                    .public_key(&handle)
-                    .await
-                    .expect("public_key should succeed");
-                let key: [u8; 33] = public_key
-                    .as_bytes()
-                    .try_into()
-                    .expect("a key-event key's public key is the compressed point");
-                let probe = CustodyProbe::fresh().expect("the OS RNG draws a nonce");
-                let signature = custody
-                    .sign_probe(&handle, &probe)
-                    .await
-                    .expect("a key-event key signs a probe");
-                // `verify` recomputes the probe's raw digest, so a signature
-                // over the nonce alone or over a change digest fails here.
-                signature
-                    .verify(&probe, &key)
-                    .expect("the probe signature verifies over the raw digest");
+                $crate::conformance::key_custody::cases::key_event_signs_probe(&custody, $key_events).await;
             }
 
             #[tokio::test]
             async fn destroyed_key_event_handle_refuses_sign_change() {
                 let custody = $factory;
-                let handle = custody
-                    .generate_key_event_keypair()
-                    .await
-                    .expect("generate_key_event_keypair should succeed");
-                custody
-                    .sign_change(&handle, &v41_signing_change())
-                    .await
-                    .expect("a key-event key signs before the destroy");
-                custody
-                    .destroy_key(&handle)
-                    .await
-                    .expect("destroy_key should succeed");
-                assert_eq!(
-                    custody
-                        .sign_change(&handle, &v41_signing_change())
-                        .await
-                        .map(|_| ()),
-                    Err(KeyEventSignError::MemberNotFound),
-                );
-                let probe = CustodyProbe::fresh().expect("the OS RNG draws a nonce");
-                assert_eq!(
-                    custody.sign_probe(&handle, &probe).await.map(|_| ()),
-                    Err(KeyEventSignError::MemberNotFound),
-                );
+                $crate::conformance::key_custody::cases::destroyed_key_event_handle_refuses_sign_change(&custody, $key_events).await;
             }
 
             #[tokio::test]
@@ -643,227 +451,152 @@ macro_rules! key_custody_conformance {
             }
 
             #[tokio::test]
-            async fn p256_generate_sign_verify() {
+            async fn composite_generate_sign_verify() {
+                use scp_crypto::SignatureContext;
                 let custody = $factory;
                 let handle = custody
-                    .generate_keypair(KeyType::P256Signing)
+                    .generate_keypair(KeyType::CompositeSigning)
                     .await
-                    .expect("generate_keypair(P256Signing) should succeed");
+                    .expect("generate_keypair(CompositeSigning) should succeed");
                 let public_key = custody
                     .public_key(&handle)
                     .await
                     .expect("public_key should succeed");
                 assert_eq!(
                     public_key.as_bytes().len(),
-                    33,
-                    "a P-256 signing key's public key is the compressed point"
+                    scp_crypto::composite::PUBLIC_KEY_LEN,
+                    "a composite signing key's public key is 2,689 bytes"
                 );
 
-                // 64 distinct digests: RFC 6979 gives a high raw `s` for
-                // about half of them, so all of them verifying strictly shows
-                // the low-`s` normalisation (a lone digest passes by luck
-                // half the time).
-                for i in 0..64u8 {
-                    let digest = [i; 32];
+                for (message, context) in [
+                    (&b""[..], SignatureContext::Active),
+                    (b"a host record", SignatureContext::Host),
+                    (&[0xA5; 1000][..], SignatureContext::Participation),
+                ] {
                     let signature = custody
-                        .sign(&handle, &digest)
+                        .sign_composite(&handle, message, context)
                         .await
                         .expect("sign should succeed");
-                    $crate::conformance::key_custody::test_helpers::verify_p256_prehash_strict(
+                    assert_eq!(
+                        signature.as_bytes().len(),
+                        scp_crypto::signature_field::SCP_SIGNATURE_BYTES,
+                        "the signature field is 4,732 bytes"
+                    );
+                    $crate::conformance::key_custody::test_helpers::verify_composite_signature(
                         public_key.as_bytes(),
-                        &digest,
-                        signature.as_bytes(),
+                        message,
+                        context,
+                        &signature,
                     )
-                    .expect("the P-256 signature must verify strictly");
-                }
-
-                for data in [&[0u8; 31][..], &[0u8; 33][..], &[][..], b"not a digest"] {
-                    let result = custody.sign(&handle, data).await;
+                    .expect("the composite signature must verify");
+                    let other = if context == SignatureContext::Active {
+                        SignatureContext::Root
+                    } else {
+                        SignatureContext::Active
+                    };
                     assert!(
-                        matches!(result, Err(scp_platform::PlatformError::CustodyError(_))),
-                        "P-256 signing of {} bytes must be CustodyError, got {:?}",
-                        data.len(),
-                        result.map(|_| ())
+                        $crate::conformance::key_custody::test_helpers::verify_composite_signature(
+                            public_key.as_bytes(),
+                            message,
+                            other,
+                            &signature,
+                        )
+                        .is_err(),
+                        "a signature must not verify under another context"
+                    );
+                    assert!(
+                        $crate::conformance::key_custody::test_helpers::verify_composite_signature(
+                            public_key.as_bytes(),
+                            b"another message",
+                            context,
+                            &signature,
+                        )
+                        .is_err(),
+                        "a signature must not verify over another message"
                     );
                 }
-            }
 
-            #[tokio::test]
-            async fn hpke_p256_dh_agree_matches_ecdh() {
-                let custody = $factory;
-                let handle = custody
-                    .generate_keypair(KeyType::HpkeP256)
-                    .await
-                    .expect("generate_keypair(HpkeP256) should succeed");
-                let public_key = custody
-                    .public_key(&handle)
-                    .await
-                    .expect("public_key should succeed");
-                assert_eq!(
-                    public_key.as_bytes().len(),
-                    65,
-                    "an HPKE P-256 key's public key is the uncompressed point"
-                );
-
-                let (peer, expected) =
-                    $crate::conformance::key_custody::test_helpers::p256_peer_and_shared_secret(
-                        public_key.as_bytes(),
-                    )
-                    .expect("the HPKE public key is a valid P-256 point");
-                let shared = custody
-                    .dh_agree(&handle, &peer)
-                    .await
-                    .expect("dh_agree should succeed");
-                assert_eq!(
-                    shared.as_bytes(),
-                    &expected,
-                    "dh_agree must equal ecdh_p256 computed from the peer side"
-                );
-            }
-
-            #[tokio::test]
-            async fn dh_agree_accepts_own_public_key() {
-                let custody = $factory;
-                let handle = custody
-                    .generate_keypair(KeyType::HpkeP256)
-                    .await
-                    .expect("generate_keypair(HpkeP256) should succeed");
-                let own = custody
-                    .public_key(&handle)
-                    .await
-                    .expect("public_key should succeed");
-                let first = custody
-                    .dh_agree(&handle, own.as_bytes())
-                    .await
-                    .expect("dh_agree with the key's own public key must succeed");
-                let second = custody
-                    .dh_agree(&handle, own.as_bytes())
-                    .await
-                    .expect("a repeated self-agreement must succeed");
-                assert_eq!(
-                    first.as_bytes(),
-                    second.as_bytes(),
-                    "a self-agreement is deterministic"
-                );
-                let other = custody
-                    .generate_keypair(KeyType::HpkeP256)
-                    .await
-                    .expect("generate_keypair(HpkeP256) should succeed");
-                let other_public = custody
-                    .public_key(&other)
-                    .await
-                    .expect("public_key should succeed");
-                let with_other = custody
-                    .dh_agree(&handle, other_public.as_bytes())
-                    .await
-                    .expect("dh_agree with another key should succeed");
-                assert_ne!(
-                    first.as_bytes(),
-                    with_other.as_bytes(),
-                    "a self-agreement is the agreement with the key's own point"
-                );
-            }
-
-            #[tokio::test]
-            async fn hpke_p256_dh_agree_rejects_off_curve_peer() {
-                let custody = $factory;
-                let handle = custody
-                    .generate_keypair(KeyType::HpkeP256)
-                    .await
-                    .expect("generate_keypair(HpkeP256) should succeed");
-                let off_curve =
-                    $crate::conformance::key_custody::test_helpers::off_curve_p256_point()
-                        .expect("the generator is a valid point");
-                let result = custody.dh_agree(&handle, &off_curve).await;
+                let recovery = custody
+                    .sign_composite(&handle, b"m", SignatureContext::Recovery)
+                    .await;
                 assert!(
-                    matches!(result, Err(scp_platform::PlatformError::CustodyError(_))),
-                    "dh_agree must refuse a 65-byte point that is not on P-256 with \
-                     CustodyError, got {:?}",
-                    result.map(|_| ())
+                    matches!(recovery, Err(scp_platform::PlatformError::CustodyError(_))),
+                    "the recovery context belongs to SLH-DSA, got {:?}",
+                    recovery.map(|_| ())
+                );
+                let ed25519 = custody
+                    .generate_keypair(KeyType::Ed25519)
+                    .await
+                    .expect("generate_keypair(Ed25519) should succeed");
+                let refused = custody
+                    .sign_composite(&ed25519, b"m", SignatureContext::Active)
+                    .await;
+                assert!(
+                    matches!(
+                        refused,
+                        Err(scp_platform::PlatformError::WrongKeyType {
+                            expected: KeyType::CompositeSigning,
+                            actual: KeyType::Ed25519,
+                        })
+                    ),
+                    "sign_composite refuses an Ed25519 key, got {:?}",
+                    refused.map(|_| ())
+                );
+                let refused = custody.sign(&handle, b"m").await;
+                assert!(
+                    matches!(
+                        refused,
+                        Err(scp_platform::PlatformError::WrongKeyType {
+                            expected: KeyType::Ed25519,
+                            actual: KeyType::CompositeSigning,
+                        })
+                    ),
+                    "sign refuses a composite signing key, got {:?}",
+                    refused.map(|_| ())
                 );
             }
 
             #[tokio::test]
-            async fn hpke_p256_dh_agree_rejects_non_uncompressed_peer() {
-                let custody = $factory;
-                let handle = custody
-                    .generate_keypair(KeyType::HpkeP256)
-                    .await
-                    .expect("generate_keypair(HpkeP256) should succeed");
-                let public_key = custody
-                    .public_key(&handle)
-                    .await
-                    .expect("public_key should succeed");
-                let (peer, _) =
-                    $crate::conformance::key_custody::test_helpers::p256_peer_and_shared_secret(
-                        public_key.as_bytes(),
-                    )
-                    .expect("the HPKE public key is a valid P-256 point");
-                let mut prefix_05 = peer.clone();
-                prefix_05[0] = 0x05;
-                let mut prefix_02 = peer.clone();
-                prefix_02[0] = 0x02;
-                let compressed =
-                    $crate::conformance::key_custody::test_helpers::compress_p256_point(&peer)
-                        .expect("the peer is a valid P-256 point");
-                for (label, bad) in [
-                    ("0x05 prefix", prefix_05),
-                    ("0x02 prefix on 65 bytes", prefix_02),
-                    ("33-byte compressed", compressed),
-                ] {
-                    let result = custody.dh_agree(&handle, &bad).await;
-                    assert!(
-                        matches!(result, Err(scp_platform::PlatformError::CustodyError(_))),
-                        "dh_agree must refuse a {label} peer with CustodyError, got {:?}",
-                        result.map(|_| ())
-                    );
-                }
-            }
-
-            #[tokio::test]
-            async fn p256_destroy_prevents_use() {
+            async fn destroy_prevents_use() {
                 let custody = $factory;
                 let signing = custody
-                    .generate_keypair(KeyType::P256Signing)
+                    .generate_keypair(KeyType::CompositeSigning)
                     .await
-                    .expect("generate_keypair(P256Signing) should succeed");
-                let hpke = custody
-                    .generate_keypair(KeyType::HpkeP256)
+                    .expect("generate_keypair(CompositeSigning) should succeed");
+                let kem = custody
+                    .generate_keypair(KeyType::HpkeMlKem1024P384)
                     .await
-                    .expect("generate_keypair(HpkeP256) should succeed");
-                let hpke_public = custody
-                    .public_key(&hpke)
-                    .await
-                    .expect("public_key should succeed");
-                let (peer, _) =
-                    $crate::conformance::key_custody::test_helpers::p256_peer_and_shared_secret(
-                        hpke_public.as_bytes(),
-                    )
-                    .expect("the HPKE public key is a valid P-256 point");
+                    .expect("generate_keypair(HpkeMlKem1024P384) should succeed");
+                // A well-formed enc, so only the destroyed key can refuse.
+                let enc = $crate::conformance::key_custody::test_helpers::mlkem1024p384_enc()
+                    .expect("a well-formed enc");
                 custody
                     .destroy_key(&signing)
                     .await
-                    .expect("destroy_key(P256Signing) should succeed");
+                    .expect("destroy_key(CompositeSigning) should succeed");
                 custody
-                    .destroy_key(&hpke)
+                    .destroy_key(&kem)
                     .await
-                    .expect("destroy_key(HpkeP256) should succeed");
+                    .expect("destroy_key(HpkeMlKem1024P384) should succeed");
 
                 assert_key_not_found(
-                    custody.sign(&signing, &[0u8; 32]).await.map(|_| ()),
-                    "sign with a destroyed P-256 signing key",
+                    custody
+                        .sign_composite(&signing, &[0u8; 32], scp_crypto::SignatureContext::Active)
+                        .await
+                        .map(|_| ()),
+                    "sign_composite with a destroyed composite signing key",
                 );
                 assert_key_not_found(
                     custody.public_key(&signing).await.map(|_| ()),
-                    "public_key of a destroyed P-256 signing key",
+                    "public_key of a destroyed composite signing key",
                 );
                 assert_key_not_found(
-                    custody.dh_agree(&hpke, &peer).await.map(|_| ()),
-                    "dh_agree with a destroyed HPKE P-256 key",
+                    custody.decapsulate(&kem, &enc).await.map(|_| ()),
+                    "decapsulate with a destroyed MLKEM1024-P384 key",
                 );
                 assert_key_not_found(
-                    custody.public_key(&hpke).await.map(|_| ()),
-                    "public_key of a destroyed HPKE P-256 key",
+                    custody.public_key(&kem).await.map(|_| ()),
+                    "public_key of a destroyed MLKEM1024-P384 key",
                 );
             }
 
@@ -919,7 +652,11 @@ macro_rules! key_custody_conformance {
             #[tokio::test]
             async fn derive_from_operational_key_is_not_identity_key() {
                 let custody = $factory;
-                for key_type in [KeyType::Ed25519, KeyType::P256Signing, KeyType::HpkeP256] {
+                for key_type in [
+                    KeyType::Ed25519,
+                    KeyType::CompositeSigning,
+                    KeyType::HpkeMlKem1024P384,
+                ] {
                     let operational = custody
                         .generate_keypair(key_type)
                         .await
@@ -1008,43 +745,55 @@ macro_rules! key_custody_conformance {
             }
 
             #[tokio::test]
-            async fn p256_wrong_key_type() {
+            async fn wrong_key_type() {
                 let custody = $factory;
                 let signing = custody
-                    .generate_keypair(KeyType::P256Signing)
+                    .generate_keypair(KeyType::CompositeSigning)
                     .await
-                    .expect("generate_keypair(P256Signing) should succeed");
-                let hpke = custody
-                    .generate_keypair(KeyType::HpkeP256)
+                    .expect("generate_keypair(CompositeSigning) should succeed");
+                let kem = custody
+                    .generate_keypair(KeyType::HpkeMlKem1024P384)
                     .await
-                    .expect("generate_keypair(HpkeP256) should succeed");
+                    .expect("generate_keypair(HpkeMlKem1024P384) should succeed");
 
-                let result = custody.sign(&hpke, &[0u8; 32]).await;
+                let result = custody.sign(&kem, &[0u8; 32]).await;
                 assert!(
                     matches!(
                         result,
                         Err(scp_platform::PlatformError::WrongKeyType {
-                            actual: KeyType::HpkeP256,
-                            ..
+                            expected: KeyType::Ed25519,
+                            actual: KeyType::HpkeMlKem1024P384,
                         })
                     ),
-                    "sign with an HPKE key must be WrongKeyType, got {result:?}"
+                    "sign with an MLKEM1024-P384 key must be WrongKeyType, got {result:?}"
+                );
+                let result = custody
+                    .sign_composite(&kem, &[0u8; 32], scp_crypto::SignatureContext::Active)
+                    .await;
+                assert!(
+                    matches!(
+                        result,
+                        Err(scp_platform::PlatformError::WrongKeyType {
+                            expected: KeyType::CompositeSigning,
+                            actual: KeyType::HpkeMlKem1024P384,
+                        })
+                    ),
+                    "sign_composite with an MLKEM1024-P384 key must be WrongKeyType, got {:?}",
+                    result.map(|_| ())
                 );
 
-                let hpke_public = custody
-                    .public_key(&hpke)
-                    .await
-                    .expect("public_key should succeed");
-                let result = custody.dh_agree(&signing, hpke_public.as_bytes()).await;
+                let enc = $crate::conformance::key_custody::test_helpers::mlkem1024p384_enc()
+                    .expect("a well-formed enc");
+                let result = custody.decapsulate(&signing, &enc).await;
                 assert!(
                     matches!(
                         result,
                         Err(scp_platform::PlatformError::WrongKeyType {
-                            actual: KeyType::P256Signing,
-                            ..
+                            expected: KeyType::HpkeMlKem1024P384,
+                            actual: KeyType::CompositeSigning,
                         })
                     ),
-                    "dh_agree with a signing key must be WrongKeyType, got {:?}",
+                    "decapsulate with a signing key must be WrongKeyType, got {:?}",
                     result.map(|_| ())
                 );
             }
@@ -1052,50 +801,553 @@ macro_rules! key_custody_conformance {
     };
 }
 
-/// Spec 25 Vector 41's preimage (364 bytes, separator included), as hex.
-pub const V41_PREIMAGE_HEX: &str = concat!(
-    "5343502d4b454c2d4556454e542d56313a010000000000000000000000000000",
-    "0000000000000000000000000000000000000000000000000000000000000000",
-    "0000000000000000000000000000000000000000000000000000000000000100",
-    "00000001010000000000000001033b1cac23f45cf1cdfdf0b32f8f777b99166c",
-    "1b69649c2295b1517883d47f3027000000010000000100000002033b1cac23f4",
-    "5cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f30270101000000",
-    "000000000001010223702a648232f2d00713de9289753c2fbd4c4efa7e1e3390",
-    "5e3723a412b20aea020100000000000000000101020000000000000000000000",
-    "000000000000000000000000000000000000000000000000000100000001421b",
-    "e508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb0101",
-    "00000001",
-);
+/// The pre-rotation commitment the fixture inception carries. The signing
+/// rule reads no next-set key, so any 32 bytes stand for one.
+const FIXTURE_COMMITMENT: [u8; 32] = [0x5C; 32];
 
-/// Spec 25 Vector 41's preimage digest `D`, as hex.
-pub const V41_DIGEST_HEX: &str = "c339ba3c070fc055d1d5818108d2d246097338f745991112a2a170e6d7845e08";
+/// The [`SigningChange`](scp_platform::SigningChange) every key-event case
+/// signs (`09-security-model.md` §9.7.4.2).
+///
+/// It is an inception of one root member at root threshold 1 and an
+/// `#active` key, both composite keys derived from fixed seeds (§9.5 "Keys
+/// from seeds"), whose field 13 carries both public keys, committing to one
+/// next-set key at next threshold 1.
+///
+/// # Errors
+///
+/// The encoder's or `SigningChange::inception`'s refusal, which a change to
+/// the event format would cause.
+pub fn inception_change() -> Result<scp_platform::SigningChange, String> {
+    use scp_did::{
+        CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
+        KeyCondition, KeyRole,
+    };
+    use scp_kel::{
+        Continuation, EventPreimage, InceptionFields, KeyStateSnapshot, SignerGroup,
+        SignerGroupRole, SnapshotEntry,
+    };
 
-/// The [`SigningChange`](scp_platform::SigningChange) of Vector 41's
-/// inception preimage, whose digest is [`V41_DIGEST_HEX`].
-///
-/// # Panics
-///
-/// Panics if the fixed preimage does not decode or is refused, which a
-/// change to the fixture or to `SigningChange::inception` would cause.
-#[must_use]
-#[allow(clippy::expect_used, clippy::panic)]
-pub fn v41_signing_change() -> scp_platform::SigningChange {
-    let preimage = hex::decode(V41_PREIMAGE_HEX).expect("Vector 41's preimage is hex");
-    match scp_platform::SigningChange::inception(&preimage) {
-        Ok(change) => change,
-        Err(refusal) => panic!("Vector 41's preimage is a legal inception: {refusal:?}"),
-    }
+    let composite = |byte: u8| -> Result<scp_crypto::composite::CompositePublicKey, String> {
+        Ok(
+            scp_crypto::seed::CompositeSeed::from_bytes(&zeroize::Zeroizing::new([byte; 32]))
+                .map_err(|e| e.to_string())?
+                .signing_key()
+                .map_err(|e| e.to_string())?
+                .public_key(),
+        )
+    };
+    let root = composite(0x11)?;
+    let active = composite(0x22)?;
+    let entry = |key: &scp_crypto::composite::CompositePublicKey, role| SnapshotEntry {
+        key_id: *key.key_id().as_bytes(),
+        role,
+        condition: KeyCondition::Current,
+        compromised_from: 0,
+        custody_type: CustodyType::Passkey,
+        key_algorithm: KeyAlgorithm::MlDsa87EcdsaP384Sha512,
+    };
+    let key_state = KeyStateSnapshot {
+        root_threshold: 1,
+        keys: vec![
+            entry(&root, EntryRole::RootMember),
+            entry(&active, EntryRole::Active),
+        ],
+        service_key_role: KeyRole::Active,
+        delegator: Identifier::ZERO,
+    };
+    let preimage = EventPreimage::inception(InceptionFields {
+        root_group: SignerGroup {
+            indices: vec![0],
+            algorithms: vec![SignerGroupRole::Root.admits()],
+        },
+        key_state,
+        continuation: Continuation::FixesCommitment(FixedCommitment {
+            commitments: vec![CommitmentEntry {
+                commitment: FIXTURE_COMMITMENT,
+                custody_type: CustodyType::Passkey,
+                key_algorithm: KeyAlgorithm::SlhDsaSha2_192s,
+            }],
+            next_threshold: 1,
+        }),
+        installed_keys: vec![root, active],
+    });
+    let encoded = scp_kel::encode_preimage(&preimage).map_err(|e| e.to_string())?;
+    scp_platform::SigningChange::inception(&encoded.signed_preimage())
+        .map_err(|refusal| format!("the fixture inception is refused: {refusal:?}"))
 }
 
 #[cfg(test)]
 mod tests {
-    /// The fixture every key-event conformance case signs is Vector 41's,
-    /// so a drift in the preimage or in `SigningChange` fails here first.
+    /// The fixture every key-event conformance case signs builds, so a drift
+    /// in the event format or in `SigningChange` fails here first.
     #[test]
-    fn v41_fixture_digest_is_d() {
+    fn inception_fixture_is_a_signing_change() {
+        let change = super::inception_change();
+        assert!(
+            change
+                .as_ref()
+                .is_ok_and(|change| change.signed_preimage().starts_with(b"SCP-KEL-EVENT-V1:")),
+            "the fixture is a signing change over a separated preimage: {:?}",
+            change.err()
+        );
+    }
+}
+
+/// The key-event cases the macro expands, one function per case.
+///
+/// Each is generic over the custody, and `key_events` is the expansion's
+/// `key_events:` value. A case that cannot go on after a failed assertion
+/// returns; every failure is an assertion.
+pub mod cases {
+    use scp_crypto::SignatureContext;
+    use scp_crypto::key_id::{SigningAlgorithm, SigningPublicKey};
+    use scp_platform::{
+        CustodyProbe, KeyCustody, KeyEventSignError, KeyHandle, KeyType, PlatformError,
+        SigningChange,
+    };
+
+    use super::inception_change;
+    use super::test_helpers::{import_seed, verify_ed25519_signature};
+
+    /// `result`'s value, after asserting that it is `Ok`.
+    ///
+    /// # Panics
+    ///
+    /// Panics naming `what` when `result` is an error.
+    pub fn ok<T, E: std::fmt::Debug>(result: Result<T, E>, what: &str) -> Option<T> {
+        assert!(result.is_ok(), "{what}: {:?}", result.as_ref().err());
+        result.ok()
+    }
+
+    /// The fixture change every case signs.
+    fn change() -> Option<SigningChange> {
+        ok(inception_change(), "the fixture inception")
+    }
+
+    /// A fresh probe.
+    fn probe() -> Option<CustodyProbe> {
+        ok(CustodyProbe::fresh(), "the OS RNG draws a nonce")
+    }
+
+    /// A fresh key-event handle when `key_events`; otherwise asserts that the
+    /// custody refuses the mint and both signatures as `Unsupported` and
+    /// returns `None`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the custody departs from either contract.
+    pub async fn key_event_handle<C: KeyCustody>(
+        custody: &C,
+        key_events: bool,
+    ) -> Option<KeyHandle> {
+        if key_events {
+            return ok(
+                custody.generate_key_event_keypair().await,
+                "generate_key_event_keypair",
+            );
+        }
+        let minted = custody.generate_key_event_keypair().await;
+        assert!(
+            matches!(minted, Err(PlatformError::Unsupported(_))),
+            "a custody without key-event keys refuses the mint as Unsupported, got {minted:?}"
+        );
+        let handle = ok(
+            custody.generate_keypair(KeyType::CompositeSigning).await,
+            "generate_keypair(CompositeSigning)",
+        )?;
+        let signed = custody
+            .sign_change(&handle, &change()?, SignatureContext::Root)
+            .await;
+        assert!(
+            matches!(signed, Err(KeyEventSignError::Unsupported(_))),
+            "a custody without key-event keys refuses sign_change as Unsupported, got {:?}",
+            signed.map(|_| ())
+        );
+        let probed = custody.sign_probe(&handle, &probe()?).await;
+        assert!(
+            matches!(probed, Err(KeyEventSignError::Unsupported(_))),
+            "a custody without key-event keys refuses sign_probe as Unsupported, got {:?}",
+            probed.map(|_| ())
+        );
+        None
+    }
+
+    /// Asserts the refusal of a member that is no key-event key: the
+    /// `WrongKeyType` of a custody with key-event keys, the `Unsupported` of
+    /// one without.
+    ///
+    /// # Panics
+    ///
+    /// Panics naming `what` on any other result.
+    pub fn assert_not_key_event<T>(
+        result: Result<T, KeyEventSignError>,
+        key_events: bool,
+        what: &str,
+    ) {
+        let refused = result.map(|_| ());
+        assert!(
+            matches!(
+                (&refused, key_events),
+                (Err(KeyEventSignError::WrongKeyType), true)
+                    | (Err(KeyEventSignError::Unsupported(_)), false)
+            ),
+            "{what}: got {refused:?}"
+        );
+    }
+
+    /// The handle's composite public key.
+    async fn composite_key<C: KeyCustody>(
+        custody: &C,
+        handle: &KeyHandle,
+    ) -> Option<SigningPublicKey> {
+        let public_key = ok(custody.public_key(handle).await, "public_key")?;
         assert_eq!(
-            hex::encode(super::v41_signing_change().digest()),
-            super::V41_DIGEST_HEX
+            public_key.as_bytes().len(),
+            scp_crypto::composite::PUBLIC_KEY_LEN,
+            "a key-event key's public key is the composite public key"
+        );
+        ok(
+            SigningPublicKey::from_bytes(
+                SigningAlgorithm::MlDsa87EcdsaP384Sha512,
+                public_key.as_bytes(),
+            ),
+            "a key-event key's public key decodes",
+        )
+    }
+
+    /// Case 23.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the custody departs from the case.
+    pub async fn key_event_refuses_decapsulate<C: KeyCustody>(custody: &C, key_events: bool) {
+        let Some(handle) = key_event_handle(custody, key_events).await else {
+            return;
+        };
+        // A well-formed enc, so only the key type can refuse.
+        let Some(enc) = ok(
+            super::test_helpers::mlkem1024p384_enc(),
+            "a well-formed enc",
+        ) else {
+            return;
+        };
+        let result = custody.decapsulate(&handle, &enc).await;
+        assert!(
+            matches!(
+                result,
+                Err(PlatformError::WrongKeyType {
+                    expected: KeyType::HpkeMlKem1024P384,
+                    actual: KeyType::CompositeKeyEvent,
+                })
+            ),
+            "decapsulate with a key-event key must be WrongKeyType, got {:?}",
+            result.map(|_| ())
+        );
+    }
+
+    /// Case 11.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the custody departs from the case.
+    pub async fn key_event_refuses_sign<C: KeyCustody>(custody: &C, key_events: bool) {
+        let Some(handle) = key_event_handle(custody, key_events).await else {
+            return;
+        };
+        let result = custody.sign(&handle, &[0u8; 32]).await;
+        assert!(
+            matches!(
+                result,
+                Err(PlatformError::WrongKeyType {
+                    expected: KeyType::Ed25519,
+                    actual: KeyType::CompositeKeyEvent,
+                })
+            ),
+            "raw sign with a key-event key must be WrongKeyType, got {result:?}"
+        );
+        let result = custody
+            .sign_composite(&handle, &[0u8; 32], SignatureContext::Root)
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(PlatformError::WrongKeyType {
+                    expected: KeyType::CompositeSigning,
+                    actual: KeyType::CompositeKeyEvent,
+                })
+            ),
+            "sign_composite with a key-event key must be WrongKeyType, got {:?}",
+            result.map(|_| ())
+        );
+    }
+
+    /// Case 12.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the custody departs from the case.
+    pub async fn key_event_refuses_derive_pseudonym<C: KeyCustody>(custody: &C, key_events: bool) {
+        let Some(handle) = key_event_handle(custody, key_events).await else {
+            return;
+        };
+        let result = custody.derive_pseudonym(&handle, b"ctx").await;
+        assert!(
+            matches!(result, Err(PlatformError::NotIdentityKey)),
+            "v1 derivation from a key-event key must be NotIdentityKey, got {result:?}"
+        );
+    }
+
+    /// Case 13.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the custody departs from the case.
+    pub async fn key_event_refuses_derive_rotatable_pseudonym<C: KeyCustody>(
+        custody: &C,
+        key_events: bool,
+    ) {
+        let Some(handle) = key_event_handle(custody, key_events).await else {
+            return;
+        };
+        let result = custody.derive_rotatable_pseudonym(&handle, b"ctx", 3).await;
+        assert!(
+            matches!(result, Err(PlatformError::NotIdentityKey)),
+            "v2 derivation from a key-event key must be NotIdentityKey, got {result:?}"
+        );
+    }
+
+    /// Case 14: no custody mints a key-event key through `generate_keypair`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the custody departs from the case.
+    pub async fn key_event_not_minted_by_generate_keypair<C: KeyCustody>(
+        custody: &C,
+        _key_events: bool,
+    ) {
+        let result = custody.generate_keypair(KeyType::CompositeKeyEvent).await;
+        assert!(
+            matches!(
+                result,
+                Err(PlatformError::WrongKeyType {
+                    actual: KeyType::CompositeKeyEvent,
+                    ..
+                })
+            ),
+            "generate_keypair(CompositeKeyEvent) must be WrongKeyType, got {result:?}"
+        );
+    }
+
+    /// Case 15.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the custody departs from the case.
+    pub async fn identity_mint_never_key_event<C: KeyCustody>(custody: &C, key_events: bool) {
+        let Some(identity) = ok(
+            custody.generate_identity_keypair().await,
+            "generate_identity_keypair",
+        ) else {
+            return;
+        };
+        let Some(change) = change() else { return };
+        assert_not_key_event(
+            custody
+                .sign_change(&identity, &change, SignatureContext::Root)
+                .await,
+            key_events,
+            "sign_change by an identity key",
+        );
+        let Some(public_key) = ok(custody.public_key(&identity).await, "public_key") else {
+            return;
+        };
+        let Some(signature) = ok(custody.sign(&identity, b"identity").await, "identity sign")
+        else {
+            return;
+        };
+        verify_ed25519_signature(public_key.as_bytes(), b"identity", signature.as_bytes());
+    }
+
+    /// Case 16.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the custody departs from the case.
+    pub async fn key_event_signs_change<C: KeyCustody>(custody: &C, key_events: bool) {
+        let Some(handle) = key_event_handle(custody, key_events).await else {
+            return;
+        };
+        let (Some(key), Some(change)) = (composite_key(custody, &handle).await, change()) else {
+            return;
+        };
+        let Some(signed) = ok(
+            custody
+                .sign_change(&handle, &change, SignatureContext::Root)
+                .await,
+            "a key-event key signs a change",
+        ) else {
+            return;
+        };
+        let verified = scp_kel::verify_indexed(
+            &key,
+            change.signed_preimage(),
+            SigningAlgorithm::MlDsa87EcdsaP384Sha512,
+            &signed,
+        );
+        assert!(
+            verified.is_ok(),
+            "the key-event signature verifies over the signed preimage under Root: {verified:?}"
+        );
+        // A signature under another context the composite takes is no
+        // key-event signature, so the custody signs under the context given.
+        let Some(other) = ok(
+            custody
+                .sign_change(&handle, &change, SignatureContext::Active)
+                .await,
+            "a composite key signs under Active",
+        ) else {
+            return;
+        };
+        assert!(
+            scp_kel::verify_indexed(
+                &key,
+                change.signed_preimage(),
+                SigningAlgorithm::MlDsa87EcdsaP384Sha512,
+                &other,
+            )
+            .is_err(),
+            "a signature under Active verifies as a key-event signature"
+        );
+        assert_eq!(
+            custody
+                .sign_change(&handle, &change, SignatureContext::Recovery)
+                .await
+                .map(|_| ()),
+            Err(KeyEventSignError::WrongKeyType),
+            "a composite key signs nothing under Recovery"
+        );
+    }
+
+    /// Case 17.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the custody departs from the case.
+    pub async fn signing_key_refuses_sign_change<C: KeyCustody>(custody: &C, key_events: bool) {
+        let Some(handle) = ok(
+            custody.generate_keypair(KeyType::CompositeSigning).await,
+            "generate_keypair(CompositeSigning)",
+        ) else {
+            return;
+        };
+        let (Some(change), Some(probe)) = (change(), probe()) else {
+            return;
+        };
+        assert_not_key_event(
+            custody
+                .sign_change(&handle, &change, SignatureContext::Root)
+                .await,
+            key_events,
+            "sign_change by a composite signing key",
+        );
+        assert_not_key_event(
+            custody.sign_probe(&handle, &probe).await,
+            key_events,
+            "sign_probe by a composite signing key",
+        );
+    }
+
+    /// Case 18.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the custody departs from the case.
+    pub async fn no_import_as_key_event<C: KeyCustody>(custody: &C, key_events: bool) {
+        let imported = custody.import_ed25519_signing_key(&import_seed()).await;
+        assert!(
+            matches!(imported, Ok(_) | Err(PlatformError::Unsupported(_))),
+            "import must succeed or be Unsupported, got {imported:?}"
+        );
+        let (Ok(imported), Some(change)) = (imported, change()) else {
+            return;
+        };
+        assert_not_key_event(
+            custody
+                .sign_change(&imported, &change, SignatureContext::Root)
+                .await,
+            key_events,
+            "sign_change by an imported key",
+        );
+    }
+
+    /// Case 19.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the custody departs from the case.
+    pub async fn key_event_signs_probe<C: KeyCustody>(custody: &C, key_events: bool) {
+        let Some(handle) = key_event_handle(custody, key_events).await else {
+            return;
+        };
+        let (Some(key), Some(probe), Some(other)) =
+            (composite_key(custody, &handle).await, probe(), probe())
+        else {
+            return;
+        };
+        let Some(signature) = ok(
+            custody.sign_probe(&handle, &probe).await,
+            "a key-event key signs a probe",
+        ) else {
+            return;
+        };
+        // `verify` recomputes the probe's message, so a signature over the
+        // nonce alone, over a change, or under another context fails here.
+        let verified = signature.verify(&probe, &key);
+        assert!(
+            verified.is_ok(),
+            "the probe signature verifies over the probe's message: {verified:?}"
+        );
+        assert!(
+            signature.verify(&other, &key).is_err(),
+            "a probe signature verifies over another probe"
+        );
+    }
+
+    /// Case 20.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the custody departs from the case.
+    pub async fn destroyed_key_event_handle_refuses_sign_change<C: KeyCustody>(
+        custody: &C,
+        key_events: bool,
+    ) {
+        let Some(handle) = key_event_handle(custody, key_events).await else {
+            return;
+        };
+        let (Some(change), Some(probe)) = (change(), probe()) else {
+            return;
+        };
+        let signed = custody
+            .sign_change(&handle, &change, SignatureContext::Root)
+            .await;
+        assert!(
+            signed.is_ok(),
+            "a key-event key signs before the destroy: {:?}",
+            signed.err()
+        );
+        let destroyed = custody.destroy_key(&handle).await;
+        assert!(destroyed.is_ok(), "destroy_key: {destroyed:?}");
+        assert_eq!(
+            custody
+                .sign_change(&handle, &change, SignatureContext::Root)
+                .await
+                .map(|_| ()),
+            Err(KeyEventSignError::MemberNotFound),
+        );
+        assert_eq!(
+            custody.sign_probe(&handle, &probe).await.map(|_| ()),
+            Err(KeyEventSignError::MemberNotFound),
         );
     }
 }
@@ -1158,73 +1410,21 @@ pub mod test_helpers {
             .expect("signature verification should succeed");
     }
 
-    /// Verifies a raw 64-byte P-256 signature over a 32-byte digest under
-    /// the strict (low-`s`) rule, against a 33-byte compressed public key.
+    /// Verifies a composite signature field over `message` under `context`
+    /// against a 2,689-byte composite public key (§9.5).
     ///
     /// # Errors
     ///
-    /// The public key is not a valid P-256 point, or the signature does not
-    /// verify strictly.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the public key is not 33 bytes (the compressed point).
-    pub fn verify_p256_prehash_strict(
+    /// The public key is not a valid composite key, or the signature does not
+    /// verify.
+    pub fn verify_composite_signature(
         public_key: &[u8],
-        digest: &[u8; 32],
-        signature: &[u8],
-    ) -> Result<(), scp_crypto::p256::P256Error> {
-        assert_eq!(
-            public_key.len(),
-            scp_crypto::p256::COMPRESSED_POINT_LEN,
-            "a P-256 signing public key is the 33-byte compressed point"
-        );
-        let pk = scp_crypto::p256::P256PublicKey::from_sec1(public_key)?;
-        scp_crypto::p256::verify_prehash_strict(&pk, digest, signature)
-    }
-
-    /// Returns a fixed peer's uncompressed public key and the shared secret
-    /// that peer computes with `own_public` (`ecdh_p256` from the peer side).
-    ///
-    /// # Errors
-    ///
-    /// `own_public` is not a valid P-256 point.
-    pub fn p256_peer_and_shared_secret(
-        own_public: &[u8],
-    ) -> Result<(Vec<u8>, [u8; 32]), scp_crypto::p256::P256Error> {
-        let own = scp_crypto::p256::P256PublicKey::from_sec1(own_public)?;
-        let peer = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&[0x2Au8; 32])?;
-        let shared = scp_crypto::p256::ecdh_p256(&peer, &own);
-        Ok((peer.public_key().to_uncompressed().to_vec(), *shared))
-    }
-
-    /// The 65-byte uncompressed encoding of the P-256 generator.
-    ///
-    /// # Panics
-    ///
-    /// Never in practice; the scalar 1 is valid.
-    #[must_use]
-    #[allow(clippy::expect_used)]
-    pub fn generator_point() -> [u8; 65] {
-        let mut one = [0u8; 32];
-        one[31] = 1;
-        scp_crypto::p256::P256SecretKey::from_scalar_bytes(&one)
-            .expect("the scalar 1 is valid")
-            .public_key()
-            .to_uncompressed()
-    }
-
-    /// The 33-byte compressed encoding of a 65-byte uncompressed point.
-    ///
-    /// # Errors
-    ///
-    /// `uncompressed` is not a valid P-256 point.
-    pub fn compress_p256_point(
-        uncompressed: &[u8],
-    ) -> Result<Vec<u8>, scp_crypto::p256::P256Error> {
-        Ok(scp_crypto::p256::P256PublicKey::from_sec1(uncompressed)?
-            .to_compressed()
-            .to_vec())
+        message: &[u8],
+        context: scp_crypto::SignatureContext,
+        signature: &scp_crypto::signature_field::ScpSignature,
+    ) -> Result<(), scp_crypto::composite::CompositeError> {
+        let key = scp_crypto::composite::CompositePublicKey::from_bytes(public_key)?;
+        scp_crypto::composite::verify(&key, message, context, signature.signature())
     }
 
     /// Encapsulates to `public_key` outside the custody under test.
@@ -1256,28 +1456,5 @@ pub mod test_helpers {
         let key = scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey::generate()?;
         let (enc, _) = scp_crypto::mlkem1024p384::encapsulate(&key.public_key())?;
         Ok(enc.as_bytes().to_vec())
-    }
-
-    /// A 65-byte uncompressed SEC1 encoding (`0x04 ‖ x ‖ y`) of a point that
-    /// is not on P-256: the generator with the last bit of `y` flipped.
-    ///
-    /// # Errors
-    ///
-    /// Never in practice; the generator scalar is a constant.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the tweaked point is still on the curve.
-    pub fn off_curve_p256_point() -> Result<[u8; 65], scp_crypto::p256::P256Error> {
-        let mut one = [0u8; 32];
-        one[31] = 1;
-        let generator = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&one)?;
-        let mut point = generator.public_key().to_uncompressed();
-        point[64] ^= 1;
-        assert!(
-            scp_crypto::p256::P256PublicKey::from_sec1(&point).is_err(),
-            "the tweaked generator must be off the curve"
-        );
-        Ok(point)
     }
 }

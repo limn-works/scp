@@ -1,25 +1,25 @@
-//! SCP-407 criterion 6: a challenge request and a verification record signed
-//! through a custody-backed P-256 [`CommandSigner`] verify under the
-//! challenger's current key.
+//! A challenge request and a verification record signed through a
+//! custody-backed composite [`CompositeCommandSigner`] verify under the challenger's
+//! current key (PQ-014 criterion 1).
 
 use std::time::SystemTime;
 
 use scp_did::DID;
 use scp_protocol::test_kel::TestResult;
 use scp_protocol::trust::ChallengeCase;
-use scp_protocol::trust::challenge_p256::{
-    verify_challenge_request_p256, verify_challenge_verification_p256,
+use scp_protocol::trust::challenge_composite::{
+    verify_challenge_request_composite, verify_challenge_verification_composite,
 };
 
 use super::*;
 use crate::test_signer::custody_identity;
 
 #[tokio::test]
-async fn challenge_p256_signer_round_trips() -> TestResult {
+async fn challenge_composite_signer_round_trips() -> TestResult {
     let challenger = custody_identity().await?;
     let state = challenger.identity.resolved()?;
     let verifier = DID::from(challenger.identity.identifier.to_string());
-    let request = sign_challenge_request_p256(
+    let request = sign_challenge_request(
         ChallengeRequest {
             challenge_id: [0x31; 32],
             capability_uri: "scp:capability:schema-validation/v1".to_owned(),
@@ -44,10 +44,13 @@ async fn challenge_p256_signer_round_trips() -> TestResult {
     )
     .await?;
     assert_eq!(
-        verify_challenge_request_p256(&request, &state, SystemTime::now()),
+        verify_challenge_request_composite(&request, &state, SystemTime::now()),
         Ok(())
     );
-    let verification = sign_challenge_verification_p256(
+    let mut altered = request.clone();
+    altered.challenge_id[0] ^= 1;
+    assert!(verify_challenge_request_composite(&altered, &state, SystemTime::now()).is_err());
+    let verification = sign_challenge_verification(
         ChallengeVerification {
             verification_id: [0x34; 32],
             verifier,
@@ -77,8 +80,11 @@ async fn challenge_p256_signer_round_trips() -> TestResult {
     )
     .await?;
     assert_eq!(
-        verify_challenge_verification_p256(&verification, &state, SystemTime::now()),
+        verify_challenge_verification_composite(&verification, &state, SystemTime::now()),
         Ok(())
     );
+    let mut altered = verification;
+    altered.score -= 1;
+    assert!(verify_challenge_verification_composite(&altered, &state, SystemTime::now()).is_err());
     Ok(())
 }

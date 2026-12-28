@@ -29,7 +29,7 @@ type E = LeafCheckError;
 
 /// The rows every site runs: the key-state-free checks other than check
 /// 11, each with the error its break draws.
-const KEY_STATE_FREE_ROWS: [(Break, LeafCheckError); 13] = [
+const KEY_STATE_FREE_ROWS: [(Break, LeafCheckError); 14] = [
     (Break::NoAttestation, E::NoAttestation),
     (
         Break::Algorithm,
@@ -38,17 +38,20 @@ const KEY_STATE_FREE_ROWS: [(Break, LeafCheckError); 13] = [
     (Break::OtherSigner, E::SignatureInvalid),
     (Break::ExpiresAtIssued, E::ExpiresNotAfterIssued),
     (Break::WindowTooLong, E::LifetimeTooLong),
-    (Break::SignatureKey, E::LeafSignatureKeyMismatch),
+    // Checks 4, 5, 6 and 9 are preimage fields 1 to 5, which §9.5.2 takes
+    // from the leaf: a leaf field other than the signed one fails check 3.
+    (Break::SignatureKey, E::SignatureInvalid),
     (
         Break::NoF000,
         E::Capability(CapabilityError::MissingProposalType(0xF000)),
     ),
-    (Break::EncryptionKey, E::LeafEncryptionKeyMismatch),
+    (Break::EncryptionKey, E::SignatureInvalid),
     (Break::WrappingAbsent, E::WrappingKeyAbsent),
-    (Break::WrappingOther, E::WrappingKeyMismatch),
+    (Break::WrappingOther, E::SignatureInvalid),
     (Break::CredentialGarbage, E::CredentialNotLeafCredential),
-    (Break::CredentialIdentifier, E::IdentifierMismatch),
+    (Break::CredentialIdentifier, E::SignatureInvalid),
     (Break::CredentialRole, E::RoleMismatch),
+    (Break::Binding, E::InitKeyBindingMismatch),
 ];
 
 const NOT_CURRENT: LeafCheckError =
@@ -453,10 +456,11 @@ async fn update_reusing_signature_key_is_refused_at_two_receivers() -> TestResul
 }
 
 /// An Update-proposal leaf's and an `UpdatePath` leaf's attestation
-/// carries `init_key = leaf_encryption_key`, and the receiver seats both:
-/// checks 7 and 8 run at Add only (§9.7.1).
+/// carries binding byte `0x00` (field 4 is `SHA-256(encryption_key)`), and
+/// the receiver seats both: checks 7 and 8 run at Add only (§9.7.1,
+/// §9.5.2).
 #[tokio::test]
-async fn update_with_init_key_equal_to_encryption_key_passes() -> TestResult {
+async fn update_leaf_binds_no_init_key_and_passes() -> TestResult {
     let f = Fixture::new().await?;
     for path in [false, true] {
         let (leaf, attestation) = if path {
@@ -464,7 +468,10 @@ async fn update_with_init_key_equal_to_encryption_key_passes() -> TestResult {
         } else {
             minted_update(&f, &scp_clock::SystemClock).await?
         };
-        assert_eq!(attestation.init_key, attestation.leaf_encryption_key);
+        assert_eq!(
+            attestation.init_key_binding,
+            crate::keypackage_attestation::composite::InitKeyBinding::LeafOnly
+        );
         assert_eq!(
             replacement(&f, path, &leaf, f.x.leaf()?),
             Ok(LeafEntryVerdict::Seated),
@@ -598,7 +605,7 @@ const SOURCE: &str = include_str!("../leaf_checks.rs");
 /// these, or to an item one of these names (`LeafSite::Add`). None is a
 /// clock, a resolver, an identity backend, a relay, a transport or a node
 /// client.
-const ALLOWED: [&str; 20] = [
+const ALLOWED: [&str; 22] = [
     "openmls::prelude::BasicCredential",
     "openmls::prelude::KeyPackage",
     "openmls::prelude::LeafNode",
@@ -616,9 +623,11 @@ const ALLOWED: [&str; 20] = [
     "crate::capability_checks::check_leaf_capabilities",
     "crate::credential::LeafCredential",
     "crate::keypackage_attestation::CLOCK_SKEW_TOLERANCE_SECS",
-    "crate::keypackage_attestation::MAX_KEYPACKAGE_ATTESTATION_LIFETIME",
-    "crate::keypackage_attestation::leaf_encryption_key",
-    "crate::wrapping_extension::SCP_WRAPPING_KEY_EXTENSION_TYPE",
+    "crate::keypackage_attestation::HPKE_PUBLIC_KEY_SIZE",
+    "crate::keypackage_attestation::leaf_public_key",
+    "crate::keypackage_attestation::composite::CompositeAttestationVerifyError",
+    "crate::keypackage_attestation::composite::LeafLifetime",
+    "crate::keypackage_attestation::composite::LeafSource",
 ];
 
 /// Items of `crate::leaf_attestation`, the attestation type the checks

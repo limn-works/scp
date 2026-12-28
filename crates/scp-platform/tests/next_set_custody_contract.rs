@@ -9,6 +9,8 @@
 
 use core::future::{Future, ready};
 
+use scp_crypto::SignatureContext;
+
 use scp_platform::{
     BackupArtifact, BackupRequest, CustodyProbe, IndexedSignature, KeyEventSignError,
     KeyEventSigner, MaybeSend, NextSetCustody, NextSetCustodyError, NextSetKeyHandle,
@@ -27,6 +29,7 @@ impl KeyEventSigner for Complete {
         &self,
         _member: &NextSetKeyHandle,
         _change: &SigningChange,
+        _context: SignatureContext,
     ) -> impl Future<Output = Result<IndexedSignature, KeyEventSignError>> + MaybeSend {
         ready(Err(KeyEventSignError::MemberNotFound))
     }
@@ -50,7 +53,8 @@ impl NextSetCustody for Complete {
     fn reveal_public_key(
         &self,
         _handle: &NextSetKeyHandle,
-    ) -> impl Future<Output = Result<[u8; 33], NextSetCustodyError>> + Send {
+    ) -> impl Future<Output = Result<scp_crypto::slh_dsa::SlhDsaPublicKey, NextSetCustodyError>> + Send
+    {
         ready(Err(NextSetCustodyError::HandleNotFound))
     }
 

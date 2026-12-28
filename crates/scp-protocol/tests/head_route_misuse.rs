@@ -6,11 +6,9 @@
 //! `compile_fail` doctests on the items they name: naming `SealLabel` from
 //! outside the crate (E0603, on `SealLabel`), building an `OpenedPost`
 //! (E0451, on `OpenedPost`), passing a `[u8; 32]` as `HeadFields::member`
-//! (E0308, on `HeadFields`), setting a host assignment's `host_key` to a
-//! raw `[u8; 33]` (E0308, on `CompressedPoint`), reading a field of a `ReceivedCloseNotice` or
+//! (E0308, on `HeadFields`), reading a field of a `ReceivedCloseNotice` or
 //! its bytes through `encode` (E0599, on `ReceivedCloseNotice`) and reading
-//! sealed bytes through a
-//! `CarrierRead` (E0599, on `CarrierRead`). `cargo nextest` runs no doctest; the positive
+//! sealed bytes through a `CarrierRead` (E0599, on `CarrierRead`). `cargo nextest` runs no doctest; the positive
 //! control of each sits beside it in its doctest, and this file exercises
 //! the same items through their public paths.
 
@@ -34,23 +32,6 @@ fn entry(
     bytes.extend_from_slice(&[0x22; 32]);
     bytes.extend_from_slice(&0u32.to_be_bytes());
     Ok(ReceivedChainEntry::decode(&bytes)?)
-}
-
-/// A caller outside the crate puts a key into a host assignment only
-/// through `CompressedPoint::new`, which refuses 33 zero bytes; the point of
-/// a real key passes and reads back as its bytes. The positive control of
-/// the E0308 doctest on `CompressedPoint`.
-#[test]
-fn host_assignment_key_enters_only_through_the_point_check() -> TestResult {
-    use scp_crypto::p256::P256SecretKey;
-    use scp_protocol::context::{CompressedPoint, NotACompressedPoint};
-
-    assert_eq!(CompressedPoint::new([0; 33]), Err(NotACompressedPoint));
-    let raw = P256SecretKey::from_scalar_bytes(&[0x17; 32])?
-        .public_key()
-        .to_compressed();
-    assert_eq!(CompressedPoint::new(raw)?.as_bytes(), &raw);
-    Ok(())
 }
 
 /// A blob sealed for one context opens under no label of another; the
@@ -84,7 +65,9 @@ fn blob_sealed_for_another_context_is_discarded() -> TestResult {
 #[cfg(feature = "testing")]
 mod with_test_kel {
     use super::*;
-    use scp_crypto::p256::{SIGNATURE_LEN, sign_prehash_rfc6979};
+    use scp_crypto::SignatureContext;
+    use scp_crypto::composite::CompositeSigningKey;
+    use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature};
     use scp_did::Identifier;
     use scp_protocol::context::acceptance::OperatorStates;
     use scp_protocol::context::chain::{
@@ -100,19 +83,31 @@ mod with_test_kel {
     use scp_protocol::context::submission::ItemBytes;
     use scp_protocol::crypto::anchored_key::AnchoredKeyError;
     use scp_protocol::test_kel::Identity;
-    use scp_protocol::test_kel::{host_point, incept, key};
+    use scp_protocol::test_kel::{incept, key, key_id, wrap_key_id};
     use std::time::SystemTime;
     use zeroize::Zeroizing;
 
-    fn assignment(operator: u8) -> HostAssignment {
-        HostAssignment {
+    /// `key`'s signature over `preimage` under `context`, as a signature
+    /// field.
+    fn sign(
+        key: &CompositeSigningKey,
+        preimage: &[u8],
+        context: SignatureContext,
+    ) -> Result<ScpSignature, Box<dyn std::error::Error>> {
+        Ok(ScpSignature::from_composite(&key.sign(preimage, context)?)?)
+    }
+
+    /// An assignment by `operator` whose signature field is empty, which the
+    /// order check never reads.
+    fn assignment(operator: u8) -> Result<HostAssignment, Box<dyn std::error::Error>> {
+        Ok(HostAssignment {
             operator: Identifier::from_bytes([operator; 32]),
             assign_seq: 1,
-            host_key: host_point(1),
-            host_wrap_key: host_point(2),
+            host_key_id: key_id(1)?,
+            host_wrap_key_id: wrap_key_id(2)?,
             key_state_head: [0x23; 32],
-            signature: [0x11; SIGNATURE_LEN],
-        }
+            signature: ScpSignature::decode(&[0; SCP_SIGNATURE_BYTES])?,
+        })
     }
 
     fn notice(
@@ -133,10 +128,10 @@ mod with_test_kel {
     #[test]
     fn close_notice_with_descending_assignments_is_refused() -> TestResult {
         assert_eq!(
-            notice(b"item", vec![assignment(0x20), assignment(0x10)]).err(),
+            notice(b"item", vec![assignment(0x20)?, assignment(0x10)?]).err(),
             Some(HeadRouteError::AssignmentOrder)
         );
-        notice(b"item", vec![assignment(0x10), assignment(0x20)])?;
+        notice(b"item", vec![assignment(0x10)?, assignment(0x20)?])?;
         Ok(())
     }
 
@@ -147,7 +142,7 @@ mod with_test_kel {
     fn close_notice_past_one_blob_is_chunked_and_its_chunks_discarded() -> TestResult {
         let key = JoinKey::generate()?;
         let seal = HeadRouteSeal::new(&key, [0x41; 32]);
-        let notice = notice(&vec![0x5a; MAX_RECORD_CHUNK_BYTES], vec![assignment(0x10)])?;
+        let notice = notice(&vec![0x5a; MAX_RECORD_CHUNK_BYTES], vec![assignment(0x10)?])?;
         let PostedRecord::Chunked { first_blob, chunks } = (CarrierRecord::CloseNotice {
             notice: &notice,
             seal: &seal,
@@ -185,13 +180,16 @@ mod with_test_kel {
         let mut assignment = HostAssignment {
             operator: operator.identifier,
             assign_seq: 1,
-            host_key: host_point(seed + 3),
-            host_wrap_key: host_point(seed + 4),
+            host_key_id: key_id(seed + 3)?,
+            host_wrap_key_id: wrap_key_id(seed + 4)?,
             key_state_head: operator.head,
-            signature: [0; SIGNATURE_LEN],
+            signature: ScpSignature::decode(&[0; SCP_SIGNATURE_BYTES])?,
         };
-        assignment.signature =
-            sign_prehash_rfc6979(&key(seed + 1), &assignment.assignment_digest(&genesis_hash))?;
+        assignment.signature = sign(
+            &key(seed + 1)?,
+            &assignment.signed_preimage(&genesis_hash),
+            SignatureContext::Active,
+        )?;
         Ok(assignment)
     }
 
@@ -224,7 +222,11 @@ mod with_test_kel {
                 operator_state: &state,
                 now: SystemTime::now(),
             })?;
-            let signature = sign_prehash_rfc6979(&key(seed + 3), &request.digest())?;
+            let signature = sign(
+                &key(seed + 3)?,
+                &request.signed_preimage(),
+                SignatureContext::Host,
+            )?;
             entry.push_signature(request.signed(signature)?)?;
         }
         let notice = CloseNotice::new(CloseNoticeConfig {
@@ -323,10 +325,13 @@ mod with_test_kel {
             operator: operator.identifier,
             key_state_head: operator.head,
             entry_digest_2: [0x24; 32],
-            signature: [0; SIGNATURE_LEN],
+            signature: ScpSignature::decode(&[0; SCP_SIGNATURE_BYTES])?,
         };
-        confirmation.signature =
-            sign_prehash_rfc6979(&key(0x62), &confirmation.founding_digest(&genesis_hash))?;
+        confirmation.signature = sign(
+            &key(0x62)?,
+            &confirmation.signed_preimage(&genesis_hash),
+            SignatureContext::Active,
+        )?;
         assert_eq!(
             confirmation.verify_log_anchored(&genesis_hash, &other.resolved()?, SystemTime::now()),
             Err(HeadRouteError::Key(AnchoredKeyError::IdentityMismatch))

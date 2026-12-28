@@ -1,5 +1,5 @@
 //! The owner's pure half of `09-security-model.md` §9.3.1, "What the owner's
-//! SDK does": the Play Integrity verdict request and response, the 176-byte
+//! SDK does": the Play Integrity verdict request and response, the 4,844-byte
 //! verdict assembled from a response, the owner's run of Play Integrity checks
 //! 1 through 6 before it publishes, the two entries' `serviceEndpoint`
 //! strings, and the renewal deadline.
@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use scp_crypto::signature_field::ScpSignature;
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use serde::{Deserialize, Serialize};
@@ -46,9 +47,10 @@ pub const MAX_VERDICT_REQUEST_LEN: usize = 32_768;
 /// The longest canonical verdict response body.
 ///
 /// It is the six members with each timestamp at 2^53, the largest integer JCS
-/// writes exactly. Every longer body is not the canonical serialization of a
-/// six-member response.
-pub const MAX_VERDICT_RESPONSE_LEN: usize = 358;
+/// writes exactly, and the 6,310-character signature text (§9.3.1, "The
+/// verdict response"; §9.5). Every longer body is not the canonical
+/// serialization of a six-member response.
+pub const MAX_VERDICT_RESPONSE_LEN: usize = 6_582;
 
 /// The body a verifier answers `422` with (§9.3.1, "The verdict response").
 pub const VERDICT_REFUSED_BODY: &[u8] = br#"{"error":"verdict_refused"}"#;
@@ -237,7 +239,7 @@ pub struct VerdictResponse {
     cert_digest: [u8; 32],
     token_issued_at: u64,
     checked_at: u64,
-    signature: [u8; 64],
+    signature: ScpSignature,
 }
 
 /// Decodes a member's unpadded base64url string of exactly `N` bytes, in its
@@ -300,7 +302,13 @@ impl VerdictResponse {
             cert_digest: canonical_base64url("cert_digest", &wire.cert_digest)?,
             token_issued_at: wire.token_issued_at,
             checked_at: wire.checked_at,
-            signature: canonical_base64url("signature", &wire.signature)?,
+            // The one text of a §9.5 signature field: 6,310 characters,
+            // `len` at most 4,730, every fill byte zero.
+            signature: ScpSignature::from_text(&wire.signature).map_err(|_| {
+                VerdictResponseError::MemberNotCanonical {
+                    member: "signature",
+                }
+            })?,
         })
     }
 
@@ -311,7 +319,7 @@ impl VerdictResponse {
     }
 }
 
-/// The 176-byte verdict (§9.3.1): `verifier ‖ package_hash ‖ cert_digest ‖
+/// The 4,844-byte verdict (§9.3.1): `verifier ‖ package_hash ‖ cert_digest ‖
 /// BE64(token_issued_at) ‖ BE64(checked_at) ‖ signature`.
 #[must_use]
 pub fn assemble_verdict(response: &VerdictResponse) -> [u8; VERDICT_LEN] {
@@ -322,7 +330,7 @@ pub fn assemble_verdict(response: &VerdictResponse) -> [u8; VERDICT_LEN] {
         &response.cert_digest,
         &response.token_issued_at.to_be_bytes(),
         &response.checked_at.to_be_bytes(),
-        &response.signature,
+        response.signature.as_bytes(),
     ];
     let mut at = 0;
     for field in fields {

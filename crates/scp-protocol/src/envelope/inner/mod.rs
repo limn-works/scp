@@ -573,6 +573,47 @@ pub fn compute_canonical_hash(
     .map_err(|e| EnvelopeError::SerializationFailed(e.to_string()))
 }
 
+/// The `"SCP-INNER-ENVELOPE-V1:"` preimage over the fields
+/// [`compute_canonical_hash`] hashes.
+///
+/// A composite sender signs it whole (`09-security-model.md` §9.5, §9.5.2
+/// `InnerEnvelope`). The
+/// beside-main [`in_group::CompositeInnerEnvelope`] is signed over it; the
+/// production [`InnerEnvelope`] stays Ed25519 over the canonical hash until
+/// SCP-406.
+///
+/// # Errors
+///
+/// [`EnvelopeError::SerializationFailed`] if any field exceeds `u32::MAX`
+/// bytes.
+pub fn inner_envelope_preimage(
+    params: &InnerEnvelopeParams<'_>,
+    payload_hash: &[u8; 32],
+    provenance_hash: &[u8; 32],
+) -> Result<crate::crypto::canonical::SignedPreimage, EnvelopeError> {
+    use crate::crypto::canonical::{CanonicalField, SignedPreimage};
+
+    // The fields and order of `compute_canonical_hash` (§9.5.2); the test
+    // `preimage_hashes_to_the_canonical_hash` pins the two together.
+    SignedPreimage::canonical(
+        "SCP-INNER-ENVELOPE-V1:",
+        &[
+            CanonicalField::U16(params.version),
+            CanonicalField::U8(params.message_type.as_discriminator_byte()),
+            CanonicalField::VarBytes(params.context_id.as_bytes()),
+            CanonicalField::VarBytes(params.sender_did.as_bytes()),
+            CanonicalField::U64(params.epoch),
+            CanonicalField::U64(params.generation),
+            CanonicalField::U64(params.sequence),
+            CanonicalField::U64(params.timestamp),
+            CanonicalField::VarBytes(payload_hash),
+            CanonicalField::VarBytes(provenance_hash),
+            CanonicalField::VarBytes(params.signing_key_id.as_bytes()),
+        ],
+    )
+    .map_err(|e| EnvelopeError::SerializationFailed(e.to_string()))
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -738,6 +779,40 @@ mod tests {
             hash_alt_domain.as_slice(),
             "different domain separator must produce different hash"
         );
+    }
+
+    /// The composite preimage covers the fields the Ed25519 canonical hash
+    /// covers, in the same order (§9.5.2): its SHA-256 is the canonical hash,
+    /// and it starts with the domain separator.
+    #[test]
+    fn preimage_hashes_to_the_canonical_hash() {
+        let payload_hash: [u8; 32] = Sha256::digest(b"test").into();
+        let provenance_hash: [u8; 32] = Sha256::digest([0x00]).into();
+        for (message_type, signing_key_id) in [
+            (MessageType::Content, SigningKeyId::Active),
+            (MessageType::Signaling, SigningKeyId::Active),
+        ] {
+            let params = InnerEnvelopeParams {
+                version: SCP_INNER_ENVELOPE_VERSION,
+                context_id: "ctx-1",
+                sender_did: "did:dht:alice",
+                epoch: 3,
+                generation: 2,
+                sequence: 7,
+                timestamp: 1_700_000_000,
+                message_type,
+                payload: b"test",
+                provenance: None,
+                signing_key_id,
+            };
+            let preimage =
+                inner_envelope_preimage(&params, &payload_hash, &provenance_hash).unwrap();
+            assert!(preimage.as_bytes().starts_with(b"SCP-INNER-ENVELOPE-V1:"));
+            assert_eq!(
+                preimage.digest(),
+                compute_canonical_hash(&params, &payload_hash, &provenance_hash).unwrap()
+            );
+        }
     }
 
     /// #863: `from_bytes` rejects input exceeding `MAX_ENVELOPE_SIZE` before

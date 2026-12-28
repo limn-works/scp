@@ -5,7 +5,7 @@
 
 pub mod dispatch;
 pub mod invoke;
-pub mod p256_sign;
 pub mod session;
 pub mod stream_counter_adapter;
 pub mod stream_settlement_adapter;
+pub mod stream_sign;

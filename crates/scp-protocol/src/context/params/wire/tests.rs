@@ -52,14 +52,14 @@ fn vector_111_c_parses_and_hashes() -> TestResult {
 
 /// Spec 25 Vector 111's `params_hash_0`, SHA-256(`c_0`).
 ///
-/// Mutants killed: zeroing the first 128 characters of the entry, zeroing
+/// Mutants killed: zeroing the first 64 characters of the entry, zeroing
 /// the whole entry, and returning `params_hash`.
 #[test]
 fn params_hash_0_matches_vector_111() -> TestResult {
     let genesis = GenesisParams::from_wire(VECTOR_111_C.as_bytes().to_vec())?;
     assert_eq!(
         hex::encode(genesis.params_hash_0()),
-        "038d2581d593bd5311d5126b403a46cfde1c1ae19e7affa4b9675ffdf974421b"
+        "c24c692236b429e3bfcde592ff0dd98ae7ed91e49aa7e889476b674f0bc6ac8b"
     );
     assert_eq!(hex::encode(genesis.params_hash()), VECTOR_111_PARAMS_HASH);
     Ok(())
@@ -81,12 +81,12 @@ fn params_hash_0_equals_params_hash_without_outlets() -> TestResult {
 }
 
 /// The zeroed entry of `c_0` is the lowercase hexadecimal of the header's
-/// bytes with its signature zeroed: `c_0` written here by replacing Vector
-/// 111's entry with `encode_with_zeroed_signature` hashes to
-/// `params_hash_0`.
+/// bytes with its `signature_digest` zeroed: `c_0` written here by
+/// replacing Vector 111's entry with `encode_with_zeroed_signature_digest`
+/// hashes to `params_hash_0`.
 ///
-/// Mutant killed: a replacement that also zeroes the `0xc4 0x40` bin
-/// header before the signature.
+/// Mutant killed: a replacement that also zeroes the `0xc4 0x20` bin
+/// header before the digest.
 #[test]
 fn zeroed_entry_is_the_header_with_zeroed_signature() -> TestResult {
     let params = ContextParams::from_wire(VECTOR_111_C.as_bytes())?;
@@ -95,8 +95,8 @@ fn zeroed_entry_is_the_header_with_zeroed_signature() -> TestResult {
     };
     let entry = hex::encode(header.encode());
     assert_eq!(VECTOR_111_C.matches(entry.as_str()).count(), 1);
-    let zeroed = hex::encode(header.encode_with_zeroed_signature());
-    assert!(zeroed.ends_with(&format!("c440{}", "0".repeat(128))));
+    let zeroed = hex::encode(header.encode_with_zeroed_signature_digest());
+    assert!(zeroed.ends_with(&format!("c420{}", "0".repeat(64))));
     let c_0 = VECTOR_111_C.replace(entry.as_str(), &zeroed);
     let expected: [u8; 32] = Sha256::digest(c_0.as_bytes()).into();
     let genesis = GenesisParams::from_wire(VECTOR_111_C.as_bytes().to_vec())?;

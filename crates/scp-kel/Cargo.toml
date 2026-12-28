@@ -12,8 +12,9 @@ categories = ["cryptography", "encoding"]
 [dependencies]
 # The key-state data model the snapshot encodes (09-security-model.md §9.7.4.2).
 scp-did = { path = "../scp-did", version = "=0.1.0-beta.2" }
-# P-256 point validation and the §9.5 strict (low-s) verifier every indexed
-# signature is checked with (09-security-model.md §9.7.4.2, "Signature form").
+# The composite and SLH-DSA-SHA2-192s verifiers every indexed signature is
+# checked with, and the key_id every installed key is tied to
+# (09-security-model.md §9.5, §9.7.4.2).
 scp-crypto = { path = "../scp-crypto", version = "=0.1.0-beta.2" }
 # Every construction here is a SHA-256 over a domain-separated preimage.
 sha2 = { workspace = true }
@@ -26,12 +27,14 @@ thiserror = { workspace = true }
 
 [features]
 # `CustodyProbe::new`, which takes the probe nonce from its caller, for
-# known-answer tests against spec 25 §25.34. No shipped build enables it, so
+# known-answer tests. No shipped build enables it, so
 # production code reaches only `CustodyProbe::fresh`
 # (09-security-model.md §9.7.4.1 item 5, step d: "32 fresh random bytes").
 testing = []
 
 [dev-dependencies]
+# The integration tests fix probe nonces through `CustodyProbe::new`.
+scp-kel = { path = ".", features = ["testing"] }
 hex = { workspace = true }
 # Round-trips encode and decode over generated preimages of all four kinds.
 # Without the default `fork` and `timeout` features, which pull in process
@@ -42,6 +45,9 @@ proptest = { version = "1", default-features = false, features = ["std", "bit-se
 # ValidatedChain or a ReplayedState (tests/kel/construction.rs).
 serde = { workspace = true }
 static_assertions = { workspace = true }
+# The `Zeroizing` buffer `CompositeSeed::from_bytes` and
+# `RecoverySeed::from_bytes` take, from which the fixtures derive their keys.
+zeroize = { workspace = true }
 
 # proptest draws its seed through getrandom 0.3, which builds for wasm32 only
 # with the `wasm_js` feature; the root .cargo/config.toml selects that backend.

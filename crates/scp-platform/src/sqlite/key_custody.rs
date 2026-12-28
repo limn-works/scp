@@ -14,15 +14,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey;
-use scp_crypto::p256::P256SecretKey;
+use scp_crypto::seed::CompositeSeed;
+use scp_crypto::signature_field::ScpSignature;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 use super::SqliteStorage;
 use crate::error::PlatformError;
 use crate::traits::{
-    CustodyType, KeyCustody, KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey, SharedSecret,
-    Signature, Storage,
+    CustodyType, KeyCustody, KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey, Signature, Storage,
+    composite_public_key, composite_seed, sign_with_composite_seed,
 };
 use scp_crypto::mlkem1024p384::KemSharedSecret;
 use scp_crypto::pseudonym::{PseudonymVersion, derive_pseudonym};
@@ -53,30 +54,30 @@ struct KeyRecord {
 /// Consolidated in-memory key store protected by a single mutex.
 ///
 /// Eliminates TOCTOU gaps and lock-ordering deadlock risks that arise from
-/// independent mutexes (`records`, `ed25519_keys`, `p256_keys`).
+/// independent mutexes (`records` and the key maps).
 struct SqliteKeyStore {
     /// Key type and role, indexed by handle ID.
     records: HashMap<u64, KeyRecord>,
-    /// In-memory cache of Ed25519 signing keys, indexed by handle ID.
+    /// In-memory cache of Ed25519 keys, indexed by handle ID.
     ed25519_keys: HashMap<u64, SigningKey>,
-    /// P-256 signing, HPKE and key-event keys, indexed by handle ID;
-    /// `records` says which.
-    p256_keys: HashMap<u64, P256SecretKey>,
     /// MLKEM1024-P384 keys expanded from their stored seeds, indexed by
     /// handle ID.
     mlkem_keys: HashMap<u64, MlKem1024P384PrivateKey>,
+    /// Composite signing keys' seeds, indexed by handle ID (§17.8: the seed
+    /// is stored under the database key and expanded for each signature).
+    composite_seeds: HashMap<u64, CompositeSeed>,
 }
 
 /// A key [`SqliteKeyCustody::generate`] minted, before it is cached.
 enum Minted {
     Ed25519(Zeroizing<[u8; 32]>),
-    P256(P256SecretKey),
     MlKem(MlKem1024P384PrivateKey),
+    Composite(CompositeSeed),
 }
 
 impl SqliteKeyStore {
     /// The Ed25519 seed of a pseudonym-derivation source, after the role and
-    /// (until SCP-315) curve check.
+    /// type check (§9.10.4.A).
     fn derive_source(&self, key_id: u64) -> Result<Zeroizing<[u8; 32]>, PlatformError> {
         let KeyRecord { key_type, role } = self
             .records
@@ -91,30 +92,16 @@ impl SqliteKeyStore {
         Ok(Zeroizing::new(signing_key.to_bytes()))
     }
 
-    /// Signs `digest` with the key-event key under `key_id`, giving the raw
-    /// form; any other key type is `WrongKeyType`.
-    fn sign_key_event(&self, key_id: u64, digest: &[u8; 32]) -> Result<[u8; 64], PlatformError> {
-        let key_type = self
-            .records
+    /// The stored composite signing seed behind `key_id`.
+    fn composite_seed(&self, key_id: u64) -> Result<&CompositeSeed, PlatformError> {
+        self.composite_seeds
             .get(&key_id)
-            .map(|record| record.key_type)
-            .ok_or(PlatformError::KeyNotFound)?;
-        if key_type != KeyType::P256KeyEvent {
-            return Err(wrong_type(key_type, KeyType::P256KeyEvent));
-        }
-        crate::traits::sign_key_event_digest(self.p256_key(key_id)?, digest)
+            .ok_or(PlatformError::KeyNotFound)
     }
 
     /// The stored MLKEM1024-P384 key behind `key_id`.
     fn mlkem_key(&self, key_id: u64) -> Result<&MlKem1024P384PrivateKey, PlatformError> {
         self.mlkem_keys
-            .get(&key_id)
-            .ok_or(PlatformError::KeyNotFound)
-    }
-
-    /// The stored P-256 key behind `key_id`.
-    fn p256_key(&self, key_id: u64) -> Result<&P256SecretKey, PlatformError> {
-        self.p256_keys
             .get(&key_id)
             .ok_or(PlatformError::KeyNotFound)
     }
@@ -131,11 +118,15 @@ impl SqliteKeyStore {
 ///
 /// Each key is stored under `custody/keys/{handle_id}` as a 34-byte blob:
 /// `[key_type_byte || role_byte || 32_bytes_private_key]`, where the type
-/// byte is 0 (Ed25519), 2 (P-256 signing), 3 (P-256 HPKE), 4 (P-256 key
-/// event) or 5 (MLKEM1024-P384, whose 32 bytes are the KEM's seed) and
-/// the role byte is 0 (operational) or 1 (identity, the only
-/// pseudonym-derivation source). A P-256 scalar that is zero or not below
-/// `n`, and any other length, type or role, fails the load. The handle counter is persisted
+/// byte is 0 (Ed25519), 5 (MLKEM1024-P384, whose 32 bytes are the KEM's
+/// seed) or 6 (composite signing, whose 32 bytes are the seed, §17.8) and the
+/// role byte is 0 (operational) or 1 (identity, the only
+/// pseudonym-derivation source). An all-zero composite seed, the retired
+/// codes 1 to 4, and any other length, type or role, fail the load; the
+/// composite key-event code 7 does
+/// too, because this custody holds no key-event key yet
+/// ([`KEY_EVENT_REFUSAL`]). The
+/// handle counter is persisted
 /// at `custody/next_id` as an 8-byte little-endian u64 to ensure handle
 /// uniqueness across restarts.
 pub struct SqliteKeyCustody {
@@ -163,8 +154,8 @@ impl SqliteKeyCustody {
     /// or if persisted key data is corrupted.
     pub async fn new(storage: SqliteStorage) -> Result<Self, PlatformError> {
         let mut ed25519_keys = HashMap::new();
-        let mut p256_keys = HashMap::new();
         let mut mlkem_keys = HashMap::new();
+        let mut composite_seeds = HashMap::new();
         let mut records = HashMap::new();
         let mut max_id: u64 = 0;
 
@@ -230,15 +221,21 @@ impl SqliteKeyCustody {
                     let signing_key = SigningKey::from_bytes(&key_bytes);
                     ed25519_keys.insert(id, signing_key);
                 }
-                KeyType::P256Signing | KeyType::HpkeP256 | KeyType::P256KeyEvent => {
-                    let key = crate::traits::p256_key_from_stored(&key_bytes)
+                KeyType::CompositeSigning => {
+                    let seed = composite_seed(&key_bytes)
                         .map_err(|e| PlatformError::StorageError(format!("key {id}: {e}")))?;
-                    p256_keys.insert(id, key);
+                    composite_seeds.insert(id, seed);
                 }
                 KeyType::HpkeMlKem1024P384 => {
                     let key = crate::traits::mlkem1024p384_key_from_seed(&key_bytes)
                         .map_err(|e| PlatformError::StorageError(format!("key {id}: {e}")))?;
                     mlkem_keys.insert(id, key);
+                }
+                // Stub — see PQ-012
+                KeyType::CompositeKeyEvent => {
+                    return Err(PlatformError::StorageError(format!(
+                        "key {id} is a key-event key, which this custody does not hold"
+                    )));
                 }
             }
             records.insert(id, KeyRecord { key_type, role });
@@ -253,8 +250,8 @@ impl SqliteKeyCustody {
             store: Mutex::new(SqliteKeyStore {
                 records,
                 ed25519_keys,
-                p256_keys,
                 mlkem_keys,
+                composite_seeds,
             }),
             next_id: AtomicU64::new(next_id),
         })
@@ -295,8 +292,13 @@ impl SqliteKeyCustody {
     /// Mints and persists a key of `key_type` in `role`.
     async fn generate(&self, key_type: KeyType, role: KeyRole) -> Result<KeyHandle, PlatformError> {
         let minted = match key_type {
-            KeyType::P256Signing | KeyType::HpkeP256 | KeyType::P256KeyEvent => {
-                Minted::P256(crate::traits::generate_p256_os_rng()?)
+            KeyType::CompositeSigning => Minted::Composite(
+                CompositeSeed::generate()
+                    .map_err(|e| PlatformError::CustodyError(format!("composite seed: {e}")))?,
+            ),
+            // Stub — see PQ-012
+            KeyType::CompositeKeyEvent => {
+                return Err(PlatformError::Unsupported(KEY_EVENT_REFUSAL));
             }
             KeyType::Ed25519 => {
                 let mut key_bytes = Zeroizing::new([0u8; 32]);
@@ -311,12 +313,12 @@ impl SqliteKeyCustody {
         };
         let key_bytes = match &minted {
             Minted::Ed25519(key_bytes) => key_bytes.clone(),
-            Minted::P256(key) => key.to_scalar_bytes(),
             Minted::MlKem(key) => {
                 let mut seed = Zeroizing::new([0u8; 32]);
                 seed.copy_from_slice(key.seed());
                 seed
             }
+            Minted::Composite(seed) => Zeroizing::new(*seed.as_bytes()),
         };
         let handle = self.next_handle().await?;
 
@@ -330,11 +332,11 @@ impl SqliteKeyCustody {
                 let signing_key = SigningKey::from_bytes(&key_bytes);
                 store.ed25519_keys.insert(handle.id(), signing_key);
             }
-            Minted::P256(key) => {
-                store.p256_keys.insert(handle.id(), key);
-            }
             Minted::MlKem(key) => {
                 store.mlkem_keys.insert(handle.id(), key);
+            }
+            Minted::Composite(seed) => {
+                store.composite_seeds.insert(handle.id(), seed);
             }
         }
         store
@@ -366,44 +368,41 @@ impl SqliteKeyCustody {
     ) -> Result<Pseudonym, PlatformError> {
         let store = self.store.lock().await;
         // Software custody (§9.10.4.A): the ikm is the identity private
-        // seed, never the public key. Only an identity key derives, and
-        // until the identity key moves to P-256 (SCP-315) it is Ed25519, so
-        // its 32-byte seed is the ikm.
+        // seed, never the public key. Only an identity key derives, and it is
+        // Ed25519, so its 32-byte seed is the ikm.
         let ikm = store.derive_source(key_id)?;
         drop(store);
         Ok(Pseudonym::new(derive_pseudonym(&ikm, context_id, version)))
     }
 }
 
+/// What `SqliteKeyCustody` names when it refuses a key-event key. A SQLite
+/// custody stores a key-event key as an envelope, not a seed
+/// (`17-persistence-and-storage.md` §17.8), and holds none until that
+/// envelope exists.
+const KEY_EVENT_REFUSAL: &str = "the SQLite custody holds no key-event key";
+
+/// Both methods refuse every member until the custody holds key-event keys.
 impl scp_kel::KeyEventSigner for SqliteKeyCustody {
     type Member = KeyHandle;
 
-    /// Signs the change's digest `D` with a key-event key (the raw arm).
     async fn sign_change(
         &self,
-        member: &KeyHandle,
-        change: &scp_kel::SigningChange,
+        _member: &KeyHandle,
+        _change: &scp_kel::SigningChange,
+        _context: scp_crypto::SignatureContext,
     ) -> Result<scp_kel::IndexedSignature, scp_kel::KeyEventSignError> {
-        let signature = self
-            .store
-            .lock()
-            .await
-            .sign_key_event(member.id(), &change.digest())?;
-        Ok(scp_kel::IndexedSignature::Raw { signature })
+        // Stub — see PQ-012
+        Err(scp_kel::KeyEventSignError::Unsupported(KEY_EVENT_REFUSAL))
     }
 
-    /// Signs the probe's raw digest with a key-event key.
     async fn sign_probe(
         &self,
-        member: &KeyHandle,
-        probe: &scp_kel::CustodyProbe,
+        _member: &KeyHandle,
+        _probe: &scp_kel::CustodyProbe,
     ) -> Result<scp_kel::ProbeSignature, scp_kel::KeyEventSignError> {
-        let signature = self
-            .store
-            .lock()
-            .await
-            .sign_key_event(member.id(), &probe.raw_digest())?;
-        Ok(scp_kel::ProbeSignature::raw(signature))
+        // Stub — see PQ-012
+        Err(scp_kel::KeyEventSignError::Unsupported(KEY_EVENT_REFUSAL))
     }
 }
 
@@ -424,7 +423,8 @@ impl KeyCustody for SqliteKeyCustody {
     fn generate_key_event_keypair(
         &self,
     ) -> impl Future<Output = Result<KeyHandle, PlatformError>> + Send {
-        self.generate(KeyType::P256KeyEvent, KeyRole::Operational)
+        // Stub — see PQ-012
+        std::future::ready(Err(PlatformError::Unsupported(KEY_EVENT_REFUSAL)))
     }
 
     fn generate_identity_keypair(
@@ -442,17 +442,9 @@ impl KeyCustody for SqliteKeyCustody {
         async move {
             let store = self.store.lock().await;
             let kt = Self::lookup_type(&store, KeyHandle::new(key_id))?;
-
-            match kt {
-                KeyType::Ed25519 => {}
-                KeyType::P256Signing => {
-                    return crate::traits::sign_p256_digest(store.p256_key(key_id)?, data);
-                }
-                KeyType::HpkeP256 | KeyType::P256KeyEvent | KeyType::HpkeMlKem1024P384 => {
-                    return Err(wrong_type(kt, KeyType::P256Signing));
-                }
+            if kt != KeyType::Ed25519 {
+                return Err(wrong_type(kt, KeyType::Ed25519));
             }
-
             let signing_key = store
                 .ed25519_keys
                 .get(&key_id)
@@ -460,6 +452,23 @@ impl KeyCustody for SqliteKeyCustody {
             let signature = signing_key.sign(data);
             drop(store);
             Ok(Signature::new(signature.to_bytes().to_vec()))
+        }
+    }
+
+    fn sign_composite(
+        &self,
+        key: &KeyHandle,
+        preimage: &[u8],
+        context: scp_crypto::SignatureContext,
+    ) -> impl Future<Output = Result<ScpSignature, PlatformError>> + Send {
+        let key_id = key.id();
+        async move {
+            let store = self.store.lock().await;
+            let kt = Self::lookup_type(&store, KeyHandle::new(key_id))?;
+            if kt != KeyType::CompositeSigning {
+                return Err(wrong_type(kt, KeyType::CompositeSigning));
+            }
+            sign_with_composite_seed(store.composite_seed(key_id)?, preimage, context)
         }
     }
 
@@ -481,20 +490,8 @@ impl KeyCustody for SqliteKeyCustody {
                     let verifying_key: VerifyingKey = signing_key.verifying_key();
                     Ok(PublicKey::new(verifying_key.to_bytes().to_vec()))
                 }
-                KeyType::P256Signing | KeyType::P256KeyEvent => Ok(PublicKey::new(
-                    store
-                        .p256_key(key_id)?
-                        .public_key()
-                        .to_compressed()
-                        .to_vec(),
-                )),
-                KeyType::HpkeP256 => Ok(PublicKey::new(
-                    store
-                        .p256_key(key_id)?
-                        .public_key()
-                        .to_uncompressed()
-                        .to_vec(),
-                )),
+                KeyType::CompositeKeyEvent => Err(PlatformError::Unsupported(KEY_EVENT_REFUSAL)),
+                KeyType::CompositeSigning => composite_public_key(store.composite_seed(key_id)?),
                 KeyType::HpkeMlKem1024P384 => Ok(PublicKey::new(
                     store.mlkem_key(key_id)?.public_key().as_bytes().to_vec(),
                 )),
@@ -514,9 +511,12 @@ impl KeyCustody for SqliteKeyCustody {
                 KeyType::Ed25519 => {
                     store.ed25519_keys.remove(&key_id);
                 }
-                KeyType::P256Signing | KeyType::HpkeP256 | KeyType::P256KeyEvent => {
-                    store.p256_keys.remove(&key_id);
+                KeyType::CompositeSigning => {
+                    store.composite_seeds.remove(&key_id);
                 }
+                // A key-event key never loads (`KEY_EVENT_REFUSAL`), so no
+                // handle names one.
+                KeyType::CompositeKeyEvent => {}
                 KeyType::HpkeMlKem1024P384 => {
                     store.mlkem_keys.remove(&key_id);
                 }
@@ -528,29 +528,6 @@ impl KeyCustody for SqliteKeyCustody {
             self.remove_persisted_key(key_id).await?;
 
             Ok(())
-        }
-    }
-
-    fn dh_agree(
-        &self,
-        key: &KeyHandle,
-        peer_public: &[u8],
-    ) -> impl Future<Output = Result<SharedSecret, PlatformError>> + Send {
-        let key_id = key.id();
-        let peer_public = peer_public.to_vec();
-        async move {
-            let store = self.store.lock().await;
-            let kt = Self::lookup_type(&store, KeyHandle::new(key_id))?;
-
-            match kt {
-                KeyType::HpkeP256 => {
-                    crate::traits::p256_dh_agree(store.p256_key(key_id)?, &peer_public)
-                }
-                KeyType::Ed25519
-                | KeyType::P256Signing
-                | KeyType::P256KeyEvent
-                | KeyType::HpkeMlKem1024P384 => Err(wrong_type(kt, KeyType::HpkeP256)),
-            }
         }
     }
 
@@ -571,10 +548,9 @@ impl KeyCustody for SqliteKeyCustody {
                     store.mlkem_key(key_id)?,
                     &enc,
                 )),
-                KeyType::Ed25519
-                | KeyType::P256Signing
-                | KeyType::HpkeP256
-                | KeyType::P256KeyEvent => Err(wrong_type(kt, KeyType::HpkeMlKem1024P384)),
+                KeyType::Ed25519 | KeyType::CompositeSigning | KeyType::CompositeKeyEvent => {
+                    Err(wrong_type(kt, KeyType::HpkeMlKem1024P384))
+                }
             }
         }
     }
@@ -666,6 +642,7 @@ impl KeyCustody for SqliteKeyCustody {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use scp_crypto::SignatureContext;
     use std::path::Path;
 
     /// A fence for one store; each registers its own exit handler.
@@ -674,8 +651,7 @@ mod tests {
     }
 
     const KEY_TYPE_ED25519: u8 = KeyType::Ed25519.storage_code();
-    const KEY_TYPE_P256_SIGNING: u8 = KeyType::P256Signing.storage_code();
-    const KEY_TYPE_P256_HPKE: u8 = KeyType::HpkeP256.storage_code();
+    const KEY_TYPE_COMPOSITE_SIGNING: u8 = KeyType::CompositeSigning.storage_code();
 
     /// Creates a temporary `SqliteKeyCustody` for testing.
     async fn temp_custody(dir: &Path) -> SqliteKeyCustody {
@@ -708,7 +684,10 @@ mod tests {
             let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
             let custody = SqliteKeyCustody::new(storage).await.unwrap();
             handle_ed = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
-            handle_x = custody.generate_keypair(KeyType::HpkeP256).await.unwrap();
+            handle_x = custody
+                .generate_keypair(KeyType::HpkeMlKem1024P384)
+                .await
+                .unwrap();
             pubkey_ed = custody.public_key(&handle_ed).await.unwrap();
             pubkey_x = custody.public_key(&handle_x).await.unwrap();
         }
@@ -741,6 +720,54 @@ mod tests {
         let sig_bytes: [u8; 64] = sig.as_bytes().try_into().unwrap();
         let signature = ed25519_dalek::Signature::from_bytes(&sig_bytes);
         assert!(verifying_key.verify(data, &signature).is_ok());
+    }
+
+    /// A composite signing key signs a 4,732-byte field that verifies over
+    /// the message under the context given and under no other; each sign
+    /// method refuses the other's key type.
+    #[tokio::test]
+    async fn sign_composite_produces_valid_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let custody = temp_custody(dir.path()).await;
+
+        let handle = custody
+            .generate_keypair(KeyType::CompositeSigning)
+            .await
+            .unwrap();
+        let data = b"test message";
+        let sig = custody
+            .sign_composite(&handle, data, SignatureContext::Host)
+            .await
+            .unwrap();
+        assert_eq!(
+            sig.as_bytes().len(),
+            scp_crypto::signature_field::SCP_SIGNATURE_BYTES
+        );
+        let pubkey = custody.public_key(&handle).await.unwrap();
+        let key = scp_crypto::composite::CompositePublicKey::from_bytes(pubkey.as_bytes()).unwrap();
+        scp_crypto::composite::verify(&key, data, SignatureContext::Host, sig.signature()).unwrap();
+        assert!(
+            scp_crypto::composite::verify(&key, data, SignatureContext::Active, sig.signature())
+                .is_err()
+        );
+
+        let ed = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
+        assert!(matches!(
+            custody
+                .sign_composite(&ed, data, SignatureContext::Active)
+                .await,
+            Err(PlatformError::WrongKeyType {
+                expected: KeyType::CompositeSigning,
+                actual: KeyType::Ed25519,
+            })
+        ));
+        assert!(matches!(
+            custody.sign(&handle, data).await,
+            Err(PlatformError::WrongKeyType {
+                expected: KeyType::Ed25519,
+                actual: KeyType::CompositeSigning,
+            })
+        ));
     }
 
     /// The role is persisted. After a reopen the identity key and the
@@ -852,10 +879,10 @@ mod tests {
         }
     }
 
-    /// Destroying a P-256 key (either type) deletes its row, so it is
-    /// gone after a reload while a sibling key survives.
+    /// Destroying a composite signing key or an MLKEM1024-P384 key deletes
+    /// its row, so it is gone after a reload while a sibling key survives.
     #[tokio::test]
-    async fn destroyed_p256_keys_are_gone_after_reload() {
+    async fn destroyed_keys_are_gone_after_reload() {
         let dir = tempfile::tempdir().unwrap();
         let key = [0x42u8; 32];
         let (sign_handle, hpke_handle, kept, kept_pub);
@@ -863,19 +890,24 @@ mod tests {
             let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
             let custody = SqliteKeyCustody::new(storage).await.unwrap();
             sign_handle = custody
-                .generate_keypair(KeyType::P256Signing)
+                .generate_keypair(KeyType::CompositeSigning)
                 .await
                 .unwrap();
-            hpke_handle = custody.generate_keypair(KeyType::HpkeP256).await.unwrap();
+            hpke_handle = custody
+                .generate_keypair(KeyType::HpkeMlKem1024P384)
+                .await
+                .unwrap();
             kept = custody
-                .generate_keypair(KeyType::P256Signing)
+                .generate_keypair(KeyType::CompositeSigning)
                 .await
                 .unwrap();
             kept_pub = custody.public_key(&kept).await.unwrap();
             custody.destroy_key(&sign_handle).await.unwrap();
             custody.destroy_key(&hpke_handle).await.unwrap();
             assert!(matches!(
-                custody.sign(&sign_handle, &[0u8; 32]).await,
+                custody
+                    .sign_composite(&sign_handle, &[0u8; 32], SignatureContext::Active)
+                    .await,
                 Err(PlatformError::KeyNotFound)
             ));
         }
@@ -896,28 +928,11 @@ mod tests {
                 Err(PlatformError::KeyNotFound)
             ));
             assert!(matches!(
-                custody.dh_agree(&hpke_handle, &[4u8; 65]).await,
+                custody.public_key(&hpke_handle).await,
                 Err(PlatformError::KeyNotFound)
             ));
             assert_eq!(custody.public_key(&kept).await.unwrap(), kept_pub);
         }
-    }
-
-    #[tokio::test]
-    async fn dh_agree_works() {
-        let dir = tempfile::tempdir().unwrap();
-        let custody = temp_custody(dir.path()).await;
-
-        let alice = custody.generate_keypair(KeyType::HpkeP256).await.unwrap();
-        let bob = custody.generate_keypair(KeyType::HpkeP256).await.unwrap();
-
-        let alice_pub = custody.public_key(&alice).await.unwrap();
-        let bob_pub = custody.public_key(&bob).await.unwrap();
-
-        let secret_ab = custody.dh_agree(&alice, bob_pub.as_bytes()).await.unwrap();
-        let secret_ba = custody.dh_agree(&bob, alice_pub.as_bytes()).await.unwrap();
-
-        assert_eq!(secret_ab.as_bytes(), secret_ba.as_bytes());
     }
 
     #[tokio::test]
@@ -997,16 +1012,19 @@ mod tests {
         expect_storage_error(result, "unknown type");
     }
 
-    /// Type byte 1 named the retired X25519 key type. No key type takes it,
-    /// so a row carrying it fails the load like any other unknown type.
+    /// §17.3 retires codes 1, 2, 3 and 4 (X25519, P-256 signing, HPKE P-256,
+    /// P-256 key event). No key type takes them, so a row carrying one fails
+    /// the load like any other unknown type.
     #[tokio::test]
-    async fn new_on_a_key_record_of_the_retired_type_byte_fails_closed() {
-        let dir = tempfile::tempdir().unwrap();
-        let record = format!("{KEY_PREFIX}1");
-        let mut value = vec![1u8, KeyRole::Operational.to_byte()];
-        value.extend_from_slice(&[0x07u8; 32]);
-        let result = open_after_writing(dir.path(), &record, &value).await;
-        expect_storage_error(result, "unknown type 1");
+    async fn new_on_a_key_record_of_a_retired_type_byte_fails_closed() {
+        for code in [1u8, 2, 3, 4] {
+            let dir = tempfile::tempdir().unwrap();
+            let record = format!("{KEY_PREFIX}1");
+            let mut value = vec![code, KeyRole::Operational.to_byte()];
+            value.extend_from_slice(&[0x07u8; 32]);
+            let result = open_after_writing(dir.path(), &record, &value).await;
+            expect_storage_error(result, &format!("unknown type {code}"));
+        }
     }
 
     /// A handle counter of the wrong length is refused rather than read as 0.
@@ -1027,57 +1045,59 @@ mod tests {
         assert_eq!(custody.custody_type(&handle), CustodyType::Software);
     }
 
-    /// The P-256 group order `n`, big-endian: the smallest invalid scalar.
-    const P256_ORDER: [u8; 32] = [
-        0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-        0xFF, 0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84, 0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63,
-        0x25, 0x51,
-    ];
-
-    /// A key-event key is stored with type byte 4 inside `SQLCipher`'s
-    /// authenticated pages and reloads as a key-event key: after a reopen,
-    /// raw `sign` still refuses it and `sign_change` signs Vector 41's
-    /// digest under its public key (§17.8; SCP-345). A reload that maps
-    /// byte 4 onto any other type fails one of the two.
+    /// The SQLite custody holds no key-event key yet: the mint, `sign_change`
+    /// and `sign_probe` each return the typed refusal and the mint writes no
+    /// row, and a row carrying the composite key-event code 7 fails the load
+    /// rather than reaching any key map.
     #[tokio::test]
-    async fn key_event_type_round_trips_through_reopen() {
-        use scp_kel::{IndexedSignature, KeyEventSigner as _};
+    async fn key_events_are_refused() {
+        use scp_kel::KeyEventSigner as _;
 
         let dir = tempfile::tempdir().unwrap();
-        let key = [0x42u8; 32];
-        let (handle, public);
-        {
-            let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
-            let custody = SqliteKeyCustody::new(storage).await.unwrap();
-            handle = custody.generate_key_event_keypair().await.unwrap();
-            public = custody.public_key(&handle).await.unwrap();
-            assert_eq!(public.as_bytes().len(), 33);
-        }
-        let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
-        let row = storage
-            .retrieve(&format!("{KEY_PREFIX}{}", handle.id()))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(row[0], 4);
-        assert_eq!(row[1], KeyRole::Operational.to_byte());
-        let custody = SqliteKeyCustody::new(storage).await.unwrap();
-        assert_eq!(custody.public_key(&handle).await.unwrap(), public);
+        let custody = temp_custody(dir.path()).await;
         assert!(matches!(
-            custody.sign(&handle, &[0u8; 32]).await,
+            custody.generate_key_event_keypair().await,
+            Err(PlatformError::Unsupported(KEY_EVENT_REFUSAL))
+        ));
+        assert!(matches!(
+            custody.generate_keypair(KeyType::CompositeKeyEvent).await,
             Err(PlatformError::WrongKeyType {
-                expected: KeyType::P256Signing,
-                actual: KeyType::P256KeyEvent,
+                actual: KeyType::CompositeKeyEvent,
+                ..
             })
         ));
-        let change = scp_testing::conformance::key_custody::v41_signing_change();
-        let IndexedSignature::Raw { signature } =
-            custody.sign_change(&handle, &change).await.unwrap()
-        else {
-            panic!("a software custody signs the raw arm");
-        };
-        let pk = scp_crypto::p256::P256PublicKey::from_sec1(public.as_bytes()).unwrap();
-        scp_crypto::p256::verify_prehash_strict(&pk, &change.digest(), &signature).unwrap();
+        let handle = custody
+            .generate_keypair(KeyType::CompositeSigning)
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.id(),
+            1,
+            "the refused mints drew no handle and wrote no row"
+        );
+        let change = scp_testing::conformance::key_custody::inception_change().unwrap();
+        assert!(matches!(
+            custody
+                .sign_change(&handle, &change, scp_crypto::SignatureContext::Root)
+                .await,
+            Err(scp_kel::KeyEventSignError::Unsupported(KEY_EVENT_REFUSAL))
+        ));
+        let probe = scp_kel::CustodyProbe::fresh().unwrap();
+        assert!(matches!(
+            custody.sign_probe(&handle, &probe).await,
+            Err(scp_kel::KeyEventSignError::Unsupported(KEY_EVENT_REFUSAL))
+        ));
+        drop(custody);
+
+        let other = tempfile::tempdir().unwrap();
+        let record = format!("{KEY_PREFIX}1");
+        let mut value = vec![
+            KeyType::CompositeKeyEvent.storage_code(),
+            KeyRole::Operational.to_byte(),
+        ];
+        value.extend_from_slice(&[0x07u8; 32]);
+        let result = open_after_writing(other.path(), &record, &value).await;
+        expect_storage_error(result, "is a key-event key");
     }
 
     /// An MLKEM1024-P384 key persists as storage code 5 holding its seed and,
@@ -1120,29 +1140,32 @@ mod tests {
         assert!(matches!(
             custody.sign(&handle, &[0u8; 32]).await,
             Err(PlatformError::WrongKeyType {
-                expected: KeyType::P256Signing,
+                expected: KeyType::Ed25519,
                 actual: KeyType::HpkeMlKem1024P384,
             })
         ));
     }
 
+    /// A composite signing key survives a reload under storage code 6
+    /// (§17.3), and the reloaded key's signatures verify under the public key
+    /// reported before the reload.
     #[tokio::test]
-    async fn p256_keys_survive_reload_with_type_bytes_2_and_3() {
+    async fn composite_key_survives_reload_with_code_6() {
         let dir = tempfile::tempdir().unwrap();
         let key = [0x42u8; 32];
-        let (sign_handle, hpke_handle, sign_pub, hpke_pub);
+        let (sign_handle, sign_pub);
         {
             let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
             let custody = SqliteKeyCustody::new(storage).await.unwrap();
             sign_handle = custody
-                .generate_keypair(KeyType::P256Signing)
+                .generate_keypair(KeyType::CompositeSigning)
                 .await
                 .unwrap();
-            hpke_handle = custody.generate_keypair(KeyType::HpkeP256).await.unwrap();
             sign_pub = custody.public_key(&sign_handle).await.unwrap();
-            hpke_pub = custody.public_key(&hpke_handle).await.unwrap();
-            assert_eq!(sign_pub.as_bytes().len(), 33);
-            assert_eq!(hpke_pub.as_bytes().len(), 65);
+            assert_eq!(
+                sign_pub.as_bytes().len(),
+                scp_crypto::composite::PUBLIC_KEY_LEN
+            );
         }
         {
             let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
@@ -1151,58 +1174,47 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let hpke_row = storage
-                .retrieve(&format!("{KEY_PREFIX}{}", hpke_handle.id()))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(sign_row[0], 2);
-            assert_eq!(hpke_row[0], 3);
+            assert_eq!(sign_row[0], 6);
 
             let custody = SqliteKeyCustody::new(storage).await.unwrap();
             assert_eq!(custody.public_key(&sign_handle).await.unwrap(), sign_pub);
-            assert_eq!(custody.public_key(&hpke_handle).await.unwrap(), hpke_pub);
 
-            // 64 distinct digests: about half have a high raw RFC 6979 s,
-            // so every one verifying strictly shows low-s normalisation.
-            let pk = scp_crypto::p256::P256PublicKey::from_sec1(sign_pub.as_bytes()).unwrap();
-            for i in 0..64u8 {
-                let digest = [i; 32];
-                let sig = custody.sign(&sign_handle, &digest).await.unwrap();
-                scp_crypto::p256::verify_prehash_strict(&pk, &digest, sig.as_bytes()).unwrap();
-            }
-
-            let peer = P256SecretKey::from_scalar_bytes(&[5u8; 32]).unwrap();
-            let own = scp_crypto::p256::P256PublicKey::from_sec1(hpke_pub.as_bytes()).unwrap();
-            let shared = custody
-                .dh_agree(&hpke_handle, &peer.public_key().to_uncompressed())
-                .await
+            let composite =
+                scp_crypto::composite::CompositePublicKey::from_bytes(sign_pub.as_bytes()).unwrap();
+            for i in 0..4u8 {
+                let message = [i; 40];
+                let sig = custody
+                    .sign_composite(&sign_handle, &message, SignatureContext::Active)
+                    .await
+                    .unwrap();
+                scp_crypto::composite::verify(
+                    &composite,
+                    &message,
+                    SignatureContext::Active,
+                    sig.signature(),
+                )
                 .unwrap();
-            assert_eq!(
-                shared.as_bytes(),
-                &*scp_crypto::p256::ecdh_p256(&peer, &own)
-            );
+            }
         }
     }
 
+    /// A full-length row whose stored key decodes to no key fails the load:
+    /// the all-zero composite seed (`scp_crypto::seed`).
     #[tokio::test]
-    async fn load_rejects_zero_or_out_of_range_p256_scalar() {
-        for type_byte in [KEY_TYPE_P256_SIGNING, KEY_TYPE_P256_HPKE] {
-            for scalar in [[0u8; 32], P256_ORDER, [0xFFu8; 32]] {
-                let dir = tempfile::tempdir().unwrap();
-                let key = [0x42u8; 32];
-                let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
-                let mut blob = vec![type_byte];
-                blob.extend_from_slice(&scalar);
-                storage
-                    .store(&format!("{KEY_PREFIX}7"), &blob)
-                    .await
-                    .unwrap();
-                assert!(matches!(
-                    SqliteKeyCustody::new(storage).await,
-                    Err(PlatformError::StorageError(_))
-                ));
-            }
-        }
+    async fn load_rejects_an_invalid_stored_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [0x42u8; 32];
+        let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
+        let mut blob = vec![KEY_TYPE_COMPOSITE_SIGNING, KeyRole::Operational.to_byte()];
+        blob.extend_from_slice(&[0u8; 32]);
+        assert_eq!(blob.len(), ROW_LEN);
+        storage
+            .store(&format!("{KEY_PREFIX}7"), &blob)
+            .await
+            .unwrap();
+        assert!(matches!(
+            SqliteKeyCustody::new(storage).await,
+            Err(PlatformError::StorageError(_))
+        ));
     }
 }

@@ -1,4 +1,4 @@
-//! The 3-of-5 Shamir split of a next-set scalar over GF(2^8)
+//! The 3-of-5 Shamir split of a next-set seed over GF(2^8)
 //! (`09-security-model.md` §9.7.4.1 item 4, "The Shamir split").
 //!
 //! Each share is `SHAMIR_SHARE_BYTES` bytes: version 0x01, x from 1 to 5,

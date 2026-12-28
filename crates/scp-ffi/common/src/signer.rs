@@ -9,10 +9,11 @@
 
 use std::sync::Arc;
 
+use scp_core::context::actor::composite_signer::CompositeCommandSigner;
 use scp_core::context::actor::signer::CommandSigner;
 use scp_crypto::SigAlg;
 use scp_platform::PlatformError;
-use scp_platform::signer::CustodySigner;
+use scp_platform::signer::{CompositeCustodySigner, CustodySigner};
 use scp_platform::traits::{KeyCustody, KeyHandle};
 
 /// Builds the [`CommandSigner`] for the identity key `handle` in `custody`.
@@ -33,23 +34,28 @@ pub async fn identity_command_signer<C: KeyCustody + 'static>(
     Ok(CommandSigner::from_custody(signer))
 }
 
-/// Builds the P-256 [`CommandSigner`] for the identity key `handle` in
-/// `custody` (SCP-407 criterion 6).
+/// Builds the [`CompositeCommandSigner`] for the composite key `handle` in
+/// `custody`.
 ///
-/// The key is the `#active` signing key of `09-security-model.md` §9.5. The
-/// signer's `sign_bounded_p256` signs a §9.5.1 preimage digest under it.
+/// The key is a [`KeyType::CompositeSigning`](scp_platform::traits::KeyType::CompositeSigning)
+/// key, which signs the whole §9.5.1 preimage under the context string of
+/// its role (`09-security-model.md` §9.5).
+///
+/// It sits beside [`identity_command_signer`] with no production caller:
+/// the identity's production `#active` key stays Ed25519 until SCP-406
+/// swaps the call sites.
 ///
 /// # Errors
 ///
 /// The custody's [`PlatformError`] when it cannot read the key's public key
-/// (`KeyNotFound` for a destroyed key), or `WrongKeyType` when the key is not
-/// a P-256 signing key.
-pub async fn identity_command_signer_p256<C: KeyCustody + 'static>(
+/// (`KeyNotFound` for a destroyed key), or `CustodyError` when the key is not
+/// a composite signing key.
+pub async fn identity_command_signer_composite<C: KeyCustody + 'static>(
     custody: Arc<C>,
     handle: KeyHandle,
-) -> Result<CommandSigner, PlatformError> {
-    let signer = CustodySigner::new(custody, handle, SigAlg::EcdsaP256Sha256).await?;
-    Ok(CommandSigner::from_custody(signer))
+) -> Result<CompositeCommandSigner, PlatformError> {
+    let signer = CompositeCustodySigner::new(custody, handle).await?;
+    Ok(CompositeCommandSigner::from_custody(signer))
 }
 
 #[cfg(test)]
@@ -81,37 +87,61 @@ mod tests {
         }
     }
 
-    /// The P-256 signer signs a preimage digest under the custody key, and
-    /// the signature verifies under the public key custody reports.
+    /// The composite signer signs the whole message with the custody's
+    /// composite key under the context it is given, and the 4,732-byte field
+    /// verifies under the public key custody reports, under that context and
+    /// no other.
     #[tokio::test]
-    async fn identity_command_signer_p256_signs_with_the_custody_key() -> TestResult {
-        use scp_protocol::crypto::family_digests::{ScpIdResponseFields, scpid_response_digest};
+    async fn identity_command_signer_composite_signs_with_the_composite_key() -> TestResult {
+        use scp_crypto::SignatureContext;
+        use scp_crypto::composite::verify;
         let custody = Arc::new(InMemoryKeyCustody::new());
-        let handle = custody.generate_keypair(KeyType::P256Signing).await?;
-        let public_key = custody.public_key(&handle).await?;
-        let signer = identity_command_signer_p256(Arc::clone(&custody), handle).await?;
-        let digest = scpid_response_digest(&ScpIdResponseFields {
-            did: "scp:signer",
-            signing_key_id: scp_did::SigningKeyId::Active,
-            nonce: &[0x5A; 32],
-            audience: "https://rp.example",
-            signed_at: 1,
-        })?;
-        let signature = signer.sign_bounded_p256(&digest).await?;
-        let key = scp_crypto::p256::P256PublicKey::from_sec1(public_key.as_bytes())?;
-        scp_crypto::p256::verify_prehash_strict(&key, digest.as_bytes(), &signature)?;
+        let handle = custody.generate_keypair(KeyType::CompositeSigning).await?;
+        let reported = custody.public_key(&handle).await?;
+        let signer = identity_command_signer_composite(Arc::clone(&custody), handle).await?;
+        assert_eq!(
+            signer.public_key().as_bytes().as_slice(),
+            reported.as_bytes()
+        );
+        let message = b"SCP-CHALLENGE-RESP-V1:whole preimage";
+        let signature = signer
+            .sign_bounded_message(message, SignatureContext::Active)
+            .await?;
+        assert_eq!(
+            signature.as_bytes().len(),
+            scp_crypto::signature_field::SCP_SIGNATURE_BYTES
+        );
+        verify(
+            signer.public_key(),
+            message,
+            SignatureContext::Active,
+            signature.signature(),
+        )?;
+        assert!(
+            verify(
+                signer.public_key(),
+                message,
+                SignatureContext::Host,
+                signature.signature()
+            )
+            .is_err()
+        );
         Ok(())
     }
 
-    /// An Ed25519 key is refused as a P-256 identity signer.
+    /// A key that is not a composite signing key is refused as a composite
+    /// signer before any sign.
     #[tokio::test]
-    async fn identity_command_signer_p256_refuses_an_ed25519_key() -> TestResult {
+    async fn identity_command_signer_composite_refuses_a_non_composite_key() -> TestResult {
         let custody = Arc::new(InMemoryKeyCustody::new());
-        let handle = custody.generate_keypair(KeyType::Ed25519).await?;
-        assert!(matches!(
-            identity_command_signer_p256(custody, handle).await,
-            Err(PlatformError::WrongKeyType { .. })
-        ));
+        for key_type in [KeyType::Ed25519, KeyType::HpkeMlKem1024P384] {
+            let handle = custody.generate_keypair(key_type).await?;
+            let result = identity_command_signer_composite(Arc::clone(&custody), handle).await;
+            assert!(
+                matches!(result, Err(PlatformError::CustodyError(_))),
+                "{key_type:?}: {result:?}"
+            );
+        }
         Ok(())
     }
 

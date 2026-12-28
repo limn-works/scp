@@ -5,15 +5,19 @@
 //! A receipt that names a context is content: it verifies under the content
 //! arm, against the epoch under which it reached the payee. A receipt with
 //! no `context_id` reached the payee through no context, so it verifies
-//! under the payer's current `#active` key (the attestation arm).
+//! under the payer's current `#active` key (the attestation arm). Either way
+//! the signature is the payer's composite signature over the whole receipt
+//! preimage under `SCP-ACTIVE-SIGNATURE-V1` (`09-security-model.md` §9.5),
+//! carried in its 4,732-byte field.
 
 use std::str::FromStr;
 use std::time::SystemTime;
 
+use scp_crypto::signature_field::ScpSignature;
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use scp_protocol::crypto::anchored_key::AnchoredKeyError;
-use scp_protocol::crypto::canonical::PreimageDigest;
+use scp_protocol::crypto::canonical::SignedPreimage;
 use scp_protocol::crypto::class_arm::{
     ClassArmError, ContentVerdict, WatchedKey, verify_attestation_arm, verify_content_arm,
 };
@@ -35,7 +39,8 @@ pub const fn action_type_tag(action: &PaidActionType) -> u8 {
     }
 }
 
-/// The receipt's `"SCP-RECEIPT-V1:"` digest (§19.15.5).
+/// The receipt's `"SCP-RECEIPT-V1:"` preimage (§19.15.5), which the payer's
+/// composite key signs whole (`09-security-model.md` §9.5).
 ///
 /// Its fields: `receipt_id`, `payer`, `payee`, `amount`, `currency`,
 /// `action_type_tag`, `context_id` (the length-prefixed sentinel when
@@ -45,7 +50,7 @@ pub const fn action_type_tag(action: &PaidActionType) -> u8 {
 ///
 /// [`ClassArmError::PreimageUnencodable`] when a field exceeds its length
 /// prefix.
-pub fn payment_receipt_digest(receipt: &PaymentReceipt) -> Result<PreimageDigest, ClassArmError> {
+pub fn payment_receipt_digest(receipt: &PaymentReceipt) -> Result<SignedPreimage, ClassArmError> {
     family_digests::payment_receipt_digest(&PaymentReceiptFields {
         receipt_id: &receipt.receipt_id,
         payer: receipt.payer.as_ref(),
@@ -73,7 +78,8 @@ pub fn payment_receipt_digest(receipt: &PaymentReceipt) -> Result<PreimageDigest
 ///
 /// [`ClassArmError::Key`] (`IdentityMismatch`) when `payer` is not the
 /// receipt's payer; [`ClassArmError::SignatureInvalid`] when the signature
-/// is not 64 bytes, or, for a receipt with no context, does not verify;
+/// is not a 4,732-byte signature field, or, for a receipt with no context,
+/// does not verify;
 /// the [`verify_content_arm`] and [`verify_attestation_arm`] errors.
 pub fn verify_payment_receipt(
     receipt: &PaymentReceipt,
@@ -84,14 +90,11 @@ pub fn verify_payment_receipt(
 ) -> Result<ContentVerdict, ClassArmError> {
     let named = Identifier::from_str(receipt.payer.as_ref())
         .map_err(|_| ClassArmError::Key(AnchoredKeyError::IdentityMismatch))?;
-    let digest = payment_receipt_digest(receipt)?;
-    let signature: &[u8; 64] = receipt
-        .signature
-        .as_slice()
-        .try_into()
-        .map_err(|_| ClassArmError::SignatureInvalid)?;
+    let preimage = payment_receipt_digest(receipt)?;
+    let signature =
+        ScpSignature::decode(&receipt.signature).map_err(|_| ClassArmError::SignatureInvalid)?;
     if receipt.context_id.is_none() {
-        verify_attestation_arm(&named, payer, now, &digest, signature)?;
+        verify_attestation_arm(&named, payer, now, &preimage, &signature)?;
         return Ok(ContentVerdict::Valid);
     }
     verify_content_arm(
@@ -100,8 +103,8 @@ pub fn verify_payment_receipt(
         now,
         watched,
         reached_epoch,
-        &digest,
-        signature,
+        &preimage,
+        &signature,
     )
 }
 

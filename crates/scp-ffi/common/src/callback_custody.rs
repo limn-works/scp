@@ -9,8 +9,8 @@
 //! - The host's `get_public_key` answers with a typed [`HostPublicKey`]: the
 //!   key's [`KeyType`], its public key, and the [`KeyRole`] the host minted it
 //!   in. [`registered_key`] requires the exact length for the stated type
-//!   (Ed25519 32, P-256 signing and P-256 key event 33, HPKE P-256 65,
-//!   MLKEM1024-P384 1,665) and a valid key. The bridge never infers a type from a length.
+//!   (Ed25519 32, composite signing 2,689, MLKEM1024-P384 1,665) and a valid
+//!   key. The bridge never infers a type from a length.
 //! - A [`CustodyRecordStore`] fixes the type and role each key was minted
 //!   with (ADR-021, spec §17.3 `custody/record/{namespace}/{key_id}`). Every
 //!   mint writes its record before it returns. An unrecorded handle is
@@ -22,15 +22,19 @@
 //! - [`CallbackKeyRegistry`] caches the public key of each recorded handle
 //!   this adapter minted or resolved. A destroy drops the cache entry and the
 //!   record when the host confirms the key is gone or reports it absent.
-//! - Every host signature is verified: an Ed25519 signature strictly over the
-//!   data under the cached verifying key, a P-256 signature through
-//!   [`p256_host_signature`].
-//! - A key-event key ([`KeyType::P256KeyEvent`]) signs only a key-event
-//!   change digest or a custody probe digest ([`sign_change`],
-//!   [`sign_probe`]). Its record refuses [`sign`] before any host call
-//!   (spec 09 §9.7.4.2 R10).
-//! - Pseudonym derivation requires an Ed25519 [`KeyRole::Identity`] source
-//!   ([`scp_platform::require_derive_source`]). A pseudonym has no private key
+//! - Only a [`KeyType::CompositeSigning`] key signs. The host's `sign`
+//!   receives the full preimage and the §9.5 context string, and returns the
+//!   4,732-byte signature field, which must verify under the cached
+//!   composite public key over that preimage and context
+//!   ([`composite_host_signature`]). A host whose platform has no composite
+//!   signer stores the 32-byte seed encrypted (`17-persistence-and-storage.md`
+//!   §17.8) and answers through [`composite_public_key_for_host`] and
+//!   [`composite_sign_for_host`], which each bridge exports.
+//! - A host-callback custody holds no key-event key yet: the mint,
+//!   [`sign_change`] and [`sign_probe`] are refused with no host call, and a
+//!   key-event record refuses every other operation (spec 09 §9.7.4.2 R10).
+//! - Pseudonym derivation requires a composite [`KeyRole::Identity`] source
+//!   ([`scp_platform::require_derive_source`], §9.10.4.A). A pseudonym has no private key
 //!   (§9.10.4): the host returns only the 33-byte compressed point, which
 //!   becomes a [`Pseudonym`], and the cache records nothing for it.
 //!
@@ -40,22 +44,20 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::{SIGNATURE_LENGTH as SIGNATURE_LEN, VerifyingKey};
 use rand_core::RngCore;
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::CompositePublicKey;
 use scp_crypto::mlkem1024p384::KemSharedSecret;
 use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
-use scp_crypto::p256::{
-    COMPRESSED_POINT_LEN, P256PublicKey, SIGNATURE_LEN, UNCOMPRESSED_POINT_LEN, der_to_raw,
-    normalize_low_s, verify_prehash_strict,
-};
+use scp_crypto::signature_field::ScpSignature;
 use scp_platform::error::PlatformError;
-use scp_platform::traits::{
-    KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey, SharedSecret, Signature, Storage,
-};
+use scp_platform::traits::{KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey, Signature, Storage};
 use scp_platform::{
     CustodyProbe, CustodyRecord, CustodyRecordStore, IndexedSignature, KeyEventSignError,
     ProbeSignature, SigningChange, refuse_key_event_mint,
 };
+use zeroize::Zeroizing;
 
 use crate::custody_namespace::{CustodyNamespace, CustodyNamespaces, NamespaceLive};
 
@@ -69,10 +71,9 @@ use crate::custody_namespace::{CustodyNamespace, CustodyNamespaces, NamespaceLiv
 pub struct HostPublicKey {
     /// The key's type.
     pub key_type: KeyType,
-    /// The public key: 32 bytes (Ed25519), the 33-byte compressed SEC1 point
-    /// ([`KeyType::P256Signing`], [`KeyType::P256KeyEvent`]), or the 65-byte
-    /// uncompressed SEC1 point ([`KeyType::HpkeP256`]), or the 1,665-byte
-    /// encoding ([`KeyType::HpkeMlKem1024P384`]).
+    /// The public key: 32 bytes (Ed25519), the 2,689-byte composite key
+    /// ([`KeyType::CompositeSigning`]), or the 1,665-byte encoding
+    /// ([`KeyType::HpkeMlKem1024P384`]).
     pub public_key: Vec<u8>,
     /// The role the key was minted in.
     pub role: KeyRole,
@@ -115,12 +116,8 @@ impl HostPublicKey {
 pub enum RegisteredKey {
     /// An Ed25519 key and its verifying key.
     Ed25519(VerifyingKey),
-    /// A P-256 signing key and its public key.
-    P256Signing(P256PublicKey),
-    /// A P-256 HPKE key and its public key.
-    HpkeP256(P256PublicKey),
-    /// A P-256 key-event key and its public key.
-    P256KeyEvent(P256PublicKey),
+    /// A composite signing key and its public key.
+    CompositeSigning(CompositePublicKey),
     /// An MLKEM1024-P384 HPKE key and its public key.
     HpkeMlKem1024P384(MlKem1024P384PublicKey),
 }
@@ -131,9 +128,7 @@ impl RegisteredKey {
     pub const fn key_type(&self) -> KeyType {
         match self {
             Self::Ed25519(_) => KeyType::Ed25519,
-            Self::P256Signing(_) => KeyType::P256Signing,
-            Self::HpkeP256(_) => KeyType::HpkeP256,
-            Self::P256KeyEvent(_) => KeyType::P256KeyEvent,
+            Self::CompositeSigning(_) => KeyType::CompositeSigning,
             Self::HpkeMlKem1024P384(_) => KeyType::HpkeMlKem1024P384,
         }
     }
@@ -145,8 +140,7 @@ impl RegisteredKey {
     pub fn public_bytes(&self) -> Vec<u8> {
         match self {
             Self::Ed25519(vk) => vk.to_bytes().to_vec(),
-            Self::P256Signing(pk) | Self::P256KeyEvent(pk) => pk.to_compressed().to_vec(),
-            Self::HpkeP256(pk) => pk.to_uncompressed().to_vec(),
+            Self::CompositeSigning(pk) => pk.as_bytes().to_vec(),
             Self::HpkeMlKem1024P384(pk) => pk.as_bytes().to_vec(),
         }
     }
@@ -592,14 +586,16 @@ async fn required_record<R: RecordSource>(
 /// Validates a host's `get_public_key` answer.
 ///
 /// The public key must have exactly the stated type's length (Ed25519 32,
-/// P-256 signing and key event 33, HPKE P-256 65, MLKEM1024-P384 1,665) and
-/// be a valid key: a non-weak Ed25519 point, a P-256 point on the curve that
-/// is not the identity, or an MLKEM1024-P384 key that passes
-/// `MlKem1024P384PublicKey::from_bytes` (`09-security-model.md` §9.5).
+/// composite signing 2,689, MLKEM1024-P384 1,665) and be a
+/// valid key: a non-weak Ed25519 point, a composite key that passes
+/// `CompositePublicKey::from_bytes`, or an MLKEM1024-P384 key that passes
+/// `MlKem1024P384PublicKey::from_bytes` (`09-security-model.md` §9.5). A
+/// key-event key is refused: this custody holds none.
 ///
 /// # Errors
 ///
-/// [`PlatformError::CustodyError`] for a wrong length or an invalid key.
+/// [`PlatformError::CustodyError`] for a wrong length or an invalid key;
+/// [`PlatformError::Unsupported`] for [`KeyType::CompositeKeyEvent`].
 pub fn registered_key(
     method: &str,
     answer: &HostPublicKey,
@@ -607,15 +603,25 @@ pub fn registered_key(
     let key_type = answer.key_type;
     let bytes = answer.public_key.as_slice();
     match key_type {
-        KeyType::P256Signing => Ok(RegisteredKey::P256Signing(p256_public_key(
-            method, key_type, bytes,
-        )?)),
-        KeyType::HpkeP256 => Ok(RegisteredKey::HpkeP256(p256_public_key(
-            method, key_type, bytes,
-        )?)),
-        KeyType::P256KeyEvent => Ok(RegisteredKey::P256KeyEvent(p256_public_key(
-            method, key_type, bytes,
-        )?)),
+        KeyType::CompositeSigning => {
+            if bytes.len() != scp_crypto::composite::PUBLIC_KEY_LEN {
+                return Err(PlatformError::CustodyError(format!(
+                    "KeyCustodyProvider.{method} returned {} bytes for a {} key, expected {}",
+                    bytes.len(),
+                    key_type.as_str(),
+                    scp_crypto::composite::PUBLIC_KEY_LEN
+                )));
+            }
+            CompositePublicKey::from_bytes(bytes)
+                .map(RegisteredKey::CompositeSigning)
+                .map_err(|e| {
+                    PlatformError::CustodyError(format!(
+                        "KeyCustodyProvider.{method} returned an invalid composite public key: {e}"
+                    ))
+                })
+        }
+        // Stub — see PQ-012: a host-callback custody stores no key-event seed yet.
+        KeyType::CompositeKeyEvent => Err(PlatformError::Unsupported(KEY_EVENT_REFUSAL)),
         KeyType::HpkeMlKem1024P384 => MlKem1024P384PublicKey::from_bytes(bytes)
             .map(RegisteredKey::HpkeMlKem1024P384)
             .map_err(|e| {
@@ -641,98 +647,88 @@ pub fn registered_key(
     }
 }
 
-/// Validates a host-reported P-256 public key.
-///
-/// It must be exactly 33 bytes (compressed) for [`KeyType::P256Signing`] and
-/// [`KeyType::P256KeyEvent`], exactly 65 bytes (uncompressed) for
-/// [`KeyType::HpkeP256`], and a point on the curve that is not the identity.
+/// The refusal a host-callback custody returns for every key-event operation.
+// Stub — see PQ-012: a host-callback custody stores no key-event seed until
+// seed envelopes land.
+pub const KEY_EVENT_REFUSAL: &str =
+    "callback custody holds no key-event key until key-event seed envelopes are stored";
+
+/// The §9.5 context whose registered string is `name`.
 ///
 /// # Errors
 ///
-/// [`PlatformError::CustodyError`] on a wrong length, a bad point, or a
-/// non-P-256 `key_type`.
-pub fn p256_public_key(
-    method: &str,
-    key_type: KeyType,
-    bytes: &[u8],
-) -> Result<P256PublicKey, PlatformError> {
-    let expected_len = match key_type {
-        KeyType::P256Signing | KeyType::P256KeyEvent => COMPRESSED_POINT_LEN,
-        KeyType::HpkeP256 => UNCOMPRESSED_POINT_LEN,
-        KeyType::Ed25519 | KeyType::HpkeMlKem1024P384 => {
-            return Err(PlatformError::CustodyError(format!(
-                "{key_type:?} is not a P-256 key type"
-            )));
-        }
-    };
-    if bytes.len() != expected_len {
+/// [`PlatformError::CustodyError`] for a string §9.5 does not register.
+pub fn signature_context(name: &str) -> Result<SignatureContext, PlatformError> {
+    SignatureContext::ALL
+        .into_iter()
+        .find(|context| context.as_bytes() == name.as_bytes())
+        .ok_or_else(|| {
+            PlatformError::CustodyError(format!(
+                "{name:?} is not a signature context string 09-security-model.md §9.5 registers"
+            ))
+        })
+}
+
+/// The §9.5 context string a host's `sign_composite` receives for `context`.
+#[must_use]
+pub fn signature_context_name(context: SignatureContext) -> String {
+    // Every registered context string is ASCII.
+    String::from_utf8_lossy(context.as_bytes()).into_owned()
+}
+
+/// The composite seed a host passed, after the length and all-zero checks
+/// of `scp_crypto::seed`.
+fn host_seed(seed: &[u8]) -> Result<scp_crypto::seed::CompositeSeed, PlatformError> {
+    let mut owned = Zeroizing::new([0u8; 32]);
+    if seed.len() != owned.len() {
         return Err(PlatformError::CustodyError(format!(
-            "KeyCustodyProvider.{method} returned {} bytes for a {} key, expected {expected_len}",
-            bytes.len(),
-            key_type.as_str()
+            "a composite seed is 32 bytes, got {}",
+            seed.len()
         )));
     }
-    P256PublicKey::from_sec1(bytes).map_err(|e| {
-        PlatformError::CustodyError(format!(
-            "KeyCustodyProvider.{method} returned an invalid P-256 public key: {e}"
-        ))
-    })
+    owned.copy_from_slice(seed);
+    scp_platform::composite_seed(&owned)
 }
 
-/// Requires the 32-byte digest a P-256 signing key signs.
+/// The 2,689-byte public key of the composite signing key whose 32-byte seed
+/// is `seed`.
+///
+/// `09-security-model.md` §9.5 "Keys from seeds" derives it; a host that
+/// stores the seed answers `get_public_key` with it (§17.8).
 ///
 /// # Errors
 ///
-/// [`PlatformError::CustodyError`] when `data` is not 32 bytes.
-pub fn p256_digest(data: &[u8]) -> Result<[u8; 32], PlatformError> {
-    data.try_into().map_err(|_| {
-        PlatformError::CustodyError(format!(
-            "a P-256 signing key signs a 32-byte digest, got {} bytes",
-            data.len()
-        ))
-    })
+/// [`PlatformError::CustodyError`] when `seed` is not 32 bytes or is all
+/// zero.
+pub fn composite_public_key_for_host(seed: &[u8]) -> Result<Vec<u8>, PlatformError> {
+    Ok(scp_platform::composite_public_key(&host_seed(seed)?)?
+        .as_bytes()
+        .to_vec())
 }
 
-/// Turns a host signature into the raw 64-byte low-`s` `r ‖ s` that verifies
-/// strictly under `public_key` over `digest`.
+/// The 4,732-byte signature field of the composite key whose seed is `seed`
+/// over `message` under the §9.5 context string `context`.
 ///
-/// A host (Secure Enclave, Android Keystore, `WebCrypto`) may return raw
-/// `r ‖ s` or DER, with either `s`. Each reading of the bytes — raw when it is
-/// 64 bytes, DER when it parses as strict DER — is normalised to low-`s` and
-/// verified; the first that verifies is returned.
+/// A host with no composite signer answers `sign_composite` with it. The
+/// expanded key lives only for this call.
 ///
 /// # Errors
 ///
-/// [`PlatformError::CustodyError`] when no reading verifies.
-pub fn p256_host_signature(
-    public_key: &P256PublicKey,
-    digest: &[u8; 32],
-    host_signature: &[u8],
-) -> Result<Signature, PlatformError> {
-    p256_host_raw(public_key, digest, host_signature).map(|raw| Signature::new(raw.to_vec()))
-}
-
-/// [`p256_host_signature`] as the fixed-size raw signature.
-fn p256_host_raw(
-    public_key: &P256PublicKey,
-    digest: &[u8; 32],
-    host_signature: &[u8],
-) -> Result<[u8; SIGNATURE_LEN], PlatformError> {
-    let raw: Option<[u8; SIGNATURE_LEN]> = host_signature.try_into().ok();
-    let der = der_to_raw(host_signature).ok();
-    for candidate in raw.iter().chain(der.iter()) {
-        let Ok(low_s) = normalize_low_s(candidate) else {
-            continue;
-        };
-        if verify_prehash_strict(public_key, digest, &low_s).is_ok() {
-            return Ok(low_s);
-        }
-    }
-    Err(PlatformError::CustodyError(format!(
-        "KeyCustodyProvider.sign returned {} bytes that are not a valid P-256 signature \
-         (raw r||s or DER) over the digest under the key's public key",
-        host_signature.len()
-    )))
+/// [`PlatformError::CustodyError`] for a malformed seed, a context string
+/// §9.5 does not register, or the recovery context, which belongs to
+/// SLH-DSA.
+pub fn composite_sign_for_host(
+    seed: &[u8],
+    message: &[u8],
+    context: &str,
+) -> Result<Vec<u8>, PlatformError> {
+    let context = signature_context(context)?;
+    let seed = host_seed(seed)?;
+    Ok(
+        scp_platform::sign_with_composite_seed(&seed, message, context)?
+            .as_bytes()
+            .to_vec(),
+    )
 }
 
 /// Accepts a host Ed25519 signature only when it is 64 bytes and verifies
@@ -764,20 +760,178 @@ pub fn ed25519_host_signature(
     Ok(Signature::new(host_signature))
 }
 
-/// Validates an [`KeyType::HpkeP256`] peer and returns the bytes the host
-/// receives.
-///
-/// The check is [`scp_platform::traits::hpke_p256_peer`]: exactly the 65-byte
-/// uncompressed point (RFC 9180 §7.1.1).
+/// Accepts a host's composite signature only when it is a 4,732-byte
+/// signature field that verifies over `message` under `context` and
+/// `public_key` (§9.5).
 ///
 /// # Errors
 ///
-/// [`PlatformError::CustodyError`] when `peer_public` is not a valid 65-byte
-/// uncompressed P-256 point.
-pub fn p256_peer_for_host(
-    peer_public: &[u8],
-) -> Result<[u8; UNCOMPRESSED_POINT_LEN], PlatformError> {
-    scp_platform::traits::hpke_p256_peer(peer_public).map(|pk| pk.to_uncompressed())
+/// [`PlatformError::CustodyError`] otherwise.
+pub fn composite_host_signature(
+    public_key: &CompositePublicKey,
+    message: &[u8],
+    context: SignatureContext,
+    host_signature: &[u8],
+) -> Result<ScpSignature, PlatformError> {
+    let field = ScpSignature::decode(host_signature).map_err(|e| {
+        PlatformError::CustodyError(format!(
+            "KeyCustodyProvider.sign_composite returned {} bytes that are not a composite \
+             signature field: {e}",
+            host_signature.len()
+        ))
+    })?;
+    scp_crypto::composite::verify(public_key, message, context, field.signature()).map_err(
+        |_| {
+            PlatformError::CustodyError(
+                "KeyCustodyProvider.sign_composite returned a composite signature that does \
+                 not verify over the message and context under the key's public key"
+                    .into(),
+            )
+        },
+    )?;
+    Ok(field)
+}
+
+/// The kind of key-event seed a [`TestingKeyEventSeed`] holds.
+#[cfg(feature = "testing")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestingKeyEventKind {
+    /// A composite ML-DSA-87 + ECDSA P-384 key of the current signing set
+    /// (`"composite"`), signing under every context but recovery.
+    Composite,
+    /// An SLH-DSA-SHA2-192s key of the next set (`"recovery"`), signing
+    /// under the recovery context only (§9.5).
+    Recovery,
+}
+
+#[cfg(feature = "testing")]
+impl TestingKeyEventKind {
+    /// The kind a bridge argument names: `"composite"` or `"recovery"`.
+    ///
+    /// # Errors
+    ///
+    /// [`PlatformError::CustodyError`] for any other name.
+    pub fn parse(name: &str) -> Result<Self, PlatformError> {
+        match name {
+            "composite" => Ok(Self::Composite),
+            "recovery" => Ok(Self::Recovery),
+            other => Err(PlatformError::CustodyError(format!(
+                "{other:?} is not a key-event seed kind (\"composite\" or \"recovery\")"
+            ))),
+        }
+    }
+
+    /// The kind's bridge name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Composite => "composite",
+            Self::Recovery => "recovery",
+        }
+    }
+}
+
+/// The seed a key event is signed with.
+#[cfg(feature = "testing")]
+enum TestingSeed {
+    Composite(scp_crypto::seed::CompositeSeed),
+    Recovery(scp_crypto::seed::RecoverySeed),
+}
+
+/// A key-event seed an SDK test harness signs with, held in Rust memory
+/// for the object's lifetime and wiped on drop; no host sees its bytes.
+///
+/// A test facility, compiled only under the bridges' `testing` features: a
+/// production host-callback custody holds no key-event key until seed
+/// envelopes are stored (`17-persistence-and-storage.md` §17.8).
+#[cfg(feature = "testing")]
+pub struct TestingKeyEventSeed {
+    seed: TestingSeed,
+    public_key: Vec<u8>,
+}
+
+#[cfg(feature = "testing")]
+impl fmt::Debug for TestingKeyEventSeed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestingKeyEventSeed")
+            .field("kind", &self.kind())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "testing")]
+impl TestingKeyEventSeed {
+    /// Draws a fresh seed of `kind` from the operating system's random
+    /// source and derives its public key (§9.5 "Keys from seeds").
+    ///
+    /// # Errors
+    ///
+    /// [`PlatformError::CustodyError`] for an unknown kind or a failed
+    /// random source.
+    pub fn generate(kind: &str) -> Result<Self, PlatformError> {
+        let random = |e: scp_crypto::seed::SeedError| {
+            PlatformError::CustodyError(format!("key-event seed: {e}"))
+        };
+        Ok(match TestingKeyEventKind::parse(kind)? {
+            TestingKeyEventKind::Composite => {
+                let seed = scp_crypto::seed::CompositeSeed::generate().map_err(random)?;
+                let public_key = scp_platform::composite_public_key(&seed)?.into_bytes();
+                Self {
+                    seed: TestingSeed::Composite(seed),
+                    public_key,
+                }
+            }
+            TestingKeyEventKind::Recovery => {
+                let seed = scp_crypto::seed::RecoverySeed::generate().map_err(random)?;
+                let public_key = seed.signing_key().public_key().as_bytes().to_vec();
+                Self {
+                    seed: TestingSeed::Recovery(seed),
+                    public_key,
+                }
+            }
+        })
+    }
+
+    /// The seed's kind.
+    #[must_use]
+    pub const fn kind(&self) -> TestingKeyEventKind {
+        match self.seed {
+            TestingSeed::Composite(_) => TestingKeyEventKind::Composite,
+            TestingSeed::Recovery(_) => TestingKeyEventKind::Recovery,
+        }
+    }
+
+    /// The public key: 2,689 bytes for a composite seed, 48 for a recovery
+    /// seed.
+    #[must_use]
+    pub fn public_key(&self) -> &[u8] {
+        &self.public_key
+    }
+
+    /// Signs the whole §9.5.1 `preimage` under the §9.5 context string
+    /// `context`: a composite seed returns the 4,732-byte signature field,
+    /// and a recovery seed the 16,224-byte SLH-DSA signature.
+    ///
+    /// # Errors
+    ///
+    /// [`PlatformError::CustodyError`] for a context string §9.5 does not
+    /// register, the recovery context on a composite seed, any other context
+    /// on a recovery seed, or a failed random source.
+    pub fn sign(&self, preimage: &[u8], context: &str) -> Result<Vec<u8>, PlatformError> {
+        let context = signature_context(context)?;
+        match &self.seed {
+            TestingSeed::Composite(seed) => Ok(scp_platform::sign_with_composite_seed(
+                seed, preimage, context,
+            )?
+            .as_bytes()
+            .to_vec()),
+            TestingSeed::Recovery(seed) => seed
+                .signing_key()
+                .sign(preimage, context)
+                .map(|signature| signature.as_bytes().to_vec())
+                .map_err(|e| PlatformError::CustodyError(format!("recovery signature: {e}"))),
+        }
+    }
 }
 
 /// Refuses a key-event key's record where `expected` is required, before
@@ -786,10 +940,10 @@ const fn refuse_key_event_record(
     record: CustodyRecord,
     expected: KeyType,
 ) -> Result<(), PlatformError> {
-    if matches!(record.key_type, KeyType::P256KeyEvent) {
+    if matches!(record.key_type, KeyType::CompositeKeyEvent) {
         return Err(PlatformError::WrongKeyType {
             expected,
-            actual: KeyType::P256KeyEvent,
+            actual: KeyType::CompositeKeyEvent,
         });
     }
     Ok(())
@@ -812,8 +966,8 @@ const fn refuse_key_event_record(
 ///
 /// # Errors
 ///
-/// [`PlatformError::WrongKeyType`] for [`KeyType::P256KeyEvent`], with no
-/// host call ([`refuse_key_event_mint`]); otherwise as in
+/// [`PlatformError::WrongKeyType`] for [`KeyType::CompositeKeyEvent`], with
+/// no host call ([`refuse_key_event_mint`]); otherwise as in
 /// [`generate_identity`].
 pub async fn generate_operational<R: RecordSource, G, GF, P, PF, D, DF>(
     registry: &CallbackKeyRegistry<R>,
@@ -842,50 +996,20 @@ where
     .await
 }
 
-/// `KeyCustody::generate_key_event_keypair` over a host: mints a
-/// [`KeyType::P256KeyEvent`] key in [`KeyRole::Operational`].
-///
-/// The flow records the key before it returns, so a later adapter over the
-/// same records refuses its raw signing whatever the host then reports
-/// (ADR-021).
+/// `KeyCustody::generate_key_event_keypair` over a host: refused with no
+/// host call, because a host-callback custody holds no key-event seed yet.
 ///
 /// # Errors
 ///
-/// [`PlatformError::Unsupported`] for an
-/// unrecorded registry (one with no record store), with no host
-/// call; otherwise as in [`generate_identity`].
-pub async fn generate_key_event<R: RecordSource, G, GF, P, PF, D, DF>(
-    registry: &CallbackKeyRegistry<R>,
-    host_generate: G,
-    host_get_public_key: P,
-    host_destroy: D,
-) -> Result<KeyHandle, PlatformError>
-where
-    G: FnOnce(KeyType, KeyRole) -> GF,
-    GF: Future<Output = Result<String, PlatformError>>,
-    P: FnOnce(String) -> PF,
-    PF: Future<Output = Result<HostPublicKey, PlatformError>>,
-    D: FnOnce(String) -> DF,
-    DF: Future<Output = Result<(), PlatformError>>,
-{
-    if registry.store().is_none() {
-        return Err(PlatformError::Unsupported(
-            "callback custody without a record store cannot mint a key-event key",
-        ));
-    }
-    generate(
-        registry,
-        KeyType::P256KeyEvent,
-        KeyRole::Operational,
-        host_generate,
-        host_get_public_key,
-        host_destroy,
-    )
-    .await
+/// [`PlatformError::Unsupported`] with [`KEY_EVENT_REFUSAL`], always.
+// Stub — see PQ-012: mint once the host stores key-event seed envelopes.
+pub const fn generate_key_event() -> Result<KeyHandle, PlatformError> {
+    Err(PlatformError::Unsupported(KEY_EVENT_REFUSAL))
 }
 
-/// `KeyCustody::generate_identity_keypair` over a host: mints an Ed25519 key
-/// in [`KeyRole::Identity`], the only pseudonym-derivation source.
+/// `KeyCustody::generate_identity_keypair` over a host: mints a composite
+/// signing key in [`KeyRole::Identity`] (role byte `0x01`), the only
+/// pseudonym-derivation source (§9.10.4.A).
 ///
 /// Asks the host for the key and for its public key, which must state the
 /// requested type and role and pass [`registered_key`], caches it, and
@@ -934,8 +1058,8 @@ where
     .await
 }
 
-/// The one generation flow; [`generate_operational`], [`generate_identity`]
-/// and [`generate_key_event`] fix the type and role.
+/// The one generation flow; [`generate_operational`] and
+/// [`generate_identity`] fix the type and role.
 async fn generate<R: RecordSource, G, GF, P, PF, D, DF>(
     registry: &CallbackKeyRegistry<R>,
     key_type: KeyType,
@@ -1062,16 +1186,19 @@ where
     Ok((registry.bind_resolved(*key, found, record.role)?, true))
 }
 
-/// `KeyCustody::sign` over a host provider.
+/// `KeyCustody::sign` over a host provider: the Ed25519 signature of the
+/// identity's did:dht path (spec 09 §9.5; the composite replaces it at the
+/// identity flip).
 ///
 /// The record is read first: an unrecorded handle is
 /// [`PlatformError::KeyNotFound`] and a key-event key
 /// [`PlatformError::WrongKeyType`], each with no host call of any kind
-/// (spec 09 §9.7.4.2 R10). A P-256 signing key then signs a 32-byte digest
-/// and its host result passes [`p256_host_signature`]. An Ed25519 key signs
-/// `data` and its host result passes [`ed25519_host_signature`]. A
-/// key-agreement key is [`PlatformError::WrongKeyType`] without a host sign
-/// call.
+/// (spec 09 §9.7.4.2 R10). An Ed25519 key's host signs `data` through its
+/// `sign(key_id, message)` callback and its answer passes
+/// [`ed25519_host_signature`]. Any other key type is
+/// [`PlatformError::WrongKeyType`] without a host sign call; a composite key
+/// signs through [`sign_composite`] and the host's
+/// `sign_composite(key_id, message, context)` callback.
 ///
 /// # Errors
 ///
@@ -1092,128 +1219,103 @@ where
     PF: Future<Output = Result<HostPublicKey, PlatformError>>,
 {
     let record = required_record(registry, key).await?;
-    refuse_key_event_record(record, KeyType::P256Signing)?;
-    let key_id = key.id().to_string();
+    refuse_key_event_record(record, KeyType::Ed25519)?;
     match resolve_recorded(registry, key, record, &host_get_public_key)
         .await?
         .0
         .key
     {
-        RegisteredKey::P256Signing(pk) => {
-            let digest = p256_digest(data)?;
-            let host_sig = host_sign(key_id, digest.to_vec()).await?;
-            p256_host_signature(&pk, &digest, &host_sig)
+        RegisteredKey::Ed25519(vk) => ed25519_host_signature(
+            &vk,
+            data,
+            host_sign(key.id().to_string(), data.to_vec()).await?,
+        ),
+        k @ (RegisteredKey::CompositeSigning(_) | RegisteredKey::HpkeMlKem1024P384(_)) => {
+            Err(k.wrong_type(KeyType::Ed25519))
         }
-        RegisteredKey::Ed25519(vk) => {
-            ed25519_host_signature(&vk, data, host_sign(key_id, data.to_vec()).await?)
-        }
-        k @ (RegisteredKey::HpkeP256(_)
-        | RegisteredKey::P256KeyEvent(_)
-        | RegisteredKey::HpkeMlKem1024P384(_)) => Err(k.wrong_type(KeyType::P256Signing)),
     }
 }
 
-/// `KeyEventSigner::sign_change` over a host provider: the key-event key
-/// `key` signs the 32-byte change digest `D` (spec 09 §9.7.4.2 R10).
+/// `KeyCustody::sign_composite` over a host provider.
 ///
-/// The host's `sign` receives exactly `change.digest()`, and its signature
-/// passes [`p256_host_signature`] under the key's public key and becomes the
-/// raw low-`s` [`IndexedSignature::Raw`].
-///
-/// # Errors
-///
-/// [`KeyEventSignError::MemberNotFound`] for an unrecorded handle or a key
-/// the host lacks; [`KeyEventSignError::WrongKeyType`] for a handle whose
-/// record is not a key-event key; [`KeyEventSignError::Substrate`] for a host
-/// error, a store error, an answer that disagrees with the record, or a
-/// signature that does not verify.
-pub async fn sign_change<R: RecordSource, S, SF, P, PF>(
-    registry: &CallbackKeyRegistry<R>,
-    key: &KeyHandle,
-    change: &SigningChange,
-    host_sign: S,
-    host_get_public_key: P,
-) -> Result<IndexedSignature, KeyEventSignError>
-where
-    S: FnOnce(String, Vec<u8>) -> SF,
-    SF: Future<Output = Result<Vec<u8>, PlatformError>>,
-    P: Fn(String) -> PF + Sync,
-    PF: Future<Output = Result<HostPublicKey, PlatformError>>,
-{
-    let signature = key_event_signature(
-        registry,
-        key,
-        change.digest(),
-        host_sign,
-        host_get_public_key,
-    )
-    .await?;
-    Ok(IndexedSignature::Raw { signature })
-}
-
-/// `KeyEventSigner::sign_probe` over a host provider: the key-event key
-/// `key` signs the custody probe's raw digest (§9.7.4.1 item 5, step d).
-///
-/// The host's `sign` receives exactly `probe.raw_digest()`.
+/// The record is read first: an unrecorded handle is
+/// [`PlatformError::KeyNotFound`] and a key-event key
+/// [`PlatformError::WrongKeyType`], each with no host call of any kind
+/// (spec 09 §9.7.4.2 R10). The recovery context, which belongs to SLH-DSA, is
+/// refused before any host call. A composite signing key's host then signs
+/// the full `message` under the context string through its own
+/// `sign_composite` callback, and its answer passes
+/// [`composite_host_signature`]. Any other key type is
+/// [`PlatformError::WrongKeyType`] without a host sign call.
 ///
 /// # Errors
 ///
-/// As in [`sign_change`].
-pub async fn sign_probe<R: RecordSource, S, SF, P, PF>(
+/// Any host or record-store error; [`PlatformError::KeyNotFound`],
+/// [`PlatformError::WrongKeyType`] or [`PlatformError::CustodyError`] as
+/// above and in [`resolve`].
+pub async fn sign_composite<R: RecordSource, S, SF, P, PF>(
     registry: &CallbackKeyRegistry<R>,
     key: &KeyHandle,
-    probe: &CustodyProbe,
+    message: &[u8],
+    context: SignatureContext,
     host_sign: S,
     host_get_public_key: P,
-) -> Result<ProbeSignature, KeyEventSignError>
+) -> Result<ScpSignature, PlatformError>
 where
-    S: FnOnce(String, Vec<u8>) -> SF,
-    SF: Future<Output = Result<Vec<u8>, PlatformError>>,
-    P: Fn(String) -> PF + Sync,
-    PF: Future<Output = Result<HostPublicKey, PlatformError>>,
-{
-    let signature = key_event_signature(
-        registry,
-        key,
-        probe.raw_digest(),
-        host_sign,
-        host_get_public_key,
-    )
-    .await?;
-    Ok(ProbeSignature::raw(signature))
-}
-
-/// The raw low-`s` signature of the key-event key `key` over `digest`.
-async fn key_event_signature<R: RecordSource, S, SF, P, PF>(
-    registry: &CallbackKeyRegistry<R>,
-    key: &KeyHandle,
-    digest: [u8; 32],
-    host_sign: S,
-    host_get_public_key: P,
-) -> Result<[u8; SIGNATURE_LEN], PlatformError>
-where
-    S: FnOnce(String, Vec<u8>) -> SF,
+    S: FnOnce(String, Vec<u8>, String) -> SF,
     SF: Future<Output = Result<Vec<u8>, PlatformError>>,
     P: Fn(String) -> PF + Sync,
     PF: Future<Output = Result<HostPublicKey, PlatformError>>,
 {
     let record = required_record(registry, key).await?;
-    if record.key_type != KeyType::P256KeyEvent {
-        return Err(PlatformError::WrongKeyType {
-            expected: KeyType::P256KeyEvent,
-            actual: record.key_type,
-        });
+    refuse_key_event_record(record, KeyType::CompositeSigning)?;
+    if context == SignatureContext::Recovery {
+        return Err(PlatformError::CustodyError(
+            "a composite key does not sign under the recovery context, which belongs to \
+             SLH-DSA (09-security-model.md §9.5)"
+                .into(),
+        ));
     }
-    let public_key = match resolve_recorded(registry, key, record, &host_get_public_key)
+    match resolve_recorded(registry, key, record, &host_get_public_key)
         .await?
         .0
         .key
     {
-        RegisteredKey::P256KeyEvent(pk) => pk,
-        other => return Err(other.wrong_type(KeyType::P256KeyEvent)),
-    };
-    let host_sig = host_sign(key.id().to_string(), digest.to_vec()).await?;
-    p256_host_raw(&public_key, &digest, &host_sig)
+        RegisteredKey::CompositeSigning(pk) => {
+            let host_sig = host_sign(
+                key.id().to_string(),
+                message.to_vec(),
+                signature_context_name(context),
+            )
+            .await?;
+            composite_host_signature(&pk, message, context, &host_sig)
+        }
+        k @ (RegisteredKey::Ed25519(_) | RegisteredKey::HpkeMlKem1024P384(_)) => {
+            Err(k.wrong_type(KeyType::CompositeSigning))
+        }
+    }
+}
+
+/// `KeyEventSigner::sign_change` over a host provider: refused with no host
+/// call, because a host-callback custody holds no key-event seed yet.
+///
+/// # Errors
+///
+/// [`KeyEventSignError::Unsupported`] with [`KEY_EVENT_REFUSAL`], always.
+// Stub — see PQ-012: sign from the stored key-event seed envelope.
+pub const fn sign_change(_change: &SigningChange) -> Result<IndexedSignature, KeyEventSignError> {
+    Err(KeyEventSignError::Unsupported(KEY_EVENT_REFUSAL))
+}
+
+/// `KeyEventSigner::sign_probe` over a host provider: refused with no host
+/// call, as [`sign_change`] is.
+///
+/// # Errors
+///
+/// [`KeyEventSignError::Unsupported`] with [`KEY_EVENT_REFUSAL`], always.
+// Stub — see PQ-012: sign from the stored key-event seed envelope.
+pub const fn sign_probe(_probe: &CustodyProbe) -> Result<ProbeSignature, KeyEventSignError> {
+    Err(KeyEventSignError::Unsupported(KEY_EVENT_REFUSAL))
 }
 
 /// `KeyCustody::public_key` over a host provider.
@@ -1257,52 +1359,6 @@ where
     Ok(PublicKey::new(entry.key.public_bytes()))
 }
 
-/// `KeyCustody::dh_agree` over a host provider.
-///
-/// A key-event key's record is [`PlatformError::WrongKeyType`] with no host
-/// call. An HPKE P-256 key requires a valid 65-byte uncompressed peer point,
-/// checked before the host call. A signing key is
-/// [`PlatformError::WrongKeyType`] without a host agreement call. The host
-/// must return exactly 32 bytes, which are zeroized once copied.
-///
-/// # Errors
-///
-/// Any host error; [`PlatformError::WrongKeyType`] or
-/// [`PlatformError::CustodyError`] as above and in [`resolve`].
-pub async fn dh_agree<R: RecordSource, H, HF, P, PF>(
-    registry: &CallbackKeyRegistry<R>,
-    key: &KeyHandle,
-    peer_public: &[u8],
-    host_dh_agree: H,
-    host_get_public_key: P,
-) -> Result<SharedSecret, PlatformError>
-where
-    H: FnOnce(String, Vec<u8>) -> HF,
-    HF: Future<Output = Result<Vec<u8>, PlatformError>>,
-    P: Fn(String) -> PF + Sync,
-    PF: Future<Output = Result<HostPublicKey, PlatformError>>,
-{
-    let record = required_record(registry, key).await?;
-    refuse_key_event_record(record, KeyType::HpkeP256)?;
-    let peer = match resolve_recorded(registry, key, record, &host_get_public_key)
-        .await?
-        .0
-        .key
-    {
-        RegisteredKey::HpkeP256(_) => p256_peer_for_host(peer_public)?.to_vec(),
-        k @ (RegisteredKey::Ed25519(_)
-        | RegisteredKey::P256Signing(_)
-        | RegisteredKey::P256KeyEvent(_)
-        | RegisteredKey::HpkeMlKem1024P384(_)) => {
-            return Err(k.wrong_type(KeyType::HpkeP256));
-        }
-    };
-    let shared = zeroize::Zeroizing::new(host_dh_agree(key.id().to_string(), peer).await?);
-    Ok(SharedSecret::new(crate::custody_parse::expect_32(
-        "dh_agree", &shared,
-    )?))
-}
-
 /// `KeyCustody::decapsulate` over a host provider (ADR-073 decision 7).
 ///
 /// `enc` must pass [`scp_platform::mlkem1024p384_enc`] (1,665 bytes, a valid
@@ -1339,10 +1395,7 @@ where
         .key
     {
         RegisteredKey::HpkeMlKem1024P384(_) => {}
-        k @ (RegisteredKey::Ed25519(_)
-        | RegisteredKey::P256Signing(_)
-        | RegisteredKey::HpkeP256(_)
-        | RegisteredKey::P256KeyEvent(_)) => {
+        k @ (RegisteredKey::Ed25519(_) | RegisteredKey::CompositeSigning(_)) => {
             return Err(k.wrong_type(KeyType::HpkeMlKem1024P384));
         }
     }
@@ -1485,9 +1538,7 @@ where
     let mints = [
         (KeyType::Ed25519, KeyRole::Identity),
         (KeyType::Ed25519, KeyRole::Operational),
-        (KeyType::P256Signing, KeyRole::Operational),
-        (KeyType::HpkeP256, KeyRole::Operational),
-        (KeyType::P256KeyEvent, KeyRole::Operational),
+        (KeyType::CompositeSigning, KeyRole::Operational),
         (KeyType::HpkeMlKem1024P384, KeyRole::Operational),
     ];
     let mut seen = std::collections::HashSet::new();
@@ -1560,12 +1611,13 @@ pub fn close_for_reopen<T>(slot: &mut Option<Arc<T>>) -> Result<(), ReopenRefusa
     }
 }
 
-/// A software host for bridge tests: Ed25519, P-256 signing, HPKE P-256,
-/// P-256 key-event and MLKEM1024-P384 keys, answering the host callbacks the way a conforming platform keystore
-/// does.
+/// A software host for bridge tests: Ed25519, composite signing and
+/// MLKEM1024-P384 keys, answering the host callbacks the way a
+/// conforming platform keystore does.
 ///
-/// It signs P-256 digests with a high `s` in DER, so a test proves the
-/// adapter normalises what a real host may return; reports an unknown key id
+/// It stores each composite and MLKEM1024-P384 key as its seed and answers
+/// through the Rust helpers a host with no signer or KEM of its own calls
+/// ([`super::composite_sign_for_host`]); reports an unknown key id
 /// as [`PlatformError::KeyNotFound`], which each bridge's test provider turns
 /// into that bridge's typed not-found; and counts every call by method.
 #[cfg(any(test, feature = "testing"))]
@@ -1574,8 +1626,6 @@ pub mod fake_host {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, MutexGuard};
 
-    use ed25519_dalek::Signer;
-    use scp_crypto::p256::{P256PublicKey, P256SecretKey, ecdh_p256, sign_prehash_rfc6979};
     use scp_crypto::pseudonym::{PseudonymVersion, derive_pseudonym};
     use scp_platform::error::PlatformError;
 
@@ -1583,84 +1633,24 @@ pub mod fake_host {
 
     use super::HostPublicKey;
 
-    /// The P-256 group order `n`, big-endian.
-    const N: [u8; 32] = [
-        0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-        0xFF, 0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84, 0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63,
-        0x25, 0x51,
-    ];
-
     /// Locks `m`, reporting a poisoned lock as a custody error.
     fn locked<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>, PlatformError> {
         m.lock()
             .map_err(|_| PlatformError::CustodyError("fake host lock poisoned".into()))
     }
 
-    /// A DER length byte. Every length here is below 128, the short form.
-    fn der_len(len: usize) -> u8 {
-        u8::try_from(len).unwrap_or(u8::MAX)
-    }
-
-    /// `n - s` for a big-endian `s < n`.
-    #[must_use]
-    pub fn negate(s: &[u8]) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        let mut borrow = 0i16;
-        for i in (0..32).rev() {
-            let mut d = i16::from(N[i]) - i16::from(s[i]) - borrow;
-            borrow = i16::from(d < 0);
-            if d < 0 {
-                d += 256;
-            }
-            // `d` is in 0..=255 here, so its low byte is its value.
-            out[i] = d.to_le_bytes()[0];
-        }
-        out
-    }
-
-    /// Minimal DER encoding of a positive big-endian integer.
-    fn der_int(v: &[u8]) -> Vec<u8> {
-        let mut v = v;
-        while v.len() > 1 && v[0] == 0 && v[1] & 0x80 == 0 {
-            v = &v[1..];
-        }
-        let mut out = vec![0x02];
-        if v[0] & 0x80 != 0 {
-            out.push(der_len(v.len() + 1));
-            out.push(0);
-        } else {
-            out.push(der_len(v.len()));
-        }
-        out.extend_from_slice(v);
-        out
-    }
-
-    /// DER `SEQUENCE { r, s }` of two big-endian integers.
-    #[must_use]
-    pub fn der(r: &[u8], s: &[u8]) -> Vec<u8> {
-        let body = [der_int(r), der_int(s)].concat();
-        let mut out = vec![0x30, der_len(body.len())];
-        out.extend_from_slice(&body);
-        out
-    }
-
-    /// A key the host holds. A P-256 signing key and a P-256 key-event key
-    /// are both [`HostKey::P256`]; the reported-type map tells them apart.
+    /// A key the host holds.
     enum HostKey {
         Ed25519(ed25519_dalek::SigningKey),
-        P256(P256SecretKey),
-        HpkeP256(P256SecretKey),
+        /// A composite signing key's seed, signed with through the Rust
+        /// helper a host without a composite signer calls (§17.8).
+        Composite(zeroize::Zeroizing<[u8; 32]>),
         /// A seed the host stores, decapsulated through the Rust helper a
         /// host without a KEM of its own calls (ADR-073 decision 7).
         MlKem(scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey),
     }
 
-    fn p256_copy(key: &P256SecretKey) -> Result<P256SecretKey, PlatformError> {
-        P256SecretKey::from_scalar_bytes(&key.to_scalar_bytes())
-            .map_err(|e| PlatformError::CustodyError(e.to_string()))
-    }
-
-    /// Host state: every key by id, call counts, and the last peer it was
+    /// Host state: every key by id, call counts, and the last `enc` it was
     /// sent.
     #[derive(Default)]
     pub struct FakeHost {
@@ -1672,8 +1662,6 @@ pub mod fake_host {
         types: Mutex<HashMap<String, KeyType>>,
         next: AtomicUsize,
         calls: Mutex<HashMap<&'static str, usize>>,
-        /// The peer bytes of the most recent `dh_agree` call.
-        pub last_peer: Mutex<Option<Vec<u8>>>,
         /// The `enc` bytes of the most recent `decapsulate` call.
         pub last_enc: Mutex<Option<Vec<u8>>>,
     }
@@ -1729,13 +1717,14 @@ pub mod fake_host {
                 .ok_or(PlatformError::KeyNotFound)?)
         }
 
-        /// `generate_keypair`: Ed25519, P-256 signing, HPKE P-256 or P-256
-        /// key event, recording `role` and the type for `get_public_key`;
-        /// numeric ids from 1, never reused.
+        /// `generate_keypair`: Ed25519, composite signing or
+        /// MLKEM1024-P384, recording `role` and the type for
+        /// `get_public_key`; numeric ids from 1, never reused.
         ///
         /// # Errors
         ///
-        /// A poisoned key or role map.
+        /// A poisoned key or role map, or a key-event key, which no
+        /// host-callback custody holds.
         pub fn generate_keypair(
             &self,
             key_type: KeyType,
@@ -1744,16 +1733,14 @@ pub mod fake_host {
             self.count("generate_keypair");
             let id = self.next_id();
             let scalar = scalar_for(id as u64);
-            let p256 = || {
-                P256SecretKey::from_scalar_bytes(&scalar)
-                    .map_err(|e| PlatformError::CustodyError(e.to_string()))
-            };
             let key = match key_type {
                 KeyType::Ed25519 => {
                     HostKey::Ed25519(ed25519_dalek::SigningKey::from_bytes(&scalar))
                 }
-                KeyType::P256Signing | KeyType::P256KeyEvent => HostKey::P256(p256()?),
-                KeyType::HpkeP256 => HostKey::HpkeP256(p256()?),
+                KeyType::CompositeSigning => HostKey::Composite(zeroize::Zeroizing::new(scalar)),
+                KeyType::CompositeKeyEvent => {
+                    return Err(PlatformError::Unsupported(super::KEY_EVENT_REFUSAL));
+                }
                 KeyType::HpkeMlKem1024P384 => {
                     HostKey::MlKem(scp_platform::mlkem1024p384_key_from_seed(&scalar)?)
                 }
@@ -1788,8 +1775,7 @@ pub mod fake_host {
                 })?;
                 let public_key = match key {
                     HostKey::Ed25519(sk) => sk.verifying_key().to_bytes().to_vec(),
-                    HostKey::P256(sk) => sk.public_key().to_compressed().to_vec(),
-                    HostKey::HpkeP256(sk) => sk.public_key().to_uncompressed().to_vec(),
+                    HostKey::Composite(seed) => super::composite_public_key_for_host(&seed[..])?,
                     HostKey::MlKem(sk) => sk.public_key().as_bytes().to_vec(),
                 };
                 Ok(HostPublicKey {
@@ -1800,51 +1786,45 @@ pub mod fake_host {
             })
         }
 
-        /// `sign`: Ed25519 over the message; P-256 RFC 6979 over the 32-byte
-        /// digest, returned as DER with the high `s` (`n - s`).
+        /// `sign`: the Ed25519 signature over `message`.
         ///
         /// # Errors
         ///
-        /// An unknown key id, an HPKE key, or a P-256 message that is not 32
-        /// bytes.
+        /// An unknown key id, or a key that is not an Ed25519 key.
         pub fn sign(&self, key_id: &str, message: &[u8]) -> Result<Vec<u8>, PlatformError> {
+            use ed25519_dalek::Signer;
             self.count("sign");
             self.with_key(key_id, |key| match key {
                 HostKey::Ed25519(sk) => Ok(sk.sign(message).to_bytes().to_vec()),
-                HostKey::P256(sk) => {
-                    let digest: [u8; 32] = message.try_into().map_err(|_| {
-                        PlatformError::CustodyError("digest must be 32 bytes".into())
-                    })?;
-                    let raw = sign_prehash_rfc6979(sk, &digest)
-                        .map_err(|e| PlatformError::CustodyError(e.to_string()))?;
-                    Ok(der(&raw[..32], &negate(&raw[32..])))
-                }
-                HostKey::HpkeP256(_) | HostKey::MlKem(_) => Err(PlatformError::CustodyError(
-                    "an HPKE key does not sign".into(),
+                HostKey::Composite(_) | HostKey::MlKem(_) => Err(PlatformError::CustodyError(
+                    "fake host signs with Ed25519 keys only".into(),
                 )),
             })
         }
 
-        /// `dh_agree`: the ECDH x-coordinate with the peer, for an HPKE key.
-        /// The host parses the peer as any SEC1 point, so the adapter alone
-        /// enforces the uncompressed form.
+        /// `sign_composite`: the composite signature field over `message`
+        /// under the §9.5 context string `context`, through
+        /// [`super::composite_sign_for_host`].
         ///
         /// # Errors
         ///
-        /// An unknown key id, a key that is not HPKE, or a peer that is not a
-        /// curve point.
-        pub fn dh_agree(&self, key_id: &str, peer: &[u8]) -> Result<Vec<u8>, PlatformError> {
-            self.count("dh_agree");
-            *locked(&self.last_peer)? = Some(peer.to_vec());
-            let key = self.with_key(key_id, |key| match key {
-                HostKey::HpkeP256(sk) => p256_copy(sk),
-                _ => Err(PlatformError::CustodyError(
-                    "fake host agrees with HPKE keys only".into(),
+        /// An unknown key id, a key that is not a composite key, or what
+        /// the helper refuses.
+        pub fn sign_composite(
+            &self,
+            key_id: &str,
+            message: &[u8],
+            context: &str,
+        ) -> Result<Vec<u8>, PlatformError> {
+            self.count("sign_composite");
+            self.with_key(key_id, |key| match key {
+                HostKey::Composite(seed) => {
+                    super::composite_sign_for_host(&seed[..], message, context)
+                }
+                HostKey::Ed25519(_) | HostKey::MlKem(_) => Err(PlatformError::CustodyError(
+                    "fake host signs a composite signature with composite keys only".into(),
                 )),
-            })?;
-            let peer = P256PublicKey::from_sec1(peer)
-                .map_err(|e| PlatformError::CustodyError(e.to_string()))?;
-            Ok(ecdh_p256(&key, &peer).to_vec())
+            })
         }
 
         /// `decapsulate`: the KEM shared secret of `enc` under an
@@ -1876,7 +1856,7 @@ pub mod fake_host {
         ///
         /// # Errors
         ///
-        /// An unknown key id, or a key that is not Ed25519.
+        /// An unknown key id, or a key that is not an Ed25519 key.
         pub fn derive_pseudonym(
             &self,
             key_id: &str,
@@ -1891,7 +1871,7 @@ pub mod fake_host {
             let seed = self.with_key(key_id, |key| match key {
                 HostKey::Ed25519(sk) => Ok(zeroize::Zeroizing::new(sk.to_bytes())),
                 _ => Err(PlatformError::CustodyError(
-                    "a pseudonym derives from an Ed25519 key".into(),
+                    "a pseudonym derives from an Ed25519 identity key's seed".into(),
                 )),
             })?;
             let version = epoch.map_or(PseudonymVersion::Static, |epoch| {
@@ -1924,17 +1904,10 @@ pub mod fake_host {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::fake_host::{der, negate};
     use super::*;
     use ed25519_dalek::Signer;
-    use scp_crypto::p256::{P256SecretKey, sign_prehash_rfc6979};
-
-    fn key_and_sig() -> (P256SecretKey, [u8; 32], [u8; 64]) {
-        let key = P256SecretKey::from_scalar_bytes(&[0x11u8; 32]).unwrap();
-        let digest = [0x22u8; 32];
-        let sig = sign_prehash_rfc6979(&key, &digest).unwrap();
-        (key, digest, sig)
-    }
+    use scp_crypto::p256::P256SecretKey;
+    use scp_crypto::seed::CompositeSeed;
 
     fn p256(seed: u8) -> P256SecretKey {
         P256SecretKey::from_scalar_bytes(&[seed; 32]).unwrap()
@@ -1942,6 +1915,22 @@ mod tests {
 
     fn ed(seed: u8) -> ed25519_dalek::SigningKey {
         ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+    }
+
+    /// The composite seed of `seed` repeated, and its public key.
+    fn composite(seed: u8) -> (CompositeSeed, CompositePublicKey) {
+        let seed = scp_platform::composite_seed(&Zeroizing::new([seed; 32])).unwrap();
+        let public = scp_platform::composite_public_key(&seed).unwrap();
+        let public = CompositePublicKey::from_bytes(public.as_bytes()).unwrap();
+        (seed, public)
+    }
+
+    /// The signature field `seed` makes over `message` under `context`.
+    fn composite_sig(seed: &CompositeSeed, message: &[u8], context: SignatureContext) -> Vec<u8> {
+        scp_platform::sign_with_composite_seed(seed, message, context)
+            .unwrap()
+            .as_bytes()
+            .to_vec()
     }
 
     fn answer(key_type: KeyType, public_key: &[u8]) -> HostPublicKey {
@@ -1961,12 +1950,23 @@ mod tests {
         answer(KeyType::Ed25519, &key.verifying_key().to_bytes())
     }
 
-    fn p256_answer(key: &P256SecretKey) -> HostPublicKey {
-        answer(KeyType::P256Signing, &key.public_key().to_compressed())
+    fn composite_answer(key: &CompositePublicKey) -> HostPublicKey {
+        answer(KeyType::CompositeSigning, key.as_bytes())
     }
 
-    fn hpke_answer(key: &P256SecretKey) -> HostPublicKey {
-        answer(KeyType::HpkeP256, &key.public_key().to_uncompressed())
+    /// The MLKEM1024-P384 key whose seed is `seed` repeated.
+    fn kem(seed: u8) -> scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey {
+        scp_platform::mlkem1024p384_key_from_seed(&[seed; 32]).unwrap()
+    }
+
+    fn kem_answer(key: &scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey) -> HostPublicKey {
+        answer(KeyType::HpkeMlKem1024P384, key.public_key().as_bytes())
+    }
+
+    /// A well-formed 1,665-byte `enc`, so only the key type can refuse it.
+    fn valid_enc() -> Vec<u8> {
+        let (enc, _) = scp_crypto::mlkem1024p384::encapsulate(&kem(0x0E).public_key()).unwrap();
+        enc.as_bytes().to_vec()
     }
 
     /// A `get_public_key` closure that answers `a` for every id and counts
@@ -2041,17 +2041,31 @@ mod tests {
         panic!("no host call expected")
     }
 
+    /// A three-argument host call a test expects never to happen.
+    fn no_host3<A, B, C, T>(_: A, _: B, _: C) -> std::future::Ready<Result<T, PlatformError>> {
+        panic!("no host call expected")
+    }
+
     /// A host that names a type or role outside the contract is refused;
-    /// every contract name builds the typed answer.
+    /// every contract name builds the typed answer, the composite signing
+    /// name included.
     #[test]
     fn host_names_outside_the_contract_are_refused() {
-        let ok = HostPublicKey::from_names("m", "hpke-p256", vec![4; 65], "identity").unwrap();
+        let ok =
+            HostPublicKey::from_names("m", "hpke-mlkem1024-p384", vec![4; 65], "identity").unwrap();
         assert_eq!(
             (ok.key_type, ok.role),
-            (KeyType::HpkeP256, KeyRole::Identity)
+            (KeyType::HpkeMlKem1024P384, KeyRole::Identity)
         );
+        let composite =
+            HostPublicKey::from_names("m", "composite-signing", vec![1; 3], "identity").unwrap();
+        assert_eq!(composite.key_type, KeyType::CompositeSigning);
         for (key_type, role) in [
             ("P256", "operational"),
+            ("p256", "operational"),
+            ("p256-key-event", "operational"),
+            // The retired HPKE P-256 type (ADR-073 decision 3).
+            ("hpke-p256", "operational"),
             ("", "operational"),
             ("secp256k1", "operational"),
             ("ed25519", "admin"),
@@ -2068,118 +2082,61 @@ mod tests {
         }
     }
 
+    /// Every §9.5 context string maps back to its context, and any other
+    /// string is refused.
     #[test]
-    fn host_signature_raw_low_s_is_accepted_unchanged() {
-        let (key, digest, sig) = key_and_sig();
-        let out = p256_host_signature(&key.public_key(), &digest, &sig).unwrap();
-        assert_eq!(out.as_bytes(), &sig);
-    }
-
-    #[test]
-    fn host_signature_der_high_s_normalises_to_raw_low_s() {
-        let (key, digest, sig) = key_and_sig();
-        let high_s = negate(&sig[32..]);
-        let der_high = der(&sig[..32], &high_s);
-        let out = p256_host_signature(&key.public_key(), &digest, &der_high).unwrap();
-        assert_eq!(
-            out.as_bytes(),
-            &sig,
-            "DER high-s must become the raw low-s form"
-        );
-
-        let der_low = der(&sig[..32], &sig[32..]);
-        let out = p256_host_signature(&key.public_key(), &digest, &der_low).unwrap();
-        assert_eq!(out.as_bytes(), &sig);
-
-        let mut raw_high = sig;
-        raw_high[32..].copy_from_slice(&high_s);
-        let out = p256_host_signature(&key.public_key(), &digest, &raw_high).unwrap();
-        assert_eq!(out.as_bytes(), &sig);
-    }
-
-    #[test]
-    fn host_signature_that_does_not_verify_is_an_error() {
-        let (key, digest, sig) = key_and_sig();
-        let other = p256(0x33);
-        for bad in [
-            sig.to_vec(),
-            vec![],
-            vec![0u8; 64],
-            vec![0x30, 0x00],
-            sig[..63].to_vec(),
-        ] {
-            let pk = if bad == sig.to_vec() {
-                other.public_key()
-            } else {
-                key.public_key()
-            };
+    fn signature_context_strings_round_trip() {
+        for context in SignatureContext::ALL {
+            assert_eq!(
+                signature_context(&signature_context_name(context)).unwrap(),
+                context
+            );
+        }
+        for bad in ["SCP-ACTIVE-SIGNATURE-V2", "scp-active-signature-v1", " "] {
             assert!(matches!(
-                p256_host_signature(&pk, &digest, &bad),
+                signature_context(bad),
                 Err(PlatformError::CustodyError(_))
             ));
         }
-        let mut wrong_digest = digest;
-        wrong_digest[0] ^= 1;
-        assert!(matches!(
-            p256_host_signature(&key.public_key(), &wrong_digest, &sig),
-            Err(PlatformError::CustodyError(_))
-        ));
     }
 
+    /// The host helpers a host with no composite signer calls: the public
+    /// key and signature field of the seed it stores, which verify over the
+    /// message under the context string given and under no other. A seed
+    /// of the wrong length, the all-zero seed, an unregistered context
+    /// string and the recovery context are refused.
     #[test]
-    fn p256_public_key_requires_exact_length_per_type() {
-        let pk = p256(0x11).public_key();
-        let compressed = pk.to_compressed();
-        let uncompressed = pk.to_uncompressed();
-        assert!(p256_public_key("m", KeyType::P256Signing, &compressed).is_ok());
-        assert!(p256_public_key("m", KeyType::HpkeP256, &uncompressed).is_ok());
-        assert!(p256_public_key("m", KeyType::P256Signing, &uncompressed).is_err());
-        assert!(p256_public_key("m", KeyType::HpkeP256, &compressed).is_err());
-        assert!(p256_public_key("m", KeyType::Ed25519, &[0u8; 32]).is_err());
-        let mut off = uncompressed;
-        off[64] ^= 1;
-        assert!(p256_public_key("m", KeyType::HpkeP256, &off).is_err());
-    }
-
-    /// The host's stated type decides the key, and the key must have
-    /// exactly that type's length and be valid. Every other answer is a
-    /// custody error: a length that fits another type, an invalid or weak
-    /// Ed25519 point, an off-curve P-256 point.
-    #[test]
-    fn host_answers_bind_by_stated_type_and_exact_length() {
-        let p = p256(0x21).public_key();
-        let e = ed(0x31).verifying_key();
+    fn composite_host_helpers_sign_with_the_seed_given() {
+        let (seed, public) = composite(0x21);
         assert_eq!(
-            registered_key("m", &answer(KeyType::Ed25519, &e.to_bytes())).unwrap(),
-            RegisteredKey::Ed25519(e)
+            composite_public_key_for_host(seed.as_bytes()).unwrap(),
+            public.as_bytes().to_vec()
         );
+        let field =
+            composite_sign_for_host(seed.as_bytes(), b"msg", "SCP-HOST-SIGNATURE-V1").unwrap();
         assert_eq!(
-            registered_key("m", &answer(KeyType::P256Signing, &p.to_compressed())).unwrap(),
-            RegisteredKey::P256Signing(p)
+            field.len(),
+            scp_crypto::signature_field::SCP_SIGNATURE_BYTES
         );
-        assert_eq!(
-            registered_key("m", &answer(KeyType::HpkeP256, &p.to_uncompressed())).unwrap(),
-            RegisteredKey::HpkeP256(p)
+        assert!(composite_host_signature(&public, b"msg", SignatureContext::Host, &field).is_ok());
+        assert!(
+            composite_host_signature(&public, b"msg", SignatureContext::Active, &field).is_err()
         );
-
-        // The Ed25519 identity point: a weak (small-order) key.
-        let mut identity = [0u8; 32];
-        identity[0] = 1;
-        let refused: Vec<HostPublicKey> = vec![
-            answer(KeyType::Ed25519, &p.to_compressed()),
-            answer(KeyType::P256Signing, &e.to_bytes()),
-            answer(KeyType::P256Signing, &p.to_uncompressed()),
-            answer(KeyType::HpkeP256, &p.to_compressed()),
-            answer(KeyType::Ed25519, &[0u8; 31]),
-            answer(KeyType::Ed25519, &[0u8; 33]),
-            answer(KeyType::Ed25519, &identity),
-            answer(KeyType::P256Signing, &[&[0x02][..], &[0xFF; 32]].concat()),
-        ];
-        for a in refused {
-            assert!(
-                matches!(registered_key("m", &a), Err(PlatformError::CustodyError(_))),
-                "{a:?}"
-            );
+        for bad in [&[0x21u8; 31][..], &[0x21u8; 33][..], &[0u8; 32][..]] {
+            assert!(matches!(
+                composite_public_key_for_host(bad),
+                Err(PlatformError::CustodyError(_))
+            ));
+            assert!(matches!(
+                composite_sign_for_host(bad, b"msg", "SCP-HOST-SIGNATURE-V1"),
+                Err(PlatformError::CustodyError(_))
+            ));
+        }
+        for context in ["SCP-NOT-A-CONTEXT", "SCP-RECOVERY-SIGNATURE-V1"] {
+            assert!(matches!(
+                composite_sign_for_host(seed.as_bytes(), b"msg", context),
+                Err(PlatformError::CustodyError(_))
+            ));
         }
     }
 
@@ -2210,20 +2167,102 @@ mod tests {
         }
     }
 
+    /// A host's composite signature is accepted only as a 4,732-byte field
+    /// that verifies over the message under the context and the key: a
+    /// signature by another key, over other data, under another context, a
+    /// truncated field and junk are refused.
     #[test]
-    fn peer_parsing() {
-        let pk = p256(1).public_key();
+    fn composite_host_signatures_verify_over_message_and_context() {
+        let (seed, public) = composite(0x31);
+        let (other_seed, _) = composite(0x32);
+        let sig = composite_sig(&seed, b"message", SignatureContext::Active);
         assert_eq!(
-            p256_peer_for_host(&pk.to_uncompressed()).unwrap(),
-            pk.to_uncompressed()
+            composite_host_signature(&public, b"message", SignatureContext::Active, &sig)
+                .unwrap()
+                .as_bytes()
+                .as_slice(),
+            sig.as_slice()
         );
-        // RFC 9180 §7.1.1: only the 65-byte uncompressed point.
-        assert!(p256_peer_for_host(&pk.to_compressed()).is_err());
-        let mut bad_prefix = pk.to_uncompressed();
-        bad_prefix[0] = 0x05;
-        assert!(p256_peer_for_host(&bad_prefix).is_err());
-        assert!(p256_peer_for_host(&[4u8; 65]).is_err());
-        assert!(p256_peer_for_host(&[]).is_err());
+        for (data, context, bad) in [
+            (
+                &b"message"[..],
+                SignatureContext::Active,
+                composite_sig(&other_seed, b"message", SignatureContext::Active),
+            ),
+            (&b"another"[..], SignatureContext::Active, sig.clone()),
+            (
+                &b"message"[..],
+                SignatureContext::Participation,
+                sig.clone(),
+            ),
+            (
+                &b"message"[..],
+                SignatureContext::Active,
+                sig[..4731].to_vec(),
+            ),
+            (
+                &b"message"[..],
+                SignatureContext::Active,
+                vec![0x11u8; 4732],
+            ),
+            (&b"message"[..], SignatureContext::Active, vec![]),
+        ] {
+            assert!(matches!(
+                composite_host_signature(&public, data, context, &bad),
+                Err(PlatformError::CustodyError(_))
+            ));
+        }
+    }
+
+    /// The host's stated type decides the key, and the key must have
+    /// exactly that type's length and be valid. Every other answer is a
+    /// custody error: a length that fits another type, an invalid or weak
+    /// Ed25519 point, an MLKEM1024-P384 key one byte short, a composite key
+    /// one byte short. A key-event key is refused as unsupported.
+    #[test]
+    fn host_answers_bind_by_stated_type_and_exact_length() {
+        let p = p256(0x21).public_key();
+        let k = kem(0x21).public_key();
+        let e = ed(0x31).verifying_key();
+        let (_, c) = composite(0x41);
+        assert_eq!(
+            registered_key("m", &answer(KeyType::Ed25519, &e.to_bytes())).unwrap(),
+            RegisteredKey::Ed25519(e)
+        );
+        assert_eq!(
+            registered_key("m", &composite_answer(&c)).unwrap(),
+            RegisteredKey::CompositeSigning(c.clone())
+        );
+        assert_eq!(
+            registered_key("m", &answer(KeyType::HpkeMlKem1024P384, k.as_bytes())).unwrap(),
+            RegisteredKey::HpkeMlKem1024P384(k.clone())
+        );
+
+        // The Ed25519 identity point: a weak (small-order) key.
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let refused: Vec<HostPublicKey> = vec![
+            answer(KeyType::Ed25519, &p.to_compressed()),
+            answer(KeyType::CompositeSigning, &e.to_bytes()),
+            answer(KeyType::CompositeSigning, &p.to_compressed()),
+            answer(KeyType::CompositeSigning, &c.as_bytes()[1..]),
+            answer(KeyType::HpkeMlKem1024P384, &k.as_bytes()[1..]),
+            answer(KeyType::HpkeMlKem1024P384, c.as_bytes()),
+            answer(KeyType::HpkeMlKem1024P384, &p.to_uncompressed()),
+            answer(KeyType::Ed25519, &[0u8; 31]),
+            answer(KeyType::Ed25519, &[0u8; 33]),
+            answer(KeyType::Ed25519, &identity),
+        ];
+        for a in refused {
+            assert!(
+                matches!(registered_key("m", &a), Err(PlatformError::CustodyError(_))),
+                "{a:?}"
+            );
+        }
+        assert!(matches!(
+            registered_key("m", &answer(KeyType::CompositeKeyEvent, c.as_bytes())),
+            Err(PlatformError::Unsupported(KEY_EVENT_REFUSAL))
+        ));
     }
 
     /// Handle 5 of `registry`, an Ed25519 `key`, refuses a host's 64 junk
@@ -2285,175 +2324,197 @@ mod tests {
         );
     }
 
-    /// A registry holding identity key 1 (Ed25519) and operational P-256
-    /// signing key 7 (`key`).
-    fn registry_with_p256(
-        identity: &ed25519_dalek::SigningKey,
-        key: &P256SecretKey,
+    /// Handle 5 of `registry`, a composite key of `seed`, refuses a host's
+    /// 4,732 junk bytes and accepts its real signature, which the host made
+    /// over the full message under the context string it was handed.
+    async fn composite_junk_then_real<R: RecordSource>(
+        registry: &CallbackKeyRegistry<R>,
+        seed: &CompositeSeed,
+        public: &CompositePublicKey,
+        calls: &AtomicUsize,
+    ) {
+        let h = KeyHandle::new(5);
+        assert!(matches!(
+            sign_composite(
+                registry,
+                &h,
+                b"data",
+                SignatureContext::Active,
+                |_, _, _| async { Ok(vec![0x11u8; 4732]) },
+                lookup(&composite_answer(public), calls)
+            )
+            .await,
+            Err(PlatformError::CustodyError(_))
+        ));
+        let good = composite_sig(seed, b"data", SignatureContext::Active);
+        let expected = good.clone();
+        let sig = sign_composite(
+            registry,
+            &h,
+            b"data",
+            SignatureContext::Active,
+            |id, data, context| async move {
+                assert_eq!(
+                    (id.as_str(), data.as_slice(), context.as_str()),
+                    ("5", &b"data"[..], "SCP-ACTIVE-SIGNATURE-V1")
+                );
+                Ok(good)
+            },
+            no_lookup,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sig.as_bytes().as_slice(), expected.as_slice());
+    }
+
+    /// A composite handle, minted or resolved, rejects a host that returns
+    /// junk, and accepts its real signature.
+    #[tokio::test]
+    async fn composite_sign_rejects_junk_from_the_host() {
+        let (seed, public) = composite(0x51);
+        let calls = AtomicUsize::new(0);
+        let minted = CallbackKeyRegistry::unrecorded();
+        live(
+            &minted,
+            5,
+            RegisteredKey::CompositeSigning(public.clone()),
+            KeyRole::Operational,
+        );
+        composite_junk_then_real(&minted, &seed, &public, &calls).await;
+        let (resolving, _store) =
+            seeded(&[(5, KeyType::CompositeSigning, KeyRole::Operational)]).await;
+        composite_junk_then_real(&resolving, &seed, &public, &calls).await;
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "only the recorded registry with an empty cache resolves"
+        );
+    }
+
+    /// A registry holding identity key 1 (composite) and operational
+    /// composite signing key 7 (`key`).
+    fn registry_with_composite(
+        identity: &CompositePublicKey,
+        key: &CompositePublicKey,
     ) -> CallbackKeyRegistry<NoRecords> {
         let registry = CallbackKeyRegistry::unrecorded();
         live(
             &registry,
             1,
-            RegisteredKey::Ed25519(identity.verifying_key()),
+            RegisteredKey::CompositeSigning(identity.clone()),
             KeyRole::Identity,
         );
         live(
             &registry,
             7,
-            RegisteredKey::P256Signing(key.public_key()),
+            RegisteredKey::CompositeSigning(key.clone()),
             KeyRole::Operational,
         );
         registry
     }
 
-    /// A registered P-256 signing key. Its host's DER high-s signature comes
-    /// out raw low-s and strictly verifies; a junk 64-byte signature is
-    /// refused; a non-digest input never reaches the host; `dh_agree` is
-    /// `WrongKeyType`; a registered handle never asks the host for its public
-    /// key to sign.
+    /// A registered composite signing key. Its host's signature over the
+    /// full message comes out as the field it returned; a signature under
+    /// another context is refused; the recovery context never reaches the
+    /// host; an Ed25519 key signs nothing; `decapsulate` is `WrongKeyType`; a
+    /// registered handle never asks the host for its public key to sign.
     #[tokio::test]
-    async fn p256_signing_handles_use_the_registry_path() {
-        let key = p256(0x21);
-        let registry = registry_with_p256(&ed(0x61), &key);
+    async fn composite_signing_handles_use_the_registry_path() {
+        let (_, identity) = composite(0x61);
+        let (seed, key) = composite(0x21);
+        let registry = registry_with_composite(&identity, &key);
+        live(
+            &registry,
+            9,
+            RegisteredKey::Ed25519(ed(0x62).verifying_key()),
+            KeyRole::Operational,
+        );
         let handle = KeyHandle::new(7);
-        let digest = [0x5au8; 32];
+        let message = vec![0x5au8; 300];
 
-        let raw = sign_prehash_rfc6979(&key, &digest).unwrap();
-        let high_der = der(&raw[..32], &negate(&raw[32..]));
-        let sig = sign(
+        let field = composite_sig(&seed, &message, SignatureContext::Host);
+        let expected = field.clone();
+        let sent = message.clone();
+        let sig = sign_composite(
             &registry,
             &handle,
-            &digest,
-            |id, data| async move {
-                assert_eq!((id.as_str(), data.as_slice()), ("7", digest.as_slice()));
-                Ok(high_der)
+            &message,
+            SignatureContext::Host,
+            |id, data, context| async move {
+                assert_eq!(
+                    (id.as_str(), data.as_slice(), context.as_str()),
+                    ("7", sent.as_slice(), "SCP-HOST-SIGNATURE-V1")
+                );
+                Ok(field)
             },
             no_lookup,
         )
         .await
-        .expect("a high-s DER host signature is accepted");
-        assert_eq!(sig.as_bytes(), &raw, "raw low-s out");
+        .expect("the host's composite signature is accepted");
+        assert_eq!(sig.as_bytes().as_slice(), expected.as_slice());
 
+        let other_context = composite_sig(&seed, &message, SignatureContext::Active);
         assert!(matches!(
-            sign(
+            sign_composite(
                 &registry,
                 &handle,
-                &digest,
-                |_, _| async { Ok(vec![0x11u8; 64]) },
+                &message,
+                SignatureContext::Host,
+                |_, _, _| async { Ok(other_context) },
                 no_lookup
             )
             .await,
             Err(PlatformError::CustodyError(_))
         ));
         assert!(matches!(
-            sign(
+            sign_composite(
                 &registry,
                 &handle,
-                b"not a digest",
-                |_, _| async { panic!("no host call for a non-digest") },
+                &message,
+                SignatureContext::Recovery,
+                no_host3,
                 no_lookup
             )
             .await,
             Err(PlatformError::CustodyError(_))
         ));
         assert!(matches!(
-            dh_agree(
+            sign_composite(
+                &registry,
+                &KeyHandle::new(9),
+                &message,
+                SignatureContext::Active,
+                no_host3,
+                no_lookup
+            )
+            .await,
+            Err(PlatformError::WrongKeyType {
+                expected: KeyType::CompositeSigning,
+                actual: KeyType::Ed25519
+            })
+        ));
+        assert!(matches!(
+            decapsulate(
                 &registry,
                 &handle,
-                &[9u8; 65],
+                &valid_enc(),
                 |_, _| async { panic!("no host call for a signing key") },
                 no_lookup
             )
             .await,
             Err(PlatformError::WrongKeyType {
-                expected: KeyType::HpkeP256,
-                actual: KeyType::P256Signing
+                expected: KeyType::HpkeMlKem1024P384,
+                actual: KeyType::CompositeSigning
             })
         ));
         let calls = AtomicUsize::new(0);
         assert_eq!(
-            public_key(&registry, &handle, lookup(&p256_answer(&key), &calls))
+            public_key(&registry, &handle, lookup(&composite_answer(&key), &calls))
                 .await
                 .unwrap()
                 .as_bytes(),
-            key.public_key().to_compressed().as_slice()
+            key.as_bytes().as_slice()
         );
-    }
-
-    /// An HPKE P-256 agreement hands the host exactly the 65-byte
-    /// uncompressed peer point and returns the host's ECDH x-coordinate,
-    /// which equals `ecdh_p256` from the pinned vector's scalar. A peer of the
-    /// wrong length (32, 33, 64, 66 bytes), off the curve, or `0x00`-led is
-    /// rejected with no `dh_agree` call reaching the host.
-    #[tokio::test]
-    async fn hpke_p256_dh_agree_passes_exactly_the_65_byte_point_to_the_host() {
-        use scp_crypto::p256::{P256PublicKey, ecdh_p256, testing};
-
-        let host = super::fake_host::FakeHost::default();
-        let key_id = host
-            .generate_keypair(KeyType::HpkeP256, KeyRole::Operational)
-            .unwrap();
-        let handle = KeyHandle::new(key_id.parse().unwrap());
-        let (registry, _store) =
-            seeded(&[(handle.id(), KeyType::HpkeP256, KeyRole::Operational)]).await;
-        let host_dh = |id: String, peer: Vec<u8>| {
-            let answer = host.dh_agree(&id, &peer);
-            async move { answer }
-        };
-        let host_lookup = |id: String| {
-            let answer = host.get_public_key(&id);
-            async move { answer }
-        };
-
-        let fixed = P256SecretKey::from_scalar_bytes(
-            &hex::decode(testing::ECDH_VECTOR_SCALAR_I)
-                .unwrap()
-                .try_into()
-                .unwrap(),
-        )
-        .unwrap();
-        let peer = fixed.public_key().to_uncompressed();
-        let shared = dh_agree(&registry, &handle, &peer, host_dh, &host_lookup)
-            .await
-            .unwrap();
-        assert_eq!(host.calls("dh_agree"), 1);
-        assert_eq!(
-            host.last_peer.lock().unwrap().as_deref(),
-            Some(peer.as_slice()),
-            "the host saw exactly the 65-byte point"
-        );
-        let own = P256PublicKey::from_uncompressed(
-            host.get_public_key(&key_id).unwrap().public_key.as_slice(),
-        )
-        .unwrap();
-        assert_eq!(shared.as_bytes(), ecdh_p256(&fixed, &own).as_slice());
-
-        let mut off_curve = peer;
-        off_curve[64] ^= 1;
-        let infinity = [0u8; 65];
-        let rejected: [(&str, Vec<u8>); 6] = [
-            ("32 bytes", peer[1..33].to_vec()),
-            ("33 bytes", fixed.public_key().to_compressed().to_vec()),
-            ("64 bytes", peer[1..].to_vec()),
-            ("66 bytes", [&peer[..], &[0u8][..]].concat()),
-            ("off curve", off_curve.to_vec()),
-            ("0x00-led", infinity.to_vec()),
-        ];
-        for (case, bad) in rejected {
-            let host_dh = |id: String, peer: Vec<u8>| {
-                let answer = host.dh_agree(&id, &peer);
-                async move { answer }
-            };
-            assert!(
-                matches!(
-                    dh_agree(&registry, &handle, &bad, host_dh, &host_lookup).await,
-                    Err(PlatformError::CustodyError(_))
-                ),
-                "{case}"
-            );
-            assert_eq!(host.calls("dh_agree"), 1, "{case} reached the host");
-        }
     }
 
     /// An MLKEM1024-P384 decapsulation hands the host exactly the 1,665-byte
@@ -2469,7 +2530,7 @@ mod tests {
             .unwrap();
         let handle = KeyHandle::new(key_id.parse().unwrap());
         let signing_id = host
-            .generate_keypair(KeyType::P256Signing, KeyRole::Operational)
+            .generate_keypair(KeyType::CompositeSigning, KeyRole::Operational)
             .unwrap();
         let signing = KeyHandle::new(signing_id.parse().unwrap());
         let (registry, _store) = seeded(&[
@@ -2478,7 +2539,11 @@ mod tests {
                 KeyType::HpkeMlKem1024P384,
                 KeyRole::Operational,
             ),
-            (signing.id(), KeyType::P256Signing, KeyRole::Operational),
+            (
+                signing.id(),
+                KeyType::CompositeSigning,
+                KeyRole::Operational,
+            ),
         ])
         .await;
         let host_dec = |id: String, enc: Vec<u8>| {
@@ -2521,7 +2586,7 @@ mod tests {
             decapsulate(&registry, &signing, enc.as_bytes(), no_host2, &host_lookup).await,
             Err(PlatformError::WrongKeyType {
                 expected: KeyType::HpkeMlKem1024P384,
-                actual: KeyType::P256Signing,
+                actual: KeyType::CompositeSigning,
             })
         ));
         assert_eq!(
@@ -2542,22 +2607,21 @@ mod tests {
     /// whichever runs first.
     #[tokio::test]
     async fn every_entry_point_resolves_an_unregistered_handle() {
-        let e = ed(0x71);
-        let p = p256(0x72);
+        let (seed, c) = composite(0x71);
+        let k = kem(0x72);
         let h = KeyHandle::new(42);
-        let peer_x = [5u8; 32];
-        let peer_p = p256(0x74).public_key().to_uncompressed();
+        let enc = valid_enc();
 
         // (answer, the entry point run first); each must resolve and bind.
-        let ed_a = ed_answer(&e);
-        let hpke_a = hpke_answer(&p);
+        let comp_a = composite_answer(&c);
+        let kem_a = kem_answer(&k);
         let cases: Vec<(&HostPublicKey, &str)> = vec![
-            (&ed_a, "sign"),
-            (&ed_a, "public_key"),
-            (&ed_a, "dh_agree"),
-            (&hpke_a, "public_key"),
-            (&hpke_a, "dh_agree"),
-            (&hpke_a, "sign"),
+            (&comp_a, "sign"),
+            (&comp_a, "public_key"),
+            (&comp_a, "decapsulate"),
+            (&kem_a, "public_key"),
+            (&kem_a, "decapsulate"),
+            (&kem_a, "sign"),
         ];
         for (host_answer, first) in cases {
             let (registry, _store) =
@@ -2565,14 +2629,14 @@ mod tests {
             let calls = AtomicUsize::new(0);
             let l = lookup(host_answer, &calls);
             let expected = registered_key("m", host_answer).unwrap();
-            let agree = |peer: &[u8]| peer.to_vec();
             let result = match first {
-                "sign" => sign(
+                "sign" => sign_composite(
                     &registry,
                     &h,
                     b"data",
-                    |_, data| {
-                        let sig = e.sign(&data).to_bytes().to_vec();
+                    SignatureContext::Active,
+                    |_, data, _| {
+                        let sig = composite_sig(&seed, &data, SignatureContext::Active);
                         async move { Ok(sig) }
                     },
                     &l,
@@ -2582,23 +2646,18 @@ mod tests {
                 "public_key" => public_key(&registry, &h, &l).await.map(|pk| {
                     assert_eq!(pk.as_bytes(), expected.public_bytes().as_slice());
                 }),
-                "dh_agree" => {
-                    let peer = if host_answer.key_type == KeyType::HpkeP256 {
-                        peer_p.to_vec()
-                    } else {
-                        agree(&peer_x)
-                    };
-                    dh_agree(&registry, &h, &peer, |_, _| async { Ok(vec![1u8; 32]) }, &l)
+                "decapsulate" => {
+                    decapsulate(&registry, &h, &enc, |_, _| async { Ok(vec![1u8; 32]) }, &l)
                         .await
                         .map(|_| ())
                 }
                 other => unreachable!("{other}"),
             };
             // The type decides the outcome, never the order: signing needs
-            // Ed25519, agreement needs an agreement key.
+            // a composite key, decapsulation needs a KEM key.
             let fits = !matches!(
                 (host_answer.key_type.as_str(), first),
-                ("ed25519", "dh_agree") | ("hpke-p256", "sign")
+                ("composite-signing", "decapsulate") | ("hpke-mlkem1024-p384", "sign")
             );
             assert_eq!(
                 result.is_ok(),
@@ -2629,26 +2688,28 @@ mod tests {
     #[tokio::test]
     async fn every_entry_point_reports_a_key_the_host_lacks() {
         let h = KeyHandle::new(42);
-        let peer_x = [5u8; 32];
-        let (registry, _store) = seeded(&[(42, KeyType::Ed25519, KeyRole::Operational)]).await;
+        let enc = valid_enc();
+        let (registry, _store) =
+            seeded(&[(42, KeyType::CompositeSigning, KeyRole::Operational)]).await;
         let missing = |_: String| async { Err::<HostPublicKey, _>(PlatformError::KeyNotFound) };
         assert!(matches!(
-            sign(
+            sign_composite(
                 &registry,
                 &h,
                 b"data",
-                |_, _| async { panic!("no sign call for a key the host lacks") },
+                SignatureContext::Active,
+                |_, _, _| async { panic!("no sign call for a key the host lacks") },
                 missing
             )
             .await,
             Err(PlatformError::KeyNotFound)
         ));
         assert!(matches!(
-            dh_agree(
+            decapsulate(
                 &registry,
                 &h,
-                &peer_x,
-                |_, _| async { panic!("no agree call for a key the host lacks") },
+                &enc,
+                |_, _| async { panic!("no decapsulate call for a key the host lacks") },
                 missing
             )
             .await,
@@ -2667,20 +2728,26 @@ mod tests {
     #[tokio::test]
     async fn a_refused_resolution_binds_nothing() {
         let p = p256(0x81);
+        let (_, c) = composite(0x82);
         let h = KeyHandle::new(8);
         for a in [
             answer(KeyType::Ed25519, &p.public_key().to_compressed()),
-            answer(KeyType::P256Signing, &p.public_key().to_uncompressed()),
-            answer(KeyType::HpkeP256, &p.public_key().to_compressed()),
-            answer(KeyType::HpkeP256, &[4u8; 64]),
+            answer(KeyType::CompositeSigning, &p.public_key().to_uncompressed()),
+            answer(KeyType::CompositeSigning, &c.as_bytes()[..2688]),
+            answer(
+                KeyType::HpkeMlKem1024P384,
+                &p.public_key().to_uncompressed(),
+            ),
+            answer(KeyType::HpkeMlKem1024P384, &[4u8; 1664]),
         ] {
             let (registry, _store) = seeded(&[(8, a.key_type, KeyRole::Operational)]).await;
             let calls = AtomicUsize::new(0);
-            let result = sign(
+            let result = sign_composite(
                 &registry,
                 &h,
                 &[0u8; 32],
-                |_, _| async { panic!("no sign call after a refused answer") },
+                SignatureContext::Active,
+                |_, _, _| async { panic!("no sign call after a refused answer") },
                 lookup(&a, &calls),
             )
             .await;
@@ -2698,9 +2765,10 @@ mod tests {
     /// one entry; a handle already bound resolves to its entry, role kept.
     #[tokio::test]
     async fn concurrent_and_repeated_resolutions_agree() {
-        let p = p256(0x91);
-        let a = p256_answer(&p);
-        let (registry, _store) = seeded(&[(9, KeyType::P256Signing, KeyRole::Operational)]).await;
+        let (_, c) = composite(0x91);
+        let a = composite_answer(&c);
+        let (registry, _store) =
+            seeded(&[(9, KeyType::CompositeSigning, KeyRole::Operational)]).await;
         let h = KeyHandle::new(9);
         let inner_calls = AtomicUsize::new(0);
         let outer = |_: String| {
@@ -2722,7 +2790,7 @@ mod tests {
             .await
             .expect("the outer resolution finds the same key bound");
         assert!(asked);
-        assert_eq!(entry.key, RegisteredKey::P256Signing(p.public_key()));
+        assert_eq!(entry.key, RegisteredKey::CompositeSigning(c));
         assert_eq!(inner_calls.load(Ordering::Relaxed), 1);
 
         assert_eq!(cached(&registry), 1);
@@ -2737,16 +2805,16 @@ mod tests {
         assert_eq!(registry.get(&h).unwrap(), Some(entry));
     }
 
-    /// A registered HPKE key whose host point changes after generation
+    /// A registered MLKEM1024-P384 key whose host key changes after generation
     /// is a custody error from `public_key`; so is one whose host now states
     /// another type for the same bytes, or another role for the same key.
     #[tokio::test]
     async fn public_key_refuses_a_changed_host_key() {
         let registry = CallbackKeyRegistry::unrecorded();
-        let host = std::sync::Mutex::new(hpke_answer(&p256(0xB1)));
+        let host = std::sync::Mutex::new(kem_answer(&kem(0xB1)));
         let h = generate_operational(
             &registry,
-            KeyType::HpkeP256,
+            KeyType::HpkeMlKem1024P384,
             |_, _| async { Ok("11".to_owned()) },
             |_| {
                 let a = host.lock().unwrap().clone();
@@ -2762,23 +2830,20 @@ mod tests {
         };
         assert_eq!(
             public_key(&registry, &h, current).await.unwrap().as_bytes(),
-            p256(0xB1).public_key().to_uncompressed().as_slice()
+            kem(0xB1).public_key().as_bytes().as_slice()
         );
-        *host.lock().unwrap() = hpke_answer(&p256(0xB2));
+        *host.lock().unwrap() = kem_answer(&kem(0xB2));
         assert!(matches!(
             public_key(&registry, &h, current).await,
             Err(PlatformError::CustodyError(_))
         ));
-        *host.lock().unwrap() = answer(
-            KeyType::P256Signing,
-            &p256(0xB1).public_key().to_compressed(),
-        );
+        *host.lock().unwrap() = answer(KeyType::Ed25519, &kem(0xB1).public_key().as_bytes()[..32]);
         assert!(matches!(
             public_key(&registry, &h, current).await,
             Err(PlatformError::CustodyError(_))
         ));
         // The same key, now reported as an identity.
-        *host.lock().unwrap() = as_identity(hpke_answer(&p256(0xB1)));
+        *host.lock().unwrap() = as_identity(kem_answer(&kem(0xB1)));
         assert!(matches!(
             public_key(&registry, &h, current).await,
             Err(PlatformError::CustodyError(_))
@@ -2786,41 +2851,8 @@ mod tests {
         // The registration is unchanged.
         assert_eq!(
             registry.get(&h).unwrap().unwrap().key,
-            RegisteredKey::HpkeP256(p256(0xB1).public_key())
+            RegisteredKey::HpkeMlKem1024P384(kem(0xB1).public_key())
         );
-    }
-
-    /// An HPKE P-256 handle given a compressed peer point is a custody error
-    /// with no host call; a 65-byte uncompressed point reaches the host.
-    #[tokio::test]
-    async fn hpke_agree_checks_the_peer_before_the_host() {
-        let registry = CallbackKeyRegistry::unrecorded();
-        live(
-            &registry,
-            3,
-            RegisteredKey::HpkeP256(p256(0x93).public_key()),
-            KeyRole::Operational,
-        );
-        let h = KeyHandle::new(3);
-        let peer = p256(0x94).public_key();
-        let agreed = AtomicUsize::new(0);
-        let host = |_: String, peer: Vec<u8>| {
-            agreed.fetch_add(1, Ordering::Relaxed);
-            async move {
-                assert_eq!(peer.len(), 65);
-                Ok(vec![7u8; 32])
-            }
-        };
-        assert!(matches!(
-            dh_agree(&registry, &h, &peer.to_compressed(), host, no_lookup).await,
-            Err(PlatformError::CustodyError(_))
-        ));
-        assert_eq!(agreed.load(Ordering::Relaxed), 0);
-        let shared = dh_agree(&registry, &h, &peer.to_uncompressed(), host, no_lookup)
-            .await
-            .unwrap();
-        assert_eq!(shared.as_bytes(), &[7u8; 32]);
-        assert_eq!(agreed.load(Ordering::Relaxed), 1);
     }
 
     /// Runs `derive_pseudonym` from `source` with a host that returns
@@ -2845,28 +2877,32 @@ mod tests {
         .await
     }
 
-    /// A derive source must be an Ed25519 identity key. An operational
-    /// Ed25519 key (minted by `generate_operational`, or recorded as
-    /// operational) is `NotIdentityKey`: it is Ed25519, so the curve check
-    /// alone would pass it. A P-256 identity key is `WrongKeyType` from the
-    /// interim curve check. None reaches the host's derive, and a derive
-    /// caches nothing.
+    /// A derive source must be a composite identity key (§9.10.4.A). An
+    /// operational composite key (minted by `generate_operational`, or
+    /// recorded as operational) is `NotIdentityKey`: its type alone would
+    /// pass it. An Ed25519 identity key is `WrongKeyType`. None reaches the
+    /// host's derive, and a derive caches nothing.
     #[tokio::test]
     async fn derivation_needs_an_identity_source() {
         let point = p256(0xC1).public_key().to_compressed().to_vec();
         let registry = CallbackKeyRegistry::unrecorded();
-        let e = ed(0xC2).verifying_key();
-        live(&registry, 1, RegisteredKey::Ed25519(e), KeyRole::Identity);
+        let (_, c) = composite(0xC2);
+        live(
+            &registry,
+            1,
+            RegisteredKey::CompositeSigning(c.clone()),
+            KeyRole::Identity,
+        );
         live(
             &registry,
             2,
-            RegisteredKey::Ed25519(e),
+            RegisteredKey::CompositeSigning(c),
             KeyRole::Operational,
         );
         live(
             &registry,
             4,
-            RegisteredKey::P256Signing(p256(0xC1).public_key()),
+            RegisteredKey::Ed25519(ed(0xC1).verifying_key()),
             KeyRole::Identity,
         );
         let host_derives = AtomicUsize::new(0);
@@ -2875,20 +2911,36 @@ mod tests {
             matches!(operational, Err(PlatformError::NotIdentityKey)),
             "{operational:?}"
         );
-        let p256_identity = derive_from(&registry, 4, Some(0), point.clone(), &host_derives).await;
+        let ed_identity = derive_from(&registry, 4, Some(0), point.clone(), &host_derives).await;
         assert!(
             matches!(
-                p256_identity,
+                ed_identity,
                 Err(PlatformError::WrongKeyType {
-                    expected: KeyType::Ed25519,
-                    actual: KeyType::P256Signing
+                    expected: KeyType::CompositeSigning,
+                    actual: KeyType::Ed25519
                 })
             ),
-            "{p256_identity:?}"
+            "{ed_identity:?}"
         );
         // A key recorded as operational never derives, and its record
-        // refuses it before any host call.
-        let (recorded, _store) = seeded(&[(5, KeyType::Ed25519, KeyRole::Operational)]).await;
+        // refuses it before any host call; so does a key-event record.
+        let (recorded, _store) = seeded(&[
+            (5, KeyType::CompositeSigning, KeyRole::Operational),
+            (6, KeyType::CompositeKeyEvent, KeyRole::Operational),
+        ])
+        .await;
+        let key_event = derive_pseudonym(
+            &recorded,
+            &KeyHandle::new(6),
+            None,
+            |_| async { panic!("no derivation from a key-event key") },
+            no_lookup,
+        )
+        .await;
+        assert!(
+            matches!(key_event, Err(PlatformError::NotIdentityKey)),
+            "{key_event:?}"
+        );
         let resolved = derive_pseudonym(
             &recorded,
             &KeyHandle::new(5),
@@ -2924,7 +2976,7 @@ mod tests {
         live(
             &registry,
             1,
-            RegisteredKey::Ed25519(ed(0xC3).verifying_key()),
+            RegisteredKey::CompositeSigning(composite(0xC3).1),
             KeyRole::Identity,
         );
         let key = p256(0xC4).public_key();
@@ -3011,53 +3063,53 @@ mod tests {
     #[tokio::test]
     async fn refused_generation_destroys_the_host_key() {
         type Case = (KeyType, &'static str, Result<HostPublicKey, PlatformError>);
-        let valid = p256(5);
+        let valid = kem(5);
+        let (_, c) = composite(5);
         let e = ed(6);
+        // A composite key whose P-384 part is no curve point.
+        let off_curve = [&c.as_bytes()[..2592], &[0x04u8; 97][..]].concat();
         let cases: Vec<Case> = vec![
             (KeyType::Ed25519, "not-a-number", Ok(ed_answer(&e))),
-            (KeyType::HpkeP256, "", Ok(hpke_answer(&valid))),
-            (KeyType::P256Signing, "-1", Ok(p256_answer(&valid))),
-            (KeyType::HpkeP256, "0x10", Ok(hpke_answer(&valid))),
-            (KeyType::P256Signing, "07", Ok(p256_answer(&valid))),
+            (KeyType::HpkeMlKem1024P384, "", Ok(kem_answer(&valid))),
+            (KeyType::CompositeSigning, "-1", Ok(composite_answer(&c))),
+            (KeyType::HpkeMlKem1024P384, "0x10", Ok(kem_answer(&valid))),
+            (KeyType::CompositeSigning, "07", Ok(composite_answer(&c))),
             (
-                KeyType::P256Signing,
+                KeyType::CompositeSigning,
                 "11",
                 Ok(answer(
-                    KeyType::P256Signing,
-                    &valid.public_key().to_uncompressed(),
+                    KeyType::CompositeSigning,
+                    valid.public_key().as_bytes(),
                 )),
             ),
             (
-                KeyType::HpkeP256,
+                KeyType::HpkeMlKem1024P384,
                 "12",
                 Ok(answer(
-                    KeyType::HpkeP256,
-                    &valid.public_key().to_compressed(),
+                    KeyType::HpkeMlKem1024P384,
+                    &valid.public_key().as_bytes()[1..],
                 )),
             ),
             (
-                KeyType::P256Signing,
+                KeyType::CompositeSigning,
                 "13",
-                Ok(answer(
-                    KeyType::P256Signing,
-                    &[&[0x02][..], &[0xFF; 32]].concat(),
-                )),
+                Ok(answer(KeyType::CompositeSigning, &off_curve)),
             ),
             (
-                KeyType::HpkeP256,
+                KeyType::HpkeMlKem1024P384,
                 "14",
                 Err(PlatformError::CustodyError("host get failed".into())),
             ),
             // The host states another type than the one requested.
-            (KeyType::P256Signing, "15", Ok(hpke_answer(&valid))),
-            (KeyType::Ed25519, "16", Ok(p256_answer(&valid))),
-            (KeyType::HpkeP256, "17", Ok(ed_answer(&e))),
+            (KeyType::CompositeSigning, "15", Ok(kem_answer(&valid))),
+            (KeyType::Ed25519, "16", Ok(composite_answer(&c))),
+            (KeyType::HpkeMlKem1024P384, "17", Ok(ed_answer(&e))),
             // The host reports another role than the one requested.
             (KeyType::Ed25519, "18", Ok(as_identity(ed_answer(&e)))),
             (
-                KeyType::P256Signing,
+                KeyType::CompositeSigning,
                 "19",
-                Ok(as_identity(p256_answer(&valid))),
+                Ok(as_identity(composite_answer(&c))),
             ),
         ];
         for (key_type, key_id, public_key) in cases {
@@ -3080,9 +3132,9 @@ mod tests {
         let registry = CallbackKeyRegistry::unrecorded();
         let refused = generate_operational(
             &registry,
-            KeyType::P256Signing,
+            KeyType::HpkeMlKem1024P384,
             |_, _| async { Ok("x".to_owned()) },
-            |_| async { Ok(p256_answer(&p256(5))) },
+            |_| async { Ok(kem_answer(&kem(5))) },
             |_| async { Err(PlatformError::CustodyError("host destroy failed".into())) },
         )
         .await;
@@ -3092,9 +3144,9 @@ mod tests {
         assert!(msg.contains("host destroy failed"), "{msg}");
         let gone = generate_operational(
             &registry,
-            KeyType::P256Signing,
+            KeyType::HpkeMlKem1024P384,
             |_, _| async { Ok("x".to_owned()) },
-            |_| async { Ok(p256_answer(&p256(5))) },
+            |_| async { Ok(kem_answer(&kem(5))) },
             |_| async { Err(PlatformError::KeyNotFound) },
         )
         .await;
@@ -3110,15 +3162,15 @@ mod tests {
     /// so that refused key is destroyed.
     #[tokio::test]
     async fn a_refused_generation_spares_a_cached_id() {
-        let valid = p256(5);
+        let (_, valid) = composite(5);
         let e = ed(6);
         let registry = CallbackKeyRegistry::unrecorded();
         let destroyed = Log::default();
         let handle = generate_with(
             &registry,
-            KeyType::P256Signing,
+            KeyType::CompositeSigning,
             "7",
-            Ok(p256_answer(&valid)),
+            Ok(composite_answer(&valid)),
             &destroyed,
         )
         .await
@@ -3137,7 +3189,7 @@ mod tests {
         assert!(destroyed.lock().unwrap().is_empty(), "the held key is kept");
         assert_eq!(
             registry.get(&handle).unwrap().unwrap().key,
-            RegisteredKey::P256Signing(valid.public_key())
+            RegisteredKey::CompositeSigning(valid.clone())
         );
 
         let padded = generate_with(
@@ -3152,7 +3204,7 @@ mod tests {
         assert_eq!(*destroyed.lock().unwrap(), vec!["07".to_owned()]);
         assert_eq!(
             registry.get(&handle).unwrap().unwrap().key,
-            RegisteredKey::P256Signing(valid.public_key())
+            RegisteredKey::CompositeSigning(valid)
         );
     }
 
@@ -3160,7 +3212,7 @@ mod tests {
     #[test]
     fn register_refuses_a_cached_id() {
         let registry = CallbackKeyRegistry::unrecorded();
-        let held = RegisteredKey::P256Signing(p256(0x31).public_key());
+        let held = RegisteredKey::CompositeSigning(composite(0x31).1);
         live(&registry, 9, held.clone(), KeyRole::Operational);
         let other = RegisteredEntry {
             key: RegisteredKey::Ed25519(ed(0x32).verifying_key()),
@@ -3211,8 +3263,8 @@ mod tests {
     }
 
     /// `generate_operational` asks the host for an operational key and
-    /// `generate_identity` for an Ed25519 identity, and each caches the
-    /// requested role.
+    /// `generate_identity` for a composite identity (role byte `0x01`), and
+    /// each caches the requested role.
     #[tokio::test]
     async fn generate_operational_asks_the_host_for_operational() {
         let host = fake_host::FakeHost::default();
@@ -3287,7 +3339,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(sig.as_bytes().len(), 64);
+        let public = public_key(&registry, &identity, gpk).await.unwrap();
+        let vk = VerifyingKey::from_bytes(&public.as_bytes().try_into().unwrap()).unwrap();
+        vk.verify_strict(
+            b"hello",
+            &ed25519_dalek::Signature::from_bytes(&sig.as_bytes().try_into().unwrap()),
+        )
+        .unwrap();
         let pseudonym = derive_pseudonym(
             &registry,
             &identity,
@@ -3308,6 +3366,7 @@ mod tests {
             ed25519_dalek::SigningKey::from_bytes(&seed)
                 .verifying_key()
                 .as_bytes()
+                .as_slice()
         );
         assert_eq!(
             pseudonym.public_key(),
@@ -3338,7 +3397,7 @@ mod tests {
         ));
     }
 
-    /// Mints an Ed25519 key in `role` on `host` through a first registry
+    /// Mints a composite key in `role` on `host` through a first registry
     /// over `store`.
     async fn mint_on(
         host: &fake_host::FakeHost,
@@ -3352,7 +3411,7 @@ mod tests {
         match role {
             KeyRole::Identity => generate_identity(&first, mint, gpk, destroy).await,
             KeyRole::Operational => {
-                generate_operational(&first, KeyType::Ed25519, mint, gpk, destroy).await
+                generate_operational(&first, KeyType::CompositeSigning, mint, gpk, destroy).await
             }
         }
         .unwrap()
@@ -3460,18 +3519,18 @@ mod tests {
     }
 
     const KEY_EVENT: CustodyRecord = CustodyRecord {
-        key_type: KeyType::P256KeyEvent,
+        key_type: KeyType::CompositeKeyEvent,
         role: KeyRole::Operational,
     };
 
-    /// A registry with no record store mints no key-event key, and asks
-    /// the host nothing.
+    /// A host-callback custody mints no key-event key: the refusal needs no
+    /// registry and asks the host nothing.
     #[tokio::test]
     async fn unrecorded_registry_refuses_key_event_mint() {
         let registry = CallbackKeyRegistry::unrecorded();
-        let result = generate_key_event(&registry, no_host2, no_host, no_host).await;
+        let result = generate_key_event();
         assert!(
-            matches!(result, Err(PlatformError::Unsupported(_))),
+            matches!(result, Err(PlatformError::Unsupported(KEY_EVENT_REFUSAL))),
             "{result:?}"
         );
         assert_eq!(cached(&registry), 0);
@@ -3483,15 +3542,20 @@ mod tests {
     #[tokio::test]
     async fn generate_operational_refuses_the_key_event_type() {
         let (registry, store) = seeded(&[]).await;
-        let result =
-            generate_operational(&registry, KeyType::P256KeyEvent, no_host2, no_host, no_host)
-                .await;
+        let result = generate_operational(
+            &registry,
+            KeyType::CompositeKeyEvent,
+            no_host2,
+            no_host,
+            no_host,
+        )
+        .await;
         assert!(
             matches!(
                 result,
                 Err(PlatformError::WrongKeyType {
-                    expected: KeyType::P256Signing,
-                    actual: KeyType::P256KeyEvent
+                    expected: KeyType::CompositeSigning,
+                    actual: KeyType::CompositeKeyEvent
                 })
             ),
             "{result:?}"
@@ -3506,7 +3570,8 @@ mod tests {
     /// or role.
     #[tokio::test]
     async fn unrecorded_registry_refuses_sign_of_unminted_handle() {
-        let (recorded, _store) = seeded(&[(41, KeyType::Ed25519, KeyRole::Identity)]).await;
+        let (recorded, _store) =
+            seeded(&[(41, KeyType::CompositeSigning, KeyRole::Identity)]).await;
         refuses_every_entry_point_for_an_unminted_handle(&CallbackKeyRegistry::unrecorded()).await;
         refuses_every_entry_point_for_an_unminted_handle(&recorded).await;
     }
@@ -3514,11 +3579,19 @@ mod tests {
     async fn refuses_every_entry_point_for_an_unminted_handle<R: RecordSource>(
         registry: &CallbackKeyRegistry<R>,
     ) {
-        let change = scp_testing::conformance::key_custody::v41_signing_change();
+        let change = scp_testing::conformance::key_custody::inception_change().unwrap();
         let probe = CustodyProbe::fresh().unwrap();
         let h = KeyHandle::new(42);
         {
-            let signed = sign(registry, &h, &[0u8; 32], no_host2, no_host).await;
+            let signed = sign_composite(
+                registry,
+                &h,
+                &[0u8; 32],
+                SignatureContext::Active,
+                no_host3,
+                no_host,
+            )
+            .await;
             assert!(
                 matches!(signed, Err(PlatformError::KeyNotFound)),
                 "{signed:?}"
@@ -3528,10 +3601,11 @@ mod tests {
                 matches!(public, Err(PlatformError::KeyNotFound)),
                 "{public:?}"
             );
-            let agreed = dh_agree(registry, &h, &[4u8; 65], no_host2, no_host).await;
+            let opened = decapsulate(registry, &h, &valid_enc(), no_host2, no_host).await;
             assert!(
-                matches!(agreed, Err(PlatformError::KeyNotFound)),
-                "{agreed:?}"
+                matches!(opened, Err(PlatformError::KeyNotFound)),
+                "{:?}",
+                opened.map(|_| ())
             );
             let derived = derive_pseudonym(registry, &h, None, no_host, no_host).await;
             assert!(
@@ -3543,57 +3617,69 @@ mod tests {
                 matches!(destroyed, Err(PlatformError::KeyNotFound)),
                 "{destroyed:?}"
             );
-            let changed = sign_change(registry, &h, &change, no_host2, no_host).await;
-            assert_eq!(changed, Err(KeyEventSignError::MemberNotFound));
-            let probed = sign_probe(registry, &h, &probe, no_host2, no_host).await;
+            // Stub — see PQ-012: key-event signing is refused before any
+            // handle is read, so an unminted handle gets the same refusal.
+            let changed = sign_change(&change);
+            assert_eq!(
+                changed,
+                Err(KeyEventSignError::Unsupported(KEY_EVENT_REFUSAL))
+            );
+            let probed = sign_probe(&probe);
             assert!(
-                matches!(probed, Err(KeyEventSignError::MemberNotFound)),
+                matches!(
+                    probed,
+                    Err(KeyEventSignError::Unsupported(KEY_EVENT_REFUSAL))
+                ),
                 "{probed:?}"
             );
             assert_eq!(cached(registry), 0);
         }
     }
 
-    /// A key-event mint writes its record before it returns, so a new
-    /// registry over the same records with an empty cache refuses the key's
-    /// raw signing with no host call, even after the host starts reporting
-    /// it as a P-256 signing key; the misreported answer disagrees with the
-    /// record, so the key-event path refuses it too.
+    /// A host-callback custody refuses the key-event mint, `sign_change`
+    /// and `sign_probe` with the unsupported refusal and no host call, and
+    /// writes no record (`17-persistence-and-storage.md` §17.8). A key-event
+    /// record that an earlier store holds still refuses raw signing with no
+    /// host call, even when the host reports that key as a composite signing
+    /// key.
     #[tokio::test]
-    async fn key_event_mint_records_before_return() {
+    async fn key_events_are_refused_without_host_call() {
         let host = fake_host::FakeHost::default();
         let host = &host;
         let store = store_in(3);
-        let minted = over(&store);
-        let gpk = |id: String| async move { host.get_public_key(&id) };
-        let handle = generate_key_event(
-            &minted,
-            |t, r| async move { host.generate_keypair(t, r) },
-            gpk,
-            |id| async move { host.destroy_key(&id) },
-        )
-        .await
-        .unwrap();
-        assert_eq!(store.get(handle).await.unwrap(), Some(KEY_EVENT));
+        let registry = over(&store);
+        assert!(matches!(
+            generate_key_event(),
+            Err(PlatformError::Unsupported(KEY_EVENT_REFUSAL))
+        ));
+        let change = scp_testing::conformance::key_custody::inception_change().unwrap();
         assert_eq!(
-            public_key(&minted, &handle, gpk)
-                .await
-                .unwrap()
-                .as_bytes()
-                .len(),
-            33
+            sign_change(&change),
+            Err(KeyEventSignError::Unsupported(KEY_EVENT_REFUSAL))
         );
-        drop(minted);
+        assert!(matches!(
+            sign_probe(&CustodyProbe::fresh().unwrap()),
+            Err(KeyEventSignError::Unsupported(KEY_EVENT_REFUSAL))
+        ));
+        assert_eq!(host.calls("generate_keypair"), 0);
+        assert_eq!(store.get(KeyHandle::new(1)).await.unwrap(), None);
 
-        host.report_as(&handle.id().to_string(), KeyType::P256Signing)
+        let key_id = host
+            .generate_keypair(KeyType::CompositeSigning, KeyRole::Operational)
             .unwrap();
-        let rebuilt = over(&store);
-        let (signs, lookups) = (host.calls("sign"), host.calls("get_public_key"));
-        let refused = sign(
-            &rebuilt,
+        let handle = KeyHandle::new(key_id.parse().unwrap());
+        store
+            .put(handle, KeyType::CompositeKeyEvent, KeyRole::Operational)
+            .await
+            .unwrap();
+        let gpk = |id: String| async move { host.get_public_key(&id) };
+        let (signs, lookups) = (host.calls("sign_composite"), host.calls("get_public_key"));
+        let refused = sign_composite(
+            &registry,
             &handle,
             &[0x5a; 32],
-            |id, data| async move { host.sign(&id, &data) },
+            SignatureContext::Root,
+            |id, data, context| async move { host.sign_composite(&id, &data, &context) },
             gpk,
         )
         .await;
@@ -3601,32 +3687,17 @@ mod tests {
             matches!(
                 refused,
                 Err(PlatformError::WrongKeyType {
-                    expected: KeyType::P256Signing,
-                    actual: KeyType::P256KeyEvent
+                    expected: KeyType::CompositeSigning,
+                    actual: KeyType::CompositeKeyEvent
                 })
             ),
             "{refused:?}"
         );
         assert_eq!(
-            (host.calls("sign"), host.calls("get_public_key")),
+            (host.calls("sign_composite"), host.calls("get_public_key")),
             (signs, lookups)
         );
-
-        let change = scp_testing::conformance::key_custody::v41_signing_change();
-        let disagreeing = sign_change(
-            &rebuilt,
-            &handle,
-            &change,
-            |id, data| async move { host.sign(&id, &data) },
-            gpk,
-        )
-        .await;
-        assert!(
-            matches!(disagreeing, Err(KeyEventSignError::Substrate(_))),
-            "{disagreeing:?}"
-        );
-        assert_eq!(host.calls("sign"), signs);
-        assert_eq!(cached(&rebuilt), 0);
+        assert_eq!(cached(&registry), 0);
     }
 
     /// A key whose record write fails is destroyed on the host and not
@@ -3640,7 +3711,7 @@ mod tests {
             fail_put: true,
             fail_remove: false,
         });
-        let result = generate_key_event(
+        let result = generate_identity(
             &registry,
             |t, r| async move { host.generate_keypair(t, r) },
             |id: String| async move { host.get_public_key(&id) },
@@ -3661,18 +3732,18 @@ mod tests {
     /// role.
     #[tokio::test]
     async fn resolve_refuses_host_answer_disagreeing_with_record() {
-        let k = p256(0x95);
-        let e = ed(0x96);
+        let k = kem(0x95);
+        let (_, c) = composite(0x96);
         let (registry, _store) = seeded(&[
-            (5, KeyType::P256KeyEvent, KeyRole::Operational),
-            (6, KeyType::Ed25519, KeyRole::Identity),
-            (7, KeyType::HpkeP256, KeyRole::Operational),
+            (5, KeyType::CompositeSigning, KeyRole::Operational),
+            (6, KeyType::CompositeSigning, KeyRole::Identity),
+            (7, KeyType::HpkeMlKem1024P384, KeyRole::Operational),
         ])
         .await;
         for (id, a) in [
-            (5, p256_answer(&k)),
-            (6, ed_answer(&e)),
-            (7, as_identity(hpke_answer(&k))),
+            (5, kem_answer(&k)),
+            (6, composite_answer(&c)),
+            (7, as_identity(kem_answer(&k))),
         ] {
             let calls = AtomicUsize::new(0);
             let h = KeyHandle::new(id);
@@ -3686,39 +3757,104 @@ mod tests {
         }
         let calls = AtomicUsize::new(0);
         let h = KeyHandle::new(6);
-        public_key(&registry, &h, lookup(&as_identity(ed_answer(&e)), &calls))
-            .await
-            .unwrap();
+        public_key(
+            &registry,
+            &h,
+            lookup(&as_identity(composite_answer(&c)), &calls),
+        )
+        .await
+        .unwrap();
         assert_eq!(registry.get(&h).unwrap().unwrap().role, KeyRole::Identity);
     }
 
-    /// A key-event record refuses `sign`, `dh_agree` and both derivations
+    /// `sign` is the Ed25519 signature: a composite or HPKE key is
+    /// `WrongKeyType` with no host sign call, and an Ed25519 key's host answer
+    /// that does not verify over the data is refused.
+    #[tokio::test]
+    async fn ed25519_sign_refuses_other_key_types_and_bad_answers() {
+        let (_, c) = composite(0x97);
+        let (registry, _store) = seeded(&[
+            (5, KeyType::CompositeSigning, KeyRole::Operational),
+            (6, KeyType::Ed25519, KeyRole::Identity),
+        ])
+        .await;
+        let calls = AtomicUsize::new(0);
+        let refused = sign(
+            &registry,
+            &KeyHandle::new(5),
+            b"data",
+            |_, _| async { panic!("no sign call for a composite key") },
+            lookup(&composite_answer(&c), &calls),
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(PlatformError::WrongKeyType {
+                    expected: KeyType::Ed25519,
+                    actual: KeyType::CompositeSigning
+                })
+            ),
+            "{refused:?}"
+        );
+        let key = ed(0x42);
+        let answer = HostPublicKey {
+            key_type: KeyType::Ed25519,
+            public_key: key.verifying_key().to_bytes().to_vec(),
+            role: KeyRole::Identity,
+        };
+        let calls = AtomicUsize::new(0);
+        let bad = sign(
+            &registry,
+            &KeyHandle::new(6),
+            b"data",
+            |_, data| async move { Ok(ed(0x43).sign(&data).to_bytes().to_vec()) },
+            lookup(&answer, &calls),
+        )
+        .await;
+        assert!(
+            matches!(bad, Err(PlatformError::CustodyError(_))),
+            "{bad:?}"
+        );
+    }
+
+    /// A key-event record refuses `sign`, `decapsulate` and both derivations
     /// before any host call (spec 09 §9.7.4.2 R10).
     #[tokio::test]
     async fn sign_refuses_key_event_record_without_host_call() {
-        let (registry, _store) = seeded(&[(5, KeyType::P256KeyEvent, KeyRole::Operational)]).await;
+        let (registry, _store) =
+            seeded(&[(5, KeyType::CompositeKeyEvent, KeyRole::Operational)]).await;
         let h = KeyHandle::new(5);
-        let signed = sign(&registry, &h, &[0u8; 32], no_host2, no_host).await;
+        let signed = sign_composite(
+            &registry,
+            &h,
+            &[0u8; 32],
+            SignatureContext::Root,
+            no_host3,
+            no_host,
+        )
+        .await;
         assert!(
             matches!(
                 signed,
                 Err(PlatformError::WrongKeyType {
-                    expected: KeyType::P256Signing,
-                    actual: KeyType::P256KeyEvent
+                    expected: KeyType::CompositeSigning,
+                    actual: KeyType::CompositeKeyEvent
                 })
             ),
             "{signed:?}"
         );
-        let agreed = dh_agree(&registry, &h, &[4u8; 65], no_host2, no_host).await;
+        let opened = decapsulate(&registry, &h, &valid_enc(), no_host2, no_host).await;
         assert!(
             matches!(
-                agreed,
+                opened,
                 Err(PlatformError::WrongKeyType {
-                    expected: KeyType::HpkeP256,
-                    actual: KeyType::P256KeyEvent
+                    expected: KeyType::HpkeMlKem1024P384,
+                    actual: KeyType::CompositeKeyEvent
                 })
             ),
-            "{agreed:?}"
+            "{:?}",
+            opened.map(|_| ())
         );
         for epoch in [None, Some(3)] {
             let derived = derive_pseudonym(&registry, &h, epoch, no_host, no_host).await;
@@ -3730,99 +3866,36 @@ mod tests {
         assert_eq!(cached(&registry), 0);
     }
 
-    /// Only a key-event record signs a change or a probe; every other
-    /// record is refused with no host call.
+    /// Every record, a composite signing key, an identity and an HPKE key
+    /// included, gets the key-event refusal with no host call: a
+    /// host-callback custody signs no change or probe.
     #[tokio::test]
     async fn key_event_signing_refuses_other_records_without_host_call() {
         let (registry, _store) = seeded(&[
-            (5, KeyType::P256Signing, KeyRole::Operational),
-            (6, KeyType::Ed25519, KeyRole::Identity),
-            (7, KeyType::HpkeP256, KeyRole::Operational),
+            (5, KeyType::CompositeSigning, KeyRole::Operational),
+            (6, KeyType::CompositeSigning, KeyRole::Identity),
+            (7, KeyType::HpkeMlKem1024P384, KeyRole::Operational),
         ])
         .await;
-        let change = scp_testing::conformance::key_custody::v41_signing_change();
+        let change = scp_testing::conformance::key_custody::inception_change().unwrap();
         let probe = CustodyProbe::fresh().unwrap();
         for id in [5, 6, 7] {
-            let h = KeyHandle::new(id);
-            let changed = sign_change(&registry, &h, &change, no_host2, no_host).await;
-            assert_eq!(changed, Err(KeyEventSignError::WrongKeyType), "{id}");
-            let probed = sign_probe(&registry, &h, &probe, no_host2, no_host).await;
+            let changed = sign_change(&change);
+            assert_eq!(
+                changed,
+                Err(KeyEventSignError::Unsupported(KEY_EVENT_REFUSAL)),
+                "{id}"
+            );
+            let probed = sign_probe(&probe);
             assert!(
-                matches!(probed, Err(KeyEventSignError::WrongKeyType)),
+                matches!(
+                    probed,
+                    Err(KeyEventSignError::Unsupported(KEY_EVENT_REFUSAL))
+                ),
                 "{id}: {probed:?}"
             );
         }
         assert_eq!(cached(&registry), 0);
-    }
-
-    /// `sign_change` hands the host exactly the change digest and
-    /// `sign_probe` exactly the probe's raw digest; each host DER high-`s`
-    /// answer comes back as a raw low-`s` signature that verifies under the
-    /// key, and a host signature that does not verify is refused.
-    #[tokio::test]
-    async fn key_event_signing_hands_the_host_the_digest() {
-        let host = fake_host::FakeHost::default();
-        let host = &host;
-        let (registry, _store) = seeded(&[]).await;
-        let gpk = |id: String| async move { host.get_public_key(&id) };
-        let handle = generate_key_event(
-            &registry,
-            |t, r| async move { host.generate_keypair(t, r) },
-            gpk,
-            |id| async move { host.destroy_key(&id) },
-        )
-        .await
-        .unwrap();
-        let key: [u8; 33] = public_key(&registry, &handle, gpk)
-            .await
-            .unwrap()
-            .as_bytes()
-            .try_into()
-            .unwrap();
-        let point = scp_crypto::p256::P256PublicKey::from_sec1(&key).unwrap();
-        let seen = std::sync::Mutex::new(Vec::new());
-        let seen = &seen;
-        let recording = |id: String, data: Vec<u8>| {
-            seen.lock().unwrap().push(data.clone());
-            async move { host.sign(&id, &data) }
-        };
-
-        let change = scp_testing::conformance::key_custody::v41_signing_change();
-        let IndexedSignature::Raw { signature } =
-            sign_change(&registry, &handle, &change, recording, gpk)
-                .await
-                .unwrap()
-        else {
-            panic!("a callback custody signs the raw form");
-        };
-        scp_crypto::p256::verify_prehash_strict(&point, &change.digest(), &signature).unwrap();
-        let probe = CustodyProbe::fresh().unwrap();
-        sign_probe(&registry, &handle, &probe, recording, gpk)
-            .await
-            .unwrap()
-            .verify(&probe, &key)
-            .unwrap();
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![change.digest().to_vec(), probe.raw_digest().to_vec()]
-        );
-        let host_sig = host
-            .sign(&handle.id().to_string(), &change.digest())
-            .unwrap();
-        assert_ne!(host_sig.as_slice(), signature.as_slice());
-
-        let junk = sign_change(
-            &registry,
-            &handle,
-            &change,
-            |_, _| async { Ok(vec![0x11u8; 64]) },
-            gpk,
-        )
-        .await;
-        assert!(
-            matches!(junk, Err(KeyEventSignError::Substrate(_))),
-            "{junk:?}"
-        );
     }
 
     /// Two providers that hand out the same key id keep separate records
@@ -3841,12 +3914,12 @@ mod tests {
         let h = KeyHandle::new(5);
         a.store()
             .unwrap()
-            .put(h, KeyType::P256KeyEvent, KeyRole::Operational)
+            .put(h, KeyType::CompositeKeyEvent, KeyRole::Operational)
             .await
             .unwrap();
         b.store()
             .unwrap()
-            .put(h, KeyType::Ed25519, KeyRole::Identity)
+            .put(h, KeyType::CompositeSigning, KeyRole::Identity)
             .await
             .unwrap();
         destroy_key(&b, &h, |_| async { Ok(()) }).await.unwrap();
@@ -3861,7 +3934,7 @@ mod tests {
     async fn host_absent_destroy_drops_the_record() {
         let (registry, store) = seeded(&[
             (5, KeyType::Ed25519, KeyRole::Operational),
-            (6, KeyType::P256KeyEvent, KeyRole::Operational),
+            (6, KeyType::CompositeKeyEvent, KeyRole::Operational),
             (7, KeyType::Ed25519, KeyRole::Operational),
         ])
         .await;
@@ -3927,7 +4000,7 @@ mod tests {
         first
             .store()
             .unwrap()
-            .put(h, KeyType::P256KeyEvent, KeyRole::Operational)
+            .put(h, KeyType::CompositeKeyEvent, KeyRole::Operational)
             .await
             .unwrap();
 
@@ -3982,6 +4055,72 @@ mod tests {
             .expect("the namespace is free once the adapter dropped");
         assert_eq!(close_for_reopen(&mut slot), Err(ReopenRefusal::Closed));
         assert!(ReopenRefusal::InFlight.to_string().contains("in flight"));
+    }
+
+    /// A composite testing seed signs the whole preimage under the context
+    /// it is given, and the signature verifies there and nowhere else; it
+    /// refuses the recovery context. A recovery seed signs under the
+    /// recovery context alone. An unknown kind or context string is refused,
+    /// and the `Debug` form names the kind only.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn testing_key_event_seeds_sign_under_their_context() {
+        let preimage = b"a whole key-event preimage";
+        let composite = TestingKeyEventSeed::generate("composite").unwrap();
+        assert_eq!(composite.kind(), TestingKeyEventKind::Composite);
+        assert_eq!(
+            composite.public_key().len(),
+            scp_crypto::composite::PUBLIC_KEY_LEN
+        );
+        let field = composite.sign(preimage, "SCP-ROOT-SIGNATURE-V1").unwrap();
+        let field = ScpSignature::decode(&field).unwrap();
+        let key = CompositePublicKey::from_bytes(composite.public_key()).unwrap();
+        scp_crypto::composite::verify(&key, preimage, SignatureContext::Root, field.signature())
+            .unwrap();
+        assert!(
+            scp_crypto::composite::verify(
+                &key,
+                preimage,
+                SignatureContext::Active,
+                field.signature()
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            composite.sign(preimage, "SCP-RECOVERY-SIGNATURE-V1"),
+            Err(PlatformError::CustodyError(_))
+        ));
+
+        let recovery = TestingKeyEventSeed::generate("recovery").unwrap();
+        assert_eq!(recovery.kind().as_str(), "recovery");
+        let public =
+            scp_crypto::slh_dsa::SlhDsaPublicKey::from_bytes(recovery.public_key()).unwrap();
+        let signature = recovery
+            .sign(
+                preimage,
+                signature_context_name(SignatureContext::Recovery).as_str(),
+            )
+            .unwrap();
+        assert_eq!(signature.len(), scp_crypto::slh_dsa::SIGNATURE_LEN);
+        scp_crypto::slh_dsa::verify(&public, preimage, SignatureContext::Recovery, &signature)
+            .unwrap();
+        assert!(matches!(
+            recovery.sign(preimage, "SCP-ROOT-SIGNATURE-V1"),
+            Err(PlatformError::CustodyError(_))
+        ));
+
+        assert!(matches!(
+            TestingKeyEventSeed::generate("p256"),
+            Err(PlatformError::CustodyError(_))
+        ));
+        assert!(matches!(
+            composite.sign(preimage, "SCP-NOT-A-CONTEXT"),
+            Err(PlatformError::CustodyError(_))
+        ));
+        assert_eq!(
+            format!("{composite:?}"),
+            "TestingKeyEventSeed { kind: Composite, .. }"
+        );
     }
 
     /// The fake host meets the host contract's key-id rule, and the check

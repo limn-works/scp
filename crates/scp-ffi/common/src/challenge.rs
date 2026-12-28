@@ -977,36 +977,47 @@ where
     Ok(unsigned.with_subject_signature(signature.to_vec()))
 }
 
-/// The P-256 counterpart of [`respond_to_challenge`] (SCP-407 criterion 6).
+/// The composite counterpart of [`respond_to_challenge`], beside it with no
+/// production caller until SCP-406 swaps the call site.
 ///
-/// The request's signature verifies under the challenger's current `#active`
-/// key, read from `verifier`, the challenger's resolved key state, and the
-/// response is signed under the subject's P-256 `#active` key through
-/// `signer`.
+/// The request's composite signature verifies under the challenger's
+/// current `#active` key, read from `verifier`, the challenger's resolved
+/// key state. The response's preimage `P` is signed whole under
+/// `SCP-ACTIVE-SIGNATURE-V1` through `signer`, never its digest `D_r`
+/// (`09-security-model.md` §9.5, §9.7.1). `request_json` is a
+/// [`CompositeChallengeRequest`](scp_protocol::trust::challenge_composite::CompositeChallengeRequest),
+/// and the answer a
+/// [`CompositeChallengeResponse`](scp_protocol::trust::challenge_composite::CompositeChallengeResponse)
+/// carrying the 4,732-byte signature field; main's Ed25519
+/// [`ChallengeRequest`] and [`ChallengeResponse`] stay with
+/// [`respond_to_challenge`].
 ///
 /// # Errors
 ///
-/// - [`ChallengeOpError::Context`] when the signer is not P-256, or the
-///   custody failure from signing.
+/// - [`ChallengeOpError::Context`] with the custody failure from signing.
 /// - [`ChallengeOpError::Trust`] with `ResponseTooLarge` for an oversized
 ///   request, and every refusal of
-///   `scp_protocol::trust::challenge_p256::challenge_response_unsigned_p256`.
+///   `scp_protocol::trust::challenge_composite::challenge_response_unsigned_composite`.
 /// - [`ChallengeOpError::MalformedJson`] naming the first argument that
 ///   does not decode.
-pub async fn respond_to_challenge_p256(
-    signer: &CommandSigner,
+pub async fn respond_to_challenge_composite(
+    signer: &scp_core::context::actor::composite_signer::CompositeCommandSigner,
     verifier: &scp_kel::ResolvedState,
     subject: &str,
     request_json: &str,
     outputs_json: &str,
     attempt: u32,
-) -> Result<ChallengeResponse, ChallengeOpError> {
-    use scp_protocol::trust::challenge_p256::{challenge_response_unsigned_p256, response_digest};
+) -> Result<scp_protocol::trust::challenge_composite::CompositeChallengeResponse, ChallengeOpError>
+{
+    use scp_protocol::trust::challenge_composite::{
+        CompositeChallengeRequest, CompositeChallengeResponse, challenge_response_preimage,
+        challenge_response_unsigned_composite,
+    };
 
     check_challenge_json_bounds(request_json.as_bytes())?;
-    let request: ChallengeRequest = decode!(JsonInput::Challenge, request_json)?;
+    let request: CompositeChallengeRequest = decode!(JsonInput::Challenge, request_json)?;
     let outputs: Vec<TestOutput> = decode!(JsonInput::Outputs, outputs_json)?;
-    let unsigned = challenge_response_unsigned_p256(
+    let unsigned = challenge_response_unsigned_composite(
         &request,
         subject,
         attempt,
@@ -1015,9 +1026,12 @@ pub async fn respond_to_challenge_p256(
         std::time::SystemTime::now(),
         &SystemClock,
     )?;
-    let digest = response_digest(unsigned.response())?;
-    let signature = signer.sign_bounded_p256(&digest).await?;
-    Ok(unsigned.with_subject_signature(signature.to_vec()))
+    let preimage = challenge_response_preimage(unsigned.response())?;
+    let signature = signer.sign_bounded(&preimage).await?;
+    Ok(CompositeChallengeResponse::new(
+        unsigned.response().clone(),
+        signature,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1721,5 +1735,5 @@ pub async fn check_capability_requirements(
 mod tests;
 
 #[cfg(test)]
-#[path = "challenge_p256_tests.rs"]
-mod p256_tests;
+#[path = "challenge_composite_tests.rs"]
+mod composite_tests;

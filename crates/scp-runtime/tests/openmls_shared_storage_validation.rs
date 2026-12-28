@@ -88,6 +88,13 @@ impl<A: OpenMlsStorageAdapter + Send + Sync> OpenMlsStorageAdapter for SlowAdapt
     }
 }
 
+/// A fresh MLKEM1024-P384 wrapping key for a leaf's `0xFF01`.
+fn wrapping_key() -> scp_crypto::mlkem1024p384::MlKem1024P384PublicKey {
+    scp_protocol::crypto::sender_keys::key_protocol_verify::generate_wrapping_keypair()
+        .expect("a wrapping key generates")
+        .0
+}
+
 fn test_credential(name: &str) -> ScpCredential {
     ScpCredential::new(format!("did:dht:z6Mk{name}"), None, SigningKeyId::Active)
         .expect("credential")
@@ -103,20 +110,14 @@ async fn drive_actor(
 ) -> (Vec<u8>, u64, usize, Vec<u8>) {
     let cred = test_credential(name);
     let mut grp = backend
-        .create_group(
-            &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
-        )
+        .create_group(&cred, &wrapping_key())
         .await
         .expect("create_group");
 
     // Add a second member so we have a real epoch advance.
     let other_cred = test_credential(&format!("{name}-bob"));
     let draft = backend
-        .prepare_key_package(
-            &scp_did::DID(other_cred.did.clone()),
-            &scp_crypto::p256::testing::uncompressed_point_for(&other_cred.did),
-        )
+        .prepare_key_package(&scp_did::DID(other_cred.did.clone()), &wrapping_key())
         .await
         .expect("prepare_kp");
     // The attestation is signed by a local key; this test checks storage, not

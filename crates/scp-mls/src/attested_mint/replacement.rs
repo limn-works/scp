@@ -46,38 +46,40 @@ use crate::leaf_key::LeafSigner;
 use openmls::prelude::*;
 use openmls_traits::OpenMlsProvider;
 use scp_clock::Clock;
-use scp_crypto::p256::P256PublicKey;
+use scp_crypto::composite::CompositePublicKey;
+use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
 use scp_did::Identifier;
 use scp_kel::MaybeSend;
 use scp_protocol::context::key_positions::LeafRole;
 
 use super::{
     AttestationSigner, AttestedMintProvider, BuiltLeaf, RecordedDraws, RecordedRand,
-    RecordedRandError, attestation_lifetime, credential_with_key, leaf_extensions, port_key,
-    sign_draft, signer_key, unsigned_attestation,
+    RecordedRandError, attestation_lifetime, credential_with_key, leaf_extensions, sign_draft,
+    signer_key, unsigned_attestation,
 };
 use crate::capabilities::scp_leaf_capabilities;
 use crate::credential::LeafCredential;
 use crate::error::{MlsError, SignerDefect};
 use crate::governance_leaf_block::{GovernanceLeafBlockInput, seal_block};
 use crate::group::{SCP_CIPHERSUITE, ScpMlsGroup, build_own_commit, serialize_out};
+use crate::keypackage_attestation::composite::InitKeyBinding;
 use crate::keypackage_attestation::{leaf_encryption_key, leaf_public_key};
-use crate::leaf_attestation::LeafAttestation;
-use crate::wrapping_extension::SCP_WRAPPING_KEY_EXTENSION_TYPE;
+use crate::leaf_attestation::{LeafAttestation, UnsignedLeafAttestation};
+use crate::wrapping_extension::extract_wrapping_key;
 
 /// The inputs of [`propose_attested_update`] and
 /// [`commit_with_attested_path`].
 pub struct ReplacementMint<'a, S> {
-    /// The 65-byte uncompressed P-256 wrapping key the new leaf carries in
-    /// `0xFF01` (§9.16.1), or `None` to keep the value of the own leaf's
-    /// `0xFF01`.
-    pub wrapping_key: Option<&'a [u8; 65]>,
+    /// The 1,665-byte MLKEM1024-P384 wrapping key the new leaf carries in
+    /// `0xFF01` (§9.16.1) and preimage field 5, or `None` to keep the value
+    /// of the own leaf's `0xFF01`.
+    pub wrapping_key: Option<&'a MlKem1024P384PublicKey>,
     /// The clock the attestation's window is read from (§9.5.2 fields 9
     /// and 10).
     pub clock: &'a dyn Clock,
-    /// The port that signs the attestation with the key of the role the own
-    /// leaf's attestation names: the identity's `#active` key on a member's
-    /// leaf, the leaf operator's host key on a context leaf.
+    /// The port that signs the attestation with the composite key of the
+    /// role the own leaf's attestation names: the identity's `#active` key on
+    /// a member's leaf, the leaf operator's host key on a context leaf.
     pub signer: &'a S,
 }
 
@@ -108,22 +110,21 @@ pub struct AttestedCommit {
 /// The new leaf copies `identifier` and `role` from the own leaf's
 /// attestation, declares [`scp_leaf_capabilities`], and carries `0xFF01` and
 /// `0xFF03`; its credential is a [`LeafCredential`] naming the same identity
-/// and role. The attestation's `init_key` is the leaf's encryption key
-/// (§9.5.2 field 4). The proposal is queued in the group, which holds the
+/// and role. The leaf's source is `update`, so preimage field 4 is
+/// `SHA-256(encryption_key)` and the body's binding byte is `0x00` (§9.5.2).
+/// The proposal is queued in the group, which holds the
 /// new leaf's signer and keeps signing with its old one until a Commit that
 /// carries the proposal merges.
 ///
 /// # Errors
 ///
-/// - [`MlsError::AttestationSignerNotP256`] if the port's key is not a
-///   compressed P-256 point.
 /// - [`MlsError::GroupDestroyed`] if the group has been destroyed.
 /// - [`MlsError::CommitAlreadyPending`] if the group holds a pending Commit.
 /// - [`MlsError::OwnLeafNotAttested`] if the own leaf carries no `0xFF03`,
 ///   and [`MlsError::LeafAttestationDecode`] if its `0xFF03` does not
 ///   decode.
-/// - [`MlsError::ExtensionError`] if the wrapping key is not an uncompressed
-///   P-256 point, or the own leaf has no `0xFF01` to keep.
+/// - [`MlsError::ExtensionError`] if the own leaf has no `0xFF01` to keep,
+///   or its `0xFF01` is not a 1,665-byte MLKEM1024-P384 key.
 /// - [`MlsError::KeyPackageLifetimeInvalid`] if the clock's window is longer
 ///   than `MAX_KEYPACKAGE_ATTESTATION_LIFETIME` or empty.
 /// - [`MlsError::AttestationSign`] if the port fails to sign.
@@ -237,14 +238,14 @@ pub fn merge_attested_commit(group: &mut ScpMlsGroup) -> Result<(), MlsError> {
 struct ReplacementLeaf {
     signer: LeafSigner,
     credential: Vec<u8>,
-    wrapping_key: [u8; 65],
+    wrapping_key: MlKem1024P384PublicKey,
 }
 
 /// What pass 1 of a replacement mint produced: the unsigned attestation, the
 /// recorded draws, the new leaf, and the Commit's `authenticated_data`. It
 /// holds the signer and the draws, so it has no `Debug`.
 struct ReplacementDraft {
-    attestation: LeafAttestation,
+    attestation: UnsignedLeafAttestation,
     draws: RecordedDraws,
     leaf: ReplacementLeaf,
     aad: Vec<u8>,
@@ -254,7 +255,7 @@ struct ReplacementDraft {
 struct ReplacementPlan {
     identifier: Identifier,
     role: LeafRole,
-    active_key: [u8; 33],
+    active_key: CompositePublicKey,
     window: (u64, u64),
     leaf: ReplacementLeaf,
 }
@@ -265,7 +266,7 @@ fn plan_replacement<S: AttestationSigner>(
     group: &ScpMlsGroup,
     mint: &ReplacementMint<'_, S>,
 ) -> Result<ReplacementPlan, MlsError> {
-    let active_key = port_key(mint.signer)?;
+    let active_key = mint.signer.attesting_key().clone();
     if group.signer.is_none() {
         return Err(MlsError::GroupDestroyed);
     }
@@ -276,20 +277,12 @@ fn plan_replacement<S: AttestationSigner>(
     let own = g
         .own_leaf_node()
         .ok_or(MlsError::InvalidSigner(SignerDefect::NoOwnLeaf))?;
-    let replaced =
-        LeafAttestation::extract(own.extensions())?.ok_or(MlsError::OwnLeafNotAttested)?;
+    let replaced = LeafAttestation::extract(own)?.ok_or(MlsError::OwnLeafNotAttested)?;
     let wrapping_key = match mint.wrapping_key {
-        Some(key) => *key,
-        None => own
-            .extensions()
-            .unknown(SCP_WRAPPING_KEY_EXTENSION_TYPE)
-            .and_then(|extension| <[u8; 65]>::try_from(extension.0.as_slice()).ok())
-            .ok_or_else(|| {
-                MlsError::ExtensionError("the own leaf carries no 65-byte 0xFF01".to_owned())
-            })?,
+        Some(key) => key.clone(),
+        None => extract_wrapping_key(own.extensions())?
+            .ok_or_else(|| MlsError::ExtensionError("the own leaf carries no 0xFF01".to_owned()))?,
     };
-    P256PublicKey::from_uncompressed(&wrapping_key)
-        .map_err(|e| MlsError::ExtensionError(format!("wrapping key: {e}")))?;
     let lifetime = attestation_lifetime(mint.clock)?;
     let credential = LeafCredential {
         identifier: replaced.identifier,
@@ -346,7 +339,7 @@ fn built_replacement(
     attestation: Option<&LeafAttestation>,
 ) -> Result<BuiltLeaf, MlsError> {
     if let Some(attestation) = attestation
-        && LeafAttestation::extract(leaf.extensions())?.as_ref() != Some(attestation)
+        && LeafAttestation::extract(leaf)?.as_ref() != Some(attestation)
     {
         return Err(MlsError::KeyPackageMintNonDeterministic);
     }
@@ -354,7 +347,7 @@ fn built_replacement(
     Ok(BuiltLeaf {
         signature_key: leaf_public_key(leaf.signature_key().as_slice())?,
         encryption_key,
-        init_key: encryption_key,
+        init_key_binding: InitKeyBinding::LeafOnly,
         not_before: window.0,
         not_after: window.1,
     })

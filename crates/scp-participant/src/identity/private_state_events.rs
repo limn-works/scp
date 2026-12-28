@@ -373,16 +373,18 @@ pub enum IdentityPrivateStateEvent {
     // -------------------------------------------------------------------
     /// Enroll a new device in the identity's device registry.
     ///
-    /// The device's DHKEM(P-256) public key is the recipient of the
-    /// HPKE-wrapped PSK distribution (§3.7.2).
+    /// The device's MLKEM1024-P384 public key is the recipient of the
+    /// HPKE-wrapped PSK distribution (`03-identity.md` §3.7.2).
     ///
     /// Commutative for different device IDs.
     EnrollDevice {
         /// Unique device identifier.
         device_id: String,
-        /// Device's DHKEM(P-256) public key (65-byte uncompressed point) for
-        /// HPKE key wrapping; decoding validates the point (§9.5).
-        device_hpke_pubkey: scp_protocol::crypto::hpke::p256::P256Point,
+        /// Device's 1,665-byte MLKEM1024-P384 public key for HPKE key
+        /// wrapping (§3.7.2); decoding runs §9.5 key validation and refuses
+        /// any other length.
+        #[serde(with = "scp_protocol::crypto::hpke::mlkem1024p384::serde_public_key")]
+        device_hpke_pubkey: scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
         /// Human-readable device name (e.g., "iPhone 15", "`MacBook` Pro").
         device_name: String,
         /// Unix timestamp (milliseconds) when the device was enrolled.
@@ -537,12 +539,78 @@ impl IdentityPrivateStateEvent {
 mod tests {
     use super::*;
 
-    /// A valid P-256 point for a device key field.
-    fn test_point(seed: u8) -> scp_protocol::crypto::hpke::p256::P256Point {
-        scp_protocol::crypto::hpke::p256::P256Point::try_from(
-            scp_crypto::p256::testing::valid_uncompressed_point(seed),
-        )
-        .unwrap()
+    use scp_crypto::mlkem1024p384::{MlKem1024P384PrivateKey, decapsulate};
+
+    /// A device's MLKEM1024-P384 key from a nonzero seed.
+    fn device_key(seed: u8) -> MlKem1024P384PrivateKey {
+        MlKem1024P384PrivateKey::from_seed(&zeroize::Zeroizing::new([seed | 0x80; 32])).unwrap()
+    }
+
+    /// A valid public key for a device key field.
+    fn test_point(seed: u8) -> scp_crypto::mlkem1024p384::MlKem1024P384PublicKey {
+        device_key(seed).public_key()
+    }
+
+    /// PQ-007 criterion 4: a PSK sealed under §3.7.2's `info` to the key an
+    /// `EnrollDevice` event carries, after the event's JSON round trip, opens
+    /// under MLKEM1024-P384 through custody decapsulation.
+    #[test]
+    fn private_state_events_hpke_round_trips_mlkem1024p384() {
+        use scp_protocol::crypto::hpke::mlkem1024p384;
+        let device = device_key(0x21);
+        let event = IdentityPrivateStateEvent::EnrollDevice {
+            device_id: "dev-001".to_owned(),
+            device_hpke_pubkey: device.public_key(),
+            device_name: "Phone".to_owned(),
+            enrolled_at: 1,
+        };
+        let decoded: IdentityPrivateStateEvent =
+            serde_json::from_str(&serde_json::to_string(&event).unwrap()).unwrap();
+        let IdentityPrivateStateEvent::EnrollDevice {
+            device_hpke_pubkey, ..
+        } = decoded
+        else {
+            panic!("decoded another variant");
+        };
+        let mut info = b"scp-private-state-v1".to_vec();
+        info.extend_from_slice(&[0x5A; 32]);
+        info.extend_from_slice(b"device-enroll");
+        let psk = [0x77u8; 32];
+        let (enc, sealed) = mlkem1024p384::seal(&device_hpke_pubkey, &info, b"", &psk).unwrap();
+        let shared = decapsulate(&device, &enc);
+        let opened =
+            mlkem1024p384::custody::open_with_shared_secret(&shared, &info, b"", &sealed).unwrap();
+        assert_eq!(opened.as_slice(), psk.as_slice());
+    }
+
+    /// PQ-007 criterion 3: `device_hpke_pubkey` is 1,665 bytes, and a 65-,
+    /// 1,664- or 1,666-byte key is refused on decode.
+    #[test]
+    fn enroll_device_refuses_a_device_key_of_another_length() {
+        let event = IdentityPrivateStateEvent::EnrollDevice {
+            device_id: "dev-001".to_owned(),
+            device_hpke_pubkey: test_point(0x22),
+            device_name: "Phone".to_owned(),
+            enrolled_at: 1,
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        let key = json["EnrollDevice"]["device_hpke_pubkey"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(key.len(), 1665);
+        let mut longer = key.clone();
+        longer.push(serde_json::json!(0));
+        for (case, bytes) in [
+            ("65 bytes", key[..65].to_vec()),
+            ("1,664 bytes", key[..1664].to_vec()),
+            ("1,666 bytes", longer),
+        ] {
+            let mut bad = json.clone();
+            bad["EnrollDevice"]["device_hpke_pubkey"] = serde_json::Value::Array(bytes);
+            let err = serde_json::from_value::<IdentityPrivateStateEvent>(bad).unwrap_err();
+            assert!(err.to_string().contains("1,665-byte"), "{case}: {err}");
+        }
     }
 
     fn did(s: &str) -> DID {

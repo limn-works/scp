@@ -1,7 +1,6 @@
 //! Context misconduct attestation tests
 //! (`07-trust-validation-and-capabilities.md` §7.4.2; spec 25 Vector 140).
 
-use scp_crypto::p256::sign_prehash_rfc6979;
 use scp_did::KeyCondition;
 use std::time::SystemTime;
 
@@ -12,9 +11,10 @@ use crate::context::evidence::{Evidence, EvidenceCheck};
 use crate::context::genesis::{OperatorSet, PairCheck};
 use crate::context::submission::HeldGenesis;
 use crate::context::test_fixtures::{
-    SECONDARY_SCALAR, TestOperator, fixture, high_s, scalar_key, spec_bytes,
-    vector_101_genesis_hash, vector_111_signers,
+    TestOperator, fixture, printed_signature, spec_bytes, vector_101_genesis_hash,
+    vector_active_key, vector_operator,
 };
+use crate::crypto::forgeries::{Forgery, sign_active};
 use crate::test_kel::{TestResult, key};
 
 /// A context of operators in ascending byte order at a threshold, an
@@ -61,7 +61,7 @@ impl Case {
         })?;
         for op in signers {
             let sig =
-                RecordSig::sign_for_testing(&entry, op.operator(), &key(op.host.0), op.id.head)?;
+                RecordSig::sign_for_testing(&entry, op.operator(), &key(op.host.0)?, op.id.head)?;
             entry.push_signature(sig)?;
         }
         Ok(entry.encode())
@@ -136,13 +136,12 @@ impl Case {
         &self,
         fields: MisconductAttestationFields,
     ) -> TestResult<ContextMisconductAttestation> {
-        let signature =
-            sign_prehash_rfc6979(&key(self.issuer.active), &fields.misconduct_digest())?;
+        let signature = sign_active(&key(self.issuer.active)?, &fields.preimage())?;
         Ok(ContextMisconductAttestation::from_parts(fields, signature))
     }
 }
 
-/// The attestation's 232 bytes re-read give the same attestation, and its
+/// The attestation's 4,900 bytes re-read give the same attestation, and its
 /// fields sit at their §7.4.2 offsets.
 #[test]
 fn misconduct_attestation_round_trips() -> TestResult {
@@ -156,7 +155,7 @@ fn misconduct_attestation_round_trips() -> TestResult {
     assert_eq!(&bytes[96..128], c.ops[1].operator().as_bytes());
     assert_eq!(&bytes[128..160], &fixture("misconduct claim"));
     assert_eq!(&bytes[160..168], &1_700_086_400u64.to_be_bytes());
-    assert_eq!(&bytes[168..], attestation.signature());
+    assert_eq!(&bytes[168..], attestation.signature().as_bytes());
     assert_eq!(ContextMisconductAttestation::decode(&bytes)?, attestation);
     Ok(())
 }
@@ -171,20 +170,20 @@ fn misconduct_attestation_rejects_trailing_bytes() -> TestResult {
     bytes.push(0);
     assert_eq!(
         ContextMisconductAttestation::decode(&bytes),
-        Err(MisconductDecodeError::Length { got: 233 })
+        Err(MisconductDecodeError::Length { got: 4_901 })
     );
     Ok(())
 }
 
 /// Every field has a fixed width, so the form has no variable field; the
-/// one boundary is the total length, read at each side of 232.
+/// one boundary is the total length, read at each side of 4,900.
 #[test]
 fn misconduct_attestation_length_boundary_table() -> TestResult {
     let c = case()?;
     let bytes = c
         .signed(c.fields(c.ops[1].operator(), fixture("misconduct claim")))?
         .encode();
-    for (len, accepted) in [(0, false), (231, false), (232, true), (233, false)] {
+    for (len, accepted) in [(0, false), (4_899, false), (4_900, true), (4_901, false)] {
         let mut input = bytes.clone();
         input.resize(len, 0);
         let read = ContextMisconductAttestation::decode(&input);
@@ -220,7 +219,7 @@ fn misconduct_attestation_rejects_other_signer() -> TestResult {
     );
     let by_other = ContextMisconductAttestation::from_parts(
         fields,
-        sign_prehash_rfc6979(&key(c.ops[0].active), &fields.misconduct_digest())?,
+        sign_active(&key(c.ops[0].active)?, &fields.preimage())?,
     );
     assert_eq!(
         by_other.verify(&c.issuer.state()?, SystemTime::now(), &none),
@@ -231,7 +230,7 @@ fn misconduct_attestation_rejects_other_signer() -> TestResult {
             operator: c.ops[0].operator(),
             ..fields
         },
-        *attestation.signature(),
+        attestation.signature().clone(),
     );
     assert_eq!(
         moved.verify(&c.issuer.state()?, SystemTime::now(), &none),
@@ -242,7 +241,7 @@ fn misconduct_attestation_rejects_other_signer() -> TestResult {
             key_state_head: fixture("misconduct off-chain head"),
             ..fields
         },
-        *attestation.signature(),
+        attestation.signature().clone(),
     );
     assert_eq!(
         off_chain.verify(&c.issuer.state()?, SystemTime::now(), &none),
@@ -251,19 +250,69 @@ fn misconduct_attestation_rejects_other_signer() -> TestResult {
     Ok(())
 }
 
-/// The high-S twin of a valid signature is refused.
+/// The issuer's signature over the preimage's SHA-256 (PQ-014
+/// criterion 1; `09-security-model.md` §9.5: the composite signs the whole
+/// preimage, with no SHA-256 step of its own).
 #[test]
-fn misconduct_attestation_rejects_high_s() -> TestResult {
+fn misconduct_attestation_rejects_signature_over_digest() -> TestResult {
+    rejects_forgery(Forgery::OverDigest)
+}
+
+/// The issuer's signature under `SCP-HOST-SIGNATURE-V1`, not
+/// `SCP-ACTIVE-SIGNATURE-V1` (§7.4.2; §9.5: a signature made in one role
+/// fails in every other).
+#[test]
+fn misconduct_attestation_rejects_signature_under_other_context() -> TestResult {
+    rejects_forgery(Forgery::OtherContext)
+}
+
+/// A signature whose P-384 part alone verifies over the preimage (§9.5: a
+/// verifier accepts a composite signature only when both parts verify).
+#[test]
+fn misconduct_attestation_rejects_p384_part_alone() -> TestResult {
+    rejects_forgery(Forgery::P384Only)
+}
+
+/// The issuer's `forgery` over the attestation's fields is refused, and its
+/// genuine signature over the same fields verifies.
+fn rejects_forgery(forgery: Forgery) -> TestResult {
     let c = case()?;
-    let attestation = c.signed(c.fields(c.ops[1].operator(), fixture("misconduct claim")))?;
-    let twin = ContextMisconductAttestation::from_parts(
-        *attestation.fields(),
-        high_s(attestation.signature()),
+    let fields = c.fields(c.ops[1].operator(), fixture("misconduct claim"));
+    let none = FirstSeenSet::new();
+    assert!(
+        c.signed(fields)?
+            .verify(&c.issuer.state()?, SystemTime::now(), &none)
+            .is_ok()
     );
-    assert_ne!(twin.signature(), attestation.signature());
+    let forged = ContextMisconductAttestation::from_parts(
+        fields,
+        forgery.sign(
+            &key(c.issuer.active)?,
+            &fields.preimage(),
+            scp_crypto::SignatureContext::Active,
+        )?,
+    );
     assert_eq!(
-        twin.verify(&c.issuer.state()?, SystemTime::now(), &FirstSeenSet::new()),
+        forged.verify(&c.issuer.state()?, SystemTime::now(), &none),
         Err(MisconductVerifyError::Signature)
+    );
+    Ok(())
+}
+
+/// A signature field whose fill holds a nonzero byte is refused at decode
+/// (§9.5, "The signature field").
+#[test]
+fn misconduct_attestation_rejects_nonzero_fill() -> TestResult {
+    let c = case()?;
+    let mut bytes = c
+        .signed(c.fields(c.ops[1].operator(), fixture("misconduct claim")))?
+        .encode();
+    if let Some(last) = bytes.last_mut() {
+        *last = 1;
+    }
+    assert_eq!(
+        ContextMisconductAttestation::decode(&bytes),
+        Err(MisconductDecodeError::SignatureField)
     );
     Ok(())
 }
@@ -296,36 +345,48 @@ fn misconduct_attestation_under_compromised_key_needs_first_seen() -> TestResult
     Ok(())
 }
 
-/// Spec 25 Vector 140: the attestation's bytes, its fields, its
-/// `misconduct_digest`, and its signature under reference key 2, the
-/// member operator's `#active` key.
+/// Spec 25 Vector 140: the attestation's preimage, its fields, its
+/// `misconduct_digest`, the composite signature spec 25 prints under the
+/// member operator's `#active` key, and its bytes, the preimage's fields
+/// then that signature field, whose SHA-256 spec 25 prints.
 #[test]
 fn misconduct_attestation_matches_vector_140() -> TestResult {
-    let bytes = spec_bytes("attestation (232 bytes):")?;
+    let preimage = spec_bytes("preimage (194 bytes):")?;
+    let fields_bytes = preimage
+        .strip_prefix(b"SCP-CONTEXT-MISCONDUCT-V1:".as_slice())
+        .ok_or("the preimage opens with its tag")?;
+    let signature = printed_signature(
+        "vector_140.attestation",
+        &vector_active_key("member")?.public_key(),
+        &preimage,
+        scp_crypto::SignatureContext::Active,
+    )?;
+    let mut bytes = fields_bytes.to_vec();
+    bytes.extend_from_slice(signature.as_bytes());
+    assert_eq!(bytes.len(), 4900);
+    assert_eq!(
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes)),
+        hex::encode(spec_bytes("attestation: 4900 bytes, SHA-256")?)
+    );
     let attestation = ContextMisconductAttestation::decode(&bytes)?;
     assert_eq!(attestation.encode(), bytes);
-    let [(member, _), (admin, _)] = vector_111_signers()?;
+    assert_eq!(attestation.signature(), &signature);
     let fields = attestation.fields();
-    assert_eq!(fields.issuer, member.operator);
-    assert_eq!(fields.key_state_head, member.key_state_head);
+    assert_eq!(fields.preimage(), preimage);
+    // Vector 101's member operator issues; its admin operator is named.
+    assert_eq!(fields.issuer, vector_operator("member"));
     assert_eq!(fields.genesis_hash, vector_101_genesis_hash()?);
-    assert_eq!(fields.operator, admin.operator);
+    assert_eq!(fields.operator, vector_operator("admin"));
     // Vector 109's `evidence_hash`.
     assert_eq!(
         hex::encode(fields.evidence_hash),
-        "9653081c201107b0a9bb8d1f67f3b5fdd57eb0963b7f8239eff965df19575924"
+        "f6e8d95621ec7a565837ad4b4e32b9a4800cdc957386e03e971b264823cf61b6"
     );
     assert_eq!(fields.issued_at, 1_700_086_400);
-    let digest = fields.misconduct_digest();
     assert_eq!(
-        hex::encode(digest),
-        "307d263d6c332e879ffe48d393082079c968d1f31cdce27bbf1e88fcc2481796"
+        hex::encode(fields.misconduct_digest()),
+        "332d0c1fb4f0675b49626cc9a91c4cd787f7aaf7233c7c5d047a51f63fd9c6b6"
     );
-    verify_prehash_strict(
-        &scalar_key(SECONDARY_SCALAR)?.public_key(),
-        &digest,
-        attestation.signature(),
-    )?;
     Ok(())
 }
 
@@ -523,7 +584,7 @@ fn names_trust(source: &str) -> TestResult<bool> {
 fn misconduct_module_uses_no_trust_attestation_path() -> TestResult {
     let source = include_str!("../misconduct.rs");
     assert!(!names_trust(source)?);
-    assert!(paths(source)?.contains(&"scp_crypto::p256::verify_prehash_strict".to_owned()));
+    assert!(paths(source)?.contains(&"composite::verify".to_owned()));
     assert!(paths(source)?.contains(&"AnchoredKey::Uncompromised".to_owned()));
     assert!(!source.to_ascii_lowercase().contains("ed25519"));
     assert!(names_trust(

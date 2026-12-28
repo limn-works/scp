@@ -65,9 +65,8 @@ fn hex32(text: &str) -> TestResult<[u8; 32]> {
 
 /// Vector 111's epoch-1 extension decodes, writes back byte for byte as the
 /// vector prints it (1297 bytes, the printed SHA-256), and holds the
-/// running-context values the vector names: the admin operator's host key
-/// as `context_leaf_key`, the V2 `operator_set_hash` that
-/// `operator_set_hash_matches_vector_111` recomputes, and no governance
+/// running-context values the vector names: Vector 101's `genesis_hash`,
+/// a 32-byte `key_id` as `context_leaf_key` (PQ-015), and no governance
 /// actor; its `economic_policy_hash` is SHA-256 of the 4 bytes `null`, and
 /// its policy hashes are those the shared per-field value functions compute
 /// from `c`'s governance policy and ceiling.
@@ -81,17 +80,14 @@ fn extension_matches_vector_111() -> TestResult {
 
     assert_eq!(
         extension.genesis_hash,
-        hex32("e84534c48028487af2f57f52b971aef3cb6e4c45cd2ac366679da24403105e12")?
+        hex32("b846d8f0ac7611fa67bd69717e95e5e944e9096d11f18a693001ea6f1d198ce9")?
     );
     assert_eq!(extension.context_leaf_index, 0);
     assert_eq!(
-        hex::encode(extension.context_leaf_key.as_bytes()),
-        "03c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e"
+        hex::encode(extension.context_leaf_key),
+        member_value(&printed, "context_leaf_key")?
     );
-    assert_eq!(
-        extension.operator_set_hash,
-        hex32("a453528c7f90c94a6cc41360df89c14fdf258c2b8880c0042efa83b2cd793e89")?
-    );
+    assert_eq!(member_value(&printed, "context_leaf_key")?.len(), 64);
     assert_eq!(
         extension.economic_policy_hash,
         <[u8; 32]>::from(Sha256::digest(b"null"))
@@ -138,6 +134,19 @@ fn extension_matches_vector_111() -> TestResult {
     Ok(())
 }
 
+/// The string value of the member `member` in the printed extension.
+fn member_value(printed: &str, member: &str) -> TestResult<String> {
+    let key = format!("\"{member}\":\"");
+    let at = printed
+        .find(&key)
+        .ok_or_else(|| format!("the vector writes no {member}"))?
+        + key.len();
+    let end = printed[at..]
+        .find('"')
+        .ok_or_else(|| format!("{member} is not closed"))?;
+    Ok(printed[at..at + end].to_owned())
+}
+
 /// `printed` with the first `from` replaced by `to`, decoded.
 fn decode_with(
     printed: &str,
@@ -152,19 +161,22 @@ fn decode_with(
     ))
 }
 
-/// The four byte-string members of §5.16.3 decode only from lowercase
-/// hexadecimal of their length, and `context_leaf_key` only from a
-/// compressed P-256 point; bytes that omit `governance_actor` or write it as
-/// no identifier are refused, and a present one decodes (§5.13.3
+/// The four byte-string members of §5.16.3, `context_leaf_key` a 32-byte
+/// `key_id` among them (PQ-015), decode only from lowercase hexadecimal of
+/// 32 bytes; bytes that omit `governance_actor` or write it as no
+/// identifier are refused, and a present one decodes (§5.13.3
 /// "Serialization", rule 1).
 #[test]
 fn the_running_members_decode_only_from_their_written_form() -> TestResult {
     let (printed, _) = vector_111_extension()?;
-    let genesis = "e84534c48028487af2f57f52b971aef3cb6e4c45cd2ac366679da24403105e12";
-    let leaf_key = "03c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e";
-    let join_key = "4750d291653b408c99b4756f40259f135136235180855a9ddfa181252f734b0c";
-    let set_hash = "a453528c7f90c94a6cc41360df89c14fdf258c2b8880c0042efa83b2cd793e89";
-    for value in [genesis, leaf_key, join_key, set_hash] {
+    let values = [
+        member_value(&printed, "genesis_hash")?,
+        member_value(&printed, "context_leaf_key")?,
+        member_value(&printed, "join_key_hash")?,
+        member_value(&printed, "operator_set_hash")?,
+    ];
+    for value in &values {
+        let value = value.as_str();
         for other in [
             value.to_uppercase(),
             value[..value.len() - 2].to_owned(),
@@ -179,10 +191,10 @@ fn the_running_members_decode_only_from_their_written_form() -> TestResult {
             );
         }
     }
-    // 33 bytes that are no compressed point: an uncompressed prefix.
-    let not_a_point = format!("04{}", &leaf_key[2..]);
+    // A 33-byte compressed P-256 point, the key the member once held.
+    let leaf_key = &values[1];
     assert!(matches!(
-        decode_with(&printed, leaf_key, &not_a_point)?,
+        decode_with(&printed, leaf_key, &format!("03{leaf_key}"))?,
         Err(ScpContextBindingError::DeserializationFailed(_))
     ));
 
@@ -294,7 +306,7 @@ fn pre(epoch: u64, actor: Option<Identifier>, run: u8) -> TestResult<RunningFiel
     Ok(RunningFields {
         genesis_hash: GENESIS,
         context_leaf_index: 0,
-        context_leaf_key: ContextLeafKey::new(*first.host_key())?,
+        context_leaf_key: *first.host_key_id(),
         join_key_hash: [0x4a; 32],
         operator_set_hash: operator_set_hash(&set, &in_force)?,
         governance_epoch: epoch,
@@ -330,7 +342,7 @@ fn hash_at_7(assign_seq: u64) -> TestResult<[u8; 32]> {
 
 fn replacement() -> ContextLeafReplacement {
     ContextLeafReplacement {
-        context_leaf_key: crate::test_kel::host_point(0x60),
+        context_leaf_key: [0x60; 32],
     }
 }
 
@@ -400,7 +412,7 @@ fn a_context_leaf_replacement_sets_the_key_and_keeps_the_index() -> TestResult {
     assert_eq!(
         next,
         RunningFields {
-            context_leaf_key: crate::test_kel::host_point(0x60),
+            context_leaf_key: [0x60; 32],
             operator_set_hash: hash_at_7(1)?,
             context_update_run: 1,
             ..pre
@@ -597,7 +609,7 @@ fn an_update_after_an_update_needs_a_move_or_host_change_between() -> TestResult
     );
     let next = leaf_commit(&pre, update(RecordAfterUpdate::MoveOrHostChange), 1)??;
     assert_eq!(next.context_update_run, 1);
-    assert_eq!(next.context_leaf_key, crate::test_kel::host_point(0x60));
+    assert_eq!(next.context_leaf_key, [0x60; 32]);
     Ok(())
 }
 
@@ -708,7 +720,7 @@ fn check_refuses_a_member_commit_that_changes_context_leaf_key() -> TestResult {
         RunningField::ContextLeafKey,
         RefusalReason::ContextLeaf,
         |c| {
-            c.context_leaf_key = crate::test_kel::host_point(0x60);
+            c.context_leaf_key = [0x60; 32];
         },
     )
 }
@@ -817,7 +829,7 @@ fn every_context_leaf_kind_but_founding_sets_the_key_its_replacement_gives() -> 
                 next.context_leaf_index,
                 next.context_update_run
             ),
-            (crate::test_kel::host_point(0x60), 3, 0),
+            ([0x60; 32], 3, 0),
             "{kind:?}"
         );
     }

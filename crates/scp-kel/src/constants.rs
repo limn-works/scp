@@ -10,13 +10,17 @@
 //! constraints), so no caller assembles a separated hash by hand.
 
 /// The most members a root set may carry (§9.18.17).
-pub const MAX_ROOT_SET_SIZE: u32 = 16;
+pub const MAX_ROOT_SET_SIZE: u32 = 9;
 
 /// The most members a next set or commitment list may carry (§9.18.17).
-pub const MAX_NEXT_SET_SIZE: u32 = 16;
+pub const MAX_NEXT_SET_SIZE: u32 = 5;
 
 /// The ceiling on one key event's encoded length in bytes (§9.18.17).
-pub const MAX_EVENT_BYTES: u32 = 65_536;
+pub const MAX_EVENT_BYTES: u32 = 245_760;
+
+/// The most entries one key-state snapshot may list `Current` in the `Host`
+/// role (§9.18.17; §9.7.4.2 R3's defect list).
+pub const MAX_HOST_KEYS: u32 = 512;
 
 /// The most divergent suffixes a party retains per identifier, beside the
 /// accepted chain (§9.18.17; §9.7.4.2 R9's count bound).
@@ -25,20 +29,21 @@ pub const MAX_RETAINED_SUFFIXES: u32 = 8;
 /// The events-per-suffix factor of [`MAX_RETAINED_BYTES`]'s derivation
 /// (§9.18.17). R9 compares a suffix's event count against nothing, so no
 /// check reads it but that derivation.
-pub const MAX_EVENTS_PER_SUFFIX_RETAINED: u32 = 1_024;
+pub const MAX_EVENTS_PER_SUFFIX_RETAINED: u32 = 256;
 
 /// The byte bound and the fetch bound of §9.7.4.2 R9 (§9.18.17).
 ///
 /// It caps the divergent-suffix bytes a party retains per identifier and
 /// the bytes a verifier downloads for one identifier from one source in one
 /// resolution: [`MAX_RETAINED_SUFFIXES`] × [`MAX_EVENTS_PER_SUFFIX_RETAINED`]
-/// × [`MAX_EVENT_BYTES`] = 536,870,912.
+/// × [`MAX_EVENT_BYTES`] = 503,316,480, which the registered 536,870,912
+/// admits.
 pub const MAX_RETAINED_BYTES: u32 = 536_870_912;
 
-// §9.18.17 derives the byte bound as the product of three registered
-// constants; the value cannot drift from them.
+// §9.18.17 registers the byte bound as one that admits the product of three
+// registered constants, so a raised factor cannot pass the bound unseen.
 const _: () = assert!(
-    MAX_RETAINED_BYTES == MAX_RETAINED_SUFFIXES * MAX_EVENTS_PER_SUFFIX_RETAINED * MAX_EVENT_BYTES
+    MAX_RETAINED_SUFFIXES * MAX_EVENTS_PER_SUFFIX_RETAINED * MAX_EVENT_BYTES <= MAX_RETAINED_BYTES
 );
 
 /// The seconds between two self-observation passes, and between two
@@ -88,22 +93,6 @@ pub const SOURCE_WALK_DEADLINE_SECS: u64 = 120;
 
 const _: () = assert!(SOURCE_WALK_DEADLINE_SECS == 4 * RESOLUTION_SOURCE_DEADLINE_SECS);
 
-/// The fewest bytes an assertion's `authenticatorData` may carry: the
-/// 32-byte `rpIdHash`, the flags byte at byte 32, and the 4-byte counter
-/// (§9.18.17; Web Authentication Level 2 §6.1).
-pub const MIN_AUTHENTICATOR_DATA_BYTES: u32 = 37;
-
-/// The most bytes an assertion's `authenticatorData` may carry (§9.18.17).
-pub const MAX_AUTHENTICATOR_DATA_BYTES: u32 = 256;
-
-/// The most bytes an assertion's `clientDataJSON` may carry (§9.18.17). The
-/// fewest is one (§9.7.4.2, the assertion form's layout).
-pub const MAX_CLIENT_DATA_JSON_BYTES: u32 = 512;
-
-/// The bytes of the raw `r ‖ s` ECDSA P-256 signature both indexed-signature
-/// forms carry (§9.5; §9.7.4.2, "Signature form").
-pub const RAW_SIGNATURE_BYTES: u32 = 64;
-
 /// The encoded width of a `HeldHeadMarker` (§9.18.17).
 ///
 /// The 32-byte identifier, the 8-byte big-endian sequence, the 32-byte preimage digest of the head a
@@ -125,19 +114,13 @@ pub const KEPT_COMPOSITION_BYTES: u32 = 72;
 /// (§9.7.4.2 R10's signing rule).
 pub const PENDING_SIGNATURE_RECORD_BYTES: u32 = 72;
 
-/// Prefixes an event's preimage digest in the `WebAuthn` challenge of an
-/// assertion-form indexed signature (§9.7.4.2 definitions; §9.18.2). It is
-/// distinct from [`KEL_EVENT_SEPARATOR`], so no key-event preimage is a
-/// `WebAuthn` challenge. Its one public path is `key_event_challenge`.
-pub(crate) const KEY_EVENT_CHALLENGE_SEPARATOR: &[u8] = b"SCP-KEY-EVENT-V1:";
-
 /// Prefixes the nonce in a custody-reachability probe (§9.7.4.1 item 5,
-/// step d; §9.18.2). It is distinct from [`KEL_EVENT_SEPARATOR`] and from
-/// [`KEY_EVENT_CHALLENGE_SEPARATOR`], so no probe value equals an event
-/// digest or a key-event challenge. Its one public path is `CustodyProbe`.
+/// step d; §9.18.2). It is distinct from [`KEL_EVENT_SEPARATOR`], so no
+/// probe message equals a key event's signed preimage. Its one public path
+/// is `CustodyProbe`.
 pub(crate) const CUSTODY_PROBE_SEPARATOR: &[u8] = b"SCP-CUSTODY-PROBE-V1:";
 
-/// Prefixes the twelve field bytes in the signed preimage every event
+/// Prefixes the thirteen field bytes in the signed preimage every event
 /// digest, signature and identifier derivation reads (§9.7.4.2, R13).
 /// Crate-private: `EncodedPreimage` and `RawSignedPreimage` are the public
 /// paths to these bytes. Each holds the field bytes and implies the
@@ -155,9 +138,15 @@ pub(crate) const KEL_ID_SEPARATOR: &[u8] = b"SCP-KEL-ID-V1:";
 /// Its one public path is `key_event_seal`.
 pub(crate) const KEL_SEAL_SEPARATOR: &[u8] = b"SCP-KEL-SEAL-V1:";
 
-/// Prefixes a pre-rotation public key in its commitment (§9.7.4.2
-/// definitions). Its one public path is `prerotation_commitment`.
+/// Prefixes a pre-rotation public key, a 48-byte SLH-DSA-SHA2-192s key, in
+/// its commitment (§9.7.4.2 definitions). Its one public path is
+/// `prerotation_commitment`.
 pub(crate) const PREROTATION_SEPARATOR: &[u8] = b"SCP-PREROTATION-COMMITMENT-V1:";
+
+/// Prefixes the operator, host key and host wrapping key in a host key's
+/// fingerprint (`05-contexts.md` §5.16.5; §9.18.2). Its one public path is
+/// `host_key_fingerprint`.
+pub(crate) const HOST_KEY_FINGERPRINT_SEPARATOR: &[u8] = b"SCP-HOST-KEY-FINGERPRINT-V1:";
 
 /// Prefixes an identifier in the routing identifier its key events are
 /// stored under (§9.7.4.2 R13). Its one public path is `routing_id`.

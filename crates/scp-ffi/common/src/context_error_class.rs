@@ -67,8 +67,8 @@ pub fn classify_context_error(e: &ContextError) -> ContextErrorClass<'_> {
         ContextError::CeilingRequired(CeilingDeclaration::Empty) => {
             K::Validation(codes::VALID_7005)
         }
-        // §9.16.2 Open step 1: an invitation `enc` that is not a 65-byte
-        // uncompressed P-256 point is an invalid field value.
+        // §9.16.2 Open step 1: an invitation `enc` that is not a valid
+        // 1,665-byte MLKEM1024-P384 encapsulation is an invalid field value.
         ContextError::InvitationEncMalformed(_) => K::Validation(codes::VALID_7005),
         ContextError::WrappingKeyCustodyUnavailable => K::Crypto(codes::CRYPTO_4063),
         ContextError::WrappingKeyHandleInvalid => K::Crypto(codes::CRYPTO_4064),
@@ -550,12 +550,14 @@ mod tests {
     /// A class-arm rejection a real verifier returns keeps `SCP-CRYPTO-4074`
     /// once it is a `ContextError`.
     #[test]
-    fn a_class_arm_rejection_carries_crypto_4074() {
-        use scp_protocol::trust::participation_p256::verify_participation_p256;
-        let rejected = verify_participation_p256(
-            &scp_protocol::trust::participation_p256::ParticipationProfileP256 {
+    fn a_class_arm_rejection_carries_crypto_4074() -> Result<(), Box<dyn std::error::Error>> {
+        use scp_protocol::trust::participation_composite::{
+            ParticipationProfileFields, sign_participation_profile, verify_participation_profile,
+        };
+        use scp_protocol::trust::participation_seed::ParticipationSeed;
+        let signed = sign_participation_profile(
+            ParticipationProfileFields {
                 subject_did: "scp:subject".into(),
-                signer_public_key: [2; 33],
                 participation_duration_secs: 0,
                 governance_actions_against: 0,
                 governance_actions_by: 0,
@@ -565,15 +567,18 @@ mod tests {
                 attestation_count: 0,
                 updated_at: 0,
                 event_log_root: [0; 32],
-                signature: [0; 64],
             },
-            &[3; 33],
-        );
+            &ParticipationSeed::generate("ctx:a")?,
+        )?;
+        // The verifier holds another context's participation key.
+        let other = ParticipationSeed::generate("ctx:b")?;
+        let rejected = verify_participation_profile(&signed, &other.signer().public_key());
         let carried = rejected.map_err(ContextError::from);
         assert_eq!(
             carried.as_ref().map_err(classify_context_error),
             Err(ContextErrorClass::Crypto(codes::CRYPTO_4074))
         );
+        Ok(())
     }
 
     #[test]

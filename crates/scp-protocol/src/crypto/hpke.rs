@@ -62,13 +62,12 @@
 
 use aes_gcm::aead::consts::U12;
 use aes_gcm::aead::{Aead, AeadCore, KeyInit, Payload};
-use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce};
+use aes_gcm::{Aes256Gcm, Nonce};
 use hkdf::Hkdf;
-use sha2::{Sha256, Sha384};
+use sha2::Sha384;
 use zeroize::{Zeroize, Zeroizing};
 
 pub mod mlkem1024p384;
-pub mod p256;
 
 // ---------------------------------------------------------------------------
 // Suite constants
@@ -79,10 +78,6 @@ pub const HPKE_TAG_LEN: usize = 16;
 
 /// AEAD nonce length (`Nn` of both AES-GCM suites), bytes.
 const HPKE_AEAD_NONCE_LEN: usize = 12;
-
-/// DHKEM shared-secret length (`Nsecret`), bytes: 32 for
-/// DHKEM(P-256, HKDF-SHA256).
-const HPKE_NSECRET: usize = 32;
 
 /// RFC 9180 §4 version label, prefixed to every labeled-KDF input.
 const HPKE_VERSION_LABEL: &[u8] = b"HPKE-v1";
@@ -144,9 +139,6 @@ trait HpkeKdf {
     fn expand(prk: &[u8], info: &[u8], out: &mut [u8]) -> Result<(), HpkeError>;
 }
 
-/// `HKDF-SHA256`, KDF id `0x0001`.
-struct HkdfSha256;
-
 /// `HKDF-SHA384`, KDF id `0x0002`.
 struct HkdfSha384;
 
@@ -179,7 +171,6 @@ macro_rules! hkdf_impl {
     };
 }
 
-hkdf_impl!(HkdfSha256, Sha256);
 hkdf_impl!(HkdfSha384, Sha384);
 
 /// An AES-GCM key (RFC 9180 §7.3), whose length fixes the cipher: 16 bytes is
@@ -264,18 +255,11 @@ macro_rules! aead_key_impl {
     };
 }
 
-aead_key_impl!(16, Aes128Gcm);
 aead_key_impl!(32, Aes256Gcm);
 
 // ---------------------------------------------------------------------------
 // Labeled KDF (RFC 9180 §4)
 // ---------------------------------------------------------------------------
-
-/// Builds a KEM `suite_id`: `"KEM" || I2OSP(kem_id, 2)` (RFC 9180 §4.1).
-const fn kem_suite_id_for(kem_id: u16) -> [u8; 5] {
-    let k = kem_id.to_be_bytes();
-    [b'K', b'E', b'M', k[0], k[1]]
-}
 
 /// Builds an HPKE `suite_id`:
 /// `"HPKE" || I2OSP(kem_id, 2) || I2OSP(kdf_id, 2) || I2OSP(aead_id, 2)`
@@ -337,49 +321,17 @@ fn labeled_expand<K: HpkeKdf>(
 }
 
 // ---------------------------------------------------------------------------
-// DHKEM (RFC 9180 §4.1)
-// ---------------------------------------------------------------------------
-
-/// DHKEM `ExtractAndExpand(dh, kem_context)` (RFC 9180 §4.1):
-/// `eae_prk = LabeledExtract("", "eae_prk", dh)`;
-/// `shared_secret = LabeledExpand(eae_prk, "shared_secret", kem_context, Nsecret)`.
-///
-/// `kem_suite_id` is the suite's **KEM** suite id. DHKEM(P-256, HKDF-SHA256)
-/// is the one DHKEM SCP runs, so the KDF is `HKDF-SHA256` and `Nsecret` is 32
-/// bytes. `dh` is one 32-byte P-256 x-coordinate in Base mode and the 64-byte
-/// `DH(skE, pkR) || DH(skS, pkR)` in Auth mode (RFC 9180 §4.1 `AuthEncap`).
-/// MLKEM1024-P384 is no DHKEM, and its shared secret enters the key schedule
-/// unchanged (§9.5).
-fn dhkem_extract_and_expand(
-    kem_suite_id: [u8; 5],
-    dh: &[u8],
-    kem_context: &[u8],
-) -> Result<Zeroizing<[u8; HPKE_NSECRET]>, HpkeError> {
-    let eae_prk = labeled_extract::<HkdfSha256>(b"", &kem_suite_id, b"eae_prk", dh);
-    let mut shared_secret = Zeroizing::new([0u8; HPKE_NSECRET]);
-    labeled_expand::<HkdfSha256>(
-        &eae_prk,
-        &kem_suite_id,
-        b"shared_secret",
-        kem_context,
-        shared_secret.as_mut(),
-    )?;
-    Ok(shared_secret)
-}
-
-// ---------------------------------------------------------------------------
 // KeySchedule (RFC 9180 §5.1, mode_base and mode_auth)
 // ---------------------------------------------------------------------------
 
-/// The HPKE modes this module implements (RFC 9180 §5, Table 1). The mode
-/// byte opens `key_schedule_context`, so a Base-mode ciphertext never opens
-/// in Auth mode, or the reverse.
+/// The HPKE modes this module implements (RFC 9180 §5, Table 1): Base mode
+/// alone, because MLKEM1024-P384 defines no authenticated encapsulation
+/// (`09-security-model.md` §9.5 "Every seal uses Base mode"). The mode byte
+/// opens `key_schedule_context`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HpkeMode {
     /// `mode_base`, `0x00`.
     Base,
-    /// `mode_auth`, `0x02`. Only the P-256 suite has it.
-    Auth,
 }
 
 impl HpkeMode {
@@ -387,7 +339,6 @@ impl HpkeMode {
     const fn byte(self) -> u8 {
         match self {
             Self::Base => 0x00,
-            Self::Auth => 0x02,
         }
     }
 }

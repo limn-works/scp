@@ -1,8 +1,10 @@
 //! Tests of the storage key wrap through custody and of the store driven by
 //! it.
 //!
-//! `DhCountingCustody` is an in-memory custody that answers `dh_agree` with
-//! the real P-256 ECDH of the key it holds, as every backend must.
+//! `KemCountingCustody` is an in-memory custody that answers `decapsulate`
+//! with the real MLKEM1024-P384 decapsulation of the key it holds, as every
+//! backend must, and counts each call. The host key signs through a
+//! [`CompositeCommandSigner`] over a seeded composite key.
 
 #![cfg(test)]
 
@@ -11,7 +13,8 @@ use std::sync::Arc;
 use scp_crypto::CustodyFailureKind;
 use scp_platform::traits::{KeyCustody, KeyHandle, KeyType};
 use scp_protocol::context::ContextError;
-use scp_runtime_types::crypto::dh_counting_custody::{DhCountingCustody, PublicKeyFault};
+use scp_runtime_types::crypto::forgeries::seeded_key;
+use scp_runtime_types::crypto::kem_counting_custody::{KemCountingCustody, PublicKeyFault};
 
 use super::*;
 use crate::crypto::wrapping::ErasedCustody;
@@ -20,13 +23,28 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const GENESIS: [u8; 32] = [0x47; 32];
 
-/// A custody holding one HPKE P-256 key, its handle and its public point.
+/// A custody holding one MLKEM1024-P384 host wrapping key, its handle and
+/// its public key.
 async fn host_key(
-    custody: &Arc<DhCountingCustody>,
-) -> Result<(KeyHandle, P256Point), Box<dyn std::error::Error>> {
-    let handle = custody.generate_keypair(KeyType::HpkeP256).await?;
+    custody: &Arc<KemCountingCustody>,
+) -> Result<(KeyHandle, MlKem1024P384PublicKey), Box<dyn std::error::Error>> {
+    let handle = custody.generate_keypair(KeyType::HpkeMlKem1024P384).await?;
     let public = custody.public_key(&handle).await?;
-    Ok((handle, P256Point::try_from(public.as_bytes())?))
+    Ok((
+        handle,
+        MlKem1024P384PublicKey::from_bytes(public.as_bytes())?,
+    ))
+}
+
+/// The signer of a host key, over the composite key seeded by `seed`.
+fn host_signer_of(seed: u8) -> Result<CompositeCommandSigner, Box<dyn std::error::Error>> {
+    let key = seeded_key(seed).map_err(|e| e as Box<dyn std::error::Error>)?;
+    Ok(CompositeCommandSigner::new(Arc::new(key)))
+}
+
+/// The signer of the host key every test's host wrapping key sits beside.
+fn host_signer() -> Result<CompositeCommandSigner, Box<dyn std::error::Error>> {
+    host_signer_of(0x31)
 }
 
 fn key_of(byte: u8) -> StorageKey {
@@ -72,21 +90,26 @@ fn is_custody_timeout(error: &ContextStoreError) -> bool {
     )
 }
 
-/// A wrap sealed through custody opens through custody to the same key.
-/// Sealing costs one DH (the self-DH) plus the two of the open that checks
-/// it; an open costs two.
+/// A wrap sealed to the host wrapping key opens through custody to the same
+/// key. The seal itself asks custody nothing; the open that checks it costs
+/// one `decapsulate`, and each open after it one more.
 #[tokio::test]
-async fn state_wrap_round_trips_through_custody_dh() -> TestResult {
-    let custody = Arc::new(DhCountingCustody::new());
+async fn context_store_hpke_round_trips_mlkem1024p384() -> TestResult {
+    let custody = Arc::new(KemCountingCustody::new());
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host = HostWrapping::new(&erased, &handle).await?;
+    let signer = host_signer()?;
+    let host = HostWrapping::new(&erased, &handle, &signer).await?;
 
     let wrap = host.wrap(&GENESIS, 3, &key_of(0x5a)).await?;
-    assert_eq!(custody.dh_calls(), 3);
+    assert_eq!(custody.decapsulate_calls(), 1);
+    assert_eq!(
+        wrap.as_bytes().len(),
+        scp_protocol::context::state_wrap::STORAGE_KEY_WRAP_LEN
+    );
     let opened = host.open(&GENESIS, 3, &wrap).await?;
     assert_eq!(opened.as_bytes(), &[0x5a; 32]);
-    assert_eq!(custody.dh_calls(), 5);
+    assert_eq!(custody.decapsulate_calls(), 2);
 
     // The wrap binds its state_key_seq and genesis hash.
     assert!(matches!(
@@ -100,45 +123,74 @@ async fn state_wrap_round_trips_through_custody_dh() -> TestResult {
     Ok(())
 }
 
+/// A wrap signed by another host key is refused before custody is asked:
+/// the open verifies the host key's signature first (`05-contexts.md`
+/// §5.16.2 item 8), so a seal some other party made to the public host
+/// wrapping key never reaches `decapsulate`.
+#[tokio::test]
+async fn wrap_signed_by_another_host_key_is_refused_before_custody() -> TestResult {
+    let custody = Arc::new(KemCountingCustody::new());
+    let (handle, _) = host_key(&custody).await?;
+    let erased = ErasedCustody(Arc::clone(&custody));
+    let signer = host_signer()?;
+    let other = host_signer_of(0x32)?;
+    let host = HostWrapping::new(&erased, &handle, &signer).await?;
+    let other_host = HostWrapping::new(&erased, &handle, &other).await?;
+
+    let forged = other_host.wrap(&GENESIS, 0, &key_of(0x66)).await?;
+    let before = custody.decapsulate_calls();
+    assert!(matches!(
+        host.open(&GENESIS, 0, &forged).await,
+        Err(ContextStoreError::WrapOpenFailed { state_key_seq: 0 })
+    ));
+    assert_eq!(custody.decapsulate_calls(), before, "custody was asked");
+    // Positive control: the host's own wrap opens.
+    let own = host.wrap(&GENESIS, 0, &key_of(0x66)).await?;
+    assert_eq!(host.open(&GENESIS, 0, &own).await?.as_bytes(), &[0x66; 32]);
+    Ok(())
+}
+
 /// `HostWrapping::new` takes its host wrapping key from custody for its
 /// handle, and refuses a custody that refuses or reports an invalid point.
 #[tokio::test]
 async fn host_wrapping_reads_its_key_from_custody() -> TestResult {
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let (handle_a, public_a) = host_key(&custody).await?;
     let (handle_b, public_b) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
+    let signer = host_signer()?;
 
-    let host_a = HostWrapping::new(&erased, &handle_a).await?;
-    let host_b = HostWrapping::new(&erased, &handle_b).await?;
+    let host_a = HostWrapping::new(&erased, &handle_a, &signer).await?;
+    let host_b = HostWrapping::new(&erased, &handle_b, &signer).await?;
     assert_eq!(host_a.host_wrap_key(), &public_a);
     assert_eq!(host_b.host_wrap_key(), &public_b);
 
     custody.set_public_key_fault(Some(PublicKeyFault::Bytes(vec![0x04; 65])));
     assert!(matches!(
-        HostWrapping::new(&erased, &handle_a).await,
+        HostWrapping::new(&erased, &handle_a, &signer).await,
         Err(ContextStoreError::InvalidCustodyKey)
     ));
     custody.set_public_key_fault(Some(PublicKeyFault::Refuse("refused".into())));
     assert!(matches!(
-        HostWrapping::new(&erased, &handle_a).await,
+        HostWrapping::new(&erased, &handle_a, &signer).await,
         Err(ContextStoreError::Custody(ContextError::Custody(_)))
     ));
-    assert_eq!(custody.dh_calls(), 0);
+    assert_eq!(custody.decapsulate_calls(), 0);
     Ok(())
 }
 
-/// When custody's self-DH is wrong, the sealed wrap does not open, and the
+/// When custody's decapsulation is wrong, the sealed wrap does not open, and the
 /// store refuses instead of keeping it: no store file holds a wrap.
 #[tokio::test]
 async fn wrap_is_opened_before_it_is_returned() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host = HostWrapping::new(&erased, &handle).await?;
+    let signer = host_signer()?;
+    let host = HostWrapping::new(&erased, &handle, &signer).await?;
 
-    custody.corrupt_next_dh();
+    custody.corrupt_next_decapsulate();
     let result = create_context_store(&host, config_in(&dir)?).await;
     assert!(
         matches!(
@@ -148,20 +200,22 @@ async fn wrap_is_opened_before_it_is_returned() -> TestResult {
         "{result:?}"
     );
     assert!(holds_no_wrap(&dir)?, "the refused wrap was kept");
-    // Positive control: the same call with a correct DH creates the store.
+    // Positive control: the same call with a correct decapsulation creates
+    // the store.
     create_context_store(&host, config_in(&dir)?).await?;
     Ok(())
 }
 
-/// A custody that refuses `dh_agree` (here, a handle it no longer holds)
+/// A custody that refuses `decapsulate` (here, a handle it no longer holds)
 /// surfaces as a custody error, not as a store.
 #[tokio::test]
 async fn open_refuses_handle_custody_does_not_hold() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host = HostWrapping::new(&erased, &handle).await?;
+    let signer = host_signer()?;
+    let host = HostWrapping::new(&erased, &handle, &signer).await?;
     let store = create_context_store(&host, config_in(&dir)?).await?;
     // `end` returns once the connection closed; a dropped handle drops
     // its body later, on a blocking thread, and the open could then find
@@ -181,12 +235,13 @@ async fn open_refuses_handle_custody_does_not_hold() -> TestResult {
 #[tokio::test(start_paused = true)]
 async fn custody_timeout_is_one_typed_error() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host = HostWrapping::new(&erased, &handle).await?;
+    let signer = host_signer()?;
+    let host = HostWrapping::new(&erased, &handle, &signer).await?;
 
-    custody.set_dh_hang(true);
+    custody.set_decapsulate_hang(true);
     let created = create_context_store(&host, config_in(&dir)?).await;
     assert!(
         created.as_ref().is_err_and(is_custody_timeout),
@@ -194,11 +249,11 @@ async fn custody_timeout_is_one_typed_error() -> TestResult {
     );
     assert!(holds_no_wrap(&dir)?, "the timed-out create kept a wrap");
 
-    custody.set_dh_hang(false);
+    custody.set_decapsulate_hang(false);
     let mut store = create_context_store(&host, config_in(&dir)?).await?;
     store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
 
-    custody.set_dh_hang(true);
+    custody.set_decapsulate_hang(true);
     let rotated = rotate_context_store(&mut store, &host).await;
     assert!(
         rotated.as_ref().is_err_and(is_custody_timeout),
@@ -213,13 +268,13 @@ async fn custody_timeout_is_one_typed_error() -> TestResult {
     assert!(opened.as_ref().is_err_and(is_custody_timeout), "{opened:?}");
 
     custody.set_public_key_fault(Some(PublicKeyFault::Hang));
-    let host_err = HostWrapping::new(&erased, &handle).await;
+    let host_err = HostWrapping::new(&erased, &handle, &signer).await;
     assert!(
         host_err.as_ref().is_err_and(is_custody_timeout),
         "{host_err:?}"
     );
 
-    custody.set_dh_hang(false);
+    custody.set_decapsulate_hang(false);
     let mut store = open_context_store(&host, config_in(&dir)?).await?;
     assert_eq!(store.state_key_seq(), 0);
     assert_eq!(
@@ -238,12 +293,14 @@ async fn custody_timeout_is_one_typed_error() -> TestResult {
 #[tokio::test]
 async fn store_created_rotated_and_reopened_through_custody() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let (handle_a, _) = host_key(&custody).await?;
     let (handle_b, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host_a = HostWrapping::new(&erased, &handle_a).await?;
-    let host_b = HostWrapping::new(&erased, &handle_b).await?;
+    let signer = host_signer()?;
+    let host_a = HostWrapping::new(&erased, &handle_a, &signer).await?;
+    let signer_b = host_signer_of(0x33)?;
+    let host_b = HostWrapping::new(&erased, &handle_b, &signer_b).await?;
 
     let mut store = create_context_store(&host_a, config_in(&dir)?).await?;
     store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
@@ -275,10 +332,11 @@ async fn store_created_rotated_and_reopened_through_custody() -> TestResult {
 async fn rotation_and_second_store_draw_new_keys() -> TestResult {
     let dir_a = tempfile::tempdir()?;
     let dir_b = tempfile::tempdir()?;
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host = HostWrapping::new(&erased, &handle).await?;
+    let signer = host_signer()?;
+    let host = HostWrapping::new(&erased, &handle, &signer).await?;
 
     let mut store_a = create_context_store(&host, config_in(&dir_a)?).await?;
     let store_b = create_context_store(&host, config_in(&dir_b)?).await?;
@@ -302,10 +360,11 @@ async fn rotation_and_second_store_draw_new_keys() -> TestResult {
 #[tokio::test]
 async fn async_operations_reach_the_file() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host = HostWrapping::new(&erased, &handle).await?;
+    let signer = host_signer()?;
+    let host = HostWrapping::new(&erased, &handle, &signer).await?;
 
     let mut store = create_context_store(&host, config_in(&dir)?).await?;
     assert_eq!(store.write_count(), 1);
@@ -349,10 +408,11 @@ async fn async_operations_reach_the_file() -> TestResult {
 #[tokio::test]
 async fn dropped_operation_leaves_store_usable() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host = HostWrapping::new(&erased, &handle).await?;
+    let signer = host_signer()?;
+    let host = HostWrapping::new(&erased, &handle, &signer).await?;
     let mut store = create_context_store(&host, config_in(&dir)?).await?;
 
     // The work waits for `release`, so the first poll finds it running.
@@ -402,10 +462,11 @@ async fn dropped_operation_leaves_store_usable() -> TestResult {
 #[tokio::test]
 async fn rotation_first_after_dropped_operation() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host = HostWrapping::new(&erased, &handle).await?;
+    let signer = host_signer()?;
+    let host = HostWrapping::new(&erased, &handle, &signer).await?;
     let mut store = create_context_store(&host, config_in(&dir)?).await?;
 
     // The work waits for `release`, so the first poll finds it running.
@@ -450,10 +511,11 @@ async fn rotation_first_after_dropped_operation() -> TestResult {
 #[tokio::test]
 async fn dropped_public_put_leaves_store_usable() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host = HostWrapping::new(&erased, &handle).await?;
+    let signer = host_signer()?;
+    let host = HostWrapping::new(&erased, &handle, &signer).await?;
     let mut store = create_context_store(&host, config_in(&dir)?).await?;
 
     let mut put = Box::pin(store.put(ObjectKind::Chain, "entry/0", b"zero"));
@@ -497,10 +559,11 @@ fn is_closed<T>(result: &Result<T, ContextStoreError>) -> bool {
 #[tokio::test]
 async fn fenced_store_refuses_every_operation() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host = HostWrapping::new(&erased, &handle).await?;
+    let signer = host_signer()?;
+    let host = HostWrapping::new(&erased, &handle, &signer).await?;
     let config = config_in(&dir)?;
     let mut store = create_context_store(&host, config.clone()).await?;
     store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
@@ -563,10 +626,11 @@ async fn fenced_store_refuses_every_operation() -> TestResult {
 #[tokio::test]
 async fn closed_store_refuses_every_operation() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host = HostWrapping::new(&erased, &handle).await?;
+    let signer = host_signer()?;
+    let host = HostWrapping::new(&erased, &handle, &signer).await?;
     let config = config_in(&dir)?;
     let mut store = create_context_store(&host, config.clone()).await?;
     store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
@@ -605,10 +669,11 @@ async fn closed_store_refuses_every_operation() -> TestResult {
 #[tokio::test]
 async fn close_removes_the_wal_file() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host = HostWrapping::new(&erased, &handle).await?;
+    let signer = host_signer()?;
+    let host = HostWrapping::new(&erased, &handle, &signer).await?;
     let config = config_in(&dir)?;
     let mut wal = config.path.as_os_str().to_owned();
     wal.push("-wal");
@@ -633,10 +698,11 @@ async fn close_removes_the_wal_file() -> TestResult {
 async fn probed_store(
     dir: &tempfile::TempDir,
 ) -> Result<(ContextStoreConfig, ContextSealedStorage), Box<dyn std::error::Error>> {
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host = HostWrapping::new(&erased, &handle).await?;
+    let signer = host_signer()?;
+    let host = HostWrapping::new(&erased, &handle, &signer).await?;
     let config = config_in(dir)?;
     let mut store = create_context_store(&host, config.clone()).await?;
     store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
@@ -748,10 +814,11 @@ async fn end_reports_a_closed_store() -> TestResult {
 #[tokio::test]
 async fn end_of_a_failed_close_ends_the_connection_and_reports_the_lock() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host = HostWrapping::new(&erased, &handle).await?;
+    let signer = host_signer()?;
+    let host = HostWrapping::new(&erased, &handle, &signer).await?;
     let config = config_in(&dir)?;
     let mut store = create_context_store(&host, config.clone()).await?;
     store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
@@ -786,10 +853,11 @@ async fn end_of_a_failed_close_ends_the_connection_and_reports_the_lock() -> Tes
 #[tokio::test]
 async fn close_drops_the_body() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host = HostWrapping::new(&erased, &handle).await?;
+    let signer = host_signer()?;
+    let host = HostWrapping::new(&erased, &handle, &signer).await?;
     let mut store = create_context_store(&host, config_in(&dir)?).await?;
     store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
     // Positive control: an open store holds its body.
@@ -813,10 +881,11 @@ async fn close_drops_the_body() -> TestResult {
 #[tokio::test]
 async fn dropped_close_drops_the_body() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host = HostWrapping::new(&erased, &handle).await?;
+    let signer = host_signer()?;
+    let host = HostWrapping::new(&erased, &handle, &signer).await?;
     let mut store = create_context_store(&host, config_in(&dir)?).await?;
 
     let mut close = Box::pin(store.close());
@@ -839,10 +908,11 @@ async fn dropped_close_drops_the_body() -> TestResult {
 #[tokio::test]
 async fn failed_close_keeps_the_store() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host = HostWrapping::new(&erased, &handle).await?;
+    let signer = host_signer()?;
+    let host = HostWrapping::new(&erased, &handle, &signer).await?;
     let mut store = create_context_store(&host, config_in(&dir)?).await?;
     store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
 
@@ -880,28 +950,32 @@ async fn failed_close_keeps_the_store() -> TestResult {
 
 /// No driver calls custody for a store that will refuse: a rotation of a
 /// closed, a lost and a fenced store, and a create under a fence that has
-/// begun exit, each return `StoreClosed` with no DH agreement, so no wrap
+/// begun exit, each return `StoreClosed` with no decapsulation, so no wrap
 /// is sealed.
 #[tokio::test]
 async fn refused_drivers_call_no_custody() -> TestResult {
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host = HostWrapping::new(&erased, &handle).await?;
+    let signer = host_signer()?;
+    let host = HostWrapping::new(&erased, &handle, &signer).await?;
 
     // Positive control: a rotation of an open store seals a wrap.
     let open_dir = tempfile::tempdir()?;
     let mut open = create_context_store(&host, config_in(&open_dir)?).await?;
-    let before = custody.dh_calls();
+    let before = custody.decapsulate_calls();
     rotate_context_store(&mut open, &host).await?;
-    assert!(custody.dh_calls() > before, "a rotation seals a wrap");
+    assert!(
+        custody.decapsulate_calls() > before,
+        "a rotation seals a wrap"
+    );
 
     let closed_dir = tempfile::tempdir()?;
     let mut closed = create_context_store(&host, config_in(&closed_dir)?).await?;
     closed.close().await?;
-    let before = custody.dh_calls();
+    let before = custody.decapsulate_calls();
     assert!(is_closed(&rotate_context_store(&mut closed, &host).await));
-    assert_eq!(custody.dh_calls(), before, "closed store");
+    assert_eq!(custody.decapsulate_calls(), before, "closed store");
 
     let lost_dir = tempfile::tempdir()?;
     let mut lost = create_context_store(&host, config_in(&lost_dir)?).await?;
@@ -915,17 +989,17 @@ async fn refused_drivers_call_no_custody() -> TestResult {
         Err(ContextStoreError::BlockingTaskFailed(_))
     ));
     assert!(matches!(lost.body, Body::Lost));
-    let before = custody.dh_calls();
+    let before = custody.decapsulate_calls();
     assert!(is_closed(&rotate_context_store(&mut lost, &host).await));
-    assert_eq!(custody.dh_calls(), before, "lost store");
+    assert_eq!(custody.decapsulate_calls(), before, "lost store");
 
     let fenced_dir = tempfile::tempdir()?;
     let config = config_in(&fenced_dir)?;
     let mut fenced = create_context_store(&host, config.clone()).await?;
     scp_sqlite_pools::fence_for_testing(&config.fence)?;
-    let before = custody.dh_calls();
+    let before = custody.decapsulate_calls();
     assert!(is_closed(&rotate_context_store(&mut fenced, &host).await));
-    assert_eq!(custody.dh_calls(), before, "fenced store");
+    assert_eq!(custody.decapsulate_calls(), before, "fenced store");
 
     let created = create_context_store(
         &host,
@@ -937,6 +1011,10 @@ async fn refused_drivers_call_no_custody() -> TestResult {
     )
     .await;
     assert!(is_closed(&created));
-    assert_eq!(custody.dh_calls(), before, "create under a fenced fence");
+    assert_eq!(
+        custody.decapsulate_calls(),
+        before,
+        "create under a fenced fence"
+    );
     Ok(())
 }

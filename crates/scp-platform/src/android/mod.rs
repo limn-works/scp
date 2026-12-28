@@ -4,7 +4,7 @@
 //! re-exports from [`crate::traits`] the platform trait for its capability and
 //! holds no adapter code. Three also re-export some of their trait's types:
 //! [`key_custody`] re-exports [`KeyHandle`], [`KeyType`] and [`CustodyType`]
-//! but not `Signature`, `PublicKey`, `SharedSecret` or `PseudonymKeypair`,
+//! but not `Signature`, `PublicKey` or `PseudonymKeypair`,
 //! which [`KeyCustody`] methods return; [`device_attestation`] re-exports
 //! [`DeviceAttestationToken`]; and [`push_provider`] re-exports [`PushToken`]
 //! and [`WakeSignal`].
@@ -51,9 +51,9 @@
 //!   `DestructionAttestation`, while both Rust declarations return nothing.
 //!   The Kotlin pseudonym methods return a `PseudonymKeyHandle`, while the
 //!   trait returns a `PseudonymKeypair` and the callback returns bytes. The
-//!   Kotlin `sign`, `publicKey` and `dhAgree` return a `ByteArray`, as the
-//!   callback's methods return bytes, while the trait returns a `Signature`, a
-//!   `PublicKey` and a `SharedSecret`. The Kotlin methods are synchronous;
+//!   Kotlin `sign` and `publicKey` return a `ByteArray`, as the callback's
+//!   methods return bytes, while the trait returns a `Signature` and a
+//!   `PublicKey`. The Kotlin methods are synchronous;
 //!   every method of both Rust declarations is `async` except `custody_type`,
 //!   which is synchronous in both.
 //! - `PushProvider`'s `register` returns a `String` token and suspends, and

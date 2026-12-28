@@ -1,6 +1,6 @@
-//! SCP-407 criterion 5: a receipt signed through a custody-backed P-256
-//! [`CommandSigner`] is `Valid` against the payer's current key, with a
-//! context and without one.
+//! A receipt signed through a custody-backed composite [`CompositeCommandSigner`] is
+//! `Valid` against the payer's current key, with a context and without one
+//! (PQ-014 criterion 1).
 
 use std::time::SystemTime;
 
@@ -14,11 +14,11 @@ use super::*;
 use crate::test_signer::custody_identity;
 
 #[tokio::test]
-async fn receipt_p256_signer_round_trips() -> TestResult {
+async fn receipt_composite_signer_round_trips() -> TestResult {
     let payer = custody_identity().await?;
     let state = payer.identity.resolved()?;
     for context_id in [Some("ctx:shop".to_owned()), None] {
-        let receipt = sign_payment_receipt_p256(
+        let receipt = sign_payment_receipt(
             PaymentReceipt {
                 receipt_id: [0x21; 32],
                 payer: DID::from(payer.identity.identifier.to_string()),

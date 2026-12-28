@@ -27,7 +27,9 @@
 
 use std::time::{Duration, SystemTime};
 
-use scp_crypto::p256::verify_prehash_strict;
+use scp_crypto::SignatureContext;
+use scp_crypto::composite;
+use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature};
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
@@ -44,9 +46,12 @@ use scp_protocol::crypto::anchored_key::{FreshState, current_active};
 /// reader's current time.
 const CLOCK_SKEW_SECS: u64 = 300;
 
-/// The verdict's length: `verifier ‖ package_hash ‖ cert_digest ‖
-/// BE64(token_issued_at) ‖ BE64(checked_at) ‖ signature`.
-pub const VERDICT_LEN: usize = 176;
+/// The verdict's length, 4,844 bytes (§9.3.1).
+///
+/// The verdict is `verifier ‖ package_hash ‖ cert_digest ‖
+/// BE64(token_issued_at) ‖ BE64(checked_at) ‖ signature`, the signature the
+/// 4,732-byte field of `09-security-model.md` §9.5.
+pub const VERDICT_LEN: usize = 3 * 32 + 2 * 8 + SCP_SIGNATURE_BYTES;
 
 /// The verdict signature's separator (§9.18.2), with no length prefix.
 const VERDICT_SEPARATOR: &[u8; 30] = b"SCP-PLAY-INTEGRITY-VERDICT-V1:";
@@ -78,7 +83,7 @@ pub(super) struct PlayIntegrityRead<'a> {
     /// field.
     pub(super) token: &'a [u8],
     /// The verdict field, decoded from the entry's base64url field, of any
-    /// length: check 1 rejects every length but 176.
+    /// length: check 1 rejects every length but 4,844.
     pub(super) verdict: &'a [u8],
     /// The binding digest `D` the full reader computed for the identifier
     /// being read, the context id and the context's challenge. Its identifier
@@ -143,9 +148,9 @@ pub(super) fn run_play_integrity_checks(
 pub(super) enum PlayIntegrityCheck {
     /// Check 1: `accepted_android_packages` names a verifier.
     VerifierNamed,
-    /// Check 1: the verdict field is not 176 bytes of `0x00`.
+    /// Check 1: the verdict field is not 4,844 bytes of `0x00`.
     VerdictPresent,
-    /// Check 1: the verdict field is 176 bytes.
+    /// Check 1: the verdict field is 4,844 bytes.
     VerdictLength,
     /// Check 2: an element matches `package_hash` and `cert_digest`.
     Package,
@@ -264,7 +269,7 @@ pub(super) fn run(read: &PlayIntegrityRead<'_>, checks: &[(PlayIntegrityCheck, C
 }
 
 /// The verdict's fields (§9.3.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Verdict {
     /// The verifier's identifier.
     pub(super) verifier: Identifier,
@@ -276,13 +281,15 @@ pub(super) struct Verdict {
     pub(super) token_issued_at: u64,
     /// The Unix second at which the verifier decoded the token.
     pub(super) checked_at: u64,
-    /// The raw `r ‖ s` signature over the preimage's digest.
-    pub(super) signature: [u8; 64],
+    /// The §9.5 signature field over the preimage, or `None` when the last
+    /// 4,732 bytes are not one (a `len` above 4,730 or a nonzero fill byte),
+    /// which check 6 rejects.
+    pub(super) signature: Option<ScpSignature>,
 }
 
 impl Verdict {
-    /// Splits a 176-byte verdict field into its fields; `None` for any other
-    /// length.
+    /// Splits a [`VERDICT_LEN`]-byte verdict field into its fields; `None` for
+    /// any other length.
     pub(super) fn parse(bytes: &[u8]) -> Option<Self> {
         let bytes: &[u8; VERDICT_LEN] = bytes.try_into().ok()?;
         let (verifier, rest) = bytes.split_first_chunk::<32>()?;
@@ -296,7 +303,7 @@ impl Verdict {
             cert_digest: *cert_digest,
             token_issued_at: u64::from_be_bytes(*token_issued_at),
             checked_at: u64::from_be_bytes(*checked_at),
-            signature: signature.try_into().ok()?,
+            signature: ScpSignature::decode(signature).ok(),
         })
     }
 }
@@ -339,7 +346,9 @@ impl PreimageFields {
         }
     }
 
-    /// The 238-byte preimage ([`PREIMAGE_LEN`]).
+    /// The 238-byte preimage ([`PREIMAGE_LEN`]), which the verifier's
+    /// `#active` key signs whole (§9.5: where a section writes
+    /// `Sign(SHA-256(x))`, the signed message is `x`).
     pub(super) fn preimage(&self) -> Vec<u8> {
         let mut preimage = Vec::with_capacity(PREIMAGE_LEN);
         preimage.extend_from_slice(VERDICT_SEPARATOR);
@@ -353,27 +362,29 @@ impl PreimageFields {
         preimage.extend_from_slice(&self.checked_at.to_be_bytes());
         preimage
     }
-
-    /// The digest the verifier's `#active` key signs.
-    pub(super) fn digest(&self) -> [u8; 32] {
-        Sha256::digest(self.preimage()).into()
-    }
 }
 
-/// Check 6's verification: `signature` over `digest` under the one key
-/// `resolved` lists `Current` in the `Active` role at its head, read by
-/// [`current_active`], by [`verify_prehash_strict`] (raw `r ‖ s`, low `s`).
+/// Check 6's verification: the composite `signature` over `preimage` under
+/// `SCP-ACTIVE-SIGNATURE-V1` (§9.5), by the one key `resolved` lists
+/// `Current` in the `Active` role at its head, read by [`current_active`].
 /// `resolved` passed check 5's freshness check, which only a [`FreshState`]
 /// records. A key state that is not `verifier`'s, that lists no such key or
-/// more than one, or whose key is not a valid point, fails.
+/// more than one, or whose key is not a composite key, fails.
 pub(super) fn verify_under_current_active(
     resolved: FreshState<'_, ResolvedState>,
     verifier: &Identifier,
-    digest: &[u8; 32],
-    signature: &[u8; 64],
+    preimage: &[u8],
+    signature: &ScpSignature,
 ) -> bool {
-    current_active(&resolved, verifier)
-        .is_ok_and(|key| verify_prehash_strict(&key, digest, signature).is_ok())
+    current_active(&resolved, verifier).is_ok_and(|key| {
+        composite::verify(
+            &key,
+            preimage,
+            SignatureContext::Active,
+            signature.signature(),
+        )
+        .is_ok()
+    })
 }
 
 /// The parts of one read the checks decode, each decoded once.
@@ -384,7 +395,7 @@ pub(super) struct State<'a> {
 }
 
 impl<'a> State<'a> {
-    /// The verdict's fields. Check 1 admits only a 176-byte field, so this
+    /// The verdict's fields. Check 1 admits only a [`VERDICT_LEN`]-byte field, so this
     /// fails only when check 1's length condition did not run.
     fn verdict(&self) -> Result<Verdict, Stop> {
         Verdict::parse(self.read.verdict)
@@ -460,7 +471,7 @@ const fn check_verifier_named(state: &mut State<'_>) -> Result<(), Stop> {
     Ok(())
 }
 
-/// Check 1: 176 bytes of `0x00` is the verdict an owner publishes while it
+/// Check 1: 4,844 bytes of `0x00` is the verdict an owner publishes while it
 /// holds none.
 fn check_verdict_present(state: &mut State<'_>) -> Result<(), Stop> {
     let verdict = state.read.verdict;
@@ -470,7 +481,7 @@ fn check_verdict_present(state: &mut State<'_>) -> Result<(), Stop> {
     Ok(())
 }
 
-/// Check 1: any length other than 176 bytes.
+/// Check 1: any length other than 4,844 bytes.
 const fn check_verdict_length(state: &mut State<'_>) -> Result<(), Stop> {
     if state.read.verdict.len() != VERDICT_LEN {
         return Err(reject(DeviceAttestationRejection::MalformedEntry));
@@ -558,9 +569,11 @@ fn check_verifier_key_state(state: &mut State<'_>) -> Result<(), Stop> {
 fn check_signature(state: &mut State<'_>) -> Result<(), Stop> {
     let verdict = state.verdict()?;
     let resolved = state.key_state()?;
-    let digest = PreimageFields::of(&verdict, state.read.binding, state.read.token).digest();
-    if !verify_under_current_active(resolved, &verdict.verifier, &digest, &verdict.signature) {
-        return Err(reject(DeviceAttestationRejection::VerdictSignatureInvalid));
+    let invalid = reject(DeviceAttestationRejection::VerdictSignatureInvalid);
+    let signature = verdict.signature.as_ref().ok_or(invalid)?;
+    let preimage = PreimageFields::of(&verdict, state.read.binding, state.read.token).preimage();
+    if !verify_under_current_active(resolved, &verdict.verifier, &preimage, signature) {
+        return Err(invalid);
     }
     Ok(())
 }

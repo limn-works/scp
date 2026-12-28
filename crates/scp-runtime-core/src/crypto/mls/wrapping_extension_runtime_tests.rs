@@ -29,29 +29,26 @@ fn test_credential(name: &str) -> scp_mls::ScpCredential {
     .unwrap()
 }
 
-/// AC: generate_wrapping_keypair produces distinct DHKEM(P-256) keypairs: a
-/// 65-byte uncompressed public point and its 32-byte scalar.
+/// Spec 09 §9.5: generate_wrapping_keypair produces distinct MLKEM1024-P384
+/// keys, each a 1,665-byte public key that derives from its private key.
 #[test]
 fn generate_wrapping_keypair_produces_valid_keypair() {
     let (pub1, sec1) =
-        scp_runtime_types::crypto::sender_keys::key_protocol::generate_wrapping_keypair();
+        scp_runtime_types::crypto::sender_keys::key_protocol::generate_wrapping_keypair().unwrap();
     let (pub2, sec2) =
-        scp_runtime_types::crypto::sender_keys::key_protocol::generate_wrapping_keypair();
+        scp_runtime_types::crypto::sender_keys::key_protocol::generate_wrapping_keypair().unwrap();
 
-    assert_eq!(pub1.as_bytes()[0], 0x04);
-    assert_eq!(sec1.len(), 32);
+    assert_eq!(pub1.as_bytes().len(), 1_665);
     assert_ne!(pub1, pub2, "wrapping keypairs must be distinct");
-    assert_ne!(sec1, sec2, "wrapping secret keys must be distinct");
-
-    // Verify the public key is derived from the secret key.
-    let derived_pub = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&sec1)
-        .unwrap()
-        .public_key()
-        .to_uncompressed();
     assert_eq!(
-        pub1.as_bytes(),
-        &derived_pub,
-        "public key must derive from secret key"
+        sec1.public_key(),
+        pub1,
+        "public key must derive from private key"
+    );
+    assert_eq!(
+        sec2.public_key(),
+        pub2,
+        "public key must derive from private key"
     );
 }
 
@@ -174,7 +171,7 @@ async fn tampered_wrapping_key_prevents_decryption() {
         rmp_serde::from_slice(&request_result.request_message).unwrap();
 
     // Tamper: replace Bob's wrapping pubkey with a random key.
-    let (fake_pub, _fake_sec) = generate_wrapping_keypair();
+    let (fake_pub, _fake_sec) = generate_wrapping_keypair().unwrap();
     request.wrapping_pubkey = fake_pub;
 
     // Alice handles the tampered request. The signature covers the
@@ -212,17 +209,13 @@ async fn tampered_wrapping_key_prevents_decryption() {
 fn sender_keys_wrapping_stable_001() {
     use scp_runtime_types::crypto::sender_keys::key_protocol::generate_wrapping_keypair;
 
-    let (pub_key, sec_key) = generate_wrapping_keypair();
+    let (pub_key, sec_key) = generate_wrapping_keypair().unwrap();
 
-    // 1. Wrapping keypair is valid (public derives from secret).
-    let derived_pub = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&sec_key)
-        .unwrap()
-        .public_key()
-        .to_uncompressed();
-    assert_eq!(pub_key.as_bytes(), &derived_pub, "public key derivation");
+    // 1. Wrapping keypair is valid (public derives from private).
+    assert_eq!(sec_key.public_key(), pub_key, "public key derivation");
 
-    // 2. Extension publishes the 65-byte DHKEM(P-256) public key.
-    let ext = make_wrapping_key_extension(pub_key.as_bytes());
+    // 2. Extension publishes the 1,665-byte MLKEM1024-P384 public key.
+    let ext = make_wrapping_key_extension(&pub_key);
     assert_eq!(
         ext.extension_type(),
         ExtensionType::Unknown(SCP_WRAPPING_KEY_EXTENSION_TYPE),
@@ -231,17 +224,16 @@ fn sender_keys_wrapping_stable_001() {
 
     // 3. Create group with wrapping key -> LeafNode contains extension.
     let cred = test_credential("conformance");
-    let group =
-        scp_mls::group::create_group(&cred, pub_key.as_bytes(), &scp_clock::SystemClock).unwrap();
+    let group = scp_mls::group::create_group(&cred, &pub_key, &scp_clock::SystemClock).unwrap();
     let extracted = extract_own_wrapping_key(&group).unwrap();
-    assert_eq!(extracted, Some(pub_key), "wrapping key in LeafNode");
+    assert_eq!(extracted, Some(pub_key.clone()), "wrapping key in LeafNode");
 
     // 4. Extension survives as the same value across MLS Updates when
     //    the wrapping key is explicitly preserved.
     let bob_cred = test_credential("bob");
     let (bob_kp, _bob_signer, _bob_provider) = scp_mls::group::generate_key_package(
         &bob_cred,
-        &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+        &scp_protocol::test_kel::wrap_key(0xB0).unwrap(),
         &scp_clock::SystemClock,
     )
     .unwrap();
@@ -258,7 +250,7 @@ fn sender_keys_wrapping_stable_001() {
 
     let _commit = scp_mls::ratchet::propose_update_with_wrapping_key(
         &mut group_mut,
-        pub_key.as_bytes(),
+        &pub_key,
         &EMPTY_BLOCK,
         &scp_clock::SystemClock,
     )
@@ -267,15 +259,15 @@ fn sender_keys_wrapping_stable_001() {
     let after_update = extract_own_wrapping_key(&group_mut).unwrap();
     assert_eq!(
         after_update,
-        Some(pub_key),
+        Some(pub_key.clone()),
         "wrapping key must be stable across epoch advance"
     );
 
     // 5. Wrapping key can be rotated (identity key rotation simulation).
-    let (new_pub, _new_sec) = generate_wrapping_keypair();
+    let (new_pub, _new_sec) = generate_wrapping_keypair().unwrap();
     let _commit2 = scp_mls::ratchet::propose_update_with_wrapping_key(
         &mut group_mut,
-        new_pub.as_bytes(),
+        &new_pub,
         &EMPTY_BLOCK,
         &scp_clock::SystemClock,
     )

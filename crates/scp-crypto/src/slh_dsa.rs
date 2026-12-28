@@ -199,11 +199,27 @@ impl SlhDsaSigningKey {
     }
 }
 
-/// An SLH-DSA-SHA2-192s signature, 16,224 bytes.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// An SLH-DSA-SHA2-192s signature, 16,224 bytes. Every 16,224-byte string
+/// is one, because the algorithm has one signature length; [`verify`] decides
+/// whether it verifies.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SlhDsaSignature(Box<[u8; SIGNATURE_LEN]>);
 
+impl core::fmt::Debug for SlhDsaSignature {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SlhDsaSignature(16224 bytes)")
+    }
+}
+
 impl SlhDsaSignature {
+    /// The signature a record carries as `bytes`.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8; SIGNATURE_LEN]) -> Self {
+        let mut out = Box::new([0u8; SIGNATURE_LEN]);
+        out.copy_from_slice(bytes);
+        Self(out)
+    }
+
     /// The encoded signature.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8; SIGNATURE_LEN] {

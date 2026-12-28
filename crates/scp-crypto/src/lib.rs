@@ -5,7 +5,9 @@
 //! Crate contents:
 //! - [`verify_ed25519_signature`]: strict Ed25519 verification (cofactorless,
 //!   rejects small-order points).
-//! - [`p256`]: the P-256 primitives (§9.5).
+//! - [`p256`]: the P-256 primitives standards outside SCP fix: ES256 push
+//!   provider tokens, Web Push ECDH, and the pseudonym's seed-to-point step
+//!   (§9.5, §9.10.4.A).
 //! - [`p384`]: P-384 verification of Apple's App Attest issuer signatures
 //!   (§9.3.1), and the P-384 arithmetic of the two modules below.
 //! - [`composite`]: the composite signature `id-MLDSA87-ECDSA-P384-SHA512` of
@@ -23,8 +25,8 @@
 //!   signature field").
 //! - [`pseudonym`]: the software-custody pseudonym derivation (§9.10.4).
 //! - [`custody`]: the typed [`CustodyFailure`] a failed custody call carries.
-//! - [`signer`]: the curve-neutral [`ScpSigner`] trait and its object-safe
-//!   form [`DynScpSigner`].
+//! - [`signer`]: the Ed25519 [`ScpSigner`] and composite [`CompositeSigner`]
+//!   traits and their object-safe forms.
 //! - [`mlkem768`]: ML-KEM-768, the post-quantum half of the TLS key exchange
 //!   X25519MLKEM768 that every node connection uses (§9.13).
 //! - [`webpush`]: the RFC 8291 `WebPush` message encryption the relay's `WebPush`
@@ -50,7 +52,10 @@ pub use custody::{CustodyFailure, CustodyFailureKind};
 pub use signature_context::SignatureContext;
 #[cfg(any(test, feature = "testing"))]
 pub use signer::LocalEd25519Signer;
-pub use signer::{DynScpSigner, ScpSigner, SigAlg, SignError, SignFuture};
+pub use signer::{
+    CompositeSignFuture, CompositeSigner, DynCompositeSigner, DynScpSigner, ScpSigner, SigAlg,
+    SignError, SignFuture,
+};
 
 /// Verifies an Ed25519 signature against a public key and message bytes.
 ///

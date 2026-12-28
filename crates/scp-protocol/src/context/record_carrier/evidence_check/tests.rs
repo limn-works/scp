@@ -117,12 +117,7 @@ impl Ctx {
     /// The signature of operator `index` under its host key at its head.
     fn sig(&self, record: &dyn SignedRecord, index: usize) -> TestResult<RecordSig> {
         let op = &self.ops[index];
-        Ok(RecordSig::sign_for_testing(
-            record,
-            op.operator(),
-            &key(op.host.0),
-            op.id.head,
-        )?)
+        RecordSig::sign_for_testing(record, op.operator(), &key(op.host.0)?, op.id.head)
     }
 
     /// A chain entry at [`AT`] whose item hash is the fixture `label`,

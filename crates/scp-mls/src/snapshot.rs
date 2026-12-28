@@ -515,7 +515,7 @@ impl ScpMlsGroup {
     /// the blob does not contain a group under the recorded id).
     /// Returns [`MlsError::UnsupportedCiphersuite`] if the reloaded group is not
     /// on `SCP_CIPHERSUITE`, and [`MlsError::InvalidSigner`] if the signer is not
-    /// a valid P-256 key pair.
+    /// a valid composite leaf key pair of `SCP_CIPHERSUITE`.
     pub fn deserialize_state(blob: &[u8]) -> Result<Self, MlsError> {
         let MlsGroupSnapshot {
             provider_signer,
@@ -702,7 +702,7 @@ mod tests {
     fn round_trip_preserves_group_identity_and_epoch() {
         let group = create_group(
             &credential(ALICE),
-            &scp_crypto::p256::testing::uncompressed_point_for(&credential(ALICE).did),
+            &crate::test_wrapping::wrapping_key_for(&credential(ALICE).did),
             &SystemClock,
         )
         .unwrap();
@@ -732,13 +732,13 @@ mod tests {
         // message a peer sent — proving the epoch secrets survived the snapshot.
         let mut alice = create_group(
             &credential(ALICE),
-            &scp_crypto::p256::testing::uncompressed_point_for(&credential(ALICE).did),
+            &crate::test_wrapping::wrapping_key_for(&credential(ALICE).did),
             &SystemClock,
         )
         .unwrap();
         let (bundle, bob_signer, bob_provider) = generate_key_package(
             &credential(BOB),
-            &scp_crypto::p256::testing::uncompressed_point_for(&credential(BOB).did),
+            &crate::test_wrapping::wrapping_key_for(&credential(BOB).did),
             &SystemClock,
         )
         .unwrap();
@@ -773,7 +773,7 @@ mod tests {
     fn capture_returns_signer_encoding_and_storage_entries() {
         let (_bundle, signer, provider) = generate_key_package(
             &credential(BOB),
-            &scp_crypto::p256::testing::uncompressed_point_for(&credential(BOB).did),
+            &crate::test_wrapping::wrapping_key_for(&credential(BOB).did),
             &SystemClock,
         )
         .unwrap();
@@ -798,7 +798,7 @@ mod tests {
         }
         let (_bundle, signer, provider) = generate_key_package(
             &credential(BOB),
-            &scp_crypto::p256::testing::uncompressed_point_for(&credential(BOB).did),
+            &crate::test_wrapping::wrapping_key_for(&credential(BOB).did),
             &SystemClock,
         )
         .unwrap();
@@ -852,7 +852,7 @@ mod tests {
     fn capture_refuses_stored_signer_entry() {
         let (_bundle, signer, provider) = generate_key_package(
             &credential(BOB),
-            &scp_crypto::p256::testing::uncompressed_point_for(&credential(BOB).did),
+            &crate::test_wrapping::wrapping_key_for(&credential(BOB).did),
             &SystemClock,
         )
         .unwrap();
@@ -873,13 +873,13 @@ mod tests {
     fn deserialize_state_refuses_signer_entry() {
         let (bundle, bob_signer, bob_provider) = generate_key_package(
             &credential(BOB),
-            &scp_crypto::p256::testing::uncompressed_point_for(&credential(BOB).did),
+            &crate::test_wrapping::wrapping_key_for(&credential(BOB).did),
             &SystemClock,
         )
         .unwrap();
         let mut alice = create_group(
             &credential(ALICE),
-            &scp_crypto::p256::testing::uncompressed_point_for(&credential(ALICE).did),
+            &crate::test_wrapping::wrapping_key_for(&credential(ALICE).did),
             &SystemClock,
         )
         .unwrap();
@@ -918,7 +918,7 @@ mod tests {
         // material carries the HPKE private keys the Welcome needs.
         let (bundle, bob_signer, bob_provider) = generate_key_package(
             &credential(BOB),
-            &scp_crypto::p256::testing::uncompressed_point_for(&credential(BOB).did),
+            &crate::test_wrapping::wrapping_key_for(&credential(BOB).did),
             &SystemClock,
         )
         .unwrap();
@@ -937,7 +937,7 @@ mod tests {
         // Alice creates a group and adds Bob from his published key package.
         let mut alice = create_group(
             &credential(ALICE),
-            &scp_crypto::p256::testing::uncompressed_point_for(&credential(ALICE).did),
+            &crate::test_wrapping::wrapping_key_for(&credential(ALICE).did),
             &SystemClock,
         )
         .unwrap();
@@ -1037,7 +1037,7 @@ mod tests {
     fn deserialize_state_rejects_mismatched_signer() {
         let blob = create_group(
             &credential(ALICE),
-            &scp_crypto::p256::testing::uncompressed_point_for(&credential(ALICE).did),
+            &crate::test_wrapping::wrapping_key_for(&credential(ALICE).did),
             &SystemClock,
         )
         .unwrap()

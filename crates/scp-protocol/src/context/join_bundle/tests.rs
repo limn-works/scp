@@ -1,29 +1,34 @@
 //! Tests of the §5.12.3.1 `InvitationBundle` and its parts
 //! (`05-contexts.md` §5.12.3.1, §5.16.6).
 //!
-//! The bundles are built from Vector 101's genesis record and `c`, the
-//! Vector 111 baseline frame of Vector 122 at `p_add` 2, Vector 118's direct
-//! address record and Vector 124's leaf. A bundle at `p_add` 5 carries that
-//! baseline's fields in an unsigned frame at position 5, and an authors-group
+//! The bundles are built from Vector 101's genesis record (its fields, each
+//! operator's composite signature over its preimage) and `c`, an unsigned
+//! baseline frame at `p_add` 2 over Vector 122's key-free fields, an
+//! unsigned direct address record and Vector 124's leaf. A bundle at
+//! `p_add` 5 carries that baseline's fields in an unsigned frame at
+//! position 5, and an authors-group
 //! bundle carries Vector 101's record rebuilt over `c` with `mode`
 //! `Broadcast`. The Add entry, the join-key seal, the founding confirmations,
 //! the checkpoint and the proofs are codec inputs only, since no check here
 //! reads a signature or a proof.
 
-use scp_did::Identifier;
+use scp_did::{Identifier, NodeUrl};
 
 use super::*;
+use crate::context::address_record::{AddressRecord, AddressRecordConfig};
 use crate::context::baseline::{BaselineBody, BaselineBodyConfig, BaselineFrame};
 use crate::context::chain::{ChainEntry, ChainEntryFields};
 use crate::context::genesis::{UnsignedGenesis, UnsignedGenesisFields};
 use crate::context::metadata::OperationalMetadata;
 use crate::context::metadata::tests::vector_111_structural;
+use crate::context::node_address::NodeAddress;
 use crate::context::params::VECTOR_111_C;
 use crate::context::submission::MAX_ITEM_BYTES;
 use crate::context::test_fixtures::{
-    VECTOR_118_DIRECT_RECORD, fixture, spec_bytes, vector_101_genesis_hash,
+    fixture, spec_bytes, two_operators, unchecked_signature, vector_101_genesis_hash,
+    vector_101_genesis_record, vector_122_baseline_body, vector_122_baseline_fields,
 };
-use crate::test_kel::TestResult;
+use crate::test_kel::{TestResult, wrap_key};
 
 /// §5.12.3.1's fourteen field names, in order.
 const BUNDLE_FIELDS: [&str; 14] = [
@@ -47,15 +52,35 @@ fn c() -> TestResult<GenesisParams> {
     Ok(GenesisParams::from_wire(VECTOR_111_C.as_bytes().to_vec())?)
 }
 
-/// Vector 122's baseline frame at position 2.
-fn baseline_frame() -> TestResult<Vec<u8>> {
-    spec_bytes("baseline frame, position 2 (3061 bytes):")
+/// Vector 101's genesis record, its operators' composite signatures over
+/// its preimage.
+fn genesis_bytes() -> TestResult<Vec<u8>> {
+    Ok(vector_101_genesis_record()?.encode().to_vec())
 }
 
-/// Vector 101's genesis record, the baseline's field 0.
-fn genesis_bytes() -> TestResult<Vec<u8>> {
-    let frame = ReceivedBaselineFrame::decode(vector_101_genesis_hash()?, &baseline_frame()?)?;
-    Ok(frame.body().fields().genesis_record.clone())
+/// An unsigned baseline frame at position 2, as Vector 122's is at its
+/// `p_add`; no check here reads its record signatures.
+fn baseline_frame() -> TestResult<Vec<u8>> {
+    Ok(BaselineFrame::new(vector_101_genesis_hash()?, vector_122_baseline_body()?).encode())
+}
+
+/// An unsigned direct address record of Vector 101's context, carrying two
+/// fixture operators' assignments and the first's host wrapping key.
+fn address_record() -> TestResult<Vec<u8>> {
+    let genesis_hash = vector_101_genesis_hash()?;
+    let ops = two_operators(0x10, 0x20)?;
+    Ok(AddressRecord::new(AddressRecordConfig {
+        genesis_hash,
+        sequence: 1,
+        suite: 0xF014,
+        assignments: vec![
+            ops[0].assignment(&genesis_hash, 0)?,
+            ops[1].assignment(&genesis_hash, 0)?,
+        ],
+        host_wrap_key: wrap_key(ops[0].host.1)?,
+        route: NodeAddress::direct(NodeUrl::new("wss://node.example.com/scp/v1")?),
+    })?
+    .encode())
 }
 
 /// An unsigned chain entry at `position`, then `BE32(len(item)) ‖ item`.
@@ -72,14 +97,15 @@ fn add_entry(position: u64, item: &[u8]) -> TestResult<Vec<u8>> {
     Ok(out)
 }
 
-/// A founding confirmation of the operator `[n; 32]`.
-fn confirmation(n: u8) -> FoundingConfirmation {
-    FoundingConfirmation {
+/// A founding confirmation of the operator `[n; 32]`, whose signature
+/// field verifies under nothing.
+fn confirmation(n: u8) -> TestResult<FoundingConfirmation> {
+    Ok(FoundingConfirmation {
         operator: Identifier::from_bytes([n; 32]),
         key_state_head: fixture("confirming key state head"),
         entry_digest_2: fixture("founding entry digest 2"),
-        signature: [n; FOUNDING_CONFIRMATION_LEN - 96],
-    }
+        signature: unchecked_signature()?,
+    })
 }
 
 /// Vector 124's leaf, 271 bytes, as Vector 147 prints it.
@@ -100,14 +126,13 @@ fn leaf(n: u8, leaf_index: u64) -> TestResult<CheckpointLeaf> {
     })
 }
 
-/// The Vector 122 baseline's fields in an unsigned frame at `p_add` 5.
+/// The baseline's fields in an unsigned frame at `p_add` 5.
 fn baseline_at_p_add_5() -> TestResult<Vec<u8>> {
     let genesis_hash = vector_101_genesis_hash()?;
-    let frame = ReceivedBaselineFrame::decode(genesis_hash, &baseline_frame()?)?;
     let body = BaselineBody::new(BaselineBodyConfig {
         p_add: 5,
         entry_digest: fixture("entry digest 5"),
-        fields: frame.body().fields().clone(),
+        fields: vector_122_baseline_fields()?,
     })?;
     Ok(BaselineFrame::new(genesis_hash, body).encode())
 }
@@ -115,13 +140,14 @@ fn baseline_at_p_add_5() -> TestResult<Vec<u8>> {
 /// A bundle with `p_add` 2, so no founding confirmations, a 40-byte
 /// checkpoint, three leaves and no `read_bans`.
 pub(in crate::context) fn config() -> TestResult<InvitationBundleConfig> {
-    let genesis = GenesisRecord::decode(&genesis_bytes()?, c()?)?;
+    let genesis_record = genesis_bytes()?;
+    let genesis = GenesisRecord::decode(&genesis_record, c()?)?;
     Ok(InvitationBundleConfig {
         context_id: context_id(&genesis.genesis_hash()),
         creator_did: genesis.creator(),
-        genesis_record: genesis_bytes()?,
+        genesis_record,
         context_params: c()?,
-        address_record: hex::decode(VECTOR_118_DIRECT_RECORD)?,
+        address_record: address_record()?,
         add_entry: add_entry(5, b"add item 5")?,
         baseline: baseline_frame()?,
         join_key_seal: vec![0x5a; JOIN_KEY_GRANT_LEN],
@@ -143,7 +169,7 @@ fn founding_config() -> TestResult<InvitationBundleConfig> {
     let mut config = config()?;
     config.baseline = baseline_at_p_add_5()?;
     config.founding_confirmations =
-        FoundingConfirmations::new(vec![confirmation(2), confirmation(1)])?;
+        FoundingConfirmations::new(vec![confirmation(2)?, confirmation(1)?])?;
     Ok(config)
 }
 
@@ -167,7 +193,7 @@ fn broadcast_config() -> TestResult<InvitationBundleConfig> {
         created_at_secs: genesis.created_at_secs(),
         nonce: genesis.nonce(),
     })?
-    .into_record(genesis.signatures().to_vec(), genesis.consent().copied())?;
+    .into_record(genesis.signatures().to_vec(), genesis.consent().cloned())?;
     let mut config = config()?;
     config.context_id = context_id(&record.genesis_hash());
     config.genesis_record = record.encode().to_vec();
@@ -245,7 +271,7 @@ fn bundle_round_trips_with_founding_confirmations() -> TestResult {
     let bundle = InvitationBundle::new(config.clone())?;
     assert_eq!(
         bundle.founding_confirmations().as_slice(),
-        [confirmation(1), confirmation(2)]
+        [confirmation(1)?, confirmation(2)?]
     );
     assert_round_trips(config)
 }
@@ -358,8 +384,11 @@ fn join_bundle_fields_in_spec_order() -> TestResult {
 
 #[test]
 fn founding_confirmations_sorted_by_operator() -> TestResult {
-    let confirmations = FoundingConfirmations::new(vec![confirmation(9), confirmation(4)])?;
-    assert_eq!(confirmations.as_slice(), [confirmation(4), confirmation(9)]);
+    let confirmations = FoundingConfirmations::new(vec![confirmation(9)?, confirmation(4)?])?;
+    assert_eq!(
+        confirmations.as_slice(),
+        [confirmation(4)?, confirmation(9)?]
+    );
     assert_eq!(
         FoundingConfirmations::decode(&confirmations.encode())?,
         confirmations
@@ -368,59 +397,68 @@ fn founding_confirmations_sorted_by_operator() -> TestResult {
 }
 
 /// `BE32(count)`, then the confirmations of `operators` in the order given.
-fn raw_confirmations(count: u32, operators: &[u8]) -> Vec<u8> {
+fn raw_confirmations(count: u32, operators: &[u8]) -> TestResult<Vec<u8>> {
     let mut out = count.to_be_bytes().to_vec();
     for &n in operators {
-        out.extend_from_slice(&confirmation(n).encode());
+        out.extend_from_slice(&confirmation(n)?.encode());
     }
-    out
+    Ok(out)
 }
 
 #[test]
-fn founding_confirmations_rejected_unsorted() {
+fn founding_confirmations_rejected_unsorted() -> TestResult {
     assert_eq!(
-        FoundingConfirmations::decode(&raw_confirmations(2, &[2, 1])),
+        FoundingConfirmations::decode(&raw_confirmations(2, &[2, 1])?),
         Err(JoinBundleError::FoundingOrder)
     );
+    Ok(())
 }
 
 #[test]
-fn founding_confirmations_rejected_duplicate() {
+fn founding_confirmations_rejected_duplicate() -> TestResult {
     assert_eq!(
-        FoundingConfirmations::decode(&raw_confirmations(2, &[1, 1])),
+        FoundingConfirmations::decode(&raw_confirmations(2, &[1, 1])?),
         Err(JoinBundleError::FoundingDuplicate)
     );
     assert_eq!(
-        FoundingConfirmations::new(vec![confirmation(1), confirmation(1)]),
+        FoundingConfirmations::new(vec![confirmation(1)?, confirmation(1)?]),
         Err(JoinBundleError::FoundingDuplicate)
     );
+    Ok(())
 }
 
-/// A count of 17 is refused before any confirmation byte is read, so 17
-/// confirmations' bytes are not needed; `new` refuses 17 confirmations.
+/// A count of 9 is refused before any confirmation byte is read, so 9
+/// confirmations' bytes are not needed; `new` refuses 9 confirmations,
+/// and 8, one per operator of the largest set, decode.
 #[test]
-fn founding_confirmations_rejected_seventeen() {
+fn founding_confirmations_rejected_nine() -> TestResult {
     assert_eq!(
-        FoundingConfirmations::decode(&raw_confirmations(17, &[])),
-        Err(JoinBundleError::FoundingCount(17))
+        FoundingConfirmations::decode(&raw_confirmations(9, &[])?),
+        Err(JoinBundleError::FoundingCount(9))
     );
-    let seventeen: Vec<u8> = (1..=17).collect();
+    let nine: Vec<u8> = (1..=9).collect();
     assert_eq!(
-        FoundingConfirmations::new(seventeen.iter().map(|&n| confirmation(n)).collect()),
-        Err(JoinBundleError::FoundingCount(17))
+        FoundingConfirmations::new(
+            nine.iter()
+                .map(|&n| confirmation(n))
+                .collect::<TestResult<_>>()?
+        ),
+        Err(JoinBundleError::FoundingCount(9))
     );
-    assert!(FoundingConfirmations::decode(&raw_confirmations(16, &seventeen[..16])).is_ok());
+    let eight = FoundingConfirmations::decode(&raw_confirmations(8, &nine[..8])?)?;
+    assert_eq!(eight.encode().len(), 4 + 8 * FOUNDING_CONFIRMATION_LEN);
+    Ok(())
 }
 
 #[test]
-fn founding_confirmations_rejected_truncated_and_trailing() {
-    let mut short = raw_confirmations(2, &[1, 2]);
+fn founding_confirmations_rejected_truncated_and_trailing() -> TestResult {
+    let mut short = raw_confirmations(2, &[1, 2])?;
     short.pop();
     assert_eq!(
         FoundingConfirmations::decode(&short),
         Err(JoinBundleError::FoundingTruncated)
     );
-    let mut long = raw_confirmations(1, &[1]);
+    let mut long = raw_confirmations(1, &[1])?;
     long.push(0);
     assert_eq!(
         FoundingConfirmations::decode(&long),
@@ -430,6 +468,7 @@ fn founding_confirmations_rejected_truncated_and_trailing() {
         FoundingConfirmations::decode(&[0, 0, 0]),
         Err(JoinBundleError::FoundingTruncated)
     );
+    Ok(())
 }
 
 #[test]

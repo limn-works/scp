@@ -2,8 +2,8 @@
 //! (`09-security-model.md` §9.7.1, "One re-seat per recovery" and "A newer
 //! request supersedes"; SCP-402 criteria 5 and 6).
 //!
-//! X's `RootRecovery` R at 11 cuts off every leaf under K′ (`point(41)`);
-//! K″ (`point(42)`), installed at 12, is above R. In the trees these tests
+//! X's `RootRecovery` R at 11 cuts off every leaf under K′ (`point(41)?`);
+//! K″ (`point(42)?`), installed at 12, is above R. In the trees these tests
 //! build, the context leaf sits at index 0, [`committer`] at 1, and X's
 //! leaves from 2. Each verdict is read at both receivers on the merged
 //! positions of the last merged Commit.
@@ -15,7 +15,7 @@ use super::super::{
 use super::standing::{recovered_x, recovery_recorded};
 use super::{
     Commit, Identity, Receivers, TestResult, attested, body, committer, held_by, identity_x,
-    member, points, tail,
+    member, point, points, tail,
 };
 
 impl Receivers {
@@ -60,7 +60,7 @@ const fn at(leaf_index: u32, key: AttestedKey<'_>) -> PlacedLeaf<'_> {
 fn a_commit_that_records_the_recovery_first_is_accepted() -> TestResult {
     let x = recovered_x()?;
     let receivers = recovery_recorded(&x)?;
-    let k1 = points([41])[0];
+    let k1 = point(41)?;
     let l = at(2, attested(&x.identifier, &k1));
     assert_eq!(receivers.reseat(&[l], &[l]), Ok(()));
     Ok(())
@@ -82,7 +82,7 @@ fn post_recovery_key_recorded() -> TestResult<(Receivers, Identity)> {
 #[test]
 fn a_commit_that_removes_the_last_leaf_is_accepted() -> TestResult {
     let (receivers, x) = post_recovery_key_recorded()?;
-    let [k1, k2] = points([41, 42]);
+    let [k1, k2] = points([41, 42])?;
     let l = at(2, attested(&x.identifier, &k1));
     let d = at(3, attested(&x.identifier, &k2));
     assert_eq!(receivers.reseat(&[l, d], &[]), Ok(()));
@@ -98,7 +98,7 @@ fn a_commit_that_removes_the_last_leaf_is_accepted() -> TestResult {
 #[test]
 fn removing_the_last_post_recovery_leaf_beside_a_cut_off_leaf_is_rejected() -> TestResult {
     let (receivers, x) = post_recovery_key_recorded()?;
-    let [k1, k2, other] = points([41, 42, 12]);
+    let [k1, k2, other] = points([41, 42, 12])?;
     let l = at(2, attested(&x.identifier, &k1));
     let d = at(3, attested(&x.identifier, &k2));
     let added = at(3, attested(&x.identifier, &k1));
@@ -124,7 +124,7 @@ fn removing_the_last_post_recovery_leaf_beside_a_cut_off_leaf_is_rejected() -> T
 #[test]
 fn an_identity_that_held_no_post_recovery_leaf_is_accepted() -> TestResult {
     let (receivers, x) = post_recovery_key_recorded()?;
-    let [k, k1] = points([40, 41]);
+    let [k, k1] = points([40, 41])?;
     let l = at(2, attested(&x.identifier, &k1));
     let older = at(3, attested(&x.identifier, &k));
     assert_eq!(receivers.reseat(&[l, older], &[l]), Ok(()));
@@ -138,7 +138,7 @@ fn an_identity_that_held_no_post_recovery_leaf_is_accepted() -> TestResult {
 fn an_identity_without_a_recovery_is_accepted() -> TestResult {
     let x = identity_x(3)?;
     let receivers = held_by(&x)?;
-    let [superseded, current] = points([11, 12]);
+    let [superseded, current] = points([11, 12])?;
     let stale = at(2, attested(&x.identifier, &superseded));
     let d = at(3, attested(&x.identifier, &current));
     assert_eq!(receivers.reseat(&[stale, d], &[stale]), Ok(()));
@@ -235,7 +235,7 @@ fn the_reseated_leafs_own_commit_closes_it() -> TestResult {
         created: Some(vec![id]),
         ..Commit::at(6, &[id, id], Vec::new())
     })?;
-    let [k1, k2] = points([41, 42]);
+    let [k1, k2] = points([41, 42])?;
     let c = at(2, attested(&x.identifier, &k1));
     let p = at(3, attested(&x.identifier, &k2));
     assert_eq!(
@@ -262,7 +262,7 @@ fn removing_the_open_reseated_leaf_is_accepted_and_clears_its_index() -> TestRes
         receivers.recorded_reseat(&x)?,
         Some(Reseat::new(0, 1, true, None)?)
     );
-    let [k1, k2] = points([41, 42]);
+    let [k1, k2] = points([41, 42])?;
     let c = at(2, attested(&x.identifier, &k1));
     let p = at(3, attested(&x.identifier, &k2));
     assert_eq!(receivers.reseat(&[c, p], &[c]), Ok(()));
@@ -286,7 +286,7 @@ fn removing_the_other_post_recovery_leaf_beside_the_open_one_is_rejected() -> Te
         receivers.recorded_reseat(&x)?,
         Some(Reseat::new(0, 1, true, Some(3))?)
     );
-    let [k1, k2] = points([41, 42]);
+    let [k1, k2] = points([41, 42])?;
     let c2 = at(2, attested(&x.identifier, &k1));
     let p = at(3, attested(&x.identifier, &k2));
     let q = at(4, attested(&x.identifier, &k2));
@@ -348,7 +348,7 @@ fn a_contested_position_is_not_judged() -> TestResult {
         receivers.position(&a.identifier)?.shape(),
         PositionShape::Contested
     );
-    let [k1, k2] = points([41, 42]);
+    let [k1, k2] = points([41, 42])?;
     let l = at(2, attested(&a.identifier, &k1));
     let d = at(3, attested(&a.identifier, &k2));
     assert_eq!(receivers.reseat(&[l, d], &[l]), Ok(()));

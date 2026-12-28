@@ -13,6 +13,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use scp_crypto::slh_dsa::SlhDsaPublicKey;
 use scp_platform::file::FileKeyCustody;
 use scp_platform::{
     BackupArtifact, BackupCeremony, BackupCeremonyError, BackupRequest, CustodyProbe, CustodyType,
@@ -61,7 +62,7 @@ trait ErasableNextSetCustody: Send + Sync {
     async fn reveal_public_key(
         &self,
         handle: &NextSetKeyHandle,
-    ) -> Result<[u8; 33], NextSetCustodyError>;
+    ) -> Result<SlhDsaPublicKey, NextSetCustodyError>;
     async fn sign_probe(
         &self,
         handle: &NextSetKeyHandle,
@@ -93,7 +94,7 @@ impl<N: NextSetCustody + 'static> ErasableNextSetCustody for N {
     async fn reveal_public_key(
         &self,
         handle: &NextSetKeyHandle,
-    ) -> Result<[u8; 33], NextSetCustodyError> {
+    ) -> Result<SlhDsaPublicKey, NextSetCustodyError> {
         NextSetCustody::reveal_public_key(self, handle).await
     }
 
@@ -337,7 +338,7 @@ impl NextSetCustodySlot {
     pub(super) async fn reveal_public_key(
         &self,
         handle: &NextSetKeyHandle,
-    ) -> Result<[u8; 33], NextSetCustodyError> {
+    ) -> Result<SlhDsaPublicKey, NextSetCustodyError> {
         self.custody().reveal_public_key(handle).await
     }
 

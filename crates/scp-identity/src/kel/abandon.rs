@@ -255,7 +255,7 @@ async fn checked_slot<'a, S: EncryptedStorage + Clone>(
         return Ok(slot);
     };
     match slot.reveal_public_key(&key.handle).await {
-        Ok(point) if prerotation_commitment(&point) == commitment => Ok(slot),
+        Ok(key) if prerotation_commitment(&key) == commitment => Ok(slot),
         Ok(_) => {
             tracing::error!(
                 member,

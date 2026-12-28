@@ -9,14 +9,17 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
+use scp_crypto::SignatureContext;
+use scp_crypto::key_id::{SigningAlgorithm, SigningPublicKey};
+use scp_crypto::seed::RecoverySeed;
+use scp_crypto::slh_dsa::SlhDsaPublicKey;
 use scp_did::{
     CopyableMethod, CopyableRefusal, CustodyProfile, IsolationDomain, PaperCustodian,
     PassphraseResidence, RpOrigin, RpOriginConfig, ShareDomain,
 };
 use scp_kel::{
     CustodyProbe, IndexedSignature, KeyEventSignError, KeyEventSigner, SigningChange,
-    prerotation_commitment,
+    prerotation_commitment, verify_indexed,
 };
 use zeroize::Zeroizing;
 
@@ -34,10 +37,14 @@ use crate::traits::{
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-/// Vector 142's and Vector 143's key: §25.2's tertiary scalar.
+/// The 32 bytes Vector 142's shares and Vector 143's words carry, read here
+/// as a next-set seed (§9.5 "Keys from seeds").
 const SCALAR: &str = "55118deda48fbb900efe9692e644dc5971211c8d3dfcc50f117d842c6056be4f";
-/// The pre-rotation commitment of that key (spec 25 Vector 142).
-const COMMITMENT: &str = "421be508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb";
+/// The commitment spec 25 Vector 141's associated data binds: Vector 142's
+/// pre-rotation commitment to the SLH-DSA key of `SCALAR`.
+const COMMITMENT: &str = "3a3831a8c7f1b8438da26d88b4d9f799963cf9f9b26c36e72c60389e56755463";
+/// Spec 25 Vector 142's SLH-DSA-SHA2-192s public key of `SCALAR`.
+const PUBLIC_KEY: &str = "01b9ae32d110f9b225e279c895731e1d60a9b70629df8e359dff196dcd3354142dc2a6b3d9b4a081ab02f4e010b45d06";
 /// Spec 25 Vector 143's 24 words.
 const WORDS: &str = "fence midnight kiwi empower wing siege desk spot napkin cram damage real \
                      bamboo mixture crunch sauce shallow joy garage analyst ship clip weird update";
@@ -47,10 +54,6 @@ const SHARES_245: [&str; 3] = [
     "0104a40d76ce5d04c37ac304f94ff871fe930ad1a88ea03c1a7447097fa30dd7282b",
     "010524864cb555b88eab7f34d0168a079d250c01442607e863cad0535ae31d242be6",
 ];
-/// The P-256 group order n.
-const ORDER: &str = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551";
-/// n + 1.
-const ORDER_PLUS_1: &str = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632552";
 
 /// An encrypted store double whose writes, reads and existence checks fail,
 /// hold or lie on request, with the instance's claim table for it.
@@ -233,8 +236,26 @@ fn material(artifact: BackupArtifact) -> RestoreMaterial {
 }
 
 fn change() -> Result<SigningChange, Box<dyn std::error::Error + Send + Sync>> {
-    let preimage = hex::decode(scp_testing::conformance::key_custody::V41_PREIMAGE_HEX)?;
-    SigningChange::inception(&preimage).map_err(|e| format!("Vector 41's preimage: {e:?}").into())
+    Ok(scp_testing::conformance::key_custody::inception_change()?)
+}
+
+/// The public key and pre-rotation commitment of the seed `SCALAR` names.
+fn scalar_key() -> Result<(SlhDsaPublicKey, [u8; 32]), Box<dyn std::error::Error + Send + Sync>> {
+    let public = RecoverySeed::from_bytes(&Zeroizing::new(array(SCALAR)?))?
+        .signing_key()
+        .public_key();
+    Ok((public, prerotation_commitment(&public)))
+}
+
+/// `custody`'s change signature by `handle`, under `Recovery`.
+async fn sign_recovery(
+    custody: &HeadlessBackupCustody<Arc<TestStore>>,
+    handle: &NextSetKeyHandle,
+    change: &SigningChange,
+) -> Result<IndexedSignature, KeyEventSignError> {
+    custody
+        .sign_change(handle, change, SignatureContext::Recovery)
+        .await
 }
 
 fn browser() -> Result<CustodyProfile, Box<dyn std::error::Error + Send + Sync>> {
@@ -246,12 +267,14 @@ fn browser() -> Result<CustodyProfile, Box<dyn std::error::Error + Send + Sync>>
     })
 }
 
-/// Generates and seals a key, returning its handle, artifact and point.
+/// Generates and seals a key, returning its handle, artifact and public key.
 async fn sealed(
     custody: &HeadlessBackupCustody<Arc<TestStore>>,
     method: CopyableMethod,
-) -> Result<(NextSetKeyHandle, BackupArtifact, [u8; 33]), Box<dyn std::error::Error + Send + Sync>>
-{
+) -> Result<
+    (NextSetKeyHandle, BackupArtifact, SlhDsaPublicKey),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
     let handle = custody.generate().await?;
     let artifact = custody.seal_backup(&handle, request(method)).await?;
     let point = custody.reveal_public_key(&handle).await?;
@@ -471,7 +494,7 @@ async fn shamir_restore_matches_vector_142() -> TestResult {
         Zeroizing::new(array(SHARES_245[1])?),
         Zeroizing::new(array(SHARES_245[2])?),
     ];
-    let commitment = array::<32>(COMMITMENT)?;
+    let (public, commitment) = scalar_key()?;
     let handle = custody
         .restore(
             RestoreMaterial::Shamir { shares },
@@ -479,34 +502,40 @@ async fn shamir_restore_matches_vector_142() -> TestResult {
             RestorePurpose::Rotation,
         )
         .await?;
-    let point = custody.reveal_public_key(&handle).await?;
-    assert_eq!(prerotation_commitment(&point), commitment);
+    assert_eq!(custody.reveal_public_key(&handle).await?, public);
     Ok(())
 }
 
-/// Spec 25 §25.40 Vector 141's backup, through `restore` under either
-/// passphrase form, returns a handle whose key is the vector's key.
+/// Spec 25 §25.40 Vector 141's backup opens, under either passphrase form
+/// and the commitment its associated data binds, to the vector's 32 bytes;
+/// a restore under that commitment yields a handle to the seed's SLH-DSA key,
+/// Vector 142's public key, which the commitment covers.
 #[tokio::test]
 async fn encrypted_restore_matches_vector_141() -> TestResult {
     const BACKUP: &str = concat!(
         "01609e8876ba510e8285941f8b2e3647d87848cb9d4baa274d99f6b234efb8762c2acde5730f2a2768",
-        "c7683235eb2fea4c621a304b72a5a0057c24b0d46d1750c58f0e804aa8aadb893985c203"
+        "c7683235eb2fea4c621a304b72a5a0057c24b0d498055f85d88b00eaf11d0307e5585333"
     );
     let store = Arc::new(TestStore::default());
     let custody = create(&store, ENCRYPTED).await?;
     let commitment = array::<32>(COMMITMENT)?;
-    let expected = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&array(SCALAR)?)?
-        .public_key()
-        .to_compressed();
+    let (public, scalar_commitment) = scalar_key()?;
+    assert_eq!(hex::encode(public.as_bytes()), PUBLIC_KEY);
+    assert_eq!(scalar_commitment, commitment);
     for passphrase in ["caf\u{e9}", "cafe\u{301}"] {
+        let backup = array(BACKUP)?;
+        assert_eq!(
+            *encrypted::open(&backup, passphrase, &commitment)?,
+            array::<32>(SCALAR)?
+        );
         let material = RestoreMaterial::Encrypted {
-            backup: array(BACKUP)?,
+            backup,
             passphrase: Zeroizing::new(passphrase.to_owned()),
         };
         let handle = custody
             .restore(material, commitment, RestorePurpose::Rotation)
             .await?;
-        assert_eq!(custody.reveal_public_key(&handle).await?, expected);
+        assert_eq!(custody.reveal_public_key(&handle).await?, public);
     }
     Ok(())
 }
@@ -526,7 +555,7 @@ fn paper_matches_vector_143() -> TestResult {
 async fn paper_restore_matches_vector_143() -> TestResult {
     let store = Arc::new(TestStore::default());
     let custody = create(&store, PAPER).await?;
-    let commitment = array::<32>(COMMITMENT)?;
+    let (public, commitment) = scalar_key()?;
     let words = Zeroizing::new(WORDS.to_owned());
     let handle = custody
         .restore(
@@ -535,10 +564,7 @@ async fn paper_restore_matches_vector_143() -> TestResult {
             RestorePurpose::Probe,
         )
         .await?;
-    assert_eq!(
-        prerotation_commitment(&custody.reveal_public_key(&handle).await?),
-        commitment
-    );
+    assert_eq!(custody.reveal_public_key(&handle).await?, public);
     Ok(())
 }
 
@@ -560,7 +586,7 @@ async fn sealing_window_holds_for_each_method() -> TestResult {
             Err(KeyEventSignError::NotRestored)
         ));
         assert!(matches!(
-            custody.sign_change(&handle, &change()?).await,
+            sign_recovery(&custody, &handle, &change()?).await,
             Err(KeyEventSignError::NotRestored)
         ));
         let other = match method {
@@ -584,7 +610,7 @@ async fn sealing_window_holds_for_each_method() -> TestResult {
             Err(KeyEventSignError::NotRestored)
         ));
         assert!(matches!(
-            custody.sign_change(&handle, &change()?).await,
+            sign_recovery(&custody, &handle, &change()?).await,
             Err(KeyEventSignError::NotRestored)
         ));
         let restored = custody
@@ -601,23 +627,29 @@ async fn sealing_window_holds_for_each_method() -> TestResult {
             Err(NextSetCustodyError::BackupWindowClosed)
         ));
         let change = change()?;
-        let IndexedSignature::Raw { signature } = custody.sign_change(&restored, &change).await?
-        else {
-            return Err("a raw signature".into());
-        };
-        verify_prehash_strict(
-            &P256PublicKey::from_sec1(&point)?,
-            &change.digest(),
+        let key = SigningPublicKey::SlhDsaSha2_192s(point);
+        let signature = sign_recovery(&custody, &restored, &change).await?;
+        assert!(matches!(signature, IndexedSignature::SlhDsa(_)));
+        verify_indexed(
+            &key,
+            change.signed_preimage(),
+            SigningAlgorithm::SlhDsaSha2_192s,
             &signature,
         )?;
+        assert!(matches!(
+            custody
+                .sign_change(&restored, &change, SignatureContext::Root)
+                .await,
+            Err(KeyEventSignError::WrongKeyType)
+        ));
         custody
             .sign_probe(&restored, &probe)
             .await?
-            .verify(&probe, &point)?;
+            .verify(&probe, &key)?;
         custody
             .sign_probe(&restored, &probe)
             .await?
-            .verify(&probe, &point)?;
+            .verify(&probe, &key)?;
     }
     Ok(())
 }
@@ -636,20 +668,20 @@ async fn probe_restore_signs_one_probe_and_no_change() -> TestResult {
         .await?;
     assert_ne!(probe_handle, handle);
     assert!(matches!(
-        custody.sign_change(&probe_handle, &change()?).await,
+        sign_recovery(&custody, &probe_handle, &change()?).await,
         Err(KeyEventSignError::NotRestored)
     ));
     let probe = CustodyProbe::fresh()?;
     custody
         .sign_probe(&probe_handle, &probe)
         .await?
-        .verify(&probe, &point)?;
+        .verify(&probe, &SigningPublicKey::SlhDsaSha2_192s(point))?;
     assert!(matches!(
         custody.sign_probe(&probe_handle, &probe).await,
         Err(KeyEventSignError::NotRestored)
     ));
     assert!(matches!(
-        custody.sign_change(&probe_handle, &change()?).await,
+        sign_recovery(&custody, &probe_handle, &change()?).await,
         Err(KeyEventSignError::NotRestored)
     ));
     assert_eq!(custody.reveal_public_key(&probe_handle).await?, point);
@@ -722,55 +754,55 @@ async fn restore_refuses_commitment_mismatch_and_kind_mismatch() -> TestResult {
     Ok(())
 }
 
+/// Every method's artifact of the all-zero seed, whose keys anyone can
+/// derive, is refused after it decodes (§9.5 "Keys from seeds").
 #[tokio::test]
-async fn restore_refuses_out_of_range_scalar() -> TestResult {
-    for scalar in [[0u8; 32], array(ORDER)?, array(ORDER_PLUS_1)?] {
-        let store = Arc::new(TestStore::default());
-        let paper = create(&store, PAPER).await?;
-        let words = bip39::encode_32(&scalar).ok_or("the word list")?;
-        assert!(matches!(
-            paper
-                .restore(
-                    RestoreMaterial::Paper { words },
-                    [0; 32],
-                    RestorePurpose::Rotation
-                )
-                .await,
+async fn restore_refuses_the_all_zero_seed() -> TestResult {
+    let refused = |outcome: Result<NextSetKeyHandle, NextSetCustodyError>| {
+        matches!(
+            outcome,
             Err(NextSetCustodyError::ArtifactRefused(
-                ArtifactRefusal::ScalarOutOfRange
+                ArtifactRefusal::AllZeroSeed
             ))
-        ));
-        let sealed = create(&store, ENCRYPTED).await?;
-        let backup = encrypted::seal(&scalar, "passphrase", &[7; 32])?;
-        let material = RestoreMaterial::Encrypted {
-            backup,
-            passphrase: Zeroizing::new("passphrase".to_owned()),
-        };
-        assert!(matches!(
-            sealed
-                .restore(material, [7; 32], RestorePurpose::Rotation)
-                .await,
-            Err(NextSetCustodyError::ArtifactRefused(
-                ArtifactRefusal::ScalarOutOfRange
-            ))
-        ));
-        let split = create(&store, SHAMIR).await?;
-        let [one, two, three, _, _] = shamir::split(&scalar)?;
-        assert!(matches!(
-            split
-                .restore(
-                    RestoreMaterial::Shamir {
-                        shares: [one, two, three]
-                    },
-                    [0; 32],
-                    RestorePurpose::Probe
-                )
-                .await,
-            Err(NextSetCustodyError::ArtifactRefused(
-                ArtifactRefusal::ScalarOutOfRange
-            ))
-        ));
-    }
+        )
+    };
+    let seed = [0u8; 32];
+    let store = Arc::new(TestStore::default());
+    let paper = create(&store, PAPER).await?;
+    let words = bip39::encode_32(&seed).ok_or("the word list")?;
+    assert!(refused(
+        paper
+            .restore(
+                RestoreMaterial::Paper { words },
+                [0; 32],
+                RestorePurpose::Rotation
+            )
+            .await
+    ));
+    let sealed = create(&store, ENCRYPTED).await?;
+    let backup = encrypted::seal(&seed, "passphrase", &[7; 32])?;
+    let material = RestoreMaterial::Encrypted {
+        backup,
+        passphrase: Zeroizing::new("passphrase".to_owned()),
+    };
+    assert!(refused(
+        sealed
+            .restore(material, [7; 32], RestorePurpose::Rotation)
+            .await
+    ));
+    let split = create(&store, SHAMIR).await?;
+    let [one, two, three, _, _] = shamir::split(&seed)?;
+    assert!(refused(
+        split
+            .restore(
+                RestoreMaterial::Shamir {
+                    shares: [one, two, three]
+                },
+                [0; 32],
+                RestorePurpose::Probe
+            )
+            .await
+    ));
     Ok(())
 }
 
@@ -827,7 +859,7 @@ async fn unknown_handles_are_not_found() -> TestResult {
         Err(NextSetCustodyError::HandleNotFound)
     ));
     assert!(matches!(
-        custody.sign_change(&stranger, &change()?).await,
+        sign_recovery(&custody, &stranger, &change()?).await,
         Err(KeyEventSignError::MemberNotFound)
     ));
     Ok(())
@@ -945,15 +977,7 @@ async fn reopen_refuses_a_record_of_another_kind() -> TestResult {
 async fn reopen_refuses_a_malformed_record() -> TestResult {
     let custody_id = [5u8; 16];
     let key = super::record_key(&custody_id)?;
-    let point = |byte: u8| -> Vec<u8> {
-        let mut point = vec![byte; 33];
-        point[0] = 0x02;
-        point
-    };
-    let valid = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&array(SCALAR)?)?
-        .public_key()
-        .to_compressed()
-        .to_vec();
+    let valid = scalar_key()?.0.as_bytes().to_vec();
     let entry = |handle: u64, public_key: Vec<u8>| super::SealedEntry { handle, public_key };
     let records: [(&str, Vec<u8>); 6] = [
         ("not a stored value", b"\x00garbage".to_vec()),
@@ -974,19 +998,19 @@ async fn reopen_refuses_a_malformed_record() -> TestResult {
             })?,
         ),
         (
-            "a point off the curve",
+            "a key of 49 bytes",
             crate::store_value::to_stored_value_bytes(&super::RecordValue {
                 custody_id,
                 kind: PreRotationCustodyKind::ShamirSecretSharing,
-                sealed: vec![entry(1, point(0xFF))],
+                sealed: vec![entry(1, [valid.as_slice(), &[0]].concat())],
             })?,
         ),
         (
-            "a point of 32 bytes",
+            "a key of 47 bytes",
             crate::store_value::to_stored_value_bytes(&super::RecordValue {
                 custody_id,
                 kind: PreRotationCustodyKind::ShamirSecretSharing,
-                sealed: vec![entry(2, valid[..32].to_vec())],
+                sealed: vec![entry(2, valid[..47].to_vec())],
             })?,
         ),
         (
@@ -1011,7 +1035,7 @@ async fn reopen_refuses_a_malformed_record() -> TestResult {
 }
 
 #[tokio::test]
-async fn record_holds_no_scalar_and_no_artifact() -> TestResult {
+async fn record_holds_no_seed_and_no_artifact() -> TestResult {
     let store = Arc::new(TestStore::default());
     let custody = create(&store, PAPER).await?;
     let (handle, _, point) = sealed(&custody, PAPER).await?;
@@ -1026,10 +1050,10 @@ async fn record_holds_no_scalar_and_no_artifact() -> TestResult {
         .iter()
         .map(|entry| (entry.handle, entry.public_key.clone()))
         .collect();
-    assert_eq!(entries, vec![(handle.id(), point.to_vec())]);
+    assert_eq!(entries, vec![(handle.id(), point.as_bytes().to_vec())]);
     assert!(entries.iter().all(|(id, _)| *id != unsealed.id()));
     // The three fields re-encode to the stored bytes, so the record carries
-    // nothing else: no scalar, no share, no word.
+    // nothing else: no seed, no share, no word.
     assert_eq!(crate::store_value::to_stored_value_bytes(&record)?, bytes);
     Ok(())
 }
@@ -1116,7 +1140,7 @@ async fn cancelled_seal_whose_write_then_fails_leaves_the_key_generated() -> Tes
         Err(NextSetCustodyError::BackupNotSealed)
     ));
     assert!(matches!(
-        custody.sign_change(&handle, &change()?).await,
+        sign_recovery(&custody, &handle, &change()?).await,
         Err(KeyEventSignError::NotRestored)
     ));
     assert_eq!(recorded(&store, &custody.custody_id())?, [] as [u64; 0]);
@@ -1154,7 +1178,7 @@ async fn cancelled_seal_after_the_write_commits_seals_memory_and_record() -> Tes
         reopened.reveal_public_key(&handle).await,
         Err(NextSetCustodyError::HandleNotFound)
     ));
-    assert_eq!(point.len(), 33);
+    assert_eq!(point.as_bytes().len(), 48);
     Ok(())
 }
 

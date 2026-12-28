@@ -42,6 +42,7 @@ pub mod class_s;
 #[cfg(any(test, feature = "testing"))]
 mod class_s_testing_access;
 pub mod commands;
+pub mod composite_signer;
 pub mod deps;
 pub mod handle;
 pub mod outcome;

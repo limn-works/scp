@@ -16,7 +16,7 @@
 //! [`PerContextState::seed_encrypted_crypto_from_owned`] seed primitive — never
 //! through a provider-resident insert + `take_crypto_state` round-trip. The
 //! returned providers never own the per-context crypto. Each party's
-//! DHKEM(P-256) identity wrapping key, held in custody, is returned beside its
+//! MLKEM1024-P384 identity wrapping key, held in custody, is returned beside its
 //! state: Bob's is the one his supervisor loaded for his identity, which his
 //! `KeyPackage` publishes in `0xFF01`.
 //!

@@ -5,8 +5,9 @@
 //!
 //! Each arm reads the key from a [`ResolvedState`], which only the verdict
 //! classifier constructs, through [`active_at`] and [`current_active`], and
-//! verifies a §9.5.1 signature over a [`PreimageDigest`] with
-//! [`verify_prehash_strict`]. No arm takes a resolver: the caller resolves
+//! verifies the composite signature (§9.5) over the whole §9.5.1 preimage, a
+//! [`SignedPreimage`], under the context `SCP-ACTIVE-SIGNATURE-V1`, with
+//! [`composite::verify`]. No arm takes a resolver: the caller resolves
 //! the signer first and hands the state in. Each arm checks that state's
 //! freshness against `now` itself (§9.7.1, "four arms"; §9.18.7
 //! `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS`).
@@ -19,16 +20,18 @@
 //! - Content outside the group (§9.7.1, "Content outside the group" and
 //!   "No boundary here"): [`verify_content_arm`].
 
-use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::{self, CompositePublicKey};
+use scp_crypto::signature_field::ScpSignature;
 use std::time::SystemTime;
 
 use scp_did::{EntryRole, Identifier, KeyCondition, KeyEntry};
 use scp_kel::{ChainView, InconclusiveCause, ResolvedState};
 
 use crate::crypto::anchored_key::{
-    AnchoredKey, AnchoredKeyError, FreshState, active_at, current_active,
+    AnchoredKey, AnchoredKeyError, FreshState, active_at, composite_key, current_active,
 };
-use crate::crypto::canonical::PreimageDigest;
+use crate::crypto::canonical::SignedPreimage;
 
 /// The result of content verification (§9.7.1, "Content verification returns
 /// `ContentVerdict`"). The names are name-bound.
@@ -78,10 +81,10 @@ pub enum UnverifiedReason {
 /// boundary here"): `attested_at` is the `key_state_head` of the leaf
 /// attestation that verified under `key`, and `boundary` the epoch of the
 /// Commit that recorded the key's retirement in this context.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchedKey {
-    /// The key's SEC1 compressed bytes.
-    pub key: [u8; 33],
+    /// The composite key.
+    pub key: CompositePublicKey,
     /// The `key_state_head` of the attestation the history verified under
     /// the key.
     pub attested_at: [u8; 32],
@@ -159,8 +162,21 @@ pub enum ClassArmError {
     PreimageUnencodable,
 }
 
-fn verifies(key: &P256PublicKey, digest: &PreimageDigest, signature: &[u8; 64]) -> bool {
-    verify_prehash_strict(key, digest.as_bytes(), signature).is_ok()
+/// Whether `signature` is an `#active` key's composite signature over the
+/// whole `preimage` under `key` (§9.5: "A verifier passes the string of the
+/// role it resolved the key in").
+pub(crate) fn verifies(
+    key: &CompositePublicKey,
+    preimage: &SignedPreimage,
+    signature: &ScpSignature,
+) -> bool {
+    composite::verify(
+        key,
+        preimage.as_bytes(),
+        SignatureContext::Active,
+        signature.signature(),
+    )
+    .is_ok()
 }
 
 /// A key reader's refusal as this module's: a stale state is
@@ -179,20 +195,20 @@ const fn key_refusal(error: AnchoredKeyError) -> ClassArmError {
 /// # Errors
 ///
 /// [`ClassArmError::Key`] when `state` is another identity's or lists no
-/// single P-256 `#active` key; [`ClassArmError::StaleKeyState`] when
+/// single composite `#active` key; [`ClassArmError::StaleKeyState`] when
 /// `state` is not fresh at `now`; [`ClassArmError::SignatureInvalid`] when
 /// the signature does not verify under the key.
 pub fn verify_attestation_arm(
     signer: &Identifier,
     state: &ResolvedState,
     now: SystemTime,
-    digest: &PreimageDigest,
-    signature: &[u8; 64],
+    preimage: &SignedPreimage,
+    signature: &ScpSignature,
 ) -> Result<(), ClassArmError> {
     let key = FreshState::check(state, now)
         .and_then(|fresh| current_active(&fresh, signer))
         .map_err(key_refusal)?;
-    if verifies(&key, digest, signature) {
+    if verifies(&key, preimage, signature) {
         Ok(())
     } else {
         Err(ClassArmError::SignatureInvalid)
@@ -216,8 +232,8 @@ pub fn verify_log_anchored_arm(
     now: SystemTime,
     key_state_head: &[u8; 32],
     first_seen: FirstSeen,
-    digest: &PreimageDigest,
-    signature: &[u8; 64],
+    preimage: &SignedPreimage,
+    signature: &ScpSignature,
 ) -> Result<(), ClassArmError> {
     let anchored = FreshState::check(state, now)
         .and_then(|fresh| active_at(&fresh, signer, key_state_head))
@@ -229,7 +245,7 @@ pub fn verify_log_anchored_arm(
             return Err(ClassArmError::CompromisedWithoutFirstSeen { from });
         }
     };
-    if verifies(&key, digest, signature) {
+    if verifies(&key, preimage, signature) {
         Ok(())
     } else {
         Err(ClassArmError::SignatureInvalid)
@@ -242,14 +258,12 @@ pub fn verify_log_anchored_arm(
 /// current key sends the caller on to its other keys instead of failing.
 pub(crate) fn current_active_verifies(
     keys: &[KeyEntry],
-    digest: &PreimageDigest,
-    signature: &[u8; 64],
+    preimage: &SignedPreimage,
+    signature: &ScpSignature,
 ) -> bool {
     keys.iter()
         .filter(|entry| entry.role == EntryRole::Active && entry.condition == KeyCondition::Current)
-        .any(|entry| {
-            P256PublicKey::from_sec1(&entry.key).is_ok_and(|key| verifies(&key, digest, signature))
-        })
+        .any(|entry| composite_key(entry).is_some_and(|key| verifies(&key, preimage, signature)))
 }
 
 /// The first of `candidates` whose key verifies the signature and is the
@@ -267,22 +281,20 @@ pub(crate) fn current_active_verifies(
 pub(crate) fn held_key_verifying<'a, T>(
     state: &ResolvedState,
     candidates: &'a [T],
-    place: impl Fn(&T) -> (&[u8; 33], &[u8; 32]),
-    digest: &PreimageDigest,
-    signature: &[u8; 64],
+    place: impl Fn(&T) -> (&CompositePublicKey, &[u8; 32]),
+    preimage: &SignedPreimage,
+    signature: &ScpSignature,
 ) -> Result<Option<&'a T>, ClassArmError> {
     let mut verified_unheld = false;
     for candidate in candidates {
-        let (key_bytes, position) = place(candidate);
-        let Ok(key) = P256PublicKey::from_sec1(key_bytes) else {
-            continue;
-        };
-        if !verifies(&key, digest, signature) {
+        let (key, position) = place(candidate);
+        if !verifies(key, preimage, signature) {
             continue;
         }
+        let key_id = *key.key_id().as_bytes();
         let held = state.keys_at(position).is_ok_and(|keys| {
             keys.iter().any(|entry| {
-                entry.key == *key_bytes
+                entry.key_id == key_id
                     && entry.role == EntryRole::Active
                     && entry.condition == KeyCondition::Current
             })
@@ -344,8 +356,8 @@ pub fn verify_content_arm(
     now: SystemTime,
     watched: &[WatchedKey],
     reached_epoch: u64,
-    digest: &PreimageDigest,
-    signature: &[u8; 64],
+    preimage: &SignedPreimage,
+    signature: &ScpSignature,
 ) -> Result<ContentVerdict, ClassArmError> {
     same_identity(signer, state)?;
     if !state.is_fresh(now) {
@@ -353,7 +365,7 @@ pub fn verify_content_arm(
             reason: UnverifiedReason::NoFreshKeyState,
         });
     }
-    if current_active_verifies(state.head_keys(), digest, signature) {
+    if current_active_verifies(state.head_keys(), preimage, signature) {
         return Ok(ContentVerdict::Valid);
     }
     let no_boundary = ContentVerdict::Invalid {
@@ -363,7 +375,7 @@ pub fn verify_content_arm(
         state,
         watched,
         |w| (&w.key, &w.attested_at),
-        digest,
+        preimage,
         signature,
     )? {
         None | Some(WatchedKey { boundary: None, .. }) => Ok(no_boundary),
@@ -407,8 +419,8 @@ impl ContentKeyState<'_> {
     /// As [`verify_content_arm`].
     pub fn verify(
         &self,
-        digest: &PreimageDigest,
-        signature: &[u8; 64],
+        preimage: &SignedPreimage,
+        signature: &ScpSignature,
     ) -> Result<ContentVerdict, ClassArmError> {
         verify_content_arm(
             self.signer,
@@ -416,7 +428,7 @@ impl ContentKeyState<'_> {
             self.now,
             self.watched,
             self.reached_epoch,
-            digest,
+            preimage,
             signature,
         )
     }

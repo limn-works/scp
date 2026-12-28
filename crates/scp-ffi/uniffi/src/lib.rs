@@ -382,25 +382,29 @@ pub trait MessageListener: Send + Sync {
 pub enum CustodyKeyType {
     /// An Ed25519 signing key.
     Ed25519,
-    /// A P-256 (ECDSA) signing key.
-    P256,
-    /// A P-256 ECDH key for HPKE.
-    HpkeP256,
-    /// A P-256 key-event key, which signs only key-event-log changes and
-    /// custody probes (spec 09 §9.7.4.1, SCP-345).
-    P256KeyEvent,
+    /// A composite ML-DSA-87 + ECDSA P-384 signing key (§9.5).
+    CompositeSigning,
     /// An MLKEM1024-P384 HPKE key-encapsulation key (ADR-073 decision 7).
     HpkeMlKem1024P384,
 }
 
-impl From<scp_platform::KeyType> for CustodyKeyType {
-    fn from(key_type: scp_platform::KeyType) -> Self {
+impl TryFrom<scp_platform::KeyType> for CustodyKeyType {
+    type Error = scp_platform::PlatformError;
+
+    /// The host-contract name of `key_type`. A key-event key has none: a
+    /// host holds no key-event key (`17-persistence-and-storage.md` §17.8),
+    /// so the bridge never names one to it.
+    fn try_from(key_type: scp_platform::KeyType) -> Result<Self, Self::Error> {
         match key_type {
-            scp_platform::KeyType::Ed25519 => Self::Ed25519,
-            scp_platform::KeyType::P256Signing => Self::P256,
-            scp_platform::KeyType::HpkeP256 => Self::HpkeP256,
-            scp_platform::KeyType::P256KeyEvent => Self::P256KeyEvent,
-            scp_platform::KeyType::HpkeMlKem1024P384 => Self::HpkeMlKem1024P384,
+            scp_platform::KeyType::Ed25519 => Ok(Self::Ed25519),
+            scp_platform::KeyType::CompositeSigning => Ok(Self::CompositeSigning),
+            scp_platform::KeyType::HpkeMlKem1024P384 => Ok(Self::HpkeMlKem1024P384),
+            // Stub — see PQ-012: a host-callback custody holds no key-event key.
+            scp_platform::KeyType::CompositeKeyEvent => {
+                Err(scp_platform::PlatformError::Unsupported(
+                    scp_ffi_common::callback_custody::KEY_EVENT_REFUSAL,
+                ))
+            }
         }
     }
 }
@@ -409,9 +413,7 @@ impl From<CustodyKeyType> for scp_platform::KeyType {
     fn from(key_type: CustodyKeyType) -> Self {
         match key_type {
             CustodyKeyType::Ed25519 => Self::Ed25519,
-            CustodyKeyType::P256 => Self::P256Signing,
-            CustodyKeyType::HpkeP256 => Self::HpkeP256,
-            CustodyKeyType::P256KeyEvent => Self::P256KeyEvent,
+            CustodyKeyType::CompositeSigning => Self::CompositeSigning,
             CustodyKeyType::HpkeMlKem1024P384 => Self::HpkeMlKem1024P384,
         }
     }
@@ -489,6 +491,9 @@ pub struct CustodyPublicKey {
 /// stores no pseudonym key and signs with none, so `sign`, `get_public_key`
 /// and `destroy_key` never receive a pseudonym.
 ///
+/// A host holds no key-event key: the bridge refuses every key-event
+/// operation before any callback (`17-persistence-and-storage.md` §17.8).
+///
 /// # SAFETY: Thread execution context
 ///
 /// `UniFFI` callbacks execute on Rust tokio threads, NOT the Swift/Kotlin main
@@ -503,23 +508,37 @@ pub struct CustodyPublicKey {
 #[uniffi::export(callback_interface)]
 #[async_trait::async_trait]
 pub trait KeyCustodyProvider: Send + Sync {
-    /// Sign `message` bytes with the key identified by `key_id`.
-    ///
-    /// For an Ed25519 key, returns the raw 64-byte signature. For a P-256 signing
-    /// key, `message` is a 32-byte prehash (§9.5.1, no second hash) and the
-    /// result is raw `r || s` (64 bytes) or DER (`SecKeyCreateSignature` /
-    /// `java.security.Signature` output); the bridge normalises it to low-s
-    /// and verifies it strictly against the key's registered public key, and
-    /// any mismatch is an error. A software host MUST derive the ECDSA nonce
-    /// by RFC 6979 with SHA-256; a hardware host (Secure Enclave,
-    /// `StrongBox`/TEE) may use a random nonce.
+    /// Sign `message` bytes with the Ed25519 key identified by `key_id`, and
+    /// return the raw 64-byte signature. The bridge verifies it strictly
+    /// against the key's registered public key, and any mismatch is an
+    /// error. Any other key type signs through
+    /// [`sign_composite`](Self::sign_composite) or not at all.
     async fn sign(&self, key_id: String, message: Vec<u8>) -> Result<Vec<u8>, ScpError>;
+
+    /// Sign the whole `message` with the composite signing key `key_id`
+    /// under `context`, the §9.5 registered context string (`""` for MLS
+    /// content, `"SCP-ACTIVE-SIGNATURE-V1"` and the like), and return the
+    /// 4,732-byte composite ML-DSA-87 + ECDSA P-384 signature field
+    /// (`09-security-model.md` §9.5.1). The bridge verifies it against the
+    /// key's registered public key, and any mismatch is an error. No other
+    /// key type reaches this callback. No platform secure element runs
+    /// ML-DSA-87, so a host stores the key's 32-byte seed encrypted and
+    /// answers through
+    /// [`sign_with_composite_seed`](crate::bridge::sign_with_composite_seed)
+    /// and [`composite_public_key`](crate::bridge::composite_public_key)
+    /// (§17.8).
+    async fn sign_composite(
+        &self,
+        key_id: String,
+        message: Vec<u8>,
+        context: String,
+    ) -> Result<Vec<u8>, ScpError>;
 
     /// Return the type and public key of `key_id` as a [`CustodyPublicKey`].
     ///
     /// The bridge types the key by `key_type` alone and requires exactly that
-    /// type's length: 32 bytes (`"ed25519"`), the 33-byte
-    /// compressed SEC1 point (P-256 signing and key event), the 65-byte
+    /// type's length: 32 bytes (`"ed25519"`), the 2,689-byte composite
+    /// encoding (composite signing), the 65-byte
     /// uncompressed SEC1 point (HPKE P-256), or the 1,665-byte KEM encoding
     /// (HPKE MLKEM1024-P384). A length that does not match the stated type,
     /// or an invalid point, is an error, and the bridge binds nothing. The bridge asks this for every key id it has not yet
@@ -552,16 +571,6 @@ pub trait KeyCustodyProvider: Send + Sync {
         key_type: CustodyKeyType,
         role: CustodyKeyRole,
     ) -> Result<String, ScpError>;
-
-    /// Perform Diffie-Hellman key agreement.
-    ///
-    /// `key_id` — the HPKE P-256 key handle.
-    /// `peer_public` — the 65-byte uncompressed SEC1 peer point (validated
-    /// on-curve by the bridge before this call).
-    ///
-    /// Returns the 32-byte shared secret. The private key never leaves the
-    /// custody boundary.
-    async fn dh_agree(&self, key_id: String, peer_public: Vec<u8>) -> Result<Vec<u8>, ScpError>;
 
     /// Decapsulate an MLKEM1024-P384 `enc` (ADR-073 decision 7).
     ///

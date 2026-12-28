@@ -8,21 +8,12 @@
 use scp_event_log::payload::HeadPair;
 
 use super::*;
-use crate::context::baseline::ReceivedBaselineFrame;
 use crate::context::key_positions::FoundingPosition;
 use crate::context::params::{GenesisParams, VECTOR_111_C};
 use crate::context::test_fixtures::{
-    TestOperator, signed_genesis, spec_bytes, two_operators, vector_101_genesis_hash,
+    TestOperator, signed_genesis, two_operators, vector_122_frame,
 };
 use crate::test_kel::TestResult;
-
-/// Vector 122's baseline frame at position 2.
-fn vector_122_frame() -> TestResult<ReceivedBaselineFrame> {
-    Ok(ReceivedBaselineFrame::decode(
-        vector_101_genesis_hash()?,
-        &spec_bytes("baseline frame, position 2 (3061 bytes):")?,
-    )?)
-}
 
 /// The founding positions a `key_positions` field lists: each element's
 /// identifier, its one head pair and its `recovered_at`.

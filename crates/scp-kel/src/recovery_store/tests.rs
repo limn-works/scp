@@ -822,10 +822,10 @@ fn event_length_is_bounded() {
         check_event_length(&[]),
         Err(RecordDecodeError::EventLength(0))
     );
-    assert_eq!(check_event_length(&vec![0; 65_536]), Ok(()));
+    assert_eq!(check_event_length(&vec![0; 245_760]), Ok(()));
     assert_eq!(
-        check_event_length(&vec![0; 65_537]),
-        Err(RecordDecodeError::EventLength(65_537))
+        check_event_length(&vec![0; 245_761]),
+        Err(RecordDecodeError::EventLength(245_761))
     );
 }
 
@@ -1232,13 +1232,13 @@ fn write_event_checks_length_and_reaches_both_event_stores() -> TestResult {
         Err(RecoveryStoreError::EventLength { len: 0 })
     );
     assert_eq!(
-        run(set.write_event(&D1, &vec![0; 65_537])),
-        Err(RecoveryStoreError::EventLength { len: 65_537 })
+        run(set.write_event(&D1, &vec![0; 245_761])),
+        Err(RecoveryStoreError::EventLength { len: 245_761 })
     );
-    run(set.write_event(&D1, &vec![0; 65_536]))?;
+    run(set.write_event(&D1, &vec![0; 245_760]))?;
     let key = credential().event_key(&D1);
-    assert_eq!(world.platform.raw(&key).map(|e| e.len()), Some(65_536));
-    assert_eq!(device.local.raw(&key).map(|e| e.len()), Some(65_536));
+    assert_eq!(world.platform.raw(&key).map(|e| e.len()), Some(245_760));
+    assert_eq!(device.local.raw(&key).map(|e| e.len()), Some(245_760));
     world.platform.fail_write(KeyKind::Event);
     assert!(matches!(
         run(set.write_event(&D2, b"e")),

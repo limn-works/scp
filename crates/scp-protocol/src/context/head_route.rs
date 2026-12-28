@@ -9,7 +9,7 @@
 //! head_digest           = SHA-256("SCP-CONTEXT-HEAD-V1:" ‖ genesis_hash ‖ BE64(position) ‖ entry_digest
 //!                                 ‖ BE64(last_sent_sequence) ‖ member (32) ‖ BE32(leaf_index) ‖ key_state_head (32))
 //! head_record           = BE64(position) ‖ entry_digest ‖ BE64(last_sent_sequence) ‖ member ‖ BE32(leaf_index)
-//!                         ‖ key_state_head ‖ signature (64) ‖ BE32(len(e)) ‖ e
+//!                         ‖ key_state_head ‖ signature (4,732) ‖ BE32(len(e)) ‖ e
 //! ```
 //!
 //! Every decoder here compares each count and length with the bytes left
@@ -19,7 +19,9 @@
 
 use std::time::SystemTime;
 
-use scp_crypto::p256::{P256Error, SIGNATURE_LEN, verify_prehash_strict};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::{self, CompositeError};
+use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature, SignatureFieldError};
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
@@ -48,24 +50,24 @@ pub const HEAD_TAG: &[u8; 20] = b"SCP-CONTEXT-HEAD-V1:";
 pub const FOUNDING_OK_TAG: &[u8; 27] = b"SCP-CONTEXT-FOUNDING-OK-V1:";
 
 /// The length of a founding confirmation: `operator`, `key_state_head`,
-/// `entry_digest_2` and the 64-byte signature.
-pub const FOUNDING_CONFIRMATION_LEN: usize = 32 + 32 + 32 + SIGNATURE_LEN;
+/// `entry_digest_2` and the 4,732-byte signature.
+pub const FOUNDING_CONFIRMATION_LEN: usize = 32 + 32 + 32 + SCP_SIGNATURE_BYTES;
 
-const _: () = assert!(FOUNDING_CONFIRMATION_LEN == 160);
+const _: () = assert!(FOUNDING_CONFIRMATION_LEN == 4828);
 
 /// The length of a `reattest_post` (§5.16.5, "Head re-attestation"):
 /// `BE64(position)`, `entry_digest`, `operator`, `key_state_head` and the
-/// 64-byte signature.
-pub const REATTEST_POST_LEN: usize = 8 + 32 + 32 + 32 + SIGNATURE_LEN;
+/// 4,732-byte signature.
+pub const REATTEST_POST_LEN: usize = 8 + 32 + 32 + 32 + SCP_SIGNATURE_BYTES;
 
-const _: () = assert!(REATTEST_POST_LEN == 168);
+const _: () = assert!(REATTEST_POST_LEN == 4836);
 
 /// The bytes of a head record before `BE32(len(e))`: `BE64(position)`,
 /// `entry_digest`, `BE64(last_sent_sequence)`, `member`, `BE32(leaf_index)`,
-/// `key_state_head` and the 64-byte signature.
-pub const HEAD_RECORD_FIXED_LEN: usize = 8 + 32 + 8 + 32 + 4 + 32 + SIGNATURE_LEN;
+/// `key_state_head` and the 4,732-byte signature.
+pub const HEAD_RECORD_FIXED_LEN: usize = 8 + 32 + 8 + 32 + 4 + 32 + SCP_SIGNATURE_BYTES;
 
-const _: () = assert!(HEAD_RECORD_FIXED_LEN == 180);
+const _: () = assert!(HEAD_RECORD_FIXED_LEN == 4848);
 
 /// The field of a head-route record that ended early.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -82,7 +84,7 @@ pub enum HeadRouteField {
     LeafIndex,
     /// `key_state_head`.
     KeyStateHead,
-    /// The 64-byte signature.
+    /// The 4,732-byte signature.
     Signature,
     /// `BE32(len(e))`.
     EntryLength,
@@ -167,9 +169,13 @@ pub enum HeadRouteError {
     /// The signer's key could not be read from the key state handed in.
     #[error("signer key: {0}")]
     Key(AnchoredKeyError),
-    /// The signature does not verify, or is in high-S form.
+    /// The composite signature does not verify under the `#active` key's
+    /// context string (`09-security-model.md` §9.5).
     #[error("signature: {0}")]
-    Signature(P256Error),
+    Signature(CompositeError),
+    /// A signature field breaks a rule of §9.5 "The signature field".
+    #[error("signature field: {0}")]
+    SignatureField(SignatureFieldError),
     /// The signing `#active` key is one the signer's log marks
     /// `Compromised`.
     #[error("the signing #active key is marked Compromised from {from}")]
@@ -260,19 +266,26 @@ pub struct HeadFields {
 }
 
 impl HeadFields {
-    /// `head_digest`, which the member's `#active` key signs.
+    /// `head_digest`, SHA-256 of [`Self::signed_preimage`].
     #[must_use]
     pub fn head_digest(&self) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(HEAD_TAG);
-        hasher.update(self.genesis_hash);
-        hasher.update(self.position.to_be_bytes());
-        hasher.update(self.entry_digest);
-        hasher.update(self.last_sent_sequence.to_be_bytes());
-        hasher.update(self.member.as_bytes());
-        hasher.update(self.leaf_index.to_be_bytes());
-        hasher.update(self.key_state_head);
-        hasher.finalize().into()
+        Sha256::digest(self.signed_preimage()).into()
+    }
+
+    /// The preimage of `head_digest`, the bytes the member's `#active` key
+    /// signs under `SCP-ACTIVE-SIGNATURE-V1` (`09-security-model.md` §9.5).
+    #[must_use]
+    pub fn signed_preimage(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEAD_TAG.len() + 148);
+        out.extend_from_slice(HEAD_TAG);
+        out.extend_from_slice(&self.genesis_hash);
+        out.extend_from_slice(&self.position.to_be_bytes());
+        out.extend_from_slice(&self.entry_digest);
+        out.extend_from_slice(&self.last_sent_sequence.to_be_bytes());
+        out.extend_from_slice(self.member.as_bytes());
+        out.extend_from_slice(&self.leaf_index.to_be_bytes());
+        out.extend_from_slice(&self.key_state_head);
+        out
     }
 }
 
@@ -284,7 +297,7 @@ impl HeadFields {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadRecord {
     fields: HeadFields,
-    signature: [u8; SIGNATURE_LEN],
+    signature: ScpSignature,
     entry: ReceivedChainEntry,
 }
 
@@ -293,7 +306,7 @@ impl HeadRecord {
     #[must_use]
     pub const fn new(
         fields: HeadFields,
-        signature: [u8; SIGNATURE_LEN],
+        signature: ScpSignature,
         entry: ReceivedChainEntry,
     ) -> Self {
         Self {
@@ -337,9 +350,7 @@ impl HeadRecord {
                 .array()
                 .ok_or(HeadRouteError::Truncated(HeadRouteField::KeyStateHead))?,
         };
-        let signature = reader
-            .array()
-            .ok_or(HeadRouteError::Truncated(HeadRouteField::Signature))?;
+        let signature = read_signature(&mut reader)?;
         let entry = read_last_entry(&mut reader)?;
         Ok(Self {
             fields,
@@ -359,7 +370,7 @@ impl HeadRecord {
         out.extend_from_slice(self.fields.member.as_bytes());
         out.extend_from_slice(&self.fields.leaf_index.to_be_bytes());
         out.extend_from_slice(&self.fields.key_state_head);
-        out.extend_from_slice(&self.signature);
+        out.extend_from_slice(self.signature.as_bytes());
         write_entry(&mut out, &entry);
         out
     }
@@ -370,9 +381,9 @@ impl HeadRecord {
         &self.fields
     }
 
-    /// The member's signature over `head_digest`.
+    /// The member's signature over the preimage of `head_digest`.
     #[must_use]
-    pub const fn signature(&self) -> &[u8; SIGNATURE_LEN] {
+    pub const fn signature(&self) -> &ScpSignature {
         &self.signature
     }
 
@@ -385,7 +396,7 @@ impl HeadRecord {
     /// Verifies the signature as log-anchored evidence (`09-security-model.md`
     /// §9.7.1): the member's `#active` key `Current` at `key_state_head` of
     /// `member_state`, read only when `member_state` is the member's, signs
-    /// `head_digest` in low-S form. A later rotation of that key leaves the
+    /// the preimage of `head_digest`. A later rotation of that key leaves the
     /// signature valid; a `Compromised` mark anywhere on the chain is named
     /// in the result, and the caller refuses it outside its own first-seen
     /// record.
@@ -407,7 +418,7 @@ impl HeadRecord {
             now,
             &self.fields.member,
             &self.fields.key_state_head,
-            &self.fields.head_digest(),
+            &self.fields.signed_preimage(),
             &self.signature,
         )
     }
@@ -458,10 +469,10 @@ impl DivergencePost {
 
 /// An operator's founding confirmation (§5.16.7, "Founding confirmation").
 ///
-/// Its `#active` key, `Current` at `key_state_head`, signs `founding_digest`
-/// over the context's `entry_digest_2`. Its fields are public because every
-/// value of them is well formed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Its `#active` key, `Current` at `key_state_head`, signs the preimage of
+/// `founding_digest` over the context's `entry_digest_2`. Its fields are
+/// public because every value of them is well formed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FoundingConfirmation {
     /// The confirming operator.
     pub operator: Identifier,
@@ -469,8 +480,8 @@ pub struct FoundingConfirmation {
     pub key_state_head: [u8; 32],
     /// The `entry_digest` at position 2 the operator confirms.
     pub entry_digest_2: [u8; 32],
-    /// The signature over `founding_digest`.
-    pub signature: [u8; SIGNATURE_LEN],
+    /// The signature over the preimage of `founding_digest`.
+    pub signature: ScpSignature,
 }
 
 impl FoundingConfirmation {
@@ -479,7 +490,8 @@ impl FoundingConfirmation {
     /// # Errors
     ///
     /// [`HeadRouteError::Length`] unless `bytes` is exactly
-    /// [`FOUNDING_CONFIRMATION_LEN`] bytes.
+    /// [`FOUNDING_CONFIRMATION_LEN`] bytes, and
+    /// [`HeadRouteError::SignatureField`] for a malformed signature field.
     pub fn decode(bytes: &[u8]) -> Result<Self, HeadRouteError> {
         let bytes: &[u8; FOUNDING_CONFIRMATION_LEN] =
             bytes.try_into().map_err(|_| HeadRouteError::Length {
@@ -493,39 +505,47 @@ impl FoundingConfirmation {
             operator: Identifier::from_bytes(to_array(operator)),
             key_state_head: to_array(key_state_head),
             entry_digest_2: to_array(entry_digest_2),
-            signature: to_array(signature),
+            signature: ScpSignature::decode(signature).map_err(HeadRouteError::SignatureField)?,
         })
     }
 
-    /// The confirmation's 160 bytes.
+    /// The confirmation's 4,828 bytes.
     #[must_use]
-    pub fn encode(&self) -> [u8; FOUNDING_CONFIRMATION_LEN] {
-        let mut out = [0u8; FOUNDING_CONFIRMATION_LEN];
-        out[..32].copy_from_slice(self.operator.as_bytes());
-        out[32..64].copy_from_slice(&self.key_state_head);
-        out[64..96].copy_from_slice(&self.entry_digest_2);
-        out[96..].copy_from_slice(&self.signature);
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(FOUNDING_CONFIRMATION_LEN);
+        out.extend_from_slice(self.operator.as_bytes());
+        out.extend_from_slice(&self.key_state_head);
+        out.extend_from_slice(&self.entry_digest_2);
+        out.extend_from_slice(self.signature.as_bytes());
         out
     }
 
-    /// `founding_digest = SHA-256("SCP-CONTEXT-FOUNDING-OK-V1:" ‖
-    /// genesis_hash ‖ operator ‖ key_state_head ‖ entry_digest_2)`.
+    /// `founding_digest`, SHA-256 of [`Self::signed_preimage`].
     #[must_use]
     pub fn founding_digest(&self, genesis_hash: &[u8; 32]) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(FOUNDING_OK_TAG);
-        hasher.update(genesis_hash);
-        hasher.update(self.operator.as_bytes());
-        hasher.update(self.key_state_head);
-        hasher.update(self.entry_digest_2);
-        hasher.finalize().into()
+        Sha256::digest(self.signed_preimage(genesis_hash)).into()
+    }
+
+    /// `"SCP-CONTEXT-FOUNDING-OK-V1:" ‖ genesis_hash ‖ operator ‖
+    /// key_state_head ‖ entry_digest_2`, the bytes the operator's `#active`
+    /// key signs under `SCP-ACTIVE-SIGNATURE-V1` (`09-security-model.md`
+    /// §9.5).
+    #[must_use]
+    pub fn signed_preimage(&self, genesis_hash: &[u8; 32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(FOUNDING_OK_TAG.len() + 128);
+        out.extend_from_slice(FOUNDING_OK_TAG);
+        out.extend_from_slice(genesis_hash);
+        out.extend_from_slice(self.operator.as_bytes());
+        out.extend_from_slice(&self.key_state_head);
+        out.extend_from_slice(&self.entry_digest_2);
+        out
     }
 
     /// Verifies the confirmation as log-anchored evidence for the context
     /// `genesis_hash` (§5.16.6 check 10, `09-security-model.md` §9.7.1):
     /// the operator's `#active` key `Current` at `key_state_head` of
     /// `operator_state`, read only when `operator_state` is the operator's,
-    /// signs `founding_digest` in low-S form. A later rotation leaves it
+    /// signs the preimage of `founding_digest`. A later rotation leaves it
     /// valid; a `Compromised` mark of that key anywhere on the chain refuses
     /// it, because check 10 counts confirmations no verifier first saw.
     ///
@@ -544,7 +564,7 @@ impl FoundingConfirmation {
             now,
             &self.operator,
             &self.key_state_head,
-            &self.founding_digest(genesis_hash),
+            &self.signed_preimage(genesis_hash),
             &self.signature,
         )? {
             ActiveKeyStanding::Uncompromised => Ok(()),
@@ -908,7 +928,7 @@ impl CloseNoticeCheck<'_> {
             let Some(state) = self.operator_states.get(&sig.operator) else {
                 continue;
             };
-            if assignment.host_key == sig.host_key
+            if assignment.host_key_id == sig.host_key_id
                 && sig
                     .verify_log_anchored(entry, state, self.now)
                     .is_ok_and(|counted| counted.standing() == HostKeyStanding::Uncompromised)
@@ -947,7 +967,7 @@ impl HeadCheck<CloseNoticeKind> for CloseNoticeCheck<'_> {}
 /// It carries the operator's signature over the head re-attestation of the
 /// entry `entry_digest` at `position`. Its fields are public because every
 /// value of them is well formed; RCTX-011 assembles it; RCTX-034 signs it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ReattestPost {
     /// The re-attested entry's position.
     pub position: u64,
@@ -957,8 +977,8 @@ pub struct ReattestPost {
     pub operator: Identifier,
     /// The key-state head of the operator's log whose `#active` key signs.
     pub key_state_head: [u8; 32],
-    /// The signature over the head re-attestation digest.
-    pub signature: [u8; SIGNATURE_LEN],
+    /// The signature over the preimage of the head re-attestation digest.
+    pub signature: ScpSignature,
 }
 
 impl ReattestPost {
@@ -967,7 +987,8 @@ impl ReattestPost {
     /// # Errors
     ///
     /// [`HeadRouteError::Length`] unless `bytes` is exactly
-    /// [`REATTEST_POST_LEN`] bytes.
+    /// [`REATTEST_POST_LEN`] bytes, and
+    /// [`HeadRouteError::SignatureField`] for a malformed signature field.
     pub fn decode(bytes: &[u8]) -> Result<Self, HeadRouteError> {
         let bytes: &[u8; REATTEST_POST_LEN] =
             bytes.try_into().map_err(|_| HeadRouteError::Length {
@@ -983,19 +1004,19 @@ impl ReattestPost {
             entry_digest: to_array(entry_digest),
             operator: Identifier::from_bytes(to_array(operator)),
             key_state_head: to_array(key_state_head),
-            signature: to_array(signature),
+            signature: ScpSignature::decode(signature).map_err(HeadRouteError::SignatureField)?,
         })
     }
 
-    /// The post's 168 bytes.
+    /// The post's 4,836 bytes.
     #[must_use]
-    pub fn encode(&self) -> [u8; REATTEST_POST_LEN] {
-        let mut out = [0u8; REATTEST_POST_LEN];
-        out[..8].copy_from_slice(&self.position.to_be_bytes());
-        out[8..40].copy_from_slice(&self.entry_digest);
-        out[40..72].copy_from_slice(self.operator.as_bytes());
-        out[72..104].copy_from_slice(&self.key_state_head);
-        out[104..].copy_from_slice(&self.signature);
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(REATTEST_POST_LEN);
+        out.extend_from_slice(&self.position.to_be_bytes());
+        out.extend_from_slice(&self.entry_digest);
+        out.extend_from_slice(self.operator.as_bytes());
+        out.extend_from_slice(&self.key_state_head);
+        out.extend_from_slice(self.signature.as_bytes());
         out
     }
 }
@@ -1113,15 +1134,16 @@ fn to_array<const N: usize>(bytes: &[u8]) -> [u8; N] {
 }
 
 /// The one log-anchored check of a head-route record's `#active`
-/// signature: the key `Current` at `key_state_head` of `state`, when `state`
-/// is `signer`'s, verifies `signature` over `digest` in low-S form.
+/// signature: the composite key `Current` at `key_state_head` of `state`,
+/// when `state` is `signer`'s, verifies `signature` over the whole
+/// `preimage` under `SCP-ACTIVE-SIGNATURE-V1` (`09-security-model.md` §9.5).
 fn verify_anchored(
     state: &ResolvedState,
     now: SystemTime,
     signer: &Identifier,
     key_state_head: &[u8; 32],
-    digest: &[u8; 32],
-    signature: &[u8; SIGNATURE_LEN],
+    preimage: &[u8],
+    signature: &ScpSignature,
 ) -> Result<ActiveKeyStanding, HeadRouteError> {
     let (key, standing) = match FreshState::check(state, now)
         .and_then(|fresh| active_at(&fresh, signer, key_state_head))
@@ -1130,8 +1152,22 @@ fn verify_anchored(
         AnchoredKey::Uncompromised(key) => (key, ActiveKeyStanding::Uncompromised),
         AnchoredKey::Compromised { key, from } => (key, ActiveKeyStanding::Compromised { from }),
     };
-    verify_prehash_strict(&key, digest, signature).map_err(HeadRouteError::Signature)?;
+    composite::verify(
+        &key,
+        preimage,
+        SignatureContext::Active,
+        signature.signature(),
+    )
+    .map_err(HeadRouteError::Signature)?;
     Ok(standing)
+}
+
+/// Reads one 4,732-byte signature field.
+fn read_signature(reader: &mut Reader<'_>) -> Result<ScpSignature, HeadRouteError> {
+    let field = reader
+        .take(SCP_SIGNATURE_BYTES)
+        .ok_or(HeadRouteError::Truncated(HeadRouteField::Signature))?;
+    ScpSignature::decode(field).map_err(HeadRouteError::SignatureField)
 }
 
 /// Reads `BE32(len(e)) ‖ e` where `e` is every byte left.
@@ -1146,7 +1182,8 @@ fn read_last_entry(reader: &mut Reader<'_>) -> Result<ReceivedChainEntry, HeadRo
 }
 
 /// Appends `BE32(len(e)) ‖ e`. A chain entry holds at most `MAX_OPERATORS`
-/// record signatures, 2,684 bytes, so its length fits a `BE32`.
+/// record signatures, at most 38,732 bytes (`09-security-model.md`
+/// §9.18.11), so its length fits a `BE32`.
 fn write_entry(out: &mut Vec<u8>, entry: &[u8]) {
     out.extend_from_slice(&u32::try_from(entry.len()).unwrap_or(u32::MAX).to_be_bytes());
     out.extend_from_slice(entry);

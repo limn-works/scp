@@ -3,15 +3,18 @@
 //! byte string is a literal spec 25 prints; `scripts/check-test-vectors-p256.py`
 //! checks that the generator still emits each.
 
-use scp_crypto::p256::{P256SecretKey, SeedLabel, verify_prehash_strict};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::verify;
+use scp_crypto::seed::CompositeSeed;
 use scp_did::Identifier;
 use sha2::{Digest, Sha256};
 use std::time::SystemTime;
+use zeroize::Zeroizing;
 
 use super::*;
 use crate::context::test_fixtures::{
     VECTOR_115_MESSAGE_SUBMISSION_HASH as MESSAGE_SUBMISSION_HASH,
-    VECTOR_115_RESUBMISSION as RESUBMISSION,
+    VECTOR_115_RESUBMISSION as RESUBMISSION, printed_signature, reference_key,
 };
 use crate::crypto::anchored_key::AnchoredKeyError;
 use crate::test_kel::incept;
@@ -21,7 +24,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 /// §25.2's tertiary seed, the subscriber's `#active` key in Vector 116.
 const TERTIARY_SEED: &str = "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7";
 /// Vector 101's `genesis_hash`.
-const GENESIS_HASH: &str = "e84534c48028487af2f57f52b971aef3cb6e4c45cd2ac366679da24403105e12";
+const GENESIS_HASH: &str = "b846d8f0ac7611fa67bd69717e95e5e944e9096d11f18a693001ea6f1d198ce9";
 /// The fixture "submission head entry".
 const HEAD_ENTRY_DIGEST: &str = "63f17911181dfb60f9dc80475018164d8645729d67e26c3dac98251d4283f535";
 const MESSAGE_AD: &str = concat!(
@@ -31,8 +34,8 @@ const MESSAGE_AD: &str = concat!(
     "52b855",
 );
 const MESSAGE_MLS: &str = concat!(
-    "0001000220e8956c44dc29827edd260f9db2661d0b3cd5a4358dc867b7810a4b",
-    "383b5a61a300000000000000010140635343502d5355424d49542d41442d5631",
+    "0001000220de694bac97e7eaf5d4959e477a17149cda6b5e78e3197171a53a16",
+    "3d45d7bbd100000000000000010140635343502d5355424d49542d41442d5631",
     "3a0200000000000000000263f17911181dfb60f9dc80475018164d8645729d67",
     "e26c3dac98251d4283f5350000000000000000e3b0c44298fc1c149afbf4c899",
     "6fb92427ae41e4649b934ca495991b7852b855208fc5dbcb5c0697551aea2593",
@@ -41,10 +44,10 @@ const MESSAGE_MLS: &str = concat!(
     "fad486b68adbed5c2e628c345ef33f34c8b211ce2683",
 );
 const MESSAGE_SUBMISSION: &str = concat!(
-    "010200e84534c48028487af2f57f52b971aef3cb6e4c45cd2ac366679da24403",
-    "105e12142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff0731",
-    "43cd4000000001000000000000000000000000000000f60001000220e8956c44",
-    "dc29827edd260f9db2661d0b3cd5a4358dc867b7810a4b383b5a61a300000000",
+    "010200b846d8f0ac7611fa67bd69717e95e5e944e9096d11f18a693001ea6f1d",
+    "198ce9142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff0731",
+    "43cd4000000001000000000000000000000000000000f60001000220de694bac",
+    "97e7eaf5d4959e477a17149cda6b5e78e3197171a53a163d45d7bbd100000000",
     "000000010140635343502d5355424d49542d41442d56313a0200000000000000",
     "000263f17911181dfb60f9dc80475018164d8645729d67e26c3dac98251d4283",
     "f5350000000000000000e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b",
@@ -54,7 +57,7 @@ const MESSAGE_SUBMISSION: &str = concat!(
     "628c345ef33f34c8b211ce2683",
 );
 const RESUBMISSION_REFUSAL_HASH: &str =
-    "2917e0fce15cf6f73472edcffe1dc1d3c5a77eae26b74adc841775b6d44c9d8d";
+    "ca7422ddf060d475b964e9d3113516dc90616560a09cce79f3775c66c2e5c67f";
 const COMMIT_SIDE: &str = concat!(
     "00000017534350207465737420766563746f722077656c636f6d650000000000",
     "00000000000000",
@@ -68,23 +71,29 @@ const COMMIT_AD: &str = concat!(
 );
 const SUBSCRIBER: &str = "d89962024d727b23e778fec4c92de1bb62ec37ce42fe270f268620446cd7dc8f";
 const KEY_STATE_HEAD: &str = "df196cccc5ddebee9c43ddabbfb7a385147e526cec39f8c256c61fc51a2ad838";
-const SUBSCRIBER_DIGEST: &str = "3177c3e1d5994d2a1cb74bb07f01e503f9b91667f7d0c172e01cf2bf2ffe3313";
-const SUBSCRIBER_SIGNATURE: &str = concat!(
-    "e5326c2594810d8facb6ea79f3e1c7c77295e5643b4e2657a480f5ed5ccff9f9",
-    "309a05c4ddf0f3ff17d6ad016101021af79c5c062332d71621bf879c8edd88ee",
-);
-const ENVELOPE: &str = concat!(
+const SUBSCRIBER_DIGEST: &str = "ce542fe1a3639d07990e7aa17a77b3c36f4f580cf6dbfa452dc9a8916ba70cdb";
+/// Vector 116's `ad`.
+const SUBSCRIBER_AD: &str = concat!(
     "5343502d5355424d49542d41442d56313a0200000000000000000263f1791118",
     "1dfb60f9dc80475018164d8645729d67e26c3dac98251d4283f5350000000000",
     "000000e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b78",
-    "52b855df196cccc5ddebee9c43ddabbfb7a385147e526cec39f8c256c61fc51a",
-    "2ad838e5326c2594810d8facb6ea79f3e1c7c77295e5643b4e2657a480f5ed5c",
-    "cff9f9309a05c4ddf0f3ff17d6ad016101021af79c5c062332d71621bf879c8e",
-    "dd88ee00000022534350207465737420766563746f7220737562736372696265",
-    "72207061796c6f6164",
+    "52b855",
 );
+/// Vector 116's subscriber preimage, whose SHA-256 is `subscriber_digest`.
+const SUBSCRIBER_PREIMAGE: &str = concat!(
+    "5343502d535542534352494245522d5355424d49542d56313ab846d8f0ac7611",
+    "fa67bd69717e95e5e944e9096d11f18a693001ea6f1d198ce9d89962024d727b",
+    "23e778fec4c92de1bb62ec37ce42fe270f268620446cd7dc8fdf196cccc5ddeb",
+    "ee9c43ddabbfb7a385147e526cec39f8c256c61fc51a2ad8385343502d535542",
+    "4d49542d41442d56313a0200000000000000000263f17911181dfb60f9dc8047",
+    "5018164d8645729d67e26c3dac98251d4283f5350000000000000000e3b0c442",
+    "98fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855196080e1",
+    "cd9d3b1f82d7978bb8129bf92121a2587ae87b57422880b8eaeac84b",
+);
+/// The SHA-256 of Vector 116's 4901-byte envelope.
+const ENVELOPE_SHA256: &str = "cc6f19c7fc1b75f9235ad5d3d7fa78d96c4cbee7719f1acf231d0beff2a889d2";
 const SUBSCRIBER_SUBMISSION_HASH: &str =
-    "4c77bc46512e9d730ee4a56ce615804501c30740a44ce69f746217c40c1f59d8";
+    "1a1d1489b28d48ecaca74834a08ca8672a65f8f3210637e6216fbb4fd4e81d22";
 
 fn bytes(hex_text: &str) -> TestResult<Vec<u8>> {
     Ok(hex::decode(hex_text)?)
@@ -193,19 +202,53 @@ fn commit_side_matches_vector_115() -> TestResult {
     Ok(())
 }
 
+/// Vector 116's envelope: `ad ‖ key_state_head ‖` the signature field
+/// spec 25 prints, by the subscriber's `#active` key (§25.2 tertiary) over
+/// the whole preimage, `‖ BE32(len(payload)) ‖ payload`, whose SHA-256
+/// spec 25 prints.
+fn vector_116_envelope() -> TestResult<Vec<u8>> {
+    let payload = b"SCP test vector subscriber payload";
+    let signature = printed_signature(
+        "vector_116.subscriber",
+        &reference_key(3)?.public_key(),
+        &bytes(SUBSCRIBER_PREIMAGE)?,
+        SignatureContext::Active,
+    )?;
+    let mut envelope = bytes(SUBSCRIBER_AD)?;
+    envelope.extend_from_slice(&array::<32>(KEY_STATE_HEAD)?);
+    envelope.extend_from_slice(signature.as_bytes());
+    envelope.extend_from_slice(&u32::try_from(payload.len())?.to_be_bytes());
+    envelope.extend_from_slice(payload);
+    assert_eq!(
+        <[u8; 32]>::from(Sha256::digest(&envelope)),
+        array::<32>(ENVELOPE_SHA256)?
+    );
+    Ok(envelope)
+}
+
 #[test]
 fn subscriber_digest_matches_vector_116() -> TestResult {
-    let envelope = SubscriberEnvelope::decode(&bytes(ENVELOPE)?)?;
+    let envelope_bytes = vector_116_envelope()?;
+    let envelope = SubscriberEnvelope::decode(&envelope_bytes)?;
     assert_eq!(envelope.key_state_head, array::<32>(KEY_STATE_HEAD)?);
     assert_eq!(envelope.payload, b"SCP test vector subscriber payload");
-    assert_eq!(envelope.signature, array::<64>(SUBSCRIBER_SIGNATURE)?);
-    assert_eq!(envelope.encode()?, bytes(ENVELOPE)?);
+    assert_eq!(envelope.encode()?, envelope_bytes);
     let genesis_hash = array(GENESIS_HASH)?;
     let subscriber = Identifier::from_bytes(array(SUBSCRIBER)?);
-    let digest = envelope.digest(&genesis_hash, &subscriber);
-    assert_eq!(digest, array::<32>(SUBSCRIBER_DIGEST)?);
-    let tertiary = P256SecretKey::from_seed(SeedLabel::TestVectorKey, &array(TERTIARY_SEED)?);
-    verify_prehash_strict(&tertiary.public_key(), &digest, &envelope.signature)?;
+    let preimage = envelope.preimage(&genesis_hash, &subscriber);
+    assert_eq!(preimage.as_bytes(), bytes(SUBSCRIBER_PREIMAGE)?.as_slice());
+    assert_eq!(preimage.digest(), array::<32>(SUBSCRIBER_DIGEST)?);
+    // The subscriber's `#active` key is the composite key of the tertiary
+    // seed (`09-security-model.md` §9.5, "Keys from seeds"), and it signs
+    // the whole preimage.
+    let tertiary =
+        CompositeSeed::from_bytes(&Zeroizing::new(array(TERTIARY_SEED)?))?.signing_key()?;
+    verify(
+        &tertiary.public_key(),
+        preimage.as_bytes(),
+        SignatureContext::Active,
+        envelope.signature.signature(),
+    )?;
     let submission = Submission {
         kind: SubmissionKind::ApplicationMessage,
         genesis_hash,
@@ -213,7 +256,7 @@ fn subscriber_digest_matches_vector_116() -> TestResult {
         leaf_index: 0,
         sender_seq: 0,
         side: Vec::new(),
-        mls: bytes(ENVELOPE)?,
+        mls: envelope_bytes,
     };
     assert_eq!(
         submission.submission_hash()?,

@@ -3,8 +3,9 @@
 //!
 //! A member that re-founds a context posts one attestation per operator its
 //! evidence names (`09-security-model.md` §9.9.3, "Re-founding" step 1). The
-//! attestation is 232 bytes at fixed widths, signed by the issuer's
-//! `#active` key in the log-anchored class (`09-security-model.md` §9.7.1).
+//! attestation is 4,900 bytes at fixed widths, signed by the issuer's
+//! `#active` key with the composite signature of `09-security-model.md` §9.5
+//! under `SCP-ACTIVE-SIGNATURE-V1`, in the log-anchored class (§9.7.1).
 //! A verifier takes it as naming its operator only after its signature
 //! verifies ([`ContextMisconductAttestation::verify`]) and only beside
 //! evidence the evidence verifier accepted
@@ -12,7 +13,9 @@
 
 use std::time::SystemTime;
 
-use scp_crypto::p256::verify_prehash_strict;
+use scp_crypto::SignatureContext;
+use scp_crypto::composite;
+use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature};
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
@@ -25,12 +28,13 @@ use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, FreshState, act
 /// The separator of `misconduct_digest` (`09-security-model.md` §9.18.2).
 pub const MISCONDUCT_TAG: &[u8] = b"SCP-CONTEXT-MISCONDUCT-V1:";
 
-/// The attestation's length: five 32-byte fields, `BE64(issued_at)` and a
-/// 64-byte signature.
-// Stub — see PQ-014: spec 07 §7.4.2 states the 4,732-byte composite
-// signature field (4,900 bytes in all); this length keeps the P-256 form
-// main's signers have until PQ-014 moves the `#active` families.
-pub const MISCONDUCT_ATTESTATION_LEN: usize = 32 * 5 + 8 + 64;
+/// The length of the signed fields: five 32-byte fields and
+/// `BE64(issued_at)`.
+const SIGNED_FIELDS_LEN: usize = 32 * 5 + 8;
+
+/// The attestation's length: the signed fields and the 4,732-byte signature
+/// field, 4,900 bytes (§7.4.2).
+pub const MISCONDUCT_ATTESTATION_LEN: usize = SIGNED_FIELDS_LEN + SCP_SIGNATURE_BYTES;
 
 /// The signed fields of a context misconduct attestation, every field but
 /// `signature`.
@@ -51,21 +55,28 @@ pub struct MisconductAttestationFields {
 }
 
 impl MisconductAttestationFields {
-    /// `misconduct_digest`: SHA-256 of [`MISCONDUCT_TAG`] ‖ `issuer` ‖
-    /// `key_state_head` ‖ `genesis_hash` ‖ `operator` ‖ `evidence_hash` ‖
-    /// `BE64(issued_at)`, the prehash the issuer's `#active` key signs.
+    /// The signed preimage: [`MISCONDUCT_TAG`] ‖ `issuer` ‖ `key_state_head`
+    /// ‖ `genesis_hash` ‖ `operator` ‖ `evidence_hash` ‖ `BE64(issued_at)`,
+    /// the message the issuer's `#active` key signs whole (§7.4.2;
+    /// `09-security-model.md` §9.5).
+    #[must_use]
+    pub fn preimage(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(MISCONDUCT_TAG.len() + SIGNED_FIELDS_LEN);
+        out.extend_from_slice(MISCONDUCT_TAG);
+        out.extend_from_slice(self.issuer.as_bytes());
+        out.extend_from_slice(&self.key_state_head);
+        out.extend_from_slice(&self.genesis_hash);
+        out.extend_from_slice(self.operator.as_bytes());
+        out.extend_from_slice(&self.evidence_hash);
+        out.extend_from_slice(&self.issued_at.to_be_bytes());
+        out
+    }
+
+    /// `misconduct_digest`, the SHA-256 of [`Self::preimage`], which names
+    /// the attestation and keys its first-seen mark. No signature covers it.
     #[must_use]
     pub fn misconduct_digest(&self) -> [u8; 32] {
-        Sha256::new()
-            .chain_update(MISCONDUCT_TAG)
-            .chain_update(self.issuer.as_bytes())
-            .chain_update(self.key_state_head)
-            .chain_update(self.genesis_hash)
-            .chain_update(self.operator.as_bytes())
-            .chain_update(self.evidence_hash)
-            .chain_update(self.issued_at.to_be_bytes())
-            .finalize()
-            .into()
+        Sha256::digest(self.preimage()).into()
     }
 }
 
@@ -73,11 +84,15 @@ impl MisconductAttestationFields {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum MisconductDecodeError {
     /// The bytes are not [`MISCONDUCT_ATTESTATION_LEN`] long.
-    #[error("a context misconduct attestation is 232 bytes, not {got}")]
+    #[error("a context misconduct attestation is 4,900 bytes, not {got}")]
     Length {
         /// The length received.
         got: usize,
     },
+    /// The signature field breaks §9.5's rules: a `len` above 4,730 or a
+    /// nonzero fill byte.
+    #[error("the attestation's signature field is malformed")]
+    SignatureField,
 }
 
 /// Why an attestation's signature was refused.
@@ -97,7 +112,8 @@ pub enum MisconductVerifyError {
         /// The position the `Compromised` entry names.
         from: u64,
     },
-    /// The signature does not verify, in low-S form, under that key.
+    /// The composite signature does not verify under that key, over the
+    /// preimage and under `SCP-ACTIVE-SIGNATURE-V1`.
     #[error("the attestation's signature does not verify under the issuer's #active key")]
     Signature,
 }
@@ -116,7 +132,7 @@ pub enum NamesEvidenceError {
     OperatorNotNamed,
 }
 
-/// A context misconduct attestation, read from or built as its 232 bytes.
+/// A context misconduct attestation, read from or built as its 4,900 bytes.
 ///
 /// It has no conversion from any other attestation type; the bytes and the
 /// signed fields are its only inputs:
@@ -128,30 +144,32 @@ pub enum NamesEvidenceError {
 ///     other.into()
 /// }
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextMisconductAttestation {
     fields: MisconductAttestationFields,
-    signature: [u8; 64],
+    signature: ScpSignature,
 }
 
 impl ContextMisconductAttestation {
     /// The attestation of `fields` with the issuer's `signature` over their
-    /// `misconduct_digest`. Nothing is checked until [`Self::verify`].
+    /// preimage. Nothing is checked until [`Self::verify`].
     #[must_use]
-    pub const fn from_parts(fields: MisconductAttestationFields, signature: [u8; 64]) -> Self {
+    pub const fn from_parts(fields: MisconductAttestationFields, signature: ScpSignature) -> Self {
         Self { fields, signature }
     }
 
-    /// Reads the 232 bytes of §7.4.2.
+    /// Reads the 4,900 bytes of §7.4.2.
     ///
     /// # Errors
     ///
-    /// [`MisconductDecodeError::Length`] for any other length.
+    /// [`MisconductDecodeError::Length`] for any other length, and
+    /// [`MisconductDecodeError::SignatureField`] for a signature field §9.5
+    /// refuses.
     pub fn decode(bytes: &[u8]) -> Result<Self, MisconductDecodeError> {
         let Ok(bytes) = <&[u8; MISCONDUCT_ATTESTATION_LEN]>::try_from(bytes) else {
             return Err(MisconductDecodeError::Length { got: bytes.len() });
         };
-        let (head, signature) = bytes.split_at(MISCONDUCT_ATTESTATION_LEN - 64);
+        let (head, signature) = bytes.split_at(SIGNED_FIELDS_LEN);
         let (fields32, issued_at) = head.split_at(32 * 5);
         let (chunks, _) = fields32.as_chunks::<32>();
         let [
@@ -166,8 +184,8 @@ impl ContextMisconductAttestation {
         };
         let mut at = [0u8; 8];
         at.copy_from_slice(issued_at);
-        let mut sig = [0u8; 64];
-        sig.copy_from_slice(signature);
+        let sig =
+            ScpSignature::decode(signature).map_err(|_| MisconductDecodeError::SignatureField)?;
         Ok(Self {
             fields: MisconductAttestationFields {
                 issuer: Identifier::from_bytes(*issuer),
@@ -181,7 +199,7 @@ impl ContextMisconductAttestation {
         })
     }
 
-    /// The 232 bytes of §7.4.2.
+    /// The 4,900 bytes of §7.4.2.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let fields = &self.fields;
@@ -192,7 +210,7 @@ impl ContextMisconductAttestation {
         out.extend_from_slice(fields.operator.as_bytes());
         out.extend_from_slice(&fields.evidence_hash);
         out.extend_from_slice(&fields.issued_at.to_be_bytes());
-        out.extend_from_slice(&self.signature);
+        out.extend_from_slice(self.signature.as_bytes());
         out
     }
 
@@ -204,13 +222,14 @@ impl ContextMisconductAttestation {
 
     /// The issuer's signature.
     #[must_use]
-    pub const fn signature(&self) -> &[u8; 64] {
+    pub const fn signature(&self) -> &ScpSignature {
         &self.signature
     }
 
     /// Verifies the signature in the log-anchored class (§9.7.1): under the
-    /// `#active` key `issuer_state` lists `Current` at `key_state_head`, in
-    /// low-S form, over `misconduct_digest`. Where the issuer's log marks
+    /// `#active` key `issuer_state` lists `Current` at `key_state_head`, the
+    /// composite signature over the preimage under `SCP-ACTIVE-SIGNATURE-V1`
+    /// (§7.4.2). Where the issuer's log marks
     /// that key `Compromised`, the signature verifies only when
     /// `first_seen` holds this attestation's mark.
     ///
@@ -226,7 +245,8 @@ impl ContextMisconductAttestation {
         now: SystemTime,
         first_seen: &FirstSeenSet,
     ) -> Result<VerifiedMisconductAttestation, MisconductVerifyError> {
-        let digest = self.fields.misconduct_digest();
+        let preimage = self.fields.preimage();
+        let digest: [u8; 32] = Sha256::digest(&preimage).into();
         let (key, uncompromised) = match FreshState::check(issuer_state, now)
             .and_then(|fresh| active_at(&fresh, &self.fields.issuer, &self.fields.key_state_head))
             .map_err(MisconductVerifyError::Key)?
@@ -239,20 +259,22 @@ impl ContextMisconductAttestation {
                 (key, false)
             }
         };
-        // Stub — see PQ-014: spec 07 §7.4.2 states the composite signature
-        // under `SCP-ACTIVE-SIGNATURE-V1`; this verifies the P-256 form
-        // every `#active` signer in main has until PQ-014 moves them.
-        verify_prehash_strict(&key, &digest, &self.signature)
-            .map_err(|_| MisconductVerifyError::Signature)?;
+        composite::verify(
+            &key,
+            &preimage,
+            SignatureContext::Active,
+            self.signature.signature(),
+        )
+        .map_err(|_| MisconductVerifyError::Signature)?;
         Ok(VerifiedMisconductAttestation {
-            attestation: *self,
+            attestation: self.clone(),
             mark: uncompromised.then(|| FirstSeenMark::verified(digest)),
         })
     }
 }
 
 /// An attestation whose signature verified under the issuer's key state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedMisconductAttestation {
     attestation: ContextMisconductAttestation,
     mark: Option<FirstSeenMark>,

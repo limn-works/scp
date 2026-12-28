@@ -157,20 +157,23 @@ pub fn canonical_hash(
     Ok(hasher.finalize().into())
 }
 
-/// The §9.5.1 canonical hash of one P-256 artifact: the only value a P-256
-/// signer of an in-group artifact signs (`09-security-model.md` §9.5.1,
-/// §9.7.1 "Sent directly").
+/// The §9.5.1 preimage of one signed structure: the bytes a composite
+/// signer signs and a verifier verifies, whole.
 ///
-/// Every value is the SHA-256 of a registered domain separator and §9.5.1
-/// fields, built by a preimage builder of this crate, so a signer that takes
-/// a `PreimageDigest` signs no 32 bytes a caller chose. No constructor
-/// outside this crate takes 32 bytes, a domain or raw fields; a family whose
-/// signer sits in another crate calls its builder here
+/// `09-security-model.md` §9.5: "A signature over a §9.5.1 structure signs
+/// the whole §9.5.1 preimage, the bytes that the canonical hash would cover,
+/// so the signature adds no SHA-256 step of its own".
+///
+/// Every value is a registered domain separator followed by §9.5.1 fields,
+/// built by a preimage builder of this crate, so a signer that takes a
+/// `SignedPreimage` signs no bytes a caller chose. No constructor outside
+/// this crate takes bytes, a domain or raw fields; a family whose signer
+/// sits in another crate calls its builder here
 /// ([`crate::crypto::family_digests`]):
 ///
 /// ```compile_fail,E0423
-/// use scp_protocol::crypto::canonical::PreimageDigest;
-/// let _ = PreimageDigest([0; 32]);
+/// use scp_protocol::crypto::canonical::SignedPreimage;
+/// let _ = SignedPreimage(vec![0; 32]);
 /// ```
 ///
 /// A builder is the way in:
@@ -178,42 +181,48 @@ pub fn canonical_hash(
 /// ```
 /// use scp_did::SigningKeyId;
 /// use scp_protocol::crypto::sender_keys::in_group::{EpochAdvancePreimage, epoch_advance_digest};
-/// let digest = epoch_advance_digest(&EpochAdvancePreimage {
+/// let preimage = epoch_advance_digest(&EpochAdvancePreimage {
 ///     context_id: "ctx",
 ///     sender_did: "scp:x",
 ///     epoch: 1,
 ///     signer_key_ref: SigningKeyId::Active,
 /// })
 /// .map_err(|e| e.to_string())?;
-/// assert_eq!(digest.as_bytes().len(), 32);
+/// assert!(preimage.as_bytes().starts_with(b"SCP-EPOCH-ADVANCE-V1:"));
 /// # Ok::<(), String>(())
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PreimageDigest([u8; 32]);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedPreimage(Vec<u8>);
 
-impl PreimageDigest {
-    /// The canonical hash of `fields` under `domain` (§9.5.1).
+impl SignedPreimage {
+    /// The preimage of `fields` under `domain` (§9.5.1).
     ///
     /// # Errors
     ///
-    /// The errors of [`canonical_hash`].
+    /// The errors of [`canonical_hash_bytes`].
     pub(crate) fn canonical(
         domain: &str,
         fields: &[CanonicalField<'_>],
     ) -> Result<Self, CanonicalError> {
-        canonical_hash(domain, fields).map(Self)
+        canonical_hash_bytes(domain.as_bytes(), fields).map(Self)
     }
 
-    /// Wraps the canonical hash a §9.5.2 preimage builder of this crate
-    /// computed.
-    pub(crate) const fn from_canonical_hash(hash: [u8; 32]) -> Self {
-        Self(hash)
+    /// Wraps the preimage a §9.5.2 preimage builder of this crate encoded.
+    pub(crate) const fn from_preimage_bytes(bytes: Vec<u8>) -> Self {
+        Self(bytes)
     }
 
-    /// The 32 bytes a signer signs as a prehash.
+    /// The whole preimage, the message a composite signer signs (§9.5).
     #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; 32] {
+    pub fn as_bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    /// The preimage's SHA-256, the structure's name wherever a record
+    /// carries or compares it (§9.5). No signature covers it.
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        Sha256::digest(&self.0).into()
     }
 }
 

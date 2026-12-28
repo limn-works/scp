@@ -1,31 +1,31 @@
 //! Tests of the kind-0x11 context records and their assignment lists
 //! (`05-contexts.md` §5.16.2, §5.16.3).
 
-use scp_crypto::p256::SIGNATURE_LEN;
 use scp_did::Identifier;
 
 use super::*;
-use crate::context::host_assignment::AssignmentListField;
+use crate::context::host_assignment::{AssignmentListField, HOST_ASSIGNMENT_LEN};
 use crate::context::submission::MAX_ITEM_BYTES;
-use crate::test_kel::{TestResult, host_point};
+use crate::context::test_fixtures::unchecked_signature;
+use crate::test_kel::TestResult;
 
 /// An assignment of a fixture operator whose identifier is 32 bytes of
-/// `operator`, so ascending `operator` stands in ascending order. Its keys
-/// decode as points; its signature verifies under nothing, because the
-/// codec reads it as bytes.
-fn assignment(operator: u8) -> HostAssignment {
-    HostAssignment {
+/// `operator`, so ascending `operator` stands in ascending order. Its key
+/// ids name fixture keys; its signature verifies under nothing, because
+/// the codec reads it as bytes.
+fn assignment(operator: u8) -> TestResult<HostAssignment> {
+    Ok(HostAssignment {
         operator: Identifier::from_bytes([operator; 32]),
         assign_seq: u64::from(operator),
-        host_key: host_point(1),
-        host_wrap_key: host_point(2),
+        host_key_id: [0x01; 32],
+        host_wrap_key_id: [0x02; 32],
         key_state_head: [operator; 32],
-        signature: [0x11; SIGNATURE_LEN],
-    }
+        signature: unchecked_signature()?,
+    })
 }
 
 /// `count` ascending assignments, of operators 1 to `count`.
-fn ascending(count: u8) -> Vec<HostAssignment> {
+fn ascending(count: u8) -> TestResult<Vec<HostAssignment>> {
     (1..=count).map(assignment).collect()
 }
 
@@ -55,7 +55,7 @@ fn list(assignments: Vec<HostAssignment>) -> TestResult<AssignmentList> {
 /// assignments in reverse order; the decoder then refuses them.
 #[test]
 fn start_record_round_trips() -> TestResult {
-    let assignments = ascending(3);
+    let assignments = ascending(3)?;
     let record = ContextRecord::Start(list(assignments.clone())?);
     let item = record.encode()?;
     assert_eq!(item.as_slice(), list_item(0x01, 3, &assignments));
@@ -64,18 +64,19 @@ fn start_record_round_trips() -> TestResult {
     Ok(())
 }
 
-/// A host-change record is `0x02 ‖ assignment`, 203 bytes, and reads back
+/// A host-change record is `0x02 ‖ assignment`, 4,869 bytes, and reads back
 /// as itself.
 ///
 /// Mutant (run, then restored): the decoder reads a `BE32(m)` before the
 /// assignment.
 #[test]
 fn host_change_record_round_trips() -> TestResult {
-    let record = ContextRecord::HostChange(assignment(7));
+    let record = ContextRecord::HostChange(assignment(7)?);
     let item = record.encode()?;
     let mut expected = vec![0x02];
-    expected.extend_from_slice(&assignment(7).encode());
-    assert_eq!(item.as_slice().len(), 203);
+    expected.extend_from_slice(&assignment(7)?.encode());
+    assert_eq!(item.as_slice().len(), 1 + HOST_ASSIGNMENT_LEN);
+    assert_eq!(HOST_ASSIGNMENT_LEN, 4868);
     assert_eq!(item.as_slice(), expected);
     assert_eq!(record.record_type(), RecordType::HostChange);
     assert_eq!(ContextRecord::decode(item.as_item())?, record);
@@ -86,7 +87,7 @@ fn host_change_record_round_trips() -> TestResult {
 /// itself.
 #[test]
 fn move_record_round_trips() -> TestResult {
-    let assignments = ascending(2);
+    let assignments = ascending(2)?;
     let record = ContextRecord::Move(list(assignments.clone())?);
     let item = record.encode()?;
     assert_eq!(item.as_slice(), list_item(0x03, 2, &assignments));
@@ -100,7 +101,7 @@ fn move_record_round_trips() -> TestResult {
 #[test]
 fn move_record_digest_is_its_definition() -> TestResult {
     let genesis_hash = [0x36; 32];
-    let assignments = ascending(2);
+    let assignments = ascending(2)?;
     let mut preimage = MOVE_RECORD_TAG.to_vec();
     preimage.extend_from_slice(&genesis_hash);
     preimage.extend_from_slice(&3u64.to_be_bytes());
@@ -121,9 +122,9 @@ fn move_record_digest_is_its_definition() -> TestResult {
 /// Mutant (run, then restored): `TryFrom<u8>` maps an unknown byte to
 /// `Start`.
 #[test]
-fn record_type_rejected() {
+fn record_type_rejected() -> TestResult {
     for byte in [0x00, 0x06, 0xff] {
-        let item = list_item(byte, 1, &ascending(1));
+        let item = list_item(byte, 1, &ascending(1)?);
         assert_eq!(
             decode(&item),
             Err(ContextRecordError::UnknownRecordType(byte)),
@@ -136,6 +137,7 @@ fn record_type_rejected() {
             ContextRecordField::RecordType
         ))
     );
+    Ok(())
 }
 
 /// One byte after the body of each record type is refused.
@@ -144,9 +146,9 @@ fn record_type_rejected() {
 #[test]
 fn trailing_byte_rejected_each_record_type() -> TestResult {
     let records = [
-        ContextRecord::Start(list(ascending(2))?),
-        ContextRecord::HostChange(assignment(4)),
-        ContextRecord::Move(list(ascending(2))?),
+        ContextRecord::Start(list(ascending(2)?)?),
+        ContextRecord::HostChange(assignment(4)?),
+        ContextRecord::Move(list(ascending(2)?)?),
         ContextRecord::Baseline(Box::new(crate::context::baseline::tests::body()?)),
         ContextRecord::Phase(phase_body(PhasePayload::Commit)),
     ];
@@ -165,22 +167,23 @@ fn trailing_byte_rejected_each_record_type() -> TestResult {
 
 /// A host-change record whose assignment is cut short names the field.
 #[test]
-fn host_change_record_truncated() {
+fn host_change_record_truncated() -> TestResult {
     let mut item = vec![0x02];
-    item.extend_from_slice(&assignment(4).encode()[..201]);
+    item.extend_from_slice(&assignment(4)?.encode()[..HOST_ASSIGNMENT_LEN - 1]);
     assert_eq!(
         decode(&item),
         Err(ContextRecordError::Truncated(
             ContextRecordField::HostAssignment
         ))
     );
+    Ok(())
 }
 
 /// Assignments out of ascending operator order are refused through
 /// `AssignmentList::new` and through the decoder of each list record.
 #[test]
-fn assignments_out_of_order_rejected() {
-    let descending = vec![assignment(2), assignment(1)];
+fn assignments_out_of_order_rejected() -> TestResult {
+    let descending = vec![assignment(2)?, assignment(1)?];
     assert_eq!(
         AssignmentList::new(descending.clone()),
         Err(AssignmentListError::Order)
@@ -192,6 +195,7 @@ fn assignments_out_of_order_rejected() {
             "record_type {record_type:#04x}"
         );
     }
+    Ok(())
 }
 
 /// One operator twice is refused through `AssignmentList::new` and through
@@ -199,8 +203,8 @@ fn assignments_out_of_order_rejected() {
 ///
 /// Mutant (run, then restored): `check_next` accepts an equal neighbour.
 #[test]
-fn assignment_operator_twice_rejected() {
-    let twice = vec![assignment(1), assignment(3), assignment(3)];
+fn assignment_operator_twice_rejected() -> TestResult {
+    let twice = vec![assignment(1)?, assignment(3)?, assignment(3)?];
     assert_eq!(
         AssignmentList::new(twice.clone()),
         Err(AssignmentListError::DuplicateOperator)
@@ -214,6 +218,7 @@ fn assignment_operator_twice_rejected() {
             "record_type {record_type:#04x}"
         );
     }
+    Ok(())
 }
 
 /// No assignment is refused through `AssignmentList::new` and through the
@@ -230,20 +235,20 @@ fn assignments_empty_rejected() -> TestResult {
             Err(ContextRecordError::Assignments(AssignmentListError::Empty)),
             "record_type {record_type:#04x}"
         );
-        let one = list_item(record_type, 1, &ascending(1));
+        let one = list_item(record_type, 1, &ascending(1)?);
         assert_eq!(decode(&one)?.encode()?.as_slice(), one);
     }
-    assert_eq!(AssignmentList::new(ascending(1))?.as_slice().len(), 1);
+    assert_eq!(AssignmentList::new(ascending(1)?)?.as_slice().len(), 1);
     Ok(())
 }
 
-/// Table 3.1, `m` against `MAX_OPERATORS`: 15 and 16 accepted, 17 refused
-/// as `TooMany(17)` through `new`, and through the decoder with only the
+/// Table 3.1, `m` against `MAX_OPERATORS`: 7 and 8 accepted, 9 refused
+/// as `TooMany(9)` through `new`, and through the decoder with only the
 /// count present, so no assignment byte is read; `u32::MAX` too.
 #[test]
 fn assignment_count_at_max_operators() -> TestResult {
-    for count in [15u8, 16] {
-        let assignments = ascending(count);
+    for count in [7u8, 8] {
+        let assignments = ascending(count)?;
         assert_eq!(
             AssignmentList::new(assignments.clone())?.as_slice(),
             &assignments[..]
@@ -254,10 +259,10 @@ fn assignment_count_at_max_operators() -> TestResult {
         }
     }
     assert_eq!(
-        AssignmentList::new(ascending(17)),
-        Err(AssignmentListError::TooMany(17))
+        AssignmentList::new(ascending(9)?),
+        Err(AssignmentListError::TooMany(9))
     );
-    for count in [17, u32::MAX] {
+    for count in [9, u32::MAX] {
         for record_type in [0x01, 0x03] {
             assert_eq!(
                 decode(&list_item(record_type, count, &[])),
@@ -273,20 +278,21 @@ fn assignment_count_at_max_operators() -> TestResult {
 
 /// A list cut inside its count or inside an assignment names the field.
 #[test]
-fn assignment_list_truncated() {
+fn assignment_list_truncated() -> TestResult {
     assert_eq!(
         decode(&[0x01, 0, 0]),
         Err(ContextRecordError::Assignments(
             AssignmentListError::Truncated(AssignmentListField::Count)
         ))
     );
-    let item = list_item(0x03, 2, &ascending(2));
+    let item = list_item(0x03, 2, &ascending(2)?);
     assert_eq!(
         decode(&item[..item.len() - 1]),
         Err(ContextRecordError::Assignments(
             AssignmentListError::Truncated(AssignmentListField::Assignment)
         ))
     );
+    Ok(())
 }
 
 /// Table 3.2, whole item: a zeroed item one under and at `MAX_ITEM_BYTES`

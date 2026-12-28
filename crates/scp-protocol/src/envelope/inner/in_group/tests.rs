@@ -1,36 +1,43 @@
-//! SCP-407 criterion 4 for the inner envelope: tests 4a, 4b and 4d on the
-//! shared scenario of `crypto/sender_keys/in_group/tests.rs`, and test 4e,
-//! each calling [`verify_inner_envelope_in_group`] directly.
+//! SCP-407 criterion 4 for the inner envelope: tests 4a, 4b and 4d and
+//! PQ-014 criterion 1's three forgeries on the shared scenario of
+//! `crypto/sender_keys/in_group/tests.rs`, and test 4e, each calling
+//! [`verify_inner_envelope_in_group`] directly.
 
 use std::collections::HashMap;
 
-use scp_crypto::p256::P256SecretKey;
+use scp_crypto::composite::CompositeSigningKey;
 use scp_did::SigningKeyId;
 
 use super::*;
 use crate::crypto::sender_keys::in_group::tests::{
-    CONTEXT, E, Scenario, TestResult, Verify, family_tests, sign_digest,
+    CONTEXT, E, Scenario, Signer, TestResult, Verify, family_tests, sign_preimage,
 };
 use crate::envelope::inner::{MessageType, SCP_INNER_ENVELOPE_VERSION};
 
 /// The envelope `signer` signs under `key` over `context_id` at `epoch`.
 fn envelope(
-    key: &P256SecretKey,
+    key: &CompositeSigningKey,
     signer: &str,
     context_id: &str,
     epoch: u64,
-) -> TestResult<InnerEnvelope> {
-    envelope_at(key, signer, context_id, epoch, SCP_INNER_ENVELOPE_VERSION)
+) -> TestResult<CompositeInnerEnvelope> {
+    envelope_at(
+        &|preimage| sign_preimage(key, preimage),
+        signer,
+        context_id,
+        epoch,
+        SCP_INNER_ENVELOPE_VERSION,
+    )
 }
 
-/// [`envelope`] signed and carried at `version`.
+/// [`envelope`] carried at `version`, signed by `sign`.
 fn envelope_at(
-    key: &P256SecretKey,
+    sign: Signer<'_>,
     signer: &str,
     context_id: &str,
     epoch: u64,
     version: u16,
-) -> TestResult<InnerEnvelope> {
+) -> TestResult<CompositeInnerEnvelope> {
     let payload_hash = [0xA5; 32];
     let provenance_hash = compute_provenance_hash(None)?;
     let params = InnerEnvelopeParams {
@@ -46,8 +53,8 @@ fn envelope_at(
         provenance: None,
         signing_key_id: SigningKeyId::Active,
     };
-    let digest = inner_envelope_digest(&params, &payload_hash, &provenance_hash)?;
-    Ok(InnerEnvelope {
+    let preimage = inner_envelope_preimage(&params, &payload_hash, &provenance_hash)?;
+    Ok(CompositeInnerEnvelope {
         version,
         context_id: context_id.to_owned(),
         sender_did: signer.to_owned(),
@@ -61,18 +68,18 @@ fn envelope_at(
         provenance: None,
         provenance_hash,
         signing_key_id: SigningKeyId::Active,
-        signature: sign_digest(key, &digest)?,
+        signature: sign(&preimage)?,
         extensions: HashMap::new(),
     })
 }
 
 fn sign_inner_envelope(
-    key: &P256SecretKey,
+    sign: Signer<'_>,
     signer: &str,
     context_id: &str,
     epoch: u64,
 ) -> TestResult<Verify> {
-    let inner = envelope(key, signer, context_id, epoch)?;
+    let inner = envelope_at(sign, signer, context_id, epoch, SCP_INNER_ENVELOPE_VERSION)?;
     Ok(Box::new(move |maps, at, context_id| {
         verify_inner_envelope_in_group(&inner, maps, at, context_id)
     }))
@@ -91,7 +98,7 @@ mod inner_envelope {
 /// epoch.
 #[test]
 fn inner_envelope_epoch_field_mismatch_rejected() -> TestResult {
-    let scenario = Scenario::new();
+    let scenario = Scenario::new()?;
     let maps = scenario.before_for_tests()?;
     let (key, name) = scenario.x_for_tests();
     let inner = envelope(key, &name, CONTEXT, E + 1)?;
@@ -119,7 +126,7 @@ fn inner_envelope_epoch_field_mismatch_rejected() -> TestResult {
 /// the receiver's context but was signed for another fails.
 #[test]
 fn inner_envelope_recomputed_over_receiver_context() -> TestResult {
-    let scenario = Scenario::new();
+    let scenario = Scenario::new()?;
     let maps = scenario.before_for_tests()?;
     let (key, name) = scenario.x_for_tests();
     let mut inner = envelope(key, &name, "ctx:another", E)?;
@@ -136,8 +143,8 @@ fn inner_envelope_recomputed_over_receiver_context() -> TestResult {
 }
 
 /// X's envelope at epoch `E` in X's leaf, verified against the map of `E`.
-fn verify_x(inner: &InnerEnvelope) -> TestResult<Result<(), TreeKeyError>> {
-    let scenario = Scenario::new();
+fn verify_x(inner: &CompositeInnerEnvelope) -> TestResult<Result<(), TreeKeyError>> {
+    let scenario = Scenario::new()?;
     let at = HeldRef {
         epoch: E,
         leaf_index: 3,
@@ -155,7 +162,7 @@ fn verify_x(inner: &InnerEnvelope) -> TestResult<Result<(), TreeKeyError>> {
 /// and verifies (§9.8.1, "verify `provenance_hash`").
 #[test]
 fn inner_envelope_carried_provenance_hash_mismatch_rejected() -> TestResult {
-    let scenario = Scenario::new();
+    let scenario = Scenario::new()?;
     let (key, name) = scenario.x_for_tests();
     let mut inner = envelope(key, &name, CONTEXT, E)?;
     assert_eq!(verify_x(&inner)?, Ok(()));
@@ -164,28 +171,25 @@ fn inner_envelope_carried_provenance_hash_mismatch_rejected() -> TestResult {
     Ok(())
 }
 
-/// The version gate of the class-arm verifier runs here too (§13.5): an
+/// The version gate runs before the signature (§13.5): an
 /// envelope of another major version is refused although its signature
 /// verifies, and one of another minor version of the same major is
 /// accepted.
 #[test]
 fn inner_envelope_version_gate_matches_the_class_arm() -> TestResult {
-    let scenario = Scenario::new();
+    let scenario = Scenario::new()?;
     let (key, name) = scenario.x_for_tests();
     let other_major = SCP_INNER_ENVELOPE_VERSION.wrapping_add(0x0100);
-    let inner = envelope_at(key, &name, CONTEXT, E, other_major)?;
+    let sign = |preimage: &crate::crypto::canonical::SignedPreimage| sign_preimage(key, preimage);
+    let inner = envelope_at(&sign, &name, CONTEXT, E, other_major)?;
     assert_eq!(
         verify_x(&inner)?,
         Err(TreeKeyError::VersionIncompatible {
             version: other_major
         })
     );
-    assert!(matches!(
-        crate::envelope::inner::verify_inner_signature(&inner, &[0; 32]),
-        Err(crate::envelope::EnvelopeError::UnsupportedVersion { version }) if version == other_major
-    ));
     let other_minor = SCP_INNER_ENVELOPE_VERSION + 1;
-    let inner = envelope_at(key, &name, CONTEXT, E, other_minor)?;
+    let inner = envelope_at(&sign, &name, CONTEXT, E, other_minor)?;
     assert_eq!(verify_x(&inner)?, Ok(()));
     Ok(())
 }

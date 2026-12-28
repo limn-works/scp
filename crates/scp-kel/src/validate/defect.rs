@@ -2,7 +2,8 @@
 //! the defect, the step of the check order that found it, and which side of
 //! R3's illegality test the failing check falls on.
 
-use scp_did::{Identifier, KeyRole};
+use scp_crypto::key_id::VerifiedSigningKeyError;
+use scp_did::{Identifier, KeyAlgorithm, KeyRole};
 
 use crate::{
     BodyError, EventKind, HeaderError, InceptionHeaderDefect, IndexedSignatureError,
@@ -26,7 +27,7 @@ pub enum CheckStep {
     /// Step 3's first half: the identifier the raw signed preimage
     /// recomputes to is the served identifier.
     InceptionBinding,
-    /// Step 4: fields 1 through 7, the form-list lengths, the encoded-length
+    /// Step 4: fields 1 through 7, the algorithm lists, the encoded-length
     /// bound, and the predecessor digest.
     Header,
     /// Step 5: the signature field walks under fields 6 and 7.
@@ -37,7 +38,7 @@ pub enum CheckStep {
     /// Sub-check 7b: some group that passed 7a reaches its threshold of
     /// verifying signatures.
     VerifiedCount,
-    /// Step 8: fields 8 through 12 decode and the event meets R1 through
+    /// Step 8: fields 8 through 13 decode and the event meets R1 through
     /// R4, R8 and every R3 indicator.
     Content,
     /// Step 9: every remaining named index carries a verifying signature.
@@ -79,12 +80,32 @@ pub enum DistinctList {
     Commitments,
 }
 
-/// A defect step 8 finds in fields 8 through 12, or in the inception's
+/// The entry an [`ContentDefect::AlgorithmOutsideRole`] names: a key entry
+/// in its role, or a commitment entry of the next set (§9.7.4.2 "Key
+/// algorithm").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AlgorithmRole {
+    /// A key-state snapshot entry in this role.
+    Key(KeyRole),
+    /// A next-set member's commitment entry in field 12.
+    NextSet,
+}
+
+impl core::fmt::Display for AlgorithmRole {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Key(role) => write!(f, "{role}"),
+            Self::NextSet => f.write_str("next-set commitment"),
+        }
+    }
+}
+
+/// A defect step 8 finds in fields 8 through 13, or in the inception's
 /// content at step 3's second half: R1 through R4, R8 and the R3 indicators
 /// (§9.7.4.2).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ContentDefect {
-    /// Fields 8 through 12 do not decode.
+    /// Fields 8 through 13 do not decode.
     #[error(transparent)]
     Body(BodyError),
     /// The predecessor chain holds an abandonment (R4).
@@ -199,20 +220,55 @@ pub enum ContentDefect {
     /// predecessor.
     #[error("a KeyState changes the standing root")]
     KeyStateRootChanged,
-    /// A 33-byte key in field 8, 9 or 10, or a host wrapping key in field
-    /// 10, that is not a valid compressed P-256 point: a leading byte other
-    /// than `0x02` or `0x03`, or no point on the curve (§9.5, point
-    /// validation).
-    #[error("a key is not a valid compressed P-256 point")]
-    InvalidPoint {
-        /// The key.
-        key: [u8; 33],
+    /// Field 13 carries a different number of keys than the signing-key
+    /// entries the event installs (§9.7.4.2 R3: "an installed-keys list
+    /// whose keys, in order, do not have the `key_id`s of exactly the
+    /// signing-key entries the event installs"). An entry the event installs
+    /// with no key in field 13 is an entry no event on the chain installed.
+    #[error("field 13 carries {keys} keys for {entries} installed signing-key entries")]
+    InstalledKeyCount {
+        /// The signing-key entries the event installs.
+        entries: usize,
+        /// The keys field 13 carries.
+        keys: usize,
     },
-    /// A snapshot listing one key more than once.
+    /// A field 13 key that is no valid composite key (§9.5 "Key
+    /// validation"), or whose `key_id` differs from the `key_id` of the
+    /// entry it installs, the entry at its position among the installed
+    /// signing-key entries.
+    #[error("the key field 13 carries for an installed entry does not verify: {error}")]
+    InvalidInstalledKey {
+        /// The `key_id` of the entry the key installs.
+        key_id: [u8; 32],
+        /// Why the key is not tied to that `key_id`.
+        error: VerifiedSigningKeyError,
+    },
+    /// A key entry or commitment entry whose `key_algorithm` is outside the
+    /// role §9.7.4.2 "Key algorithm" gives it: `MlDsa87EcdsaP384Sha512` for
+    /// a root member, `#active` key and host key, `SlhDsaSha2_192s` for a
+    /// next-set member, and `MlKem1024P384` for a device's wrapping key.
+    #[error("a {role} entry carries key_algorithm {algorithm}")]
+    AlgorithmOutsideRole {
+        /// The entry: a key entry in its role, or a next-set commitment
+        /// entry.
+        role: AlgorithmRole,
+        /// The algorithm the entry carries.
+        algorithm: KeyAlgorithm,
+    },
+    /// A snapshot listing one key more than once: a `key_id` twice among its
+    /// signing-key entries, or a `wrapping_key_id` twice among its `Device`
+    /// entries.
     #[error("the snapshot lists a key more than once")]
     KeyListedTwice {
-        /// The key.
-        key: [u8; 33],
+        /// The key's `key_id`.
+        key_id: [u8; 32],
+    },
+    /// More than `MAX_HOST_KEYS` entries `Current` in the `Host` role
+    /// (§9.18.17; §9.7.4.2 R3 indicators).
+    #[error("{count} entries are Current in the Host role, over MAX_HOST_KEYS")]
+    TooManyHostKeys {
+        /// The count of `Current` `Host` entries.
+        count: usize,
     },
     /// More than one key `Current` in the `Active` role (§9.7.4.2 R3
     /// indicators). The `Host` role holds any number of `Current` keys, and
@@ -220,12 +276,12 @@ pub enum ContentDefect {
     /// this bounds.
     #[error("more than one key is Current in the Active role")]
     TwoCurrentActive,
-    /// A `Host` entry whose `host_wrap_key` equals a key the snapshot lists
-    /// or another entry's `host_wrap_key` (§9.7.4.2 R3 indicators).
-    #[error("a host wrapping key repeats a key or another host wrapping key")]
+    /// A `Host` entry whose `host_wrap_key_id` equals another entry's
+    /// `host_wrap_key_id` in the snapshot (§9.7.4.2 R3 indicators).
+    #[error("a host wrapping key repeats another entry's host wrapping key")]
     HostWrapKeyNotDistinct {
-        /// The repeated wrapping key.
-        wrap_key: [u8; 33],
+        /// The repeated `host_wrap_key_id`.
+        wrap_key_id: [u8; 32],
     },
     /// A service-key role other than `Active`, the one registered value.
     #[error("the service-key role is {role:?}")]
@@ -245,68 +301,65 @@ pub enum ContentDefect {
     /// A listed key neither `Current` at the predecessor nor kept `Current`.
     #[error("the snapshot lists a key it neither keeps Current nor drops")]
     KeyNotCurrentNorDropped {
-        /// The key.
-        key: [u8; 33],
+        /// The key's `key_id`.
+        key_id: [u8; 32],
     },
     /// A key `Current` at the predecessor that the snapshot does not list.
     #[error("the snapshot silently drops a Current key")]
     SilentDrop {
-        /// The key.
-        key: [u8; 33],
+        /// The key's `key_id`.
+        key_id: [u8; 32],
     },
     /// A dropped entry `Superseded` where no installed key takes its role.
     #[error("a Superseded key has no successor in its role")]
     SupersededWithoutSuccessor {
-        /// The key.
-        key: [u8; 33],
+        /// The key's `key_id`.
+        key_id: [u8; 32],
     },
     /// A dropped entry `Retired` where an installed key takes its role.
     #[error("a Retired key has a successor in its role")]
     RetiredWithSuccessor {
-        /// The key.
-        key: [u8; 33],
+        /// The key's `key_id`.
+        key_id: [u8; 32],
     },
     /// A key listed in a role other than the one it was installed in.
     #[error("a key is listed as {listed:?}, and was installed as {installed:?}")]
     RoleChanged {
-        /// The key.
-        key: [u8; 33],
+        /// The key's `key_id`.
+        key_id: [u8; 32],
         /// The role it was installed in.
         installed: KeyRole,
         /// The role the snapshot lists.
         listed: KeyRole,
     },
-    /// A `Host` entry whose `host_wrap_key` differs from the one listed when
-    /// its key was installed (§9.7.4.2 R3 indicators). A new wrapping key
-    /// takes a new host key, which is a rotation.
+    /// A `Host` entry whose `host_wrap_key_id` differs from the one listed
+    /// when its key was installed (§9.7.4.2 R3 indicators). A new wrapping
+    /// key takes a new host key, which is a rotation.
     #[error("a host key is listed with a wrapping key other than its installed one")]
     HostWrapKeyChanged {
-        /// The host key.
-        key: [u8; 33],
+        /// The host key's `key_id`.
+        key_id: [u8; 32],
     },
-    /// An entry the event installs where a host wrapping key is on either
-    /// side of a repeated point: its key equals a `host_wrap_key` an earlier
-    /// event listed, or its `host_wrap_key` equals a key in any role, a
-    /// `host_wrap_key` or a revealed next-set key an earlier event listed, or
-    /// a key this event reveals (§9.7.4.2 **Installation**, R3 indicators).
-    /// Keys and host wrapping keys are one space of points, so a private
-    /// half one custody held never comes back in another field.
-    #[error(
-        "an installed entry reuses a point: its key equals an earlier host wrapping key, or its host wrapping key equals an earlier key in any role, an earlier host wrapping key, a revealed next-set key, or a key this event reveals"
-    )]
-    PointReused {
-        /// The repeated point.
-        point: [u8; 33],
+    /// A `Host` entry the event installs whose `host_wrap_key_id` an earlier
+    /// event on the chain listed (§9.7.4.2 **Installation**, R3 indicators:
+    /// "a key or a host wrapping key enters a chain once").
+    #[error("an installed host entry's wrapping key was listed by an earlier event")]
+    WrapKeyReused {
+        /// The repeated `host_wrap_key_id`.
+        wrap_key_id: [u8; 32],
     },
     /// A key the event installs, in any role, that an earlier event listed
-    /// as a key. "An event installs a key when its snapshot lists the key
-    /// `Current` and the key state at its predecessor (R8) does not list that
-    /// key `Current`", and a key is installed by at most one event, so a key's
-    /// drop is final in every role (§9.7.4.2 **Installation**).
+    /// as a key: a signing key's `key_id` an earlier event listed for a
+    /// signing key, or a `Device` entry's `wrapping_key_id` an earlier event
+    /// listed for a `Device` entry. "An event installs a key when its
+    /// snapshot lists the key `Current` and the key state at its predecessor
+    /// (R8) does not list that key `Current`", and a key is installed by at
+    /// most one event, so a key's drop is final in every role (§9.7.4.2
+    /// **Installation**).
     #[error("a key an earlier event listed is installed again")]
     KeyInstalledTwice {
-        /// The key.
-        key: [u8; 33],
+        /// The key's `key_id`.
+        key_id: [u8; 32],
     },
     /// A `RootRecovery` whose snapshot keeps a root member `Current` from
     /// its predecessor. Whether a recovery may keep one is open in
@@ -316,33 +369,30 @@ pub enum ContentDefect {
     /// otherwise").
     #[error("a RootRecovery keeps a root member Current")]
     KeptRootMember {
-        /// The kept key.
-        key: [u8; 33],
+        /// The kept key's `key_id`.
+        key_id: [u8; 32],
     },
-    /// An installed key that a reveal on the chain, the event's own
-    /// included, revealed.
+    /// An installed key whose `key_id` is that of a next-set key a reveal on
+    /// the chain, the event's own included, revealed.
     #[error("an installed key was revealed as a next-set key")]
     InstalledKeyRevealed {
-        /// The key.
-        key: [u8; 33],
+        /// The key's `key_id`.
+        key_id: [u8; 32],
     },
-    /// A point the event lists whose commitment was fixed at or before the
-    /// event (§9.7.4.2 **Commitment freshness**): a key the event installs,
-    /// in any role, or the `host_wrap_key` of a `Host` entry it installs.
-    #[error(
-        "a point the event lists, an installed key in any role or a host wrapping key, has a commitment fixed on the chain"
-    )]
-    ListedPointCommitted {
-        /// The installed key or the host wrapping key.
-        point: [u8; 33],
+    /// A signing key the event installs, in any role, whose commitment, the
+    /// commitment construction over its field 13 bytes, equals a commitment
+    /// fixed on the chain at or before the event (§9.7.4.2 **Commitment
+    /// freshness**).
+    #[error("a key the event installs has a commitment fixed on the chain")]
+    InstalledKeyCommitted {
+        /// The installed key's `key_id`.
+        key_id: [u8; 32],
     },
-    /// A fixed commitment equal to the commitment of a point listed at or
-    /// before the event (§9.7.4.2 **Commitment freshness**): a key installed
-    /// in any role, or a `host_wrap_key` listed.
-    #[error(
-        "a fixed commitment commits to a listed point, an installed key in any role or a host wrapping key"
-    )]
-    CommitmentToListedPoint {
+    /// A fixed commitment equal to the commitment of a signing key installed
+    /// in any role at or before the event (§9.7.4.2 **Commitment
+    /// freshness**).
+    #[error("a fixed commitment commits to an installed key")]
+    CommitmentToInstalledKey {
         /// The commitment.
         commitment: [u8; 32],
     },
@@ -364,8 +414,8 @@ pub enum ContentDefect {
     /// `Compromised{from: N}` with N past the event's sequence (R8).
     #[error("a key is Compromised from {from}, past the sequence {sequence}")]
     CompromisedFromAfterSequence {
-        /// The key.
-        key: [u8; 33],
+        /// The key's `key_id`.
+        key_id: [u8; 32],
         /// N.
         from: u64,
         /// The event's sequence.
@@ -376,8 +426,8 @@ pub enum ContentDefect {
     /// their existing order.
     #[error("the key list is out of the snapshot order")]
     SnapshotOrder {
-        /// The first key out of order.
-        key: [u8; 33],
+        /// The `key_id` of the first entry out of order.
+        key_id: [u8; 32],
     },
 }
 
@@ -388,10 +438,10 @@ pub enum InceptionDefect {
     /// Field 1 is not `Inception`, or field 2, 3 or 4 is not zero.
     #[error(transparent)]
     ZeroCheck(InceptionHeaderDefect),
-    /// Fields 1 through 7, the form lists or the encoded length.
+    /// Fields 1 through 7, the algorithm lists or the encoded length.
     #[error(transparent)]
     Header(HeaderError),
-    /// Fields 8 through 12: R2 or an R3 indicator.
+    /// Fields 8 through 13: R2 or an R3 indicator.
     #[error(transparent)]
     Content(ContentDefect),
 }
@@ -414,7 +464,8 @@ pub enum EventDefect {
         /// The identifier the raw signed preimage recomputes to.
         recomputed: Identifier,
     },
-    /// Step 4: fields 1 through 7, the form lists or the encoded length.
+    /// Step 4: fields 1 through 7, the algorithm lists or the encoded
+    /// length.
     #[error(transparent)]
     Header(HeaderError),
     /// Step 4: the predecessor digest is not the digest at p − 1.
@@ -426,8 +477,8 @@ pub enum EventDefect {
     /// Step 5: an indexed signature does not read.
     #[error(transparent)]
     Walk(SignatureFieldError),
-    /// Step 5: bytes past the last indexed signature the form lists account
-    /// for.
+    /// Step 5: bytes past the last indexed signature the algorithm lists
+    /// account for.
     #[error("{trailing} bytes follow the signature field")]
     UnconsumedBytes {
         /// The count of trailing bytes.
@@ -494,7 +545,7 @@ impl EventDefect {
             // The separator opens the signed preimage; step 4 reads fields
             // 1 through 7 and the preimage's length; 7a reads fields 6
             // through 8 and the standing commitment; step 8 reads fields 8
-            // through 12.
+            // through 13.
             Self::NoSeparator
             | Self::Header(_)
             | Self::NamedCountShort { .. }

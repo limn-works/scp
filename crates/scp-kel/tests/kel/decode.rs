@@ -1,102 +1,191 @@
 //! `decode_preimage`'s rejections (`09-security-model.md` §9.7.4.2): the
-//! count-bound rule, the form-list pairing, the exact encoded length,
+//! count-bound rule, the algorithm-list pairing, the exact encoded length,
 //! truncation at every fixed field, trailing bytes, unregistered
-//! discriminators, and the `compromised_from` rule. Each test mutates one
-//! byte or one length of a spec 25 vector's field bytes. A header failure
-//! is a `DecodeError::Header` and a body failure a `DecodeError::Body`.
+//! discriminators, the `compromised_from` rule, the two readings of fields 12
+//! and 13, and `derive_identifier`'s refusals. Each test mutates one byte or
+//! one length of the field bytes of an event the harness builds on F1
+//! (`chain_support::f1`). A header failure is a `DecodeError::Header` and a
+//! body failure a `DecodeError::Body`.
 
+use scp_crypto::key_id::SigningAlgorithm;
+use scp_crypto::slh_dsa::SlhDsaPublicKey;
 use scp_did::{
-    CommitmentEntry, CustodyType, DiscriminatorKind, EntryRole, KeyAlgorithm, KeyCondition,
-    KeyEntry, UnknownDiscriminator,
+    CommitmentEntry, CustodyType, DiscriminatorKind, KeyAlgorithm, KeyCondition,
+    UnknownDiscriminator,
 };
 use scp_kel::constants::{MAX_EVENT_BYTES, MAX_NEXT_SET_SIZE, MAX_ROOT_SET_SIZE};
 use scp_kel::{
-    BodyError, BodyField, BodyList, CommitmentRolloverFields, Continuation, DecodeError,
-    DidDiscriminatorField, EncodeError, EventKind, EventPreimage, FormListLength,
-    HeaderDiscriminator, HeaderError, HeaderField, ListField, RootRecoveryFields, SignatureForm,
-    SignerGroup, SignerGroupRole, SignerList, StandingRootSigning, decode_preimage,
-    encode_preimage,
+    AlgorithmListLength, AlgorithmNotAdmitted, BodyError, BodyField, BodyList, Continuation,
+    DecodeError, DeriveIdentifierError, DidDiscriminatorField, EncodeError, EventKind,
+    EventPreimage, HeaderDiscriminator, HeaderError, HeaderField, InstalledKey, KeyStateSnapshot,
+    ListField, RootRecoveryFields, SignerGroup, SignerGroupRole, SignerList, StandingRootSigning,
+    decode_preimage, derive_identifier, encode_preimage,
 };
 
-use crate::fixtures::{
-    SEPARATOR_LEN, TestResult, V41_DIGEST, V41_IDENTIFIER, V41_PREIMAGE, V50_PREIMAGE, array,
-    bytes, fields, identifier, v41_inception, v41_snapshot, v50_key_state,
+use crate::chain_support::{
+    COMPOSITE_KEY_LEN, ENTRY_ALGORITHM, ENTRY_CONDITION, ENTRY_CUSTODY, ENTRY_LEN, ENTRY_ROLE,
+    Error, Fixture, HOST_ENTRY_LEN, RECOVERY_KEY_LEN, Wire, device, entry_at, f1, fixes, host,
+    inception, key_state_on, reveal_group, rollover_on, root_group, rotated, service_role_at,
+    sha256, signed, signed_of,
 };
+use crate::fixtures::{SEPARATOR_LEN, TestResult};
 
-// Offsets into Vector 41's 307 field bytes (its 324 printed bytes after the
-// 17-byte separator), from §9.7.4.2's field order. `vector_41_offsets_land_on_their_fields`
+// Offsets into F1's inception field bytes, from §9.7.4.2's field order: one
+// root member and the `#active` key in a two-entry snapshot, two commitments,
+// and two installed keys in field 13. `inception_offsets_land_on_their_fields`
 // checks each against the byte it must hold.
 const KIND: usize = 0;
 const STANDING_ROOT: usize = 73;
 const INDEX_COUNT: usize = 74;
-const FORM_COUNT: usize = 79;
-const FORM: usize = 83;
+const ALGORITHM_COUNT: usize = 79;
+const ALGORITHM: usize = 83;
 const REVEALED_COUNT: usize = 84;
 const ROOT_SET_COUNT: usize = 88;
-const KEY_COUNT: usize = 133;
-const ENTRY_0: usize = 137;
-const ENTRY_1: usize = ENTRY_0 + 45;
-/// Within a key entry: role, condition, `compromised_from`, custody, algorithm.
-const ROLE: usize = 33;
-const CONDITION: usize = 34;
-const COMPROMISED_FROM: usize = 35;
-const CUSTODY: usize = 43;
-const ALGORITHM: usize = 44;
+const ROOT_SET_THRESHOLD: usize = ROOT_SET_COUNT + 4 + 32;
+const SNAPSHOT: usize = ROOT_SET_THRESHOLD + 4;
+const KEY_COUNT: usize = SNAPSHOT + 4;
+const ENTRY_0: usize = KEY_COUNT + 4;
+const ENTRY_1: usize = ENTRY_0 + ENTRY_LEN;
+/// Within a key entry, `compromised_from`, after the 32-byte `key_id`, the
+/// role and the condition.
+const COMPROMISED_FROM: usize = 34;
 /// The service-key role, directly after the last key entry (§9.7.4.2).
-const SERVICE_KEY_ROLE: usize = ENTRY_1 + 45;
-const SEAL_COUNT: usize = 260;
-const CONTINUATION: usize = 264;
-const COMMITMENT_COUNT: usize = 265;
-const COMMITMENT_CUSTODY: usize = 301;
-const COMMITMENT_ALGORITHM: usize = 302;
-const V41_FIELD_LEN: usize = 307;
-/// Vector 50's seal count, after its 4-byte field 9 sentinel and its
-/// 176-byte snapshot.
-const V50_SEAL_COUNT: usize = 268;
+const SERVICE_KEY_ROLE: usize = ENTRY_1 + ENTRY_LEN;
+const SEAL_COUNT: usize = SERVICE_KEY_ROLE + 1 + 32;
+const CONTINUATION: usize = SEAL_COUNT + 4;
+const COMMITMENT_COUNT: usize = CONTINUATION + 1;
+const COMMITMENT_CUSTODY: usize = COMMITMENT_COUNT + 4 + 32;
+const COMMITMENT_ALGORITHM: usize = COMMITMENT_CUSTODY + 1;
+/// One commitment entry: commitment 32, custody 1, algorithm 1.
+const COMMITMENT_ENTRY_LEN: usize = 34;
+const NEXT_THRESHOLD: usize = COMMITMENT_COUNT + 4 + 2 * COMMITMENT_ENTRY_LEN;
+const INSTALLED_KEY_COUNT: usize = NEXT_THRESHOLD + 4;
+const FIELD_LEN: usize = INSTALLED_KEY_COUNT + 4 + 2 * COMPOSITE_KEY_LEN;
 
-fn v41_fields() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    fields(V41_PREIMAGE)
+/// A `KeyState` on F1 carries field 9's 4-byte sentinel, so its snapshot
+/// starts 36 bytes before the inception's and its seal count follows the
+/// same 129-byte snapshot.
+const KEY_STATE_SNAPSHOT: usize = REVEALED_COUNT + 4 + 4;
+const KEY_STATE_SEAL_COUNT: usize = KEY_STATE_SNAPSHOT + (SEAL_COUNT - SNAPSHOT);
+
+/// The bytes of one composite indexed signature, the one root-group
+/// signature length (§9.18.17 `MAX_EVENT_BYTES`).
+const COMPOSITE_SIGNATURE_LEN: usize = 4732;
+
+/// F1's inception, rebuilt from F1's ring as `chain_support::fixture` builds
+/// it, with its field bytes from the harness writer.
+struct F1Inception {
+    fixture: Fixture,
+    preimage: EventPreimage,
+    fields: Vec<u8>,
 }
 
-fn v41_with(offset: usize, value: u8) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let mut bytes = v41_fields()?;
-    *bytes.get_mut(offset).ok_or("offset past Vector 41")? = value;
+fn f1_inception() -> Result<F1Inception, Error> {
+    let fixture = f1()?;
+    let preimage = inception(
+        &fixture.ring,
+        &fixture.roots,
+        1,
+        &[0],
+        fixture.active,
+        fixes(&fixture.ring, &fixture.next, 1)?,
+    )?;
+    let fields = Wire::of(&preimage).fields();
+    let unit = fixture.base.units.first().ok_or("F1 has no inception")?;
+    assert_eq!(signed(&fields).as_slice(), signed_of(unit)?);
+    Ok(F1Inception {
+        fixture,
+        preimage,
+        fields,
+    })
+}
+
+fn inception_fields() -> Result<Vec<u8>, Error> {
+    Ok(f1_inception()?.fields)
+}
+
+fn inception_with(offset: usize, value: u8) -> Result<Vec<u8>, Error> {
+    let mut bytes = inception_fields()?;
+    *bytes.get_mut(offset).ok_or("offset past the inception")? = value;
     Ok(bytes)
 }
 
-fn count_at(bytes: &[u8], offset: usize) -> Result<u32, Box<dyn std::error::Error>> {
+/// A `KeyState` after F1's inception that keeps F1's snapshot, installs no
+/// key and carries one seal, with its field bytes.
+fn f1_key_state(fixture: &Fixture) -> Result<(EventPreimage, Vec<u8>), Error> {
+    let mut preimage = key_state_on(&fixture.ring, &fixture.base, fixture.base.snapshot.clone())?;
+    preimage.seals = vec![[5; 32]];
+    let fields = Wire::of(&preimage).fields();
+    Ok((preimage, fields))
+}
+
+fn key_state_fields() -> Result<Vec<u8>, Error> {
+    Ok(f1_key_state(&f1()?)?.1)
+}
+
+fn count_at(bytes: &[u8], offset: usize) -> Result<u32, Error> {
     let window = bytes.get(offset..offset + 4).ok_or("count past the end")?;
     Ok(u32::from_be_bytes(<[u8; 4]>::try_from(window)?))
 }
 
 #[test]
-fn vector_41_offsets_land_on_their_fields() -> TestResult {
-    let bytes = v41_fields()?;
-    assert_eq!(bytes.len(), V41_FIELD_LEN);
+fn inception_offsets_land_on_their_fields() -> TestResult {
+    let f = f1_inception()?;
+    let bytes = &f.fields;
+    let wire = Wire::of(&f.preimage);
+    assert_eq!(wire.head.len(), INDEX_COUNT);
+    assert_eq!(INDEX_COUNT + wire.indices.len(), ALGORITHM_COUNT);
+    assert_eq!(ALGORITHM_COUNT + wire.algorithms.len(), REVEALED_COUNT);
+    assert_eq!(REVEALED_COUNT + wire.revealed.len(), ROOT_SET_COUNT);
+    assert_eq!(ROOT_SET_COUNT + wire.installed.len(), SNAPSHOT);
+    assert_eq!(SNAPSHOT + wire.snapshot.len(), SEAL_COUNT);
+    assert_eq!(SEAL_COUNT + wire.seals.len(), CONTINUATION);
+    assert_eq!(CONTINUATION + wire.continuation.len(), INSTALLED_KEY_COUNT);
+    assert_eq!(bytes.len(), FIELD_LEN);
+
     assert_eq!(bytes.get(KIND), Some(&0x01));
     assert_eq!(bytes.get(STANDING_ROOT), Some(&0x00));
-    assert_eq!(count_at(&bytes, INDEX_COUNT)?, 1);
-    assert_eq!(count_at(&bytes, FORM_COUNT)?, 1);
-    assert_eq!(bytes.get(FORM), Some(&0x01));
-    assert_eq!(count_at(&bytes, REVEALED_COUNT)?, 0);
-    assert_eq!(count_at(&bytes, ROOT_SET_COUNT)?, 1);
-    assert_eq!(count_at(&bytes, KEY_COUNT)?, 2);
-    assert_eq!(bytes.get(ENTRY_0 + ROLE), Some(&0x01));
-    assert_eq!(bytes.get(ENTRY_1 + ROLE), Some(&0x02));
-    assert_eq!(bytes.get(ENTRY_0 + CONDITION), Some(&0x01));
+    assert_eq!(count_at(bytes, INDEX_COUNT)?, 1);
+    assert_eq!(count_at(bytes, ALGORITHM_COUNT)?, 1);
+    assert_eq!(bytes.get(ALGORITHM), Some(&0x01));
+    assert_eq!(count_at(bytes, REVEALED_COUNT)?, 0);
+    assert_eq!(count_at(bytes, ROOT_SET_COUNT)?, 1);
+    let root = f.fixture.roots.first().ok_or("F1 has no root")?;
     assert_eq!(
-        bytes.get(ENTRY_0 + COMPROMISED_FROM..ENTRY_0 + CUSTODY),
+        bytes.get(ROOT_SET_COUNT + 4..ROOT_SET_THRESHOLD),
+        Some(&root[..])
+    );
+    assert_eq!(count_at(bytes, ROOT_SET_THRESHOLD)?, 1);
+    assert_eq!(count_at(bytes, SNAPSHOT)?, 1);
+    assert_eq!(count_at(bytes, KEY_COUNT)?, 2);
+    assert_eq!(bytes.get(ENTRY_0..ENTRY_0 + 32), Some(&root[..]));
+    assert_eq!(bytes.get(ENTRY_0 + ENTRY_ROLE), Some(&0x01));
+    assert_eq!(bytes.get(ENTRY_1 + ENTRY_ROLE), Some(&0x02));
+    assert_eq!(bytes.get(ENTRY_0 + ENTRY_CONDITION), Some(&0x01));
+    assert_eq!(
+        bytes.get(ENTRY_0 + COMPROMISED_FROM..ENTRY_0 + ENTRY_CUSTODY),
         Some(&[0u8; 8][..])
     );
-    assert_eq!(bytes.get(ENTRY_0 + CUSTODY), Some(&0x01));
-    assert_eq!(bytes.get(ENTRY_0 + ALGORITHM), Some(&0x01));
+    assert_eq!(bytes.get(ENTRY_0 + ENTRY_CUSTODY), Some(&0x01));
+    assert_eq!(bytes.get(ENTRY_0 + ENTRY_ALGORITHM), Some(&0x01));
     assert_eq!(bytes.get(SERVICE_KEY_ROLE), Some(&0x02));
-    assert_eq!(count_at(&bytes, SEAL_COUNT)?, 0);
+    assert_eq!(count_at(bytes, SEAL_COUNT)?, 0);
     assert_eq!(bytes.get(CONTINUATION), Some(&0x01));
-    assert_eq!(count_at(&bytes, COMMITMENT_COUNT)?, 1);
+    assert_eq!(count_at(bytes, COMMITMENT_COUNT)?, 2);
     assert_eq!(bytes.get(COMMITMENT_CUSTODY), Some(&0x01));
-    assert_eq!(bytes.get(COMMITMENT_ALGORITHM), Some(&0x01));
-    assert_eq!(count_at(&fields(V50_PREIMAGE)?, V50_SEAL_COUNT)?, 1);
+    assert_eq!(bytes.get(COMMITMENT_ALGORITHM), Some(&0x02));
+    assert_eq!(count_at(bytes, NEXT_THRESHOLD)?, 1);
+    assert_eq!(count_at(bytes, INSTALLED_KEY_COUNT)?, 2);
+    let root_key = f.fixture.ring.get(root)?.composite_key()?;
+    assert_eq!(
+        bytes.get(INSTALLED_KEY_COUNT + 4..INSTALLED_KEY_COUNT + 4 + COMPOSITE_KEY_LEN),
+        Some(&root_key.as_bytes()[..])
+    );
+
+    let (_, key_state) = f1_key_state(&f.fixture)?;
+    assert_eq!(count_at(&key_state, ROOT_SET_COUNT)?, 0);
+    assert_eq!(count_at(&key_state, KEY_STATE_SNAPSHOT)?, 1);
+    assert_eq!(count_at(&key_state, KEY_STATE_SEAL_COUNT)?, 1);
     Ok(())
 }
 
@@ -108,7 +197,7 @@ fn vector_41_offsets_land_on_their_fields() -> TestResult {
 // decodes re-encodes to the identical bytes.
 // ---------------------------------------------------------------------------
 
-fn n(count: u32) -> Result<usize, Box<dyn std::error::Error>> {
+fn n(count: u32) -> Result<usize, Error> {
     Ok(usize::try_from(count)?)
 }
 
@@ -156,7 +245,7 @@ fn splice_list(
     old: usize,
     element: &[u8],
     count: u32,
-) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+) -> Result<Vec<u8>, Error> {
     let end = offset + 4 + old * element.len();
     let mut out = bytes.get(..offset).ok_or("offset past the end")?.to_vec();
     out.extend_from_slice(&count.to_be_bytes());
@@ -168,18 +257,19 @@ fn splice_list(
 }
 
 /// Replaces one signer group's index list (count at `index_offset`) and
-/// form list (count at `form_offset`), each holding one entry, with `count`
-/// copies of `index` and of `form`, so the two lists stay paired. The form
-/// list follows the index list, so it is spliced first and the index
-/// list's offset still holds.
+/// algorithm list (count at `algorithm_offset`), each holding one entry,
+/// with `count` copies of index 0 and of `algorithm`, so the two lists stay
+/// paired. The algorithm list follows the index list, so it is spliced
+/// first and the index list's offset still holds.
 fn splice_group(
     bytes: &[u8],
     index_offset: usize,
-    form_offset: usize,
+    algorithm_offset: usize,
     count: u32,
-) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let forms = splice_list(bytes, form_offset, 1, &[0x01], count)?;
-    splice_list(&forms, index_offset, 1, &[0], count)
+    algorithm: SigningAlgorithm,
+) -> Result<Vec<u8>, Error> {
+    let algorithms = splice_list(bytes, algorithm_offset, 1, &[algorithm.to_byte()], count)?;
+    splice_list(&algorithms, index_offset, 1, &[0], count)
 }
 
 /// Asserts `bytes` decode and re-encode to the identical bytes.
@@ -192,7 +282,7 @@ fn assert_decodes_identically(bytes: &[u8]) -> TestResult {
 /// Asserts the list `with_count` writes decodes at `max` and is rejected at
 /// `max + 1`, with an error that names the list.
 fn assert_capped(
-    with_count: impl Fn(u32) -> Result<Vec<u8>, Box<dyn std::error::Error>>,
+    with_count: impl Fn(u32) -> Result<Vec<u8>, Error>,
     list: ListField,
     max: u32,
 ) -> TestResult {
@@ -224,51 +314,49 @@ const PAST_EVERY_CAP: u32 = if MAX_ROOT_SET_SIZE > MAX_NEXT_SET_SIZE {
     MAX_NEXT_SET_SIZE + 1
 };
 
-fn group() -> SignerGroup {
-    SignerGroup {
-        indices: vec![0],
-        forms: vec![SignatureForm::Raw],
-    }
+/// A 48-byte revealed key whose every byte is `byte`: every 48-byte string
+/// is an SLH-DSA-SHA2-192s public key (§9.5 "Key validation").
+fn revealed_key(byte: u8) -> Result<SlhDsaPublicKey, Error> {
+    Ok(SlhDsaPublicKey::from_bytes(&[byte; RECOVERY_KEY_LEN])?)
 }
 
-/// A `CommitmentRollover`'s field bytes: two groups (reveal, then standing
-/// root) of one index and one form each, so field 6's counts sit at 74 and
-/// 79, field 7's at 84 and 89, and the revealed-key count at 94.
-fn rollover_fields() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let rollover = EventPreimage::commitment_rollover(CommitmentRolloverFields {
-        identifier: identifier(V41_IDENTIFIER)?,
-        sequence: 1,
-        predecessor_digest: array(V41_DIGEST)?,
-        reveal_group: group(),
-        standing_root_group: group(),
-        revealed_keys: vec![[2; 33]],
-        continuation: Continuation::Abandons,
-    });
-    let bytes = encode_preimage(&rollover)?.fields().to_vec();
+/// A `CommitmentRollover`'s field bytes on F1: two groups (reveal, then
+/// standing root) of one index and one algorithm each, so field 6's counts
+/// sit at 74 and 79, field 7's at 84 and 89, and the revealed-key count at
+/// 94.
+fn rollover_fields() -> Result<Vec<u8>, Error> {
+    let f = f1()?;
+    let next = *f.next.first().ok_or("F1 has no next key")?;
+    let rollover = rollover_on(&f.ring, &f.base, &[0], &[next], Continuation::Abandons)?;
+    let bytes = Wire::of(&rollover).fields();
     for offset in [74, 79, 84, 89, 94] {
         assert_eq!(count_at(&bytes, offset)?, 1);
     }
     Ok(bytes)
 }
 
-/// A co-signed `RootRecovery`'s field bytes: three groups (reveal, K′,
-/// standing root) of one index and one form each, so field 6's counts sit
-/// at 74, 79 and 84, and field 7's at 89, 94 and 99.
-fn root_recovery_fields() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+/// A co-signed `RootRecovery`'s field bytes on F1: three groups (reveal, K′,
+/// standing root) of one index and one algorithm each, so field 6's counts
+/// sit at 74, 79 and 84, and field 7's at 89, 94 and 99.
+fn root_recovery_fields() -> Result<Vec<u8>, Error> {
+    let f = f1()?;
     let recovery = EventPreimage::root_recovery(RootRecoveryFields {
-        identifier: identifier(V41_IDENTIFIER)?,
+        identifier: f.base.identifier,
         sequence: 1,
-        predecessor_digest: array(V41_DIGEST)?,
+        predecessor_digest: f.base.head,
         standing_root_signing: StandingRootSigning::CoSigns {
-            standing_root_group: group(),
+            standing_root_group: root_group(&[0]),
         },
-        reveal_group: group(),
-        replacement_root_group: group(),
-        revealed_keys: vec![[2; 33]],
-        key_state: v41_snapshot()?,
+        reveal_group: reveal_group(&[0]),
+        replacement_root_group: root_group(&[0]),
+        revealed_keys: f
+            .ring
+            .reveals(f.next.get(..1).ok_or("F1 has no next key")?)?,
+        key_state: f.base.snapshot.clone(),
         continuation: Continuation::Abandons,
+        installed_keys: Vec::new(),
     });
-    let bytes = encode_preimage(&recovery)?.fields().to_vec();
+    let bytes = Wire::of(&recovery).fields();
     for offset in [74, 79, 84, 89, 94, 99] {
         assert_eq!(count_at(&bytes, offset)?, 1);
     }
@@ -278,16 +366,17 @@ fn root_recovery_fields() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
 #[test]
 fn reveal_group_index_list_is_capped_at_max_next_set_size() -> TestResult {
     let list = ListField::Signer(SignerList::Indices(SignerGroupRole::Reveal));
+    let reveal = SigningAlgorithm::SlhDsaSha2_192s;
     let rollover = rollover_fields()?;
     assert_capped(
-        |count| splice_group(&rollover, 74, 84, count),
+        |count| splice_group(&rollover, 74, 84, count, reveal),
         list,
         MAX_NEXT_SET_SIZE,
     )?;
     // The reveal group leads a RootRecovery too.
     let recovery = root_recovery_fields()?;
     assert_capped(
-        |count| splice_group(&recovery, 74, 89, count),
+        |count| splice_group(&recovery, 74, 89, count, reveal),
         list,
         MAX_NEXT_SET_SIZE,
     )
@@ -295,75 +384,93 @@ fn reveal_group_index_list_is_capped_at_max_next_set_size() -> TestResult {
 
 #[test]
 fn installed_root_set_is_capped_at_max_root_set_size() -> TestResult {
-    let bytes = v41_fields()?;
+    let bytes = inception_fields()?;
     assert_capped(
-        |count| splice_list(&bytes, ROOT_SET_COUNT, 1, &[3; 33], count),
+        |count| splice_list(&bytes, ROOT_SET_COUNT, 1, &[3; 32], count),
         ListField::Body(BodyList::InstalledRootSet),
         MAX_ROOT_SET_SIZE,
     )
 }
 
-#[test]
-fn commitment_list_is_capped_at_max_next_set_size() -> TestResult {
+fn commitment_entry_bytes() -> Vec<u8> {
     let mut entry = vec![4; 32];
     entry.extend_from_slice(&[
         CustodyType::Software.to_byte(),
-        KeyAlgorithm::EcdsaP256Sha256.to_byte(),
+        KeyAlgorithm::SlhDsaSha2_192s.to_byte(),
     ]);
-    let bytes = v41_fields()?;
+    entry
+}
+
+#[test]
+fn commitment_list_is_capped_at_max_next_set_size() -> TestResult {
+    let entry = commitment_entry_bytes();
+    let bytes = inception_fields()?;
     assert_capped(
-        |count| splice_list(&bytes, COMMITMENT_COUNT, 1, &entry, count),
+        |count| splice_list(&bytes, COMMITMENT_COUNT, 2, &entry, count),
         ListField::Body(BodyList::Commitments),
         MAX_NEXT_SET_SIZE,
     )
 }
 
-/// No §9.18.17 row caps a form list, or the index list of any group but the
-/// reveal group, so each such group decodes past every registered maximum,
-/// its form list paired with its index list.
+/// No §9.18.17 row caps an algorithm list, or the index list of any group
+/// but the reveal group, so each such group decodes past every registered
+/// maximum, its algorithm list paired with its index list.
 #[test]
 fn every_signer_group_but_the_reveal_group_is_uncapped() -> TestResult {
+    let composite = SigningAlgorithm::MlDsa87EcdsaP384Sha512;
+    let inception = inception_fields()?;
+    let rollover = rollover_fields()?;
+    let recovery = root_recovery_fields()?;
     for count in [17, PAST_EVERY_CAP] {
-        // Vector 41's root group.
+        // The inception's root group.
         assert_decodes_identically(&splice_group(
-            &v41_fields()?,
+            &inception,
             INDEX_COUNT,
-            FORM_COUNT,
+            ALGORITHM_COUNT,
             count,
+            composite,
         )?)?;
         // The rollover's standing-root group.
-        assert_decodes_identically(&splice_group(&rollover_fields()?, 79, 89, count)?)?;
+        assert_decodes_identically(&splice_group(&rollover, 79, 89, count, composite)?)?;
         // The recovery's K′ and standing-root groups.
-        for (index_offset, form_offset) in [(79, 94), (84, 99)] {
+        for (index_offset, algorithm_offset) in [(79, 94), (84, 99)] {
             assert_decodes_identically(&splice_group(
-                &root_recovery_fields()?,
+                &recovery,
                 index_offset,
-                form_offset,
+                algorithm_offset,
                 count,
+                composite,
             )?)?;
         }
     }
     Ok(())
 }
 
-/// The reveal group's form list carries no cap of its own: past every
+/// The reveal group's algorithm list carries no cap of its own: past every
 /// maximum it fails only the pairing with its one-entry index list, at step
 /// 4, in either direction.
 #[test]
-fn a_form_list_is_bounded_by_its_index_list() -> TestResult {
-    for (form_offset, role) in [
+fn an_algorithm_list_is_bounded_by_its_index_list() -> TestResult {
+    let rollover = rollover_fields()?;
+    for (algorithm_offset, role) in [
         (84, SignerGroupRole::Reveal),
         (89, SignerGroupRole::StandingRoot),
     ] {
         for count in [0, 2, PAST_EVERY_CAP] {
-            let bytes = splice_list(&rollover_fields()?, form_offset, 1, &[0x01], count)?;
+            let bytes = splice_list(
+                &rollover,
+                algorithm_offset,
+                1,
+                &[role.admits().to_byte()],
+                count,
+            )?;
             assert_eq!(
                 decode_preimage(&bytes),
-                Err(DecodeError::Header(HeaderError::FormListLength(
-                    FormListLength {
+                Err(DecodeError::Header(HeaderError::AlgorithmListLength(
+                    AlgorithmListLength {
                         role,
                         indices: 1,
-                        forms: n(count)?,
+                        algorithms: n(count)?,
                     }
                 )))
             );
@@ -374,23 +481,41 @@ fn a_form_list_is_bounded_by_its_index_list() -> TestResult {
 
 #[test]
 fn revealed_keys_snapshot_keys_and_seals_are_uncapped() -> TestResult {
-    assert_uncapped(&v41_fields()?, REVEALED_COUNT, 0, &[2; 33], PAST_EVERY_CAP)?;
-    let entry = v41_fields()?.get(ENTRY_0..ENTRY_1).ok_or("short")?.to_vec();
-    assert_uncapped(&v41_fields()?, KEY_COUNT, 2, &entry, PAST_EVERY_CAP)?;
+    let inception = inception_fields()?;
     assert_uncapped(
-        &fields(V50_PREIMAGE)?,
-        V50_SEAL_COUNT,
+        &inception,
+        REVEALED_COUNT,
+        0,
+        &[2; RECOVERY_KEY_LEN],
+        PAST_EVERY_CAP,
+    )?;
+    let entry = inception.get(ENTRY_0..ENTRY_1).ok_or("short")?.to_vec();
+    assert_uncapped(&inception, KEY_COUNT, 2, &entry, PAST_EVERY_CAP)?;
+    assert_uncapped(
+        &key_state_fields()?,
+        KEY_STATE_SEAL_COUNT,
         1,
         &[5; 32],
         PAST_EVERY_CAP,
     )
 }
 
+/// Field 13 has no `MAX_*`: `MAX_EVENT_BYTES` bounds it (§9.18.17).
+#[test]
+fn installed_keys_are_uncapped() -> TestResult {
+    let inception = inception_fields()?;
+    let key = inception
+        .get(INSTALLED_KEY_COUNT + 4..INSTALLED_KEY_COUNT + 4 + COMPOSITE_KEY_LEN)
+        .ok_or("short")?
+        .to_vec();
+    assert_uncapped(&inception, INSTALLED_KEY_COUNT, 2, &key, PAST_EVERY_CAP)
+}
+
 #[test]
 fn a_count_of_u32_max_is_rejected_before_any_allocation() -> TestResult {
     // §9.7.4.2's own example: a snapshot key count of 0xFFFFFFFF. The
     // snapshot key list has no MAX_*, so the remaining bytes bound it.
-    let mut bytes = v41_fields()?;
+    let mut bytes = inception_fields()?;
     bytes
         .get_mut(KEY_COUNT..KEY_COUNT + 4)
         .ok_or("short")?
@@ -400,7 +525,7 @@ fn a_count_of_u32_max_is_rejected_before_any_allocation() -> TestResult {
         Err(over_remaining(
             ListField::Body(BodyList::SnapshotKeys),
             u32::MAX,
-            V41_FIELD_LEN - KEY_COUNT - 4,
+            FIELD_LEN - KEY_COUNT - 4,
         ))
     );
     Ok(())
@@ -430,45 +555,46 @@ fn assert_encode_over_max(preimage: &EventPreimage, list: ListField, max: u32) -
 #[test]
 fn encoder_refuses_each_capped_list_over_its_maximum() -> TestResult {
     let over_next = n(MAX_NEXT_SET_SIZE)? + 1;
-    let rollover = EventPreimage::commitment_rollover(CommitmentRolloverFields {
-        identifier: identifier(V41_IDENTIFIER)?,
-        sequence: 1,
-        predecessor_digest: array(V41_DIGEST)?,
-        reveal_group: SignerGroup {
-            indices: vec![0; over_next],
-            ..group()
-        },
-        standing_root_group: group(),
-        revealed_keys: Vec::new(),
-        continuation: Continuation::Abandons,
-    });
+    let f = f1_inception()?;
+    let next = *f.fixture.next.first().ok_or("F1 has no next key")?;
+    let mut rollover = rollover_on(
+        &f.fixture.ring,
+        &f.fixture.base,
+        &[0],
+        &[next],
+        Continuation::Abandons,
+    )?;
+    *rollover
+        .signer_groups
+        .first_mut()
+        .ok_or("no reveal group")? = reveal_group(&vec![0; over_next]);
     assert_encode_over_max(
         &rollover,
         ListField::Signer(SignerList::Indices(SignerGroupRole::Reveal)),
         MAX_NEXT_SET_SIZE,
     )?;
 
-    let mut root_set = v41_inception(SignatureForm::Raw)?;
+    let mut root_set = f.preimage.clone();
     root_set
         .installed_root_set
         .as_mut()
         .ok_or("no root set")?
-        .members = vec![[3; 33]; n(MAX_ROOT_SET_SIZE)? + 1];
+        .members = vec![[3; 32]; n(MAX_ROOT_SET_SIZE)? + 1];
     assert_encode_over_max(
         &root_set,
         ListField::Body(BodyList::InstalledRootSet),
         MAX_ROOT_SET_SIZE,
     )?;
 
-    let mut commitments = v41_inception(SignatureForm::Raw)?;
+    let mut commitments = f.preimage;
     let Some(Continuation::FixesCommitment(commitment)) = commitments.continuation.as_mut() else {
-        return Err("Vector 41 fixes a commitment".into());
+        return Err("F1's inception fixes a commitment".into());
     };
     commitment.commitments = vec![
         CommitmentEntry {
             commitment: [4; 32],
             custody_type: CustodyType::Software,
-            key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+            key_algorithm: KeyAlgorithm::SlhDsaSha2_192s,
         };
         over_next
     ];
@@ -482,71 +608,100 @@ fn encoder_refuses_each_capped_list_over_its_maximum() -> TestResult {
 #[test]
 fn encoder_accepts_uncapped_lists_past_every_maximum() -> TestResult {
     let past = n(PAST_EVERY_CAP)?;
-    let mut preimage = v41_inception(SignatureForm::Raw)?;
-    let root_group = preimage.signer_groups.first_mut().ok_or("no group")?;
-    root_group.indices = vec![0; past];
-    root_group.forms = vec![SignatureForm::Raw; past];
-    preimage.revealed_keys = vec![[2; 33]; past];
+    let mut preimage = f1_inception()?.preimage;
+    *preimage.signer_groups.first_mut().ok_or("no group")? = root_group(&vec![0; past]);
+    preimage.revealed_keys = vec![revealed_key(2)?; past];
     preimage.seals = vec![[5; 32]; past];
+    let key = preimage
+        .installed_keys
+        .first()
+        .ok_or("no installed key")?
+        .clone();
+    preimage.installed_keys = vec![key; past];
     let encoded = encode_preimage(&preimage)?;
     assert_eq!(decode_preimage(encoded.fields())?.preimage(), &preimage);
     Ok(())
 }
 
-/// A form list shorter, then longer, than its index list has no encoded
-/// length (§9.18.17), so the encoder refuses it as the decoder would.
+/// An algorithm list shorter, then longer, than its index list has no
+/// encoded length (§9.18.17), so the encoder refuses it as the decoder
+/// would.
 #[test]
-fn encoder_refuses_a_form_list_whose_length_differs_from_its_index_list() -> TestResult {
-    for forms in [vec![], vec![SignatureForm::Raw, SignatureForm::Raw]] {
-        let mut preimage = v41_inception(SignatureForm::Raw)?;
+fn encoder_refuses_an_algorithm_list_whose_length_differs_from_its_index_list() -> TestResult {
+    let composite = SigningAlgorithm::MlDsa87EcdsaP384Sha512;
+    let inception = f1_inception()?.preimage;
+    for algorithms in [vec![], vec![composite, composite]] {
+        let mut preimage = inception.clone();
         preimage
             .signer_groups
             .first_mut()
             .ok_or("no group")?
-            .forms
-            .clone_from(&forms);
+            .algorithms
+            .clone_from(&algorithms);
         assert_eq!(
             encode_preimage(&preimage),
-            Err(EncodeError::FormListLength(FormListLength {
+            Err(EncodeError::AlgorithmListLength(AlgorithmListLength {
                 role: SignerGroupRole::Root,
                 indices: 1,
-                forms: forms.len(),
+                algorithms: algorithms.len(),
             }))
         );
     }
     Ok(())
 }
 
+/// A root group admits the composite alone (§9.7.4.2 R3), so the encoder
+/// refuses an SLH-DSA entry there as step 4 would.
+#[test]
+fn encoder_refuses_an_algorithm_its_group_does_not_admit() -> TestResult {
+    let mut preimage = f1_inception()?.preimage;
+    preimage
+        .signer_groups
+        .first_mut()
+        .ok_or("no group")?
+        .algorithms = vec![SigningAlgorithm::SlhDsaSha2_192s];
+    assert_eq!(
+        encode_preimage(&preimage),
+        Err(EncodeError::AlgorithmNotAdmitted(AlgorithmNotAdmitted {
+            role: SignerGroupRole::Root,
+            position: 0,
+            algorithm: SigningAlgorithm::SlhDsaSha2_192s,
+        }))
+    );
+    Ok(())
+}
+
 #[test]
 fn encoder_refuses_an_encoded_length_over_max_event_bytes() -> TestResult {
     // The encoded length is the 17-byte separator, the field bytes and the
-    // one Raw index's 64-byte ceiling, and each seal adds 32. Vector 50 over
-    // Vector 41's two keys and twelve 78-byte `Host` entries leaves a whole
-    // number of seals of room: the encoder accepts the event at
-    // MAX_EVENT_BYTES and refuses it one seal later, at 65,568.
-    let mut preimage = v50_key_state()?;
-    let mut snapshot = v41_snapshot()?;
-    snapshot.keys.extend((0..12_u8).map(|n| KeyEntry {
-        key: [2; 33],
-        role: EntryRole::Host { wrap_key: [n; 33] },
-        condition: KeyCondition::Current,
-        compromised_from: 0,
-        custody_type: CustodyType::Passkey,
-        key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
-    }));
-    preimage.key_state = Some(snapshot);
+    // one composite index's 4,732-byte signature, and each seal adds 32.
+    // A 2,689-byte installed key adds one byte modulo 32, so some count of
+    // installed keys under 32 leaves a whole number of seals of room: the
+    // encoder accepts the event at MAX_EVENT_BYTES and refuses it one seal
+    // later.
+    let f = f1()?;
+    let (mut preimage, _) = f1_key_state(&f)?;
     preimage.seals = Vec::new();
-    let room = n(MAX_EVENT_BYTES)? - (encode_preimage(&preimage)?.signed_preimage().len() + 64);
-    assert_eq!(room % 32, 0);
-    preimage.seals = vec![[5; 32]; room / 32];
+    let key = InstalledKey::from(f.ring.get(&f.active)?.composite_key()?);
+    let max = n(MAX_EVENT_BYTES)?;
+    let room =
+        max - (encode_preimage(&preimage)?.signed_preimage().len() + COMPOSITE_SIGNATURE_LEN);
+    let keys = (0..32)
+        .find(|keys| (room - keys * COMPOSITE_KEY_LEN).is_multiple_of(32))
+        .ok_or("no installed-key count leaves a whole number of seals")?;
+    preimage.installed_keys = vec![key; keys];
+    preimage.seals = vec![[5; 32]; (room - keys * COMPOSITE_KEY_LEN) / 32];
     let encoded = encode_preimage(&preimage)?;
-    assert_eq!(encoded.signed_preimage().len() + 64, n(MAX_EVENT_BYTES)?);
+    assert_eq!(
+        encoded.signed_preimage().len() + COMPOSITE_SIGNATURE_LEN,
+        max
+    );
     assert_decodes_identically(encoded.fields())?;
     preimage.seals.push([5; 32]);
     assert_eq!(
         encode_preimage(&preimage),
         Err(EncodeError::EventTooLong {
-            encoded_len: 65_568
+            encoded_len: u64::try_from(max + 32)?
         })
     );
     Ok(())
@@ -554,7 +709,7 @@ fn encoder_refuses_an_encoded_length_over_max_event_bytes() -> TestResult {
 
 #[test]
 fn decoder_refuses_the_signed_preimage_naming_the_separator() -> TestResult {
-    let error = decode_preimage(&bytes(V41_PREIMAGE)?)
+    let error = decode_preimage(&signed(&inception_fields()?))
         .err()
         .ok_or("the signed preimage decoded")?;
     assert_eq!(error, DecodeError::SignedPreimage);
@@ -588,7 +743,7 @@ fn assert_over_remaining(
 #[test]
 fn signer_index_list_past_the_remaining_bytes_is_rejected() -> TestResult {
     assert_over_remaining(
-        &v41_fields()?,
+        &inception_fields()?,
         INDEX_COUNT,
         1,
         ListField::Signer(SignerList::Indices(SignerGroupRole::Root)),
@@ -596,12 +751,12 @@ fn signer_index_list_past_the_remaining_bytes_is_rejected() -> TestResult {
 }
 
 #[test]
-fn signature_form_list_past_the_remaining_bytes_is_rejected() -> TestResult {
+fn signature_algorithm_list_past_the_remaining_bytes_is_rejected() -> TestResult {
     assert_over_remaining(
-        &v41_fields()?,
-        FORM_COUNT,
+        &inception_fields()?,
+        ALGORITHM_COUNT,
         1,
-        ListField::Signer(SignerList::Forms(SignerGroupRole::Root)),
+        ListField::Signer(SignerList::Algorithms(SignerGroupRole::Root)),
     )
 }
 
@@ -610,7 +765,7 @@ fn revealed_keys_past_the_remaining_bytes_are_rejected() -> TestResult {
     assert_over_remaining(
         &rollover_fields()?,
         94,
-        33,
+        RECOVERY_KEY_LEN,
         ListField::Body(BodyList::RevealedKeys),
     )
 }
@@ -618,19 +773,21 @@ fn revealed_keys_past_the_remaining_bytes_are_rejected() -> TestResult {
 #[test]
 fn installed_root_set_past_the_remaining_bytes_is_rejected() -> TestResult {
     assert_over_remaining(
-        &v41_fields()?,
+        &inception_fields()?,
         ROOT_SET_COUNT,
-        33,
+        32,
         ListField::Body(BodyList::InstalledRootSet),
     )
 }
 
+/// The count check takes 44 bytes per entry, the smallest entry, because a
+/// `Host` entry's extra 32 bytes are known only once its role is read.
 #[test]
 fn snapshot_key_list_past_the_remaining_bytes_is_rejected() -> TestResult {
     assert_over_remaining(
-        &v41_fields()?,
+        &inception_fields()?,
         KEY_COUNT,
-        45,
+        ENTRY_LEN,
         ListField::Body(BodyList::SnapshotKeys),
     )
 }
@@ -638,8 +795,8 @@ fn snapshot_key_list_past_the_remaining_bytes_is_rejected() -> TestResult {
 #[test]
 fn seals_past_the_remaining_bytes_are_rejected() -> TestResult {
     assert_over_remaining(
-        &fields(V50_PREIMAGE)?,
-        V50_SEAL_COUNT,
+        &key_state_fields()?,
+        KEY_STATE_SEAL_COUNT,
         32,
         ListField::Body(BodyList::Seals),
     )
@@ -648,10 +805,20 @@ fn seals_past_the_remaining_bytes_are_rejected() -> TestResult {
 #[test]
 fn commitment_list_past_the_remaining_bytes_is_rejected() -> TestResult {
     assert_over_remaining(
-        &v41_fields()?,
+        &inception_fields()?,
         COMMITMENT_COUNT,
-        34,
+        COMMITMENT_ENTRY_LEN,
         ListField::Body(BodyList::Commitments),
+    )
+}
+
+#[test]
+fn installed_keys_past_the_remaining_bytes_are_rejected() -> TestResult {
+    assert_over_remaining(
+        &inception_fields()?,
+        INSTALLED_KEY_COUNT,
+        COMPOSITE_KEY_LEN,
+        ListField::Body(BodyList::InstalledKeys),
     )
 }
 
@@ -660,20 +827,26 @@ fn commitment_list_past_the_remaining_bytes_is_rejected() -> TestResult {
 // ---------------------------------------------------------------------------
 
 /// `EventTooLong` carries the exact encoded length, computed once fields 1
-/// through 7 decode and the form lists pair, even where the signed
+/// through 7 decode and the algorithm lists pair, even where the signed
 /// preimage alone is over `MAX_EVENT_BYTES`; and the header fails before
 /// the body is read, so a body that would decode does not mask it.
 #[test]
 fn event_too_long_reports_the_exact_encoded_length() -> TestResult {
-    // Vector 50 with 2,100 seals: its signed preimage alone is past
+    // F1's KeyState with 7,700 seals: its signed preimage alone is past
     // MAX_EVENT_BYTES.
-    let bytes = splice_list(&fields(V50_PREIMAGE)?, V50_SEAL_COUNT, 1, &[5; 32], 2100)?;
+    let bytes = splice_list(
+        &key_state_fields()?,
+        KEY_STATE_SEAL_COUNT,
+        1,
+        &[5; 32],
+        7700,
+    )?;
     let signed_len = SEPARATOR_LEN + bytes.len();
     assert!(signed_len > n(MAX_EVENT_BYTES)?);
     assert_eq!(
         decode_preimage(&bytes),
         Err(DecodeError::Header(HeaderError::EventTooLong {
-            encoded_len: u64::try_from(signed_len + 64)?,
+            encoded_len: u64::try_from(signed_len + COMPOSITE_SIGNATURE_LEN)?,
         }))
     );
     // Arbitrary bytes past MAX_EVENT_BYTES fail where their fields fail,
@@ -694,7 +867,7 @@ macro_rules! truncation_test {
     ($name:ident, $len:expr, $field:expr) => {
         #[test]
         fn $name() -> TestResult {
-            let bytes = v41_fields()?;
+            let bytes = inception_fields()?;
             assert_eq!(
                 decode_preimage(bytes.get(..$len).ok_or("short")?),
                 Err($field)
@@ -731,9 +904,9 @@ truncation_test!(
     header_cut(HeaderField::SignerIndices)
 );
 truncation_test!(
-    truncated_in_signature_form_count,
-    FORM_COUNT + 2,
-    header_cut(HeaderField::SignatureForms)
+    truncated_in_signature_algorithm_count,
+    ALGORITHM_COUNT + 2,
+    header_cut(HeaderField::SignatureAlgorithms)
 );
 truncation_test!(
     truncated_in_revealed_key_count,
@@ -747,18 +920,17 @@ truncation_test!(
 );
 truncation_test!(
     truncated_in_root_set_threshold,
-    ROOT_SET_COUNT + 4 + 33 + 2,
+    ROOT_SET_THRESHOLD + 2,
     body_cut(BodyField::InstalledRootSet)
 );
 truncation_test!(
     truncated_in_snapshot_root_threshold,
-    ROOT_SET_COUNT + 4 + 33 + 4 + 2,
+    SNAPSHOT + 2,
     body_cut(BodyField::KeyState)
 );
-// A cut inside a key entry fails the count bound first (CountOverRemaining,
-// `snapshot_key_list_past_the_remaining_bytes_is_rejected`), since entries
-// are fixed-size; the service-key role after the entries is the next fixed
-// field.
+// A cut inside a 44-byte key entry fails the count bound first
+// (CountOverRemaining, `snapshot_key_list_past_the_remaining_bytes_is_rejected`);
+// the service-key role after the entries is the next fixed field.
 truncation_test!(
     truncated_in_service_key_role,
     SERVICE_KEY_ROLE,
@@ -786,18 +958,58 @@ truncation_test!(
 );
 truncation_test!(
     truncated_in_next_threshold,
-    V41_FIELD_LEN - 2,
+    NEXT_THRESHOLD + 2,
     body_cut(BodyField::Continuation)
 );
+truncation_test!(
+    truncated_before_installed_keys,
+    INSTALLED_KEY_COUNT,
+    body_cut(BodyField::InstalledKeys)
+);
+truncation_test!(
+    truncated_in_installed_key_count,
+    INSTALLED_KEY_COUNT + 2,
+    body_cut(BodyField::InstalledKeys)
+);
 
+/// A `Host` entry passes the 44-byte count bound before its role is read,
+/// so a cut inside its 32-byte `host_wrap_key_id` is a truncation of the
+/// snapshot.
+#[test]
+fn truncated_in_a_host_wrap_key_id() -> TestResult {
+    let mut f = f1()?;
+    let host_key = f.ring.composite("f1-host")?;
+    let mut keys = f.base.snapshot.keys.clone();
+    keys.push(host(
+        host_key,
+        sha256(&[b"f1-host-wrap"]),
+        KeyCondition::Current,
+    ));
+    let snapshot = KeyStateSnapshot {
+        keys,
+        ..f.base.snapshot.clone()
+    };
+    let bytes = Wire::of(&key_state_on(&f.ring, &f.base, snapshot)?).fields();
+    let host_at = KEY_STATE_SNAPSHOT + entry_at(2, 0);
+    assert_eq!(bytes.get(host_at + ENTRY_ROLE), Some(&0x03));
+    assert_eq!(
+        decode_preimage(bytes.get(..host_at + ENTRY_LEN + 8).ok_or("short")?),
+        Err(body_cut(BodyField::KeyState))
+    );
+    Ok(())
+}
+
+/// F1's `KeyState` ends in field 12's four-byte sentinel and field 13's
+/// `BE32(0)`. Cut to three of the sentinel's zero bytes, field 12 reads as
+/// the one abandonment byte, because three bytes hold no sentinel, and the
+/// two zero bytes left are a field 13 cut inside its count.
 #[test]
 fn truncated_continuation_sentinel_is_rejected() -> TestResult {
-    // Vector 50 ends in field 12's four-byte sentinel; three zero bytes are
-    // neither the sentinel nor the one abandonment byte.
-    let bytes = fields(V50_PREIMAGE)?;
+    let bytes = key_state_fields()?;
+    assert_eq!(bytes.get(bytes.len() - 8..), Some(&[0u8; 8][..]));
     assert_eq!(
-        decode_preimage(bytes.get(..bytes.len() - 1).ok_or("short")?),
-        Err(body_cut(BodyField::Continuation))
+        decode_preimage(bytes.get(..bytes.len() - 5).ok_or("short")?),
+        Err(body_cut(BodyField::InstalledKeys))
     );
     Ok(())
 }
@@ -808,7 +1020,7 @@ fn truncated_continuation_sentinel_is_rejected() -> TestResult {
 
 #[test]
 fn byte_after_a_commitment_continuation_is_rejected() -> TestResult {
-    let mut bytes = v41_fields()?;
+    let mut bytes = inception_fields()?;
     bytes.push(0x00);
     assert_eq!(
         decode_preimage(&bytes),
@@ -817,28 +1029,148 @@ fn byte_after_a_commitment_continuation_is_rejected() -> TestResult {
     Ok(())
 }
 
+/// F1's `KeyState` ends in eight zero bytes, field 12's sentinel and field
+/// 13's `BE32(0)`. With a ninth zero byte the sentinel reading leaves five
+/// bytes, which are no field 13, so field 12 reads as the abandonment byte
+/// and field 13 as the next four: four of the nine bytes trail.
 #[test]
 fn byte_after_the_continuation_sentinel_is_rejected() -> TestResult {
-    let mut bytes = fields(V50_PREIMAGE)?;
+    let mut bytes = key_state_fields()?;
     bytes.push(0x00);
     assert_eq!(
         decode_preimage(&bytes),
-        Err(DecodeError::Body(BodyError::TrailingBytes { count: 1 }))
+        Err(DecodeError::Body(BodyError::TrailingBytes {
+            count: 9 - 1 - 4
+        }))
     );
     Ok(())
 }
 
 #[test]
 fn byte_after_abandonment_is_rejected() -> TestResult {
-    let mut preimage = v41_inception(SignatureForm::Raw)?;
+    let mut preimage = f1_inception()?.preimage;
     preimage.continuation = Some(Continuation::Abandons);
     let mut bytes = encode_preimage(&preimage)?.fields().to_vec();
-    assert_eq!(bytes.last(), Some(&0x00));
+    assert_eq!(bytes.get(CONTINUATION), Some(&0x00));
     assert_eq!(decode_preimage(&bytes)?.preimage(), &preimage);
     bytes.push(0x07);
     assert_eq!(
         decode_preimage(&bytes),
         Err(DecodeError::Body(BodyError::TrailingBytes { count: 1 }))
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Fields 12 and 13: the abandonment byte and the sentinel both begin with
+// 0x00, and the length field 13 leaves after each tells them apart
+// (§9.7.4.2 "The absent-field sentinel"; field 13).
+// ---------------------------------------------------------------------------
+
+/// An inception that abandons writes `0x00` then field 13 with its two
+/// keys, and a `KeyState` writes field 12's sentinel `BE32(0)` then field
+/// 13 with the one key it installs. Each decodes to the continuation and
+/// the keys it was written with.
+#[test]
+fn an_abandonment_and_the_continuation_sentinel_each_decode_before_installed_keys() -> TestResult {
+    let mut f = f1()?;
+    let abandons = inception(&f.ring, &f.roots, 1, &[0], f.active, Continuation::Abandons)?;
+    let bytes = Wire::of(&abandons).fields();
+    assert_eq!(
+        bytes.get(CONTINUATION..CONTINUATION + 5),
+        Some(&[0x00, 0, 0, 0, 2][..])
+    );
+    let root = *f.roots.first().ok_or("F1 has no root")?;
+    let written: Vec<InstalledKey> = f
+        .ring
+        .installs(&[root, f.active])?
+        .iter()
+        .map(InstalledKey::from)
+        .collect();
+    let decoded = decode_preimage(&bytes)?.into_preimage();
+    assert_eq!(decoded.continuation, Some(Continuation::Abandons));
+    assert_eq!(decoded.installed_keys, written);
+
+    let active = f.ring.composite("f1-active-2")?;
+    let key_state = key_state_on(&f.ring, &f.base, rotated(&f.base.snapshot, active))?;
+    let bytes = Wire::of(&key_state).fields();
+    let continuation = bytes.len() - 4 - 4 - COMPOSITE_KEY_LEN;
+    assert_eq!(
+        bytes.get(continuation..continuation + 8),
+        Some(&[0, 0, 0, 0, 0, 0, 0, 1][..])
+    );
+    let decoded = decode_preimage(&bytes)?.into_preimage();
+    assert_eq!(decoded.continuation, None);
+    assert_eq!(
+        decoded.installed_keys,
+        vec![InstalledKey::from(f.ring.get(&active)?.composite_key()?)]
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The snapshot's entry widths: 44 bytes, 76 for a `Host` entry (§9.7.4.2,
+// the key-state snapshot's order).
+// ---------------------------------------------------------------------------
+
+/// A `KeyState` listing one `Host` entry and one `Device` entry after F1's
+/// two entries: the encoder writes the `Host` entry in 76 bytes ending in
+/// its `host_wrap_key_id` and the `Device` entry in 44, and both decode
+/// back. Field 13 carries the host key alone, because a `Device` entry
+/// contributes no key.
+#[test]
+fn a_device_entry_and_a_host_entry_decode() -> TestResult {
+    let mut f = f1()?;
+    let host_key = f.ring.composite("f1-host")?;
+    let wrap_key_id = sha256(&[b"f1-host-wrap"]);
+    let host_entry = host(host_key, wrap_key_id, KeyCondition::Current);
+    let device_entry = device(sha256(&[b"f1-device-wrap"]), KeyCondition::Current);
+    let mut keys = f.base.snapshot.keys.clone();
+    keys.extend([host_entry, device_entry]);
+    let snapshot = KeyStateSnapshot {
+        keys,
+        ..f.base.snapshot.clone()
+    };
+    let preimage = key_state_on(&f.ring, &f.base, snapshot.clone())?;
+    let encoded = encode_preimage(&preimage)?;
+    assert_eq!(encoded.fields(), Wire::of(&preimage).fields().as_slice());
+
+    let segment = encoded
+        .fields()
+        .get(KEY_STATE_SNAPSHOT..)
+        .ok_or("short fields")?;
+    let host_at = entry_at(2, 0);
+    let device_at = host_at + HOST_ENTRY_LEN;
+    assert_eq!(service_role_at(&snapshot), device_at + ENTRY_LEN);
+    let host_bytes = segment.get(host_at..device_at).ok_or("short snapshot")?;
+    assert_eq!(host_bytes.get(..32), Some(&host_key[..]));
+    assert_eq!(host_bytes.get(ENTRY_ROLE), Some(&0x03));
+    assert_eq!(host_bytes.get(ENTRY_LEN..), Some(&wrap_key_id[..]));
+    let device_bytes = segment
+        .get(device_at..device_at + ENTRY_LEN)
+        .ok_or("short snapshot")?;
+    assert_eq!(device_bytes.get(..32), Some(&device_entry.key_id[..]));
+    assert_eq!(device_bytes.get(ENTRY_ROLE), Some(&0x04));
+    assert_eq!(device_bytes.get(ENTRY_ALGORITHM), Some(&0x03));
+    assert_eq!(segment.get(device_at + ENTRY_LEN), Some(&0x02));
+
+    let decoded = decode_preimage(encoded.fields())?.into_preimage();
+    let decoded_keys = decoded
+        .key_state
+        .as_ref()
+        .map(|snapshot| snapshot.keys.as_slice())
+        .ok_or("no snapshot")?;
+    assert_eq!(decoded_keys.get(2), Some(&host_entry));
+    assert_eq!(decoded_keys.get(3), Some(&device_entry));
+    assert_eq!(
+        decoded_keys
+            .get(2)
+            .and_then(|entry| entry.role.wrap_key_id()),
+        Some(wrap_key_id)
+    );
+    assert_eq!(
+        decoded.installed_keys,
+        vec![InstalledKey::from(f.ring.get(&host_key)?.composite_key()?)]
     );
     Ok(())
 }
@@ -869,17 +1201,17 @@ fn assert_unknown(
 #[test]
 fn unregistered_role_names_the_role_field() -> TestResult {
     assert_unknown(
-        &v41_with(ENTRY_0 + ROLE, 0x04)?,
+        &inception_with(ENTRY_0 + ENTRY_ROLE, 0x05)?,
         DidDiscriminatorField::Role,
         DiscriminatorKind::KeyRole,
-        0x04,
+        0x05,
     )
 }
 
 #[test]
 fn unregistered_condition_names_the_condition_field() -> TestResult {
     assert_unknown(
-        &v41_with(ENTRY_0 + CONDITION, 0x05)?,
+        &inception_with(ENTRY_0 + ENTRY_CONDITION, 0x05)?,
         DidDiscriminatorField::Condition,
         DiscriminatorKind::KeyCondition,
         0x05,
@@ -889,14 +1221,14 @@ fn unregistered_condition_names_the_condition_field() -> TestResult {
 #[test]
 fn unregistered_custody_type_names_the_custody_type_field() -> TestResult {
     assert_unknown(
-        &v41_with(ENTRY_1 + CUSTODY, 0x0a)?,
+        &inception_with(ENTRY_1 + ENTRY_CUSTODY, 0x0a)?,
         DidDiscriminatorField::CustodyType,
         DiscriminatorKind::CustodyType,
         0x0a,
     )?;
     // The continuation's commitment entries carry the same field.
     assert_unknown(
-        &v41_with(COMMITMENT_CUSTODY, 0x00)?,
+        &inception_with(COMMITMENT_CUSTODY, 0x00)?,
         DidDiscriminatorField::CustodyType,
         DiscriminatorKind::CustodyType,
         0x00,
@@ -906,48 +1238,48 @@ fn unregistered_custody_type_names_the_custody_type_field() -> TestResult {
 #[test]
 fn unregistered_key_algorithm_names_the_key_algorithm_field() -> TestResult {
     assert_unknown(
-        &v41_with(ENTRY_0 + ALGORITHM, 0x02)?,
+        &inception_with(ENTRY_0 + ENTRY_ALGORITHM, 0x04)?,
         DidDiscriminatorField::KeyAlgorithm,
         DiscriminatorKind::KeyAlgorithm,
-        0x02,
+        0x04,
     )?;
     assert_unknown(
-        &v41_with(COMMITMENT_ALGORITHM, 0x02)?,
+        &inception_with(COMMITMENT_ALGORITHM, 0x04)?,
         DidDiscriminatorField::KeyAlgorithm,
         DiscriminatorKind::KeyAlgorithm,
-        0x02,
+        0x04,
     )
 }
 
 #[test]
 fn unregistered_service_key_role_names_the_service_key_role_field() -> TestResult {
     assert_unknown(
-        &v41_with(SERVICE_KEY_ROLE, 0x04)?,
+        &inception_with(SERVICE_KEY_ROLE, 0x05)?,
         DidDiscriminatorField::ServiceKeyRole,
         DiscriminatorKind::KeyRole,
-        0x04,
+        0x05,
     )
 }
 
 /// The §9.7.4.2 snapshot layout round-trips with nothing between the last
 /// key entry and the service-key role: the root threshold, the key count and
-/// its entries, then the service-key role and the 32-byte delegator, 131
-/// bytes for Vector 41, with field 11's seal count directly after the
-/// delegator.
+/// its entries, then the service-key role and the 32-byte delegator, 129
+/// bytes for F1's two entries, with field 11's seal count directly after
+/// the delegator.
 ///
 /// Mutant (run, then restored): the encoder writes a zero 4-byte count
-/// before the service-key role, so the snapshot is 135 bytes.
+/// before the service-key role, so the snapshot is 133 bytes.
 #[test]
 fn snapshot_round_trips_in_the_current_layout() -> TestResult {
-    let inception = v41_inception(SignatureForm::Raw)?;
+    let inception = f1_inception()?.preimage;
     let encoded = encode_preimage(&inception)?;
     let bytes = encoded.fields();
-    let snapshot = bytes.get(KEY_COUNT - 4..SEAL_COUNT).ok_or("the snapshot")?;
-    assert_eq!(snapshot.len(), 131);
+    let snapshot = bytes.get(SNAPSHOT..SEAL_COUNT).ok_or("the snapshot")?;
+    assert_eq!(snapshot.len(), 8 + 2 * ENTRY_LEN + 1 + 32);
     assert_eq!(count_at(snapshot, 0)?, 1);
     assert_eq!(count_at(snapshot, 4)?, 2);
-    assert_eq!(snapshot.get(98), Some(&0x02));
-    assert_eq!(snapshot.get(99..), Some(&[0u8; 32][..]));
+    assert_eq!(snapshot.get(8 + 2 * ENTRY_LEN), Some(&0x02));
+    assert_eq!(snapshot.get(8 + 2 * ENTRY_LEN + 1..), Some(&[0u8; 32][..]));
     assert_eq!(count_at(bytes, SEAL_COUNT)?, 0);
     assert_eq!(decode_preimage(bytes)?.preimage(), &inception);
     Ok(())
@@ -955,7 +1287,7 @@ fn snapshot_round_trips_in_the_current_layout() -> TestResult {
 
 /// The key-state snapshot carries nothing between the last key entry and
 /// the service-key role (`09-security-model.md` §9.7.4.2 definitions).
-/// Vector 41's field bytes with the removed layout's 4-byte identifier
+/// F1's inception field bytes with the removed layout's 4-byte identifier
 /// count, one 32-byte identifier and 4-byte interval spliced back in before
 /// the service-key role are refused there: the role byte now reads the
 /// count's leading `0x00`.
@@ -964,7 +1296,7 @@ fn snapshot_round_trips_in_the_current_layout() -> TestResult {
 /// entries and a 4-byte interval before the role, so the old bytes decode.
 #[test]
 fn a_snapshot_carrying_the_removed_fields_is_refused() -> TestResult {
-    let bytes = v41_fields()?;
+    let bytes = inception_fields()?;
     let mut old = bytes.get(..SERVICE_KEY_ROLE).ok_or("short")?.to_vec();
     old.extend_from_slice(&1_u32.to_be_bytes());
     old.extend_from_slice(&[9; 32]);
@@ -980,7 +1312,7 @@ fn a_snapshot_carrying_the_removed_fields_is_refused() -> TestResult {
 
 fn assert_unknown_header_byte(offset: usize, value: u8, field: HeaderDiscriminator) -> TestResult {
     assert_eq!(
-        decode_preimage(&v41_with(offset, value)?),
+        decode_preimage(&inception_with(offset, value)?),
         Err(DecodeError::Header(HeaderError::UnknownDiscriminator {
             field,
             value
@@ -1001,15 +1333,15 @@ fn unregistered_standing_root_is_rejected() -> TestResult {
 }
 
 #[test]
-fn unregistered_signature_form_is_rejected() -> TestResult {
-    assert_unknown_header_byte(FORM, 0x03, HeaderDiscriminator::SignatureForm)?;
-    assert_unknown_header_byte(FORM, 0x00, HeaderDiscriminator::SignatureForm)
+fn unregistered_signature_algorithm_is_rejected() -> TestResult {
+    assert_unknown_header_byte(ALGORITHM, 0x03, HeaderDiscriminator::SignatureAlgorithm)?;
+    assert_unknown_header_byte(ALGORITHM, 0x00, HeaderDiscriminator::SignatureAlgorithm)
 }
 
 #[test]
 fn unregistered_continuation_byte_is_rejected() -> TestResult {
     assert_eq!(
-        decode_preimage(&v41_with(CONTINUATION, 0x02)?),
+        decode_preimage(&inception_with(CONTINUATION, 0x02)?),
         Err(DecodeError::Body(BodyError::UnknownContinuation {
             value: 0x02
         }))
@@ -1020,7 +1352,7 @@ fn unregistered_continuation_byte_is_rejected() -> TestResult {
 #[test]
 fn root_recovery_without_a_standing_root_declaration_is_rejected() -> TestResult {
     assert_eq!(
-        decode_preimage(&v41_with(KIND, 0x04)?),
+        decode_preimage(&inception_with(KIND, 0x04)?),
         Err(DecodeError::Header(
             HeaderError::RootRecoveryWithoutStandingRoot
         ))
@@ -1030,11 +1362,11 @@ fn root_recovery_without_a_standing_root_declaration_is_rejected() -> TestResult
 
 #[test]
 fn decoder_leaves_kind_versus_field_legality_to_the_verifier() -> TestResult {
-    // Vector 41's fields under the KeyState kind byte: a KeyState carrying
-    // an installed root set and a continuation is an R3 defect, which the
-    // verifier classifies; the decoder hands it over intact.
-    let decoded = decode_preimage(&v41_with(KIND, 0x02)?)?;
-    let mut expected = v41_inception(SignatureForm::Raw)?;
+    // F1's inception fields under the KeyState kind byte: a KeyState
+    // carrying an installed root set and a continuation is an R3 defect,
+    // which the verifier classifies; the decoder hands it over intact.
+    let decoded = decode_preimage(&inception_with(KIND, 0x02)?)?;
+    let mut expected = f1_inception()?.preimage;
     expected.kind = EventKind::KeyState;
     assert_eq!(decoded.preimage(), &expected);
     Ok(())
@@ -1045,14 +1377,14 @@ fn decoder_leaves_kind_versus_field_legality_to_the_verifier() -> TestResult {
 // otherwise" (09-security-model.md §9.7.4.2, the key-state snapshot's order).
 // ---------------------------------------------------------------------------
 
-fn v41_entry_with(
+fn inception_entry_with(
     entry: usize,
     condition: u8,
     compromised_from: u64,
-) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let mut bytes = v41_with(entry + CONDITION, condition)?;
+) -> Result<Vec<u8>, Error> {
+    let mut bytes = inception_with(entry + ENTRY_CONDITION, condition)?;
     bytes
-        .get_mut(entry + COMPROMISED_FROM..entry + CUSTODY)
+        .get_mut(entry + COMPROMISED_FROM..entry + ENTRY_CUSTODY)
         .ok_or("short")?
         .copy_from_slice(&compromised_from.to_be_bytes());
     Ok(bytes)
@@ -1060,7 +1392,7 @@ fn v41_entry_with(
 
 fn assert_compromised_from_rejected(condition: KeyCondition) -> TestResult {
     assert_eq!(
-        decode_preimage(&v41_entry_with(ENTRY_1, condition.to_byte(), 7)?),
+        decode_preimage(&inception_entry_with(ENTRY_1, condition.to_byte(), 7)?),
         Err(DecodeError::Body(
             BodyError::CompromisedFromWithoutCompromise {
                 entry: 1,
@@ -1093,7 +1425,7 @@ fn compromised_entry_decodes_at_any_position_including_zero() -> TestResult {
     // position 0 exists, and R8's bound against the event's sequence is a
     // verifier rule.
     for position in [0, 1, u64::MAX] {
-        let decoded = decode_preimage(&v41_entry_with(
+        let decoded = decode_preimage(&inception_entry_with(
             ENTRY_0,
             KeyCondition::Compromised.to_byte(),
             position,
@@ -1116,7 +1448,7 @@ fn compromised_entry_decodes_at_any_position_including_zero() -> TestResult {
 
 #[test]
 fn encoder_rejects_nonzero_compromised_from_without_compromise() -> TestResult {
-    let mut preimage = v41_inception(SignatureForm::Raw)?;
+    let mut preimage = f1_inception()?.preimage;
     let snapshot = preimage.key_state.as_mut().ok_or("no snapshot")?;
     snapshot.keys.get_mut(1).ok_or("no entry")?.compromised_from = 3;
     assert_eq!(
@@ -1132,7 +1464,8 @@ fn encoder_rejects_nonzero_compromised_from_without_compromise() -> TestResult {
 
 #[test]
 fn encoder_rejects_values_that_would_encode_as_a_sentinel() -> TestResult {
-    let mut empty_root = v41_inception(SignatureForm::Raw)?;
+    let inception = f1_inception()?.preimage;
+    let mut empty_root = inception.clone();
     empty_root
         .installed_root_set
         .as_mut()
@@ -1144,7 +1477,7 @@ fn encoder_rejects_values_that_would_encode_as_a_sentinel() -> TestResult {
         Err(EncodeError::EmptyInstalledRootSet)
     );
 
-    let mut zero_threshold = v41_inception(SignatureForm::Raw)?;
+    let mut zero_threshold = inception;
     zero_threshold
         .key_state
         .as_mut()
@@ -1159,10 +1492,11 @@ fn encoder_rejects_values_that_would_encode_as_a_sentinel() -> TestResult {
 
 #[test]
 fn encoder_rejects_a_signer_group_count_the_kind_does_not_name() -> TestResult {
-    let mut preimage = v41_inception(SignatureForm::Raw)?;
+    let inception = f1_inception()?.preimage;
+    let mut preimage = inception.clone();
     preimage.signer_groups.push(SignerGroup {
         indices: vec![0],
-        forms: vec![SignatureForm::Raw],
+        algorithms: vec![SigningAlgorithm::MlDsa87EcdsaP384Sha512],
     });
     assert_eq!(
         encode_preimage(&preimage),
@@ -1173,11 +1507,65 @@ fn encoder_rejects_a_signer_group_count_the_kind_does_not_name() -> TestResult {
         })
     );
 
-    let mut recovery = v41_inception(SignatureForm::Raw)?;
+    let mut recovery = inception;
     recovery.kind = EventKind::RootRecovery;
     assert_eq!(
         encode_preimage(&recovery),
         Err(EncodeError::RootRecoveryWithoutStandingRoot)
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `derive_identifier` (§9.7.4.2 R13) refuses every preimage but an
+// inception whose identifier, sequence and predecessor digest are zero.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn derive_identifier_rejects_a_non_inception_kind() -> TestResult {
+    let (key_state, _) = f1_key_state(&f1()?)?;
+    assert_eq!(
+        derive_identifier(&key_state),
+        Err(DeriveIdentifierError::NotInception {
+            kind: EventKind::KeyState
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn derive_identifier_rejects_a_nonzero_identifier() -> TestResult {
+    let f = f1_inception()?;
+    // The positive control: the zero inception derives F1's identifier,
+    // which the harness computes over the bytes it signed.
+    assert_eq!(derive_identifier(&f.preimage)?, f.fixture.base.identifier);
+    let mut preimage = f.preimage;
+    preimage.identifier = f.fixture.base.identifier;
+    assert_eq!(
+        derive_identifier(&preimage),
+        Err(DeriveIdentifierError::NonzeroIdentifier)
+    );
+    Ok(())
+}
+
+#[test]
+fn derive_identifier_rejects_a_nonzero_sequence() -> TestResult {
+    let mut preimage = f1_inception()?.preimage;
+    preimage.sequence = 1;
+    assert_eq!(
+        derive_identifier(&preimage),
+        Err(DeriveIdentifierError::NonzeroSequence { sequence: 1 })
+    );
+    Ok(())
+}
+
+#[test]
+fn derive_identifier_rejects_a_nonzero_predecessor() -> TestResult {
+    let mut preimage = f1_inception()?.preimage;
+    preimage.predecessor_digest[31] = 1;
+    assert_eq!(
+        derive_identifier(&preimage),
+        Err(DeriveIdentifierError::NonzeroPredecessor)
     );
     Ok(())
 }

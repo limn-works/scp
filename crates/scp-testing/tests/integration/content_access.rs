@@ -400,7 +400,8 @@ fn broadcast_block_denies_key_request() {
     ctx.add_author(author_did).unwrap();
     subscribe_open(&mut ctx, subscriber_did, 1000).unwrap();
 
-    let (subscriber_wrapping, _secret) = scp_core::crypto::sender_keys::generate_wrapping_keypair();
+    let (subscriber_wrapping, _secret) =
+        scp_core::crypto::sender_keys::generate_wrapping_keypair().unwrap();
 
     // Before blocking: key request should be granted.
     let decision = ctx.handle_key_request(
@@ -454,8 +455,10 @@ fn sender_key_rotation_on_block() {
     subscribe_open(&mut ctx, subscriber_a, 1000).unwrap();
     subscribe_open(&mut ctx, subscriber_b, 1001).unwrap();
 
-    let (wrapping_a, _secret_a) = scp_core::crypto::sender_keys::generate_wrapping_keypair();
-    let (wrapping_b, _secret_b) = scp_core::crypto::sender_keys::generate_wrapping_keypair();
+    let (wrapping_a, _secret_a) =
+        scp_core::crypto::sender_keys::generate_wrapping_keypair().unwrap();
+    let (wrapping_b, _secret_b) =
+        scp_core::crypto::sender_keys::generate_wrapping_keypair().unwrap();
 
     // Get the initial epoch.
     let initial_decision = ctx.handle_key_request(

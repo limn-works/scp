@@ -8,21 +8,23 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
-use scp_crypto::p256::sign_prehash_rfc6979;
+use scp_crypto::SignatureContext;
 use scp_did::{Identifier, KeyCondition, NodeUrl};
 use scp_kel::{ResolvedState, RoutingKind, SourceExhaustion, node_list_routing_id, routing_id};
 
 use super::*;
 use crate::context::chain::{
-    RecordSigRequest, RecordSigRequestConfig, SigningAssignment, signer_digest,
+    RecordSigRequest, RecordSigRequestConfig, SigningAssignment, signer_preimage,
 };
 use crate::context::genesis::{OperatorSet, ReaderGenesis, genesis_hash_from_commitment};
 use crate::context::host_assignment::current_assignment;
 use crate::context::submission::HeldGenesis;
+use crate::crypto::forgeries::{self, Forgery, sign_active};
 use crate::node::key_events::encode_key_event_frame;
 use crate::node::list::{MAX_NODE_LIST_RECORDS_PER_SOURCE, NodeListConfig, NodeListRecord};
 use crate::node::pointer::NodeListPointerConfig;
-use crate::test_kel::{Identity, TestResult, host_point, incept, key, point};
+use crate::test_kel::{Identity, TestResult, incept, key, key_id, wrap_key_id};
+use scp_crypto::signature_field::ScpSignature;
 use scp_kel::MaybeSend;
 
 /// One operator: its log, the seeds of its `#active` key and its host
@@ -90,18 +92,17 @@ impl Ctx {
         assign_seq: u64,
         signing: u8,
     ) -> TestResult<HostAssignment> {
+        let signer = key(signing)?;
         let mut assignment = HostAssignment {
             operator: op.id(),
             assign_seq,
-            host_key: host_point(host.0),
-            host_wrap_key: host_point(host.1),
+            host_key_id: key_id(host.0)?,
+            host_wrap_key_id: wrap_key_id(host.1)?,
             key_state_head: op.log.head,
-            signature: [0; 64],
+            signature: sign_active(&signer, b"unsigned")?,
         };
-        assignment.signature = sign_prehash_rfc6979(
-            &key(signing),
-            &assignment.assignment_digest(&self.genesis_hash()),
-        )?;
+        assignment.signature =
+            sign_active(&signer, &assignment.signed_preimage(&self.genesis_hash()))?;
         Ok(assignment)
     }
 
@@ -149,7 +150,11 @@ impl Ctx {
                 operator_state: &state,
                 now: SystemTime::now(),
             })?;
-            let signature = sign_prehash_rfc6979(&key(signer.host.0), &request.digest())?;
+            let signature = forgeries::sign(
+                &key(signer.host.0)?,
+                &request.signed_preimage(),
+                SignatureContext::Host,
+            )?;
             sigs.push(request.signed(signature)?);
         }
         for sig in sigs {
@@ -414,21 +419,14 @@ fn accept_signers_reads_the_signed_assignments_first() -> TestResult {
     })?;
     // The frame with its `BE32(0)` signature count replaced by the one raw
     // `record_sig` the impostor writes.
-    let head = impostor.log.head;
-    let digest = signer_digest(
+    let preimage = signer_preimage(
         &unsigned.node_list_digest(),
         &impostor.id(),
-        &point(forged_host.0),
-        &head,
+        &key_id(forged_host.0)?,
+        &impostor.log.head,
     );
-    let mut frame = unsigned.encode_frame();
-    frame.truncate(frame.len() - 4);
-    frame.extend_from_slice(&1u32.to_be_bytes());
-    frame.extend_from_slice(impostor.id().as_bytes());
-    frame.extend_from_slice(&point(forged_host.0));
-    frame.extend_from_slice(&head);
-    frame.extend_from_slice(&sign_prehash_rfc6979(&key(forged_host.0), &digest)?);
-    let record = ReceivedNodeListRecord::decode_frame(&frame)?;
+    let signature = forgeries::sign(&key(forged_host.0)?, &preimage, SignatureContext::Host)?;
+    let record = with_one_sig(&unsigned, &impostor, &signature)?;
     check_own_signatures(&record)?;
     let mut port = Counting::of(&[&low, &high])?;
     assert!(matches!(
@@ -508,6 +506,118 @@ fn check_own_signatures_refuses_an_unsigned_record() -> TestResult {
     let signed = ctx.signed_by_all(1, "wss://n.example.com/scp/v1", &[&a])?;
     assert_eq!(check_own_signatures(&signed), Ok(()));
     Ok(())
+}
+
+/// `unsigned`'s frame with its `BE32(0)` signature count replaced by one raw
+/// `record_sig` by `signer`'s host key, as an attacker can write it.
+fn with_one_sig(
+    unsigned: &NodeListRecord,
+    signer: &Op,
+    signature: &ScpSignature,
+) -> TestResult<ReceivedNodeListRecord> {
+    let mut frame = unsigned.encode_frame();
+    frame.truncate(frame.len() - 4);
+    frame.extend_from_slice(&1u32.to_be_bytes());
+    frame.extend_from_slice(signer.id().as_bytes());
+    frame.extend_from_slice(&key_id(signer.host.0)?);
+    frame.extend_from_slice(&signer.log.head);
+    frame.extend_from_slice(signature.as_bytes());
+    Ok(ReceivedNodeListRecord::decode_frame(&frame)?)
+}
+
+/// The chains a node retains for `ops`, read now, by operator.
+fn retained_by(ops: &[&Op]) -> TestResult<BTreeMap<Identifier, Vec<ReadChain>>> {
+    let mut chains = BTreeMap::new();
+    for op in ops {
+        chains.insert(
+            op.id(),
+            vec![ReadChain::new(op.log.retained()?, SystemTime::now())],
+        );
+    }
+    Ok(chains)
+}
+
+/// "What a node keeps": each record signature verifies under the host key
+/// its `host_key_id` names, read from the chain the node retains for its
+/// operator; with no chain of that operator, or one that lists no such key,
+/// the frame is refused.
+#[test]
+fn verify_own_signatures_reads_the_key_from_the_retained_chain() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let record = ctx.signed_by_all(1, "wss://n.example.com/scp/v1", &[&a])?;
+    let now = SystemTime::now();
+    assert_eq!(
+        verify_own_signatures(&record, &retained_by(&[&a])?, now),
+        Ok(())
+    );
+    assert_eq!(
+        verify_own_signatures(&record, &retained_by(&[])?, now),
+        Err(NodeListRejection::HostKeyUnlisted { operator: a.id() })
+    );
+    // A chain on which the host key was never installed lists no key.
+    let bare = Op {
+        log: incept(0x10, 0x11, 0x12)?,
+        ..a
+    };
+    assert_eq!(
+        verify_own_signatures(&record, &retained_by(&[&bare])?, now),
+        Err(NodeListRejection::HostKeyUnlisted { operator: a.id() })
+    );
+    Ok(())
+}
+
+/// The node's check refuses `forgery` of the host key's record signature.
+fn refuses_record_sig_forgery(forgery: Forgery) -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let unsigned = NodeListRecord::new(NodeListConfig {
+        operator_set: ctx.set,
+        rest_digest: ctx.rest,
+        sequence: 1,
+        assignments: vec![ctx.assignment(&a)?],
+        urls: Vec::new(),
+    })?;
+    let preimage = signer_preimage(
+        &unsigned.node_list_digest(),
+        &a.id(),
+        &key_id(a.host.0)?,
+        &a.log.head,
+    );
+    let genuine = forgeries::sign(&key(a.host.0)?, &preimage, SignatureContext::Host)?;
+    let chains = retained_by(&[&a])?;
+    let now = SystemTime::now();
+    assert_eq!(
+        verify_own_signatures(&with_one_sig(&unsigned, &a, &genuine)?, &chains, now),
+        Ok(())
+    );
+    let forged = forgery.sign(&key(a.host.0)?, &preimage, SignatureContext::Host)?;
+    assert!(matches!(
+        verify_own_signatures(&with_one_sig(&unsigned, &a, &forged)?, &chains, now),
+        Err(NodeListRejection::Signature(RecordSigError::Signature(_)))
+    ));
+    Ok(())
+}
+
+/// PQ-014 criterion 1: a node-list record signature over the SHA-256 of
+/// its preimage is refused.
+#[test]
+fn a_node_list_signature_over_the_digest_is_refused() -> TestResult {
+    refuses_record_sig_forgery(Forgery::OverDigest)
+}
+
+/// PQ-014 criterion 1: a node-list record signature under another context
+/// string is refused.
+#[test]
+fn a_node_list_signature_under_another_context_is_refused() -> TestResult {
+    refuses_record_sig_forgery(Forgery::OtherContext)
+}
+
+/// PQ-014 criterion 1: a node-list record signature whose P-384 part alone
+/// verifies is refused.
+#[test]
+fn a_node_list_signature_whose_p384_part_alone_verifies_is_refused() -> TestResult {
+    refuses_record_sig_forgery(Forgery::P384Only)
 }
 
 // --- the page walk --------------------------------------------------------
@@ -1502,7 +1612,7 @@ fn copied_records(ctx: &Ctx, a: &Op, url: &NodeUrl, count: u64) -> TestResult<Ve
                 operator_set: ctx.set,
                 rest_digest: ctx.rest,
                 sequence,
-                assignments: vec![assignment],
+                assignments: vec![assignment.clone()],
                 urls: vec![url.clone()],
             })?
             .encode_frame())

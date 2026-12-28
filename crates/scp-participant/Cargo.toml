@@ -33,6 +33,7 @@ scp-clock = { workspace = true, features = ["testing"] }
 scp-crypto = { path = "../scp-crypto", features = ["testing"] }
 scp-did = { path = "../scp-did", features = ["testing"] }
 scp-protocol = { path = "../scp-protocol", features = ["testing"] }
+zeroize = { workspace = true }
 
 [lints]
 workspace = true

@@ -3227,7 +3227,7 @@ fn a_departure_drops_the_role_and_access_keys_and_keeps_the_member_key() -> Test
 // ---------------------------------------------------------------------------
 
 /// The header of the fixture outlet terms under `outlet_id` and
-/// `registered_at`, signed with a zero signature: the state verifies no
+/// `registered_at`, carrying an empty signature field: the state verifies no
 /// signature (spec 07 §7.3.1.1, "With an outlet change").
 fn header(outlet_id: &str, registered_at: u64) -> BoxResult<OutletRegistrationHeader> {
     let mut terms = outlet_registration();
@@ -3235,7 +3235,9 @@ fn header(outlet_id: &str, registered_at: u64) -> BoxResult<OutletRegistrationHe
     terms.registered_at = registered_at;
     let context = OutletContext::Genesis(HeldGenesisOutletTerm::for_testing([0; 32], [0; 32]));
     Ok(UnsignedOutletRegistration::new(terms, &context, [0; 32])?
-        .with_signature([0; 64])
+        .with_signature(scp_crypto::signature_field::ScpSignature::decode(
+            &[0; scp_crypto::signature_field::SCP_SIGNATURE_BYTES],
+        )?)
         .header())
 }
 
@@ -3444,8 +3446,7 @@ const V111_HEADER: &str = concat!(
     "f8b30b9adde7bf2ec42038a09a6a8f4f8ee81afb5caabc21e2767ce86e317b64b31cd91ca00259c988b8c4209e076cea",
     "f246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdc0c4209e076ceaf246b6003d9c2680a2b4cf0bff",
     "d069805902b0b5edeebf49039fe4bdce6553f100c4209ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d504",
-    "18c4012d6db1c44063b2a1163e0253627a3a5a40c2b0c9fbcc4ed9c4eb1aafa84135034688892a8252f13c2d841beaa5",
-    "3508bcbc8d4e8ae0b99776d6767bc369ccd4002ce2231404",
+    "18c4012d6db1c420e9b9475f9b09ed2ab28fc998c4c19ca5465a9e9b0bfa69366628ff8554072afb",
 );
 
 /// Vector 111's `governance_state` (`25-test-vectors.md`), the printed lines
@@ -3457,13 +3458,13 @@ const V111_STATE: &str = concat!(
     r#"6c6a377a3267626d32697169666170706f75626b77357337327568726e6a746d616f74357335656f6971c420eb5636a040c9238c5cbe265793ee6ef75072f37e"#,
     r#"95db0188f8b30b9adde7bf2ec42038a09a6a8f4f8ee81afb5caabc21e2767ce86e317b64b31cd91ca00259c988b8c4209e076ceaf246b6003d9c2680a2b4cf0b"#,
     r#"ffd069805902b0b5edeebf49039fe4bdc0c4209e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdce6553f100c4209ab5bf02a10a"#,
-    r#"4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1c44063b2a1163e0253627a3a5a40c2b0c9fbcc4ed9c4eb1aafa84135034688892a8252f13c2d"#,
-    r#"841beaa53508bcbc8d4e8ae0b99776d6767bc369ccd4002ce2231404"],"pseudonym_rotation":null,"roles":[],"ttl_deadline":1700003600,"ucan_"#,
-    r#"revocations":[],"voters":["scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq"]}"#,
+    r#"4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1c420e9b9475f9b09ed2ab28fc998c4c19ca5465a9e9b0bfa69366628ff8554072afb"],"pseu"#,
+    r#"donym_rotation":null,"roles":[],"ttl_deadline":1700003600,"ucan_revocations":[],"voters":["scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s"#,
+    r#"72uhrnjtmaot5s5eoiq"]}"#,
 );
 
 /// Vector 111's `governance_state_hash`.
-const V111_STATE_HASH: &str = "5fc141b6d2d60148017f1c06f3fd5fa2296e24d0c67c75773bd32d49bc869a19";
+const V111_STATE_HASH: &str = "bd4626190cf27ed31effa5d64981acba35f96c7d80816a98467e11222671147a";
 
 /// The criterion-3 fixture's value, written from the member definitions of
 /// `05-contexts.md` §5.13.3 "Governance state" by python3.12, with Vector
@@ -3483,16 +3484,16 @@ const FIXTURE_STATE: &str = concat!(
     r#"f74357335656f6971c420eb5636a040c9238c5cbe265793ee6ef75072f37e95db0188f8b30b9adde7bf2ec42038a09a6a8"#,
     r#"f4f8ee81afb5caabc21e2767ce86e317b64b31cd91ca00259c988b8c4209e076ceaf246b6003d9c2680a2b4cf0bffd0698"#,
     r#"05902b0b5edeebf49039fe4bdc0c4209e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdce6"#,
-    r#"553f100c4209ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1c44063b2a1163e0253627a3"#,
-    r#"a5a40c2b0c9fbcc4ed9c4eb1aafa84135034688892a8252f13c2d841beaa53508bcbc8d4e8ae0b99776d6767bc369ccd40"#,
-    r#"02ce2231404"],"pseudonym_rotation":{"interval_secs":86400,"on_membership_change":true},"roles":[[""#,
-    r#"payer",["governance:vote","payments:read"]],["voter",["governance:vote","messages:read"]]],"ttl_de"#,
-    r#"adline":1000,"ucan_revocations":[],"voters":["scp:flrkfgy6ehrwj35ay57p36ldffarlcmh2mj7smr7rauyvpre"#,
-    r#"yqfa","scp:ykcz3x3dycntc6lkxzbe3nixvd7w5c37riaowlh26lczdnc5vmja"]}"#,
+    r#"553f100c4209ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1c420e9b9475f9b09ed2ab28"#,
+    r#"fc998c4c19ca5465a9e9b0bfa69366628ff8554072afb"],"pseudonym_rotation":{"interval_secs":86400,"on_me"#,
+    r#"mbership_change":true},"roles":[["payer",["governance:vote","payments:read"]],["voter",["governanc"#,
+    r#"e:vote","messages:read"]]],"ttl_deadline":1000,"ucan_revocations":[],"voters":["scp:flrkfgy6ehrwj3"#,
+    r#"5ay57p36ldffarlcmh2mj7smr7rauyvpreyqfa","scp:ykcz3x3dycntc6lkxzbe3nixvd7w5c37riaowlh26lczdnc5vmja""#,
+    r#"]}"#,
 );
 
 /// The SHA-256 of [`FIXTURE_STATE`], computed by python3.12 hashlib.
-const FIXTURE_STATE_HASH: &str = "5d8505101a54121fa90155da0c60ae22a46ebb4dcea344d4259dbd9420faf142";
+const FIXTURE_STATE_HASH: &str = "eeb3b3c62067a7583e905ada7ed1bcbd2b7663db9ccc6fdeadedae93e6be040f";
 
 /// Vector 111's ten ceiling entries.
 fn v111_ceiling() -> BoxResult<CapabilityCeiling> {

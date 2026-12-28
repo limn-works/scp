@@ -959,7 +959,7 @@ async fn handle_deliver_incoming(
         };
 
         // A KeyResponse opens through the identity wrapping key's custody
-        // `dh_agree`, bounded by `SIGN_TIMEOUT`; the signing budget lets a
+        // `decapsulate` (`09-security-model.md` §9.5), bounded by `SIGN_TIMEOUT`; the signing budget lets a
         // stalled custody fail first as `SCP-CRYPTO-4062`.
         match tokio::time::timeout(SIGNING_HANDLER_TIMEOUT, deliver_fut).await {
             Ok(Ok(opt)) => (Outcome::ok_mutated(()), Ok(opt)),

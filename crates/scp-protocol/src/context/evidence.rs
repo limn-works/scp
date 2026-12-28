@@ -25,7 +25,7 @@
 //! observation's `i` within `MAX_ITEM_BYTES`, `e1` before `e2` in ascending
 //! byte order of `entry_digest`, an assignment tail of at most 2 ×
 //! `MAX_OPERATORS` assignments in strictly ascending order of operator and
-//! then `host_key`, a `v` whose indices are none or exactly 1, 7 and 8,
+//! then `host_key_id`, a `v` whose indices are none or exactly 1, 7 and 8,
 //! ascending, and, under the first founding condition (`v` holds no field),
 //! a non-empty `si` and `se`.
 //!
@@ -46,7 +46,7 @@ use super::submission::check_item_len;
 use crate::bytes::{Reader, be32_len, put_var};
 
 /// The most assignments an equivocation's or a drop's tail carries: one per
-/// (operator, host key) pair of two records of at most `MAX_OPERATORS`
+/// (operator, `host_key_id`) pair of two records of at most `MAX_OPERATORS`
 /// signatures each.
 pub const MAX_PROOF_ASSIGNMENTS: usize = 2 * MAX_OPERATORS;
 
@@ -108,10 +108,10 @@ pub enum EvidenceError {
     #[error("the proof carries more than 2 x MAX_OPERATORS assignments")]
     TooManyAssignments,
     /// An assignment sorts below the one before it by operator and then
-    /// `host_key`.
-    #[error("proof assignments are not in ascending order of operator and host_key")]
+    /// `host_key_id`.
+    #[error("proof assignments are not in ascending order of operator and host_key_id")]
     AssignmentsOutOfOrder,
-    /// Two assignments name one (operator, `host_key`) pair.
+    /// Two assignments name one (operator, `host_key_id`) pair.
     #[error("two proof assignments name one operator and host key")]
     RepeatedAssignment,
     /// An assignment's 202 bytes do not decode as a host assignment.
@@ -134,9 +134,9 @@ pub enum EvidenceError {
 
 /// An equivocation's or a drop's assignment tail, `BE32(m) ‖ m × assignment`.
 ///
-/// It holds one assignment per (operator, host key) pair whose record
+/// It holds one assignment per (operator, `host_key_id`) pair whose record
 /// signature the proof counts, in strictly ascending order of operator and
-/// then `host_key` (`09-security-model.md` §9.9.3 step 1).
+/// then `host_key_id` (`09-security-model.md` §9.9.3 step 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofAssignments(Vec<HostAssignment>);
 
@@ -157,7 +157,7 @@ impl ProofAssignments {
         Ok(Self(assignments))
     }
 
-    /// The assignments, in ascending order of operator and `host_key`.
+    /// The assignments, in ascending order of operator and `host_key_id`.
     #[must_use]
     pub fn as_slice(&self) -> &[HostAssignment] {
         &self.0
@@ -192,12 +192,9 @@ impl ProofAssignments {
     }
 }
 
-/// An assignment's (operator, `host_key`) pair, the tail's sort key.
-const fn pair_of(assignment: &HostAssignment) -> ([u8; 32], [u8; 33]) {
-    (
-        *assignment.operator.as_bytes(),
-        *assignment.host_key.as_bytes(),
-    )
+/// An assignment's (operator, `host_key_id`) pair, the tail's sort key.
+const fn pair_of(assignment: &HostAssignment) -> ([u8; 32], [u8; 32]) {
+    (*assignment.operator.as_bytes(), assignment.host_key_id)
 }
 
 /// Strictly ascending pairs.
@@ -326,6 +323,7 @@ impl FoundingEvidence {
             condition,
         };
         evidence.v_len()?;
+        be32(evidence.c.len())?;
         for field in evidence.head_fields() {
             be32(field.len())?;
         }
@@ -376,17 +374,13 @@ impl FoundingEvidence {
     }
 
     /// `A` for the record carrier (`05-contexts.md` §5.16.7, "Records larger
-    /// than one blob"): `tag`, `g`, `c`, `si`, `se`, `bh`, in that order.
+    /// than one blob"): `tag`, `g`, `si`, `se`, `bh`, in that order. `c` is
+    /// not in `A`: no check on `A` reads it, and with it `A` at 8 operators
+    /// would pass `MAX_RECORD_HEAD_BYTES`; without it `A` is at most 78,182
+    /// bytes (`09-security-model.md` §9.18.11).
     #[must_use]
-    pub fn head_fields(&self) -> [&[u8]; 6] {
-        [
-            &[FOUNDING_TAG],
-            &self.g,
-            &self.c,
-            &self.si,
-            &self.se,
-            &self.bh,
-        ]
+    pub fn head_fields(&self) -> [&[u8]; 5] {
+        [&[FOUNDING_TAG], &self.g, &self.si, &self.se, &self.bh]
     }
 
     /// `len(v)`, `BE32(r) ‖ r × (BE32(i) ‖ BE32(len(f)) ‖ f)`, when it fits a
@@ -884,8 +878,8 @@ pub(crate) enum EvidenceHead<'a> {
     Drop([&'a [u8]; 3]),
     /// Tag 0x03: `tag`, `e`.
     Observation([&'a [u8]; 2]),
-    /// Tag 0x04: `tag`, `g`, `c`, `si`, `se`, `bh`.
-    Founding([&'a [u8]; 6]),
+    /// Tag 0x04: `tag`, `g`, `si`, `se`, `bh`.
+    Founding([&'a [u8]; 5]),
 }
 
 /// Reads evidence `R` as [`EvidenceHead`].
@@ -917,8 +911,8 @@ pub(crate) fn evidence_head_fields(evidence: &[u8]) -> Result<EvidenceHead<'_>, 
             Ok(EvidenceHead::Observation([tag_field, e]))
         }
         FOUNDING_TAG => {
-            let [g, c, si, se, bh] = read_founding(&mut reader)?.head;
-            Ok(EvidenceHead::Founding([tag_field, g, c, si, se, bh]))
+            let [g, _c, si, se, bh] = read_founding(&mut reader)?.head;
+            Ok(EvidenceHead::Founding([tag_field, g, si, se, bh]))
         }
         other => Err(EvidenceError::UnknownTag(other)),
     }

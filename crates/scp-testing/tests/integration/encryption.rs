@@ -30,10 +30,10 @@ use scp_core::envelope::{
     InnerEnvelope, InnerEnvelopeParams, MessageType, Provenance, create_inner_envelope,
     derive_pseudonym, pad_to_bucket, strip_padding,
 };
-use scp_crypto::p256::testing::uncompressed_point_for;
 use scp_did::SigningKeyId;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::traits::{KeyCustody, KeyType};
+use scp_testing::helpers::wrapping_key_for;
 use tls_codec::Serialize as TlsSerializeTrait;
 
 /// The empty governance leaf block every test Commit here carries.
@@ -43,12 +43,7 @@ const EMPTY_BLOCK: scp_core::crypto::mls::governance_leaf_block::GovernanceLeafB
 /// A one-member group whose creator leaf publishes a wrapping key derived from
 /// its DID.
 fn new_group(cred: &ScpCredential) -> scp_core::crypto::mls::group::ScpMlsGroup {
-    create_group(
-        cred,
-        &uncompressed_point_for(&cred.did),
-        &scp_clock::SystemClock,
-    )
-    .unwrap()
+    create_group(cred, &wrapping_key_for(&cred.did), &scp_clock::SystemClock).unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -95,7 +90,7 @@ async fn mls_add_member() {
     .unwrap();
     let (key_package_bundle, _signer, _provider) = generate_key_package(
         &member_cred,
-        &uncompressed_point_for(&member_cred.did),
+        &wrapping_key_for(&member_cred.did),
         &SystemClock,
     )
     .unwrap();
@@ -139,7 +134,7 @@ async fn mls_join_group() {
     .unwrap();
     let (key_package_bundle, signer, provider) = generate_key_package(
         &member_cred,
-        &uncompressed_point_for(&member_cred.did),
+        &wrapping_key_for(&member_cred.did),
         &SystemClock,
     )
     .unwrap();
@@ -182,7 +177,7 @@ async fn mls_remove_member() {
     .unwrap();
     let (key_package_bundle, _signer, _provider) = generate_key_package(
         &member_cred,
-        &uncompressed_point_for(&member_cred.did),
+        &wrapping_key_for(&member_cred.did),
         &SystemClock,
     )
     .unwrap();
@@ -264,12 +259,8 @@ async fn mls_forward_secrecy() {
         ScpCredential::new("did:dht:z6MkBobFS".to_owned(), None, SigningKeyId::Active).unwrap();
 
     let mut alice_group = new_group(&alice_cred);
-    let (bob_kpb, bob_signer, bob_provider) = generate_key_package(
-        &bob_cred,
-        &uncompressed_point_for(&bob_cred.did),
-        &SystemClock,
-    )
-    .unwrap();
+    let (bob_kpb, bob_signer, bob_provider) =
+        generate_key_package(&bob_cred, &wrapping_key_for(&bob_cred.did), &SystemClock).unwrap();
     let bob_kp_bytes = bob_kpb.key_package().tls_serialize_detached().unwrap();
     let bob_kp_in =
         scp_core::crypto::mls::wire::parse_key_package_in(bob_kp_bytes.as_slice()).unwrap();
@@ -292,12 +283,9 @@ async fn mls_forward_secrecy() {
         let temp_cred =
             ScpCredential::new(format!("did:dht:z6MkTempFS{i}"), None, SigningKeyId::Active)
                 .unwrap();
-        let (temp_kpb, _signer, _provider) = generate_key_package(
-            &temp_cred,
-            &uncompressed_point_for(&temp_cred.did),
-            &SystemClock,
-        )
-        .unwrap();
+        let (temp_kpb, _signer, _provider) =
+            generate_key_package(&temp_cred, &wrapping_key_for(&temp_cred.did), &SystemClock)
+                .unwrap();
         let kp_bytes = temp_kpb.key_package().tls_serialize_detached().unwrap();
         let kp_in = scp_core::crypto::mls::wire::parse_key_package_in(kp_bytes.as_slice()).unwrap();
         let result = add_member(&mut alice_group, kp_in, &EMPTY_BLOCK, &SystemClock).unwrap();
@@ -661,7 +649,7 @@ async fn double_encryption_roundtrip() {
     .unwrap();
     let (joiner_kp_bundle, joiner_signer, joiner_provider) = generate_key_package(
         &joiner_cred,
-        &uncompressed_point_for(&joiner_cred.did),
+        &wrapping_key_for(&joiner_cred.did),
         &SystemClock,
     )
     .unwrap();
@@ -787,7 +775,7 @@ async fn mls_application_message_roundtrip() {
     // Add joiner to group.
     let (joiner_kpb, joiner_signer, joiner_provider) = generate_key_package(
         &joiner_cred,
-        &uncompressed_point_for(&joiner_cred.did),
+        &wrapping_key_for(&joiner_cred.did),
         &SystemClock,
     )
     .unwrap();

@@ -203,13 +203,13 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     /// Spec 25 Vector 57's identifier, which is Vector 41's.
-    const VECTOR_57_HEX: &str = "ebc1e8772eea5bd4c8c6e7a6f4e741f1e944a585fd40f9bae2e14749355c7e1f";
+    const VECTOR_57_HEX: &str = "7dc579c60669c259b2304efc8e5ece03c72f7fa33d80fc2058d97ab36c58e74c";
     /// Spec 25 Vector 57's accepted text form.
-    const VECTOR_57: &str = "scp:5pa6q5zo5jn5jsgg46tpjz2b6huujjmf7vaptoxc4fdusnk4pypq";
+    const VECTOR_57: &str = "scp:pxcxtrqgnhbftmrqj36i4xwoapds675dhwapyicy3f5lg3cy45ga";
     /// Spec 25 Vector 57's rejected uppercase form.
-    const VECTOR_57_UPPER: &str = "scp:5PA6Q5ZO5JN5JSGG46TPJZ2B6HUUJJMF7VAPTOXC4FDUSNK4PYPQ";
+    const VECTOR_57_UPPER: &str = "scp:PXCXTRQGNHBFTMRQJ36I4XWOAPDS675DHWAPYICY3F5LG3CY45GA";
     /// Spec 25 Vector 57's rejected padded form.
-    const VECTOR_57_PADDED: &str = "scp:5pa6q5zo5jn5jsgg46tpjz2b6huujjmf7vaptoxc4fdusnk4pypq====";
+    const VECTOR_57_PADDED: &str = "scp:pxcxtrqgnhbftmrqj36i4xwoapds675dhwapyicy3f5lg3cy45ga====";
     /// The §25.1 fixture identifiers `proposer`, `new member` and `definer`.
     const PROPOSER: &str = "scp:flrkfgy6ehrwj35ay57p36ldffarlcmh2mj7smr7rauyvpreyqfa";
     const NEW_MEMBER: &str = "scp:ykcz3x3dycntc6lkxzbe3nixvd7w5c37riaowlh26lczdnc5vmja";

@@ -15,7 +15,7 @@
 //! ```
 //!
 //! A running context grants the key to each joiner as `join_key_seal =
-//! enc (65) ‖ ct (48)`, the single-shot RFC 9180 HPKE Base output to the
+//! enc (1,665) ‖ ct (48)`, 1,713 bytes, the single-shot RFC 9180 HPKE Base output to the
 //! `0xFF01` key of the leaf the Add at `p_add` places for that joiner, under
 //! `09-security-model.md` §9.5's suite, with
 //! `info = "SCP-CONTEXT-JOIN-KEY-GRANT-V1:" ‖ genesis_hash ‖ BE64(p_add) ‖ joiner`
@@ -39,8 +39,12 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+use scp_crypto::mlkem1024p384::{
+    KemSharedSecret, MlKem1024P384Enc, MlKem1024P384PrivateKey, MlKem1024P384PublicKey,
+};
+
 use crate::crypto::hpke::HpkeError;
-use crate::crypto::hpke::p256::{self as hpke_p256, P256Point, ValidatedEnc, custody};
+use crate::crypto::hpke::mlkem1024p384::{self as hpke_kem, custody};
 
 /// Length of a join-time key.
 pub const JOIN_KEY_LEN: usize = 32;
@@ -66,9 +70,10 @@ const GRANT_INFO_SEPARATOR: &[u8] = b"SCP-CONTEXT-JOIN-KEY-GRANT-V1:";
 /// `BE64(p_add)` (8), `joiner` (32).
 const GRANT_INFO_LEN: usize = 102;
 
-/// Length of `join_key_seal`: `enc` (65) and `ct` (32-byte key and 16-byte
-/// tag).
-pub const JOIN_KEY_GRANT_LEN: usize = hpke_p256::ENC_LEN + JOIN_KEY_LEN + 16;
+/// Length of `join_key_seal`, 1,713 bytes: `enc` (1,665) and `ct` (the
+/// 32-byte key and the 16-byte tag), `05-contexts.md` §5.16.7 "Join-time
+/// key".
+pub const JOIN_KEY_GRANT_LEN: usize = hpke_kem::ENC_LEN + JOIN_KEY_LEN + hpke_kem::TAG_LEN;
 
 /// Domain separator of `head_route`.
 const HEAD_ROUTE_SEPARATOR: &[u8] = b"SCP-CONTEXT-HEADS-V1:";
@@ -262,12 +267,12 @@ pub enum JoinKeyError {
     /// HPKE refused to seal the grant.
     #[error("HPKE refused to seal the join-key grant")]
     GrantSeal,
-    /// A `join_key_seal` of a length other than 113 bytes.
-    #[error("join-key grant is {0} bytes, not 113")]
+    /// A `join_key_seal` of a length other than 1,713 bytes.
+    #[error("join-key grant is {0} bytes, not 1,713")]
     GrantLength(usize),
-    /// The grant's `enc` is not a P-256 point, or the recipient secret is
-    /// not a P-256 scalar.
-    #[error("join-key grant enc or recipient key is not valid P-256")]
+    /// The grant's `enc` fails §9.5 validation: its last 97 bytes are no
+    /// valid P-384 point.
+    #[error("join-key grant enc is not a valid MLKEM1024-P384 enc")]
     GrantKey,
     /// The grant did not open: another recipient, `genesis_hash`, `p_add`
     /// or `joiner`, or altered bytes.
@@ -324,7 +329,9 @@ impl JoinKeyGrantInfo {
     }
 }
 
-/// Seals `key` to a joiner: `join_key_seal = enc (65) ‖ ct (48)`, HPKE Base
+/// Seals `key` to a joiner as `join_key_seal = enc (1,665) ‖ ct (48)`.
+///
+/// The seal is HPKE Base under MLKEM1024-P384 (`09-security-model.md` §9.5)
 /// to `recipient`, the `0xFF01` key of the leaf the Add at `p_add` places for
 /// `joiner`, with an empty `aad`.
 ///
@@ -332,26 +339,31 @@ impl JoinKeyGrantInfo {
 ///
 /// [`JoinKeyError::GrantSeal`] when HPKE refuses to seal.
 pub fn seal_join_key_grant(
-    recipient: &P256Point,
+    recipient: &MlKem1024P384PublicKey,
     info: &JoinKeyGrantInfo,
     key: &JoinKey,
 ) -> Result<[u8; JOIN_KEY_GRANT_LEN], JoinKeyError> {
-    seal_grant_with(recipient, info, key, hpke_p256::seal)
+    seal_grant_with(recipient, info, key, hpke_kem::seal)
 }
 
-/// The grant under a given HPKE seal: [`hpke_p256::seal`] in production, a
-/// fixed-ephemeral seal in the vector test.
+/// The grant under a given HPKE seal: [`hpke_kem::seal`] in production, a
+/// fixed-randomness seal in the vector test.
 fn seal_grant_with(
-    recipient: &P256Point,
+    recipient: &MlKem1024P384PublicKey,
     info: &JoinKeyGrantInfo,
     key: &JoinKey,
-    hpke_seal: impl FnOnce(&P256Point, &[u8], &[u8], &[u8]) -> Result<(P256Point, Vec<u8>), HpkeError>,
+    hpke_seal: impl FnOnce(
+        &MlKem1024P384PublicKey,
+        &[u8],
+        &[u8],
+        &[u8],
+    ) -> Result<(MlKem1024P384Enc, Vec<u8>), HpkeError>,
 ) -> Result<[u8; JOIN_KEY_GRANT_LEN], JoinKeyError> {
     let info = info.hpke_info();
     let (enc, ct) =
         hpke_seal(recipient, &info, b"", key.0.as_ref()).map_err(|_| JoinKeyError::GrantSeal)?;
     let mut grant = [0u8; JOIN_KEY_GRANT_LEN];
-    let (enc_out, ct_out) = grant.split_at_mut(hpke_p256::ENC_LEN);
+    let (enc_out, ct_out) = grant.split_at_mut(hpke_kem::ENC_LEN);
     enc_out.copy_from_slice(enc.as_bytes());
     if ct.len() != ct_out.len() {
         return Err(JoinKeyError::GrantSeal);
@@ -363,41 +375,38 @@ fn seal_grant_with(
 /// The private half of the joiner's `0xFF01` key that opens a grant.
 #[derive(Clone, Copy)]
 pub enum GrantRecipient<'a> {
-    /// A software-held P-256 scalar.
-    Software(&'a [u8; 32]),
-    /// A key inside a `KeyCustody` boundary: `dh` is `KeyCustody::dh_agree`
-    /// over the bytes [`join_key_grant_enc`] returns, and `public_key` the
-    /// 65-byte uncompressed public half of that same key.
-    Custody {
-        /// The 32-byte x-coordinate of the custody key times `enc`.
-        dh: &'a [u8; 32],
-        /// The custody key's uncompressed public key.
-        public_key: &'a [u8; 65],
-    },
+    /// A software-held MLKEM1024-P384 private key.
+    Software(&'a MlKem1024P384PrivateKey),
+    /// A key inside a `KeyCustody` boundary: the shared secret
+    /// `KeyCustody::decapsulate` returned for the `enc` that
+    /// [`join_key_grant_enc`] checked (ADR-073 decision 7).
+    Custody(&'a KemSharedSecret),
 }
 
 impl fmt::Debug for GrantRecipient<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Software(_) => f.write_str("GrantRecipient::Software(<redacted>)"),
-            Self::Custody { .. } => f.write_str("GrantRecipient::Custody(<redacted>)"),
+            Self::Custody(_) => f.write_str("GrantRecipient::Custody(<redacted>)"),
         }
     }
 }
 
-/// Checks a grant's length and validates its `enc` as a P-256 point
-/// (`09-security-model.md` §9.5), as a custody holder does before it runs
-/// `dh_agree` on `enc`.
+/// Checks a grant's length (1,713 bytes) and validates its `enc`.
+///
+/// The `enc` is 1,665 bytes whose last 97 are a P-384 point
+/// (`09-security-model.md` §9.5); a custody holder checks it so before it
+/// calls `decapsulate` on it.
 ///
 /// # Errors
 ///
 /// [`JoinKeyError::GrantLength`] for a grant of another length, and
-/// [`JoinKeyError::GrantKey`] when `enc` is not a P-256 point.
-pub fn join_key_grant_enc(grant: &[u8]) -> Result<ValidatedEnc, JoinKeyError> {
+/// [`JoinKeyError::GrantKey`] when `enc` fails validation.
+pub fn join_key_grant_enc(grant: &[u8]) -> Result<MlKem1024P384Enc, JoinKeyError> {
     if grant.len() != JOIN_KEY_GRANT_LEN {
         return Err(JoinKeyError::GrantLength(grant.len()));
     }
-    hpke_p256::validate_enc(&grant[..hpke_p256::ENC_LEN]).map_err(|_| JoinKeyError::GrantKey)
+    MlKem1024P384Enc::from_bytes(&grant[..hpke_kem::ENC_LEN]).map_err(|_| JoinKeyError::GrantKey)
 }
 
 /// Opens a joiner's `join_key_seal` and runs §5.16.6 check 8: the opened
@@ -407,7 +416,7 @@ pub fn join_key_grant_enc(grant: &[u8]) -> Result<ValidatedEnc, JoinKeyError> {
 /// # Errors
 ///
 /// [`JoinKeyError::GrantLength`] for a seal of another length,
-/// [`JoinKeyError::GrantKey`] for an invalid `enc` or scalar,
+/// [`JoinKeyError::GrantKey`] for an invalid `enc`,
 /// [`JoinKeyError::GrantOpen`] for a seal that does not open under this
 /// recipient and `info`, and
 /// [`JoinKeyError::KeyHashMismatch`] for a key that fails check 8.
@@ -418,19 +427,18 @@ pub fn open_join_key_grant(
     join_key_hash: &[u8; 32],
 ) -> Result<JoinKey, JoinKeyError> {
     let enc = join_key_grant_enc(grant)?;
-    let ct = &grant[hpke_p256::ENC_LEN..];
+    let ct = &grant[hpke_kem::ENC_LEN..];
     let info = info.hpke_info();
-    let opened = match recipient {
-        GrantRecipient::Software(secret) => hpke_p256::open(secret, enc.as_bytes(), &info, b"", ct)
-            .map_err(|e| match e {
-                HpkeError::InvalidKey(_) => JoinKeyError::GrantKey,
-                _ => JoinKeyError::GrantOpen,
-            })?,
-        GrantRecipient::Custody { dh, public_key } => {
-            custody::open_with_external_dh(dh, public_key, &enc, &info, b"", ct)
-                .map_err(|_| JoinKeyError::GrantOpen)?
+    let decapsulated;
+    let shared = match recipient {
+        GrantRecipient::Software(key) => {
+            decapsulated = scp_crypto::mlkem1024p384::decapsulate(key, &enc);
+            &decapsulated
         }
+        GrantRecipient::Custody(shared) => shared,
     };
+    let opened = custody::open_with_shared_secret(shared, &info, b"", ct)
+        .map_err(|_| JoinKeyError::GrantOpen)?;
     let mut bytes = Zeroizing::new([0u8; JOIN_KEY_LEN]);
     if opened.len() != JOIN_KEY_LEN {
         return Err(JoinKeyError::GrantOpen);
@@ -561,9 +569,7 @@ fn seal_cipher(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::test_fixtures::{
-        REFERENCE_SCALAR, SECONDARY_SCALAR, fixture, fixture_key, vector_101_genesis_hash,
-    };
+    use crate::context::test_fixtures::{fixture, fixture_key, vector_101_genesis_hash};
     use crate::test_kel::TestResult;
 
     /// The eight head-route labels in the order spec 25 Vector 119 seals
@@ -702,19 +708,17 @@ mod tests {
     }
 
     struct Joiner {
-        secret: [u8; 32],
-        point: P256Point,
+        secret: MlKem1024P384PrivateKey,
+        point: MlKem1024P384PublicKey,
     }
 
+    /// The joiner's `0xFF01` key: the MLKEM1024-P384 key whose 32-byte seed
+    /// is the fixture "joiner wrap key" (Vector 119).
     fn joiner_key() -> TestResult<Joiner> {
-        let secret: [u8; 32] = hex::decode(REFERENCE_SCALAR)?
-            .try_into()
-            .map_err(|_| "scalar is not 32 bytes")?;
-        let sk = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&secret)?;
-        Ok(Joiner {
-            secret,
-            point: P256Point::from(&sk.public_key()),
-        })
+        let secret =
+            MlKem1024P384PrivateKey::from_seed(&Zeroizing::new(fixture("joiner wrap key")))?;
+        let point = secret.public_key();
+        Ok(Joiner { secret, point })
     }
 
     const P_ADD: u64 = 3;
@@ -727,14 +731,15 @@ mod tests {
         }
     }
 
+    /// PQ-007 criterion 5: a `join_key_seal` is 1,713 bytes (§5.16.7).
     #[test]
-    fn grant_is_113_bytes() -> TestResult {
+    fn grant_is_1713_bytes() -> TestResult {
         let joiner = joiner_key()?;
         let key = fixture_key();
         let info = grant_inputs();
         let grant = seal_join_key_grant(&joiner.point, &info, &key)?;
-        assert_eq!(grant.len(), 113);
-        assert_eq!(grant[0], 0x04);
+        assert_eq!(grant.len(), 1713);
+        assert_eq!(JOIN_KEY_GRANT_LEN, 1713);
         let opened = open_join_key_grant(
             &grant,
             GrantRecipient::Software(&joiner.secret),
@@ -745,24 +750,18 @@ mod tests {
         Ok(())
     }
 
+    /// PQ-007 criterion 4: the grant seals to a generated MLKEM1024-P384 key
+    /// and opens through the shared secret a custody's `decapsulate` returns.
     #[test]
-    fn grant_opens_through_a_custody_dh() -> TestResult {
-        let joiner = joiner_key()?;
+    fn join_key_hpke_round_trips_mlkem1024p384() -> TestResult {
+        let joiner = MlKem1024P384PrivateKey::generate()?;
         let key = fixture_key();
         let info = grant_inputs();
-        let grant = seal_join_key_grant(&joiner.point, &info, &key)?;
+        let grant = seal_join_key_grant(&joiner.public_key(), &info, &key)?;
         let enc = join_key_grant_enc(&grant)?;
-        let sk = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&joiner.secret)?;
-        let dh = scp_crypto::p256::ecdh_p256(&sk, enc.point());
-        let opened = open_join_key_grant(
-            &grant,
-            GrantRecipient::Custody {
-                dh: &dh,
-                public_key: joiner.point.as_bytes(),
-            },
-            &info,
-            &key.hash(),
-        )?;
+        let shared = scp_crypto::mlkem1024p384::decapsulate(&joiner, &enc);
+        let opened =
+            open_join_key_grant(&grant, GrantRecipient::Custody(&shared), &info, &key.hash())?;
         assert_eq!(*opened.0, *key.0);
         Ok(())
     }
@@ -775,7 +774,11 @@ mod tests {
         let grant = seal_join_key_grant(&joiner.point, &info, &key)?;
         let mut longer = grant.to_vec();
         longer.push(0);
-        for (bytes, len) in [(&grant[..112], 112), (&longer[..], 114)] {
+        for (bytes, len) in [
+            (&grant[..1712], 1712),
+            (&longer[..], 1714),
+            (&grant[..113], 113),
+        ] {
             assert_eq!(
                 open_join_key_grant(
                     bytes,
@@ -841,13 +844,15 @@ mod tests {
         Ok(())
     }
 
+    /// An `enc` whose P-384 part is off the curve fails §9.5 validation
+    /// before any decapsulation.
     #[test]
-    fn grant_rejects_an_enc_that_is_not_a_p256_point() -> TestResult {
+    fn grant_rejects_an_enc_whose_p384_part_is_invalid() -> TestResult {
         let joiner = joiner_key()?;
         let key = fixture_key();
         let info = grant_inputs();
         let mut grant = seal_join_key_grant(&joiner.point, &info, &key)?;
-        grant[1..65].fill(0);
+        grant[hpke_kem::ENC_LEN - 1] ^= 0x01;
         assert_eq!(
             join_key_grant_enc(&grant).map(|_| ()),
             Err(JoinKeyError::GrantKey)
@@ -896,7 +901,7 @@ mod tests {
         );
         assert_eq!(
             hex::encode(key.head_route(&vector_101_genesis_hash()?)),
-            "72cd03e540fe4970cb757bf617903397f6dd30e2cb2fe7f9ec7b218df9729809"
+            "14d6452005143f1513cfe2dde3da7cc1676b577167360fa266e3231b28779033"
         );
         Ok(())
     }
@@ -913,49 +918,49 @@ mod tests {
                 SealLabel::Head,
                 "head",
                 "06138b730d4f3fc38337ce3dd3a74a484c621ca6499067fd0c60252254a1886b",
-                "6c2b0c25be1497968669f010247d891bd07e84fe1260e35646a6f70be463b64d701fdc13970d277d7fba64d12ee19d387e3f7c3f2e37622ab550fc1cbc09c049650e2e9cc49318f3cebd5eab39",
+                "6c2b0c25be1497968669f010247d891bd07e84fe1260e35646a6f70be463b64d701fdc13970d277d7fba64d12ee19d387e3f7c3f2e37622ab550fc1cbc9cd1f91112d848d8076e700e255888f6",
             ),
             (
                 SealLabel::Divergence,
                 "divergence",
                 "469fcf431e32b3d275292c343733a32b54eb03e7836e56f1f80b5b0b541be57c",
-                "6ff8e3caaeda0a33c42385077d73951770d5cc7d4bdf323c269a7193d7eabcda53fe1d8dddac25367b5beffb0a81ee67ab6dd7f0bb4662d54806a930139835e2251761d15ebae9393dc7198c1c",
+                "6ff8e3caaeda0a33c42385077d73951770d5cc7d4bdf323c269a7193d7eabcda53fe1d8dddac25367b5beffb0a81ee67ab6dd7f0bb4662d54806a93013506875fa4827597a53fa2c38f83914bc",
             ),
             (
                 SealLabel::Resubmit,
                 "resubmit",
                 "8f5a267f6317a396f0c025e3147292f053291f3b65eee1fc3e37f5790b871290",
-                "f7a5a2dcaae768941a8d089f2fab05825d1d3d5096656085956dc67cecc547f170c05cd98a2de92d2cc22c5773c15998d930a1bf163da53a2ebc8bb478a34ab03b250372334a065a8b2a069a7a",
+                "f7a5a2dcaae768941a8d089f2fab05825d1d3d5096656085956dc67cecc547f170c05cd98a2de92d2cc22c5773c15998d930a1bf163da53a2ebc8bb4785dadce5cfb337a5a165fbfc7eacd4f31",
             ),
             (
                 SealLabel::Evidence,
                 "evidence",
                 "5c841a42617a68ee75282dcf6b8382aac04a0d56d9bd8c68530e43c561c1b88c",
-                "57ddfa9b1870c8a14b60d0a7e6f07e0d3163edc5bb04da68a62b07c17c43b6d2fc264f01c0fe2a162693fca9d504476b27964b21ea0c3387fa52f7f141ff40b20e60eb16aa9e3ee5e8b5e6e05e",
+                "57ddfa9b1870c8a14b60d0a7e6f07e0d3163edc5bb04da68a62b07c17c43b6d2fc264f01c0fe2a162693fca9d504476b27964b21ea0c3387fa52f7f141b9a26b63d9c075ffc652decf7b0280af",
             ),
             (
                 SealLabel::Founding,
                 "founding",
                 "e059a7ef194b24c94c296be49095bc726694d80edc81d1a77edbd50d9e2f7161",
-                "ee06afe91446aa39001da645028b480582f13aef07570a493a15eb12ca3edaf0b28326d8c83392a43a7d1ba6d8b0c8bc19c60bcf1b3b3b8eae6a6b9025e3f481b4e19c5d48ed615f6b6781a478",
+                "ee06afe91446aa39001da645028b480582f13aef07570a493a15eb12ca3edaf0b28326d8c83392a43a7d1ba6d8b0c8bc19c60bcf1b3b3b8eae6a6b90250a6ce40307786f7dbab2703b524542bd",
             ),
             (
                 SealLabel::Close,
                 "close",
                 "88c1f4c1a06c5b6367a31d76e9a3b9fdebc71e1da7677a9582903013979d8ff6",
-                "456cb8d548295b12a6573af22381f7d504f7bf0c44be01dcbf98dab11b0ab3fc1734b1e5f9ceaa278e5e26e500b06de36afa73bf0f244ebe1da33f6868a9b1a9fa7dcd20de5a605caba69d33b0",
+                "456cb8d548295b12a6573af22381f7d504f7bf0c44be01dcbf98dab11b0ab3fc1734b1e5f9ceaa278e5e26e500b06de36afa73bf0f244ebe1da33f6868cb727b440dfc6af574f7d9096e0bd2ab",
             ),
             (
                 SealLabel::Reattest,
                 "reattest",
                 "d7df77070d9afd296f9d01a598b10d50ccdcd7879b42b8960e885c9dea4c8420",
-                "e8556d575c1eb2eb447b265601359c36aa4840988a081a81e49ef659ef1c4967d179095afd3fa89b0b0b7de6fd7ed88500c1547e415947e32957650bb7897404193912eb24769b81fb28b0c29c",
+                "e8556d575c1eb2eb447b265601359c36aa4840988a081a81e49ef659ef1c4967d179095afd3fa89b0b0b7de6fd7ed88500c1547e415947e32957650bb74c96d5b822ecbd1100be1d5a141f6fd1",
             ),
             (
                 SealLabel::Misconduct,
                 "misconduct",
                 "7cac410acd27d0e366905a7cf96774e9a046999e6575fe2923aba156944437cb",
-                "9ad7e09756a81ac23293857c8f48cb1c4a500896fd02b424cfbce75ea1e564bde18f281b45f885b9cf6519beaf62f592762309f8e588e636dcac3ec968f99742c883e356656b0b9d6476a899ad",
+                "9ad7e09756a81ac23293857c8f48cb1c4a500896fd02b424cfbce75ea1e564bde18f281b45f885b9cf6519beaf62f592762309f8e588e636dcac3ec968767d2a8ba52141ca407bf01151973083",
             ),
         ];
         assert_eq!(expected.map(|(label, ..)| label), LABELS);
@@ -973,15 +978,13 @@ mod tests {
         Ok(())
     }
 
-    /// Spec 25 Vector 119's grant, whose bytes the generator computes from
-    /// RFC 9180's key schedule after reproducing RFC 9180 Appendix A.3.1.
+    /// Spec 25 Vector 119's grant: the recipient key, `info` and fixed
+    /// 80-byte encapsulation randomness the vector prints, and a grant under
+    /// them whose `enc`, `ct` and bytes are the printed ones and which opens
+    /// to the key.
     #[test]
     fn grant_matches_vector_119() -> TestResult {
         let joiner = joiner_key()?;
-        let ephemeral_bytes: [u8; 32] = hex::decode(SECONDARY_SCALAR)?
-            .try_into()
-            .map_err(|_| "scalar is not 32 bytes")?;
-        let ephemeral = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&ephemeral_bytes)?;
         let genesis_hash = vector_101_genesis_hash()?;
         let joiner_id: [u8; 32] =
             hex::decode("142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40")?
@@ -994,16 +997,55 @@ mod tests {
         };
         assert_eq!(
             hex::encode(info.hpke_info()),
-            "5343502d434f4e544558542d4a4f494e2d4b45592d4752414e542d56313ae84534c48028487af2f57f52b971aef3cb6e4c45cd2ac366679da24403105e120000000000000003142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40"
+            "5343502d434f4e544558542d4a4f494e2d4b45592d4752414e542d56313ab846d8f0ac7611fa67bd69717e95e5e944e9096d11f18a693001ea6f1d198ce90000000000000003142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40"
         );
-        let key = fixture_key();
-        let grant = seal_grant_with(&joiner.point, &info, &key, |pk, info, aad, pt| {
-            hpke_p256::seal_with_fixed_ephemeral(&ephemeral, pk, info, aad, pt)
-        })?;
         assert_eq!(
-            hex::encode(grant),
-            "0423702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412b20aead0992a08064d996d9268dc511c7430f3a4e614871d4a888b52a8dbecb56d6da6\
-             3d1b3d31f561afebf06839ea1c1b2d31d0ddb6ee7fa5eabaa4ea0bf66f92533ec7828e8124f0008334965745fc26b5a6"
+            hex::encode(Sha256::digest(joiner.point.as_bytes())),
+            "e4d2f045c6d0b1fce649c9d9b9a3b93798e2cc34b594d200f57221b721511fa9"
+        );
+        assert_eq!(
+            hex::encode(
+                crate::crypto::hpke::mlkem1024p384::wrapping_key_id(&joiner.point).as_bytes()
+            ),
+            "e8d8296e64e2633b1b9a7637d068c9724d5de3fd10c5f959598ca8cca850a72a"
+        );
+        // ML-KEM-1024's `m` ‖ the P-384 scalar input, each a hash of the
+        // seal's label (spec 25 Vector 119).
+        let randomness = || -> TestResult<Zeroizing<[u8; 80]>> {
+            let mut bytes = Zeroizing::new([0u8; 80]);
+            let (m, e) = bytes.split_at_mut(32);
+            m.copy_from_slice(&Sha256::digest(b"SCP test vector kem m vector_119.grant"));
+            e.copy_from_slice(&sha2::Sha384::digest(
+                b"SCP test vector kem e vector_119.grant",
+            ));
+            Ok(bytes)
+        };
+        assert_eq!(
+            hex::encode(*randomness()?),
+            "4b09a3e815cdb9daab1bcc6151c993d093b7d594e1785a65c7feeddcfd2a710f33cc5b755652c13798cc8d1a328869bd2690894b5c970912dc2b1abf01251434b919c6e6205a2d8fe4136e7ce748b145"
+        );
+        let fixed = randomness()?;
+        let key = fixture_key();
+        let seal = || {
+            seal_grant_with(&joiner.point, &info, &key, |pk, info, aad, pt| {
+                hpke_kem::seal_with_randomness(pk, &fixed, info, aad, pt)
+            })
+        };
+        let grant = seal()?;
+        assert_eq!(grant, seal()?);
+        assert_eq!(grant.len(), 1713);
+        let (enc, ct) = grant.split_at(1665);
+        assert_eq!(
+            hex::encode(Sha256::digest(enc)),
+            "3417076194dd8f6e22c42fc23d51821d2b66b6a0475d56c3a4dab2a0853a416d"
+        );
+        assert_eq!(
+            hex::encode(ct),
+            "c07a404923f323a3c29f4ad60a41f84f9d81746fd64389c618021a8d04aac12ee8f52934a06856dc722d28c9590e362a"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(grant)),
+            "3ae1057dba18dd40acab4ea6a971d1faa24c9e05573886ff1669ee74242e38e6"
         );
         let opened = open_join_key_grant(
             &grant,
@@ -1026,23 +1068,19 @@ mod tests {
         Ok(())
     }
 
-    /// A recipient secret that is not a P-256 scalar is refused as a key, not
-    /// as a grant that fails to open.
+    /// Another recipient's key decapsulates another secret, so the grant
+    /// does not open (ML-KEM rejects implicitly, FIPS 203 §7.3).
     #[test]
-    fn grant_refuses_a_recipient_secret_that_is_not_a_scalar() -> TestResult {
+    fn grant_refuses_another_recipient() -> TestResult {
         let joiner = joiner_key()?;
         let key = fixture_key();
         let info = grant_inputs();
         let grant = seal_join_key_grant(&joiner.point, &info, &key)?;
+        let other = MlKem1024P384PrivateKey::generate()?;
         assert_eq!(
-            open_join_key_grant(
-                &grant,
-                GrantRecipient::Software(&[0u8; 32]),
-                &info,
-                &key.hash()
-            )
-            .map(|_| ()),
-            Err(JoinKeyError::GrantKey)
+            open_join_key_grant(&grant, GrantRecipient::Software(&other), &info, &key.hash())
+                .map(|_| ()),
+            Err(JoinKeyError::GrantOpen)
         );
         Ok(())
     }
@@ -1063,7 +1101,10 @@ mod tests {
         for ct_len in [47, 49] {
             assert_eq!(
                 seal_grant_with(&joiner.point, &info, &key, |pk, _, _, _| {
-                    Ok((*pk, vec![0u8; ct_len]))
+                    Ok((
+                        scp_crypto::mlkem1024p384::encapsulate(pk)?.0,
+                        vec![0u8; ct_len],
+                    ))
                 }),
                 Err(JoinKeyError::GrantSeal),
                 "{ct_len}-byte ct"

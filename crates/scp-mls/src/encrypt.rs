@@ -586,7 +586,7 @@ pub enum InboundChange {
         /// HPKE-seal a sender key to would silently break §9.16 distribution. This
         /// vector is therefore always exactly as long as `added_dids`; it is empty
         /// only for a no-add Commit.
-        added_wrapping_keys: Vec<scp_protocol::crypto::hpke::p256::P256Point>,
+        added_wrapping_keys: Vec<scp_crypto::mlkem1024p384::MlKem1024P384PublicKey>,
         /// The tree's leaves after this Commit; see [`DecryptedContent::Commit`].
         members: crate::admission::MemberLeaves,
         /// The authenticated convergent committer timestamp (Unix seconds),
@@ -991,7 +991,7 @@ mod tests {
         let alice_cred = test_credential("alice");
         let mut alice_group = create_group(
             &alice_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&alice_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -999,7 +999,7 @@ mod tests {
         let bob_cred = test_credential("bob");
         let (bob_kp_bundle, bob_signer, bob_provider) = generate_key_package(
             &bob_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&bob_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -1058,7 +1058,7 @@ mod tests {
         let charlie_cred = test_credential("charlie");
         let mut charlie_group = create_group(
             &charlie_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&charlie_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&charlie_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -1396,7 +1396,7 @@ mod tests {
         let alice_cred = test_credential("alice");
         let mut alice_group = create_group(
             &alice_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&alice_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -1404,7 +1404,7 @@ mod tests {
         let bob_cred = test_credential("bob");
         let (bob_kp_bundle, bob_signer, bob_provider) = generate_key_package(
             &bob_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&bob_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -1489,7 +1489,7 @@ mod tests {
         let alice_cred = test_credential("alice");
         let mut alice_group = create_group(
             &alice_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&alice_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -1497,7 +1497,7 @@ mod tests {
         let bob_cred = test_credential("bob");
         let (bob_kp_bundle, bob_signer, bob_provider) = generate_key_package(
             &bob_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&bob_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -1510,7 +1510,7 @@ mod tests {
         // ADR-057 sender-key distribution: Carol's KeyPackage must publish an
         // scp_wrapping_key leaf extension, or the fail-closed add-extraction in
         // decrypt_with_membership_changes rejects the add pre-merge (INVARIANT 3).
-        let carol_wk = scp_crypto::p256::testing::valid_uncompressed_point(0xCC);
+        let carol_wk = crate::test_wrapping::wrapping_key(0xCC);
         let (carol_kp_bundle, _carol_signer, _carol_provider) =
             generate_key_package(&carol_cred, &carol_wk, &SystemClock).unwrap();
         let carol_kp: KeyPackageIn = carol_kp_bundle.key_package().clone().into();
@@ -1544,7 +1544,7 @@ mod tests {
                 );
                 assert_eq!(
                     added_wrapping_keys,
-                    vec![scp_protocol::crypto::hpke::p256::P256Point::try_from(carol_wk).unwrap()],
+                    vec![carol_wk],
                     "the seam surfaces Carol's scp_wrapping_key from the Add proposal's leaf, \
                      1:1 with added_dids (ADR-057 sender-key distribution)"
                 );
@@ -1572,7 +1572,7 @@ mod tests {
         let alice_cred = test_credential("alice");
         let mut alice_group = create_group(
             &alice_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&alice_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -1580,7 +1580,7 @@ mod tests {
         let bob_cred = test_credential("bob");
         let (bob_kp_bundle, bob_signer, bob_provider) = generate_key_package(
             &bob_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&bob_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -1600,7 +1600,7 @@ mod tests {
         // (a Commit-arm decrypt) accepts pre-merge.
         let (carol_kp_bundle, _carol_signer, _carol_provider) = generate_key_package(
             &carol_cred,
-            &scp_crypto::p256::testing::valid_uncompressed_point(0xCC),
+            &crate::test_wrapping::wrapping_key(0xCC),
             &SystemClock,
         )
         .unwrap();
@@ -1794,9 +1794,7 @@ mod tests {
             .leaf_node_extensions(
                 openmls::prelude::Extensions::single(
                     crate::wrapping_extension::make_wrapping_key_extension(
-                        &scp_crypto::p256::testing::uncompressed_point_for(
-                            &test_credential("carol").did,
-                        ),
+                        &crate::test_wrapping::wrapping_key_for(&test_credential("carol").did),
                     ),
                 )
                 .unwrap(),
@@ -1837,7 +1835,7 @@ mod tests {
         let carol_clock = TestClock::new(not_after - KEY_PACKAGE_LIFETIME_SECS);
         let (bundle, _s, _p) = generate_key_package(
             &test_credential("carol"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("carol").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("carol").did),
             &carol_clock,
         )
         .unwrap();
@@ -2024,7 +2022,7 @@ mod tests {
         // wrapping-key check that precedes it (both are pre-merge).
         let (carol_kp_bundle, _s, _p) = generate_key_package(
             &carol_cred,
-            &scp_crypto::p256::testing::valid_uncompressed_point(0xCC),
+            &crate::test_wrapping::wrapping_key(0xCC),
             &SystemClock,
         )
         .unwrap();
@@ -2069,7 +2067,7 @@ mod tests {
         let carol_cred = test_credential("carol");
         let (carol_kp_bundle, _s, _p) = generate_key_package(
             &carol_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&carol_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&carol_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2113,7 +2111,7 @@ mod tests {
         let carol_cred = test_credential("carol");
         let (carol_kp_bundle, _s, _p) = generate_key_package(
             &carol_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&carol_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&carol_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2162,13 +2160,13 @@ mod tests {
         let alice_cred = test_credential("alice");
         let mut alice_group = create_group(
             &alice_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&alice_cred.did),
             &SystemClock,
         )
         .unwrap();
 
         let bob_cred = test_credential("bob");
-        let bob_wk = scp_crypto::p256::testing::valid_uncompressed_point(0xBB);
+        let bob_wk = crate::test_wrapping::wrapping_key(0xBB);
         let (bob_kp_bundle, bob_signer, bob_provider) =
             generate_key_package(&bob_cred, &bob_wk, &SystemClock).unwrap();
         let add_bob = add_member(
@@ -2182,7 +2180,7 @@ mod tests {
             join_group(&add_bob.welcome, bob_provider, bob_signer, &SystemClock).unwrap();
 
         let carol_cred = test_credential("carol");
-        let carol_wk = scp_crypto::p256::testing::valid_uncompressed_point(0xCC);
+        let carol_wk = crate::test_wrapping::wrapping_key(0xCC);
         let (carol_kp_bundle, carol_signer, carol_provider) =
             generate_key_package(&carol_cred, &carol_wk, &SystemClock).unwrap();
         let add_carol = add_member_with_convergent_timestamp(

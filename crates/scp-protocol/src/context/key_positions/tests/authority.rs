@@ -14,9 +14,11 @@ use super::super::{
 };
 use super::classes::proposal;
 use super::standing::{recovered_x, recovery_recorded};
+use scp_crypto::composite::CompositePublicKey;
+
 use super::{
     AttestedKey, Commit, Identity, Receivers, TestResult, attested, body, committer, held_by,
-    identity_x, no_proposal_block, points, tail, tree_of,
+    identity_x, no_proposal_block, point, points, tail, tree_of,
 };
 use crate::context::governance::wire::GovernanceBody;
 use crate::context::key_positions::{LeafEntry, LeafRole};
@@ -68,7 +70,7 @@ const fn by<'a>(
 /// of `key` at index 2.
 const fn update_path<'a>(
     identifier: &'a scp_did::Identifier,
-    replaced: &'a [u8; 33],
+    replaced: &'a CompositePublicKey,
     key: AttestedKey<'a>,
 ) -> LeafEntry<'a> {
     LeafEntry {
@@ -128,7 +130,7 @@ impl Receivers {
 fn every_proposal_type_from_a_cut_off_leaf_is_rejected() -> TestResult {
     let (receivers, x) = thief()?;
     let tree = two_leaves(&x);
-    let [k1, k2] = points([41, 42]);
+    let [k1, k2] = points([41, 42])?;
     let l = attested(&x.identifier, &k1);
     let d = attested(&x.identifier, &k2);
     let kinds = [
@@ -191,7 +193,7 @@ fn every_proposal_type_from_a_cut_off_leaf_is_rejected() -> TestResult {
 fn a_cut_off_leafs_self_remove_is_rejected() -> TestResult {
     let (receivers, x) = thief()?;
     let tree = two_leaves(&x);
-    let [k1, k2] = points([41, 42]);
+    let [k1, k2] = points([41, 42])?;
     let self_remove = [ProposalByReference {
         sender: ProposalSender::Member(attested(&x.identifier, &k1)),
         kind: ProposalKind::Remove,
@@ -214,14 +216,14 @@ fn a_cut_off_leafs_self_remove_is_rejected() -> TestResult {
 fn signer_leaf_is_current_reads_the_positions_at_e() -> TestResult {
     let (receivers, x) = thief()?;
     let tree = two_leaves(&x);
-    let [k1, k2] = points([41, 42]);
+    let [k1, k2] = points([41, 42])?;
     assert!(!receivers.signer(&tree, attested(&x.identifier, &k1)));
     assert!(receivers.signer(&tree, attested(&x.identifier, &k2)));
 
     let rotated = identity_x(3)?;
     let receivers = held_by(&rotated)?;
     let tree = receivers.created_tree();
-    let [stale, current, next] = points([11, 12, 40]);
+    let [stale, current, next] = points([11, 12, 40])?;
     assert!(!receivers.signer(&tree, attested(&rotated.identifier, &stale)));
     assert!(receivers.signer(&tree, attested(&rotated.identifier, &current)));
 
@@ -246,7 +248,7 @@ fn signer_leaf_is_current_reads_the_positions_at_e() -> TestResult {
         &[a.identifier],
         vec![tail(&prefix.rotate(41)?, 6)?],
     ))?;
-    let under_a = points([40])[0];
+    let under_a = point(40)?;
     assert!(!contested.signer(&contested.created_tree(), attested(&a.identifier, &under_a)));
     Ok(())
 }
@@ -263,7 +265,7 @@ fn signer_leaf_is_current_reads_the_positions_at_e() -> TestResult {
 fn a_cut_off_committer_is_rejected_whatever_it_carries() -> TestResult {
     let (receivers, x) = thief()?;
     let tree = two_leaves(&x);
-    let [k, k1, k2] = points([40, 41, 42]);
+    let [k, k1, k2] = points([40, 41, 42])?;
     let l = attested(&x.identifier, &k1);
     let from_d = [ProposalByReference {
         sender: ProposalSender::Member(attested(&x.identifier, &k2)),
@@ -334,7 +336,7 @@ fn a_cut_off_committer_is_rejected_whatever_it_carries() -> TestResult {
 fn a_stale_leaf_may_replace_itself_by_a_current_leaf() -> TestResult {
     let rotated = identity_x(3)?;
     let receivers = held_by(&rotated)?;
-    let [stale, current] = points([11, 12]);
+    let [stale, current] = points([11, 12])?;
     let tree = tree_of(committer(), &[rotated.identifier]);
     let committer_leaf = attested(&rotated.identifier, &stale);
     assert_eq!(receivers.authority(&tree, by(committer_leaf, &[])), Ok(()));
@@ -382,7 +384,7 @@ fn a_cut_off_leaf_may_replace_itself_by_a_current_leaf() -> TestResult {
     let x = recovered_x()?;
     let mut receivers = recovery_recorded(&x)?;
     let tree = two_leaves(&x);
-    let [k1, k2] = points([41, 42]);
+    let [k1, k2] = points([41, 42])?;
     let l = attested(&x.identifier, &k1);
     let block = no_proposal_block();
     assert_eq!(
@@ -449,7 +451,7 @@ fn an_update_attesting_another_identity_is_rejected() -> TestResult {
         &[x.identifier, y.identifier],
         vec![tail(&y, 0)?],
     ))?;
-    let [k1, ys] = points([41, 0x32]);
+    let [k1, ys] = points([41, 0x32])?;
     let tree = tree_of(committer(), &[x.identifier, y.identifier]);
     let as_y = attested(&y.identifier, &ys);
     assert!(receivers.signer(&tree, as_y));
@@ -475,7 +477,7 @@ fn an_update_attesting_another_identity_is_rejected() -> TestResult {
 fn an_update_from_a_leaf_stale_by_the_leaf_key_rule_is_exempt() -> TestResult {
     let rotated = identity_x(3)?;
     let receivers = held_by(&rotated)?;
-    let [stale, current] = points([11, 12]);
+    let [stale, current] = points([11, 12])?;
     let tree = tree_of(committer(), &[rotated.identifier, rotated.identifier]);
     let replacement = attested(&rotated.identifier, &current);
     let other_algorithm = AttestedKey {
@@ -522,7 +524,7 @@ fn a_contested_senders_replacement_keeps_its_key() -> TestResult {
         vec![tail(&prefix.rotate(41)?, 6)?],
     ))?;
     let tree = tree_of(committer(), &[a.identifier, a.identifier]);
-    let [under_a, under_b] = points([40, 41]);
+    let [under_a, under_b] = points([40, 41])?;
     let sender = attested(&a.identifier, &under_a);
     let epoch = receivers.created_epoch;
     assert_eq!(
@@ -583,7 +585,7 @@ fn a_contested_senders_replacement_keeps_its_key() -> TestResult {
 fn a_proposal_from_a_non_member_sender_is_rejected() -> TestResult {
     let (receivers, x) = thief()?;
     let tree = two_leaves(&x);
-    let d = points([42])[0];
+    let d = point(42)?;
     for sender in [
         ProposalSender::External,
         ProposalSender::NewMemberProposal,

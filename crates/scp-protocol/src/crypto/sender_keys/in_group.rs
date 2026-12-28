@@ -3,23 +3,96 @@
 //! and the block notification's step 6).
 //!
 //! For `"SCP-EPOCH-ADVANCE-V1:"`, `"SCP-KEY-REQUEST-V1:"` and
-//! `"SCP-BLOCK-NOTIFICATION-V1:"`: the P-256 digest a sender signs, built
-//! from the §9.5.2 preimage over the receiver's `context_id`, and the
+//! `"SCP-BLOCK-NOTIFICATION-V1:"`: the §9.5.2 preimage a sender signs whole
+//! (§9.5: no SHA-256 step), over the receiver's `context_id`, and the
 //! verifier that reads the leaf map entry of the MLS sender leaf. The
 //! verifiers take the map and the message, and nothing else: they resolve
 //! no fragment and read no key-event log
 //! (`context/tree_key/tests/structural.rs` pins it).
+//!
+//! The verifiers read the composite forms [`CompositeEpochAdvance`],
+//! [`CompositeKeyRequest`] and [`CompositeBlockNotification`]. Each sits
+//! beside the production wire type, whose Ed25519 signature
+//! `key_protocol_verify` checks, and no production path sends or reads it.
 
 use scp_did::SigningKeyId;
 
 use crate::context::tree_key::{HeldRef, LeafMaps, TreeKeyError, verify_in_group};
-use crate::crypto::canonical::{CanonicalField, PreimageDigest};
-use crate::crypto::hpke::p256::P256Point;
+use crate::crypto::canonical::{CanonicalField, SignedPreimage};
 use crate::crypto::sender_keys::SenderKeyError;
-use crate::crypto::sender_keys::key_protocol_verify::{
-    BlockNotification, REQUEST_NONCE_SIZE, SenderKeyEpochAdvance, SenderKeyRequest,
-    compute_block_notification_hash, compute_epoch_advance_hash,
-};
+use crate::crypto::sender_keys::key_protocol_verify::REQUEST_NONCE_SIZE;
+use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
+use scp_crypto::signature_field::ScpSignature;
+
+/// An epoch advance signed by a composite key.
+///
+/// It holds the fields of
+/// [`crate::crypto::sender_keys::SenderKeyEpochAdvance`], with the
+/// signature of `signer_key_ref` over the whole [`epoch_advance_digest`]
+/// preimage (§9.5.2), checked by [`verify_epoch_advance_in_group`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CompositeEpochAdvance {
+    /// The DID of the sender who rotated their key.
+    pub sender_did: String,
+    /// The new epoch number for this sender's key.
+    pub epoch: u64,
+    /// The DID verification method that produced the signature.
+    pub signer_key_ref: SigningKeyId,
+    /// The 4,732-byte composite signature (§9.5).
+    #[serde(with = "crate::crypto::signature_serde::bytes")]
+    pub signature: ScpSignature,
+}
+
+/// A sender-key request signed by a composite key.
+///
+/// It holds the fields of
+/// [`crate::crypto::sender_keys::SenderKeyRequest`], with the requester's
+/// `#active` signature over the whole seven-field [`key_request_digest`]
+/// preimage (§9.5.2), checked by [`verify_key_request_in_group`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CompositeKeyRequest {
+    /// The DID of the member requesting the key.
+    pub requester_did: String,
+    /// The DID of the sender whose key is being requested.
+    pub sender_did: String,
+    /// The epoch number being requested.
+    pub epoch: u64,
+    /// The fresh 1,665-byte MLKEM1024-P384 wrapping key (§9.16.2).
+    #[serde(with = "crate::crypto::hpke::mlkem1024p384::serde_public_key")]
+    pub wrapping_pubkey: MlKem1024P384PublicKey,
+    /// The 16-byte replay nonce.
+    #[serde(with = "serde_bytes")]
+    pub nonce: [u8; REQUEST_NONCE_SIZE],
+    /// Unix timestamp in seconds when the request was created.
+    pub timestamp: u64,
+    /// The 4,732-byte composite signature (§9.5).
+    #[serde(with = "crate::crypto::signature_serde::bytes")]
+    pub signature: ScpSignature,
+}
+
+/// A block notification signed by a composite key.
+///
+/// It holds the fields of
+/// [`crate::crypto::sender_keys::BlockNotification`], with the signature of
+/// `signing_key_id` over the whole [`block_notification_digest`] preimage
+/// (§9.5.2), checked by [`verify_block_notification_in_group`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CompositeBlockNotification {
+    /// The type discriminator for deserialization.
+    #[serde(rename = "type")]
+    pub notification_type: String,
+    /// The DID of the member who initiated the block.
+    pub blocker: String,
+    /// The DID of the member being blocked.
+    pub blocked: String,
+    /// The DID verification method that produced the signature.
+    pub signing_key_id: SigningKeyId,
+    /// Unix timestamp in milliseconds when the block was issued.
+    pub timestamp: u64,
+    /// The 4,732-byte composite signature (§9.5).
+    #[serde(with = "crate::crypto::signature_serde::bytes")]
+    pub signature: ScpSignature,
+}
 
 /// The fields of the `SenderKeyEpochAdvance` preimage (§9.5.2).
 #[derive(Debug, Clone, Copy)]
@@ -46,8 +119,8 @@ pub struct KeyRequestPreimage<'a> {
     pub sender_did: &'a str,
     /// The requested sender-key epoch, field 4.
     pub epoch: u64,
-    /// The fresh DHKEM(P-256) wrapping key, field 5.
-    pub wrapping_pubkey: &'a P256Point,
+    /// The fresh 1,665-byte MLKEM1024-P384 wrapping key, field 5.
+    pub wrapping_pubkey: &'a MlKem1024P384PublicKey,
     /// The replay nonce, field 6.
     pub nonce: &'a [u8; REQUEST_NONCE_SIZE],
     /// The request's Unix timestamp in seconds, field 7.
@@ -69,47 +142,42 @@ pub struct BlockNotificationPreimage<'a> {
     pub timestamp: u64,
 }
 
-/// The digest of a 32-byte canonical hash the existing preimage function
-/// returned as a vector.
-fn digest_of(hash: &[u8]) -> Result<PreimageDigest, SenderKeyError> {
-    let hash: [u8; 32] = hash.try_into().map_err(|_| {
-        SenderKeyError::VerificationFailed(
-            ["canonical hash of ", &hash.len().to_string(), " bytes"].concat(),
-        )
-    })?;
-    Ok(PreimageDigest::from_canonical_hash(hash))
-}
-
-/// The canonical hash of an epoch advance (§9.5.2,
-/// `"SCP-EPOCH-ADVANCE-V1:"`): the digest a P-256 sender signs.
+/// The `"SCP-EPOCH-ADVANCE-V1:"` preimage of an epoch advance (§9.5.2):
+/// `context_id`, `sender_did`, the literal `"key_epoch"`, `epoch`,
+/// `signer_key_ref`. The sender's key signs it whole.
 ///
 /// # Errors
 ///
 /// [`SenderKeyError::VerificationFailed`] when a field exceeds the canonical
-/// hash's length-prefix ceiling.
+/// preimage's length-prefix ceiling.
 pub fn epoch_advance_digest(
     preimage: &EpochAdvancePreimage<'_>,
-) -> Result<PreimageDigest, SenderKeyError> {
-    digest_of(&compute_epoch_advance_hash(
-        preimage.context_id,
-        preimage.sender_did,
-        preimage.epoch,
-        preimage.signer_key_ref,
-    )?)
+) -> Result<SignedPreimage, SenderKeyError> {
+    SignedPreimage::canonical(
+        "SCP-EPOCH-ADVANCE-V1:",
+        &[
+            CanonicalField::VarBytes(preimage.context_id.as_bytes()),
+            CanonicalField::VarBytes(preimage.sender_did.as_bytes()),
+            CanonicalField::RawBytes(b"key_epoch"),
+            CanonicalField::U64(preimage.epoch),
+            CanonicalField::VarBytes(preimage.signer_key_ref.as_bytes()),
+        ],
+    )
+    .map_err(|e| SenderKeyError::VerificationFailed(e.to_string()))
 }
 
-/// The canonical hash of a sender-key request over the seven fields of
-/// §9.5.2, `context_id` first (`"SCP-KEY-REQUEST-V1:"`): the digest a P-256
-/// requester signs.
+/// The `"SCP-KEY-REQUEST-V1:"` preimage of a sender-key request over the
+/// seven fields of §9.5.2, `context_id` first. The requester's `#active` key
+/// signs it whole.
 ///
 /// # Errors
 ///
 /// [`SenderKeyError::VerificationFailed`] when a field exceeds the canonical
-/// hash's length-prefix ceiling.
+/// preimage's length-prefix ceiling.
 pub fn key_request_digest(
     preimage: &KeyRequestPreimage<'_>,
-) -> Result<PreimageDigest, SenderKeyError> {
-    PreimageDigest::canonical(
+) -> Result<SignedPreimage, SenderKeyError> {
+    SignedPreimage::canonical(
         "SCP-KEY-REQUEST-V1:",
         &[
             CanonicalField::VarBytes(preimage.context_id.as_bytes()),
@@ -124,23 +192,28 @@ pub fn key_request_digest(
     .map_err(|e| SenderKeyError::VerificationFailed(e.to_string()))
 }
 
-/// The canonical hash of a block notification (§9.5.2,
-/// `"SCP-BLOCK-NOTIFICATION-V1:"`): the digest a P-256 blocker signs.
+/// The `"SCP-BLOCK-NOTIFICATION-V1:"` preimage of a block notification
+/// (§9.5.2): `context_id`, `blocker`, `blocked`, `signing_key_id`,
+/// `timestamp`. The blocker's key signs it whole.
 ///
 /// # Errors
 ///
 /// [`SenderKeyError::VerificationFailed`] when a field exceeds the canonical
-/// hash's length-prefix ceiling.
+/// preimage's length-prefix ceiling.
 pub fn block_notification_digest(
     preimage: &BlockNotificationPreimage<'_>,
-) -> Result<PreimageDigest, SenderKeyError> {
-    digest_of(&compute_block_notification_hash(
-        preimage.context_id,
-        preimage.blocker,
-        preimage.blocked,
-        preimage.signing_key_id,
-        preimage.timestamp,
-    )?)
+) -> Result<SignedPreimage, SenderKeyError> {
+    SignedPreimage::canonical(
+        "SCP-BLOCK-NOTIFICATION-V1:",
+        &[
+            CanonicalField::VarBytes(preimage.context_id.as_bytes()),
+            CanonicalField::VarBytes(preimage.blocker.as_bytes()),
+            CanonicalField::VarBytes(preimage.blocked.as_bytes()),
+            CanonicalField::VarBytes(preimage.signing_key_id.as_bytes()),
+            CanonicalField::U64(preimage.timestamp),
+        ],
+    )
+    .map_err(|e| SenderKeyError::VerificationFailed(e.to_string()))
 }
 
 /// Verifies an epoch advance under the tree-key arm (§9.7.1; §9.16 step 1).
@@ -154,7 +227,7 @@ pub fn block_notification_digest(
 /// [`TreeKeyError::PreimageUnencodable`] when the preimage cannot be built,
 /// and every error of [`verify_in_group`].
 pub fn verify_epoch_advance_in_group(
-    advance: &SenderKeyEpochAdvance,
+    advance: &CompositeEpochAdvance,
     maps: &LeafMaps,
     at: HeldRef,
     context_id: &str,
@@ -171,7 +244,7 @@ pub fn verify_epoch_advance_in_group(
         at,
         &advance.sender_did,
         advance.signer_key_ref,
-        digest.as_bytes(),
+        &digest,
         &advance.signature,
     )
 }
@@ -188,7 +261,7 @@ pub fn verify_epoch_advance_in_group(
 /// [`TreeKeyError::PreimageUnencodable`] when the preimage cannot be built,
 /// and every error of [`verify_in_group`].
 pub fn verify_key_request_in_group(
-    request: &SenderKeyRequest,
+    request: &CompositeKeyRequest,
     maps: &LeafMaps,
     at: HeldRef,
     context_id: &str,
@@ -208,7 +281,7 @@ pub fn verify_key_request_in_group(
         at,
         &request.requester_did,
         SigningKeyId::Active,
-        digest.as_bytes(),
+        &digest,
         &request.signature,
     )
 }
@@ -223,7 +296,7 @@ pub fn verify_key_request_in_group(
 /// [`TreeKeyError::PreimageUnencodable`] when the preimage cannot be built,
 /// and every error of [`verify_in_group`].
 pub fn verify_block_notification_in_group(
-    notification: &BlockNotification,
+    notification: &CompositeBlockNotification,
     maps: &LeafMaps,
     at: HeldRef,
     context_id: &str,
@@ -241,7 +314,7 @@ pub fn verify_block_notification_in_group(
         at,
         &notification.blocker,
         notification.signing_key_id,
-        digest.as_bytes(),
+        &digest,
         &notification.signature,
     )
 }

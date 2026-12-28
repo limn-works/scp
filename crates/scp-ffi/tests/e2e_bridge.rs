@@ -453,11 +453,11 @@ class SignOnlyCustody:
     def destroy_key(self, key_id):
         return None
 
-    def dh_agree(self, key_id, peer_public):
-        raise RuntimeError('sign-only custody: dh_agree unsupported')
-
     def decapsulate(self, key_id, enc):
         raise RuntimeError('sign-only custody: decapsulate unsupported')
+
+    def sign_composite(self, key_id, message, context):
+        raise RuntimeError('sign-only custody: sign_composite unsupported')
 
     def derive_pseudonym(self, key_id, context_id):
         raise RuntimeError('sign-only custody: derive_pseudonym unsupported')

@@ -5,21 +5,19 @@
 //!
 //! [`TestingCallbackCustody`] wraps a host provider in the production
 //! [`CallbackKeyCustody`] and exposes its `KeyCustody` operations, so a host
-//! P-256 signature reaches the bridge's strict verification and a host HPKE
-//! agreement reaches its peer check. It mirrors the napi-rs object of the
-//! same name. [`testing_p256_verify_strict`] and [`testing_p256_ecdh`] are
-//! independent oracles over `scp-crypto` a test compares the host's output
-//! against.
+//! Ed25519 or composite signature reaches the bridge's verification and a
+//! host decapsulation reaches its `enc` check. It mirrors the napi-rs object
+//! of the same name. [`testing_composite_verify`] and
+//! [`testing_mlkem1024p384_encapsulate`] are independent oracles over
+//! `scp-crypto` a test compares the host's output against.
 //!
 //! The whole module is compiled only with the `testing` feature, so no
 //! shipped library carries it.
 
 use std::sync::Arc;
 
-use scp_crypto::p256::{P256PublicKey, P256SecretKey, ecdh_p256, verify_prehash_strict};
 use scp_ffi_common::error_codes as codes;
 use scp_platform::{CustodyType, KeyCustody, KeyHandle};
-use zeroize::Zeroizing;
 
 use scp_ffi_common::callback_custody::{CallbackKeyRegistry, CustodyRecords, close_for_reopen};
 use scp_ffi_common::custody_namespace::CustodyNamespaces;
@@ -44,8 +42,8 @@ fn validation(msg: String) -> ScpError {
 ///
 /// Each method runs the production adapter's `KeyCustody` operation, so the
 /// bridge's checks run as they do for `identity_create_with_custody`: key
-/// type and role binding, public key length and point validation, the P-256
-/// signature's low-`s` normalisation and strict verification, and the HPKE
+/// type and role binding, public key length and point validation, the
+/// verification of every Ed25519 and composite host signature, and the HPKE
 /// peer's validation before the host is called. Errors carry the codes
 /// production reports.
 #[derive(uniffi::Object)]
@@ -166,8 +164,8 @@ impl TestingCallbackCustody {
     }
 
     /// The public key the adapter holds for `key_id`: 32 bytes (Ed25519),
-    /// the 33-byte compressed point (P-256 signing) or the 65-byte
-    /// uncompressed point (HPKE P-256).
+    /// 2,689 bytes (composite signing), the 65-byte uncompressed point (HPKE
+    /// P-256) or 1,665 bytes (HPKE MLKEM1024-P384).
     ///
     /// # Errors
     ///
@@ -181,9 +179,8 @@ impl TestingCallbackCustody {
             .map_err(ScpError::from)
     }
 
-    /// Signs `data` with `key_id` through the adapter and returns what the
-    /// bridge returns: for a P-256 key, the 64-byte low-`s` signature that
-    /// verified strictly over the 32-byte digest `data`.
+    /// Signs `data` with the Ed25519 key `key_id` through the adapter and
+    /// returns the 64-byte signature that verified strictly under the key.
     ///
     /// # Errors
     ///
@@ -197,22 +194,27 @@ impl TestingCallbackCustody {
             .map_err(ScpError::from)
     }
 
-    /// Runs the adapter's `dh_agree` for `key_id` against `peer_public` and
-    /// returns the 32-byte shared secret the bridge read from the host.
+    /// Signs the whole `message` with the composite key `key_id` under the
+    /// §9.5 context string `context` through the adapter, and returns the
+    /// 4,732-byte signature field that verified under the key.
     ///
     /// # Errors
     ///
-    /// The custody error production reports.
-    pub async fn dh_agree(
+    /// The custody error production reports, which includes a context
+    /// string §9.5 does not register.
+    pub async fn sign_composite(
         &self,
         key_id: String,
-        peer_public: Vec<u8>,
+        message: Vec<u8>,
+        context: String,
     ) -> Result<Vec<u8>, ScpError> {
         let key = testing_handle(&key_id)?;
+        let context = scp_ffi_common::callback_custody::signature_context(&context)
+            .map_err(ScpError::from)?;
         self.adapter()?
-            .dh_agree(&key, &peer_public)
+            .sign_composite(&key, &message, context)
             .await
-            .map(|shared| shared.as_bytes().to_vec())
+            .map(|signature| signature.as_bytes().to_vec())
             .map_err(ScpError::from)
     }
 
@@ -262,55 +264,29 @@ impl TestingCallbackCustody {
     }
 }
 
-/// Whether `signature` is a §9.5.1 signature over the 32-byte `digest` under
-/// `public_key` (33- or 65-byte SEC1): exactly 64 bytes, low `s`, and a valid
-/// ECDSA equation with no second hash.
+/// Whether `signature` is a 4,732-byte composite signature field over
+/// `message` under the §9.5 context string `context` and the 2,689-byte
+/// composite `public_key` (`09-security-model.md` §9.5.1).
 ///
 /// # Errors
 ///
-/// `SCP-VALID-7005` when `public_key` is not a valid P-256 point or `digest`
-/// is not 32 bytes.
+/// `SCP-VALID-7005` when `public_key` is not a composite public key,
+/// `context` is not a registered context string, or `signature` is not a
+/// signature field.
 #[uniffi::export]
-pub fn testing_p256_verify_strict(
+pub fn testing_composite_verify(
     public_key: Vec<u8>,
-    digest: Vec<u8>,
+    message: Vec<u8>,
+    context: String,
     signature: Vec<u8>,
 ) -> Result<bool, ScpError> {
-    let key = P256PublicKey::from_sec1(&public_key)
-        .map_err(|e| validation(format!("public_key is not a P-256 point: {e}")))?;
-    let digest: [u8; 32] = digest
-        .as_slice()
-        .try_into()
-        .map_err(|_| validation(format!("digest must be 32 bytes, got {}", digest.len())))?;
-    Ok(verify_prehash_strict(&key, &digest, &signature).is_ok())
-}
-
-/// The P-256 ECDH shared secret of `peer_scalar` and `host_public`.
-///
-/// It is the 32-byte x-coordinate of the private scalar `peer_scalar` times
-/// the 65-byte uncompressed point `host_public`: the value a host's
-/// `dh_agree` must return when handed `peer_scalar`'s public point
-/// (RFC 9180 §7.1.1 `DH`).
-///
-/// # Errors
-///
-/// `SCP-VALID-7005` when `peer_scalar` is not a 32-byte scalar in
-/// `[1, n − 1]` or `host_public` is not a valid 65-byte uncompressed point.
-#[uniffi::export]
-pub fn testing_p256_ecdh(peer_scalar: Vec<u8>, host_public: Vec<u8>) -> Result<Vec<u8>, ScpError> {
-    let peer_scalar = Zeroizing::new(peer_scalar);
-    let scalar: Zeroizing<[u8; 32]> =
-        Zeroizing::new(peer_scalar.as_slice().try_into().map_err(|_| {
-            validation(format!(
-                "peer_scalar must be 32 bytes, got {}",
-                peer_scalar.len()
-            ))
-        })?);
-    let secret = P256SecretKey::from_scalar_bytes(&scalar)
-        .map_err(|e| validation(format!("peer_scalar is not a P-256 scalar: {e}")))?;
-    let host = P256PublicKey::from_uncompressed(&host_public)
-        .map_err(|e| validation(format!("host_public is not a 65-byte P-256 point: {e}")))?;
-    Ok(ecdh_p256(&secret, &host).to_vec())
+    let key = scp_crypto::composite::CompositePublicKey::from_bytes(&public_key)
+        .map_err(|e| validation(format!("public_key is not a composite key: {e}")))?;
+    let context = scp_ffi_common::callback_custody::signature_context(&context)
+        .map_err(|e| validation(e.to_string()))?;
+    let field = scp_crypto::signature_field::ScpSignature::decode(&signature)
+        .map_err(|e| validation(format!("signature is not a signature field: {e}")))?;
+    Ok(scp_crypto::composite::verify(&key, &message, context, field.signature()).is_ok())
 }
 
 /// An MLKEM1024-P384 encapsulation to a host's public key, from
@@ -398,7 +374,7 @@ fn share_refused(
 mod tests {
     use super::*;
     use crate::fake_host_provider::FakeHostProvider;
-    use scp_ffi_common::callback_custody::fake_host::{FakeHost, scalar_for};
+    use scp_ffi_common::callback_custody::fake_host::FakeHost;
 
     fn custody_over(
         host: &Arc<FakeHost>,
@@ -418,7 +394,7 @@ mod tests {
         let host = Arc::new(FakeHost::default());
         let custody = custody_over(&host, "software");
         let key = custody
-            .generate_keypair(CustodyKeyType::P256)
+            .generate_keypair(CustodyKeyType::Ed25519)
             .await
             .unwrap();
         let in_flight = custody.adapter().unwrap();
@@ -447,49 +423,75 @@ mod tests {
         assert_eq!(reopened.sign(key, vec![9u8; 32]).await.unwrap().len(), 64);
     }
 
-    /// A P-256 signature through the object is the 64-byte low-`s` form the
-    /// strict oracle accepts (the fake host returns high-`s` DER), and the
-    /// oracle rejects the same signature over another digest.
+    /// An Ed25519 signature through the object verifies strictly under the
+    /// key the object reports, and a composite signature through the object
+    /// is a field the composite oracle accepts over its message and context
+    /// and refuses under another context or message.
     #[tokio::test]
-    async fn sign_returns_a_signature_the_strict_oracle_accepts() {
+    async fn sign_returns_signatures_the_oracles_accept() {
+        use ed25519_dalek::Verifier;
         let host = Arc::new(FakeHost::default());
         let custody = custody_over(&host, "software");
+        let ed = custody
+            .generate_keypair(CustodyKeyType::Ed25519)
+            .await
+            .unwrap();
+        let ed_public: [u8; 32] = custody
+            .public_key(ed.clone())
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let ed_sig: [u8; 64] = custody
+            .sign(ed, b"message".to_vec())
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+        ed25519_dalek::VerifyingKey::from_bytes(&ed_public)
+            .unwrap()
+            .verify(b"message", &ed25519_dalek::Signature::from_bytes(&ed_sig))
+            .unwrap();
+
         let key = custody
-            .generate_keypair(CustodyKeyType::P256)
+            .generate_keypair(CustodyKeyType::CompositeSigning)
             .await
             .unwrap();
         let public = custody.public_key(key.clone()).await.unwrap();
-        assert_eq!(public.len(), 33);
-        let digest = vec![9u8; 32];
-        let signature = custody.sign(key, digest.clone()).await.unwrap();
-        assert_eq!(signature.len(), 64);
-        assert!(testing_p256_verify_strict(public.clone(), digest, signature.clone()).unwrap());
-        assert!(!testing_p256_verify_strict(public, vec![8u8; 32], signature).unwrap());
-    }
-
-    /// The HPKE agreement through the object equals the oracle's ECDH of the
-    /// peer scalar with the host's public point.
-    #[tokio::test]
-    async fn dh_agree_matches_the_ecdh_oracle() {
-        let host = Arc::new(FakeHost::default());
-        let custody = custody_over(&host, "software");
-        let key = custody
-            .generate_keypair(CustodyKeyType::HpkeP256)
+        assert_eq!(public.len(), scp_crypto::composite::PUBLIC_KEY_LEN);
+        let context = "SCP-ACTIVE-SIGNATURE-V1".to_owned();
+        let signature = custody
+            .sign_composite(key.clone(), b"message".to_vec(), context.clone())
             .await
             .unwrap();
-        let host_public = custody.public_key(key.clone()).await.unwrap();
-        assert_eq!(host_public.len(), 65);
-        let peer_scalar = [0x5au8; 32];
-        let peer = P256SecretKey::from_scalar_bytes(&peer_scalar)
+        assert_eq!(
+            signature.len(),
+            scp_crypto::signature_field::SCP_SIGNATURE_BYTES
+        );
+        assert!(
+            testing_composite_verify(
+                public.clone(),
+                b"message".to_vec(),
+                context.clone(),
+                signature.clone()
+            )
             .unwrap()
-            .public_key();
-        let shared = custody
-            .dh_agree(key, peer.to_uncompressed().to_vec())
+        );
+        assert!(
+            !testing_composite_verify(
+                public.clone(),
+                b"message".to_vec(),
+                "SCP-HOST-SIGNATURE-V1".to_owned(),
+                signature.clone()
+            )
+            .unwrap()
+        );
+        assert!(!testing_composite_verify(public, b"other".to_vec(), context, signature).unwrap());
+        let err = custody
+            .sign_composite(key, b"message".to_vec(), "SCP-NOPE".to_owned())
             .await
-            .unwrap();
-        let expected = testing_p256_ecdh(peer_scalar.to_vec(), host_public).unwrap();
-        assert_eq!(shared, expected);
-        assert_eq!(shared.len(), 32);
+            .expect_err("an unregistered context");
+        assert_eq!(err.code(), codes::CRYPTO_4060, "{err:?}");
     }
 
     /// A host MLKEM1024-P384 key decapsulates through the object to the
@@ -521,7 +523,7 @@ mod tests {
             .expect_err("a short enc");
         assert_eq!(err.code(), codes::CRYPTO_4076, "{err:?}");
         let signing = custody
-            .generate_keypair(CustodyKeyType::P256)
+            .generate_keypair(CustodyKeyType::CompositeSigning)
             .await
             .unwrap();
         let err = custody
@@ -537,22 +539,6 @@ mod tests {
         assert!(testing_mlkem1024p384_encapsulate(vec![0u8; 1664]).is_err());
     }
 
-    /// The oracle's answer is the ECDH the host computes with its own
-    /// scalar, so the oracle is not checked only against itself.
-    #[test]
-    fn ecdh_oracle_matches_the_host_side_computation() {
-        let host = P256SecretKey::from_scalar_bytes(&scalar_for(1)).unwrap();
-        let peer_scalar = [0x5au8; 32];
-        let peer = P256SecretKey::from_scalar_bytes(&peer_scalar).unwrap();
-        let from_host = ecdh_p256(&host, &peer.public_key());
-        let from_oracle = testing_p256_ecdh(
-            peer_scalar.to_vec(),
-            host.public_key().to_uncompressed().to_vec(),
-        )
-        .unwrap();
-        assert_eq!(from_oracle, from_host.to_vec());
-    }
-
     /// The object reports the bridge's reading of the host's custody string:
     /// `"hardware"` is hardware, and an unrecognised string is in-memory.
     #[tokio::test]
@@ -566,7 +552,7 @@ mod tests {
         ] {
             let custody = custody_over(&host, reported);
             let key = custody
-                .generate_keypair(CustodyKeyType::P256)
+                .generate_keypair(CustodyKeyType::CompositeSigning)
                 .await
                 .unwrap();
             assert_eq!(custody.custody_type(key).unwrap(), seen, "{reported}");
@@ -581,20 +567,19 @@ mod tests {
         let host = Arc::new(FakeHost::default());
         let custody = custody_over(&host, "software");
         let signing = custody
-            .generate_keypair(CustodyKeyType::P256)
+            .generate_keypair(CustodyKeyType::CompositeSigning)
             .await
             .unwrap();
-        let peer = P256SecretKey::from_scalar_bytes(&[3u8; 32])
+        let recipient = scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey::generate()
             .unwrap()
-            .public_key()
-            .to_uncompressed()
-            .to_vec();
+            .public_key();
+        let (enc, _) = scp_crypto::mlkem1024p384::encapsulate(&recipient).unwrap();
         let err = custody
-            .dh_agree(signing.clone(), peer)
+            .decapsulate(signing.clone(), enc.as_bytes().to_vec())
             .await
-            .expect_err("a signing key does not agree");
+            .expect_err("a signing key does not decapsulate");
         assert_eq!(err.code(), codes::CRYPTO_4060, "{err:?}");
-        assert_eq!(host.calls("dh_agree"), 0);
+        assert_eq!(host.calls("decapsulate"), 0);
         custody.destroy_key(signing.clone()).await.unwrap();
         let err = custody.public_key(signing).await.expect_err("destroyed");
         assert_eq!(err.code(), codes::CRYPTO_4006, "{err:?}");
@@ -608,19 +593,30 @@ mod tests {
     /// The oracles reject malformed inputs with `SCP-VALID-7005`.
     #[test]
     fn oracles_reject_malformed_input() {
-        let point = P256SecretKey::from_scalar_bytes(&[3u8; 32])
-            .unwrap()
-            .public_key();
         // x = 2^256 − 1 is above the field prime, so no point has it.
         let mut off_field = vec![0xffu8; 33];
         off_field[0] = 0x02;
+        let composite =
+            scp_crypto::seed::CompositeSeed::from_bytes(&zeroize::Zeroizing::new([0x31; 32]))
+                .unwrap()
+                .signing_key()
+                .unwrap()
+                .public_key()
+                .as_bytes()
+                .to_vec();
+        let message = b"m".to_vec();
+        let active = "SCP-ACTIVE-SIGNATURE-V1".to_owned();
         for err in [
-            testing_p256_verify_strict(off_field, vec![0; 32], vec![0; 64]).unwrap_err(),
-            testing_p256_verify_strict(point.to_compressed().to_vec(), vec![0; 31], vec![0; 64])
+            testing_composite_verify(off_field, message.clone(), active.clone(), vec![0; 4732])
                 .unwrap_err(),
-            testing_p256_ecdh(vec![0; 32], point.to_uncompressed().to_vec()).unwrap_err(),
-            testing_p256_ecdh(vec![1; 31], point.to_uncompressed().to_vec()).unwrap_err(),
-            testing_p256_ecdh(vec![1; 32], point.to_compressed().to_vec()).unwrap_err(),
+            testing_composite_verify(
+                composite.clone(),
+                message.clone(),
+                "SCP-NOPE".to_owned(),
+                vec![0; 4732],
+            )
+            .unwrap_err(),
+            testing_composite_verify(composite, message, active, vec![0; 64]).unwrap_err(),
         ] {
             assert_eq!(err.code(), codes::VALID_7005, "{err:?}");
         }
@@ -694,7 +690,7 @@ mod tests {
         let host = Arc::new(FakeHost::default());
         let first = custody_over(&host, "software");
         let key = first
-            .generate_keypair(CustodyKeyType::P256)
+            .generate_keypair(CustodyKeyType::CompositeSigning)
             .await
             .expect("mint");
         let minted = first.public_key(key.clone()).await.expect("public key");

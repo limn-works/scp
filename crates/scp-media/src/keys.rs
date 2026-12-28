@@ -276,18 +276,28 @@ mod tests {
 
     const TEST_KEY_LENGTH: usize = 32;
 
+    /// The MLKEM1024-P384 wrapping public key a fixture member publishes in
+    /// its leaf's `0xFF01` extension (spec 09 §9.16.1), derived from
+    /// `SHA-256(label)`.
+    fn wrapping_key_for(
+        label: &str,
+    ) -> Result<
+        scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
+        scp_crypto::mlkem1024p384::KemError,
+    > {
+        use sha2::{Digest, Sha256};
+        scp_crypto::mlkem1024p384::derive_key_pair(&Sha256::digest(label.as_bytes()))
+            .map(|key| key.public_key())
+    }
+
     // -- Basic export -------------------------------------------------------
 
     #[test]
     #[allow(clippy::unwrap_used)]
     fn export_media_keys_returns_key_material() {
         let cred = test_credential("alice");
-        let group = create_group(
-            &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
-            &SystemClock,
-        )
-        .unwrap();
+        let group =
+            create_group(&cred, &wrapping_key_for(&cred.did).unwrap(), &SystemClock).unwrap();
 
         let result = export_media_keys(&group, b"ctx-1", TEST_KEY_LENGTH);
         assert!(
@@ -305,12 +315,8 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     fn export_media_keys_contains_dtls_srtp_keys_epoch_and_context_id() {
         let cred = test_credential("alice");
-        let group = create_group(
-            &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
-            &SystemClock,
-        )
-        .unwrap();
+        let group =
+            create_group(&cred, &wrapping_key_for(&cred.did).unwrap(), &SystemClock).unwrap();
 
         let keys = export_media_keys(&group, b"ctx-1", TEST_KEY_LENGTH).unwrap();
 
@@ -328,12 +334,8 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     fn export_different_lengths() {
         let cred = test_credential("alice");
-        let group = create_group(
-            &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
-            &SystemClock,
-        )
-        .unwrap();
+        let group =
+            create_group(&cred, &wrapping_key_for(&cred.did).unwrap(), &SystemClock).unwrap();
 
         for &len in &[16, 32, 48, 64, 128] {
             let keys = export_media_keys(&group, b"ctx-1", len).unwrap();
@@ -351,12 +353,8 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     fn different_contexts_produce_different_keys() {
         let cred = test_credential("alice");
-        let group = create_group(
-            &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
-            &SystemClock,
-        )
-        .unwrap();
+        let group =
+            create_group(&cred, &wrapping_key_for(&cred.did).unwrap(), &SystemClock).unwrap();
 
         let keys_a = export_media_keys(&group, b"ctx-1", TEST_KEY_LENGTH).unwrap();
         let keys_b = export_media_keys(&group, b"ctx-2", TEST_KEY_LENGTH).unwrap();
@@ -373,12 +371,8 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     fn epoch_advances_after_member_add() {
         let cred = test_credential("alice");
-        let mut group = create_group(
-            &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
-            &SystemClock,
-        )
-        .unwrap();
+        let mut group =
+            create_group(&cred, &wrapping_key_for(&cred.did).unwrap(), &SystemClock).unwrap();
 
         let keys_before = export_media_keys(&group, b"ctx-1", TEST_KEY_LENGTH).unwrap();
         assert_eq!(keys_before.epoch, 0);
@@ -387,7 +381,7 @@ mod tests {
         let bob_cred = test_credential("bob");
         let (bob_kp_bundle, _bob_signer, _bob_provider) = generate_key_package(
             &bob_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &wrapping_key_for(&bob_cred.did).unwrap(),
             &SystemClock,
         )
         .unwrap();
@@ -406,18 +400,14 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     fn epoch_advances_after_member_removal() {
         let cred = test_credential("alice");
-        let mut group = create_group(
-            &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
-            &SystemClock,
-        )
-        .unwrap();
+        let mut group =
+            create_group(&cred, &wrapping_key_for(&cred.did).unwrap(), &SystemClock).unwrap();
 
         // Add Bob.
         let bob_cred = test_credential("bob");
         let (bob_kp_bundle, _bob_signer, _bob_provider) = generate_key_package(
             &bob_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &wrapping_key_for(&bob_cred.did).unwrap(),
             &SystemClock,
         )
         .unwrap();
@@ -454,12 +444,8 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     fn same_epoch_produces_same_keys() {
         let cred = test_credential("alice");
-        let group = create_group(
-            &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
-            &SystemClock,
-        )
-        .unwrap();
+        let group =
+            create_group(&cred, &wrapping_key_for(&cred.did).unwrap(), &SystemClock).unwrap();
 
         let keys_1 = export_media_keys(&group, b"ctx-1", TEST_KEY_LENGTH).unwrap();
         let keys_2 = export_media_keys(&group, b"ctx-1", TEST_KEY_LENGTH).unwrap();
@@ -479,7 +465,7 @@ mod tests {
         let alice_cred = test_credential("alice");
         let mut alice_group = create_group(
             &alice_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
+            &wrapping_key_for(&alice_cred.did).unwrap(),
             &SystemClock,
         )
         .unwrap();
@@ -487,7 +473,7 @@ mod tests {
         let bob_cred = test_credential("bob");
         let (bob_kp_bundle, bob_signer, bob_provider) = generate_key_package(
             &bob_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &wrapping_key_for(&bob_cred.did).unwrap(),
             &SystemClock,
         )
         .unwrap();
@@ -514,12 +500,8 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     fn export_on_destroyed_group_fails() {
         let cred = test_credential("alice");
-        let mut group = create_group(
-            &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
-            &SystemClock,
-        )
-        .unwrap();
+        let mut group =
+            create_group(&cred, &wrapping_key_for(&cred.did).unwrap(), &SystemClock).unwrap();
         destroy_group(&mut group).unwrap();
 
         let result = export_media_keys(&group, b"ctx-1", TEST_KEY_LENGTH);
@@ -536,12 +518,8 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     fn export_with_excessive_key_length_fails() {
         let cred = test_credential("alice");
-        let group = create_group(
-            &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
-            &SystemClock,
-        )
-        .unwrap();
+        let group =
+            create_group(&cred, &wrapping_key_for(&cred.did).unwrap(), &SystemClock).unwrap();
 
         let result = export_media_keys(&group, b"ctx-1", 70_000);
         assert!(
@@ -560,12 +538,8 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     fn export_with_key_length_below_minimum_fails() {
         let cred = test_credential("alice");
-        let group = create_group(
-            &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
-            &SystemClock,
-        )
-        .unwrap();
+        let group =
+            create_group(&cred, &wrapping_key_for(&cred.did).unwrap(), &SystemClock).unwrap();
 
         for &too_short in &[0, 1, 8, 15] {
             let result = export_media_keys(&group, b"ctx-1", too_short);
@@ -586,12 +560,8 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     fn export_with_minimum_key_length_succeeds() {
         let cred = test_credential("alice");
-        let group = create_group(
-            &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
-            &SystemClock,
-        )
-        .unwrap();
+        let group =
+            create_group(&cred, &wrapping_key_for(&cred.did).unwrap(), &SystemClock).unwrap();
 
         let result = export_media_keys(&group, b"ctx-1", MIN_KEY_LENGTH);
         assert!(result.is_ok(), "minimum key length should succeed");
@@ -602,12 +572,8 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     fn export_with_empty_context_succeeds() {
         let cred = test_credential("alice");
-        let group = create_group(
-            &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
-            &SystemClock,
-        )
-        .unwrap();
+        let group =
+            create_group(&cred, &wrapping_key_for(&cred.did).unwrap(), &SystemClock).unwrap();
 
         let result = export_media_keys(&group, b"", TEST_KEY_LENGTH);
         assert!(result.is_ok(), "empty context bytes should be valid");
@@ -619,12 +585,8 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     fn debug_output_redacts_key_material() {
         let cred = test_credential("alice");
-        let group = create_group(
-            &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
-            &SystemClock,
-        )
-        .unwrap();
+        let group =
+            create_group(&cred, &wrapping_key_for(&cred.did).unwrap(), &SystemClock).unwrap();
 
         let keys = export_media_keys(&group, b"ctx-1", TEST_KEY_LENGTH).unwrap();
         let debug_output = format!("{keys:?}");

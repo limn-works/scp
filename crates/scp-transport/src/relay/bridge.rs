@@ -251,6 +251,204 @@ pub fn verify_bridge_registration(
 }
 
 // ---------------------------------------------------------------------------
+// Composite BRIDGE_REGISTER (§10.12.4), beside the Ed25519 registration
+// ---------------------------------------------------------------------------
+//
+// The registration the production path signs and verifies is the Ed25519
+// `BridgeRegistration` above. `CompositeBridgeRegistration` is the §10.12.4
+// structure, with its composite signer and verifier and no production caller;
+// SCP-406 moves the `BRIDGE_REGISTER` frame onto it.
+
+/// Length of the composite `BRIDGE_REGISTER` preimage (§10.12.4: 2,784 bytes).
+///
+/// The 23-byte prefix, the 32-byte identifier, the 2,689-byte composite public
+/// key, the 32-byte routing id and the 8-byte timestamp.
+pub const COMPOSITE_BRIDGE_REGISTER_PREIMAGE_LEN: usize =
+    BRIDGE_REGISTER_SIGN_PREFIX.len() + 32 + scp_crypto::composite::PUBLIC_KEY_LEN + 32 + 8;
+
+const _: () = assert!(COMPOSITE_BRIDGE_REGISTER_PREIMAGE_LEN == 2784);
+
+/// The signed fields of a `BRIDGE_REGISTER` under §10.12.4.
+///
+/// The registrant's identifier, its 2,689-byte composite `#active` public key,
+/// and a 4,732-byte signature field over [`composite_bridge_register_preimage`]
+/// under `SCP-ACTIVE-SIGNATURE-V1` (`09-security-model.md` §9.5).
+///
+/// Its `MessagePack` form names the fields as the frame does. Decoding refuses
+/// a `public_key` that is not a valid 2,689-byte composite key and a
+/// `signature` that is not a §9.5 signature field.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CompositeBridgeRegistration {
+    /// The routing ID to register.
+    #[serde(with = "serde_bytes")]
+    pub routing_id: [u8; 32],
+
+    /// The registrant's 32-byte inception-derived identifier (§9.7.4.2 R13).
+    #[serde(with = "serde_bytes")]
+    pub identifier: [u8; 32],
+
+    /// The registrant's composite `#active` public key.
+    #[serde(with = "composite_public_key_bytes")]
+    pub public_key: scp_crypto::composite::CompositePublicKey,
+
+    /// The signature field over the preimage.
+    #[serde(with = "scp_protocol::crypto::signature_serde::bytes")]
+    pub signature: scp_crypto::signature_field::ScpSignature,
+
+    /// Unix timestamp (seconds) inside the preimage; within 60 seconds of
+    /// the verifier's clock.
+    pub timestamp: u64,
+}
+
+/// Serde for a [`CompositePublicKey`](scp_crypto::composite::CompositePublicKey)
+/// field: its 2,689 bytes as one `bin`, decoded through `from_bytes`, which
+/// refuses another length and an invalid P-384 point (§9.5 "Key validation").
+mod composite_public_key_bytes {
+    use scp_crypto::composite::CompositePublicKey;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        key: &CompositePublicKey,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(key.as_bytes())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<CompositePublicKey, D::Error> {
+        let bytes: serde_bytes::ByteBuf = serde::Deserialize::deserialize(deserializer)?;
+        CompositePublicKey::from_bytes(&bytes).map_err(serde::de::Error::custom)
+    }
+}
+
+impl CompositeBridgeRegistration {
+    /// The `MessagePack` map of the registration's fields.
+    ///
+    /// # Errors
+    ///
+    /// The encoder's.
+    pub fn to_msgpack(&self) -> Result<Vec<u8>, rmp_serde::encode::Error> {
+        rmp_serde::to_vec_named(self)
+    }
+
+    /// Decodes the `MessagePack` map, refusing a key or signature field of
+    /// another length or form.
+    ///
+    /// # Errors
+    ///
+    /// The decoder's, for a malformed map, key or signature field.
+    pub fn from_msgpack(bytes: &[u8]) -> Result<Self, rmp_serde::decode::Error> {
+        rmp_serde::from_slice(bytes)
+    }
+}
+
+/// The composite `BRIDGE_REGISTER` preimage, 2,784 bytes (§10.12.4).
+///
+/// `"SCP-BRIDGE-REGISTER-V1:" || identifier || public_key || routing_id ||
+/// BE64(timestamp)` (§10.12.4 "Authentication"). A signer signs these bytes,
+/// never a digest of them.
+#[must_use]
+pub fn composite_bridge_register_preimage(
+    identifier: &[u8; 32],
+    public_key: &scp_crypto::composite::CompositePublicKey,
+    routing_id: &[u8; 32],
+    timestamp: u64,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(COMPOSITE_BRIDGE_REGISTER_PREIMAGE_LEN);
+    buf.extend_from_slice(BRIDGE_REGISTER_SIGN_PREFIX);
+    buf.extend_from_slice(identifier);
+    buf.extend_from_slice(public_key.as_bytes());
+    buf.extend_from_slice(routing_id);
+    buf.extend_from_slice(&timestamp.to_be_bytes());
+    buf
+}
+
+/// The identity routing id of `identifier`, `SHA-256("scp:did:" ||
+/// identifier)` (§10.12.4.1, §9.7.4.2 R13).
+#[must_use]
+pub fn identity_routing_id(identifier: &[u8; 32]) -> [u8; 32] {
+    scp_kel::routing_id(
+        scp_kel::RoutingKind::KeyEvents,
+        &scp_did::Identifier::from_bytes(*identifier),
+    )
+}
+
+/// Signs a composite registration of `identifier` at its identity routing
+/// id with `signer`, the identity's composite `#active` key (a custody signs
+/// through `scp_platform::CompositeCustodySigner`).
+///
+/// # Errors
+///
+/// The signer's [`SignError`](scp_crypto::SignError).
+pub async fn sign_composite_bridge_registration<S: scp_crypto::CompositeSigner + ?Sized>(
+    signer: &S,
+    identifier: [u8; 32],
+    timestamp: u64,
+) -> Result<CompositeBridgeRegistration, scp_crypto::SignError> {
+    let routing_id = identity_routing_id(&identifier);
+    let public_key = signer.public_key().clone();
+    let preimage =
+        composite_bridge_register_preimage(&identifier, &public_key, &routing_id, timestamp);
+    let signature = signer
+        .sign(&preimage, scp_crypto::SignatureContext::Active)
+        .await?;
+    Ok(CompositeBridgeRegistration {
+        routing_id,
+        identifier,
+        public_key,
+        signature,
+        timestamp,
+    })
+}
+
+/// Verifies a composite registration (§10.12.4).
+///
+/// The timestamp is within `BRIDGE_REGISTER_REPLAY_WINDOW_SECS` of
+/// `server_time_secs`, the identifier derives the claimed `routing_id`, and
+/// the composite signature verifies over [`composite_bridge_register_preimage`]
+/// under the carried key and `SCP-ACTIVE-SIGNATURE-V1`.
+///
+/// Like [`verify_bridge_registration`], it does not resolve the registrant's
+/// key state, so it does not check that the carried key is the identity's
+/// `Current` `#active` key (§10.12.4 step 2).
+///
+/// # Errors
+///
+/// [`BridgeAuthError`] naming the failed check.
+pub fn verify_composite_bridge_registration(
+    registration: &CompositeBridgeRegistration,
+    server_time_secs: u64,
+) -> Result<(), BridgeAuthError> {
+    if server_time_secs.abs_diff(registration.timestamp) > BRIDGE_REGISTER_REPLAY_WINDOW_SECS {
+        return Err(BridgeAuthError::TimestampExpired {
+            registration_ts: registration.timestamp,
+            server_ts: server_time_secs,
+        });
+    }
+    let derived = identity_routing_id(&registration.identifier);
+    if derived != registration.routing_id {
+        return Err(BridgeAuthError::RoutingIdMismatch {
+            claimed: registration.routing_id,
+            derived,
+        });
+    }
+    let preimage = composite_bridge_register_preimage(
+        &registration.identifier,
+        &registration.public_key,
+        &registration.routing_id,
+        registration.timestamp,
+    );
+    scp_crypto::composite::verify(
+        &registration.public_key,
+        &preimage,
+        scp_crypto::SignatureContext::Active,
+        registration.signature.signature(),
+    )
+    .map_err(|e| BridgeAuthError::InvalidSignature(format!("signature verification failed: {e}")))
+}
+
+// ---------------------------------------------------------------------------
 // BridgeRegistry — server-side state tracking registered bridges
 // ---------------------------------------------------------------------------
 
@@ -1216,5 +1414,206 @@ mod tests {
         let other_reg = make_registration(&other_key, now);
         let result2 = registry.register(&other_reg, 2).await;
         assert!(result2.is_ok());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod composite_tests {
+    use scp_crypto::SignatureContext;
+    use scp_crypto::composite::{CompositeSignature, CompositeSigningKey, MLDSA87_SIGNATURE_LEN};
+    use scp_crypto::seed::CompositeSeed;
+    use scp_crypto::signature_field::ScpSignature;
+    use sha2::{Digest, Sha256};
+    use zeroize::Zeroizing;
+
+    use super::*;
+
+    const NOW: u64 = 1_700_000_000;
+    const IDENTIFIER: [u8; 32] = [0x42; 32];
+
+    fn key() -> CompositeSigningKey {
+        CompositeSeed::from_bytes(&Zeroizing::new([0x42; 32]))
+            .unwrap()
+            .signing_key()
+            .unwrap()
+    }
+
+    /// `SHA-256("scp:did:" || identifier)`, recomposed from §10.12.4.1.
+    fn oracle_routing_id(identifier: &[u8; 32]) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(b"scp:did:")
+            .chain_update(identifier)
+            .finalize()
+            .into()
+    }
+
+    /// A registration of [`IDENTIFIER`] whose signature field is `sign`'s
+    /// output over its preimage.
+    fn registration_with(
+        sign: impl FnOnce(&CompositeSigningKey, &[u8]) -> CompositeSignature,
+    ) -> CompositeBridgeRegistration {
+        let key = key();
+        let public_key = key.public_key();
+        let routing_id = oracle_routing_id(&IDENTIFIER);
+        let preimage =
+            composite_bridge_register_preimage(&IDENTIFIER, &public_key, &routing_id, NOW);
+        CompositeBridgeRegistration {
+            routing_id,
+            identifier: IDENTIFIER,
+            public_key,
+            signature: ScpSignature::from_composite(&sign(&key, &preimage)).unwrap(),
+            timestamp: NOW,
+        }
+    }
+
+    /// The preimage is 2,784 bytes and equals the bytes its definition names.
+    #[test]
+    fn composite_bridge_register_preimage_is_2784_bytes_built_from_its_definition() {
+        let public_key = key().public_key();
+        let preimage = composite_bridge_register_preimage(
+            &IDENTIFIER,
+            &public_key,
+            &[0xAA; 32],
+            0x0102_0304_0506_0708,
+        );
+        let mut expected = b"SCP-BRIDGE-REGISTER-V1:".to_vec();
+        expected.extend_from_slice(&IDENTIFIER);
+        expected.extend_from_slice(public_key.as_bytes());
+        expected.extend_from_slice(&[0xAA; 32]);
+        expected.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(preimage.len(), 2784);
+        assert_eq!(preimage, expected);
+    }
+
+    /// A registration signed through the `CompositeSigner` trait under the
+    /// carried key is accepted, at the oracle's routing id, and survives its
+    /// `MessagePack` form.
+    #[tokio::test]
+    async fn composite_registration_signed_under_the_carried_key_is_accepted() {
+        let reg = sign_composite_bridge_registration(&key(), IDENTIFIER, NOW)
+            .await
+            .unwrap();
+        assert_eq!(reg.routing_id, oracle_routing_id(&IDENTIFIER));
+        assert_eq!(reg.signature.as_bytes().len(), 4732);
+        assert_eq!(reg.public_key.as_bytes().len(), 2689);
+        verify_composite_bridge_registration(&reg, NOW).unwrap();
+        let decoded =
+            CompositeBridgeRegistration::from_msgpack(&reg.to_msgpack().unwrap()).unwrap();
+        assert_eq!(decoded, reg);
+        verify_composite_bridge_registration(&decoded, NOW + 60).unwrap();
+    }
+
+    #[test]
+    fn composite_registration_refuses_a_signature_over_the_preimage_digest() {
+        let reg = registration_with(|key, m| {
+            key.sign(&Sha256::digest(m), SignatureContext::Active)
+                .unwrap()
+        });
+        assert!(matches!(
+            verify_composite_bridge_registration(&reg, NOW),
+            Err(BridgeAuthError::InvalidSignature(_))
+        ));
+    }
+
+    #[test]
+    fn composite_registration_refuses_a_signature_under_another_context() {
+        let reg = registration_with(|key, m| key.sign(m, SignatureContext::Host).unwrap());
+        assert!(matches!(
+            verify_composite_bridge_registration(&reg, NOW),
+            Err(BridgeAuthError::InvalidSignature(_))
+        ));
+    }
+
+    /// The ML-DSA-87 part of a signature over another message and the P-384
+    /// part of one over this preimage: the P-384 part alone verifies.
+    #[test]
+    fn composite_registration_refuses_a_signature_whose_p384_part_alone_verifies() {
+        let reg = registration_with(|key, m| {
+            let genuine = key.sign(m, SignatureContext::Active).unwrap();
+            let other = key
+                .sign(b"another message", SignatureContext::Active)
+                .unwrap();
+            let mut spliced = other.as_bytes()[..MLDSA87_SIGNATURE_LEN].to_vec();
+            spliced.extend_from_slice(&genuine.as_bytes()[MLDSA87_SIGNATURE_LEN..]);
+            CompositeSignature::from_published_bytes(spliced)
+        });
+        assert!(matches!(
+            verify_composite_bridge_registration(&reg, NOW),
+            Err(BridgeAuthError::InvalidSignature(_))
+        ));
+    }
+
+    #[test]
+    fn composite_registration_refuses_another_routing_id_and_a_stale_timestamp() {
+        let mut reg = registration_with(|key, m| key.sign(m, SignatureContext::Active).unwrap());
+        assert!(matches!(
+            verify_composite_bridge_registration(&reg, NOW + 61),
+            Err(BridgeAuthError::TimestampExpired { .. })
+        ));
+        reg.routing_id = [0xFF; 32];
+        assert!(matches!(
+            verify_composite_bridge_registration(&reg, NOW),
+            Err(BridgeAuthError::RoutingIdMismatch { .. })
+        ));
+    }
+
+    /// The registration's `MessagePack` map with the key and signature field
+    /// given as raw bytes.
+    fn raw(public_key: Vec<u8>, signature: Vec<u8>) -> Vec<u8> {
+        #[derive(serde::Serialize)]
+        struct Raw {
+            #[serde(with = "serde_bytes")]
+            routing_id: [u8; 32],
+            #[serde(with = "serde_bytes")]
+            identifier: [u8; 32],
+            #[serde(with = "serde_bytes")]
+            public_key: Vec<u8>,
+            #[serde(with = "serde_bytes")]
+            signature: Vec<u8>,
+            timestamp: u64,
+        }
+        rmp_serde::to_vec_named(&Raw {
+            routing_id: oracle_routing_id(&IDENTIFIER),
+            identifier: IDENTIFIER,
+            public_key,
+            signature,
+            timestamp: NOW,
+        })
+        .unwrap()
+    }
+
+    /// Decoding refuses a 2,688- or 2,690-byte key.
+    #[test]
+    fn composite_registration_refuses_a_key_of_another_length_at_decode() {
+        let reg = registration_with(|key, m| key.sign(m, SignatureContext::Active).unwrap());
+        let key = reg.public_key.as_bytes().to_vec();
+        let field = reg.signature.as_bytes().to_vec();
+        assert!(
+            CompositeBridgeRegistration::from_msgpack(&raw(key.clone(), field.clone())).is_ok()
+        );
+        let mut long = key.clone();
+        long.push(0);
+        for bad in [key[..2688].to_vec(), long] {
+            assert!(CompositeBridgeRegistration::from_msgpack(&raw(bad, field.clone())).is_err());
+        }
+    }
+
+    /// Decoding refuses a signature field with a nonzero fill byte, a `len`
+    /// above 4,730, or 4,731 bytes.
+    #[test]
+    fn composite_registration_refuses_a_malformed_signature_field_at_decode() {
+        let reg = registration_with(|key, m| key.sign(m, SignatureContext::Active).unwrap());
+        let key = reg.public_key.as_bytes().to_vec();
+        let field = reg.signature.as_bytes().to_vec();
+        // A `len` shorter than the signature leaves nonzero signature bytes
+        // in the fill.
+        let mut nonzero_fill = field.clone();
+        nonzero_fill[..2].copy_from_slice(&4000u16.to_be_bytes());
+        let mut long_len = field.clone();
+        long_len[..2].copy_from_slice(&4731u16.to_be_bytes());
+        for bad in [nonzero_fill, long_len, field[..4731].to_vec()] {
+            assert!(CompositeBridgeRegistration::from_msgpack(&raw(key.clone(), bad)).is_err());
+        }
     }
 }

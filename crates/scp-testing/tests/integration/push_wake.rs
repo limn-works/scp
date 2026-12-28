@@ -1181,7 +1181,7 @@ async fn publish_alice_key_request(m: &Members, url: &str) {
     };
 
     let epoch = m.bob.manager.local_mls_epoch(&m.ctx_id).await.unwrap();
-    let (wrapping_pubkey, _wrapping_secret) = generate_wrapping_keypair();
+    let (wrapping_pubkey, _wrapping_secret) = generate_wrapping_keypair().unwrap();
     let nonce = [7u8; 16];
     let timestamp = now_secs();
     let hash = compute_request_hash(

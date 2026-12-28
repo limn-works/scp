@@ -249,7 +249,7 @@ fn media_session_mls_key_derivation() {
     .expect("alice credential");
     let mut alice_group = create_group(
         &alice_cred,
-        &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
+        &scp_testing::helpers::wrapping_key_for(&alice_cred.did),
         &scp_clock::SystemClock,
     )
     .expect("create group");
@@ -263,7 +263,7 @@ fn media_session_mls_key_derivation() {
     .expect("bob credential");
     let (bob_kp_bundle, bob_signer, bob_provider) = generate_key_package(
         &bob_cred,
-        &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+        &scp_testing::helpers::wrapping_key_for(&bob_cred.did),
         &scp_clock::SystemClock,
     )
     .expect("bob key package");
@@ -347,17 +347,17 @@ async fn platform_key_custody_sign_and_verify() {
         "signature must verify correctly"
     );
 
-    // -- Generate HPKE P-256 keypair --
+    // -- Generate an MLKEM1024-P384 HPKE keypair (§9.5 "HPKE") --
     let x_handle = custody
-        .generate_keypair(KeyType::HpkeP256)
+        .generate_keypair(KeyType::HpkeMlKem1024P384)
         .await
-        .expect("generate HPKE P-256 key");
+        .expect("generate MLKEM1024-P384 HPKE key");
 
     let x_pubkey = custody
         .public_key(&x_handle)
         .await
-        .expect("get HPKE P-256 public key");
-    assert_eq!(x_pubkey.as_bytes().len(), 65);
+        .expect("get MLKEM1024-P384 HPKE public key");
+    assert_eq!(x_pubkey.as_bytes().len(), 1_665);
 
     // -- Verify custody type --
     let custody_type = custody.custody_type(&ed_handle);
@@ -560,7 +560,7 @@ fn media_session_keys_derived_from_mls_group_state() {
     .expect("alice cred");
     let mut alice_group = create_group(
         &alice_cred,
-        &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
+        &scp_testing::helpers::wrapping_key_for(&alice_cred.did),
         &scp_clock::SystemClock,
     )
     .expect("alice group");
@@ -573,7 +573,7 @@ fn media_session_keys_derived_from_mls_group_state() {
     .expect("bob cred");
     let (bob_kp_bundle, bob_signer, bob_provider) = generate_key_package(
         &bob_cred,
-        &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+        &scp_testing::helpers::wrapping_key_for(&bob_cred.did),
         &scp_clock::SystemClock,
     )
     .expect("bob kp");

@@ -4,11 +4,14 @@
 //! ```text
 //! subscriber_digest   = SHA-256("SCP-SUBSCRIBER-SUBMIT-V1:" ‖ genesis_hash ‖ sender (32)
 //!                               ‖ key_state_head (32) ‖ ad (99) ‖ SHA-256(payload))
-//! subscriber_envelope = ad (99) ‖ key_state_head (32) ‖ signature (64)
+//! subscriber_envelope = ad (99) ‖ key_state_head (32) ‖ signature (4,732)
 //!                       ‖ BE32(len(payload)) ‖ payload
 //! ```
 //!
-//! A subscriber's `#active` key signs `subscriber_digest`. A member verifies
+//! A subscriber's `#active` key signs `subscriber_digest`: its composite
+//! signature (`09-security-model.md` §9.5) covers the whole preimage the
+//! digest hashes, under `SCP-ACTIVE-SIGNATURE-V1`, and `subscriber_digest`
+//! names the structure. A member verifies
 //! a subscriber item in its chain as log-anchored evidence at
 //! `key_state_head` (`09-security-model.md` §9.7.1), which
 //! [`Submission::check`] does for the subscriber role, with the header
@@ -18,7 +21,8 @@
 
 use std::time::SystemTime;
 
-use scp_crypto::p256::{P256Error, P256PublicKey, SIGNATURE_LEN, verify_prehash_strict};
+use scp_crypto::composite::CompositePublicKey;
+use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature, SignatureFieldError};
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
@@ -31,6 +35,8 @@ use crate::bytes::{Reader, put_var};
 use crate::crypto::anchored_key::{
     AnchoredKey, AnchoredKeyError, FreshState, active_at, current_active,
 };
+use crate::crypto::canonical::SignedPreimage;
+use crate::crypto::class_arm::verifies;
 
 /// The domain separator of `subscriber_digest`.
 pub const SUBSCRIBER_SUBMIT_TAG: &[u8; 25] = b"SCP-SUBSCRIBER-SUBMIT-V1:";
@@ -43,9 +49,10 @@ pub const SUBSCRIBER_SUBMIT_TAG: &[u8; 25] = b"SCP-SUBSCRIBER-SUBMIT-V1:";
 /// literal does not compile:
 ///
 /// ```compile_fail,E0451
+/// use scp_crypto::signature_field::ScpSignature;
 /// use scp_protocol::context::{SubmitAd, SubscriberEnvelope};
-/// fn forge(ad: SubmitAd) -> SubscriberEnvelope {
-///     SubscriberEnvelope { ad, key_state_head: [0; 32], signature: [0; 64], payload: Vec::new() }
+/// fn forge(ad: SubmitAd, signature: ScpSignature) -> SubscriberEnvelope {
+///     SubscriberEnvelope { ad, key_state_head: [0; 32], signature, payload: Vec::new() }
 /// }
 /// ```
 ///
@@ -62,8 +69,8 @@ pub struct SubscriberEnvelope {
     /// The preimage digest of the subscriber's key-event log event whose
     /// `#active` key signs.
     pub(super) key_state_head: [u8; 32],
-    /// The signature over `subscriber_digest`.
-    pub(super) signature: [u8; SIGNATURE_LEN],
+    /// The composite signature over `subscriber_digest`'s preimage.
+    pub(super) signature: ScpSignature,
     /// The submitted content.
     pub(super) payload: Vec<u8>,
 }
@@ -77,9 +84,14 @@ pub enum SubscriberSignatureError {
     /// The signer's key could not be read at `key_state_head`.
     #[error("subscriber key: {0}")]
     Key(#[from] AnchoredKeyError),
-    /// The signature does not verify under that key.
-    #[error("subscriber signature: {0}")]
-    Signature(#[from] P256Error),
+    /// The signature is not that key's composite signature over the
+    /// `subscriber_digest` preimage under `SCP-ACTIVE-SIGNATURE-V1` (§9.5).
+    #[error("subscriber signature does not verify")]
+    Signature,
+    /// The 4,732-byte signature field breaks §9.5's rules: a `len` above
+    /// 4,730 or a nonzero fill byte.
+    #[error("subscriber signature field: {0}")]
+    Field(#[from] SignatureFieldError),
     /// The subscriber's chain lists the key `Compromised{from}`, and the
     /// caller holds no first-seen record for the item.
     #[error("subscriber key is Compromised from {from} and the item has no first-seen record")]
@@ -89,22 +101,23 @@ pub enum SubscriberSignatureError {
     },
 }
 
-/// `subscriber_digest` over an envelope's signed fields.
-fn subscriber_digest(
+/// The preimage `subscriber_digest` hashes, the message the subscriber's
+/// `#active` key signs whole (§9.5).
+fn subscriber_preimage(
     genesis_hash: &[u8; 32],
     sender: &Identifier,
     key_state_head: &[u8; 32],
     ad: &SubmitAd,
     payload: &[u8],
-) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(SUBSCRIBER_SUBMIT_TAG);
-    hasher.update(genesis_hash);
-    hasher.update(sender.as_bytes());
-    hasher.update(key_state_head);
-    hasher.update(ad.encode());
-    hasher.update(Sha256::digest(payload));
-    hasher.finalize().into()
+) -> SignedPreimage {
+    let mut out = Vec::with_capacity(SUBSCRIBER_SUBMIT_TAG.len() + 32 * 4 + SUBMIT_AD_LEN);
+    out.extend_from_slice(SUBSCRIBER_SUBMIT_TAG);
+    out.extend_from_slice(genesis_hash);
+    out.extend_from_slice(sender.as_bytes());
+    out.extend_from_slice(key_state_head);
+    out.extend_from_slice(&ad.encode());
+    out.extend_from_slice(&Sha256::digest(payload));
+    SignedPreimage::from_preimage_bytes(out)
 }
 
 impl SubscriberEnvelope {
@@ -121,9 +134,9 @@ impl SubscriberEnvelope {
         &self.key_state_head
     }
 
-    /// The signature over `subscriber_digest`.
+    /// The composite signature over `subscriber_digest`'s preimage.
     #[must_use]
-    pub const fn signature(&self) -> &[u8; SIGNATURE_LEN] {
+    pub const fn signature(&self) -> &ScpSignature {
         &self.signature
     }
 
@@ -141,10 +154,10 @@ impl SubscriberEnvelope {
     /// `BE32` length holds.
     pub fn encode(&self) -> Result<Vec<u8>, SubmissionError> {
         let mut out =
-            Vec::with_capacity(SUBMIT_AD_LEN + 32 + SIGNATURE_LEN + 4 + self.payload.len());
+            Vec::with_capacity(SUBMIT_AD_LEN + 32 + SCP_SIGNATURE_BYTES + 4 + self.payload.len());
         out.extend_from_slice(&self.ad.encode());
         out.extend_from_slice(&self.key_state_head);
-        out.extend_from_slice(&self.signature);
+        out.extend_from_slice(self.signature.as_bytes());
         put_var(&mut out, &self.payload)
             .ok_or(SubmissionError::FieldTooLong(SubmissionField::Payload))?;
         Ok(out)
@@ -155,15 +168,20 @@ impl SubscriberEnvelope {
     /// # Errors
     ///
     /// [`SubmissionError::Truncated`] naming the field the bytes end inside,
-    /// an `ad` error from [`SubmitAd::decode`], and
-    /// [`SubmissionError::TrailingBytes`].
+    /// an `ad` error from [`SubmitAd::decode`],
+    /// [`SubmissionError::SubscriberSignature`] with
+    /// [`SubscriberSignatureError::Field`] for a signature field §9.5
+    /// refuses, and [`SubmissionError::TrailingBytes`].
     pub fn decode(bytes: &[u8]) -> Result<Self, SubmissionError> {
         use SubmissionError::Truncated as Cut;
         use SubmissionField as F;
         let mut reader = Reader::new(bytes);
         let ad = SubmitAd::decode(&reader.array().ok_or(Cut(F::Ad))?)?;
         let key_state_head = reader.array().ok_or(Cut(F::KeyStateHead))?;
-        let signature = reader.array().ok_or(Cut(F::Signature))?;
+        let signature = reader
+            .array::<SCP_SIGNATURE_BYTES>()
+            .ok_or(Cut(F::Signature))?;
+        let signature = ScpSignature::decode(&signature).map_err(SubscriberSignatureError::from)?;
         let payload = read_var(&mut reader, Cut(F::PayloadLength), Cut(F::Payload))?;
         if reader.remaining() != 0 {
             return Err(SubmissionError::TrailingBytes(reader.remaining()));
@@ -176,11 +194,11 @@ impl SubscriberEnvelope {
         })
     }
 
-    /// `subscriber_digest` for the context `genesis_hash` and the subscriber
-    /// `sender`.
+    /// The `subscriber_digest` preimage for the context `genesis_hash` and
+    /// the subscriber `sender`.
     #[must_use]
-    pub(super) fn digest(&self, genesis_hash: &[u8; 32], sender: &Identifier) -> [u8; 32] {
-        subscriber_digest(
+    pub(super) fn preimage(&self, genesis_hash: &[u8; 32], sender: &Identifier) -> SignedPreimage {
+        subscriber_preimage(
             genesis_hash,
             sender,
             &self.key_state_head,
@@ -219,7 +237,8 @@ pub struct SubscriberEnvelopeFields<'a> {
 /// A subscriber submission before its `#active` key signs it
 /// (`05-contexts.md` §5.16.5 "Submission").
 ///
-/// The subscriber signs [`Self::digest`] and hands the signature to
+/// The subscriber signs [`Self::preimage`] whole under
+/// `SCP-ACTIVE-SIGNATURE-V1` and hands the signature to
 /// [`Self::signed`], which returns the submission only when the signature
 /// verifies under the `#active` key [`Self::new`] read at the key state's
 /// head. It is neither `Clone` nor `Copy`.
@@ -232,7 +251,7 @@ pub struct UnsignedSubscriberEnvelope {
     ad: SubmitAd,
     key_state_head: [u8; 32],
     payload: Vec<u8>,
-    key: P256PublicKey,
+    key: CompositePublicKey,
 }
 
 impl UnsignedSubscriberEnvelope {
@@ -246,13 +265,12 @@ impl UnsignedSubscriberEnvelope {
     /// [`SubmissionError::SubscriberSignature`] with
     /// [`AnchoredKeyError::StaleKeyState`] when `key_state` is not fresh at
     /// `now`, and with [`AnchoredKeyError::ActiveKey`] when the head lists no
-    /// single `Current` `#active` key on P-256. No `ResolvedState` produces it:
-    /// resolution refuses a snapshot without exactly one `Current`
+    /// single `Current` composite `#active` key. No `ResolvedState` produces
+    /// it: resolution refuses a snapshot without exactly one `Current`
     /// `#active` key (`09-security-model.md` §9.7.4.2 R3) and a key that is
-    /// no P-256 point (`scp-kel`'s `InvalidPoint` defect). The `Result`
-    /// stays because reading the key as a point is fallible inside this
-    /// crate; a reader that returns it without an error belongs to
-    /// `scp-kel`.
+    /// no composite key. The `Result` stays because reading the key is
+    /// fallible inside this crate; a reader that returns it without an error
+    /// belongs to `scp-kel`.
     pub fn new(fields: SubscriberEnvelopeFields<'_>) -> Result<Self, SubmissionError> {
         let sender = *fields.key_state.identifier();
         let key = FreshState::check(fields.key_state, fields.now)
@@ -277,11 +295,12 @@ impl UnsignedSubscriberEnvelope {
         })
     }
 
-    /// `subscriber_digest`: the bytes the subscriber's `#active` key signs,
-    /// and the bytes [`Submission::check`] verifies the signature over.
+    /// The `subscriber_digest` preimage: the bytes the subscriber's
+    /// `#active` key signs whole, and the bytes [`Submission::check`]
+    /// verifies the signature over (§9.5).
     #[must_use]
-    pub fn digest(&self) -> [u8; 32] {
-        subscriber_digest(
+    pub fn preimage(&self) -> SignedPreimage {
+        subscriber_preimage(
             self.genesis.genesis_hash(),
             &self.sender,
             &self.key_state_head,
@@ -290,9 +309,16 @@ impl UnsignedSubscriberEnvelope {
         )
     }
 
+    /// `subscriber_digest`, SHA-256 of [`Self::preimage`]: the structure's
+    /// name, not the signed message.
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        self.preimage().digest()
+    }
+
     /// The subscriber submission carrying `signature`, when its encoding
-    /// is no longer than `MAX_ITEM_BYTES` and `signature` verifies over
-    /// [`Self::digest`] in low-S form under the `#active` key at the key
+    /// is no longer than `MAX_ITEM_BYTES` and `signature` is the composite
+    /// signature over [`Self::preimage`] of the `#active` key at the key
     /// state's head.
     ///
     /// That key is `Current` at the head, which is `key_state_head`, so the
@@ -307,8 +333,9 @@ impl UnsignedSubscriberEnvelope {
     /// [`SubmissionError::SubscriberSignature`] with
     /// [`SubscriberSignatureError::Signature`] when the signature does not
     /// verify.
-    pub fn signed(self, signature: [u8; SIGNATURE_LEN]) -> Result<Submission, SubmissionError> {
-        let digest = self.digest();
+    pub fn signed(self, signature: ScpSignature) -> Result<Submission, SubmissionError> {
+        let preimage = self.preimage();
+        let verified = verifies(&self.key, &preimage, &signature);
         let envelope = SubscriberEnvelope {
             ad: self.ad,
             key_state_head: self.key_state_head,
@@ -325,8 +352,9 @@ impl UnsignedSubscriberEnvelope {
             mls: envelope.encode()?,
         };
         submission.encode()?;
-        verify_prehash_strict(&self.key, &digest, &signature)
-            .map_err(SubscriberSignatureError::from)?;
+        if !verified {
+            return Err(SubscriberSignatureError::Signature.into());
+        }
         Ok(submission)
     }
 }
@@ -336,10 +364,10 @@ impl Submission {
     /// `genesis_hash` comparison (§5.16.5): kind 0x02, whose `class` is 0 by
     /// decoding, `leaf_index` 0 (a subscriber holds no leaf), `mls` one
     /// subscriber envelope whose `ad` fields equal the submission's `kind`,
-    /// `class`, `sender_seq` and SHA-256(`side`), and whose signature over
-    /// `subscriber_digest` for `genesis` and `sender` verifies strictly
-    /// under the `#active` key `Current` at `key_state_head` on `sender`'s
-    /// chain in `key_state`.
+    /// `class`, `sender_seq` and SHA-256(`side`), and whose composite
+    /// signature over the `subscriber_digest` preimage for `genesis` and
+    /// `sender` verifies under the `#active` key `Current` at
+    /// `key_state_head` on `sender`'s chain in `key_state` (§9.5).
     ///
     /// # Errors
     ///
@@ -382,12 +410,13 @@ impl Submission {
                 return Err(SubscriberSignatureError::CompromisedUnrecorded { from }.into());
             }
         };
-        verify_prehash_strict(
+        if !verifies(
             &key,
-            &envelope.digest(genesis.genesis_hash(), &self.sender),
+            &envelope.preimage(genesis.genesis_hash(), &self.sender),
             &envelope.signature,
-        )
-        .map_err(SubscriberSignatureError::from)?;
+        ) {
+            return Err(SubscriberSignatureError::Signature.into());
+        }
         Ok(envelope)
     }
 }

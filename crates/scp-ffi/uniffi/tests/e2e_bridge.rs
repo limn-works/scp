@@ -541,12 +541,13 @@ async fn invite_member_seals_for_a_locally_minted_invitee() {
     );
     assert_eq!(
         bundle.enc.len(),
-        65,
-        "DHKEM(P-256) encapsulates a 65-byte uncompressed point (spec 05 §5.12.3.1)"
+        scp_crypto::mlkem1024p384::ENC_LEN,
+        "MLKEM1024-P384 encapsulates to 1,665 bytes (spec 09 §9.5)"
     );
     assert_eq!(
-        bundle.enc[0], 0x04,
-        "the encapsulated key is an uncompressed SEC1 point"
+        bundle.enc[scp_crypto::mlkem1024p384::MLKEM1024_CIPHERTEXT_LEN],
+        0x04,
+        "the encapsulation's P-384 part is an uncompressed SEC1 point"
     );
     assert!(
         !bundle.ciphertext.is_empty(),
@@ -1631,15 +1632,16 @@ async fn broadcast_key_request_requires_a_65_byte_p256_wrapping_key() {
         .await
         .unwrap();
 
-    // A 32-byte key (the retired X25519 width), a 64-byte key (the point
-    // without its 0x04 tag) and a 65-byte value off the curve are each a
-    // validation error with SCP-VALID-7007.
-    let mut off_curve = vec![0u8; 65];
-    off_curve[0] = 0x04;
+    // A 32-byte key, a 65-byte key and a 1,665-byte value whose ML-KEM part
+    // fails the FIPS 203 modulus check are each a validation error with
+    // SCP-VALID-7007 (spec 09 §9.5 "Key validation").
     for (case, key) in [
         ("32 bytes", vec![0x42; 32]),
-        ("64 bytes", vec![0x42; 64]),
-        ("off curve", off_curve),
+        ("65 bytes", vec![0x04; 65]),
+        (
+            "modulus check",
+            vec![0xFF; scp_crypto::mlkem1024p384::PUBLIC_KEY_LEN],
+        ),
     ] {
         match scp
             .broadcast_handle_key_request(Arc::clone(&handle), author.did(), subscriber.did(), key)
@@ -1648,7 +1650,7 @@ async fn broadcast_key_request_requires_a_65_byte_p256_wrapping_key() {
             Err(ScpError::Validation { msg, code }) => {
                 assert_eq!(code, "SCP-VALID-7007", "{case}");
                 assert!(
-                    msg.contains("must be a 65-byte uncompressed P-256 point"),
+                    msg.contains("must be a 1665-byte MLKEM1024-P384 public key"),
                     "{case}: {msg}"
                 );
             }
@@ -1656,8 +1658,9 @@ async fn broadcast_key_request_requires_a_65_byte_p256_wrapping_key() {
         }
     }
 
-    // A valid point is accepted, and its secret opens the sealed key.
-    let (public, secret) = scp_core::crypto::sender_keys::generate_wrapping_keypair();
+    // A valid key is accepted, and its 32-byte seed opens the sealed key.
+    let (public, private) = scp_core::crypto::sender_keys::generate_wrapping_keypair().unwrap();
+    let secret = *private.seed();
     let sealed_json = scp
         .broadcast_handle_key_request(
             Arc::clone(&handle),

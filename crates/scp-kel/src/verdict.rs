@@ -318,12 +318,12 @@ impl ResolvedState {
     }
 
     /// The `from` of the `Compromised` entry an event of the resolved chain
-    /// lists for `key`, a SEC1 compressed point, wherever on the chain that
+    /// lists for the key whose `key_id` is `key_id` wherever on the chain that
     /// event sits, or `None` (`09-security-model.md` §9.7.1, the log-anchored
     /// class's first-seen test). One lookup, whatever the chain's length.
     #[must_use]
-    pub fn compromised_from(&self, key: &[u8; 33]) -> Option<u64> {
-        self.chain.compromised_from(key)
+    pub fn compromised_from(&self, key_id: &[u8; 32]) -> Option<u64> {
+        self.chain.compromised_from(key_id)
     }
 
     /// The commitment the latest reveal-authorized event fixed, or the
@@ -407,15 +407,15 @@ impl ResolvedState {
     }
 
     /// The smallest sequence above `after` of an event of the resolved
-    /// chain that lists `key`, a SEC1 compressed point, in a condition other
+    /// chain that lists the key whose `key_id` is `key_id` in a condition other
     /// than `Current`, or `None` when none does, `after` at or past the head
     /// included. A key list names a dropped key only in the event that drops
     /// it (`09-security-model.md` §9.7.4.2 R8), and a key's drop is final in
     /// every role (§9.7.4.2 **Installation**). One lookup, whatever the
     /// chain's length.
     #[must_use]
-    pub fn first_non_current_after(&self, key: &[u8; 33], after: u64) -> Option<u64> {
-        self.chain.first_drop_after(key, after)
+    pub fn first_non_current_after(&self, key_id: &[u8; 32], after: u64) -> Option<u64> {
+        self.chain.first_drop_after(key_id, after)
     }
 }
 
@@ -449,8 +449,8 @@ impl ChainView for ResolvedState {
             .ok_or(crate::NotOnChain { digest: *digest })
     }
 
-    fn compromised_from(&self, key: &[u8; 33]) -> Option<u64> {
-        self.chain.compromised_from(key)
+    fn compromised_from(&self, key_id: &[u8; 32]) -> Option<u64> {
+        self.chain.compromised_from(key_id)
     }
 
     fn latest_root_recovery(&self) -> Option<u64> {
@@ -459,13 +459,13 @@ impl ChainView for ResolvedState {
             .map(|recovery| recovery.sequence)
     }
 
-    fn first_non_current_after(&self, key: &[u8; 33], after: u64) -> Option<u64> {
-        self.chain.first_drop_after(key, after)
+    fn first_non_current_after(&self, key_id: &[u8; 32], after: u64) -> Option<u64> {
+        self.chain.first_drop_after(key_id, after)
     }
 
-    fn drops_at(&self, digest: &[u8; 32], key: &[u8; 33]) -> bool {
+    fn drops_at(&self, digest: &[u8; 32], key_id: &[u8; 32]) -> bool {
         self.sequence_of(digest)
-            .is_ok_and(|position| self.chain.drops_at(key, position))
+            .is_ok_and(|position| self.chain.drops_at(key_id, position))
     }
 }
 

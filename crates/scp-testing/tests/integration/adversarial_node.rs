@@ -8,26 +8,19 @@
 //! the exact multiset of served blobs with their routing ids
 //! (`09-security-model.md` §9.7.4.2 R9).
 //!
-//! Every key-event chain is composed here at run time from `scp-kel`'s
-//! preimage composers and signed with test keys, never read from pinned
-//! vector bytes.
+//! Every key-event chain is composed at run time by `scp_protocol::test_kel`
+//! and signed with composite test keys, never read from pinned vector bytes.
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
-use scp_crypto::p256::{P256SecretKey, SeedLabel};
-use scp_did::{
-    CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
-    KeyCondition, KeyEntry, KeyRole,
-};
-use scp_kel::{
-    Continuation, EventPreimage, InceptionFields, KeyStateFields, KeyStateSnapshot, RoutingKind,
-    SignatureForm, SignerGroup,
-};
+use scp_did::Identifier;
+use scp_kel::RoutingKind;
 use scp_node::public_records::{PublicRecordTerms, QuotaLimit};
 use scp_protocol::node::{decode_key_event_frame, encode_key_event_frame};
+use scp_protocol::test_kel;
 use scp_relay_client::{BlobLifetime, ClientMessage, PublishTtl, RelayMessage, code};
 use scp_testing::nodes::{
     AdversarialNode, AdversarialNodeConfig, AdversarialNodeError, NodePolicy, RefusedClass,
@@ -40,8 +33,6 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 type Error = Box<dyn std::error::Error>;
 type TestResult = Result<(), Error>;
-/// `(unit, event digest, inception identifier)`.
-type Signed = (Vec<u8>, [u8; 32], Option<Identifier>);
 /// `(sequence, unit)` per event of one frame.
 type Events = Vec<(u64, Vec<u8>)>;
 /// `(routing id, blob)` per served blob, sorted: a multiset.
@@ -321,97 +312,40 @@ fn multiset(routing_id: [u8; 32], blobs: &[Vec<u8>]) -> Multiset {
 // Key-event chains composed at run time
 // ---------------------------------------------------------------------------
 
-/// One identity whose single root key signs every event, with a commitment
-/// to one next key. Each `KeyState` it composes rotates `#active`: it
-/// installs the key of `seed + step` and drops the predecessor's `#active`
-/// `Superseded` (§9.7.4.2 R8), which keeps every event legal and every
-/// snapshot distinct. A chain's steps are distinct and at least 3, because
-/// `seed` to `seed + 2` are its root, first `#active` and committed next
-/// key, and a key is installed at most once on a chain.
+/// One identity whose single composite root key signs every event, with a
+/// commitment to one next key, built by `scp_protocol::test_kel`. Each
+/// `KeyState` it composes rotates `#active`: it installs the key of
+/// `seed + step` and drops the predecessor's `#active` `Superseded`
+/// (§9.7.4.2 R8), which keeps every event legal and every snapshot distinct.
+/// A chain's steps are distinct and at least 3, because `seed` to `seed + 2`
+/// are its root, first `#active` and committed next key, and a key is
+/// installed at most once on a chain.
 struct Chain {
     /// The root key's seed, from which every other key's seed is offset.
     seed: u8,
-    root: P256SecretKey,
     id: Identifier,
-    snapshot: KeyStateSnapshot,
+    /// The log after the event at each sequence, from the inception on; a
+    /// clone of one is the base of a second branch.
+    logs: Vec<test_kel::Identity>,
     /// `(unit, event digest)` per sequence, from the inception on.
     events: Vec<(Vec<u8>, [u8; 32])>,
-    /// The seed of the `#active` key `Current` at each sequence's event.
-    actives: Vec<u8>,
 }
 
 impl Chain {
-    fn key(seed: u8) -> P256SecretKey {
-        P256SecretKey::from_seed(SeedLabel::TestVectorKey, &[seed; 32])
-    }
-
-    fn entry(seed: u8, role: EntryRole) -> KeyEntry {
-        KeyEntry {
-            key: Self::key(seed).public_key().to_compressed(),
-            role,
-            condition: KeyCondition::Current,
-            compromised_from: 0,
-            custody_type: CustodyType::Passkey,
-            key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
-        }
-    }
-
-    fn root_group() -> SignerGroup {
-        SignerGroup {
-            indices: vec![0],
-            forms: vec![SignatureForm::Raw],
-        }
-    }
-
-    /// `(unit, event digest, inception identifier)` for `preimage`, the unit
-    /// being `BE32(len) ‖ signed preimage ‖ the root's raw signature`.
-    fn sign(root: &P256SecretKey, preimage: &EventPreimage) -> Result<Signed, Error> {
-        let encoded = scp_kel::encode_preimage(preimage)?;
-        let bytes = encoded.signed_preimage();
-        let mut unit = u32::try_from(bytes.len())?.to_be_bytes().to_vec();
-        unit.extend_from_slice(&bytes);
-        unit.extend_from_slice(&scp_crypto::p256::sign_prehash_rfc6979(
-            root,
-            &sha256(&bytes),
-        )?);
-        Ok((unit, encoded.event_digest(), encoded.inception_identifier()))
+    /// The last event of `log`: its unit and preimage digest.
+    fn last(log: &test_kel::Identity) -> Result<(Vec<u8>, [u8; 32]), Error> {
+        let unit = log.units().last().ok_or("a log holds its inception")?;
+        Ok((unit.clone(), log.head))
     }
 
     /// An inception under root seed `seed`.
     fn new(seed: u8) -> Result<Self, Error> {
-        let root = Self::key(seed);
-        let snapshot = KeyStateSnapshot {
-            root_threshold: 1,
-            keys: vec![
-                Self::entry(seed, EntryRole::RootMember),
-                Self::entry(seed.wrapping_add(1), EntryRole::Active),
-            ],
-            service_key_role: KeyRole::Active,
-            delegator: Identifier::ZERO,
-        };
-        let next = Self::key(seed.wrapping_add(2)).public_key().to_compressed();
-        let (unit, digest, id) = Self::sign(
-            &root,
-            &EventPreimage::inception(InceptionFields {
-                root_group: Self::root_group(),
-                key_state: snapshot.clone(),
-                continuation: Continuation::FixesCommitment(FixedCommitment {
-                    commitments: vec![CommitmentEntry {
-                        commitment: scp_kel::prerotation_commitment(&next),
-                        custody_type: CustodyType::Passkey,
-                        key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
-                    }],
-                    next_threshold: 1,
-                }),
-            }),
-        )?;
+        let log = test_kel::incept(seed, seed.wrapping_add(1), seed.wrapping_add(2))?;
         Ok(Self {
             seed,
-            root,
-            id: id.ok_or("an inception derives its identifier")?,
-            snapshot,
-            events: vec![(unit, digest)],
-            actives: vec![seed.wrapping_add(1)],
+            id: log.identifier,
+            events: vec![Self::last(&log)?],
+            logs: vec![log],
         })
     }
 
@@ -422,36 +356,16 @@ impl Chain {
     /// compose a fork.
     fn key_state(&self, sequence: u64, step: u8) -> Result<(Vec<u8>, [u8; 32]), Error> {
         let at = usize::try_from(sequence - 1)?;
-        let predecessor = self.events[at].1;
-        let mut snapshot = self.snapshot.clone();
-        snapshot.keys = vec![
-            Self::entry(self.seed, EntryRole::RootMember),
-            Self::entry(self.seed.wrapping_add(step), EntryRole::Active),
-            KeyEntry {
-                condition: KeyCondition::Superseded,
-                ..Self::entry(self.actives[at], EntryRole::Active)
-            },
-        ];
-        let (unit, digest, _) = Self::sign(
-            &self.root,
-            &EventPreimage::key_state(KeyStateFields {
-                identifier: self.id,
-                sequence,
-                predecessor_digest: predecessor,
-                root_group: Self::root_group(),
-                key_state: snapshot,
-                seals: Vec::new(),
-            }),
-        )?;
-        Ok((unit, digest))
+        let base = self.logs.get(at).ok_or("no event at the predecessor")?;
+        Self::last(&base.clone().rotate(self.seed.wrapping_add(step))?)
     }
 
     /// Appends a `KeyState` at the next sequence.
     fn extend(&mut self, step: u8) -> TestResult {
-        let next = u64::try_from(self.events.len())?;
-        let event = self.key_state(next, step)?;
-        self.events.push(event);
-        self.actives.push(self.seed.wrapping_add(step));
+        let head = self.logs.last().ok_or("a chain holds its inception")?;
+        let log = head.clone().rotate(self.seed.wrapping_add(step))?;
+        self.events.push(Self::last(&log)?);
+        self.logs.push(log);
         Ok(())
     }
 

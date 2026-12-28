@@ -289,10 +289,10 @@ async fn handle_key_request_non_blocked() {
     ctx.add_author("did:key:author1").unwrap();
     subscribe_open(&mut ctx, "did:key:subscriber1", 1000).unwrap();
 
-    // The subscriber's DHKEM(P-256) wrapping keypair travels with the request;
+    // The subscriber's MLKEM1024-P384 wrapping public key travels with the request;
     // the Grant carries only the HPKE-sealed key material (never the raw key).
     let (subscriber_pub, subscriber_secret) =
-        scp_core::crypto::sender_keys::generate_wrapping_keypair();
+        scp_core::crypto::sender_keys::generate_wrapping_keypair().unwrap();
     let decision = ctx.handle_key_request(
         "did:key:author1",
         "did:key:subscriber1",
@@ -305,10 +305,10 @@ async fn handle_key_request_non_blocked() {
             assert_eq!(epoch, 0);
             assert_eq!(ct.len(), 48, "ct is 32-byte sealed key + 16-byte tag");
             // Full round-trip: the opened key matches the author's broadcast key.
+            let shared = scp_crypto::mlkem1024p384::decapsulate(&subscriber_secret, &enc);
             let recovered = scp_core::crypto::sender_keys::broadcast::open_broadcast_key(
                 &ct,
-                &enc,
-                &subscriber_secret,
+                &shared,
                 "ctx-key-req",
                 "did:key:author1",
                 epoch,
@@ -349,7 +349,8 @@ async fn handle_key_request_blocked() {
         .unwrap();
 
     // A valid point, so the Deny can only come from the block.
-    let (subscriber_pub, _secret) = scp_core::crypto::sender_keys::generate_wrapping_keypair();
+    let (subscriber_pub, _secret) =
+        scp_core::crypto::sender_keys::generate_wrapping_keypair().unwrap();
     let decision = ctx.handle_key_request(
         "did:key:author1",
         "did:key:subscriber1",

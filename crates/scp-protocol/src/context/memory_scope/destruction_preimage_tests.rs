@@ -3,11 +3,12 @@
 
 use std::time::SystemTime;
 
-use scp_crypto::p256::sign_prehash_rfc6979;
+use scp_crypto::SignatureContext;
 
 use super::{DestructionMethod, PlatformAttestation, PublishableKeyDestructionAttestation};
 use crate::crypto::anchored_key::AnchoredKeyError;
 use crate::crypto::class_arm::{ClassArmError, FirstSeen};
+use crate::crypto::forgeries::{Forgery, sign_active};
 use crate::test_kel::{Identity, TestResult, incept, key};
 
 fn proof(data: u8) -> PlatformAttestation {
@@ -35,7 +36,9 @@ fn signed(
         method,
         Vec::new(),
     );
-    record.signature = sign_prehash_rfc6979(&key(2), record.signing_digest()?.as_bytes())?.to_vec();
+    record.signature = sign_active(&key(2)?, record.signing_digest()?.as_bytes())?
+        .as_bytes()
+        .to_vec();
     Ok((alice, record))
 }
 
@@ -106,7 +109,9 @@ fn altering_the_method_or_the_head_fails_the_signature() -> TestResult {
     // the verifier reads the key at the head the record names.
     let mut head = record;
     head.key_state_head = alice.head;
-    head.signature = sign_prehash_rfc6979(&key(2), head.signing_digest()?.as_bytes())?.to_vec();
+    head.signature = sign_active(&key(2)?, head.signing_digest()?.as_bytes())?
+        .as_bytes()
+        .to_vec();
     assert_eq!(
         head.verify_log_anchored(
             &alice.identifier,
@@ -116,7 +121,9 @@ fn altering_the_method_or_the_head_fails_the_signature() -> TestResult {
         ),
         Err(ClassArmError::SignatureInvalid)
     );
-    head.signature = sign_prehash_rfc6979(&key(4), head.signing_digest()?.as_bytes())?.to_vec();
+    head.signature = sign_active(&key(4)?, head.signing_digest()?.as_bytes())?
+        .as_bytes()
+        .to_vec();
     assert_eq!(
         head.verify_log_anchored(
             &alice.identifier,
@@ -143,4 +150,45 @@ fn a_record_naming_another_member_is_refused() -> TestResult {
         Err(ClassArmError::Key(AnchoredKeyError::IdentityMismatch))
     );
     Ok(())
+}
+
+/// PQ-014 criterion 1: `forgery` of key 2's signature over the record's
+/// preimage fails the log-anchored arm.
+fn a_record_under_forgery_fails_the_signature(forgery: Forgery) -> TestResult {
+    let (alice, mut record) = signed(DestructionMethod::SoftwareOnly, None)?;
+    let state = alice.resolved()?;
+    let preimage = record.signing_digest()?;
+    record.signature = forgery
+        .sign(&key(2)?, preimage.as_bytes(), SignatureContext::Active)?
+        .as_bytes()
+        .to_vec();
+    assert_eq!(
+        record.verify_log_anchored(
+            &alice.identifier,
+            &state,
+            SystemTime::now(),
+            FirstSeen::NOT_RECORDED
+        ),
+        Err(ClassArmError::SignatureInvalid),
+        "{forgery:?}"
+    );
+    Ok(())
+}
+
+/// A record signed over its preimage's SHA-256 fails the signature.
+#[test]
+fn a_record_signed_over_the_digest_fails_the_signature() -> TestResult {
+    a_record_under_forgery_fails_the_signature(Forgery::OverDigest)
+}
+
+/// A record signed under another context string fails the signature.
+#[test]
+fn a_record_signed_under_another_context_string_fails_the_signature() -> TestResult {
+    a_record_under_forgery_fails_the_signature(Forgery::OtherContext)
+}
+
+/// A record whose signature's P-384 part alone verifies fails the signature.
+#[test]
+fn a_record_whose_p384_part_alone_verifies_fails_the_signature() -> TestResult {
+    a_record_under_forgery_fails_the_signature(Forgery::P384Only)
 }

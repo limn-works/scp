@@ -1,34 +1,41 @@
-//! A custody-backed P-256 [`CommandSigner`] and the identity whose `Current`
-//! `#active` key it holds, for the SCP-407 signer round-trip tests.
+//! A custody-backed [`CompositeCommandSigner`] and the identity whose
+//! `Current` `#active` key it holds, for the beside-main composite signer
+//! round-trip tests (`09-security-model.md` §9.5; PQ-014 criterion 1).
 
 use std::sync::Arc;
 
-use scp_crypto::SigAlg;
-use scp_platform::signer::CustodySigner;
+use scp_crypto::composite::CompositePublicKey;
+use scp_platform::signer::CompositeCustodySigner;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::traits::{KeyCustody, KeyType};
 use scp_protocol::test_kel::{Identity, TestResult, incept};
 
-use crate::context::actor::signer::CommandSigner;
+use crate::context::actor::composite_signer::CompositeCommandSigner;
 
-/// An identity whose `Current` `#active` key sits in custody, and its signer.
+/// An identity whose `Current` `#active` key sits in custody, its signer,
+/// and that key's composite public key.
 pub struct CustodyIdentity {
     /// The identity: `incept(1, 2, 3)` rotated to the custody key, so key 2
     /// is `Superseded`.
     pub identity: Identity,
     /// The signer over the custody key.
-    pub signer: CommandSigner,
+    pub signer: CompositeCommandSigner,
+    /// The custody key's composite public key.
+    pub active: CompositePublicKey,
 }
 
-/// A fresh custody key and an identity rotated to it.
+/// A fresh custody `#active` key (`KeyType::CompositeSigning`) and an
+/// identity rotated to it.
 pub async fn custody_identity() -> TestResult<CustodyIdentity> {
     let custody = Arc::new(InMemoryKeyCustody::new());
-    let handle = custody.generate_keypair(KeyType::P256Signing).await?;
-    let public_key = custody.public_key(&handle).await?;
-    let active = scp_crypto::p256::P256PublicKey::from_sec1(public_key.as_bytes())?.to_compressed();
-    let identity = incept(1, 2, 3)?.rotate_to(active, scp_did::KeyCondition::Superseded)?;
-    let signer = CommandSigner::from_custody(
-        CustodySigner::new(Arc::clone(&custody), handle, SigAlg::EcdsaP256Sha256).await?,
-    );
-    Ok(CustodyIdentity { identity, signer })
+    let handle = custody.generate_keypair(KeyType::CompositeSigning).await?;
+    let signer =
+        CompositeCommandSigner::from_custody(CompositeCustodySigner::new(custody, handle).await?);
+    let active = signer.public_key().clone();
+    let identity = incept(1, 2, 3)?.rotate_to(active.clone(), scp_did::KeyCondition::Superseded)?;
+    Ok(CustodyIdentity {
+        identity,
+        signer,
+        active,
+    })
 }

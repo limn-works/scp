@@ -9,8 +9,10 @@
 //! whose set changed and a signed `PushDeregistration` to each relay that left
 //! the map (§10.7.1 **Re-registration**). Each message's preimage comes from
 //! [`push_registration_signing_bytes`] or [`push_deregistration_signing_bytes`]
-//! with that relay's canonical URL, and the registrar signs the SHA-256 of the
-//! preimage through [`KeyCustody::sign`] with a [`PushSigningKey`].
+//! with that relay's canonical URL, and the registrar signs the whole preimage
+//! under `SCP-ACTIVE-SIGNATURE-V1` through [`KeyCustody::sign_composite`] with a
+//! [`PushSigningKey`], the device's composite `#active` key
+//! (`09-security-model.md` §9.5).
 //!
 //! Before its first publish to a relay, the registrar records the relay in a
 //! durable ledger ([`crate::store::push`]), and it deletes the record only
@@ -46,7 +48,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use scp_clock::{Clock, MonotonicClock};
-use scp_crypto::p256::{COMPRESSED_POINT_LEN, P256PublicKey, SIGNATURE_LEN, verify_prehash_strict};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::CompositePublicKey;
+use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature};
 use scp_did::DID;
 use scp_platform::traits::Storage;
 use scp_platform::{KeyCustody, KeyHandle, PlatformError, PushToken};
@@ -116,16 +120,17 @@ scp_runtime_types::pub_under_testing! {
 /// can heal from the ones it cannot.
 #[derive(Debug, thiserror::Error)]
 pub enum PushError {
-    /// The custody handle does not hold a P-256 signing key, or the key under
-    /// it changed. §10.7.1 step 3 verifies a P-256 signature only.
-    #[error("push signing key is not a P-256 signing key")]
-    SigningKeyNotP256,
+    /// The custody handle does not hold a composite signing key, or the key
+    /// under it changed. §10.7.1 step 3 verifies the composite `#active`
+    /// signature only (`09-security-model.md` §9.5).
+    #[error("push signing key is not a composite signing key")]
+    SigningKeyNotComposite,
     /// Key custody failed to return the public key or to sign.
     #[error("key custody failed: {0}")]
     Custody(#[source] PlatformError),
-    /// Key custody returned a signature that is not a 64-byte low-`s`
-    /// signature verifying under the signing key.
-    #[error("key custody returned an invalid P-256 signature")]
+    /// Key custody returned a signature that does not verify under the
+    /// signing key over the preimage under `SCP-ACTIVE-SIGNATURE-V1`.
+    #[error("key custody returned an invalid composite signature")]
     CustodySignatureInvalid,
     /// The relay is a tier 3 entry, which needs the §10.7.1 **Tier 3
     /// envelope** this registrar does not build. Nothing was published to it.
@@ -357,17 +362,17 @@ pub use scp_transport_api::push::{PushPublishError, PushRelayPublisher};
 // ---------------------------------------------------------------------------
 
 /// The key a [`PushRegistrar`] signs with: a custody handle that holds a
-/// P-256 signing key, and the identifier registered with it.
+/// composite signing key, and the identifier registered with it.
 ///
-/// §10.7.1 step 3 has the relay verify the signature with the P-256 key the
-/// registrant's key state lists `Current` in the `#active` role. This type has
+/// §10.7.1 step 3 has the relay verify the signature with the composite key
+/// the registrant's key state lists `Current` in the `#active` role. This type has
 /// no constructor outside `testing`: PUSH-036 adds the one that takes the
 /// device's `#active` handle.
 pub struct PushSigningKey<C: KeyCustody> {
     registrant: DID,
     custody: Arc<C>,
     handle: KeyHandle,
-    public_key: P256PublicKey,
+    public_key: CompositePublicKey,
 }
 
 impl<C: KeyCustody> PushSigningKey<C> {
@@ -376,15 +381,15 @@ impl<C: KeyCustody> PushSigningKey<C> {
     ///
     /// # Errors
     ///
-    /// [`PushError::SigningKeyNotP256`] when `handle` does not hold a P-256
-    /// signing key; [`PushError::Custody`] when custody cannot read it.
+    /// [`PushError::SigningKeyNotComposite`] when `handle` does not hold a
+    /// composite signing key; [`PushError::Custody`] when custody cannot read it.
     #[cfg(any(test, feature = "testing"))]
     pub async fn for_testing(
         registrant: DID,
         custody: Arc<C>,
         handle: KeyHandle,
     ) -> Result<Self, PushError> {
-        let public_key = p256_signing_public_key(custody.as_ref(), &handle).await?;
+        let public_key = composite_signing_public_key(custody.as_ref(), &handle).await?;
         Ok(Self {
             registrant,
             custody,
@@ -399,54 +404,61 @@ impl<C: KeyCustody> PushSigningKey<C> {
         &self.registrant
     }
 
-    /// The P-256 public key the signatures verify under.
+    /// The composite public key the signatures verify under.
     #[must_use]
-    pub const fn public_key(&self) -> &P256PublicKey {
+    pub const fn public_key(&self) -> &CompositePublicKey {
         &self.public_key
     }
 
-    /// Signs SHA-256(`preimage`) and checks the result before returning it.
+    /// Signs the whole `preimage` under `SCP-ACTIVE-SIGNATURE-V1` and checks
+    /// the result before returning it (§9.5: no SHA-256 step).
     ///
     /// The handle is checked again on every call, because custody owns the
     /// key under it; a signature that does not verify under the stored key is
     /// refused, so the registrar never publishes a message the relay would
     /// reject as forged.
-    async fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; SIGNATURE_LEN], PushError> {
-        let current = p256_signing_public_key(self.custody.as_ref(), &self.handle).await?;
+    async fn sign_preimage(&self, preimage: &[u8]) -> Result<ScpSignature, PushError> {
+        let current = composite_signing_public_key(self.custody.as_ref(), &self.handle).await?;
         if current != self.public_key {
-            return Err(PushError::SigningKeyNotP256);
+            return Err(PushError::SigningKeyNotComposite);
         }
-        let digest: [u8; 32] = Sha256::digest(preimage).into();
         let signature = self
             .custody
-            .sign(&self.handle, &digest)
+            .sign_composite(&self.handle, preimage, SignatureContext::Active)
             .await
             .map_err(PushError::Custody)?;
-        let signature: [u8; SIGNATURE_LEN] = signature
-            .as_bytes()
-            .try_into()
-            .map_err(|_| PushError::CustodySignatureInvalid)?;
-        verify_prehash_strict(&self.public_key, &digest, &signature)
-            .map_err(|_| PushError::CustodySignatureInvalid)?;
+        scp_crypto::composite::verify(
+            &self.public_key,
+            preimage,
+            SignatureContext::Active,
+            signature.signature(),
+        )
+        .map_err(|_| PushError::CustodySignatureInvalid)?;
         Ok(signature)
     }
 }
 
-/// The P-256 public key under `handle`. A P-256 signing handle returns the
-/// 33-byte compressed point; an Ed25519 handle returns 32 bytes and a P-256
-/// key-agreement handle 65, so the length alone refuses both.
-async fn p256_signing_public_key<C: KeyCustody>(
+/// The composite public key under `handle`. Every other key type returns a
+/// public key of another length (an Ed25519 key 32 bytes, an HPKE key 65 or
+/// 1,665), which [`CompositePublicKey::from_bytes`] refuses.
+async fn composite_signing_public_key<C: KeyCustody>(
     custody: &C,
     handle: &KeyHandle,
-) -> Result<P256PublicKey, PushError> {
+) -> Result<CompositePublicKey, PushError> {
     let public_key = custody
         .public_key(handle)
         .await
         .map_err(PushError::Custody)?;
-    if public_key.as_bytes().len() != COMPRESSED_POINT_LEN {
-        return Err(PushError::SigningKeyNotP256);
-    }
-    P256PublicKey::from_sec1(public_key.as_bytes()).map_err(|_| PushError::SigningKeyNotP256)
+    CompositePublicKey::from_bytes(public_key.as_bytes())
+        .map_err(|_| PushError::SigningKeyNotComposite)
+}
+
+/// The signature field a message holds while its preimage is built: the
+/// field of the empty signature. No message is published with it, because
+/// [`PushSigningKey::sign_preimage`] replaces it before the message is
+/// encoded, and the preimage covers no signature.
+fn unsigned_signature() -> Result<ScpSignature, PushError> {
+    ScpSignature::decode(&[0; SCP_SIGNATURE_BYTES]).map_err(|_| PushError::CustodySignatureInvalid)
 }
 
 // ---------------------------------------------------------------------------
@@ -1163,7 +1175,7 @@ impl<C: KeyCustody, S: Storage> PushRegistrar<C, S> {
             token: token.as_bytes().to_vec(),
             routing_ids: target.routing_ids.iter().copied().collect(),
             timestamp,
-            signature: [0; SIGNATURE_LEN],
+            signature: unsigned_signature()?,
         };
         let preimage = push_registration_signing_bytes(&message, &target.relay)?;
         message.signature = self.signing_key.sign_preimage(&preimage).await?;
@@ -1188,7 +1200,7 @@ impl<C: KeyCustody, S: Storage> PushRegistrar<C, S> {
             platform,
             token: token.as_bytes().to_vec(),
             timestamp,
-            signature: [0; SIGNATURE_LEN],
+            signature: unsigned_signature()?,
         };
         let preimage = push_deregistration_signing_bytes(&message, relay)?;
         message.signature = self.signing_key.sign_preimage(&preimage).await?;

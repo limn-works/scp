@@ -4,43 +4,42 @@
 //! what the walks read with [`ResolutionQuery::settle`].
 //!
 //! Every expected digest is a spec 25 constant or a `sha2` digest the test
-//! computes over bytes it assembled; every expected key is a point the test
-//! derived from the seed it signed with.
+//! computes over bytes it assembled; every expected key is the `key_id` of
+//! a key the test derived from the seed it signed with.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::{CompositePublicKey, CompositeSigningKey};
+use scp_crypto::key_id::SigningAlgorithm;
+use scp_crypto::signature_field::ScpSignature;
 use scp_did::{
     CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
-    KeyCondition, KeyEntry, KeyRole, NodeUrl,
+    KeyCondition, KeyRole, NodeUrl,
 };
 use scp_kel::{
-    Continuation, EventPreimage, InceptionFields, InconclusiveCause, KeyStateFields,
-    KeyStateSnapshot, MaybeSend, SequenceRange, SignatureForm, SignerGroup, TieClass,
-    encode_preimage, prerotation_commitment,
+    Continuation, EventPreimage, InceptionFields, InconclusiveCause, IndexedSignature,
+    KeyStateFields, KeyStateSnapshot, MaybeSend, SequenceRange, SignerGroup, SnapshotEntry,
+    TieClass, encode_preimage,
 };
 use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::node::accept::{NodeListSource, PageBlob, PageQuery};
 use crate::node::key_events::encode_key_event_frame;
-use crate::test_kel::{Identity, Inception, TestResult, incept, incept_from, key, point};
+use crate::test_kel::{Identity, TestResult, commitment, incept, key, key_id, public_key};
 
-/// Spec 25 §25.2's reference seed: Vector 41's root member.
-const REFERENCE_SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
-/// Spec 25 §25.2's secondary seed: Vector 41's `#active` key.
-const SECONDARY_SEED: &str = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb";
-/// Spec 25 Vector 41's event digest.
-const V41_DIGEST: &str = "c339ba3c070fc055d1d5818108d2d246097338f745991112a2a170e6d7845e08";
-/// Spec 25 Vector 41's identifier.
-const V41_IDENTIFIER: &str = "ebc1e8772eea5bd4c8c6e7a6f4e741f1e944a585fd40f9bae2e14749355c7e1f";
-/// Spec 25 Vector 47a's commitment, which Vector 41 fixes.
-const V47A_COMMITMENT: &str = "421be508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb";
-/// Spec 25 Vector 50's `#active` key, which its `KeyState` installs on
-/// Vector 41.
-const V50_ACTIVE: &str = "03735562d55f046d492378b4befda62446f1ee5cc38e75e707a10965d1a4527236";
+/// The seeds of the base identity criteria 16 and 17 extend: its root
+/// member, its `#active` key and its committed next key.
+const BASE_ROOT: u8 = 0x51;
+const BASE_ACTIVE: u8 = 0x52;
+const BASE_NEXT: u8 = 0x53;
+/// The seed of the `#active` key the legal `KeyState` installs on the base.
+const LEGAL_ACTIVE: u8 = 0x54;
+/// The seed of the second `Current` `#active` key C16 lists.
+const SECOND_ACTIVE: u8 = 0x55;
 
 /// The node's default QUERY `limit` (`10-infrastructure-and-self-hosting.md`
 /// §10.4.1), which a walk's `PageQuery` leaves unset.
@@ -254,12 +253,12 @@ fn key_state(settled: &Settled) -> TestResult<&ResolvedState> {
 }
 
 /// The condition the head's key state lists `key` in, as `role`.
-fn listed_as(state: &ResolvedState, key: &[u8; 33], role: EntryRole) -> Option<KeyCondition> {
+fn listed_as(state: &ResolvedState, key_id: &[u8; 32], role: EntryRole) -> Option<KeyCondition> {
     state
         .key_state()
         .keys
         .iter()
-        .find(|entry| entry.key == *key && entry.role == role)
+        .find(|entry| entry.key_id == *key_id && entry.role == role)
         .map(|entry| entry.condition)
 }
 
@@ -331,7 +330,7 @@ fn resolve_skips_defective_later_event() -> TestResult {
     let state = key_state(&settled)?;
     assert_eq!(state.head_sequence(), 0);
     assert_eq!(
-        listed_as(state, &point(0x32), EntryRole::Active),
+        listed_as(state, &key_id(0x32)?, EntryRole::Active),
         Some(KeyCondition::Current)
     );
     Ok(())
@@ -346,26 +345,24 @@ fn resolve_skips_defective_later_event() -> TestResult {
 /// that served no chain, so the verdict is `Inconclusive{MissingEvents}`.
 #[test]
 fn resolve_invalid_only_for_defective_inception() -> TestResult {
-    let root = key(0xf1);
+    let root = key(0xf1)?;
+    let installed = [root.public_key(), public_key(0xf2)?, public_key(0xf3)?];
     let preimage = EventPreimage::inception(InceptionFields {
         root_group: root_group(),
         key_state: snapshot(vec![
-            entry(
-                root.public_key().to_compressed(),
-                EntryRole::RootMember,
-                KeyCondition::Current,
-            ),
-            entry(point(0xf2), EntryRole::Active, KeyCondition::Current),
-            entry(point(0xf3), EntryRole::Active, KeyCondition::Current),
+            entry(&installed[0], EntryRole::RootMember, KeyCondition::Current),
+            entry(&installed[1], EntryRole::Active, KeyCondition::Current),
+            entry(&installed[2], EntryRole::Active, KeyCondition::Current),
         ]),
         continuation: Continuation::FixesCommitment(FixedCommitment {
             commitments: vec![CommitmentEntry {
-                commitment: prerotation_commitment(&point(0xf4)),
+                commitment: commitment(0xf4)?,
                 custody_type: CustodyType::Passkey,
-                key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+                key_algorithm: KeyAlgorithm::SlhDsaSha2_192s,
             }],
             next_threshold: 1,
         }),
+        installed_keys: installed.to_vec(),
     });
     let (unit, _) = signed_unit(&preimage, &root)?;
     let identifier = encode_preimage(&preimage)?
@@ -410,11 +407,11 @@ fn resolve_key_state_from_latest_state_event() -> TestResult {
     let state = key_state(&settled)?;
     assert_eq!(state.head_sequence(), 2);
     assert_eq!(
-        listed_as(state, &point(0x44), EntryRole::Active),
+        listed_as(state, &key_id(0x44)?, EntryRole::Active),
         Some(KeyCondition::Current)
     );
     assert_eq!(
-        listed_as(state, &point(0x42), EntryRole::Active),
+        listed_as(state, &key_id(0x42)?, EntryRole::Active),
         Some(KeyCondition::Superseded)
     );
     Ok(())
@@ -838,60 +835,33 @@ fn unadopting_verdict_carries_recorded_provenance() -> TestResult {
     Ok(())
 }
 
-// --- Vector 41 (criteria 16 and 17) ----------------------------------------
+// --- The base identity (criteria 16 and 17) --------------------------------
 
-/// The P-256 key spec 25 derives from the hex `seed`.
-fn seed_key(seed: &str) -> TestResult<P256SecretKey> {
-    let seed: [u8; 32] = hex::decode(seed)?
-        .try_into()
-        .map_err(|_| "a seed is 32 bytes")?;
-    Ok(P256SecretKey::from_seed(SeedLabel::TestVectorKey, &seed))
+/// The base identity, an inception by `BASE_ROOT`'s key, and that key.
+fn base() -> TestResult<(Identity, CompositeSigningKey)> {
+    Ok((incept(BASE_ROOT, BASE_ACTIVE, BASE_NEXT)?, key(BASE_ROOT)?))
 }
 
-fn hex_array<const N: usize>(text: &str) -> TestResult<[u8; N]> {
-    hex::decode(text)?
-        .try_into()
-        .map_err(|_| format!("expected {N} bytes").into())
-}
-
-/// Vector 41, built from §25.2's seeds and checked against the digest and
-/// identifier spec 25 prints, and its root key.
-fn v41() -> TestResult<(Identity, P256SecretKey)> {
-    let log = incept_from(Inception {
-        root: seed_key(REFERENCE_SEED)?,
-        active: seed_key(SECONDARY_SEED)?.public_key().to_compressed(),
-        host: None,
-        commitment: hex_array(V47A_COMMITMENT)?,
-        custody_type: CustodyType::Passkey,
-    })?;
-    if log.head != hex_array::<32>(V41_DIGEST)?
-        || log.identifier != Identifier::from_bytes(hex_array(V41_IDENTIFIER)?)
-    {
-        return Err("the inception is not Vector 41".into());
-    }
-    Ok((log, seed_key(REFERENCE_SEED)?))
-}
-
-/// The root signer group every event here names: index 0, raw form.
+/// The root signer group every event here names: index 0, composite.
 fn root_group() -> SignerGroup {
     SignerGroup {
         indices: vec![0],
-        forms: vec![SignatureForm::Raw],
+        algorithms: vec![SigningAlgorithm::MlDsa87EcdsaP384Sha512],
     }
 }
 
-const fn entry(key: [u8; 33], role: EntryRole, condition: KeyCondition) -> KeyEntry {
-    KeyEntry {
-        key,
+fn entry(key: &CompositePublicKey, role: EntryRole, condition: KeyCondition) -> SnapshotEntry {
+    SnapshotEntry {
+        key_id: *key.key_id().as_bytes(),
         role,
         condition,
         compromised_from: 0,
         custody_type: CustodyType::Passkey,
-        key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+        key_algorithm: KeyAlgorithm::MlDsa87EcdsaP384Sha512,
     }
 }
 
-const fn snapshot(keys: Vec<KeyEntry>) -> KeyStateSnapshot {
+const fn snapshot(keys: Vec<SnapshotEntry>) -> KeyStateSnapshot {
     KeyStateSnapshot {
         root_threshold: 1,
         keys,
@@ -900,69 +870,72 @@ const fn snapshot(keys: Vec<KeyEntry>) -> KeyStateSnapshot {
     }
 }
 
-/// `BE32(len) ‖ signed preimage ‖ root signature` over `preimage`, and the
-/// event's digest, `SHA-256(signed preimage)`.
-fn signed_unit(preimage: &EventPreimage, root: &P256SecretKey) -> TestResult<(Vec<u8>, [u8; 32])> {
+/// `BE32(len) ‖ signed preimage ‖ root signature` over `preimage`, the
+/// signature the root's composite one over the whole signed preimage under
+/// `Root` (§9.7.4.2), and the event's digest, `SHA-256(signed preimage)`.
+fn signed_unit(
+    preimage: &EventPreimage,
+    root: &CompositeSigningKey,
+) -> TestResult<(Vec<u8>, [u8; 32])> {
     let signed = encode_preimage(preimage)?.signed_preimage();
     let digest: [u8; 32] = Sha256::digest(&signed).into();
+    let signature = IndexedSignature::from(ScpSignature::from_composite(
+        &root.sign(&signed, SignatureContext::Root)?,
+    )?);
     let mut unit = u32::try_from(signed.len())?.to_be_bytes().to_vec();
     unit.extend_from_slice(&signed);
-    unit.extend_from_slice(&sign_prehash_rfc6979(root, &digest)?);
+    unit.extend_from_slice(signature.as_bytes());
     Ok((unit, digest))
 }
 
-/// C16-on-V41 (R3 indicator A26): a `KeyState` on Vector 41 carrying
-/// Vector 50's snapshot, Vector 41's root and Vector 50's `#active` key
-/// `Current` and Vector 41's `#active` key `Superseded`, with a second
-/// `Current` `#active` key, the point of the key spec 25 seeds with
-/// `SHA-256("pr3-active-2")`. Vector 41's root signs it.
-fn c16_on_v41(v41: &Identity, root: &P256SecretKey) -> TestResult<Vec<u8>> {
-    let second: [u8; 32] = Sha256::digest(b"pr3-active-2").into();
+/// C16 on the base (R3 indicator A26): a `KeyState` at sequence 1 whose
+/// snapshot lists the base's root and `LEGAL_ACTIVE`'s key `Current`, the
+/// base's `#active` key `Superseded`, and a second `Current` `#active` key,
+/// `SECOND_ACTIVE`'s. The base's root signs it.
+fn c16_on_base(base: &Identity, root: &CompositeSigningKey) -> TestResult<Vec<u8>> {
+    let legal = public_key(LEGAL_ACTIVE)?;
+    let second = public_key(SECOND_ACTIVE)?;
     let preimage = EventPreimage::key_state(KeyStateFields {
-        identifier: v41.identifier,
+        identifier: base.identifier,
         sequence: 1,
-        predecessor_digest: v41.head,
+        predecessor_digest: base.head,
         root_group: root_group(),
         key_state: snapshot(vec![
             entry(
-                root.public_key().to_compressed(),
+                &root.public_key(),
                 EntryRole::RootMember,
                 KeyCondition::Current,
             ),
+            entry(&legal, EntryRole::Active, KeyCondition::Current),
             entry(
-                hex_array(V50_ACTIVE)?,
-                EntryRole::Active,
-                KeyCondition::Current,
-            ),
-            entry(
-                seed_key(SECONDARY_SEED)?.public_key().to_compressed(),
+                &public_key(BASE_ACTIVE)?,
                 EntryRole::Active,
                 KeyCondition::Superseded,
             ),
-            entry(
-                P256SecretKey::from_seed(SeedLabel::TestVectorKey, &second)
-                    .public_key()
-                    .to_compressed(),
-                EntryRole::Active,
-                KeyCondition::Current,
-            ),
+            entry(&second, EntryRole::Active, KeyCondition::Current),
         ]),
         seals: Vec::new(),
+        installed_keys: vec![legal, second],
     });
     Ok(signed_unit(&preimage, root)?.0)
 }
 
-/// Serves Vector 41's frame, then one frame at sequence 1 per unit of
+/// Serves the base's frame, then one frame at sequence 1 per unit of
 /// `at_one`, at each of `nodes`.
-fn serve_on_v41(net: &mut Net, nodes: &[NodeUrl], v41: &Identity, at_one: &[&[u8]]) -> TestResult {
-    let inception = frames(&v41.identifier, v41.units())?;
+fn serve_on_base(
+    net: &mut Net,
+    nodes: &[NodeUrl],
+    base: &Identity,
+    at_one: &[&[u8]],
+) -> TestResult {
+    let inception = frames(&base.identifier, base.units())?;
     for node in nodes {
-        net.serve(node, &v41.identifier, &inception);
+        net.serve(node, &base.identifier, &inception);
         for unit in at_one {
             net.serve(
                 node,
-                &v41.identifier,
-                &[encode_key_event_frame(&v41.identifier, 1, &[*unit])?],
+                &base.identifier,
+                &[encode_key_event_frame(&base.identifier, 1, &[*unit])?],
             );
         }
     }
@@ -970,8 +943,8 @@ fn serve_on_v41(net: &mut Net, nodes: &[NodeUrl], v41: &Identity, at_one: &[&[u8
 }
 
 /// Criterion 16 (§9.7.4.2 R3, R14): nodes that store frames without the
-/// §9.10.12 admission check serve [Vector 41, C16-on-V41, the legal
-/// `KeyState` that installs Vector 50's `#active` key]; the illegal
+/// §9.10.12 admission check serve [the base, C16 on the base, the legal
+/// `KeyState` that installs `LEGAL_ACTIVE`'s `#active` key]; the illegal
 /// `KeyState` is discarded and the legal one fills sequence 1.
 ///
 /// Mutant (run, then restored): `Served::read` in
@@ -979,16 +952,16 @@ fn serve_on_v41(net: &mut Net, nodes: &[NodeUrl], v41: &Identity, at_one: &[&[u8
 /// an invalid inception, so the verdict is `Invalid`.
 #[test]
 fn resolve_skips_illegal_c16() -> TestResult {
-    let (v41, root) = v41()?;
-    let c16 = c16_on_v41(&v41, &root)?;
-    let legal = v41
+    let (base, root) = base()?;
+    let c16 = c16_on_base(&base, &root)?;
+    let legal = base
         .clone()
-        .rotate_to(hex_array(V50_ACTIVE)?, KeyCondition::Superseded)?;
+        .rotate_to(public_key(LEGAL_ACTIVE)?, KeyCondition::Superseded)?;
     let legal_unit = legal.units().last().ok_or("no event at sequence 1")?;
     let nodes = [url("a")?, url("b")?, url("c")?];
     let mut net = Net::default();
-    serve_on_v41(&mut net, &nodes, &v41, &[&c16, legal_unit])?;
-    let settled = resolve(&first_contact(v41.identifier, &nodes), &net, None, None)?;
+    serve_on_base(&mut net, &nodes, &base, &[&c16, legal_unit])?;
+    let settled = resolve(&first_contact(base.identifier, &nodes), &net, None, None)?;
     assert_eq!(
         settled.outcome.verdict,
         ResolutionVerdict::Adopted {
@@ -999,28 +972,28 @@ fn resolve_skips_illegal_c16() -> TestResult {
     let state = key_state(&settled)?;
     assert_eq!(state.head_sequence(), 1);
     assert_eq!(
-        listed_as(state, &hex_array(V50_ACTIVE)?, EntryRole::Active),
+        listed_as(state, &key_id(LEGAL_ACTIVE)?, EntryRole::Active),
         Some(KeyCondition::Current)
     );
     Ok(())
 }
 
-/// Criterion 16: [Vector 41, C16-on-V41] alone returns Vector 41's key
+/// Criterion 16: [the base, C16 on the base] alone returns the base's key
 /// state, and no `Invalid`.
 ///
 /// Mutant: as [`resolve_skips_illegal_c16`].
 #[test]
-fn resolve_v41_alone_after_c16() -> TestResult {
-    let (v41, root) = v41()?;
-    let c16 = c16_on_v41(&v41, &root)?;
+fn resolve_base_alone_after_c16() -> TestResult {
+    let (base, root) = base()?;
+    let c16 = c16_on_base(&base, &root)?;
     let nodes = [url("a")?, url("b")?, url("c")?];
     let mut net = Net::default();
-    serve_on_v41(&mut net, &nodes, &v41, &[&c16])?;
-    let settled = resolve(&first_contact(v41.identifier, &nodes), &net, None, None)?;
+    serve_on_base(&mut net, &nodes, &base, &[&c16])?;
+    let settled = resolve(&first_contact(base.identifier, &nodes), &net, None, None)?;
     assert_eq!(
         settled.outcome.verdict,
         ResolutionVerdict::Adopted {
-            head: hex_array(V41_DIGEST)?,
+            head: base.head,
             baseline_decreased: false
         }
     );
@@ -1029,7 +1002,7 @@ fn resolve_v41_alone_after_c16() -> TestResult {
 }
 
 /// Criterion 17 (§9.7.4.2 R6, R7): two legal `KeyState`s at sequence 1,
-/// each signed by Vector 41's root, tie, so the verdict is `Contested` with
+/// each signed by the base's root, tie, so the verdict is `Contested` with
 /// no key state, and both heads are unadopted.
 ///
 /// Mutants (each run, then restored): the classifier's tie arm in
@@ -1038,15 +1011,15 @@ fn resolve_v41_alone_after_c16() -> TestResult {
 /// no head.
 #[test]
 fn resolve_contested_two_keystates_at_one() -> TestResult {
-    let (v41, _) = v41()?;
-    let first = v41.clone().rotate(0x62)?;
-    let second = v41.clone().rotate(0x63)?;
+    let (base, _) = base()?;
+    let first = base.clone().rotate(0x62)?;
+    let second = base.clone().rotate(0x63)?;
     let first_unit = first.units().last().ok_or("no event at sequence 1")?;
     let second_unit = second.units().last().ok_or("no event at sequence 1")?;
     let nodes = [url("a")?, url("b")?, url("c")?];
     let mut net = Net::default();
-    serve_on_v41(&mut net, &nodes, &v41, &[first_unit, second_unit])?;
-    let settled = resolve(&first_contact(v41.identifier, &nodes), &net, None, None)?;
+    serve_on_base(&mut net, &nodes, &base, &[first_unit, second_unit])?;
+    let settled = resolve(&first_contact(base.identifier, &nodes), &net, None, None)?;
     let mut heads = vec![unit_digest(first_unit)?, unit_digest(second_unit)?];
     heads.sort_unstable();
     assert_eq!(
@@ -1054,7 +1027,7 @@ fn resolve_contested_two_keystates_at_one() -> TestResult {
         ResolutionVerdict::Contested {
             tie: TieClass::Rank3Pending,
             heads: heads.clone(),
-            shared_prefix_head: hex_array(V41_DIGEST)?,
+            shared_prefix_head: base.head,
             fork_position: 1,
             residue: 0,
         }

@@ -1,9 +1,10 @@
-//! The P-256 signer of the publishable key-destruction record
-//! (`09-security-model.md` §9.5.2, §9.15; SCP-407).
+//! The composite signer of the publishable key-destruction record
+//! (`09-security-model.md` §9.5, §9.5.2, §9.15; PQ-014).
 //!
-//! The member signs the record's six-field `"SCP-KEY-DESTRUCTION-V1:"`
-//! digest under its `#active` key at `key_state_head` through the command's
-//! [`CommandSigner`]. A consumer verifies it with
+//! The member signs the record's whole six-field `"SCP-KEY-DESTRUCTION-V1:"`
+//! preimage under its `#active` key at `key_state_head` and
+//! `SCP-ACTIVE-SIGNATURE-V1` through the command's
+//! [`CompositeCommandSigner`]. A consumer verifies it with
 //! `PublishableKeyDestructionAttestation::verify_log_anchored`.
 
 use scp_protocol::context::ContextError;
@@ -11,7 +12,7 @@ use scp_protocol::context::memory_scope::{
     DestructionMethod, PlatformAttestation, PublishableKeyDestructionAttestation,
 };
 
-use crate::context::actor::signer::CommandSigner;
+use crate::context::actor::composite_signer::CompositeCommandSigner;
 
 /// The fields of a key-destruction record a member signs (§9.5.2).
 #[derive(Debug, Clone)]
@@ -30,16 +31,17 @@ pub struct KeyDestructionFields {
     pub method: DestructionMethod,
 }
 
-/// Signs a key-destruction record under the member's P-256 `#active` key.
+/// Signs a key-destruction record under the member's composite `#active`
+/// key, attaching the 4,732-byte signature field.
 ///
 /// # Errors
 ///
 /// [`ContextError::CryptoFailed`] when the preimage cannot be built or the
-/// signer is not P-256; [`ContextError::Custody`] when custody refuses the
+/// signer fails; [`ContextError::Custody`] when custody refuses the
 /// sign or does not answer within the budget.
-pub async fn sign_key_destruction_p256(
+pub async fn sign_key_destruction(
     fields: KeyDestructionFields,
-    signer: &CommandSigner,
+    signer: &CompositeCommandSigner,
 ) -> Result<PublishableKeyDestructionAttestation, ContextError> {
     let mut record = PublishableKeyDestructionAttestation::new(
         fields.context_id,
@@ -50,10 +52,10 @@ pub async fn sign_key_destruction_p256(
         fields.method,
         Vec::new(),
     );
-    let digest = record
+    let preimage = record
         .signing_digest()
         .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
-    record.signature = signer.sign_bounded_p256(&digest).await?.to_vec();
+    record.signature = signer.sign_bounded(&preimage).await?.as_bytes().to_vec();
     Ok(record)
 }
 

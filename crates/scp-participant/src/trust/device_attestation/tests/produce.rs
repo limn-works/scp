@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use scp_crypto::p256::sign_prehash_rfc6979;
+use scp_crypto::signature_field::ScpSignature;
 use scp_did::Identifier;
 use sha2::{Digest, Sha256};
 
@@ -28,7 +28,7 @@ use crate::trust::device_attestation::app_attest::{
 use crate::trust::device_attestation::cbor::{Value, decode_exact, encode_canonical, lookup};
 use crate::trust::device_attestation::digest::device_attestation_tag;
 use crate::trust::device_attestation::play_integrity::tests::{
-    Identity, NOW, V87_VERDICT, fixture_identifier, verifier_a,
+    Identity, NOW, V87_PREIMAGE, fixture_identifier, v87_verdict, verifier_a,
 };
 use crate::trust::device_attestation::play_integrity::{
     PlayIntegrityRead, PreimageFields, VERDICT_LEN, read_play_integrity,
@@ -74,7 +74,7 @@ struct Signed {
     cert_digest: [u8; 32],
     token_issued_at: u64,
     checked_at: u64,
-    signature: [u8; 64],
+    signature: ScpSignature,
 }
 
 impl Signed {
@@ -114,7 +114,7 @@ impl Signed {
             cert_digest: CERT,
             token_issued_at,
             checked_at,
-            signature: sign_prehash_rfc6979(&verifier.active, &fields.digest())?,
+            signature: verifier.sign(&fields.preimage())?,
         })
     }
 
@@ -125,7 +125,7 @@ impl Signed {
             ("cert_digest", text(&self.cert_digest)),
             ("checked_at", self.checked_at.to_string()),
             ("package_hash", text(&self.package_hash)),
-            ("signature", text(&self.signature)),
+            ("signature", format!("\"{}\"", self.signature.to_text())),
             ("token_issued_at", self.token_issued_at.to_string()),
             ("verifier", format!("\"{}\"", self.verifier)),
         ]
@@ -377,7 +377,7 @@ fn extra_whitespace_publishes_nothing() -> TestResult {
 /// A repeated member is refused even when both copies are equal.
 ///
 /// With real ten-digit timestamps every repeated member pushes a body that
-/// would otherwise pass past the 358-byte bound, so the bound alone refuses
+/// would otherwise pass past the 6,582-byte bound, so the bound alone refuses
 /// any real repeat; the first case shows that and that nothing is published.
 /// The second case shrinks the timestamps to fit the bound, so only the
 /// parser can refuse it. Its verdict fails the owner's check anyway, so it
@@ -544,7 +544,9 @@ fn response_length_bound() -> TestResult {
     longer.push(b' ');
     assert_eq!(
         VerdictResponse::from_http(200, &longer),
-        Err(VerdictResponseError::BodyTooLong { len: 359 })
+        Err(VerdictResponseError::BodyTooLong {
+            len: MAX_VERDICT_RESPONSE_LEN + 1
+        })
     );
     Ok(())
 }
@@ -561,14 +563,16 @@ fn timestamp_past_2_pow_53_refused() -> TestResult {
     Ok(())
 }
 
-/// The assembled verdict is spec 25 §25.35 Vector 87's 176 bytes when the
-/// response carries Vector 87's members.
+/// The assembled verdict is spec 25 §25.35 Vector 87's signed fields and the
+/// response's 4,732-byte signature field, 4,844 bytes, when the response
+/// carries Vector 87's members and verifier A's signature over its preimage.
 #[test]
 fn assemble_verdict_matches_vector_87() -> TestResult {
-    let expected = hex::decode(V87_VERDICT)?;
+    let expected = v87_verdict()?;
     let field = |range: std::ops::Range<usize>| expected.get(range).unwrap_or_default();
     let be64 = |range| -> BoxResult<u64> { Ok(u64::from_be_bytes(field(range).try_into()?)) };
     let verifier = Identifier::from_bytes(field(0..32).try_into()?);
+    let signature = verifier_a()?.sign(&hex::decode(V87_PREIMAGE)?)?;
     let members = [
         (
             "cert_digest",
@@ -579,10 +583,7 @@ fn assemble_verdict_matches_vector_87() -> TestResult {
             "package_hash",
             format!("\"{}\"", URL_SAFE_NO_PAD.encode(field(32..64))),
         ),
-        (
-            "signature",
-            format!("\"{}\"", URL_SAFE_NO_PAD.encode(field(112..176))),
-        ),
+        ("signature", format!("\"{}\"", signature.to_text())),
         ("token_issued_at", be64(96..104)?.to_string()),
         ("verifier", format!("\"{verifier}\"")),
     ];

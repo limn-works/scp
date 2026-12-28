@@ -19,10 +19,10 @@ pub enum PlatformError {
 
     /// An operation was attempted with a key of the wrong type.
     ///
-    /// For example, calling `sign` with an HPKE P-256 key handle, or calling
-    /// `dh_agree` or `decapsulate` with an Ed25519 key handle.
+    /// For example, calling `sign` with an HPKE MLKEM1024-P384 key handle, or
+    /// calling `decapsulate` with an Ed25519 key handle.
     ///
-    /// When `actual` is a key-event key ([`KeyType::P256KeyEvent`]), the
+    /// When `actual` is a key-event key ([`KeyType::CompositeKeyEvent`]), the
     /// message names the one call that mints such a key, so a caller that
     /// passed it to `generate_keypair` reads which call to use (SCP-345).
     #[error("wrong key type: expected {expected:?}, got {actual:?}{}", key_event_hint(*actual))]
@@ -122,7 +122,7 @@ pub enum PlatformError {
 /// The suffix [`PlatformError::WrongKeyType`] adds to its message when
 /// `actual` is a key-event key: the one call that mints such a key (SCP-345).
 const fn key_event_hint(actual: KeyType) -> &'static str {
-    if matches!(actual, KeyType::P256KeyEvent) {
+    if matches!(actual, KeyType::CompositeKeyEvent) {
         "; mint a key-event key with KeyCustody::generate_key_event_keypair \
          (generate_key_event_keypair in every binding), not generate_keypair"
     } else {
@@ -269,12 +269,12 @@ mod tests {
 
     #[test]
     fn key_event_mint_refusal_names_the_key_event_mint() {
-        let refused = crate::traits::refuse_key_event_mint(KeyType::P256KeyEvent);
+        let refused = crate::traits::refuse_key_event_mint(KeyType::CompositeKeyEvent);
         assert!(
             matches!(
                 refused,
                 Err(PlatformError::WrongKeyType {
-                    actual: KeyType::P256KeyEvent,
+                    actual: KeyType::CompositeKeyEvent,
                     ..
                 })
             ),
@@ -288,7 +288,7 @@ mod tests {
         );
         let other = PlatformError::WrongKeyType {
             expected: KeyType::Ed25519,
-            actual: KeyType::P256Signing,
+            actual: KeyType::CompositeSigning,
         };
         assert!(
             !other.to_string().contains("generate_key_event_keypair"),
@@ -305,7 +305,7 @@ mod tests {
         let cases = [
             (
                 PlatformError::WrongKeyType {
-                    expected: KeyType::P256Signing,
+                    expected: KeyType::CompositeSigning,
                     actual: KeyType::Ed25519,
                 },
                 KeyEventSignError::WrongKeyType,

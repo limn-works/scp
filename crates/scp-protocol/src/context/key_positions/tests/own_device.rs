@@ -70,7 +70,7 @@ impl Receivers {
 fn a_current_leaf_adds_a_current_leaf_and_removes_a_stale_one() -> TestResult {
     let x = identity_x(3)?;
     let mut receivers = held_by(&x)?;
-    let [current, superseded] = points([12, 11]);
+    let [current, superseded] = points([12, 11])?;
     let d = attested(&x.identifier, &current);
     let stale = attested(&x.identifier, &superseded);
     let at_e = devices(&x, 2);
@@ -104,7 +104,7 @@ fn each_condition_of_an_own_device_commit_refuses_it() -> TestResult {
     let x = identity_x(3)?;
     let y = incept(0x31, 0x32, 0x33)?;
     let receivers = held_by(&x)?;
-    let [current, superseded, ys] = points([12, 11, 0x32]);
+    let [current, superseded, ys] = points([12, 11, 0x32])?;
     let d = attested(&x.identifier, &current);
     let stale = attested(&x.identifier, &superseded);
     let other = attested(&y.identifier, &ys);
@@ -194,7 +194,7 @@ fn a_device_is_revoked_by_a_rotation_then_a_remove() -> TestResult {
     let x = identity_x(3)?;
     let rotated = x.clone().rotate(40)?;
     let mut receivers = held_by(&x)?;
-    let [k, k1] = points([12, 40]);
+    let [k, k1] = points([12, 40])?;
     let browser = attested(&x.identifier, &k);
     let at_e = devices(&x, 2);
     let one = devices(&x, 1);
@@ -246,7 +246,7 @@ fn a_device_is_revoked_by_a_rotation_then_a_remove() -> TestResult {
 #[test]
 fn the_leaf_cap_counts_cut_off_leaves() -> TestResult {
     let x = recovered_x()?;
-    let [cut, current] = points([41, 42]);
+    let [cut, current] = points([41, 42])?;
     let cut_off = attested(&x.identifier, &cut);
     let d = attested(&x.identifier, &current);
     let mut receivers = recovery_recorded(&x)?;
@@ -300,7 +300,7 @@ fn rotating_does_not_reset_the_leaf_count() -> TestResult {
     let x = identity_x(3)?;
     let rotated = x.clone().rotate(40)?;
     let mut receivers = held_by(&x)?;
-    let [k, k1] = points([12, 40]);
+    let [k, k1] = points([12, 40])?;
     let d1 = attested(&x.identifier, &k);
     let one = devices(&x, 1);
     let ten = devices(&x, 10);

@@ -1575,11 +1575,11 @@ impl crate::scp::PyScp {
     ///
     /// The `provider` is a Python object implementing the
     /// [`KeyCustodyProvider`](scp_sdk.scp.KeyCustodyProvider) protocol
-    /// (`sign`, `get_public_key`, `destroy_key`, `generate_keypair`,
-    /// `dh_agree`, `derive_pseudonym`, `derive_rotatable_pseudonym`,
-    /// `custody_type`). The private key material never crosses into Rust
-    /// ownership — every cryptographic operation re-enters Python under a
-    /// fresh GIL (ADR-006). This is the desktop/server equivalent of the
+    /// (`sign`, `sign_composite`, `get_public_key`, `destroy_key`,
+    /// `generate_keypair`, `decapsulate`, `derive_pseudonym`,
+    /// `derive_rotatable_pseudonym`, `custody_type`). The private key material
+    /// never crosses into Rust ownership — every cryptographic operation
+    /// re-enters Python under a fresh GIL (ADR-006). This is the desktop/server equivalent of the
     /// `UniFFI` bridge's `identity_create_with_custody`, used to inject an OS
     /// keychain, hardware-token wrapper, or any platform custody.
     ///

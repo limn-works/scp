@@ -18,12 +18,12 @@ use scp_crypto::verify_ed25519_signature;
 use scp_did::{SigningKeyId, decode_multibase_key};
 use scp_identity::resolver::DidResolver;
 use scp_platform::traits::{KeyCustody, KeyHandle};
-use scp_protocol::crypto::canonical::PreimageDigest;
+use scp_protocol::crypto::canonical::SignedPreimage;
 
 // Re-export pure types from scp-protocol for backward compatibility.
 pub use scp_protocol::identity::scpid::{
-    SCPID_DOMAIN_SEPARATOR, SCPID_PROTOCOL_VERSION, ScpIdAuthentication, ScpIdChallenge,
-    ScpIdError, ScpIdResponse,
+    CompositeScpIdResponse, SCPID_DOMAIN_SEPARATOR, SCPID_PROTOCOL_VERSION, ScpIdAuthentication,
+    ScpIdChallenge, ScpIdError, ScpIdResponse,
 };
 
 /// Maximum TTL for an SCPID challenge in milliseconds (§3.11.2: MUST NOT exceed 300 seconds).
@@ -191,7 +191,7 @@ pub async fn scpid_sign(
 
     // Sign via KeyCustody.
     let signature = custody
-        .sign(signing_key, hash.as_bytes())
+        .sign(signing_key, &hash.digest())
         .await
         .map_err(|e| ScpIdError::SigningFailed(e.to_string()))?;
 
@@ -252,7 +252,15 @@ pub async fn scpid_verify(
     response: &ScpIdResponse,
     challenge: &ScpIdChallenge,
 ) -> Result<ScpIdAuthentication, ScpIdError> {
-    check_response_binding(response, challenge)?;
+    check_response_binding(
+        &ResponseBinding {
+            protocol: &response.protocol,
+            nonce: &response.nonce,
+            audience: &response.audience,
+            signed_at: response.signed_at,
+        },
+        challenge,
+    )?;
 
     // Step 5: Resolve the DID document.
     let did_result = resolver
@@ -305,7 +313,7 @@ fn verify_resolved_document(
     )?;
 
     // Step 10: Verify Ed25519 signature (strict mode — rejects small-order points).
-    verify_ed25519_signature(&public_key_bytes, hash.as_bytes(), &response.signature)
+    verify_ed25519_signature(&public_key_bytes, &hash.digest(), &response.signature)
         .map_err(|_| ScpIdError::SignatureInvalid)?;
 
     // Step 11: All checks pass — return authenticated identity.
@@ -351,13 +359,17 @@ fn now_ms() -> Result<u64, ScpIdError> {
     u64::try_from(now_ms).map_err(|_| ScpIdError::InvalidInput("system clock overflow".to_owned()))
 }
 
-/// The `"SCP-DID-AUTH-V1:"` preimage digest of a response (§3.11.3), the
-/// one function every signer and verifier of a response builds it with:
+/// The `"SCP-DID-AUTH-V1:"` preimage of a response (§3.11.3).
+///
+/// Every signer and verifier of a response builds it with this function. The
+/// composite verifier of `super::scpid_composite` verifies over these bytes
+/// whole (`09-security-model.md` §9.5); the Ed25519 path signs and verifies
+/// their SHA-256, [`SignedPreimage::digest`]:
 ///
 /// ```text
-/// SHA-256("SCP-DID-AUTH-V1:" || BE32(len(did)) || did
+/// "SCP-DID-AUTH-V1:" || BE32(len(did)) || did
 ///     || BE32(len(signing_key_id)) || signing_key_id || nonce (32)
-///     || BE32(len(audience)) || audience || BE64(signed_at))
+///     || BE32(len(audience)) || audience || BE64(signed_at)
 /// ```
 ///
 /// # Errors
@@ -370,7 +382,7 @@ pub fn scpid_response_digest(
     nonce: &[u8; 32],
     audience: &str,
     signed_at: u64,
-) -> Result<PreimageDigest, ScpIdError> {
+) -> Result<SignedPreimage, ScpIdError> {
     scp_protocol::crypto::family_digests::scpid_response_digest(
         &scp_protocol::crypto::family_digests::ScpIdResponseFields {
             did,
@@ -383,6 +395,16 @@ pub fn scpid_response_digest(
     .map_err(|e| ScpIdError::SigningFailed(format!("canonical hash failed: {e}")))
 }
 
+/// The challenge-bound fields of a response, the Ed25519
+/// [`ScpIdResponse`]'s and the composite
+/// [`scp_protocol::identity::scpid::CompositeScpIdResponse`]'s alike.
+pub(crate) struct ResponseBinding<'a> {
+    pub(crate) protocol: &'a str,
+    pub(crate) nonce: &'a [u8; 32],
+    pub(crate) audience: &'a str,
+    pub(crate) signed_at: u64,
+}
+
 /// Steps 0 to 4 of [`scpid_verify`]: the protocol, the constant-time nonce
 /// and audience matches, and the timestamp window.
 ///
@@ -391,7 +413,7 @@ pub fn scpid_response_digest(
 /// [`ScpIdError::InvalidInput`], [`ScpIdError::ChallengeExpired`],
 /// [`ScpIdError::AudienceMismatch`] or [`ScpIdError::TimestampInvalid`].
 pub(crate) fn check_response_binding(
-    response: &ScpIdResponse,
+    response: &ResponseBinding<'_>,
     challenge: &ScpIdChallenge,
 ) -> Result<(), ScpIdError> {
     // Step 0: Validate protocol version.

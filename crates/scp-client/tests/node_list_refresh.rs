@@ -24,7 +24,8 @@ use scp_client::{
     NodeSocketSourceConfig, RelaySink, ScpClient, ScpClientConfig, Storage,
 };
 use scp_clock::{Clock, TestClock};
-use scp_crypto::p256::sign_prehash_rfc6979;
+use scp_crypto::SignatureContext;
+use scp_crypto::signature_field::ScpSignature;
 use scp_did::NodeUrl;
 use scp_kel::{RoutingKind, node_list_routing_id, routing_id};
 use scp_protocol::context::chain::{RecordSigRequest, RecordSigRequestConfig, SigningAssignment};
@@ -37,7 +38,7 @@ use scp_protocol::node::{
     NodeListSource, NodeListState, PAGE_DEADLINE, PageBlob, PageQuery, PageRead, ReadFailure,
     RefreshOutcome, RefreshRun, WALK_DEADLINE, encode_key_event_frame,
 };
-use scp_protocol::test_kel::{Identity, TestResult, host_point, incept, key};
+use scp_protocol::test_kel::{Identity, TestResult, incept, key, key_id, wrap_key_id};
 use scp_relay_client::{ClientMessage, NodeEvent, RelayMessage};
 use sha2::{Digest, Sha256};
 
@@ -303,20 +304,21 @@ impl Ctx {
         let mut assignment = HostAssignment {
             operator: op.log.identifier,
             assign_seq: 0,
-            host_key: host_point(op.host),
-            host_wrap_key: host_point(op.host.wrapping_add(1)),
+            host_key_id: key_id(op.host)?,
+            host_wrap_key_id: wrap_key_id(op.host.wrapping_add(1))?,
             key_state_head: op.log.head,
-            signature: [0; 64],
+            signature: sign(op.active, b"unsigned", SignatureContext::Active)?,
         };
-        assignment.signature = sign_prehash_rfc6979(
-            &key(op.active),
-            &assignment.assignment_digest(&self.genesis_hash()),
+        assignment.signature = sign(
+            op.active,
+            &assignment.signed_preimage(&self.genesis_hash()),
+            SignatureContext::Active,
         )?;
         let mut record = NodeListRecord::new(NodeListConfig {
             operator_set: self.set,
             rest_digest: self.rest,
             sequence,
-            assignments: vec![assignment],
+            assignments: vec![assignment.clone()],
             urls: urls
                 .iter()
                 .map(|url| NodeUrl::new(url))
@@ -338,10 +340,18 @@ impl Ctx {
             operator_state: &state,
             now: SystemTime::now(),
         })?;
-        let signature = sign_prehash_rfc6979(&key(op.host), &request.digest())?;
+        let signature = sign(op.host, &request.signed_preimage(), SignatureContext::Host)?;
         record.push_signature(request.signed(signature)?)?;
         Ok(record.encode_frame())
     }
+}
+
+/// The composite signature of the test key `seed` over the whole `preimage`
+/// under `context` (`09-security-model.md` §9.5).
+fn sign(seed: u8, preimage: &[u8], context: SignatureContext) -> TestResult<ScpSignature> {
+    Ok(ScpSignature::from_composite(
+        &key(seed)?.sign(preimage, context)?,
+    )?)
 }
 
 /// Serves `op`'s whole log on `url`.

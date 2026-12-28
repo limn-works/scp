@@ -41,6 +41,7 @@ use scp_core::context::broadcast::BroadcastAdmission;
 use scp_core::context::params::{ProjectionPolicy, ProjectionRule};
 use scp_core::crypto::sender_keys::{BroadcastEnvelope, BroadcastKey, open_broadcast_trusted};
 use scp_core::crypto::ucan::CapabilityUri;
+use scp_core::crypto::ucan::revoke::ucan_identifier;
 use scp_core::crypto::ucan::validate::{DEFAULT_CLOCK_SKEW_TOLERANCE_SECS, parse_ucan};
 use scp_transport::native::storage::{BlobStorage, QueryCursor};
 
@@ -394,9 +395,11 @@ pub struct ProjectedContext {
     ///
     /// See spec section 18.11.6.
     pub(crate) member_keys: HashMap<String, [u8; 32]>,
-    /// Revoked token CIDs mapped to their UCAN `exp` timestamp.
+    /// Revoked tokens' UCAN identifiers (`ucan_identifier`) mapped to their
+    /// UCAN `exp` timestamp.
     ///
-    /// Tokens matching a CID in this map are rejected. Updated via
+    /// Tokens whose identifier is in this map are rejected, whatever their
+    /// signature. Updated via
     /// `revoke_projection_token`. Entries where `exp + 300 < now` are
     /// pruned when the map exceeds 1000 entries.
     pub(crate) revoked_tokens: HashMap<String, u64>,
@@ -420,8 +423,11 @@ const MAX_CACHE_ENTRIES: usize = 10_000;
 
 /// Thread-safe validation cache for recently verified UCAN tokens.
 ///
-/// Maps `SHA-256(encoded_jwt)` hex to the Unix timestamp at which the cache
-/// entry expires. Shared across handlers via `NodeState` to avoid
+/// Keyed by `SHA-256(encoded_jwt)` hex over the whole token, signature
+/// included, so a token carrying another signature over the same signing
+/// input never reads a cached verification. Each entry holds its expiry and
+/// the token's UCAN identifier (`ucan_identifier`, over the JWS signing
+/// input), which revocation names. Shared across handlers via `NodeState` to avoid
 /// requiring a write lock on the projected context registry for cache
 /// updates.
 ///
@@ -435,8 +441,10 @@ const MAX_CACHE_ENTRIES: usize = 10_000;
 /// (`MAX_CACHE_ENTRIES`) triggers oldest-expiry eviction on overflow.
 #[derive(Debug)]
 pub struct ProjectionUcanCache {
-    entries: HashMap<String, u64>,
-    /// CID -> token `exp` timestamp. Revoked tokens are never re-cached.
+    /// Whole-token digest -> the cached verification.
+    entries: HashMap<String, CachedValidation>,
+    /// UCAN identifier -> token `exp` timestamp. Revoked tokens are never
+    /// re-cached.
     /// Entries where `exp + 300 < now` are pruned on `revoke` when the set
     /// exceeds 1000 entries.
     revoked: HashMap<String, u64>,
@@ -446,6 +454,14 @@ pub struct ProjectionUcanCache {
     /// `insert_if_current`; if the generation changed in the interim the
     /// insert is refused.
     generation: u64,
+}
+
+/// One cached verification: when it expires, and the UCAN identifier a
+/// revocation of the token names.
+#[derive(Debug)]
+struct CachedValidation {
+    expiry: u64,
+    ucan_id: String,
 }
 
 impl ProjectionUcanCache {
@@ -470,59 +486,66 @@ impl ProjectionUcanCache {
         self.generation
     }
 
-    /// Returns `true` if the token CID has a valid (non-expired) cache entry.
+    /// Returns `true` if the token whose whole-token digest is
+    /// `token_digest` has a valid (non-expired) cache entry.
     ///
-    /// Returns `false` for revoked tokens regardless of cache state
-    /// (TOCTOU defense).
+    /// Returns `false` for a token whose UCAN identifier is revoked,
+    /// regardless of cache state (TOCTOU defense).
     #[must_use]
-    pub fn is_valid(&self, token_cid: &str, now: u64) -> bool {
-        if self.revoked.contains_key(token_cid) {
-            return false;
-        }
+    pub fn is_valid(&self, token_digest: &str, now: u64) -> bool {
         self.entries
-            .get(token_cid)
-            .is_some_and(|&expiry| expiry > now)
+            .get(token_digest)
+            .is_some_and(|entry| entry.expiry > now && !self.revoked.contains_key(&entry.ucan_id))
     }
 
     /// Records a successful validation, subject to generation and revocation
     /// checks. Periodically prunes stale entries and enforces capacity.
     ///
     /// Refuses to cache if:
-    /// - the token CID is in the revocation set, or
+    /// - `ucan_id` is in the revocation set, or
     /// - `gen` does not match the current generation (key rotation occurred).
-    pub fn insert_if_current(&mut self, token_cid: String, now: u64, cache_gen: u64) {
-        if self.revoked.contains_key(&token_cid) || cache_gen != self.generation {
+    pub fn insert_if_current(
+        &mut self,
+        token_digest: String,
+        ucan_id: String,
+        now: u64,
+        cache_gen: u64,
+    ) {
+        if cache_gen != self.generation {
             return;
         }
-        self.entries.insert(token_cid, now + UCAN_CACHE_TTL_SECS);
+        self.insert(token_digest, ucan_id, now);
+    }
+
+    /// Unconditional insert (used when generation tracking is not
+    /// applicable). Refuses to cache a token whose `ucan_id` is revoked.
+    pub fn insert(&mut self, token_digest: String, ucan_id: String, now: u64) {
+        if self.revoked.contains_key(&ucan_id) {
+            return;
+        }
+        self.entries.insert(
+            token_digest,
+            CachedValidation {
+                expiry: now + UCAN_CACHE_TTL_SECS,
+                ucan_id,
+            },
+        );
         self.insert_count = self.insert_count.wrapping_add(1);
         if self.insert_count.is_multiple_of(100) {
-            self.entries.retain(|_, &mut expiry| expiry > now);
+            self.entries.retain(|_, entry| entry.expiry > now);
         }
         self.enforce_capacity();
     }
 
-    /// Unconditional insert (legacy path — used when generation tracking is
-    /// not applicable). Refuses to cache revoked tokens.
-    pub fn insert(&mut self, token_cid: String, now: u64) {
-        if self.revoked.contains_key(&token_cid) {
-            return;
-        }
-        self.entries.insert(token_cid, now + UCAN_CACHE_TTL_SECS);
-        self.insert_count = self.insert_count.wrapping_add(1);
-        if self.insert_count.is_multiple_of(100) {
-            self.entries.retain(|_, &mut expiry| expiry > now);
-        }
-        self.enforce_capacity();
-    }
-
-    /// Removes a specific entry and adds it to the revocation set.
+    /// Removes every cached entry of the token whose UCAN identifier is
+    /// `ucan_id`, whatever its signature, and adds `ucan_id` to the
+    /// revocation set.
     ///
     /// `token_exp` is the UCAN's `exp` field, used for pruning stale
     /// revocations later.
-    pub fn revoke(&mut self, token_cid: &str, token_exp: u64) {
-        self.entries.remove(token_cid);
-        self.revoked.insert(token_cid.to_owned(), token_exp);
+    pub fn revoke(&mut self, ucan_id: &str, token_exp: u64) {
+        self.entries.retain(|_, entry| entry.ucan_id != ucan_id);
+        self.revoked.insert(ucan_id.to_owned(), token_exp);
         self.prune_expired_revocations_if_needed();
     }
 
@@ -550,8 +573,11 @@ impl ProjectionUcanCache {
         // Collect (cid, expiry) pairs, sort by expiry ascending, and remove
         // the oldest until we are at capacity.
         let overshoot = self.entries.len() - MAX_CACHE_ENTRIES;
-        let mut by_expiry: Vec<(String, u64)> =
-            self.entries.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        let mut by_expiry: Vec<(String, u64)> = self
+            .entries
+            .iter()
+            .map(|(k, entry)| (k.clone(), entry.expiry))
+            .collect();
         by_expiry.sort_unstable_by_key(|&(_, exp)| exp);
         for (cid, _) in by_expiry.into_iter().take(overshoot) {
             self.entries.remove(&cid);
@@ -716,10 +742,11 @@ impl ProjectedContext {
         self.member_keys = member_keys;
     }
 
-    /// Adds a token CID to the revocation set with its expiry timestamp.
+    /// Adds a token's UCAN identifier to the revocation set with its expiry
+    /// timestamp.
     ///
-    /// The CID is `SHA-256(encoded_jwt)` hex-encoded, matching the format
-    /// used by `scp_core::crypto::ucan::revoke::compute_revocation_cid`.
+    /// The identifier is `scp_core::crypto::ucan::revoke::ucan_identifier`,
+    /// `SHA-256` over the token's JWS signing input.
     /// `token_exp` is the UCAN's `exp` field, used for pruning stale
     /// revocations.
     pub fn revoke_token(&mut self, token_cid: &str, token_exp: u64) {
@@ -931,11 +958,11 @@ fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
     }
 }
 
-/// Computes a cache key for a UCAN token: `SHA-256(encoded_jwt)` hex.
-///
-/// This matches the format used by `compute_revocation_cid` for consistency
-/// between caching and revocation lookups.
-fn compute_token_cid(encoded: &str) -> String {
+/// The validation cache's key for a UCAN token: `SHA-256(encoded_jwt)` hex
+/// over the whole token, signature included. Revocation names the token by
+/// its `ucan_identifier` instead, which leaves the signature out; a cache
+/// keyed that way would serve a verification to a forged signature.
+fn token_cache_key(encoded: &str) -> String {
     let hash = Sha256::digest(encoded.as_bytes());
     hash.iter().fold(String::with_capacity(64), |mut acc, b| {
         use std::fmt::Write;
@@ -1067,8 +1094,22 @@ fn validate_projection_ucan(
         ));
     }
 
-    // Step 4: Cache check — skip expensive crypto if recently validated.
-    let token_cid = compute_token_cid(&ucan.encoded);
+    // Step 4: Revocation check, by the token's UCAN identifier (over its
+    // JWS signing input), before any cached verification is read.
+    let ucan_id = ucan_identifier(&ucan.encoded);
+    if validation_state.revoked_tokens.contains(&ucan_id) {
+        tracing::debug!(
+            ucan_id = %ucan_id,
+            "UCAN token revoked for projection auth"
+        );
+        return Err(Box::new(
+            ApiError::unauthorized_with("UCAN token has been revoked").into_response(),
+        ));
+    }
+
+    // Step 5: Cache check — skip expensive crypto if this exact token,
+    // signature included, was recently verified.
+    let token_cid = token_cache_key(&ucan.encoded);
 
     // Capture the cache generation BEFORE reading so we can detect key
     // rotations that occur during validation.
@@ -1081,7 +1122,7 @@ fn validate_projection_ucan(
     }
     drop(cache_guard);
 
-    // Step 5: Ed25519 signature verification.
+    // Step 6: Ed25519 signature verification.
     // Resolve the issuer's public key from the member key cache.
     let pk_bytes = validation_state
         .member_keys
@@ -1118,22 +1159,11 @@ fn validate_projection_ucan(
             )
         })?;
 
-    // Step 6: Revocation check.
-    if validation_state.revoked_tokens.contains(&token_cid) {
-        tracing::debug!(
-            token_cid = %token_cid,
-            "UCAN token revoked for projection auth"
-        );
-        return Err(Box::new(
-            ApiError::unauthorized_with("UCAN token has been revoked").into_response(),
-        ));
-    }
-
     // Step 7: Cache successful validation (generation-guarded).
     cache
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert_if_current(token_cid, now, cache_gen);
+        .insert_if_current(token_cid, ucan_id, now, cache_gen);
 
     Ok(())
 }
@@ -5122,8 +5152,8 @@ mod tests {
         let context_id = "sig_revoked_ctx";
         let token = build_signed_test_ucan(context_id, &signing_key);
 
-        // Compute the token CID and add it to revoked set.
-        let token_cid = compute_token_cid(&token);
+        // Revocation names the token by its UCAN identifier.
+        let token_cid = ucan_identifier(&token);
 
         let mut member_keys = HashMap::new();
         member_keys.insert(issuer_did, pk);
@@ -5167,7 +5197,7 @@ mod tests {
         assert!(result.is_ok(), "first validation should succeed");
 
         // Check that the token is now cached.
-        let token_cid = compute_token_cid(&token);
+        let token_cid = token_cache_key(&token);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -5188,6 +5218,72 @@ mod tests {
         };
         let result = validate_projection_ucan(&token, context_id, &empty_state, &cache);
         assert!(result.is_ok(), "second validation should succeed via cache");
+    }
+
+    /// A token another signature replaces, over the same signing input and
+    /// so under the same UCAN identifier, reads no cached verification of
+    /// the genuine token: it is verified, and refused.
+    ///
+    /// Mutant: key the validation cache by `ucan_identifier`.
+    #[test]
+    fn validate_ucan_refuses_a_forged_signature_over_a_cached_token() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let signing_key = test_signing_key();
+        let pk = *signing_key.verifying_key().as_bytes();
+        let issuer_did = format!("did:dht:z6Mk{}", bs58::encode(pk).into_string());
+        let context_id = "sig_forged_ctx";
+        let token = build_signed_test_ucan(context_id, &signing_key);
+        let mut member_keys = HashMap::new();
+        member_keys.insert(issuer_did, pk);
+        let validation_state = UcanValidationState {
+            member_keys,
+            revoked_tokens: HashSet::new(),
+            routing_id_hex: hex_encode(&compute_routing_id(context_id)),
+        };
+        let cache = std::sync::RwLock::new(ProjectionUcanCache::new());
+        assert!(validate_projection_ucan(&token, context_id, &validation_state, &cache).is_ok());
+
+        let signing_input = token.rsplit_once('.').map(|(input, _)| input).unwrap();
+        let forged = format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode([0u8; 64]));
+        assert_eq!(ucan_identifier(&forged), ucan_identifier(&token));
+        assert!(
+            validate_projection_ucan(&forged, context_id, &validation_state, &cache).is_err(),
+            "a forged signature must not read the genuine token's cached verification"
+        );
+    }
+
+    /// Revoking a token's UCAN identifier refuses the token even while a
+    /// verification of it is cached.
+    ///
+    /// Mutant: check revocation only after a cache miss.
+    #[test]
+    fn validate_ucan_refuses_a_revoked_token_whose_verification_is_cached() {
+        let signing_key = test_signing_key();
+        let pk = *signing_key.verifying_key().as_bytes();
+        let issuer_did = format!("did:dht:z6Mk{}", bs58::encode(pk).into_string());
+        let context_id = "sig_cached_revoked_ctx";
+        let token = build_signed_test_ucan(context_id, &signing_key);
+        let mut member_keys = HashMap::new();
+        member_keys.insert(issuer_did, pk);
+        let routing_id_hex = hex_encode(&compute_routing_id(context_id));
+        let cache = std::sync::RwLock::new(ProjectionUcanCache::new());
+        let live = UcanValidationState {
+            member_keys: member_keys.clone(),
+            revoked_tokens: HashSet::new(),
+            routing_id_hex: routing_id_hex.clone(),
+        };
+        assert!(validate_projection_ucan(&token, context_id, &live, &cache).is_ok());
+
+        let revoked = UcanValidationState {
+            member_keys,
+            revoked_tokens: HashSet::from([ucan_identifier(&token)]),
+            routing_id_hex,
+        };
+        assert!(
+            validate_projection_ucan(&token, context_id, &revoked, &cache).is_err(),
+            "a revoked token must be refused although its verification is cached"
+        );
     }
 
     #[tokio::test]
@@ -5401,28 +5497,29 @@ mod tests {
     fn revoked_token_cannot_be_recached() {
         let mut cache = ProjectionUcanCache::new();
         let token_cid = "deadbeef".to_owned();
+        let ucan_id = "ucan-id".to_owned();
         let now = 1_000_000;
 
         // Insert a valid entry.
-        cache.insert(token_cid.clone(), now);
+        cache.insert(token_cid.clone(), ucan_id.clone(), now);
         assert!(cache.is_valid(&token_cid, now));
 
-        // Revoke the token.
-        cache.revoke(&token_cid, now + 3600);
+        // Revoke the token by its UCAN identifier.
+        cache.revoke(&ucan_id, now + 3600);
         assert!(
             !cache.is_valid(&token_cid, now),
             "revoked token should not be valid"
         );
 
-        // Attempt to re-cache the same CID — should be refused.
-        cache.insert(token_cid.clone(), now);
+        // Attempt to re-cache the same token — should be refused.
+        cache.insert(token_cid.clone(), ucan_id.clone(), now);
         assert!(
             !cache.is_valid(&token_cid, now),
             "revoked token must not be re-cached via insert()"
         );
 
         // Also via insert_if_current.
-        cache.insert_if_current(token_cid.clone(), now, cache.generation());
+        cache.insert_if_current(token_cid.clone(), ucan_id, now, cache.generation());
         assert!(
             !cache.is_valid(&token_cid, now),
             "revoked token must not be re-cached via insert_if_current()"
@@ -5571,7 +5668,7 @@ mod tests {
 
         // Insert MAX_CACHE_ENTRIES + 100 entries.
         for i in 0..MAX_CACHE_ENTRIES + 100 {
-            cache.insert(format!("cid_{i}"), now + (i as u64));
+            cache.insert(format!("cid_{i}"), format!("id_{i}"), now + (i as u64));
         }
 
         assert!(
@@ -5599,14 +5696,14 @@ mod tests {
         assert_ne!(old_gen, new_gen, "generation should have been bumped");
 
         // Attempt to insert with the old generation — should be refused.
-        cache.insert_if_current("stale_cid".to_owned(), now, old_gen);
+        cache.insert_if_current("stale_cid".to_owned(), "stale_id".to_owned(), now, old_gen);
         assert!(
             !cache.is_valid("stale_cid", now),
             "stale generation should prevent caching"
         );
 
         // Insert with the new generation — should succeed.
-        cache.insert_if_current("fresh_cid".to_owned(), now, new_gen);
+        cache.insert_if_current("fresh_cid".to_owned(), "fresh_id".to_owned(), now, new_gen);
         assert!(
             cache.is_valid("fresh_cid", now),
             "current generation should allow caching"

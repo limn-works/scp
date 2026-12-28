@@ -16,15 +16,18 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use scp_crypto::composite::CompositePublicKey;
+use scp_crypto::key_id::{SigningAlgorithm, SigningPublicKey};
+use scp_crypto::slh_dsa::SlhDsaPublicKey;
 use scp_did::{
     CommitmentEntry, CustodyProfile, CustodyType, EntryRole, FixedCommitment, HeadlessNextSetError,
-    Identifier, KeyAlgorithm, KeyCondition, KeyEntry, KeyRole, check_copyable_declaration,
+    Identifier, KeyAlgorithm, KeyCondition, KeyRole, check_copyable_declaration,
     check_headless_next_set, quorums_overlap,
 };
 use scp_kel::constants::MAX_NEXT_SET_SIZE;
 use scp_kel::{
     CheckStep, Continuation, CustodyProbe, EncodedPreimage, EventPreimage, InceptionFields,
-    KeyStateSnapshot, SignatureForm, SignerGroup, SigningChange, derive_identifier,
+    KeyStateSnapshot, SignerGroup, SigningChange, SnapshotEntry, derive_identifier,
     encode_preimage, prerotation_commitment,
 };
 use scp_platform::{
@@ -46,11 +49,13 @@ use super::unfinished::KeptComposition;
 use super::{Identity, IdentityConfig, IdentityError, ScpIdentity};
 
 /// The members that sign one group, each by root-set or next-set index and
-/// by signature form (`09-security-model.md` §9.7.4.2 definitions).
+/// by the algorithm of its signature (`09-security-model.md` §9.7.4.2
+/// definitions, "Signature algorithm list").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupSigners {
-    /// Each member's index and the form its signature takes.
-    pub members: Vec<(u8, SignatureForm)>,
+    /// Each member's index and the algorithm its signature takes, the byte
+    /// field 7 binds beside the index.
+    pub members: Vec<(u8, SigningAlgorithm)>,
 }
 
 /// Who signs an event that needs a root threshold (`03-identity.md`
@@ -59,7 +64,7 @@ pub struct GroupSigners {
 pub enum SignerPlan {
     /// This SDK signs every group with its own members and publishes.
     ThisSdk,
-    /// The preimage binds each group's signer index list and form list, and
+    /// The preimage binds each group's signer index list and algorithm list, and
     /// the composing method returns the event awaiting signatures.
     Groups {
         /// The reveal group of a reveal-authorized event.
@@ -107,8 +112,9 @@ pub struct Created<S: EncryptedStorage + Clone> {
 /// What the synchronous checks hand the spawned task.
 #[derive(Debug)]
 pub(super) struct CheckedPlan {
-    /// The form the root member's signature takes.
-    pub(super) root_form: SignatureForm,
+    /// The algorithm the root member's signature takes, which a root group
+    /// admits only as `MlDsa87EcdsaP384Sha512` (§9.7.4.2 definitions).
+    pub(super) root_algorithm: SigningAlgorithm,
     /// Each next-set member's method, in list order, as its commitment
     /// entry declares it.
     pub(super) members: Vec<CustodyType>,
@@ -190,6 +196,9 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
     ///   `Copyable` slot, or another method inside one.
     /// - [`IdentityError::SignatureSetIncomplete`] for a plan other than one
     ///   `installed_root` member at index 0, and for `SignerPlan::ThisSdk`.
+    /// - [`IdentityError::IllegalKeyEvent`] at `Header` where the one
+    ///   `installed_root` member names an algorithm other than
+    ///   `MlDsa87EcdsaP384Sha512`.
     /// - [`IdentityError::ThresholdAdmitsDisjointQuorums`] for an
     ///   `installed_root` group of more than one member, which the inception's
     ///   threshold of 1 cannot cover by a majority.
@@ -270,9 +279,9 @@ pub(super) fn check_create<S: EncryptedStorage + Clone>(
     check_next_set_size(&config.next_set, next_threshold)?;
     let members = check_offer(&config.next_set, next_threshold, &config.profile)?;
     let requests = check_ceremonies(&config.next_set)?;
-    let root_form = check_plan(signers)?;
+    let root_algorithm = check_plan(signers)?;
     Ok(CheckedPlan {
-        root_form,
+        root_algorithm,
         members,
         next_threshold,
         requests,
@@ -399,7 +408,10 @@ const fn copyable(kind: PreRotationCustodyKind) -> bool {
 
 /// An inception has one group, `installed_root`, and this SDK mints one root
 /// member at index 0 under threshold 1 (§3.10.10; §9.7.4.1 quorum overlap).
-fn check_plan(signers: SignerPlan) -> Result<SignatureForm, IdentityError> {
+/// A root group admits the composite alone (§9.7.4.2 definitions, "Signature
+/// algorithm list"), so a member that names `SlhDsaSha2_192s` is refused at
+/// the step that reads field 7, `Header`, before any key exists.
+fn check_plan(signers: SignerPlan) -> Result<SigningAlgorithm, IdentityError> {
     let SignerPlan::Groups {
         reveal,
         installed_root,
@@ -414,7 +426,18 @@ fn check_plan(signers: SignerPlan) -> Result<SignatureForm, IdentityError> {
         return Err(IdentityError::SignatureSetIncomplete);
     }
     match installed_root.members.as_slice() {
-        [(0, form)] => Ok(*form),
+        [(0, SigningAlgorithm::MlDsa87EcdsaP384Sha512)] => {
+            Ok(SigningAlgorithm::MlDsa87EcdsaP384Sha512)
+        }
+        [(0, algorithm)] => {
+            tracing::error!(
+                ?algorithm,
+                "a root group names an algorithm it does not admit"
+            );
+            Err(IdentityError::IllegalKeyEvent {
+                stage: CheckStep::Header,
+            })
+        }
         members if !quorums_overlap(members.len(), 1) => {
             Err(IdentityError::ThresholdAdmitsDisjointQuorums)
         }
@@ -706,42 +729,46 @@ async fn require_creation_record<S: EncryptedStorage + Clone>(
 
 /// Step 5 of §2.6: the inception preimage over `#0`, `#active` and one
 /// commitment entry per next-set member, in list order, each entry declaring
-/// its own key's custody type, under the next threshold the next-set check
-/// read. Returns the preimage and the commitment it binds.
+/// its own key's custody type and `SlhDsaSha2_192s`, under the next threshold
+/// the next-set check read. The snapshot names `#0` and `#active` by `key_id`
+/// and field 13 carries both composite keys (§9.7.4.2 fields 10 and 13).
+/// Returns the preimage and the commitment it binds.
 async fn compose_preimage(
     custody: &KeyCustodySlot,
     plan: CheckedPlan,
     root: KeyHandle,
     active: KeyHandle,
-    next_points: &[[u8; 33]],
+    next_keys: &[SlhDsaPublicKey],
 ) -> Result<(EncodedPreimage, FixedCommitment), IdentityError> {
-    let root_point = compressed_point(custody.public_key(&root).await, "#0")?;
-    let active_point = compressed_point(custody.public_key(&active).await, "#active")?;
+    let root_key = composite_key(custody.public_key(&root).await, "#0")?;
+    let active_key = composite_key(custody.public_key(&active).await, "#active")?;
     let commitment = FixedCommitment {
         commitments: plan
             .members
             .iter()
-            .zip(next_points)
-            .map(|(&custody_type, point)| CommitmentEntry {
-                commitment: prerotation_commitment(point),
+            .zip(next_keys)
+            .map(|(&custody_type, key)| CommitmentEntry {
+                commitment: prerotation_commitment(key),
                 custody_type,
-                key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+                key_algorithm: KeyAlgorithm::SlhDsaSha2_192s,
             })
             .collect(),
         next_threshold: plan.next_threshold,
     };
     let encoded = inception_preimage(&InceptionDraft {
         root: current_entry(
-            root_point,
+            &root_key,
             EntryRole::RootMember,
             custody.custody_type(root).key_entry_custody_type(),
         ),
         active: current_entry(
-            active_point,
+            &active_key,
             EntryRole::Active,
             custody.custody_type(active).key_entry_custody_type(),
         ),
-        root_form: plan.root_form,
+        root_key,
+        active_key,
+        root_algorithm: plan.root_algorithm,
         commitment: commitment.clone(),
     })?;
     Ok((encoded, commitment))
@@ -764,7 +791,7 @@ async fn compose_keys_and_record<S: EncryptedStorage + Clone>(
     // generated (§9.7.4.1 item 5, steps (c) and (d)).
     let requests = std::mem::take(&mut plan.requests);
     let mut next = Vec::with_capacity(config.next_set.len());
-    let mut next_points = Vec::with_capacity(config.next_set.len());
+    let mut next_keys = Vec::with_capacity(config.next_set.len());
     for ((slot, ceremony), member) in config.next_set.iter().zip(requests).zip(0u8..) {
         let custody_id = slot.custody_id();
         let handle = slot
@@ -782,7 +809,7 @@ async fn compose_keys_and_record<S: EncryptedStorage + Clone>(
         .await?;
         // A `Custom` member's own key signs the probe; a `Copyable` member's
         // restored copy does, and is destroyed once the probe verifies.
-        let (point, restored) = match ceremony {
+        let (key, restored) = match ceremony {
             None => (reveal_member(slot, &handle).await?, None),
             Some(plan) => {
                 let copy = CopyableMember {
@@ -790,9 +817,9 @@ async fn compose_keys_and_record<S: EncryptedStorage + Clone>(
                     custody_id,
                     handle,
                 };
-                let (point, probe) =
+                let (key, probe) =
                     restore_copy(&config, creation, &shared, slot, plan, copy).await?;
-                (point, Some(probe))
+                (key, Some(probe))
             }
         };
         let probe = CustodyProbe::fresh()
@@ -800,7 +827,7 @@ async fn compose_keys_and_record<S: EncryptedStorage + Clone>(
         slot.sign_probe(&restored.unwrap_or(handle), &probe)
             .await
             .map_err(|error| custody_failed("signing the reachability probe", &error))?
-            .verify(&probe, &point)
+            .verify(&probe, &SigningPublicKey::SlhDsaSha2_192s(key))
             .map_err(|error| custody_failed("verifying the reachability probe", &error))?;
         if let Some(restored) = restored {
             slot.destroy(&restored)
@@ -811,13 +838,13 @@ async fn compose_keys_and_record<S: EncryptedStorage + Clone>(
             member,
             custody_id,
             handle,
-            commitment: prerotation_commitment(&point),
+            commitment: prerotation_commitment(&key),
         });
-        next_points.push(point);
+        next_keys.push(key);
     }
     // Every member's committed key is still there before the root keys
     // exist or the preimage is composed (§3.10.10).
-    confirm_every_member(&config, &next, &next_points).await?;
+    confirm_every_member(&config, &next, &next_keys).await?;
 
     let custody = &config.custody;
     let root = custody
@@ -826,14 +853,14 @@ async fn compose_keys_and_record<S: EncryptedStorage + Clone>(
         .map_err(|error| custody_failed("generating #0", &error))?;
     note_minted(&config, creation, &shared, |minted| minted.keys.push(root)).await?;
     let active = custody
-        .generate_keypair(KeyType::P256Signing)
+        .generate_keypair(KeyType::CompositeSigning)
         .await
         .map_err(|error| custody_failed("generating #active", &error))?;
     note_minted(&config, creation, &shared, |minted| {
         minted.keys.push(active);
     })
     .await?;
-    let (encoded, commitment) = compose_preimage(custody, plan, root, active, &next_points).await?;
+    let (encoded, commitment) = compose_preimage(custody, plan, root, active, &next_keys).await?;
     let preimage = encoded.signed_preimage();
     SigningChange::inception(&preimage)?;
     let identifier = inception_identifier(&encoded)?;
@@ -941,11 +968,11 @@ fn name_identifier(shared: &SharedMinted, identifier: Identifier) -> CreationRec
     minted.record()
 }
 
-/// The public key of a next-set member.
+/// The 48-byte SLH-DSA-SHA2-192s public key of a next-set member (§9.5).
 async fn reveal_member(
     slot: &NextSetCustodySlot,
     handle: &NextSetKeyHandle,
-) -> Result<[u8; 33], IdentityError> {
+) -> Result<SlhDsaPublicKey, IdentityError> {
     slot.reveal_public_key(handle)
         .await
         .map_err(|error| custody_failed("revealing a next-set member", &error))
@@ -967,7 +994,7 @@ async fn restore_copy<S: EncryptedStorage + Clone>(
     slot: &NextSetCustodySlot,
     plan: CeremonyPlan,
     copy: CopyableMember,
-) -> Result<([u8; 33], NextSetKeyHandle), IdentityError> {
+) -> Result<(SlhDsaPublicKey, NextSetKeyHandle), IdentityError> {
     let CopyableMember {
         member,
         custody_id,
@@ -984,7 +1011,7 @@ async fn restore_copy<S: EncryptedStorage + Clone>(
         .await
         .map_err(|error| custody_failed("sealing a copyable member", &error))?;
     // A sealed key keeps its public key (§9.7.4.1, "The sealing window").
-    let point = reveal_member(slot, &handle).await?;
+    let key = reveal_member(slot, &handle).await?;
     let material = ceremony
         .hand_over(artifact)
         .await
@@ -992,7 +1019,7 @@ async fn restore_copy<S: EncryptedStorage + Clone>(
     let probe = slot
         .restore(
             material,
-            prerotation_commitment(&point),
+            prerotation_commitment(&key),
             RestorePurpose::Probe,
         )
         .await
@@ -1009,16 +1036,16 @@ async fn restore_copy<S: EncryptedStorage + Clone>(
         minted.note_probe(member, custody_id, probe);
     })
     .await?;
-    Ok((point, probe))
+    Ok((key, probe))
 }
 
 /// Reveals every member's generated handle once, before the preimage is
-/// composed, and requires the point that member committed to (§3.10.10).
+/// composed, and requires the key that member committed to (§3.10.10).
 ///
 /// One custody may serve more than one member, and a restore that hands a
 /// later member's probe an earlier member's handle lets that probe's
 /// destroy take a committed key no check of the later member reveals. A
-/// `Copyable` member found holding another point or no key gives
+/// `Copyable` member found holding another key or no key gives
 /// `BackupNotConfirmed`, because its ceremony's restore and probe destroy
 /// are the steps that touch a committed key; a `Custom` member gives
 /// `CustodySigningFailed`, because no ceremony ran against its custody, so
@@ -1026,9 +1053,9 @@ async fn restore_copy<S: EncryptedStorage + Clone>(
 async fn confirm_every_member<S: EncryptedStorage + Clone>(
     config: &IdentityConfig<S>,
     next: &[NextSetEntry],
-    points: &[[u8; 33]],
+    keys: &[SlhDsaPublicKey],
 ) -> Result<(), IdentityError> {
-    for ((slot, entry), point) in config.next_set.iter().zip(next).zip(points) {
+    for ((slot, entry), key) in config.next_set.iter().zip(next).zip(keys) {
         let member = entry.member;
         let lost = |what: &dyn std::fmt::Display| {
             tracing::error!(member, %what, "a next-set member's committed key is gone or changed");
@@ -1039,8 +1066,8 @@ async fn confirm_every_member<S: EncryptedStorage + Clone>(
             }
         };
         match slot.reveal_public_key(&entry.handle).await {
-            Ok(after) if after == *point => {}
-            Ok(_) => return Err(lost(&"another point")),
+            Ok(after) if after == *key => {}
+            Ok(_) => return Err(lost(&"another key")),
             Err(NextSetCustodyError::HandleNotFound) => {
                 return Err(lost(&NextSetCustodyError::HandleNotFound));
             }
@@ -1058,32 +1085,48 @@ async fn confirm_every_member<S: EncryptedStorage + Clone>(
 /// The inputs of an inception preimage.
 #[derive(Debug, Clone)]
 pub(super) struct InceptionDraft {
-    pub(super) root: KeyEntry,
-    pub(super) active: KeyEntry,
-    pub(super) root_form: SignatureForm,
+    /// `#0`'s snapshot entry.
+    pub(super) root: SnapshotEntry,
+    /// `#active`'s snapshot entry.
+    pub(super) active: SnapshotEntry,
+    /// `#0`'s composite public key, which field 13 carries first.
+    pub(super) root_key: CompositePublicKey,
+    /// `#active`'s composite public key, which field 13 carries second.
+    pub(super) active_key: CompositePublicKey,
+    /// The algorithm field 7 binds for root index 0.
+    pub(super) root_algorithm: SigningAlgorithm,
+    /// The first commitment list.
     pub(super) commitment: FixedCommitment,
 }
 
-/// A `Current` key entry, which carries no compromise position. Inception
-/// lists only the root member and `#active` (§9.7.4.2, "Key role").
-const fn current_entry(key: [u8; 33], role: EntryRole, custody_type: CustodyType) -> KeyEntry {
-    KeyEntry {
-        key,
+/// A `Current` snapshot entry naming `key` by its `key_id` (§9.5), which
+/// carries no compromise position. Inception lists only the root member and
+/// `#active` (§9.7.4.2, "Key role").
+fn current_entry(
+    key: &CompositePublicKey,
+    role: EntryRole,
+    custody_type: CustodyType,
+) -> SnapshotEntry {
+    SnapshotEntry {
+        key_id: *SigningPublicKey::MlDsa87EcdsaP384Sha512(key.clone())
+            .key_id()
+            .as_bytes(),
         role,
         condition: KeyCondition::Current,
         compromised_from: 0,
         custody_type,
-        key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+        key_algorithm: KeyAlgorithm::MlDsa87EcdsaP384Sha512,
     }
 }
 
 /// Encodes the inception the draft describes (§9.7.4.2): one root member
-/// at threshold 1, `#active`, no delegator, and the commitment list.
+/// at threshold 1, `#active`, no delegator, the commitment list, and field
+/// 13's two composite keys in snapshot order.
 pub(super) fn inception_preimage(draft: &InceptionDraft) -> Result<EncodedPreimage, IdentityError> {
     let preimage = EventPreimage::inception(InceptionFields {
         root_group: SignerGroup {
             indices: vec![0],
-            forms: vec![draft.root_form],
+            algorithms: vec![draft.root_algorithm],
         },
         key_state: KeyStateSnapshot {
             root_threshold: 1,
@@ -1092,6 +1135,7 @@ pub(super) fn inception_preimage(draft: &InceptionDraft) -> Result<EncodedPreima
             delegator: Identifier::ZERO,
         },
         continuation: Continuation::FixesCommitment(draft.commitment.clone()),
+        installed_keys: vec![draft.root_key.clone(), draft.active_key.clone()],
     });
     encode_preimage(&preimage).map_err(|error| {
         // The decoder refuses at step 4 every value the encoder refuses.
@@ -1102,17 +1146,19 @@ pub(super) fn inception_preimage(draft: &InceptionDraft) -> Result<EncodedPreima
     })
 }
 
-/// A key-event public key, which is the 33-byte compressed SEC1 point.
-fn compressed_point(
+/// A root member's or `#active`'s public key, the 2,689-byte composite key,
+/// validated under §9.5 "Key validation" before it enters the preimage.
+fn composite_key(
     key: Result<PublicKey, scp_platform::PlatformError>,
     which: &str,
-) -> Result<[u8; 33], IdentityError> {
+) -> Result<CompositePublicKey, IdentityError> {
     let key = key.map_err(|error| custody_failed(which, &error))?;
-    <[u8; 33]>::try_from(key.as_bytes()).map_err(|_| {
+    CompositePublicKey::from_bytes(key.as_bytes()).map_err(|error| {
         tracing::error!(
             which,
             len = key.as_bytes().len(),
-            "a custody returned a public key that is not a compressed point"
+            %error,
+            "a custody returned a public key that is not a valid composite key"
         );
         IdentityError::CustodySigningFailed
     })

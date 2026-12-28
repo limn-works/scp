@@ -8,7 +8,6 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::time::{Duration, SystemTime};
 
-use scp_crypto::p256::sign_prehash_rfc6979;
 use scp_did::{DID, NodeUrl};
 
 use super::*;
@@ -17,7 +16,9 @@ use crate::identity::attestation::{
     ATTESTATION_TYPE_IDENTITY_LINK, AttestationClaim, AttestationEvidence, IdentityLinkAttestation,
     VerificationMethod,
 };
-use crate::identity::attestation_p256::identity_link_digest;
+use crate::identity::attestation_composite::{
+    CompositeIdentityLinkAttestation, identity_link_preimage,
+};
 use crate::node::service::{
     IDENTITY_LINK_ATTESTATION_TYPE, IdentityLinkEntryError, IdentityLinkError,
     MAX_IDENTITY_LINK_ENTRIES, identity_link_entries, verify_identity_link,
@@ -352,9 +353,9 @@ fn attestation(
     active: u8,
     platform: &str,
     handle: &str,
-) -> TestResult<IdentityLinkAttestation> {
+) -> TestResult<CompositeIdentityLinkAttestation> {
     let issuer = DID::from(log.identifier.to_string());
-    let mut attestation = IdentityLinkAttestation {
+    let unsigned = IdentityLinkAttestation {
         id: IdentityLinkAttestation::compute_id(&issuer, platform, handle, 1_000),
         attestation_type: Cow::Borrowed(ATTESTATION_TYPE_IDENTITY_LINK),
         issuer: issuer.clone(),
@@ -372,14 +373,20 @@ fn attestation(
         revocation_status: RevocationStatus::Active,
         signature: Vec::new(),
     };
-    sign(&mut attestation, active)?;
-    Ok(attestation)
+    let signature = crate::crypto::forgeries::sign_active(
+        &key(active)?,
+        identity_link_preimage(&unsigned)?.as_bytes(),
+    )?;
+    Ok(CompositeIdentityLinkAttestation::new(unsigned, signature))
 }
 
-/// Signs `attestation` with the key of `seed`.
-fn sign(attestation: &mut IdentityLinkAttestation, seed: u8) -> TestResult {
-    attestation.signature =
-        sign_prehash_rfc6979(&key(seed), identity_link_digest(attestation)?.as_bytes())?.to_vec();
+/// Signs `attestation` again, after a field changed, with the key of
+/// `seed`.
+fn sign(attestation: &mut CompositeIdentityLinkAttestation, seed: u8) -> TestResult {
+    attestation.signature = crate::crypto::forgeries::sign_active(
+        &key(seed)?,
+        attestation.signing_preimage()?.as_bytes(),
+    )?;
     Ok(())
 }
 
@@ -426,7 +433,7 @@ fn identity_link_entries_index_per_platform() -> TestResult {
     );
     assert_eq!(entries[1].service_endpoint, list[1].id);
 
-    let many: Vec<IdentityLinkAttestation> = (0..=MAX_IDENTITY_LINK_ENTRIES)
+    let many: Vec<CompositeIdentityLinkAttestation> = (0..=MAX_IDENTITY_LINK_ENTRIES)
         .map(|n| attestation(&log, ACTIVE_SEED, "github.com", &format!("h{n}")))
         .collect::<TestResult<_>>()?;
     assert_eq!(
@@ -450,7 +457,7 @@ fn identity_link_entries_refuse_an_unverified_attestation() -> TestResult {
     let log = log_of(1)?;
     let state = log.resolved()?;
     let now = SystemTime::now();
-    let check = |attestation: &IdentityLinkAttestation| {
+    let check = |attestation: &CompositeIdentityLinkAttestation| {
         identity_link_entries(
             &log.identifier,
             &state,

@@ -6,21 +6,21 @@
 pub mod admission;
 pub mod aggregate;
 pub mod attestation;
-pub mod attestation_p256;
+pub mod attestation_composite;
 pub mod capability_definition;
 pub mod capability_registry;
 pub mod capability_uri;
 pub mod caveat_counters;
 pub mod caveats;
 pub mod challenge;
+pub mod challenge_composite;
 #[cfg(test)]
 mod challenge_fixtures;
-pub mod challenge_p256;
 pub mod consequence;
 pub mod identifier;
 mod language_tag;
 pub mod participation;
-pub mod participation_p256;
+pub mod participation_composite;
 pub mod participation_seed;
 pub mod schema_gate;
 pub mod ucan;
@@ -80,9 +80,10 @@ pub use participation::{
     UnsignedParticipationProfile, compute_participation_record, participation_profile_unsigned,
 };
 pub use participation_seed::{
-    PARTICIPATION_SEED_LEN, PARTICIPATION_SEED_WRAP_INFO_PREFIX, ParticipationSeed,
-    ParticipationSeedError, WrappedParticipationSeed, open_participation_seed,
-    seal_participation_seed,
+    PARTICIPATION_SEED_LEN, PARTICIPATION_SEED_WRAP_INFO_PREFIX, PARTICIPATION_SIGNER_INFO_PREFIX,
+    PARTICIPATION_SIGNER_SALT_LABEL, ParticipationSeed, ParticipationSeedError,
+    WrappedParticipationSeed, open_participation_seed, participation_signer_key,
+    participation_signer_seed, seal_participation_seed,
 };
 pub use schema_gate::{SchemaGate, SchemaVerdict};
 pub use ucan::outlet_kind_for_stem;

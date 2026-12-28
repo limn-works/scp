@@ -55,16 +55,16 @@ pub mod sealed {
 ///     fn sequence_of(&self, digest: &[u8; 32]) -> Result<u64, NotOnChain> {
 ///         Err(NotOnChain { digest: *digest })
 ///     }
-///     fn compromised_from(&self, _: &[u8; 33]) -> Option<u64> {
+///     fn compromised_from(&self, _: &[u8; 32]) -> Option<u64> {
 ///         None
 ///     }
 ///     fn latest_root_recovery(&self) -> Option<u64> {
 ///         None
 ///     }
-///     fn first_non_current_after(&self, _: &[u8; 33], _: u64) -> Option<u64> {
+///     fn first_non_current_after(&self, _: &[u8; 32], _: u64) -> Option<u64> {
 ///         None
 ///     }
-///     fn drops_at(&self, _: &[u8; 32], _: &[u8; 33]) -> bool {
+///     fn drops_at(&self, _: &[u8; 32], _: &[u8; 32]) -> bool {
 ///         false
 ///     }
 /// }
@@ -107,25 +107,25 @@ pub trait ChainView: sealed::Sealed {
     fn sequence_of(&self, digest: &[u8; 32]) -> Result<u64, NotOnChain>;
 
     /// The `from` of the `Compromised` entry an event of the chain lists for
-    /// `key`, a SEC1 compressed point, wherever on the chain that event sits,
+    /// the key whose `key_id` is `key_id` wherever on the chain that event sits,
     /// or `None`.
-    fn compromised_from(&self, key: &[u8; 33]) -> Option<u64>;
+    fn compromised_from(&self, key_id: &[u8; 32]) -> Option<u64>;
 
     /// The sequence of the last `RootRecovery` event on the chain, or `None`
     /// when the chain holds none.
     fn latest_root_recovery(&self) -> Option<u64>;
 
     /// The smallest sequence above `after` of an event of the chain that
-    /// lists `key` in a condition other than `Current`, or `None` when none
+    /// lists the key whose `key_id` is `key_id` in a condition other than `Current`, or `None` when none
     /// does. A key list names a dropped key only in the event that drops it
     /// (§9.7.4.2 R8), and a key's drop is final in every role.
-    fn first_non_current_after(&self, key: &[u8; 33], after: u64) -> Option<u64>;
+    fn first_non_current_after(&self, key_id: &[u8; 32], after: u64) -> Option<u64>;
 
     /// Whether the chain's event whose preimage digest is `digest` is the
-    /// event that drops `key`, a SEC1 compressed point, from `Current`: a
-    /// state-carrying event whose key list first names `key` in another
+    /// event that drops the key whose `key_id` is `key_id` from `Current`: a
+    /// state-carrying event whose key list first names that key in another
     /// condition (§9.7.4.2 R8). `false` for a digest off the chain and for
     /// an event that carries no key list, such as a `CommitmentRollover`,
     /// whose position's snapshot is an earlier event's.
-    fn drops_at(&self, digest: &[u8; 32], key: &[u8; 33]) -> bool;
+    fn drops_at(&self, digest: &[u8; 32], key_id: &[u8; 32]) -> bool;
 }

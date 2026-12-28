@@ -1,5 +1,6 @@
 //! Play Integrity checks 1 through 6 and the `PlayIntegrityVerifier` entry
-//! parser (`09-security-model.md` §9.3.1), against spec 25 §25.35 Vector 87.
+//! parser (`09-security-model.md` §9.3.1), against spec 25 §25.35 Vector 87's
+//! preimage.
 //!
 //! Every failure runs through [`rejection_case`], which first reads the
 //! unmutated fixture as `Verified`, then asserts the mutation's outcome and
@@ -8,23 +9,17 @@
 //! the list the meta-test reads, so a case cannot be counted without
 //! existing.
 //!
-//! The verifiers' key states come from spec 25's key-event logs (Vectors 41,
-//! 51, 54 and 69, through scp-kel's shared fixtures), resolved through
-//! `scp_kel::classify`, the only constructor of a `ResolvedState`.
+//! The verifiers' key states come from `scp_protocol::test_kel`'s composite
+//! key-event logs, resolved through `scp_kel::classify`, the only constructor
+//! of a `ResolvedState`. A verifier signs the whole 238-byte preimage under
+//! `SCP-ACTIVE-SIGNATURE-V1` (§9.5).
 
-use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
 
-use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
-use scp_did::{
-    CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
-    KeyCondition, KeyEntry, KeyRole, NodeUrl,
-};
-use scp_kel::{
-    Continuation, EventPreimage, InceptionFields, KeyStateSnapshot, ResolutionInput,
-    ResolutionVerdict, ResolvedState, SignatureForm, SignerGroup, SourceExhaustion, SourceRead,
-    classify, encode_preimage, prerotation_commitment,
-};
+use scp_crypto::SignatureContext;
+use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature};
+use scp_did::{Identifier, KeyCondition};
+use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -33,6 +28,8 @@ use super::{
     parse_play_integrity_verifier_entry, read_play_integrity, run, run_play_integrity_checks,
     verify_under_current_active,
 };
+use scp_protocol::crypto::forgeries::{Forgery, sign_active};
+use scp_protocol::test_kel::{self, incept, key};
 use crate::trust::device_attestation::test_ca::{BoxResult, DAY, T0, TestResult};
 use crate::trust::device_attestation::{
     DeviceAttestationPlatform, DeviceAttestationRejection as R, DeviceAttestationUnverifiable as U,
@@ -56,7 +53,7 @@ const V84A_BINDING: &str = "66318c86819e17ad71427eabe4cf46590f16adb2bed9e43c9c7d
 const V87_TOKEN_ISSUED_AT: u64 = 1_767_225_600;
 const V87_CHECKED_AT: u64 = 1_767_225_660;
 /// Vector 87's 238-byte preimage.
-const V87_PREIMAGE: &str = concat!(
+pub(in crate::trust::device_attestation) const V87_PREIMAGE: &str = concat!(
     "5343502d504c41592d494e544547524954592d564552444943542d56313aaca2",
     "c93825d53244c823000db9dec0a02498bdb3ed96aa2ce038425b4c65001e54c1",
     "1378109c934f30fab4b6757e7d5325560950f8fa485a4c05ba346c9b7f266631",
@@ -66,25 +63,14 @@ const V87_PREIMAGE: &str = concat!(
     "9d12bbbeff09725d9d6ea2222acadb684c092b9f534dbaf10f973f6f5bd00000",
     "00006955b900000000006955b93c",
 );
-/// Vector 87's preimage digest.
-const V87_PREIMAGE_DIGEST: &str =
-    "4098e91f88231da38665691770a1b026e60a8d184efae9bb2f11a3107fbe6e79";
-/// Vector 87's raw `r ‖ s` signature.
-const V87_SIGNATURE: &str = concat!(
-    "feef9523a7bcd5ef7cadbd0886ad374057003f9964c6ded0716617b22841a230",
-    "456fb375ccf6b28573637ee2084719cf04b9a2502d37baf66a2dd475e6358eb1",
-);
-/// Vector 87's 176-byte verdict.
-pub(in crate::trust::device_attestation) const V87_VERDICT: &str = concat!(
+/// Vector 87's verdict up to its signature field: `verifier ‖ package_hash ‖
+/// cert_digest ‖ BE64(token_issued_at) ‖ BE64(checked_at)`, 112 bytes.
+pub(in crate::trust::device_attestation) const V87_SIGNED_FIELDS: &str = concat!(
     "aca2c93825d53244c823000db9dec0a02498bdb3ed96aa2ce038425b4c65001e",
     "ee760b2de75a5f5a5e7eaa046eca0df481765a163b7088338eb7c54dee70daae",
     "83599d12bbbeff09725d9d6ea2222acadb684c092b9f534dbaf10f973f6f5bd0",
-    "000000006955b900000000006955b93cfeef9523a7bcd5ef7cadbd0886ad3740",
-    "57003f9964c6ded0716617b22841a230456fb375ccf6b28573637ee2084719cf",
-    "04b9a2502d37baf66a2dd475e6358eb1",
+    "000000006955b900000000006955b93c",
 );
-/// §25.2's reference seed, whose key signs Vector 87.
-const REFERENCE_SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
 
 fn bytes32(hex_text: &str) -> BoxResult<[u8; 32]> {
     hex::decode(hex_text)?
@@ -97,106 +83,49 @@ pub(in crate::trust::device_attestation) fn fixture_identifier(label: &str) -> I
     Identifier::from_bytes(Sha256::digest(label).into())
 }
 
-/// The P-256 group order n, big-endian.
-const ORDER: [u8; 32] = [
-    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
-];
-
-/// Replaces `s` with `n − s`: the same ECDSA signature in its high-`s` form.
-fn negate_s(signature: &mut [u8; 64]) {
-    let mut borrow = 0u16;
-    for index in (0..32).rev() {
-        let minuend = u16::from(ORDER[index]);
-        let subtrahend = u16::from(signature[32 + index]) + borrow;
-        let (difference, next) = if minuend >= subtrahend {
-            (minuend - subtrahend, 0)
-        } else {
-            (minuend + 0x100 - subtrahend, 1)
-        };
-        signature[32 + index] = difference.to_be_bytes()[1];
-        borrow = next;
-    }
-}
-
 // ── Key-event logs and resolution ───────────────────────────────────────────
 
-#[expect(
-    dead_code,
-    reason = "spec 25's key-event-log fixtures, shared with scp-kel's tests; these tests read a subset"
-)]
-#[path = "../../../../../scp-kel/tests/kel/fixtures.rs"]
-mod fixtures;
-
-/// §25.2's secondary seed, whose key is Vector 41's `#active` key.
-const SECONDARY_SEED: &str = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb";
-
-fn key(seed: [u8; 32]) -> P256SecretKey {
-    P256SecretKey::from_seed(SeedLabel::TestVectorKey, &seed)
-}
-
-/// The key spec 25 derives from the seed `SHA-256(label)`.
-fn labelled(label: &str) -> P256SecretKey {
-    key(Sha256::digest(label).into())
-}
-
-/// A verifier identity: the signed units of its log and the key its current
-/// `#active` entry names.
+/// A verifier identity: its composite key-event log and the seed of the key
+/// its current `#active` entry names (`scp_protocol::test_kel::key`).
 pub(in crate::trust::device_attestation) struct Identity {
     pub(in crate::trust::device_attestation) identifier: Identifier,
-    units: Vec<Vec<u8>>,
-    pub(in crate::trust::device_attestation) active: P256SecretKey,
+    log: test_kel::Identity,
+    /// The seed of the `#active` key the head lists `Current`.
+    pub(in crate::trust::device_attestation) active: u8,
 }
 
 impl Identity {
-    /// Vector 41: root member §25.2's reference key, `#active` its secondary
-    /// key.
-    fn v41() -> BoxResult<Self> {
-        Ok(Self {
-            identifier: fixtures::identifier(fixtures::V41_IDENTIFIER)?,
-            units: vec![fixtures::event_unit(
-                fixtures::V41_PREIMAGE,
-                fixtures::V41_SIGNATURE,
-            )?],
-            active: key(bytes32(SECONDARY_SEED)?),
-        })
+    fn new(log: test_kel::Identity, active: u8) -> Self {
+        Self {
+            identifier: log.identifier,
+            log,
+            active,
+        }
     }
 
-    /// Vector 41 then Vector 69, which installs a new `#active` key and drops
-    /// Vector 41's as `Compromised{from: 1}`.
-    fn v41_v69() -> BoxResult<Self> {
-        let mut identity = Self::v41()?;
-        identity.units.push(fixtures::event_unit(
-            fixtures::V69_PREIMAGE,
-            fixtures::V69_ROOT_SIGNATURE,
-        )?);
-        identity.active = labelled("scp-25-compromise-active");
-        Ok(identity)
+    /// Verifier A: root key 1, `#active` key 2, committed next key 3.
+    fn a() -> BoxResult<Self> {
+        Ok(Self::new(incept(1, 2, 3)?, 2))
     }
 
-    /// Vector 41 then Vector 54, a `RootRecovery{CoSigns}` that installs a
-    /// new `#active` key and drops Vector 41's as `Superseded`.
-    fn v41_v54() -> BoxResult<Self> {
-        let mut identity = Self::v41()?;
-        identity.units.push(fixtures::event_unit(
-            fixtures::V54_PREIMAGE,
-            fixtures::V54_SIGNATURE_FIELD,
-        )?);
-        identity.active = labelled("scp-25-recovery-cosigns-active");
-        Ok(identity)
+    /// Verifier A, then a rotation that installs `#active` key 4 and drops
+    /// key 2 `Compromised` from sequence 1.
+    fn a_compromised() -> BoxResult<Self> {
+        Ok(Self::new(
+            incept(1, 2, 3)?.rotate_dropping(4, KeyCondition::Compromised)?,
+            4,
+        ))
     }
 
-    /// Vector 51's inception, whose `#active` key derives from
-    /// `SHA-256("scp-25-custody-active")`.
-    fn v51() -> BoxResult<Self> {
-        Ok(Self {
-            identifier: fixtures::identifier(fixtures::V51_IDENTIFIER)?,
-            units: vec![fixtures::event_unit(
-                fixtures::V51_INCEPTION_PREIMAGE,
-                fixtures::V51_INCEPTION_SIGNATURE,
-            )?],
-            active: labelled("scp-25-custody-active"),
-        })
+    /// Verifier A, then a `RootRecovery{CoSigns}` that installs root key 5
+    /// and `#active` key 6 and drops key 2 `Superseded`.
+    fn a_recovered() -> BoxResult<Self> {
+        Ok(Self::new(incept(1, 2, 3)?.recover(5, Some(6), 7)?, 6))
+    }
+
+    /// Verifier B: root key 11, `#active` key 12.
+    fn b() -> BoxResult<Self> {
+        Ok(Self::new(incept(11, 12, 13)?, 12))
     }
 
     /// The key state a first-contact resolution at `resolved_at_secs`
@@ -209,97 +138,26 @@ impl Identity {
     }
 
     /// The key state a first-contact resolution at `resolved_at` since the
-    /// epoch accepts: three listed sources, each read to the end, serve the
-    /// log (R11's floor).
+    /// epoch accepts.
     fn resolved_at(&self, resolved_at: Duration) -> BoxResult<ResolvedState> {
-        let listed = ["a", "b", "c"]
-            .into_iter()
-            .map(|name| NodeUrl::new(&format!("wss://{name}.example/scp/v1")))
-            .collect::<Result<HashSet<NodeUrl>, _>>()?;
-        let reads: Vec<SourceRead> = listed
-            .iter()
-            .map(|url| SourceRead {
-                url: url.clone(),
-                units: self.units.clone(),
-                exhaustion: SourceExhaustion::Exhausted,
-            })
-            .collect();
-        let classification = classify(ResolutionInput {
-            identifier: self.identifier,
-            held: None,
-            reads: &reads,
-            listed: &listed,
-            own_nodes: &HashSet::new(),
-            now: SystemTime::UNIX_EPOCH + resolved_at,
-        })?;
-        match classification.verdict {
-            ResolutionVerdict::Adopted { .. } | ResolutionVerdict::Confirmed => {}
-            other => return Err(format!("expected Adopted, got {other:?}").into()),
-        }
-        classification
-            .key_state
-            .ok_or_else(|| "an Adopted verdict carries a key state".into())
+        self.log.resolved_at(SystemTime::UNIX_EPOCH + resolved_at)
+    }
+
+    /// The current `#active` key's signature over `preimage`.
+    pub(in crate::trust::device_attestation) fn sign(
+        &self,
+        preimage: &[u8],
+    ) -> BoxResult<ScpSignature> {
+        sign_active(&key(self.active)?, preimage)
     }
 }
 
 pub(in crate::trust::device_attestation) fn verifier_a() -> BoxResult<Identity> {
-    Identity::v41()
+    Identity::a()
 }
 
 fn verifier_b() -> BoxResult<Identity> {
-    Identity::v51()
-}
-
-/// The one key state these tests build outside spec 25's logs, because no
-/// spec 25 log names §25.2's reference key, which signs Vector 87, as its
-/// `#active` key: an inception whose root member at threshold 1 is
-/// `root_seed`'s key and whose `#active` key is `active_seed`'s, resolved at
-/// `NOW`.
-fn reference_active_state(root_seed: [u8; 32], active_seed: [u8; 32]) -> BoxResult<ResolvedState> {
-    let entry = |seed: [u8; 32], role: EntryRole| KeyEntry {
-        key: key(seed).public_key().to_compressed(),
-        role,
-        condition: KeyCondition::Current,
-        compromised_from: 0,
-        custody_type: CustodyType::Software,
-        key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
-    };
-    let encoded = encode_preimage(&EventPreimage::inception(InceptionFields {
-        root_group: SignerGroup {
-            indices: vec![0],
-            forms: vec![SignatureForm::Raw],
-        },
-        key_state: KeyStateSnapshot {
-            root_threshold: 1,
-            keys: vec![
-                entry(root_seed, EntryRole::RootMember),
-                entry(active_seed, EntryRole::Active),
-            ],
-            service_key_role: KeyRole::Active,
-            delegator: Identifier::ZERO,
-        },
-        continuation: Continuation::FixesCommitment(FixedCommitment {
-            commitments: vec![CommitmentEntry {
-                commitment: prerotation_commitment(&key([0xee; 32]).public_key().to_compressed()),
-                custody_type: CustodyType::Software,
-                key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
-            }],
-            next_threshold: 1,
-        }),
-    }))?;
-    let signed = encoded.signed_preimage();
-    let signature = sign_prehash_rfc6979(&key(root_seed), &Sha256::digest(&signed).into())?;
-    let mut unit = u32::try_from(signed.len())?.to_be_bytes().to_vec();
-    unit.extend_from_slice(&signed);
-    unit.extend_from_slice(&signature);
-    Identity {
-        identifier: encoded
-            .inception_identifier()
-            .ok_or("an inception derives its identifier")?,
-        units: vec![unit],
-        active: key(active_seed),
-    }
-    .resolved(NOW)
+    Identity::b()
 }
 
 // ── Fixture ─────────────────────────────────────────────────────────────────
@@ -340,9 +198,12 @@ struct Fixture {
     cert_digest: [u8; 32],
     token_issued_at: u64,
     checked_at: u64,
-    signer: P256SecretKey,
+    /// The seed of the key that signs (`scp_protocol::test_kel::key`).
+    signer: u8,
     signed: SignedOver,
-    signature_hook: fn(&mut [u8; 64]),
+    /// `None` for the signer's genuine `#active` signature, or the forgery
+    /// of it the verdict carries.
+    forgery: Option<Forgery>,
     verdict_hook: fn(&mut Vec<u8>),
     key_states: Vec<ResolvedState>,
     /// The reader's time since the epoch.
@@ -378,14 +239,14 @@ impl Fixture {
             cert_digest: CERT,
             token_issued_at: NOW - 120,
             checked_at: NOW - 60,
-            signer: a.active.clone(),
+            signer: a.active,
             signed: SignedOver {
                 subject,
                 binding_subject: subject,
                 context_id: CONTEXT.to_owned(),
                 token: TOKEN.to_vec(),
             },
-            signature_hook: |_| {},
+            forgery: None,
             verdict_hook: |_| {},
             key_states: vec![a.resolved(NOW - 10)?],
             now: Duration::from_secs(NOW),
@@ -395,7 +256,7 @@ impl Fixture {
     /// Makes `identity` the verdict's verifier and signer.
     fn signed_by(&mut self, identity: &Identity) {
         self.verifier = identity.identifier;
-        self.signer = identity.active.clone();
+        self.signer = identity.active;
     }
 
     /// The verdict field: the signed fields, the signature over what
@@ -416,15 +277,19 @@ impl Fixture {
             token_issued_at: self.token_issued_at,
             checked_at: self.checked_at,
         };
-        let mut signature = sign_prehash_rfc6979(&self.signer, &fields.digest())?;
-        (self.signature_hook)(&mut signature);
+        let preimage = fields.preimage();
+        let signer = key(self.signer)?;
+        let signature = match self.forgery {
+            None => sign_active(&signer, &preimage)?,
+            Some(forgery) => forgery.sign(&signer, &preimage, SignatureContext::Active)?,
+        };
         let mut verdict = Vec::with_capacity(VERDICT_LEN);
         verdict.extend_from_slice(self.verifier.as_bytes());
         verdict.extend_from_slice(&self.package_hash);
         verdict.extend_from_slice(&self.cert_digest);
         verdict.extend_from_slice(&self.token_issued_at.to_be_bytes());
         verdict.extend_from_slice(&self.checked_at.to_be_bytes());
-        verdict.extend_from_slice(&signature);
+        verdict.extend_from_slice(signature.as_bytes());
         (self.verdict_hook)(&mut verdict);
         Ok(verdict)
     }
@@ -585,9 +450,8 @@ fn every_check_has_a_rejection_case() {
 
 // ── Mutations ───────────────────────────────────────────────────────────────
 
-fn flip_r_bit(signature: &mut [u8; 64]) {
-    signature[5] ^= 0x01;
-}
+/// The offset of the signature field in the verdict.
+const SIGNATURE_AT: usize = VERDICT_LEN - SCP_SIGNATURE_BYTES;
 
 rejection_cases! {
     // §9.3.1 Play Integrity check 1.
@@ -600,7 +464,7 @@ rejection_cases! {
         f.verdict_hook = |verdict| verdict.fill(0);
         Ok(())
     };
-    verdict_175_bytes_malformed: VerdictLength => Rejected(R::MalformedEntry), |f| {
+    verdict_one_byte_short_malformed: VerdictLength => Rejected(R::MalformedEntry), |f| {
         f.verdict_hook = |verdict| {
             verdict.pop();
         };
@@ -610,15 +474,16 @@ rejection_cases! {
         f.verdict_hook = Vec::clear;
         Ok(())
     };
-    // 175 zero bytes are malformed, not absent: absence is 176 zero bytes.
-    verdict_175_zero_bytes_malformed: VerdictLength => Rejected(R::MalformedEntry), |f| {
+    // 4,843 zero bytes are malformed, not absent: absence is 4,844 zero
+    // bytes.
+    verdict_one_byte_short_zero_bytes_malformed: VerdictLength => Rejected(R::MalformedEntry), |f| {
         f.verdict_hook = |verdict| {
             verdict.clear();
             verdict.resize(VERDICT_LEN - 1, 0);
         };
         Ok(())
     };
-    verdict_177_bytes_malformed: VerdictLength => Rejected(R::MalformedEntry), |f| {
+    verdict_one_byte_long_malformed: VerdictLength => Rejected(R::MalformedEntry), |f| {
         f.verdict_hook = |verdict| verdict.push(0);
         Ok(())
     };
@@ -694,26 +559,49 @@ rejection_cases! {
         Ok(())
     };
     // SCP-386 criterion 2.
+    // A bit of the ML-DSA-87 part, past the field's two length bytes.
     verdict_signature_flipped_bit: Signature => Rejected(R::VerdictSignatureInvalid), |f| {
-        f.signature_hook = flip_r_bit;
+        f.verdict_hook = |verdict| verdict[SIGNATURE_AT + 7] ^= 0x01;
         Ok(())
     };
-    verdict_high_s_rejected: Signature => Rejected(R::VerdictSignatureInvalid), |f| {
-        f.signature_hook = negate_s;
+    // §9.5 "The signature field": a nonzero fill byte is no signature field.
+    verdict_signature_fill_byte_nonzero: Signature => Rejected(R::VerdictSignatureInvalid), |f| {
+        f.verdict_hook = |verdict| {
+            if let Some(last) = verdict.last_mut() {
+                *last = 0x01;
+            }
+        };
         Ok(())
     };
-    // Vector 41 then Vector 69: the signer stays Vector 41's `#active` key,
-    // which the rotated state lists `Compromised{from: 1}`.
+    // PQ-014 criterion 1: the verifier's key signs SHA-256 of the preimage.
+    verdict_signature_over_digest_rejected:
+        Signature => Rejected(R::VerdictSignatureInvalid), |f| {
+        f.forgery = Some(Forgery::OverDigest);
+        Ok(())
+    };
+    // PQ-014 criterion 1: the verifier's key signs under another context.
+    verdict_signature_under_other_context_rejected:
+        Signature => Rejected(R::VerdictSignatureInvalid), |f| {
+        f.forgery = Some(Forgery::OtherContext);
+        Ok(())
+    };
+    // PQ-014 criterion 1: only the P-384 part verifies over the preimage.
+    verdict_p384_part_alone_rejected: Signature => Rejected(R::VerdictSignatureInvalid), |f| {
+        f.forgery = Some(Forgery::P384Only);
+        Ok(())
+    };
+    // The signer stays A's first `#active` key, which the rotated state lists
+    // `Compromised{from: 1}`.
     signed_by_compromised_active_after_rotation:
         Signature => Rejected(R::VerdictSignatureInvalid), |f| {
-        f.key_states = vec![Identity::v41_v69()?.resolved(NOW - 10)?];
+        f.key_states = vec![Identity::a_compromised()?.resolved(NOW - 10)?];
         Ok(())
     };
-    // Vector 41 then Vector 54: the signer stays Vector 41's `#active` key,
-    // which the recovered state lists `Superseded`.
+    // The signer stays A's first `#active` key, which the recovered state
+    // lists `Superseded`.
     signed_by_superseded_active_after_recovery:
         Signature => Rejected(R::VerdictSignatureInvalid), |f| {
-        f.key_states = vec![Identity::v41_v54()?.resolved(NOW - 10)?];
+        f.key_states = vec![Identity::a_recovered()?.resolved(NOW - 10)?];
         Ok(())
     };
     // Binding B5: the tag is this context's, the verdict covers another's `D`.
@@ -783,20 +671,20 @@ fn package_two_verifiers_accepts_either() -> TestResult {
     })
 }
 
-/// SCP-386 criterion 2: after Vector 69's rotation and after Vector 54's
-/// recovery, a verdict under the new Current `#active` key passes, which makes
-/// each rotation case fail on the key alone.
+/// SCP-386 criterion 2: after the rotation and after the recovery, a
+/// verdict under the new Current `#active` key passes, which makes each
+/// rotation case fail on the key alone.
 #[test]
 fn signed_by_current_active_after_rotation_passes() -> TestResult {
     passes(|f| {
-        let rotated = Identity::v41_v69()?;
-        f.signer = rotated.active.clone();
+        let rotated = Identity::a_compromised()?;
+        f.signer = rotated.active;
         f.key_states = vec![rotated.resolved(NOW - 10)?];
         Ok(())
     })?;
     passes(|f| {
-        let recovered = Identity::v41_v54()?;
-        f.signer = recovered.active.clone();
+        let recovered = Identity::a_recovered()?;
+        f.signer = recovered.active;
         f.key_states = vec![recovered.resolved(NOW - 10)?];
         Ok(())
     })
@@ -892,16 +780,25 @@ fn prerequisite_fails_closed() {
 
 // ── Spec 25 §25.35 Vector 87 ────────────────────────────────────────────────
 
+/// Verifier A's composite signature over Vector 87's preimage, in the
+/// verdict after Vector 87's signed fields: the 4,844-byte verdict.
+pub(in crate::trust::device_attestation) fn v87_verdict() -> BoxResult<Vec<u8>> {
+    let mut verdict = hex::decode(V87_SIGNED_FIELDS)?;
+    verdict.extend_from_slice(verifier_a()?.sign(&hex::decode(V87_PREIMAGE)?)?.as_bytes());
+    Ok(verdict)
+}
+
 /// §9.3.1 Play Integrity check 6 and spec 25 §25.35 Vector 87: the verdict
-/// splits into Vector 87's fields, and check 6's preimage, recomputed from that
-/// verdict, the reader's `D` and the token, is Vector 87's 238 bytes and
-/// digest. The last assertions show a verdict of 175 or 177 bytes does not
-/// parse (SCP-385 criterion 5).
+/// splits into Vector 87's fields and its signature field, and check 6's
+/// preimage, recomputed from that verdict, the reader's `D` and the token, is
+/// Vector 87's 238 bytes. The last assertions show a verdict one byte short
+/// or long does not parse (SCP-385 criterion 5).
 #[test]
 fn verdict_preimage_238_bytes_matches_generator() -> TestResult {
-    let verdict_bytes = hex::decode(V87_VERDICT)?;
+    let verdict_bytes = v87_verdict()?;
     assert_eq!(verdict_bytes.len(), VERDICT_LEN);
-    let verdict = Verdict::parse(&verdict_bytes).ok_or("176 bytes parse")?;
+    assert_eq!(VERDICT_LEN, 4_844);
+    let verdict = Verdict::parse(&verdict_bytes).ok_or("4,844 bytes parse")?;
     let verifier = fixture_identifier("SCP test vector identifier verifier");
     let subject = fixture_identifier("SCP test vector identifier subject");
     assert_eq!(verdict.verifier, verifier);
@@ -913,7 +810,13 @@ fn verdict_preimage_238_bytes_matches_generator() -> TestResult {
     assert_eq!(verdict.cert_digest, bytes32(V87_CERT_DIGEST)?);
     assert_eq!(verdict.token_issued_at, V87_TOKEN_ISSUED_AT);
     assert_eq!(verdict.checked_at, V87_CHECKED_AT);
-    assert_eq!(verdict.signature.as_slice(), hex::decode(V87_SIGNATURE)?);
+    assert_eq!(
+        verdict
+            .signature
+            .as_ref()
+            .map(|field| field.as_bytes().as_slice()),
+        verdict_bytes.get(112..)
+    );
 
     let mut challenge = [0u8; 32];
     for (byte, value) in challenge.iter_mut().zip(0x20u8..) {
@@ -926,54 +829,56 @@ fn verdict_preimage_238_bytes_matches_generator() -> TestResult {
     let preimage = fields.preimage();
     assert_eq!(preimage.len(), PREIMAGE_LEN);
     assert_eq!(hex::encode(&preimage), V87_PREIMAGE);
-    assert_eq!(fields.digest(), bytes32(V87_PREIMAGE_DIGEST)?);
 
-    assert_eq!(Verdict::parse(&verdict_bytes[..175]), None);
+    assert_eq!(Verdict::parse(&verdict_bytes[..VERDICT_LEN - 1]), None);
     let mut long = verdict_bytes;
     long.push(0);
     assert_eq!(Verdict::parse(&long), None);
     Ok(())
 }
 
-/// SCP-386 criterion 2: Vector 87's signature verifies through check 6's
-/// verification under a key state whose Current `#active` key is §25.2's
-/// reference key, and fails in its high-`s` form and under Vector 41's state,
-/// where the reference key is a root member and not `#active`.
+/// SCP-386 criterion 2 and PQ-014 criterion 1: a composite signature over
+/// Vector 87's whole preimage verifies through check 6's verification under
+/// the key state whose Current `#active` key made it, and fails as each of
+/// the three forgeries, by the root key, which holds no `#active` role, and
+/// under another identity's name.
 #[test]
 fn generator_verdict_signature_verifies() -> TestResult {
-    let resolved = reference_active_state([0x51; 32], bytes32(REFERENCE_SEED)?)?;
-    let digest = bytes32(V87_PREIMAGE_DIGEST)?;
-    let signature: [u8; 64] = hex::decode(V87_SIGNATURE)?
-        .try_into()
-        .map_err(|_| "64 bytes")?;
-    let verifier = *resolved.identifier();
+    let a = verifier_a()?;
+    let resolved = a.resolved(NOW)?;
+    let preimage = hex::decode(V87_PREIMAGE)?;
     let at = SystemTime::UNIX_EPOCH + Duration::from_secs(NOW);
     let fresh = FreshState::check(&resolved, at)?;
+    let genuine = a.sign(&preimage)?;
     assert!(verify_under_current_active(
-        fresh, &verifier, &digest, &signature
+        fresh,
+        &a.identifier,
+        &preimage,
+        &genuine
     ));
 
-    let mut high_s = signature;
-    negate_s(&mut high_s);
-    assert_ne!(high_s, signature);
-    assert!(!verify_under_current_active(
-        fresh, &verifier, &digest, &high_s
-    ));
+    for forgery in Forgery::ALL {
+        let forged = forgery.sign(&key(a.active)?, &preimage, SignatureContext::Active)?;
+        assert!(
+            !verify_under_current_active(fresh, &a.identifier, &preimage, &forged),
+            "{forgery:?}"
+        );
+    }
 
-    let root_only = verifier_a()?.resolved(NOW)?;
+    let by_root = sign_active(&key(1)?, &preimage)?;
     assert!(!verify_under_current_active(
-        FreshState::check(&root_only, at)?,
-        root_only.identifier(),
-        &digest,
-        &signature
+        fresh,
+        &a.identifier,
+        &preimage,
+        &by_root
     ));
 
     // The right key under another identity's name is refused: the key state
     // must be the verdict's `verifier`'s.
-    let other = *root_only.identifier();
-    assert_ne!(other, verifier);
+    let other = verifier_b()?.identifier;
+    assert_ne!(other, a.identifier);
     assert!(!verify_under_current_active(
-        fresh, &other, &digest, &signature
+        fresh, &other, &preimage, &genuine
     ));
     Ok(())
 }

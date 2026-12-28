@@ -31,9 +31,9 @@ const HANDLE_BYTES: usize = 8;
 /// a BE64 handle and the 32-byte commitment.
 const NEXT_ENTRY_BYTES: usize = 1 + 16 + 8 + 32;
 
-/// The width of one `OwnHostKeyRecord`: the 33-byte host key, a BE64
-/// sequence and the 32-byte preimage digest.
-const OWN_HOST_BYTES: usize = 33 + 8 + 32;
+/// The width of one `OwnHostKeyRecord`: the host key's 32-byte `key_id`, a
+/// BE64 sequence and the 32-byte preimage digest, 72 bytes (§17.3).
+const OWN_HOST_BYTES: usize = 32 + 8 + 32;
 
 /// The width of one `KeptComposition` or `PendingSignatureRecord`.
 const ENTRY_BYTES: usize = 72;
@@ -82,8 +82,8 @@ pub(super) struct NextSetEntry {
 /// §9.7.4.2 R10). No writer exists yet, so every record holds none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct OwnHostKeyRecord {
-    /// The compressed SEC1 host key.
-    pub(super) host_key: [u8; 33],
+    /// The installed host key's `key_id` (`09-security-model.md` §9.5).
+    pub(super) host_key_id: [u8; 32],
     /// The event's sequence.
     pub(super) sequence: u64,
     /// SHA-256 of the event's signed preimage.
@@ -224,7 +224,7 @@ impl DeviceRecord {
         }
         out.extend_from_slice(&n_own_host.to_be_bytes());
         for entry in &self.own_host {
-            out.extend_from_slice(&entry.host_key);
+            out.extend_from_slice(&entry.host_key_id);
             out.extend_from_slice(&entry.sequence.to_be_bytes());
             out.extend_from_slice(&entry.event_digest);
         }
@@ -398,7 +398,7 @@ impl Reader<'_> {
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             entries.push(OwnHostKeyRecord {
-                host_key: self.array()?,
+                host_key_id: self.array()?,
                 sequence: u64::from_be_bytes(self.array()?),
                 event_digest: self.array()?,
             });
@@ -543,12 +543,12 @@ mod tests {
         Ok(())
     }
 
-    /// An `OwnHostKeyRecord` is 73 bytes after the pending list: the host
-    /// key, a BE64 sequence and the digest.
+    /// An `OwnHostKeyRecord` is 72 bytes after the pending list: the host
+    /// key's `key_id`, a BE64 sequence and the digest.
     #[test]
     fn an_own_host_entry_encodes_after_the_pending_list() -> TestResult {
         let entry = OwnHostKeyRecord {
-            host_key: [0x02; 33],
+            host_key_id: [0x02; 32],
             sequence: 3,
             event_digest: [0x55; 32],
         };
@@ -560,7 +560,7 @@ mod tests {
         let mut expected = golden();
         expected.truncate(expected.len() - 2);
         expected.extend_from_slice(&[0x00, 0x01]);
-        expected.extend_from_slice(&[0x02; 33]);
+        expected.extend_from_slice(&[0x02; 32]);
         expected.extend_from_slice(&3u64.to_be_bytes());
         expected.extend_from_slice(&[0x55; 32]);
         assert_eq!(bytes, expected);

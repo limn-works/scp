@@ -102,7 +102,7 @@ pub async fn verify_add_attestation(
     key_resolver: KeyResolver,
     clock: &dyn Clock,
     leaf: &KeyPackageLeafFacts,
-    wrapping_key: &[u8; 65],
+    wrapping_key: &[u8; scp_mls::WRAPPING_KEY_SIZE],
     attestation: &KeyPackageAttestation,
 ) -> Result<(), AttestationRuntimeVerifyError> {
     let resolved = resolve_active_key(key_resolver, DID(leaf.credential.did.clone()))
@@ -189,23 +189,16 @@ mod tests {
             .as_bytes()
     }
 
-    /// A fresh 65-byte uncompressed P-256 point for the wrapping key.
-    fn fresh_leaf() -> [u8; 65] {
-        scp_crypto::p256::P256SecretKey::from_seed(
-            scp_crypto::p256::SeedLabel::TestVectorKey,
-            &SigningKey::from_bytes(&rand::random())
-                .verifying_key()
-                .to_bytes(),
-        )
-        .public_key()
-        .to_uncompressed()
+    /// A fresh 1,665-byte MLKEM1024-P384 wrapping key (`0xFF01`).
+    fn fresh_leaf() -> [u8; scp_mls::WRAPPING_KEY_SIZE] {
+        fresh_hpke_key()
     }
 
     /// A signed attestation, its leaf, and the key that signed it.
     struct Fx {
         att: KeyPackageAttestation,
         leaf: KeyPackageLeafFacts,
-        wrapping: [u8; 65],
+        wrapping: [u8; scp_mls::WRAPPING_KEY_SIZE],
         signer: VerifyingKey,
     }
 

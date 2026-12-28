@@ -8,6 +8,7 @@
 //! record of where or when a leaf was placed, so two leaves under one key
 //! share a verdict and placing one leaf changes no other leaf's verdict.
 
+use scp_crypto::composite::CompositePublicKey;
 use scp_did::{EntryRole, Identifier, KeyAlgorithm, KeyCondition, StandingCommitment};
 use scp_event_log::payload::Heads;
 use scp_kel::{ValidatedChain, key_state_at, replay};
@@ -23,11 +24,11 @@ use super::{Entry, EpochTree, KeyPositions, held};
 pub struct AttestedKey<'a> {
     /// The identity the attestation binds.
     pub identifier: &'a Identifier,
-    /// `active_key`: the SEC1 compressed P-256 key that signed the
-    /// attestation.
-    pub active_key: &'a [u8; 33],
-    /// `active_key_algorithm`; only `0x01`, ECDSA P-256 with SHA-256
-    /// (§9.18.17), lets the leaf be current.
+    /// `active_key`: the 2,689-byte composite key that signed the
+    /// attestation (§9.5.2 field 7).
+    pub active_key: &'a CompositePublicKey,
+    /// `active_key_algorithm`; only `0x01`, `KEY_ALGORITHM_MLDSA87_ECDSA_P384`
+    /// (§9.5.2 field 8, §9.18.17), lets the leaf be current.
     pub active_key_algorithm: u8,
 }
 
@@ -123,7 +124,7 @@ impl KeyPositions {
         let Some(chain) = head_chain(entry, head) else {
             return LeafStanding::Stale(StaleCause::ChainBytesAbsent);
         };
-        if key.active_key_algorithm != KeyAlgorithm::EcdsaP256Sha256.to_byte() {
+        if key.active_key_algorithm != KeyAlgorithm::MlDsa87EcdsaP384Sha512.to_byte() {
             return LeafStanding::Stale(StaleCause::AlgorithmUnsupported);
         }
         let state = replay(chain);
@@ -133,15 +134,16 @@ impl KeyPositions {
         ) {
             return LeafStanding::Stale(StaleCause::Abandoned);
         }
+        let key_id = *key.active_key.key_id().as_bytes();
         if let Some(recovery) = chain.latest_root_recovery_at() {
-            let installed_at_or_above = installing_sequence(chain, key.active_key)
+            let installed_at_or_above = installing_sequence(chain, &key_id)
                 .is_some_and(|installed| installed >= recovery.sequence);
             if !installed_at_or_above {
                 return LeafStanding::Stale(StaleCause::CutOffByRecovery);
             }
         }
         if !state.key_state().keys.iter().any(|entry| {
-            entry.key == *key.active_key
+            entry.key_id == key_id
                 && entry.condition == KeyCondition::Current
                 && may_attest_leaf(entry.role)
         }) {
@@ -166,7 +168,7 @@ impl KeyPositions {
         let chain = head_chain(entry, head)?;
         let recovery = chain.latest_root_recovery_at()?;
         Some(
-            installing_sequence(chain, key.active_key)
+            installing_sequence(chain, key.active_key.key_id().as_bytes())
                 .is_some_and(|installed| installed >= recovery.sequence),
         )
     }
@@ -192,8 +194,8 @@ const fn may_attest_leaf(role: EntryRole) -> bool {
     matches!(role, EntryRole::Active)
 }
 
-/// The `seq` of the event of `chain` that installed `key`, a SEC1
-/// compressed point, or `None` when no event of `chain` installs it.
+/// The `seq` of the event of `chain` that installed the key whose `key_id`
+/// (§9.5) is `key_id`, or `None` when no event of `chain` installs it.
 ///
 /// §9.7.4.2, **Installation**: "An event installs a key when its snapshot
 /// lists the key `Current` and the key state at its predecessor (R8) does
@@ -206,7 +208,7 @@ const fn may_attest_leaf(role: EntryRole) -> bool {
 /// read to find none, the function returns `None`, and the leaf it judges
 /// is cut off.
 #[must_use]
-pub fn installing_sequence(chain: &ValidatedChain, key: &[u8; 33]) -> Option<u64> {
+pub fn installing_sequence(chain: &ValidatedChain, key_id: &[u8; 32]) -> Option<u64> {
     let mut installed = None;
     let mut listed_before = false;
     for (seq, digest) in (0_u64..).zip(chain.event_digests()) {
@@ -215,7 +217,7 @@ pub fn installing_sequence(chain: &ValidatedChain, key: &[u8; 33]) -> Option<u64
             .key_state()
             .keys
             .iter()
-            .any(|entry| entry.key == *key && entry.condition == KeyCondition::Current);
+            .any(|entry| entry.key_id == *key_id && entry.condition == KeyCondition::Current);
         if listed && !listed_before {
             installed = Some(seq);
         }

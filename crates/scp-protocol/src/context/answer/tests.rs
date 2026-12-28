@@ -1,9 +1,11 @@
 //! Receipt and refusal tests (`05-contexts.md` §5.16.5 "Receipt and
-//! refusal", §5.16.7 frames 0x02 and 0x03), with known answers from spec 25
-//! Vector 117 (`.docs/specs/25-test-vectors.md` §25.38), which reads Vectors
-//! 101, 109, 111 and 115.
+//! refusal", §5.16.7 frames 0x02 and 0x03), with the known digests of spec
+//! 25 Vector 117 (`.docs/specs/25-test-vectors.md` §25.38), which reads
+//! Vectors 101 and 115. A body carries composite record signatures, which
+//! are randomized, so bodies are built and round-tripped, not compared with
+//! printed bytes.
 
-use scp_crypto::p256::P256SecretKey;
+use scp_crypto::composite::CompositeSigningKey;
 
 use super::*;
 use crate::context::chain::{ChainEntryFields, ChainItem, item_hash};
@@ -11,13 +13,11 @@ use crate::context::host_assignment::HostAssignment;
 use crate::context::submission::{CheckInput, HeldGenesis, ItemBytes, SenderRole, Submission};
 use crate::context::test_fixtures::{
     VECTOR_115_MESSAGE_SUBMISSION_HASH, VECTOR_115_RESUBMISSION, VECTOR_117_HEAD_ENTRY_DIGEST,
-    VECTOR_117_MESSAGE_RECEIPT_BODY, VECTOR_117_MESSAGE_RECEIPT_DIGEST, VECTOR_117_REFUSAL_8_BODY,
-    VECTOR_117_REFUSAL_8_DIGEST, VECTOR_117_REFUSAL_11_BODY, VECTOR_117_REFUSAL_11_DIGEST,
-    VECTOR_117_RESUBMISSION_RECEIPT_BODY, VECTOR_117_RESUBMISSION_RECEIPT_DIGEST,
-    VECTOR_117_RESUBMISSION_REFUSAL_BODY, VECTOR_117_RESUBMISSION_REFUSAL_DIGEST, fixture,
-    vector_101_genesis_hash, vector_111_signers,
+    VECTOR_117_MESSAGE_RECEIPT_DIGEST, VECTOR_117_REFUSAL_8_DIGEST, VECTOR_117_REFUSAL_11_DIGEST,
+    VECTOR_117_RESUBMISSION_RECEIPT_DIGEST, VECTOR_117_RESUBMISSION_REFUSAL_DIGEST,
+    assigned_signers, fixture, unchecked_signature, vector_101_genesis_hash,
 };
-use crate::test_kel::{TestResult, key};
+use crate::test_kel::TestResult;
 
 fn array<const N: usize>(hex_text: &str) -> TestResult<[u8; N]> {
     Ok(hex::decode(hex_text)?
@@ -35,20 +35,32 @@ fn entry(position: u64, item_hash: [u8; 32]) -> TestResult<ChainEntry> {
     })?)
 }
 
-/// Both Vector 111 operators' record signatures over `record`, at the
-/// `key_state_head` each assignment names.
-fn signatures(record: &dyn SignedRecord) -> TestResult<Vec<RecordSig>> {
-    vector_111_signers()?
-        .iter()
-        .map(|(assignment, host): &(HostAssignment, P256SecretKey)| {
-            Ok(RecordSig::sign_for_testing(
-                record,
-                assignment.operator,
-                host,
-                assignment.key_state_head,
-            )?)
-        })
+/// Both assigned operators' record signatures over `record`, at the
+/// `key_state_head` each assignment names, with the host key that made
+/// each.
+fn signed_by_both(record: &dyn SignedRecord) -> TestResult<Vec<(RecordSig, CompositeSigningKey)>> {
+    assigned_signers(&vector_101_genesis_hash()?)?
+        .into_iter()
+        .map(
+            |(assignment, host): (HostAssignment, CompositeSigningKey)| {
+                let sig = RecordSig::sign_for_testing(
+                    record,
+                    assignment.operator,
+                    &host,
+                    assignment.key_state_head,
+                )?;
+                Ok((sig, host))
+            },
+        )
         .collect()
+}
+
+/// [`signed_by_both`] without the keys.
+fn signatures(record: &dyn SignedRecord) -> TestResult<Vec<RecordSig>> {
+    Ok(signed_by_both(record)?
+        .into_iter()
+        .map(|(sig, _)| sig)
+        .collect())
 }
 
 /// Vector 117's refusal of the application message under `reason`.
@@ -63,14 +75,29 @@ fn message_refusal(reason: RefusalReason, detail: RefusalDetail) -> TestResult<R
     })
 }
 
-/// Vector 117's receipt body of the application message.
+/// The receipt body of Vector 117's application message at position 10,
+/// signed by both operators.
 fn receipt_body() -> TestResult<Vec<u8>> {
-    Ok(hex::decode(VECTOR_117_MESSAGE_RECEIPT_BODY)?)
+    let mut built = Receipt::for_entry(&entry(10, array(VECTOR_115_MESSAGE_SUBMISSION_HASH)?)?)?;
+    for sig in signatures(&built)? {
+        built.push_signature(sig)?;
+    }
+    Ok(built.encode_body())
 }
 
-/// Vector 117's reason-11 refusal body.
+/// The reason-`reason` refusal body of Vector 117's application message,
+/// signed by both operators.
+fn signed_refusal_body(reason: RefusalReason, detail: RefusalDetail) -> TestResult<Vec<u8>> {
+    let mut built = Refusal::new(message_refusal(reason, detail)?)?;
+    for sig in signatures(&built)? {
+        built.push_signature(sig)?;
+    }
+    Ok(built.encode_body())
+}
+
+/// The reason-11 refusal body.
 fn refusal_body() -> TestResult<Vec<u8>> {
-    Ok(hex::decode(VECTOR_117_REFUSAL_11_BODY)?)
+    signed_refusal_body(RefusalReason::Malformed, RefusalDetail::Empty)
 }
 
 fn receipt(body: &[u8]) -> Result<ReceivedReceipt, AnswerError> {
@@ -82,71 +109,93 @@ fn refusal(body: &[u8]) -> Result<ReceivedRefusal, AnswerError> {
 }
 
 /// Criterion 1: Vector 117's receipt of the application message at position
-/// 10, built from its entry and signed by both operators, is the printed
-/// digest and body; the printed body decodes to the same fields and
-/// signatures, re-encodes to itself, and each signature verifies under its
-/// own host key over the decoded receipt.
+/// 10, built from its entry, is the printed digest; signed by both
+/// operators in either order its body is `BE64(position)` ‖
+/// `submission_hash` ‖ `BE32(2)` ‖ two 4,828-byte record signatures in
+/// operator order, decodes to the same fields and signatures, re-encodes to
+/// itself, and each signature verifies under its own host key over the
+/// decoded receipt.
 #[test]
-fn receipt_matches_vector_117() -> TestResult {
+fn receipt_matches_vector_117_digest_and_round_trips() -> TestResult {
     let mut built = Receipt::for_entry(&entry(10, array(VECTOR_115_MESSAGE_SUBMISSION_HASH)?)?)?;
     assert_eq!(
         hex::encode(built.receipt_digest()),
         VECTOR_117_MESSAGE_RECEIPT_DIGEST
     );
     assert_eq!(built.signer_rule(), SignerRule::InForceAt(10));
-    for sig in signatures(&built)?.into_iter().rev() {
-        built.push_signature(sig)?;
+    let signed = signed_by_both(&built)?;
+    for (sig, _) in signed.iter().rev() {
+        built.push_signature(sig.clone())?;
     }
-    let body = receipt_body()?;
-    assert_eq!(built.encode_body(), body);
+    let body = built.encode_body();
+    assert_eq!(body.len(), 44 + 2 * RECORD_SIG_LEN);
+    assert_eq!(&body[..8], &10u64.to_be_bytes());
+    assert_eq!(
+        &body[8..40],
+        &array::<32>(VECTOR_115_MESSAGE_SUBMISSION_HASH)?
+    );
+    assert_eq!(&body[40..44], &2u32.to_be_bytes());
+    assert_eq!(&body[44..44 + RECORD_SIG_LEN], &signed[0].0.encode());
 
     let received = ReceivedReceipt::decode_body(vector_101_genesis_hash()?, &body)?;
     assert_eq!(received.fields(), built.fields());
     assert_eq!(received.receipt_digest(), built.receipt_digest());
     assert_eq!(received.encode_body(), body);
     assert_eq!(received.signatures().len(), 2);
-    for sig in received.signatures() {
-        sig.verify_own_key(&received)?;
+    for (sig, (_, host)) in received.signatures().iter().zip(&signed) {
+        sig.verify_under_key(&received, &host.public_key())?;
     }
     Ok(())
 }
 
+/// PQ-015: a receipt carrying `MAX_OPERATORS` (8) record signatures is
+/// 38,668 bytes, 44 + 8 × 4,828, the most a receipt body can be.
+#[test]
+fn receipt_of_max_record_sigs_is_38668_bytes() -> TestResult {
+    assert_eq!(crate::context::genesis::MAX_OPERATORS, 8);
+    let body = receipt_with(8)?;
+    assert_eq!(body.len(), 38_668);
+    let received = receipt(&body)?;
+    assert_eq!(received.signatures().len(), 8);
+    assert_eq!(received.encode_body().len(), 38_668);
+    Ok(())
+}
+
 /// Criterion 1: Vector 117's reason-11 refusal with an empty `detail` and
-/// reason-8 refusal with `detail` = `BE64(2)`, built and signed, are the
-/// printed digests and bodies, decode to the same fields, and re-encode.
-/// Both are signed under the assignments in force at `head_position`.
+/// reason-8 refusal with `detail` = `BE64(2)`, built, are the printed
+/// digests; signed, their bodies decode to the same fields, re-encode, and
+/// each signature verifies under its host key. Both are signed under the
+/// assignments in force at `head_position`.
 ///
 /// Mutant (run, then restored): `BE32(len(detail))` left out of
 /// `refusal_digest`.
 #[test]
 fn refusals_match_vector_117() -> TestResult {
-    for (fields, digest, body) in [
+    for (fields, digest) in [
         (
             message_refusal(RefusalReason::Malformed, RefusalDetail::Empty)?,
             VECTOR_117_REFUSAL_11_DIGEST,
-            VECTOR_117_REFUSAL_11_BODY,
         ),
         (
             message_refusal(RefusalReason::ReseatRule, RefusalDetail::RequestSeq(2))?,
             VECTOR_117_REFUSAL_8_DIGEST,
-            VECTOR_117_REFUSAL_8_BODY,
         ),
     ] {
         let mut built = Refusal::new(fields)?;
         assert_eq!(hex::encode(built.refusal_digest()), digest);
         assert_eq!(hex::encode(refusal_digest(&fields)), digest);
         assert_eq!(built.signer_rule(), SignerRule::InForceAt(9));
-        for sig in signatures(&built)? {
-            built.push_signature(sig)?;
+        let signed = signed_by_both(&built)?;
+        for (sig, _) in &signed {
+            built.push_signature(sig.clone())?;
         }
-        let body = hex::decode(body)?;
-        assert_eq!(built.encode_body(), body);
+        let body = built.encode_body();
         let received = ReceivedRefusal::decode_body(vector_101_genesis_hash()?, &body)?;
         assert_eq!(received.fields(), &fields);
         assert_eq!(received.encode_body(), body);
         assert_eq!(received.signer_rule(), SignerRule::InForceAt(9));
-        for sig in received.signatures() {
-            sig.verify_own_key(&received)?;
+        for (sig, (_, host)) in received.signatures().iter().zip(&signed) {
+            sig.verify_under_key(&received, &host.public_key())?;
         }
     }
     Ok(())
@@ -155,7 +204,7 @@ fn refusals_match_vector_117() -> TestResult {
 /// Criterion 1 and §5.16.5: the receipt of Vector 115's resubmission, built
 /// from the entry whose `item_hash` the checked resubmission yields, names
 /// the inner `submission_hash`; a refusal of it names the resubmission's
-/// own. Both match Vector 117.
+/// own. Both digests match Vector 117.
 #[test]
 fn resubmission_receipt_names_inner_refusal_names_outer() -> TestResult {
     let genesis_hash = vector_101_genesis_hash()?;
@@ -175,10 +224,8 @@ fn resubmission_receipt_names_inner_refusal_names_outer() -> TestResult {
     for sig in signatures(&built)? {
         built.push_signature(sig)?;
     }
-    assert_eq!(
-        hex::encode(built.encode_body()),
-        VECTOR_117_RESUBMISSION_RECEIPT_BODY
-    );
+    let received = ReceivedReceipt::decode_body(genesis_hash, &built.encode_body())?;
+    assert_eq!(received.fields().submission_hash, inner);
 
     let fields = RefusalFields {
         submission_hash: *checked.submission_hash(),
@@ -193,10 +240,8 @@ fn resubmission_receipt_names_inner_refusal_names_outer() -> TestResult {
     for sig in signatures(&refused)? {
         refused.push_signature(sig)?;
     }
-    assert_eq!(
-        hex::encode(refused.encode_body()),
-        VECTOR_117_RESUBMISSION_REFUSAL_BODY
-    );
+    let received = ReceivedRefusal::decode_body(genesis_hash, &refused.encode_body())?;
+    assert_eq!(received.fields(), &fields);
     Ok(())
 }
 
@@ -219,9 +264,9 @@ fn refusal_rejects_detail_outside_reason_8() -> TestResult {
 }
 
 /// A receipt body carrying `k` record signatures by `k` distinct operators,
-/// in ascending operator order, each with a valid host key.
+/// in ascending operator order, each with a well-formed signature field.
 fn receipt_with(k: u32) -> TestResult<Vec<u8>> {
-    let host_key = key(9).public_key().to_compressed();
+    let field = unchecked_signature()?;
     let mut body = 10u64.to_be_bytes().to_vec();
     body.extend_from_slice(&[0x5e; 32]);
     body.extend_from_slice(&k.to_be_bytes());
@@ -229,30 +274,30 @@ fn receipt_with(k: u32) -> TestResult<Vec<u8>> {
         let mut operator = [0u8; 32];
         operator[31] = u8::try_from(at)?;
         body.extend_from_slice(&operator);
-        body.extend_from_slice(&host_key);
+        body.extend_from_slice(&[0x4a; 32]);
         body.extend_from_slice(&[0x4b; 32]);
-        body.extend_from_slice(&[0x01; 64]);
+        body.extend_from_slice(field.as_bytes());
     }
     Ok(body)
 }
 
-/// Criterion 8, A2: 15 and 16 record signatures decode; 17 is refused
-/// naming 17; `k` = `u32::MAX` over a 48-byte body is refused before any
+/// Criterion 8, A2: 7 and 8 record signatures decode; 9 is refused
+/// naming 9; `k` = `u32::MAX` over a 48-byte body is refused before any
 /// signature is read or any allocation sized from it.
 ///
 /// Mutant (run, then restored): the `k` bound in `read_record_sigs`
 /// skipped.
 #[test]
 fn receipt_record_sigs_over_max_operators_rejected() -> TestResult {
-    for k in [15, 16] {
+    for k in [7, 8] {
         assert_eq!(
             receipt(&receipt_with(k)?)?.signatures().len(),
             usize::try_from(k)?
         );
     }
     assert_eq!(
-        receipt(&receipt_with(17)?),
-        Err(AnswerError::TooManySignatures(17))
+        receipt(&receipt_with(9)?),
+        Err(AnswerError::TooManySignatures(9))
     );
     let mut body = receipt_with(0)?;
     body.truncate(40);
@@ -298,15 +343,25 @@ fn receipt_signature_order_and_duplicates_rejected() -> TestResult {
     Ok(())
 }
 
-/// A4: a `record_sig` whose `host_key` is no point.
+/// A4: a `record_sig` whose signature field's `BE16(len)` exceeds 4,730,
+/// and one whose `len` of 4,600 leaves a non-zero byte in the zero fill,
+/// are refused as malformed fields.
 #[test]
-fn receipt_record_sig_off_the_curve_rejected() -> TestResult {
-    let mut body = receipt_body()?;
-    body[44 + 32] = 0x05;
-    assert_eq!(
-        receipt(&body),
-        Err(AnswerError::RecordSig(RecordSigError::NotAPoint))
-    );
+fn receipt_record_sig_with_malformed_signature_field_rejected() -> TestResult {
+    let field_at = 44 + 96;
+    let mut long = receipt_body()?;
+    long[field_at..field_at + 2].copy_from_slice(&u16::MAX.to_be_bytes());
+    assert!(matches!(
+        receipt(&long),
+        Err(AnswerError::RecordSig(RecordSigError::SignatureField(_)))
+    ));
+    let mut filled = receipt_body()?;
+    filled[field_at..field_at + 2].copy_from_slice(&4600u16.to_be_bytes());
+    filled[field_at + 2 + 4600] = 0x01;
+    assert!(matches!(
+        receipt(&filled),
+        Err(AnswerError::RecordSig(RecordSigError::SignatureField(_)))
+    ));
     Ok(())
 }
 
@@ -349,12 +404,12 @@ fn push_signature_refuses_other_record_and_second_of_operator() -> TestResult {
         Err(AnswerError::SignatureForOtherRecord)
     );
     let [sig, _] = <[RecordSig; 2]>::try_from(signatures(&built)?).map_err(|_| "two signatures")?;
-    built.push_signature(sig)?;
+    built.push_signature(sig.clone())?;
     assert_eq!(
-        built.push_signature(sig),
+        built.push_signature(sig.clone()),
         Err(AnswerError::DuplicateOperator)
     );
-    assert_eq!(built.signatures(), &[sig]);
+    assert_eq!(built.signatures(), std::slice::from_ref(&sig));
 
     let mut refused = Refusal::new(message_refusal(
         RefusalReason::Malformed,
@@ -442,7 +497,7 @@ fn refusal_truncated_in_each_field() -> TestResult {
             "{len}"
         );
     }
-    let body = hex::decode(VECTOR_117_REFUSAL_8_BODY)?;
+    let body = signed_refusal_body(RefusalReason::ReseatRule, RefusalDetail::RequestSeq(2))?;
     assert_eq!(
         refusal(&body[..80]),
         Err(AnswerError::Truncated(AnswerField::Detail))

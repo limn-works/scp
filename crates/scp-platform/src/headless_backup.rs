@@ -8,10 +8,11 @@
 //! method, because the method decides only the codec and the declaration
 //! [`HeadlessBackupConfig::method`] carries.
 //!
-//! A key's scalar leaves the custody only as its method's artifact, through
-//! [`NextSetCustody::seal_backup`], and comes back only through
-//! [`NextSetCustody::restore`], which returns a handle. The codecs are
-//! private to this crate, so no public item returns a scalar:
+//! A key is its 32-byte SLH-DSA-SHA2-192s seed (`09-security-model.md` §9.5,
+//! "Keys from seeds"). The seed leaves the custody only as its method's
+//! artifact, through [`NextSetCustody::seal_backup`], and comes back only
+//! through [`NextSetCustody::restore`], which returns a handle. The codecs
+//! are private to this crate, so no public item returns a seed:
 //!
 //! ```compile_fail,E0603
 //! use scp_platform::headless_backup::encrypted::open;
@@ -66,20 +67,23 @@
 //! ```
 //!
 //! **Where the key lives.** [`generate`](NextSetCustody::generate) draws
-//! the scalar from the operating system's CSPRNG into a `P256SecretKey`,
-//! whose scalar wipes on drop, and keeps it in process memory. The seal
-//! copies the scalar once into a `Zeroizing` buffer that moves into the
-//! codec task and drops there, then drops the key when it records the
-//! sealed public key. A restore decodes into a `Zeroizing` buffer, builds
-//! a `P256SecretKey` from it, and drops the buffer; that key lives in
-//! process memory until the caller destroys its handle, the custody drops,
-//! or, for a probe, its one probe signature returns. The custody never
-//! clones a `P256SecretKey`.
+//! the seed from the operating system's CSPRNG into a `RecoverySeed`, which
+//! wipes on drop, and keeps it in process memory beside the 48-byte public
+//! key it derives. The seal copies the seed once into a `Zeroizing` buffer
+//! that moves into the codec task and drops there, then drops the seed when
+//! it records the sealed public key. A restore decodes into a `Zeroizing`
+//! buffer, builds a `RecoverySeed` from it, and drops the buffer; that seed
+//! lives in process memory until the caller destroys its handle, the
+//! custody drops, or, for a probe, its one probe signature returns. A
+//! signature derives the signing key from the seed on the blocking pool and
+//! drops it when the signature exists. The custody never copies a
+//! `RecoverySeed`; a `Rotation` restore's seed is shared by reference count
+//! with a signature in flight, and wipes when the last holder drops it.
 //!
 //! **The durable record.** The custody keeps its custody id and each sealed
 //! key's handle and public key under `custody/next_set/{custody_id_hex}`
 //! in the instance store (`17-persistence-and-storage.md` §17.3). It holds
-//! no scalar and no artifact. Reopening the custody over that record returns
+//! no seed and no artifact. Reopening the custody over that record returns
 //! the same custody id and still reveals each sealed key, so a holder that
 //! recorded the custody id reads [`NextSetCustodyError::HandleNotFound`]
 //! from this custody as proof of destruction across a restart.
@@ -111,7 +115,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rand::RngCore as _;
-use scp_crypto::p256::{P256PublicKey, P256SecretKey};
+use scp_crypto::SignatureContext;
+use scp_crypto::seed::{RecoverySeed, SeedError};
+use scp_crypto::slh_dsa::{SlhDsaPublicKey, SlhDsaSignature};
 use scp_did::{
     CopyableDeclaration, CopyableMethod, CopyableRefusal, CustodyProfile,
     check_copyable_declaration,
@@ -129,7 +135,7 @@ use crate::store_value::{from_stored_value_bytes, sanitize_key_component, to_sto
 use crate::traits::{
     ArtifactRefusal, BackupArtifact, BackupRequest, NextSetCustody, NextSetCustodyError,
     NextSetKeyHandle, PassphraseSource, PreRotationCustodyKind, RestoreMaterial, RestorePurpose,
-    generate_p256_os_rng, sign_key_event_digest,
+    sign_recovery_key_event,
 };
 
 /// How many times one handle draw retries a CSPRNG value that is 0 or held.
@@ -275,30 +281,56 @@ pub enum HeadlessBackupError {
     Storage(String),
 }
 
-/// One key the custody holds, by its state in the sealing window.
+/// One key the custody holds, by its state in the sealing window. Every
+/// state keeps the public key, so a reveal derives no key.
 enum Slot {
-    /// Generated, not yet sealed: the scalar, in process memory only.
-    Generated(P256SecretKey),
+    /// Generated, not yet sealed: the seed, in process memory only.
+    Generated {
+        seed: RecoverySeed,
+        public: SlhDsaPublicKey,
+    },
     /// Sealed: the public key, in memory and in the record.
-    Sealed([u8; 33]),
-    /// Restored under `RestorePurpose::Rotation`: signs both kinds.
-    Restored(P256SecretKey),
+    Sealed(SlhDsaPublicKey),
+    /// Restored under `RestorePurpose::Rotation`: signs both kinds. The seed
+    /// is shared with each signature in flight, so the lock is not held
+    /// while one runs.
+    Restored {
+        seed: Arc<RecoverySeed>,
+        public: SlhDsaPublicKey,
+    },
     /// Restored under `RestorePurpose::Probe`: signs one probe.
-    RestoredProbe(P256SecretKey),
+    RestoredProbe {
+        seed: RecoverySeed,
+        public: SlhDsaPublicKey,
+    },
     /// A probe handle whose one signature returned: the public key only.
-    ProbeSpent([u8; 33]),
+    ProbeSpent(SlhDsaPublicKey),
 }
 
 impl Slot {
-    /// The key's 33-byte compressed point.
-    fn point(&self) -> [u8; 33] {
+    /// The key's 48-byte SLH-DSA-SHA2-192s public key.
+    const fn public(&self) -> SlhDsaPublicKey {
         match self {
-            Self::Generated(key) | Self::Restored(key) | Self::RestoredProbe(key) => {
-                key.public_key().to_compressed()
-            }
-            Self::Sealed(point) | Self::ProbeSpent(point) => *point,
+            Self::Generated { public, .. }
+            | Self::Restored { public, .. }
+            | Self::RestoredProbe { public, .. }
+            | Self::Sealed(public)
+            | Self::ProbeSpent(public) => *public,
         }
     }
+}
+
+/// The seed `bytes` carries and the public key it derives, on the blocking
+/// pool. An all-zero seed is refused (§9.5 "Keys from seeds").
+fn derive(
+    bytes: &Zeroizing<[u8; 32]>,
+) -> Result<(RecoverySeed, SlhDsaPublicKey), NextSetCustodyError> {
+    let seed = RecoverySeed::from_bytes(bytes).map_err(|e| match e {
+        SeedError::AllZero => NextSetCustodyError::ArtifactRefused(ArtifactRefusal::AllZeroSeed),
+        _ => NextSetCustodyError::Unavailable(e.to_string()),
+    })?;
+    let public = seed.signing_key().public_key();
+    Ok((seed, public))
 }
 
 /// The value under `custody/next_set/{custody_id_hex}`
@@ -331,19 +363,19 @@ impl<S: EncryptedStorage> Record<S> {
     async fn write(
         &self,
         slots: &HashMap<u64, Slot>,
-        sealing: Option<(u64, [u8; 33])>,
+        sealing: Option<(u64, SlhDsaPublicKey)>,
         removing: Option<u64>,
     ) -> Result<(), NextSetCustodyError> {
         let mut sealed: HashMap<u64, Slot> = HashMap::new();
         for (&id, slot) in slots {
-            if let Slot::Sealed(point) = slot
+            if let Slot::Sealed(public) = slot
                 && Some(id) != removing
             {
-                sealed.insert(id, Slot::Sealed(*point));
+                sealed.insert(id, Slot::Sealed(*public));
             }
         }
-        if let Some((id, point)) = sealing {
-            sealed.insert(id, Slot::Sealed(point));
+        if let Some((id, public)) = sealing {
+            sealed.insert(id, Slot::Sealed(public));
         }
         let bytes = encode_record(self.custody_id, self.kind, &sealed)
             .map_err(NextSetCustodyError::Storage)?;
@@ -485,36 +517,66 @@ impl<S: EncryptedStorage + 'static> HeadlessBackupCustody<S> {
     }
 }
 
+/// The seed a signature runs under: shared for a `Rotation` restore, owned
+/// for the one probe of a `Probe` restore.
+enum SigningSeed {
+    Shared(Arc<RecoverySeed>),
+    Owned(RecoverySeed),
+}
+
+impl SigningSeed {
+    fn seed(&self) -> &RecoverySeed {
+        match self {
+            Self::Shared(seed) => seed,
+            Self::Owned(seed) => seed,
+        }
+    }
+}
+
 impl<S: EncryptedStorage> HeadlessBackupCustody<S> {
-    /// Signs `digest` with the key under `member`: a `Rotation` restore
-    /// signs both kinds; a `Probe` restore signs one probe, giving up its
-    /// scalar before it signs and dropping it once the signature exists.
-    async fn sign_digest(
+    /// Signs `message` under `context` with the key under `member`, on the
+    /// blocking pool and with the lock released: a `Rotation` restore signs
+    /// both kinds; a `Probe` restore signs one probe, giving up its seed
+    /// before it signs and dropping it once the signature exists.
+    async fn sign_message(
         &self,
         member: &NextSetKeyHandle,
-        digest: &[u8; 32],
+        message: Vec<u8>,
+        context: SignatureContext,
         probe: bool,
-    ) -> Result<[u8; 64], KeyEventSignError> {
+    ) -> Result<SlhDsaSignature, KeyEventSignError> {
         let mut slots = self.slots.lock().await;
         let slot = slots
             .get_mut(&member.id())
             .ok_or(KeyEventSignError::MemberNotFound)?;
-        match slot {
-            Slot::Restored(key) => Ok(sign_key_event_digest(key, digest)?),
-            Slot::RestoredProbe(_) if probe => {
-                let spent = Slot::ProbeSpent(slot.point());
-                let Slot::RestoredProbe(key) = std::mem::replace(slot, spent) else {
+        let seed = match slot {
+            Slot::Restored { seed, .. } => SigningSeed::Shared(Arc::clone(seed)),
+            Slot::RestoredProbe { .. } if probe => {
+                let spent = Slot::ProbeSpent(slot.public());
+                let Slot::RestoredProbe { seed, .. } = std::mem::replace(slot, spent) else {
                     return Err(KeyEventSignError::NotRestored);
                 };
-                drop(slots);
-                let signature = sign_key_event_digest(&key, digest);
-                drop(key);
-                Ok(signature?)
+                SigningSeed::Owned(seed)
             }
-            Slot::Generated(_) | Slot::Sealed(_) | Slot::RestoredProbe(_) | Slot::ProbeSpent(_) => {
-                Err(KeyEventSignError::NotRestored)
-            }
-        }
+            Slot::Generated { .. }
+            | Slot::Sealed(_)
+            | Slot::RestoredProbe { .. }
+            | Slot::ProbeSpent(_) => return Err(KeyEventSignError::NotRestored),
+        };
+        drop(slots);
+        self.runtime
+            .spawn_blocking(move || {
+                let signature = sign_recovery_key_event(seed.seed(), &message, context);
+                drop(seed);
+                signature
+            })
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "a next-set signing task did not finish");
+                KeyEventSignError::from(crate::PlatformError::CustodyError(
+                    "the signing task did not finish".into(),
+                ))
+            })?
     }
 }
 
@@ -555,9 +617,9 @@ fn encode_record(
     let mut sealed: Vec<SealedEntry> = slots
         .iter()
         .filter_map(|(&handle, slot)| match slot {
-            Slot::Sealed(point) => Some(SealedEntry {
+            Slot::Sealed(public) => Some(SealedEntry {
                 handle,
-                public_key: point.to_vec(),
+                public_key: public.as_bytes().to_vec(),
             }),
             _ => None,
         })
@@ -573,7 +635,7 @@ fn encode_record(
 
 /// The sealed slots of a record, refusing a record that names another
 /// custody id or kind, or holds an entry with handle 0, a repeated handle,
-/// or a public key that is not a valid compressed P-256 point.
+/// or a public key that is not 48 bytes.
 fn decode_record(
     bytes: &[u8],
     custody_id: [u8; 16],
@@ -589,12 +651,12 @@ fn decode_record(
     }
     let mut slots = HashMap::with_capacity(value.sealed.len());
     for entry in value.sealed {
-        let point = <[u8; 33]>::try_from(entry.public_key.as_slice())
+        let public = SlhDsaPublicKey::from_bytes(&entry.public_key)
             .map_err(|_| HeadlessBackupError::RecordMalformed)?;
-        if entry.handle == 0 || P256PublicKey::from_sec1(&point).is_err() {
+        if entry.handle == 0 {
             return Err(HeadlessBackupError::RecordMalformed);
         }
-        if slots.insert(entry.handle, Slot::Sealed(point)).is_some() {
+        if slots.insert(entry.handle, Slot::Sealed(public)).is_some() {
             return Err(HeadlessBackupError::RecordMalformed);
         }
     }
@@ -619,17 +681,17 @@ fn fresh_id(slots: &HashMap<u64, Slot>) -> Result<u64, NextSetCustodyError> {
     ))
 }
 
-/// The artifact of `scalar` under `request`, on the blocking pool.
+/// The artifact of `seed` under `request`, on the blocking pool.
 fn seal_artifact(
     request: &BackupRequest,
-    scalar: &[u8; 32],
+    seed: &[u8; 32],
     commitment: &[u8; 32],
 ) -> Result<BackupArtifact, NextSetCustodyError> {
     match request {
-        BackupRequest::Shamir => shamir::split(scalar)
+        BackupRequest::Shamir => shamir::split(seed)
             .map(|shares| BackupArtifact::Shamir { shares })
             .map_err(|e| NextSetCustodyError::Unavailable(e.to_string())),
-        BackupRequest::Paper => bip39::encode_32(scalar)
+        BackupRequest::Paper => bip39::encode_32(seed)
             .map(|words| BackupArtifact::Paper { words })
             .ok_or_else(|| NextSetCustodyError::Unavailable("the BIP39 word list".into())),
         BackupRequest::Encrypted { passphrase } => {
@@ -637,13 +699,13 @@ fn seal_artifact(
                 PassphraseSource::Generate => encrypted::generate_passphrase()?,
                 PassphraseSource::Supplied(passphrase) => passphrase.clone(),
             };
-            let backup = encrypted::seal(scalar, &passphrase, commitment)?;
+            let backup = encrypted::seal(seed, &passphrase, commitment)?;
             Ok(BackupArtifact::Encrypted { backup, passphrase })
         }
     }
 }
 
-/// The scalar `material` carries, on the blocking pool. The encrypted
+/// The seed `material` carries, on the blocking pool. The encrypted
 /// backup opens only under `commitment`, which its associated data binds.
 fn open_material(
     material: &RestoreMaterial,
@@ -671,36 +733,51 @@ fn join_failed(error: &tokio::task::JoinError) -> NextSetCustodyError {
 impl<S: EncryptedStorage> KeyEventSigner for HeadlessBackupCustody<S> {
     type Member = NextSetKeyHandle;
 
-    /// Signs the change's digest `D` (the raw arm) with a `Rotation`
-    /// restore's key.
+    /// Signs the change's signed preimage under `context`, which must be
+    /// `SignatureContext::Recovery` (§9.5 "Recovery signature"), with a
+    /// `Rotation` restore's key.
     async fn sign_change(
         &self,
         member: &NextSetKeyHandle,
         change: &SigningChange,
+        context: SignatureContext,
     ) -> Result<IndexedSignature, KeyEventSignError> {
-        let signature = self.sign_digest(member, &change.digest(), false).await?;
-        Ok(IndexedSignature::Raw { signature })
+        let message = change.signed_preimage().to_vec();
+        let signature = self.sign_message(member, message, context, false).await?;
+        Ok(IndexedSignature::SlhDsa(signature))
     }
 
-    /// Signs the probe's raw digest (§9.7.4.1 item 5, step d) with a
-    /// restored key, once for a `Probe` restore.
+    /// Signs the probe's message under `SignatureContext::Recovery`
+    /// (§9.7.4.1 item 5, step d) with a restored key, once for a `Probe`
+    /// restore.
     async fn sign_probe(
         &self,
         member: &NextSetKeyHandle,
         probe: &CustodyProbe,
     ) -> Result<ProbeSignature, KeyEventSignError> {
-        let signature = self.sign_digest(member, &probe.raw_digest(), true).await?;
-        Ok(ProbeSignature::raw(signature))
+        let message = probe.message().to_vec();
+        let signature = self
+            .sign_message(member, message, SignatureContext::Recovery, true)
+            .await?;
+        Ok(ProbeSignature::slh_dsa(&signature))
     }
 }
 
 impl<S: EncryptedStorage + 'static> NextSetCustody for HeadlessBackupCustody<S> {
     async fn generate(&self) -> Result<NextSetKeyHandle, NextSetCustodyError> {
-        let key =
-            generate_p256_os_rng().map_err(|e| NextSetCustodyError::Unavailable(e.to_string()))?;
+        let (seed, public) = self
+            .runtime
+            .spawn_blocking(|| {
+                let seed = RecoverySeed::generate()
+                    .map_err(|e| NextSetCustodyError::Unavailable(e.to_string()))?;
+                let public = seed.signing_key().public_key();
+                Ok::<_, NextSetCustodyError>((seed, public))
+            })
+            .await
+            .map_err(|e| join_failed(&e))??;
         let mut slots = self.slots.lock().await;
         let id = fresh_id(&slots)?;
-        slots.insert(id, Slot::Generated(key));
+        slots.insert(id, Slot::Generated { seed, public });
         drop(slots);
         Ok(NextSetKeyHandle::new(id))
     }
@@ -708,11 +785,11 @@ impl<S: EncryptedStorage + 'static> NextSetCustody for HeadlessBackupCustody<S> 
     async fn reveal_public_key(
         &self,
         handle: &NextSetKeyHandle,
-    ) -> Result<[u8; 33], NextSetCustodyError> {
+    ) -> Result<SlhDsaPublicKey, NextSetCustodyError> {
         match self.slots.lock().await.get(&handle.id()) {
             None => Err(NextSetCustodyError::HandleNotFound),
-            Some(Slot::Generated(_)) => Err(NextSetCustodyError::BackupNotSealed),
-            Some(slot) => Ok(slot.point()),
+            Some(Slot::Generated { .. }) => Err(NextSetCustodyError::BackupNotSealed),
+            Some(slot) => Ok(slot.public()),
         }
     }
 
@@ -756,23 +833,25 @@ impl<S: EncryptedStorage + 'static> NextSetCustody for HeadlessBackupCustody<S> 
         self.runtime
             .spawn(async move {
                 let mut slots = slots.lock_owned().await;
-                let (scalar, point) = match slots.get(&id) {
+                let mut seed = Zeroizing::new([0u8; 32]);
+                let public = match slots.get(&id) {
                     None => return Err(NextSetCustodyError::HandleNotFound),
-                    Some(Slot::Generated(key)) => {
-                        (key.to_scalar_bytes(), key.public_key().to_compressed())
+                    Some(Slot::Generated { seed: held, public }) => {
+                        seed.copy_from_slice(held.as_bytes());
+                        *public
                     }
                     Some(_) => return Err(NextSetCustodyError::BackupWindowClosed),
                 };
                 let artifact = runtime
                     .spawn_blocking(move || {
-                        seal_artifact(&request, &scalar, &prerotation_commitment(&point))
+                        seal_artifact(&request, &seed, &prerotation_commitment(&public))
                     })
                     .await
                     .map_err(|e| join_failed(&e))??;
                 // The key stays `Generated` until the record names it sealed,
                 // so a failed write leaves it sealable and drops the artifact.
-                record.write(&slots, Some((id, point)), None).await?;
-                slots.insert(id, Slot::Sealed(point));
+                record.write(&slots, Some((id, public)), None).await?;
+                slots.insert(id, Slot::Sealed(public));
                 drop(slots);
                 Ok(artifact)
             })
@@ -789,15 +868,12 @@ impl<S: EncryptedStorage + 'static> NextSetCustody for HeadlessBackupCustody<S> 
         if material.custody_kind() != method_kind(self.method) {
             return Err(NextSetCustodyError::MethodNotOffered);
         }
-        let scalar = self
+        let (seed, public) = self
             .runtime
-            .spawn_blocking(move || open_material(&material, &expected_commitment))
+            .spawn_blocking(move || derive(&open_material(&material, &expected_commitment)?))
             .await
             .map_err(|e| join_failed(&e))??;
-        let key = P256SecretKey::from_scalar_bytes(&scalar)
-            .map_err(|_| NextSetCustodyError::ArtifactRefused(ArtifactRefusal::ScalarOutOfRange))?;
-        drop(scalar);
-        if prerotation_commitment(&key.public_key().to_compressed()) != expected_commitment {
+        if prerotation_commitment(&public) != expected_commitment {
             return Err(NextSetCustodyError::CommitmentMismatch);
         }
         let mut slots = self.slots.lock().await;
@@ -805,8 +881,11 @@ impl<S: EncryptedStorage + 'static> NextSetCustody for HeadlessBackupCustody<S> 
         slots.insert(
             id,
             match purpose {
-                RestorePurpose::Rotation => Slot::Restored(key),
-                RestorePurpose::Probe => Slot::RestoredProbe(key),
+                RestorePurpose::Rotation => Slot::Restored {
+                    seed: Arc::new(seed),
+                    public,
+                },
+                RestorePurpose::Probe => Slot::RestoredProbe { seed, public },
             },
         );
         drop(slots);

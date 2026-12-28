@@ -8,11 +8,13 @@
 //! the rustdoc twin because `cargo nextest` runs no doctests.
 
 use core::future::{Future, ready};
+use scp_crypto::SignatureContext;
 use scp_crypto::mlkem1024p384::KemSharedSecret;
+use scp_crypto::signature_field::ScpSignature;
 use scp_platform::{
     CustodyProbe, CustodyType, IndexedSignature, KeyCustody, KeyEventSignError, KeyEventSigner,
-    KeyHandle, KeyType, MaybeSend, PlatformError, ProbeSignature, Pseudonym, PublicKey,
-    SharedSecret, Signature, SigningChange,
+    KeyHandle, KeyType, MaybeSend, PlatformError, ProbeSignature, Pseudonym, PublicKey, Signature,
+    SigningChange,
 };
 
 struct Custody;
@@ -24,6 +26,7 @@ impl KeyEventSigner for Custody {
         &self,
         _member: &KeyHandle,
         _change: &SigningChange,
+        _context: SignatureContext,
     ) -> impl Future<Output = Result<IndexedSignature, KeyEventSignError>> + MaybeSend {
         ready(Err(KeyEventSignError::MemberNotFound))
     }
@@ -65,6 +68,15 @@ impl KeyCustody for Custody {
         ready(Err(PlatformError::Unsupported("no sign")))
     }
 
+    fn sign_composite(
+        &self,
+        _key: &KeyHandle,
+        _preimage: &[u8],
+        _context: SignatureContext,
+    ) -> impl Future<Output = Result<ScpSignature, PlatformError>> + Send {
+        ready(Err(PlatformError::Unsupported("no composite sign")))
+    }
+
     fn public_key(
         &self,
         _key: &KeyHandle,
@@ -77,14 +89,6 @@ impl KeyCustody for Custody {
         _key: &KeyHandle,
     ) -> impl Future<Output = Result<(), PlatformError>> + Send {
         ready(Err(PlatformError::Unsupported("no destroy")))
-    }
-
-    fn dh_agree(
-        &self,
-        _key: &KeyHandle,
-        _peer_public: &[u8],
-    ) -> impl Future<Output = Result<SharedSecret, PlatformError>> + Send {
-        ready(Err(PlatformError::Unsupported("no agreement")))
     }
 
     fn decapsulate(

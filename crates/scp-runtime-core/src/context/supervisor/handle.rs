@@ -642,8 +642,8 @@ impl SupervisorHandle {
         self.upgrade()?.reconnect_all_standing().await
     }
 
-    /// This identity's DHKEM(P-256) wrapping key (spec 09 §9.16.1): the
-    /// public point every context of the identity publishes in `0xFF01`, and
+    /// This identity's MLKEM1024-P384 wrapping key (spec 09 §9.5, §9.16.1):
+    /// the public key every context of the identity publishes in `0xFF01`, and
     /// the custody handle that opens what is sealed to it.
     ///
     /// The supervisor loads the key at every entry point that builds an actor

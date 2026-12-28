@@ -34,7 +34,7 @@ pub struct ReplacedLeaf<'a> {
     /// replacement's must equal (§9.7.1, "Seating").
     pub identifier: &'a Identifier,
     /// The `active_key` the replaced leaf's attestation names.
-    pub active_key: &'a [u8; 33],
+    pub active_key: &'a scp_crypto::composite::CompositePublicKey,
 }
 
 /// Who added the leaf of an Add: the proposer of the `AddMember` the

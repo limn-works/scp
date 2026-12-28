@@ -218,8 +218,8 @@ fn custody_code_row(
             codes::CRYPTO_4060,
             vec![
                 P::WrongKeyType {
-                    expected: scp_platform::traits::KeyType::P256Signing,
-                    actual: scp_platform::traits::KeyType::HpkeP256,
+                    expected: scp_platform::traits::KeyType::CompositeSigning,
+                    actual: scp_platform::traits::KeyType::HpkeMlKem1024P384,
                 },
                 P::NotIdentityKey,
                 P::StorageError("storage detail".to_owned()),

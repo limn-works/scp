@@ -1,7 +1,8 @@
 //! Tests of the head-route records, their seal and the head-route reader
 //! (`05-contexts.md` §5.16.7; spec 25 Vectors 103, 112 and 121).
 
-use scp_crypto::p256::sign_prehash_rfc6979;
+use scp_crypto::SignatureContext;
+use scp_crypto::composite;
 use scp_did::KeyCondition;
 use std::time::SystemTime;
 
@@ -13,16 +14,17 @@ use crate::context::record_carrier::{
 };
 use crate::context::submission::MAX_ITEM_BYTES;
 use crate::context::test_fixtures::{
-    SECONDARY_SCALAR, TestOperator, VECTOR_111_ADMIN_ASSIGNMENT, VECTOR_111_MEMBER_ASSIGNMENT,
-    fixture, fixture_key, scalar_key, spec_bytes, two_operators, vector_101_genesis_hash,
+    TestOperator, fixture, fixture_key, sign_active, spec_bytes, two_operators,
+    unchecked_signature, vector_101_genesis_hash,
 };
-use crate::test_kel::{Identity, TestResult, host_point, incept, key, point};
+use crate::test_kel::{Identity, TestResult, incept, key};
 
 /// A chain entry at `position` of the context `genesis_hash` with `count`
-/// record signatures of ascending fixture operators, each under a host key
-/// that decodes as a point. The signatures verify under nothing: the
-/// decoders read them as bytes.
-fn entry_bytes(genesis_hash: [u8; 32], position: u64, count: u32) -> Vec<u8> {
+/// record signatures of ascending fixture operators, each naming a fixture
+/// host key id with a well-formed signature field. The signatures verify
+/// under nothing: the decoders read them as bytes.
+fn entry_bytes(genesis_hash: [u8; 32], position: u64, count: u32) -> TestResult<Vec<u8>> {
+    let field = unchecked_signature()?;
     let mut out = genesis_hash.to_vec();
     out.extend_from_slice(&position.to_be_bytes());
     out.extend_from_slice(&fixture("head route item hash"));
@@ -31,10 +33,10 @@ fn entry_bytes(genesis_hash: [u8; 32], position: u64, count: u32) -> Vec<u8> {
     for operator in 1..=count {
         let mut sig = [0x11u8; RECORD_SIG_LEN];
         sig[..32].fill(u8::try_from(operator).unwrap_or(u8::MAX));
-        sig[32..65].copy_from_slice(&point(1));
+        sig[96..].copy_from_slice(field.as_bytes());
         out.extend_from_slice(&sig);
     }
-    out
+    Ok(out)
 }
 
 fn entry(genesis_hash: [u8; 32], position: u64, count: u32) -> TestResult<ReceivedChainEntry> {
@@ -42,7 +44,7 @@ fn entry(genesis_hash: [u8; 32], position: u64, count: u32) -> TestResult<Receiv
         genesis_hash,
         position,
         count,
-    ))?)
+    )?)?)
 }
 
 fn genesis() -> [u8; 32] {
@@ -71,7 +73,7 @@ fn head_fields(member: &Identity, genesis_hash: [u8; 32]) -> HeadFields {
 /// `active`.
 fn signed_head(member: &Identity, active: u8) -> TestResult<HeadRecord> {
     let fields = head_fields(member, genesis());
-    let signature = sign_prehash_rfc6979(&key(active), &fields.head_digest())?;
+    let signature = sign_active(active, &fields.signed_preimage())?;
     Ok(HeadRecord::new(fields, signature, entry(genesis(), 3, 2)?))
 }
 
@@ -79,7 +81,11 @@ fn signed_head(member: &Identity, active: u8) -> TestResult<HeadRecord> {
 fn head_record_round_trips() -> TestResult {
     let record = signed_head(&member(0x31)?, 0x32)?;
     let bytes = record.encode();
-    assert_eq!(bytes.len(), HEAD_RECORD_FIXED_LEN + 4 + 104 + 4 + 2 * 161);
+    assert_eq!(HEAD_RECORD_FIXED_LEN, 4848);
+    assert_eq!(
+        bytes.len(),
+        HEAD_RECORD_FIXED_LEN + 4 + 104 + 4 + 2 * RECORD_SIG_LEN
+    );
     let decoded = HeadRecord::decode(genesis(), &bytes)?;
     assert_eq!(decoded, record);
     assert_eq!(decoded.encode(), bytes);
@@ -133,21 +139,21 @@ fn head_record_rejects_trailing_bytes() -> TestResult {
     Ok(())
 }
 
-/// The appended `e` with 15 and 16 record signatures decodes; with 17 the
+/// The appended `e` with 7 and 8 record signatures decodes; with 9 the
 /// chain-entry decoder refuses it before reading a signature.
 #[test]
 fn head_record_entry_over_max_operators_rejected() -> TestResult {
     let record = signed_head(&member(0x31)?, 0x32)?;
     let fixed = &record.encode()[..HEAD_RECORD_FIXED_LEN];
     for (count, refusal) in [
-        (15, None),
-        (16, None),
+        (7, None),
+        (8, None),
         (
-            17,
-            Some(HeadRouteError::Entry(ChainError::TooManySignatures(17))),
+            9,
+            Some(HeadRouteError::Entry(ChainError::TooManySignatures(9))),
         ),
     ] {
-        let e = entry_bytes(genesis(), 3, count);
+        let e = entry_bytes(genesis(), 3, count)?;
         let mut bytes = fixed.to_vec();
         write_entry(&mut bytes, &e);
         assert_eq!(
@@ -196,7 +202,7 @@ fn head_record_signature_rejects_other_identitys_state() -> TestResult {
     // A head off the member's own chain names no key.
     let mut off_chain = head_fields(&alice, genesis());
     off_chain.key_state_head = fixture("head off the chain");
-    let signature = sign_prehash_rfc6979(&key(0x32), &off_chain.head_digest())?;
+    let signature = sign_active(0x32, &off_chain.signed_preimage())?;
     let off = HeadRecord::new(off_chain, signature, entry(genesis(), 3, 2)?);
     assert_eq!(
         off.verify_signature(&alice.resolved()?, SystemTime::now()),
@@ -212,15 +218,59 @@ fn head_record_signature_rejects_other_genesis() -> TestResult {
     let alice = member(0x31)?;
     let bytes = signed_head(&alice, 0x32)?.encode();
     let other = HeadRecord::decode(fixture("another genesis"), &bytes)?;
-    assert_eq!(
+    assert!(matches!(
         other.verify_signature(&alice.resolved()?, SystemTime::now()),
-        Err(HeadRouteError::Signature(P256Error::VerificationFailed))
-    );
+        Err(HeadRouteError::Signature(_))
+    ));
     assert_eq!(
         HeadRecord::decode(genesis(), &bytes)?
             .verify_signature(&alice.resolved()?, SystemTime::now()),
         Ok(ActiveKeyStanding::Uncompromised)
     );
+    Ok(())
+}
+
+/// PQ-015: the head record's signature is the `#active` key's composite
+/// signature over the whole preimage `"SCP-CONTEXT-HEAD-V1:"` ‖
+/// `genesis_hash` ‖ `BE64(position)` ‖ `entry_digest` ‖
+/// `BE64(last_sent_sequence)` ‖ `member` ‖ `BE32(leaf_index)` ‖
+/// `key_state_head` under `SCP-ACTIVE-SIGNATURE-V1`; `head_digest` is its
+/// SHA-256. One over the digest, or under the host context string, is
+/// refused.
+#[test]
+fn head_record_signs_its_whole_preimage() -> TestResult {
+    let alice = member(0x31)?;
+    let fields = head_fields(&alice, genesis());
+    let mut expected = HEAD_TAG.to_vec();
+    expected.extend_from_slice(&genesis());
+    expected.extend_from_slice(&3u64.to_be_bytes());
+    expected.extend_from_slice(&fixture("head route entry digest"));
+    expected.extend_from_slice(&7u64.to_be_bytes());
+    expected.extend_from_slice(alice.identifier.as_bytes());
+    expected.extend_from_slice(&1u32.to_be_bytes());
+    expected.extend_from_slice(&alice.head);
+    assert_eq!(fields.signed_preimage(), expected);
+    let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&expected).into();
+    assert_eq!(fields.head_digest(), digest);
+    let record = signed_head(&alice, 0x32)?;
+    composite::verify(
+        &crate::test_kel::public_key(0x32)?,
+        &expected,
+        SignatureContext::Active,
+        record.signature().signature(),
+    )?;
+    let over_digest = HeadRecord::new(fields, sign_active(0x32, &digest)?, entry(genesis(), 3, 2)?);
+    let under_host = HeadRecord::new(
+        fields,
+        crate::context::test_fixtures::sign_with(0x32, &expected, SignatureContext::Host)?,
+        entry(genesis(), 3, 2)?,
+    );
+    for bad in [over_digest, under_host] {
+        assert!(matches!(
+            bad.verify_signature(&alice.resolved()?, SystemTime::now()),
+            Err(HeadRouteError::Signature(_))
+        ));
+    }
     Ok(())
 }
 
@@ -262,7 +312,7 @@ fn head_record_posts_single_under_head_label() -> TestResult {
 fn divergence_post_round_trips() -> TestResult {
     let post = DivergencePost::new(entry(genesis(), 5, 3)?);
     let bytes = post.encode();
-    assert_eq!(bytes.len(), 4 + 104 + 4 + 3 * 161);
+    assert_eq!(bytes.len(), 4 + 104 + 4 + 3 * RECORD_SIG_LEN);
     assert_eq!(bytes[..4], u32::try_from(bytes.len() - 4)?.to_be_bytes());
     let decoded = DivergencePost::decode(&bytes)?;
     assert_eq!(decoded, post);
@@ -342,10 +392,9 @@ fn confirmation_at(
         operator: operator.identifier,
         key_state_head,
         entry_digest_2: fixture("head route entry digest 2"),
-        signature: [0; SIGNATURE_LEN],
+        signature: unchecked_signature()?,
     };
-    confirmation.signature =
-        sign_prehash_rfc6979(&key(active), &confirmation.founding_digest(&genesis()))?;
+    confirmation.signature = sign_active(active, &confirmation.signed_preimage(&genesis()))?;
     Ok(confirmation)
 }
 
@@ -378,10 +427,10 @@ fn founding_confirmation_rejects_key_not_current_at_head() -> TestResult {
     let first_head = operator.head;
     let rotated = operator.rotate(0x65)?;
     let confirmation = confirmation_at(&rotated, first_head, 0x65)?;
-    assert_eq!(
+    assert!(matches!(
         confirmation.verify_log_anchored(&genesis(), &rotated.resolved()?, SystemTime::now()),
-        Err(HeadRouteError::Signature(P256Error::VerificationFailed))
-    );
+        Err(HeadRouteError::Signature(_))
+    ));
     // The same key at the head where it is `Current` verifies.
     confirmation_at(&rotated, rotated.head, 0x65)?.verify_log_anchored(
         &genesis(),
@@ -411,18 +460,24 @@ fn founding_confirmation_rejects_compromised_active() -> TestResult {
 fn founding_confirmation_rejects_other_genesis() -> TestResult {
     let operator = member(0x61)?;
     let confirmation = confirmation(&operator, 0x62)?;
-    assert_eq!(
+    assert!(matches!(
         confirmation.verify_log_anchored(
             &fixture("another genesis"),
             &operator.resolved()?,
             SystemTime::now()
         ),
-        Err(HeadRouteError::Signature(P256Error::VerificationFailed))
-    );
+        Err(HeadRouteError::Signature(_))
+    ));
     assert_ne!(
         confirmation.founding_digest(&genesis()),
         confirmation.founding_digest(&fixture("another genesis"))
     );
+    let mut expected = FOUNDING_OK_TAG.to_vec();
+    expected.extend_from_slice(&genesis());
+    expected.extend_from_slice(operator.identifier.as_bytes());
+    expected.extend_from_slice(&operator.head);
+    expected.extend_from_slice(&fixture("head route entry digest 2"));
+    assert_eq!(confirmation.signed_preimage(&genesis()), expected);
     Ok(())
 }
 
@@ -441,12 +496,14 @@ fn founding_confirmation_rejects_other_identitys_state() -> TestResult {
 #[test]
 fn founding_confirmation_rejects_other_length() -> TestResult {
     let bytes = confirmation(&member(0x61)?, 0x62)?.encode();
-    let mut long = bytes.to_vec();
+    assert_eq!(FOUNDING_CONFIRMATION_LEN, 4828);
+    assert_eq!(bytes.len(), 4828);
+    let mut long = bytes.clone();
     long.push(0);
     for (input, refusal) in [
-        (&bytes[..159], Some(159)),
+        (&bytes[..4827], Some(4827)),
         (&bytes[..], None),
-        (&long[..], Some(161)),
+        (&long[..], Some(4829)),
     ] {
         assert_eq!(
             FoundingConfirmation::decode(input).err(),
@@ -483,15 +540,15 @@ fn founding_confirmation_posts_single_under_founding_label() -> TestResult {
 /// `operator`, so assignments of ascending `operator` stand in ascending
 /// order. Its signature verifies under nothing: the decoder reads it as
 /// bytes.
-fn fake_assignment(operator: u8) -> HostAssignment {
-    HostAssignment {
+fn fake_assignment(operator: u8) -> TestResult<HostAssignment> {
+    Ok(HostAssignment {
         operator: Identifier::from_bytes([operator; 32]),
         assign_seq: 1,
-        host_key: host_point(1),
-        host_wrap_key: host_point(2),
+        host_key_id: [0x01; 32],
+        host_wrap_key_id: [0x02; 32],
         key_state_head: fixture("close notice assignment head"),
-        signature: [0x11; SIGNATURE_LEN],
-    }
+        signature: unchecked_signature()?,
+    })
 }
 
 /// `assignments` as the checked list a notice holds.
@@ -542,7 +599,7 @@ fn notice_bytes(entry: &[u8], item: &[u8], count: u32, assignments: &[HostAssign
 #[test]
 fn close_notice_round_trips_and_exposes_parts() -> TestResult {
     let entry = entry(genesis(), 9, 2)?;
-    let assignments = vec![fake_assignment(0x10), fake_assignment(0x20)];
+    let assignments = vec![fake_assignment(0x10)?, fake_assignment(0x20)?];
     let notice = notice_with(entry.clone(), b"closing commit item", assignments.clone())?;
     let bytes = notice.encode();
     assert!(
@@ -562,7 +619,7 @@ fn close_notice_round_trips_and_exposes_parts() -> TestResult {
 #[test]
 fn close_notice_rejects_unsorted_assignments() -> TestResult {
     let entry = entry(genesis(), 9, 2)?;
-    let descending = vec![fake_assignment(0x20), fake_assignment(0x10)];
+    let descending = vec![fake_assignment(0x20)?, fake_assignment(0x10)?];
     assert_eq!(
         build_notice(entry.clone(), b"item", descending.clone()).err(),
         Some(HeadRouteError::AssignmentOrder)
@@ -577,7 +634,7 @@ fn close_notice_rejects_unsorted_assignments() -> TestResult {
 #[test]
 fn close_notice_rejects_duplicate_operator() -> TestResult {
     let entry = entry(genesis(), 9, 2)?;
-    let twice = vec![fake_assignment(0x10), fake_assignment(0x10)];
+    let twice = vec![fake_assignment(0x10)?, fake_assignment(0x10)?];
     assert_eq!(
         build_notice(entry.clone(), b"item", twice.clone()).err(),
         Some(HeadRouteError::AssignmentOrder)
@@ -615,7 +672,7 @@ fn close_notice_order_fault_precedes_a_later_truncation() -> TestResult {
         &entry.encode(),
         b"item",
         3,
-        &[fake_assignment(0x20), fake_assignment(0x10)],
+        &[fake_assignment(0x20)?, fake_assignment(0x10)?],
     );
     assert_eq!(
         CloseNotice::decode(&bytes).err(),
@@ -624,17 +681,19 @@ fn close_notice_order_fault_precedes_a_later_truncation() -> TestResult {
     Ok(())
 }
 
-/// `m` of 15 and 16 accepted, 17 refused through `new` and `decode`, and
+/// `m` of 7 and 8 accepted, 9 refused through `new` and `decode`, and
 /// `m = u32::MAX` over a 60-byte tail refused before any allocation.
 #[test]
 fn close_notice_assignments_at_max_operators() -> TestResult {
     let entry = entry(genesis(), 9, 2)?;
     for (count, refusal) in [
-        (15u8, None),
-        (16, None),
-        (17, Some(HeadRouteError::TooManyAssignments(17))),
+        (7u8, None),
+        (8, None),
+        (9, Some(HeadRouteError::TooManyAssignments(9))),
     ] {
-        let assignments: Vec<HostAssignment> = (1..=count).map(fake_assignment).collect();
+        let assignments: Vec<HostAssignment> = (1..=count)
+            .map(fake_assignment)
+            .collect::<TestResult<_>>()?;
         assert_eq!(
             build_notice(entry.clone(), b"item", assignments.clone()).err(),
             refusal,
@@ -693,7 +752,7 @@ fn close_notice_rejects_trailing_bytes() -> TestResult {
     let notice = notice_with(
         entry(genesis(), 9, 2)?,
         b"item",
-        vec![fake_assignment(0x10)],
+        vec![fake_assignment(0x10)?],
     )?;
     let mut bytes = notice.encode();
     bytes.push(0);
@@ -714,7 +773,7 @@ fn close_notice_debug_prints_no_key_byte() -> TestResult {
     let notice = notice_with(
         entry(genesis(), 9, 2)?,
         b"item",
-        vec![fake_assignment(0x10)],
+        vec![fake_assignment(0x10)?],
     )?;
     let debug = format!("{notice:?}");
     assert!(debug.starts_with("CloseNotice"), "unexpected Debug form");
@@ -739,7 +798,7 @@ fn signed_entry(
         let sig = RecordSig::sign_for_testing(
             &entry,
             signer.operator(),
-            &key(signer.host.0),
+            &key(signer.host.0)?,
             signer.id.head,
         )?;
         entry.push_signature(sig)?;
@@ -859,14 +918,17 @@ fn close_notice_finish_compares_a_with_r() -> TestResult {
     let notice = notice_with(
         entry(genesis(), 9, 2)?,
         &vec![0x5a; MAX_RECORD_CHUNK_BYTES + 1_000],
-        vec![fake_assignment(0x10)],
+        vec![fake_assignment(0x10)?],
     )?;
     let entry_field = notice.entry().encode();
     let assignment_field = notice.assignment_field();
     let other_entry = entry(genesis(), 10, 2)?.encode();
-    let other_assignments =
-        notice_with(notice.entry().clone(), b"item", vec![fake_assignment(0x20)])?
-            .assignment_field();
+    let other_assignments = notice_with(
+        notice.entry().clone(),
+        b"item",
+        vec![fake_assignment(0x20)?],
+    )?
+    .assignment_field();
     let key = fixture_key();
     let seal = HeadRouteSeal::new(&key, genesis());
     for (head, refusal) in [
@@ -951,7 +1013,7 @@ fn close_notice_head_check_refuses_unnamed_host_key() -> TestResult {
     let close = close_set()?;
     let both = signed_entry(genesis(), &[&close.operators[0], &close.operators[1]])?;
     let mut assignments = close.assignments.clone();
-    assignments[1].host_key = host_point(0x7a);
+    assignments[1].host_key_id = crate::test_kel::key_id(0x7a)?;
     assert_eq!(
         close.check().check_signers(&both, &listed(&assignments)?),
         Err(HeadRouteError::BelowThreshold {
@@ -986,21 +1048,26 @@ fn close_notice_head_check_refuses_compromised_host_key() -> TestResult {
     Ok(())
 }
 
-fn reattest_post() -> ReattestPost {
-    ReattestPost {
+fn reattest_post() -> TestResult<ReattestPost> {
+    Ok(ReattestPost {
         position: 12,
         entry_digest: fixture("reattest entry digest"),
         operator: Identifier::from_bytes(fixture("reattest operator")),
         key_state_head: fixture("reattest key state head"),
-        signature: [0x5c; SIGNATURE_LEN],
-    }
+        signature: unchecked_signature()?,
+    })
 }
 
+/// PQ-015: a re-attestation post is `BE64(position)` ‖ `entry_digest` ‖
+/// `operator` ‖ `key_state_head` ‖ the 4,732-byte signature field, 4,836
+/// bytes.
 #[test]
-fn reattest_post_round_trips_at_168_bytes() -> TestResult {
-    let post = reattest_post();
+fn reattest_post_round_trips_at_4836_bytes() -> TestResult {
+    let post = reattest_post()?;
     let bytes = post.encode();
-    assert_eq!(bytes.len(), 168);
+    assert_eq!(REATTEST_POST_LEN, 4836);
+    assert_eq!(bytes.len(), 4836);
+    assert_eq!(&bytes[104..], post.signature.as_bytes().as_slice());
     assert_eq!(bytes[..8], 12u64.to_be_bytes());
     assert_eq!(bytes[8..40], fixture("reattest entry digest"));
     assert_eq!(bytes[40..72], fixture("reattest operator"));
@@ -1010,14 +1077,14 @@ fn reattest_post_round_trips_at_168_bytes() -> TestResult {
 }
 
 #[test]
-fn reattest_post_rejects_other_length() {
-    let bytes = reattest_post().encode();
-    let mut long = bytes.to_vec();
+fn reattest_post_rejects_other_length() -> TestResult {
+    let bytes = reattest_post()?.encode();
+    let mut long = bytes.clone();
     long.push(0);
     for (input, refusal) in [
-        (&bytes[..167], Some(167)),
+        (&bytes[..4835], Some(4835)),
         (&bytes[..], None),
-        (&long[..], Some(169)),
+        (&long[..], Some(4837)),
     ] {
         assert_eq!(
             ReattestPost::decode(input).err(),
@@ -1027,6 +1094,7 @@ fn reattest_post_rejects_other_length() {
             })
         );
     }
+    Ok(())
 }
 
 /// Sealed under REATTEST, the reader returns a re-attestation post; the
@@ -1035,7 +1103,7 @@ fn reattest_post_rejects_other_length() {
 fn reattest_post_opens_only_under_its_label() -> TestResult {
     let key = fixture_key();
     let seal = HeadRouteSeal::new(&key, genesis());
-    let post = reattest_post();
+    let post = reattest_post()?;
     let PostedRecord::Single { blob } = (CarrierRecord::ReattestPost {
         post: &post,
         seal: &seal,
@@ -1122,9 +1190,9 @@ fn head_route_blob_opens_under_its_one_label() -> TestResult {
     let notice = notice_with(
         entry(genesis(), 9, 2)?,
         b"item",
-        vec![fake_assignment(0x10)],
+        vec![fake_assignment(0x10)?],
     )?;
-    let reattest = reattest_post();
+    let reattest = reattest_post()?;
     let blobs = [
         single(CarrierRecord::HeadRecord {
             record: &head,
@@ -1202,9 +1270,9 @@ fn each_kind_posts_under_its_label() -> TestResult {
     let notice = notice_with(
         entry(genesis(), 9, 2)?,
         b"item",
-        vec![fake_assignment(0x10)],
+        vec![fake_assignment(0x10)?],
     )?;
-    let reattest = reattest_post();
+    let reattest = reattest_post()?;
     for (record, label) in [
         (
             CarrierRecord::HeadRecord {
@@ -1524,7 +1592,7 @@ fn close_notice_chunk_opens_under_no_head_route_label() -> TestResult {
 
 /// Spec 25 Vector 112's `entry_digest_3`.
 const VECTOR_112_ENTRY_DIGEST_3: &str =
-    "feda328e390e46ff46f691a1796469821f6b7f98945062e5179d82d19f82b96b";
+    "801f9020b4252eb4f9d0b2c4e6051c9f15401e1ca020ed2f01427c41562eee3f";
 
 /// Spec 25 Vector 101's member operator, "genesis operator member".
 const VECTOR_101_MEMBER: &str = "142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40";
@@ -1550,103 +1618,84 @@ fn sealed_single(label: SealLabel, salt: &str, record: &[u8]) -> TestResult<Vec<
     )
 }
 
-/// Spec 25 Vector 121's head record: its fields, its `head_digest`, its
-/// signature under the §25.2 secondary key, its bytes, and its seal.
+/// Spec 25 Vector 121's head fields and their `head_digest`, which no key
+/// enters: position 3, Vector 112's `entry_digest_3`, last sent sequence
+/// 7, Vector 101's member at leaf 1 and its genesis head.
 #[test]
-fn head_record_matches_vector_121() -> TestResult {
-    let genesis_hash = vector_101_genesis_hash()?;
-    let bytes = spec_bytes("head record (614 bytes):")?;
-    assert_eq!(bytes.len(), 614);
-    let record = HeadRecord::decode(genesis_hash, &bytes)?;
-    let fields = record.fields();
-    assert_eq!(fields.position, 3);
-    assert_eq!(fields.entry_digest, array32(VECTOR_112_ENTRY_DIGEST_3)?);
-    assert_eq!(fields.last_sent_sequence, 7);
-    assert_eq!(fields.member.as_bytes(), &array32(VECTOR_101_MEMBER)?);
-    assert_eq!(fields.leaf_index, 1);
-    assert_eq!(fields.key_state_head, fixture("member genesis head"));
+fn head_digest_matches_vector_121() -> TestResult {
+    let fields = HeadFields {
+        genesis_hash: vector_101_genesis_hash()?,
+        position: 3,
+        entry_digest: array32(VECTOR_112_ENTRY_DIGEST_3)?,
+        last_sent_sequence: 7,
+        member: Identifier::from_bytes(array32(VECTOR_101_MEMBER)?),
+        leaf_index: 1,
+        key_state_head: fixture("member genesis head"),
+    };
     assert_eq!(
         hex::encode(fields.head_digest()),
-        "fdf963f3b6f743f413e8127cca2d127ce3c15b7fcb077600523928942080675b"
+        "b6b080c6fb0ab644216ef130bc6710260034a9223002d48672ab090c4ad139d6"
     );
-    assert_eq!(
-        record.entry().encode(),
-        spec_bytes("chain entry (430 bytes):")?
+    Ok(())
+}
+
+/// A head record and a divergence post sealed under their labels with a
+/// fixed salt open, through the head-route reader, to the records sealed.
+#[test]
+fn head_record_and_divergence_post_open_under_their_labels() -> TestResult {
+    let genesis_hash = vector_101_genesis_hash()?;
+    let alice = member(0x31)?;
+    let fields = head_fields(&alice, genesis_hash);
+    let record = HeadRecord::new(
+        fields,
+        sign_active(0x32, &fields.signed_preimage())?,
+        entry(genesis_hash, 3, 2)?,
     );
-    assert_eq!(record.entry().entry_digest(), fields.entry_digest);
-    let member_key = scalar_key(SECONDARY_SCALAR)?;
-    verify_prehash_strict(
-        &member_key.public_key(),
-        &fields.head_digest(),
-        record.signature(),
-    )?;
-    assert_eq!(
-        sign_prehash_rfc6979(&member_key, &fields.head_digest())?,
-        *record.signature()
-    );
-    assert_eq!(
-        record.signature()[..],
-        spec_bytes("head record signature:")?[..]
-    );
-    assert_eq!(record.encode(), bytes);
+    let bytes = record.encode();
     let sealed = sealed_single(SealLabel::Head, "head record seal salt", &bytes)?;
-    assert_eq!(
-        sealed,
-        spec_bytes("head record sealed under HEAD (663 bytes):")?
-    );
     let key = fixture_key();
     let HeadRouteRecord::Head(read) =
         HeadRouteSeal::new(&key, genesis_hash).open_head_route_blob(&sealed)?
     else {
-        return Err("Vector 121's head record read as another kind".into());
+        return Err("a head record read as another kind".into());
     };
     assert_eq!(read, record);
-    Ok(())
-}
-
-/// Spec 25 Vector 121's divergence post: `BE32(430) ‖ e` and its seal.
-#[test]
-fn divergence_post_matches_vector_121() -> TestResult {
-    let entry_bytes = spec_bytes("chain entry (430 bytes):")?;
-    let post = DivergencePost::new(ReceivedChainEntry::decode(&entry_bytes)?);
-    let bytes = post.encode();
-    assert_eq!(bytes.len(), 434);
-    assert_eq!(bytes[..4], 430u32.to_be_bytes());
-    assert_eq!(bytes[4..], entry_bytes[..]);
-    let sealed = sealed_single(SealLabel::Divergence, "divergence post seal salt", &bytes)?;
-    assert_eq!(
-        sealed,
-        spec_bytes("divergence post sealed under DIVERGENCE (483 bytes):")?
-    );
-    let key = fixture_key();
+    let post = DivergencePost::new(entry(genesis_hash, 3, 2)?);
+    let sealed = sealed_single(
+        SealLabel::Divergence,
+        "divergence post seal salt",
+        &post.encode(),
+    )?;
     let HeadRouteRecord::Divergence(read) =
-        HeadRouteSeal::new(&key, vector_101_genesis_hash()?).open_head_route_blob(&sealed)?
+        HeadRouteSeal::new(&key, genesis_hash).open_head_route_blob(&sealed)?
     else {
-        return Err("Vector 121's divergence post read as another kind".into());
+        return Err("a divergence post read as another kind".into());
     };
     assert_eq!(read, post);
     Ok(())
 }
 
-/// Spec 25 Vector 103: the 160 bytes decode and encode back, the digest is
-/// the vector's, and the signature verifies under the §25.2 reference key.
+/// Spec 25 Vector 103's `founding_digest`, which no key enters: Vector
+/// 101's admin at its genesis head confirming the fixture "founding entry
+/// digest 2".
 #[test]
-fn founding_confirmation_matches_vector_103() -> TestResult {
-    let bytes = spec_bytes("founding_confirmation (160 bytes):")?;
-    let confirmation = FoundingConfirmation::decode(&bytes)?;
-    assert_eq!(confirmation.encode()[..], bytes[..]);
-    assert_eq!(
-        confirmation.entry_digest_2,
-        fixture("founding entry digest 2")
+fn founding_digest_matches_vector_103() -> TestResult {
+    let admin = Identifier::from_bytes(
+        <sha2::Sha256 as sha2::Digest>::digest(
+            b"SCP test vector identifier genesis operator admin",
+        )
+        .into(),
     );
-    assert_eq!(confirmation.key_state_head, fixture("admin genesis head"));
-    let digest = confirmation.founding_digest(&vector_101_genesis_hash()?);
+    let confirmation = FoundingConfirmation {
+        operator: admin,
+        key_state_head: fixture("admin genesis head"),
+        entry_digest_2: fixture("founding entry digest 2"),
+        signature: unchecked_signature()?,
+    };
     assert_eq!(
-        hex::encode(digest),
-        "f5aa754e68bf0db00d75837155eab008d915a66244adafca971b3c91f069ee05"
+        hex::encode(confirmation.founding_digest(&vector_101_genesis_hash()?)),
+        "93653006347697cd1171193ef08cbbb23ec73c2aa3352a27a169eac07516113e"
     );
-    let admin_key = scalar_key(crate::context::test_fixtures::REFERENCE_SCALAR)?;
-    verify_prehash_strict(&admin_key.public_key(), &digest, &confirmation.signature)?;
     Ok(())
 }
 
@@ -1667,7 +1716,7 @@ fn mls_opaque(data: &[u8]) -> TestResult<Vec<u8>> {
 fn vector_112_item(leaf_key: &[u8; 32]) -> TestResult<Vec<u8>> {
     use aes_gcm::aead::{Aead, Payload};
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-    let body = spec_bytes("block body (231 bytes):")?;
+    let body = spec_bytes("block body (238 bytes):")?;
     let aad = spec_bytes("block additional data:")?;
     let group_id = spec_bytes("group_id:")?;
     let mut plaintext = u32::try_from(body.len())?.to_be_bytes().to_vec();
@@ -1706,9 +1755,10 @@ fn vector_112_item(leaf_key: &[u8; 32]) -> TestResult<Vec<u8>> {
     Ok(item)
 }
 
-/// Spec 25 Vector 112's close notice: the item rebuilt from the printed
-/// block body, its item hash, the entry and notice hashes, each accessor,
-/// and the notice sealed as `0x00 ‖ notice` under CLOSE.
+/// Spec 25 Vector 112's close-notice item, rebuilt from the printed block
+/// body, and its item hash, which no key enters; a notice carrying it
+/// round-trips through each accessor and seals as `0x00 ‖ notice` under
+/// CLOSE.
 #[test]
 fn close_notice_matches_vector_112() -> TestResult {
     let leaf_key = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(
@@ -1720,19 +1770,10 @@ fn close_notice_matches_vector_112() -> TestResult {
     item_preimage.extend_from_slice(&item);
     assert_eq!(
         hex::encode(Sha256::digest(&item_preimage)),
-        "01bc9cf6120eb612ef72919840ac002f4d8da8e9de116c2e23934f3ba6170d5b"
+        "0bb3d6ec2346177aad9a0bc5d0472cd9827d57ca2a9ba36f7da395fb6bef9142"
     );
-    let entry_bytes = spec_bytes("chain entry (430 bytes):")?;
-    assert_eq!(
-        hex::encode(Sha256::digest(&entry_bytes)),
-        "c6b96a60808f35a5c6d9061a8c2f06b185672b6e5771999f0c24d0a29cd20943"
-    );
-    let entry = ReceivedChainEntry::decode(&entry_bytes)?;
-    assert_eq!(hex::encode(entry.entry_digest()), VECTOR_112_ENTRY_DIGEST_3);
-    let assignments = vec![
-        HostAssignment::decode(&hex::decode(VECTOR_111_MEMBER_ASSIGNMENT)?)?,
-        HostAssignment::decode(&hex::decode(VECTOR_111_ADMIN_ASSIGNMENT)?)?,
-    ];
+    let entry = entry(vector_101_genesis_hash()?, 3, 2)?;
+    let assignments = vec![fake_assignment(0x10)?, fake_assignment(0x20)?];
     let notice = CloseNotice::new(CloseNoticeConfig {
         entry: entry.clone(),
         item: ItemBytes::new(&item)?,
@@ -1741,10 +1782,16 @@ fn close_notice_matches_vector_112() -> TestResult {
         assignments: assignments.clone(),
     })?;
     let bytes = notice.encode();
-    assert_eq!(bytes.len(), 33_861);
     assert_eq!(
-        hex::encode(Sha256::digest(&bytes)),
-        "d27a2308b9b84ce6bea49ea41cfd84da45bd90df1aed6bfc459bac951d22af5f"
+        bytes.len(),
+        4 + entry.encode().len() + 4 + 32_979 + 32 + 4 + 4 + 2 * HOST_ASSIGNMENT_LEN
+    );
+    // Vector 112's notice, around its 9,764-byte chain entry, is 52,523
+    // bytes; its signatures are randomized, so the vector fixes its length
+    // here and its bytes only in the generator.
+    assert_eq!(
+        4 + 9_764 + 4 + 32_979 + 32 + 4 + 4 + 2 * HOST_ASSIGNMENT_LEN,
+        52_527
     );
     let decoded = CloseNotice::decode(&bytes)?;
     assert_eq!(decoded.entry(), &entry);
@@ -1753,10 +1800,6 @@ fn close_notice_matches_vector_112() -> TestResult {
     assert_eq!(decoded.sender_leaf_index(), 0);
     assert_eq!(decoded.assignments(), &assignments[..]);
     let sealed = sealed_single(SealLabel::Close, "close notice seal salt", &bytes)?;
-    assert_eq!(sealed.len(), 33_910);
-    assert_eq!(
-        hex::encode(Sha256::digest(&sealed)),
-        "8cb8402ea76fd4114ffcfd9abad643c7f5e9cb5a37b5358075f55b37bf5eed87"
-    );
+    assert_eq!(sealed.len(), 1 + bytes.len() + 48);
     Ok(())
 }

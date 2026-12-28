@@ -415,8 +415,7 @@ impl<'c> Counter<'c> {
                 continue;
             }
             let Some(at) = self.assignments.iter().position(|assignment| {
-                assignment.operator == sig.operator
-                    && *assignment.host_key.as_bytes() == sig.host_key
+                assignment.operator == sig.operator && assignment.host_key_id == sig.host_key_id
             }) else {
                 continue;
             };

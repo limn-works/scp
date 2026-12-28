@@ -2582,8 +2582,8 @@ pub(crate) fn create_supervisor_context_for_test(
 /// A context's wrapping key lives in its owner's registered custody (spec 09
 /// §9.16.1), so a supervisor creates a context only for a DID with one. The
 /// custody is the production `Callback` variant over the fake Python host
-/// `P256Custody`, which mints the wrapping key as a P-256 key and agrees with
-/// it by ECDH. The registry entry carries the identity fields a created
+/// `P256Custody`, which mints the wrapping key as an MLKEM1024-P384 key and
+/// decapsulates through the bridge's helpers. The registry entry carries the identity fields a created
 /// identity would; nothing here reads them but its custody. Each custody call
 /// runs with the GIL released, because the host takes the GIL on tokio's
 /// blocking pool; the wrapping key is loaded here for the same reason, so the

@@ -76,12 +76,6 @@ pub enum MlsError {
     #[error("leaf attestation decode: {0}")]
     LeafAttestationDecode(#[from] crate::leaf_attestation::LeafAttestationDecodeError),
 
-    /// The signer handed to an attested mint does not hold a P-256 key, so
-    /// the leaf's attestation cannot name a compressed P-256 `active_key`
-    /// (§9.5.2 fields 7 and 8). Nothing is minted.
-    #[error("attestation signer does not hold a compressed P-256 key")]
-    AttestationSignerNotP256,
-
     /// The signer handed to an attested mint failed to sign the leaf's
     /// attestation. Nothing is minted.
     #[error("attestation signing failed: {0}")]
@@ -94,8 +88,10 @@ pub enum MlsError {
     OwnLeafNotAttested,
 
     /// The signature handed to an attested `KeyPackage` build does not verify
-    /// under the attesting key over the attestation's signing hash (§9.7.1,
-    /// §9.5.1), so the build refuses it and mints nothing.
+    /// under the attesting key (§9.7.1): over the eight-field attestation's
+    /// signing hash on the runtime's draft mint, or over the whole §9.5.2
+    /// preimage on SCP-405's composite mints. The build refuses it and mints
+    /// nothing.
     #[error("key package attestation signature does not verify under the attesting key")]
     KeyPackageAttestationSignatureInvalid,
 
@@ -351,7 +347,7 @@ pub enum MlsError {
     /// signing key (ADR-057 Option A, §9.10.4.A). Raised by
     /// [`ScpMlsGroup::derive_pseudonym`](crate::group::ScpMlsGroup::derive_pseudonym)
     /// when the signer fails the checks [`MlsError::InvalidSigner`] names (SCP
-    /// groups sign with P-256 per `SCP_CIPHERSUITE`). Fail-closed: never
+    /// groups sign with the composite leaf key of `SCP_CIPHERSUITE`). Fail-closed: never
     /// truncate a wrong-size key into the derivation.
     #[error("pseudonym derivation failed: {0}")]
     PseudonymDerivationFailed(String),

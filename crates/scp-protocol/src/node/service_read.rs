@@ -121,7 +121,8 @@ pub enum KeyStateBasis<'a> {
 /// The record a reader holds for one identifier: its high-water mark
 /// (`03-identity.md` §3.10.13).
 ///
-/// The mark is keyed to the pair (identifier, designated key). `anchor_head`
+/// The mark is keyed to the pair (identifier, the `key_id` the designation
+/// resolved to). `anchor_head`
 /// and `anchor_sequence` name the head of the `ResolvedState` the reader
 /// verified the record under when it first accepted it, which the contested
 /// arm tests against the shared prefix. Only [`ServiceRecordRead::settle`]
@@ -129,7 +130,7 @@ pub enum KeyStateBasis<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceRecordMark {
     frame: ServiceRecordFrame,
-    designated_key: [u8; 33],
+    designated_key_id: [u8; 32],
     sequence: u64,
     accepted_at: SystemTime,
     anchor_head: [u8; 32],
@@ -138,7 +139,7 @@ pub struct ServiceRecordMark {
 
 impl ServiceRecordMark {
     /// Rebuilds a stored mark from what [`Self::frame`],
-    /// [`Self::designated_key`], [`Self::accepted_at`], [`Self::anchor_head`]
+    /// [`Self::designated_key_id`], [`Self::accepted_at`], [`Self::anchor_head`]
     /// and [`Self::anchor_sequence`] returned. The frame is decoded again and
     /// the sequence read from it; every read re-verifies the frame, so the
     /// stored key is an index and decides nothing.
@@ -149,7 +150,7 @@ impl ServiceRecordMark {
     /// decode.
     pub fn restore(
         frame: &[u8],
-        designated_key: [u8; 33],
+        designated_key_id: [u8; 32],
         accepted_at: SystemTime,
         anchor_head: [u8; 32],
         anchor_sequence: u64,
@@ -158,7 +159,7 @@ impl ServiceRecordMark {
         Ok(Self {
             sequence: decoded.sequence(),
             frame: decoded,
-            designated_key,
+            designated_key_id,
             accepted_at,
             anchor_head,
             anchor_sequence,
@@ -171,11 +172,11 @@ impl ServiceRecordMark {
         self.frame.bytes()
     }
 
-    /// The key the record verified under when the reader accepted it: the
-    /// mark's index.
+    /// The `key_id` of the key the record verified under when the reader
+    /// accepted it: the mark's index.
     #[must_use]
-    pub const fn designated_key(&self) -> &[u8; 33] {
-        &self.designated_key
+    pub const fn designated_key_id(&self) -> &[u8; 32] {
+        &self.designated_key_id
     }
 
     /// The record's own sequence: the high-water mark.
@@ -207,7 +208,7 @@ impl ServiceRecordMark {
     fn accepted(record: &Candidate, resolved: &ResolvedState, now: SystemTime) -> Self {
         Self {
             frame: record.frame.clone(),
-            designated_key: *record.verified.designated_key(),
+            designated_key_id: *record.verified.designated_key_id(),
             sequence: record.verified.sequence(),
             accepted_at: now,
             anchor_head: resolved.head_digest(),
@@ -600,7 +601,8 @@ fn check(blob: &[u8], resolved: &ResolvedState, stale_below: Option<u64>) -> Che
             | ServiceRecordDecodeError::FrameIdentifierMismatch
             | ServiceRecordDecodeError::CountPastEnd(_)
             | ServiceRecordDecodeError::EntryMalformed(_)
-            | ServiceRecordDecodeError::TrailingBytes,
+            | ServiceRecordDecodeError::TrailingBytes
+            | ServiceRecordDecodeError::SignatureField(_),
         ) => return Checked::Dropped,
     };
     let verified = match frame.verify(resolved) {

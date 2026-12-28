@@ -1,8 +1,9 @@
-//! Durable record of an identity's DHKEM(P-256) wrapping key handle.
+//! Durable record of an identity's MLKEM1024-P384 wrapping key handle.
 //!
 //! One wrapping key per identity (spec 09 §9.16.1). The private key lives in
 //! the identity's `KeyCustody`; this record holds only the custody's opaque
-//! handle and the 65-byte public point, under the key from spec 17 §17.3:
+//! handle and the 1,665-byte public key (`09-security-model.md` §9.5), under
+//! the key from spec 17 §17.3:
 //!
 //! ```text
 //! wrapping_key/{did}
@@ -19,10 +20,12 @@
 //! The record is written in one store. The supervisor deletes it only when
 //! that store reports an error, because a failed write may still have
 //! committed and the key it names is about to be destroyed. A record whose version is not
-//! [`RECORD_VERSION`], whose public point is not 65 bytes, or that is not a
-//! record at all (an old 32-byte scalar) fails the load with
+//! [`RECORD_VERSION`], whose public key is not a valid 1,665-byte
+//! MLKEM1024-P384 key, or that is not a record at all (an old 32-byte scalar)
+//! fails the load with
 //! [`ContextError::CryptoFailed`]; nothing is regenerated over it.
 
+use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
 use scp_did::DID;
 use scp_platform::traits::KeyHandle;
 use scp_protocol::context::ContextError;
@@ -43,12 +46,12 @@ fn wrapping_key_path(did: &DID) -> Result<String, ContextError> {
 }
 
 scp_runtime_types::pub_under_testing! {
-    /// The stored wrapping key: the custody handle of the private key and its 65-byte uncompressed
-    /// public point.
+    /// The stored wrapping key: the custody handle of the private key and its 1,665-byte
+    /// MLKEM1024-P384 public key.
     ///
-    /// It carries no key material and no identity; the storage key names the identity. A stored point
-    /// of any other length fails to decode. `Debug` prints only the public point; the handle stays out
-    /// of logs.
+    /// It carries no key material and no identity; the storage key names the identity. A stored key
+    /// of any other length, or whose P-384 part is off the curve, fails to decode. `Debug` prints
+    /// only the public key's `wrapping_key_id`; the handle stays out of logs.
     ///
     /// Core-internal; `pub` under `testing` for the runtime crates' tests (ADR-070 §5).
     #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,9 +60,9 @@ scp_runtime_types::pub_under_testing! {
         pub v: u8,
         /// The custody handle of the private key.
         pub handle: KeyHandle,
-        /// The 65-byte uncompressed public point.
-        #[serde(with = "serde_bytes")]
-        pub public: [u8; 65],
+        /// The 1,665-byte MLKEM1024-P384 public key.
+        #[serde(with = "scp_protocol::crypto::hpke::mlkem1024p384::serde_public_key")]
+        pub public: MlKem1024P384PublicKey,
     }
 }
 
@@ -67,7 +70,13 @@ impl std::fmt::Debug for StoredWrappingKeyHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StoredWrappingKeyHandle")
             .field("v", &self.v)
-            .field("public", &hex::encode(self.public))
+            .field(
+                "wrapping_key_id",
+                &hex::encode(
+                    scp_protocol::crypto::hpke::mlkem1024p384::wrapping_key_id(&self.public)
+                        .as_bytes(),
+                ),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -84,7 +93,7 @@ pub async fn store_wrapping_key_handle_for_test(
     storage: &dyn OpenMlsStorageAdapter,
     did: &DID,
     handle: &KeyHandle,
-    public: &[u8; 65],
+    public: &MlKem1024P384PublicKey,
 ) -> Result<(), ContextError> {
     store_wrapping_key_handle(storage, did, handle, public).await
 }
@@ -100,13 +109,13 @@ pub(crate) async fn store_wrapping_key_handle(
     storage: &dyn OpenMlsStorageAdapter,
     did: &DID,
     handle: &KeyHandle,
-    public: &[u8; 65],
+    public: &MlKem1024P384PublicKey,
 ) -> Result<(), ContextError> {
     let path = wrapping_key_path(did)?;
     let value = StoredWrappingKeyHandle {
         v: RECORD_VERSION,
         handle: *handle,
-        public: *public,
+        public: public.clone(),
     };
     let bytes = scp_platform::store_value::to_stored_value_bytes(&value)
         .map_err(|e| ContextError::PersistenceFailed(format!("wrapping key encode: {e}")))?;
@@ -156,7 +165,7 @@ pub async fn load_wrapping_key_handle_for_test(
 /// - [`ContextError::PersistenceFailed`] if `did` is not a valid key
 ///   component or the storage read fails.
 /// - [`ContextError::CryptoFailed`] if the stored bytes are not a version-1
-///   record with a 65-byte public point, including bytes that are no record
+///   record with a valid MLKEM1024-P384 public key, including bytes that are no record
 ///   at all and the old 32-byte scalar record.
 pub(crate) async fn load_wrapping_key_handle(
     storage: &dyn OpenMlsStorageAdapter,
@@ -202,10 +211,8 @@ mod tests {
         DID(s.to_owned())
     }
 
-    fn public(fill: u8) -> [u8; 65] {
-        let mut p = [fill; 65];
-        p[0] = 0x04;
-        p
+    fn public(seed: u8) -> MlKem1024P384PublicKey {
+        scp_protocol::test_kel::wrap_key(seed).unwrap()
     }
 
     async fn write_raw<T: Serialize + Sync>(
@@ -265,8 +272,8 @@ mod tests {
     }
 
     /// The scalar record of earlier builds, a record of another version, a
-    /// public point that is not 65 bytes, and bytes that are no record all
-    /// fail with `CryptoFailed`.
+    /// public key that is not 1,665 bytes or whose P-384 part is off the
+    /// curve, and bytes that are no record all fail with `CryptoFailed`.
     #[tokio::test]
     async fn load_rejects_records_that_are_not_version_1_handles() {
         #[derive(Serialize)]
@@ -300,23 +307,35 @@ mod tests {
                 AnyLengthRecord {
                     v: 2,
                     handle: KeyHandle::new(1),
-                    public: public(0x22).to_vec(),
+                    public: public(0x22).as_bytes().to_vec(),
                 },
             ),
             (
-                "64-byte public",
+                "65-byte P-256 point",
                 AnyLengthRecord {
                     v: RECORD_VERSION,
                     handle: KeyHandle::new(1),
-                    public: vec![4; 64],
+                    public: vec![4; 65],
                 },
             ),
             (
-                "66-byte public",
+                "1,664-byte public",
                 AnyLengthRecord {
                     v: RECORD_VERSION,
                     handle: KeyHandle::new(1),
-                    public: vec![4; 66],
+                    public: public(0x22).as_bytes()[..1_664].to_vec(),
+                },
+            ),
+            (
+                "P-384 part off the curve",
+                AnyLengthRecord {
+                    v: RECORD_VERSION,
+                    handle: KeyHandle::new(1),
+                    public: {
+                        let mut bytes = public(0x22).as_bytes().to_vec();
+                        bytes[1_665 - 97..].fill(0x04);
+                        bytes
+                    },
                 },
             ),
         ] {
@@ -424,7 +443,7 @@ mod tests {
         );
     }
 
-    /// `Debug` prints the public point and not the handle.
+    /// `Debug` prints the public key's `wrapping_key_id` and not the handle.
     #[test]
     fn record_debug_hides_the_handle() {
         let record = StoredWrappingKeyHandle {
@@ -433,7 +452,8 @@ mod tests {
             public: public(0x33),
         };
         let debug = format!("{record:?}");
-        assert!(debug.contains(&hex::encode(public(0x33))), "{debug}");
+        let key_id = scp_protocol::crypto::hpke::mlkem1024p384::wrapping_key_id(&public(0x33));
+        assert!(debug.contains(&hex::encode(key_id.as_bytes())), "{debug}");
         assert!(!debug.contains("handle"), "{debug}");
         assert!(!debug.contains(&0xDEAD_BEEF_u64.to_string()), "{debug}");
     }

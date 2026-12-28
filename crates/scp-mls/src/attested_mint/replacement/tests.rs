@@ -4,8 +4,7 @@
 use openmls::prelude::{ExtensionType, KeyPackage, ProcessedMessageContent, ProposalType};
 use openmls::treesync::LeafNodeSource;
 use scp_clock::{SystemClock, TestClock};
-use scp_crypto::LocalEd25519Signer;
-use scp_platform::CustodySigner;
+use scp_platform::CompositeCustodySigner;
 use scp_platform::testing::InMemoryKeyCustody;
 
 use super::super::tests::{
@@ -18,19 +17,20 @@ use super::*;
 use crate::encrypt::process_inbound;
 use crate::group::join_group_from_bytes;
 use crate::lifetime::{KEY_PACKAGE_LIFETIME_MARGIN_SECS, KEY_PACKAGE_LIFETIME_SECS};
+use crate::test_signing::Forgery;
 
 const BLOCK: GovernanceLeafBlockInput<'static> = GovernanceLeafBlockInput::empty("ctx:replacement");
 
-type Custody = CustodySigner<InMemoryKeyCustody>;
+type Custody = CompositeCustodySigner<InMemoryKeyCustody>;
 
 /// A member of a test group: its group, its attesting port and that port's
 /// key, its identifier and its wrapping key.
 struct Member {
     group: ScpMlsGroup,
     port: Custody,
-    active_key: [u8; 33],
+    active_key: CompositePublicKey,
     identifier: Identifier,
-    wrapping: [u8; 65],
+    wrapping: scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
 }
 
 fn fresh_identifier() -> Identifier {
@@ -218,7 +218,7 @@ fn assert_replacement(
     member: &Member,
     role: LeafRole,
 ) -> TestResult {
-    let carried = LeafAttestation::extract(leaf.extensions())?.ok_or("no 0xFF03")?;
+    let carried = LeafAttestation::extract(leaf)?.ok_or("no 0xFF03")?;
     assert_eq!(&carried, attestation);
     assert_eq!(carried.active_key, member.active_key);
     assert_eq!(carried.identifier, member.identifier);
@@ -232,7 +232,11 @@ fn assert_replacement(
         carried.leaf_encryption_key,
         leaf_encryption_key(leaf.encryption_key())?
     );
-    assert_eq!(carried.init_key, carried.leaf_encryption_key);
+    // An `update` or `commit` leaf binds no `init_key` (§9.5.2).
+    assert_eq!(
+        carried.init_key_binding,
+        crate::keypackage_attestation::composite::InitKeyBinding::LeafOnly
+    );
     carried.verify_signature()?;
     let range = carried
         .expires_at
@@ -295,7 +299,7 @@ async fn path_mint_signs_through_custody() -> TestResult {
         .own_leaf_node()
         .ok_or("no own leaf")?
         .clone();
-    let attestation = LeafAttestation::extract(at_a.extensions())?.ok_or("no 0xFF03")?;
+    let attestation = LeafAttestation::extract(&at_a)?.ok_or("no 0xFF03")?;
     assert_replacement(&at_a, &attestation, &a, LeafRole::Host)?;
     assert!(matches!(at_a.leaf_node_source(), LeafNodeSource::Commit(_)));
     assert_eq!(leaf_at(&b.group, LeafNodeIndex::new(0))?, at_a);
@@ -341,50 +345,52 @@ async fn path_mint_refuses_a_divergent_build() -> TestResult {
     Ok(())
 }
 
-/// Criterion 2, the refusal of a port signature over another digest, by
-/// both replacement mints; neither touches the group.
-#[tokio::test]
-async fn replacement_mints_refuse_a_signature_over_another_digest() -> TestResult {
+/// A port signature as `forgery` is refused by both replacement mints, and
+/// neither touches the group (PQ-014 criterion 1).
+async fn replacement_mints_refuse(forgery: Forgery) -> TestResult {
     let (mut a, mut b) = pair().await?;
-    let mut port = LocalPort::new();
-    port.tweak = 1;
+    let mut port = LocalPort::new()?;
+    port.forgery = Some(forgery);
     let mint = || ReplacementMint {
         wrapping_key: None,
         clock: &SystemClock,
         signer: &port,
     };
-    assert!(matches!(
-        propose_attested_update(&mut b.group, mint()).await,
-        Err(MlsError::KeyPackageAttestationSignatureInvalid)
-    ));
+    assert!(
+        matches!(
+            propose_attested_update(&mut b.group, mint()).await,
+            Err(MlsError::KeyPackageAttestationSignatureInvalid)
+        ),
+        "{forgery:?}"
+    );
     assert_eq!(b.group.inner()?.pending_proposals().count(), 0);
-    assert!(matches!(
-        commit_with_attested_path(&mut a.group, &BLOCK, mint(), stage_nothing).await,
-        Err(MlsError::KeyPackageAttestationSignatureInvalid)
-    ));
+    assert!(
+        matches!(
+            commit_with_attested_path(&mut a.group, &BLOCK, mint(), stage_nothing).await,
+            Err(MlsError::KeyPackageAttestationSignatureInvalid)
+        ),
+        "{forgery:?}"
+    );
     assert!(a.group.inner()?.pending_commit().is_none());
     Ok(())
 }
 
-/// A port that is not P-256 is refused before anything is built.
+/// A port signature over the SHA-256 of the preimage is refused.
 #[tokio::test]
-async fn replacement_mints_refuse_a_port_that_is_not_p256() -> TestResult {
-    let (mut a, mut b) = pair().await?;
-    let ed25519 = LocalEd25519Signer::from_seed(&[7; 32]);
-    let mint = || ReplacementMint {
-        wrapping_key: None,
-        clock: &SystemClock,
-        signer: &ed25519,
-    };
-    assert!(matches!(
-        propose_attested_update(&mut b.group, mint()).await,
-        Err(MlsError::AttestationSignerNotP256)
-    ));
-    assert!(matches!(
-        commit_with_attested_path(&mut a.group, &BLOCK, mint(), stage_nothing).await,
-        Err(MlsError::AttestationSignerNotP256)
-    ));
-    Ok(())
+async fn replacement_mints_refuse_signature_over_digest() -> TestResult {
+    replacement_mints_refuse(Forgery::OverDigest).await
+}
+
+/// A port signature under another role's context string is refused.
+#[tokio::test]
+async fn replacement_mints_refuse_signature_under_other_context_string() -> TestResult {
+    replacement_mints_refuse(Forgery::OtherContext).await
+}
+
+/// A port signature whose P-384 part alone verifies is refused.
+#[tokio::test]
+async fn replacement_mints_refuse_signature_p384_part_only() -> TestResult {
+    replacement_mints_refuse(Forgery::P384Only).await
 }
 
 /// The uncompressed `signature_key` an attestation binds, as a leaf carries
@@ -656,7 +662,7 @@ async fn replacement_of_an_unattested_leaf_is_refused() -> TestResult {
         scp_did::SigningKeyId::Active,
     )?;
     let mut group = crate::create_group(&credential, &wrapping_key(), &SystemClock)?;
-    let port = LocalPort::new();
+    let port = LocalPort::new()?;
     let mint = || ReplacementMint {
         wrapping_key: None,
         clock: &SystemClock,
@@ -720,20 +726,6 @@ async fn replacement_keeps_or_replaces_the_wrapping_key() -> TestResult {
         .clone();
     c.wrapping = replacement;
     assert_replacement(&own, &commit.attestation, &c, LeafRole::Host)?;
-    let mut off_curve = [0xFF; 65];
-    off_curve[0] = 0x04;
-    assert!(matches!(
-        propose_attested_update(
-            &mut b.group,
-            ReplacementMint {
-                wrapping_key: Some(&off_curve),
-                clock: &SystemClock,
-                signer: &b.port,
-            },
-        )
-        .await,
-        Err(MlsError::ExtensionError(_))
-    ));
     Ok(())
 }
 
@@ -791,14 +783,9 @@ async fn every_mint_window_is_within_the_attestation_cap() -> TestResult {
     })
     .await?
     .attestation;
-    let founding = LeafAttestation::extract(
-        a.group
-            .inner()?
-            .own_leaf_node()
-            .ok_or("no own leaf")?
-            .extensions(),
-    )?
-    .ok_or("no 0xFF03")?;
+    let founding =
+        LeafAttestation::extract(a.group.inner()?.own_leaf_node().ok_or("no own leaf")?)?
+            .ok_or("no 0xFF03")?;
     let update = propose_attested_update(&mut b.group, mint_of(&b.port))
         .await?
         .attestation;

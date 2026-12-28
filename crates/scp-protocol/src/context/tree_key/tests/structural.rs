@@ -47,11 +47,13 @@ const DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/context/tree_k
 const FILES: [&str; 2] = ["mod.rs", "error.rs"];
 
 /// The items a verifier file may name, each a whole-segment prefix of a path.
-const ITEMS: [&str; 9] = [
+const ITEMS: [&str; 11] = [
     "std::collections::BTreeMap",
+    "scp_crypto::SignatureContext",
+    "scp_crypto::composite::verify",
+    "scp_crypto::composite::CompositePublicKey",
     "scp_crypto::composite::PUBLIC_KEY_LEN",
-    "scp_crypto::p256::P256PublicKey",
-    "scp_crypto::p256::verify_prehash_strict",
+    "scp_crypto::signature_field::ScpSignature",
     "scp_did::Identifier",
     "scp_did::SigningKeyId",
     "crate::context::key_positions::AttestedKey",
@@ -71,15 +73,13 @@ const IN_GROUP_FILES: [&str; 4] = [
 /// The items an in-group verifier file may name: the tree-key arm, the
 /// §9.5.1 digest type and canonical encoding, and each family's wire type
 /// and existing preimage function.
-const IN_GROUP_ITEMS: [&str; 45] = [
+const IN_GROUP_ITEMS: [&str; 47] = [
     "scp_did::SigningKeyId",
     "crate::context::tree_key::HeldRef",
     "crate::context::tree_key::LeafMaps",
     "crate::context::tree_key::TreeKeyError",
     "crate::context::tree_key::verify_in_group",
     "crate::crypto::canonical::CanonicalField",
-    "crate::crypto::canonical::PreimageDigest",
-    "crate::crypto::hpke::p256::P256Point",
     "crate::crypto::sender_keys::SenderKeyError",
     "crate::crypto::sender_keys::key_protocol_verify::BlockNotification",
     "crate::crypto::sender_keys::key_protocol_verify::REQUEST_NONCE_SIZE",
@@ -95,7 +95,6 @@ const IN_GROUP_ITEMS: [&str; 45] = [
     "crate::envelope::inner::compute_provenance_hash",
     "std::collections::BTreeMap",
     "scp_crypto::p256::P256PublicKey",
-    "scp_crypto::p256::verify_prehash_strict",
     "scp_did::DID",
     "hex::encode",
     "crate::context::tree_key::current_leaf_in_group",
@@ -117,6 +116,11 @@ const IN_GROUP_ITEMS: [&str; 45] = [
     "scp_crypto::signature_field::ScpSignature",
     "crate::context::governance::wire::LeafPreimage",
     "crate::context::governance::wire::LeafSignature",
+    "crate::crypto::canonical::SignedPreimage",
+    "scp_crypto::mlkem1024p384::MlKem1024P384PublicKey",
+    "scp_event_log::leaf::LeafError",
+    "scp_event_log::leaf::MemberLeafInputs",
+    "crate::envelope::inner::inner_envelope_preimage",
 ];
 
 /// Primitive and prelude names a path may start with.

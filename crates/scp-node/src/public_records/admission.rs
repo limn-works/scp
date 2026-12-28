@@ -256,7 +256,7 @@ fn dropped_cause(
 ) -> &'static str {
     let listed: Vec<&BranchRecord> = arriving
         .iter()
-        .filter(|branch| !listing_chains(chains, &branch.operator, &branch.host_key).is_empty())
+        .filter(|branch| !listing_chains(chains, &branch.operator, &branch.host_key_id).is_empty())
         .collect();
     if listed.is_empty() {
         return "no chain this node retains lists the record's signing host key `Current` in a host role";
@@ -264,7 +264,7 @@ fn dropped_cause(
     let opens_a_branch = listed.iter().any(|branch| {
         !held
             .iter()
-            .any(|held| held.operator == branch.operator && held.host_key == branch.host_key)
+            .any(|held| held.operator == branch.operator && held.host_key_id == branch.host_key_id)
     });
     if opens_a_branch {
         "the per-operator branch bound holds no room for the branch the record opens"

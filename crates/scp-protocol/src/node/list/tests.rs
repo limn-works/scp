@@ -1,13 +1,17 @@
-//! Node-list record tests (`09-security-model.md` §9.6.3, §9.10.12), with
-//! known answers from spec 25 Vector 49 (`.docs/specs/25-test-vectors.md`
-//! §25.27), which reads Vectors 101, 109 and 111.
+//! Node-list record tests (`09-security-model.md` §9.6.3, §9.10.12), over
+//! a record of spec 25 Vector 49's shape (`.docs/specs/25-test-vectors.md`
+//! §25.27): two operators at threshold 2, two assignments, Vector 49's two
+//! URLs and two record signatures. Its operators, assignments and host keys
+//! are composite ones built here from seeds, so acceptance runs against
+//! their logs; `node_list_matches_vector_49` checks Vector 49's printed
+//! frame itself, which carries the §25.1 fixture's signatures.
 //!
 //! Hand-built frames are written field by field from the §9.6.3 grammar or
-//! cut from Vector 49's printed frame, never produced by the encoder under
-//! test.
+//! cut from the fixture's frame.
 
 use crate::crypto::anchored_key::FreshState;
-use scp_crypto::p256::{P256Error, P256SecretKey, sign_prehash_rfc6979};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::{CompositeError, CompositeSigningKey};
 use scp_did::Identifier;
 use std::time::SystemTime;
 
@@ -17,56 +21,82 @@ use crate::context::chain::{
     SigningAssignment,
 };
 use crate::context::genesis::{ReaderGenesis, genesis_hash_from_commitment};
-use crate::context::host_assignment::{AssignmentInForce, AssignmentKeyField, current_assignment};
+use crate::context::host_assignment::{AssignmentInForce, current_assignment};
 use crate::context::submission::HeldGenesis;
-use crate::context::test_fixtures::{
-    VECTOR_111_ADMIN_ASSIGNMENT, VECTOR_111_MEMBER_ASSIGNMENT, vector_101_genesis_hash,
-};
-use crate::test_kel::{Identity, TestResult, host_point, incept, key, point};
+use crate::crypto::forgeries::{self, sign_active};
+use crate::test_kel::{Identity, TestResult, incept, key, key_id, wrap_key_id};
 
-/// Spec 25 Vector 49's frame.
-const VECTOR_49_FRAME: &str = "06e84534c48028487af2f57f52b971aef3cb6e4c45cd2ac366679da24403105e120000000200000002142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d2391441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d23914fb428e02e1fb92841ce1c444c7673284586da5a82340dad99f01e81540bd136000000000000000100000002142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40000000000000000003ccb236e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c9026a67d189fe170b3b647b4102d77cddcafeacd1a3f56b8a24f6a3297c8966e55b7baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc088881bc913ea4221cf3b6779975b3afe732fb2634549dae0dbdca00f9fbf25289024a49ba51a266cdb9485d2d0ded52795793d20f70a99e5d2cdae3366c5cd4a0441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d2391000000000000000003c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e03fdeba79445f14f211706b10c1fd7e7124f7fd8cfbd21860a20183f2238f9d5d69ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1559eea0ab0e5d6c5d955103ee7d6b8d12dc84565e291bd2df3448625f404c784492ab90a6c57970a30ac924ee2d75918d5164ec7eecff5f7e45b8c35799e2770000000020000001d7773733a2f2f6e6f64652e6578616d706c652e636f6d2f7363702f76310000001e7773733a2f2f6e6f6465322e6578616d706c652e636f6d2f7363702f763100000002142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd4003ccb236e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c97baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc08286246442893b8c7a7da80a3ac77210f5a3c03e56521a4fbd1bf3f7c76f407883ea0f9a4f9c1fa62ba8ad54b588c0513dd4252a0e51a482948162d2e39fa9b65441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d239103c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db146a83153ac90374beb25f508cb1dfa43d5c388f7413d3b84ada32292ef98cb9215596aa89c858ae1f03925aaea373a4b0943bfeffd71c506ab5a3a99f40b052e";
-/// Spec 25 Vector 49's `node_list_digest`.
-const VECTOR_49_NODE_LIST_DIGEST: &str =
-    "0a5f2de1816c7e7bdd6f3dc0d8edb4303e7eda7f16cb114700b343a4275b4bca";
-/// Spec 25 Vector 49's `operator_set`, Vector 101's.
-const VECTOR_49_OPERATOR_SET: &str = "0000000200000002142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d2391441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d2391";
-/// Spec 25 Vector 49's `rest_digest`, Vector 101's.
-const VECTOR_49_REST_DIGEST: &str =
-    "4fb428e02e1fb92841ce1c444c7673284586da5a82340dad99f01e81540bd136";
-/// Spec 25 Vector 49's member `record_sig`.
-const VECTOR_49_RECORD_SIG_MEMBER: &str = "142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd4003ccb236e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c97baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc08286246442893b8c7a7da80a3ac77210f5a3c03e56521a4fbd1bf3f7c76f407883ea0f9a4f9c1fa62ba8ad54b588c0513dd4252a0e51a482948162d2e39fa9b65";
-/// Spec 25 Vector 49's admin `record_sig`.
-const VECTOR_49_RECORD_SIG_ADMIN: &str = "441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d239103c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db146a83153ac90374beb25f508cb1dfa43d5c388f7413d3b84ada32292ef98cb9215596aa89c858ae1f03925aaea373a4b0943bfeffd71c506ab5a3a99f40b052e";
 /// Spec 25 Vector 49's URLs, in ascending byte order.
 const VECTOR_49_URLS: [&str; 2] = [
     "wss://node.example.com/scp/v1",
     "wss://node2.example.com/scp/v1",
 ];
-/// Spec 25 Vector 109's host private scalars, which Vector 49's record
-/// signatures use.
-const HOST_SCALAR_MEMBER: &str = "b787bf39f3fe57004e8b12dcf73af1b455c35e7a76ae12cd2f700ac3fd2a7ef4";
-const HOST_SCALAR_ADMIN: &str = "0faadf2e078d21c26a9c7532546c7261b031835705bb36a3ca8db457921e8c5f";
+/// The seeds of the fixture's two operators' `#active` keys and host
+/// pairs; each operator's log is an inception at the `#active` seed minus
+/// one, then one `KeyState` that installs its host pair.
+const OPERATOR_SEEDS: [(u8, (u8, u8)); 2] = [(0x82, (0x84, 0x85)), (0x92, (0x94, 0x95))];
+/// The fixture's `rest_digest`.
+const REST_DIGEST: [u8; 32] = [0x4f; 32];
 
-/// Byte offsets of Vector 49's frame fields (§9.6.3 with `n` = 2, `m` = 2,
+/// Byte offsets of the fixture frame's fields (§9.6.3 with `n` = 2, `m` = 2,
 /// URLs of 29 and 30 bytes, and `k` = 2).
 const AT_OPERATOR_SET: usize = 33;
 const AT_REST_DIGEST: usize = 137;
 const AT_SEQUENCE: usize = 169;
 const AT_ASSIGNMENT_COUNT: usize = 177;
 const AT_ASSIGNMENTS: usize = 181;
-const AT_URL_COUNT: usize = 585;
-const AT_SIGNATURE_COUNT: usize = 656;
-const AT_RECORD_SIGS: usize = 660;
+const AT_URL_COUNT: usize = AT_ASSIGNMENTS + 2 * HOST_ASSIGNMENT_LEN;
+const AT_SIGNATURE_COUNT: usize = AT_URL_COUNT + 4 + (4 + 29) + (4 + 30);
+const AT_RECORD_SIGS: usize = AT_SIGNATURE_COUNT + 4;
+/// The offset of an assignment's signature field (§5.16.5 "Host
+/// assignment"), and of a `record_sig`'s (§5.16.5 "Record signature").
+const ASSIGNMENT_SIGNATURE_AT: usize = 32 + 8 + 32 + 32 + 32;
+const RECORD_SIG_SIGNATURE_AT: usize = 32 + 32 + 32;
 
-fn array<const N: usize>(hex_text: &str) -> TestResult<[u8; N]> {
-    Ok(hex::decode(hex_text)?
-        .try_into()
-        .map_err(|_| "hex is not the expected length")?)
+/// One fixture operator: its identity, its `#active` seed, and its host
+/// key and host wrapping key seeds.
+type Operator = (Identity, u8, (u8, u8));
+
+/// The fixture's operators, in ascending byte order of identifiers, each
+/// with its `#active` seed and host pair.
+fn operators() -> TestResult<Vec<Operator>> {
+    let mut ops = OPERATOR_SEEDS
+        .iter()
+        .map(|&(active, host)| {
+            Ok((
+                incept(active - 1, active, active + 1)?.install_hosts(&[host])?,
+                active,
+                host,
+            ))
+        })
+        .collect::<TestResult<Vec<_>>>()?;
+    ops.sort_by_key(|(log, _, _)| log.identifier);
+    Ok(ops)
+}
+
+/// The fixture's frame: [`vector_49_config`] with each operator's record
+/// signature by its host key pushed in ascending operator order, and those
+/// signatures.
+fn vector_49_signed() -> TestResult<(Vec<u8>, Vec<RecordSig>)> {
+    let config = vector_49_config()?;
+    let assignments = config.assignments.clone();
+    let mut record = NodeListRecord::new(config)?;
+    let mut sigs = Vec::new();
+    for (assignment, host) in assignments.iter().zip(vector_109_hosts()?) {
+        let sig = RecordSig::sign_for_testing(
+            &record,
+            assignment.operator,
+            &host,
+            assignment.key_state_head,
+        )?;
+        record.push_signature(sig.clone())?;
+        sigs.push(sig);
+    }
+    Ok((record.encode_frame(), sigs))
 }
 
 fn vector_49_frame() -> TestResult<Vec<u8>> {
-    Ok(hex::decode(VECTOR_49_FRAME)?)
+    Ok(vector_49_signed()?.0)
 }
 
 fn decode(frame: &[u8]) -> Result<ReceivedNodeListRecord, NodeListError> {
@@ -116,15 +146,16 @@ fn wide_frame(count: u8) -> TestResult<Vec<u8>> {
     value.extend_from_slice(&rest_digest);
     value.extend_from_slice(&1u64.to_be_bytes());
     value.extend_from_slice(&be32(u32::from(count)));
+    let unsigned = sign_active(&key(0x64)?, b"no assignment")?;
     for operator in &operators {
         value.extend_from_slice(
             &HostAssignment {
                 operator: *operator,
                 assign_seq: 0,
-                host_key: host_point(0x61),
-                host_wrap_key: host_point(0x62),
+                host_key_id: key_id(0x61)?,
+                host_wrap_key_id: wrap_key_id(0x62)?,
                 key_state_head: [0x63; 32],
-                signature: [0x64; 64],
+                signature: unsigned.clone(),
             }
             .encode(),
         );
@@ -133,23 +164,43 @@ fn wide_frame(count: u8) -> TestResult<Vec<u8>> {
     value.extend_from_slice(&be32(u32::from(count)));
     for operator in &operators {
         value.extend_from_slice(operator.as_bytes());
-        value.extend_from_slice(&point(0x61));
+        value.extend_from_slice(&key_id(0x61)?);
         value.extend_from_slice(&[0x63; 32]);
-        value.extend_from_slice(&[0x65; 64]);
+        value.extend_from_slice(unsigned.as_bytes());
     }
     Ok(join_frame(NODE_LIST_FRAME_VERSION, &genesis_hash, &value))
 }
 
-/// Vector 49's inputs as a running context hands them in.
+/// The fixture's inputs as a running context hands them in: each
+/// operator's assignment of its host pair at its head, at `assign_seq` 0,
+/// signed by its `#active` key.
 fn vector_49_config() -> TestResult<NodeListConfig> {
+    let ops = operators()?;
+    let ids: Vec<Identifier> = ops.iter().map(|(log, _, _)| log.identifier).collect();
+    let operator_set = OperatorSet::new(2, &ids, ids[0])?;
+    let genesis_hash = genesis_hash_from_commitment(&operator_set, &REST_DIGEST);
+    let assignments = ops
+        .iter()
+        .map(|(log, active, host)| {
+            let active = key(*active)?;
+            let mut assignment = HostAssignment {
+                operator: log.identifier,
+                assign_seq: 0,
+                host_key_id: key_id(host.0)?,
+                host_wrap_key_id: wrap_key_id(host.1)?,
+                key_state_head: log.head,
+                signature: sign_active(&active, b"unsigned")?,
+            };
+            assignment.signature =
+                sign_active(&active, &assignment.signed_preimage(&genesis_hash))?;
+            Ok(assignment)
+        })
+        .collect::<TestResult<Vec<_>>>()?;
     Ok(NodeListConfig {
-        operator_set: OperatorSet::decode_exact(&hex::decode(VECTOR_49_OPERATOR_SET)?)?,
-        rest_digest: array(VECTOR_49_REST_DIGEST)?,
+        operator_set,
+        rest_digest: REST_DIGEST,
         sequence: 1,
-        assignments: vec![
-            HostAssignment::decode(&hex::decode(VECTOR_111_MEMBER_ASSIGNMENT)?)?,
-            HostAssignment::decode(&hex::decode(VECTOR_111_ADMIN_ASSIGNMENT)?)?,
-        ],
+        assignments,
         urls: VECTOR_49_URLS
             .iter()
             .map(|url| NodeUrl::new(url))
@@ -157,77 +208,76 @@ fn vector_49_config() -> TestResult<NodeListConfig> {
     })
 }
 
-/// Vector 109's host keys, member first, beside Vector 111's assignments.
-fn vector_109_hosts() -> TestResult<[P256SecretKey; 2]> {
-    Ok([
-        P256SecretKey::from_scalar_bytes(&array(HOST_SCALAR_MEMBER)?)?,
-        P256SecretKey::from_scalar_bytes(&array(HOST_SCALAR_ADMIN)?)?,
-    ])
+/// The fixture's host keys, in the order of [`vector_49_config`]'s
+/// assignments.
+fn vector_109_hosts() -> TestResult<[CompositeSigningKey; 2]> {
+    let ops = operators()?;
+    Ok([key(ops[0].2.0)?, key(ops[1].2.0)?])
 }
 
-/// Spec 25 Vector 49: the printed frame decodes field by field to Vector
-/// 101's commitment, Vector 111's assignments, sequence 1, two URLs and two
-/// record signatures; its `node_list_digest` is the printed one; and it
-/// re-encodes to its input.
+/// The fixture's frame decodes field by field to its commitment, its
+/// assignments, sequence 1, two URLs and two record signatures; its
+/// `node_list_digest` is the encoder's; and it re-encodes to its input.
 ///
 /// Mutant (run, then restored): `entries_hash` left out of the
 /// `node_list_digest` preimage.
 #[test]
 fn vector_49_frame_decodes_and_re_encodes() -> TestResult {
-    let frame = vector_49_frame()?;
-    assert_eq!(frame.len(), 982);
+    let (frame, pushed) = vector_49_signed()?;
+    let config = vector_49_config()?;
+    assert_eq!(frame.len(), AT_RECORD_SIGS + 2 * RECORD_SIG_LEN);
     let record = decode(&frame)?;
-    assert_eq!(record.genesis_hash(), &vector_101_genesis_hash()?);
     assert_eq!(
-        hex::encode(record.operator_set().encode()),
-        VECTOR_49_OPERATOR_SET
+        record.genesis_hash(),
+        &genesis_hash_from_commitment(&config.operator_set, &REST_DIGEST)
     );
-    assert_eq!(hex::encode(record.rest_digest()), VECTOR_49_REST_DIGEST);
+    assert_eq!(record.operator_set().encode(), config.operator_set.encode());
+    assert_eq!(record.rest_digest(), &REST_DIGEST);
     assert_eq!(record.sequence(), 1);
-    let assignments: Vec<String> = record
+    let assignments: Vec<Vec<u8>> = record
         .assignments()
         .iter()
-        .map(|assignment| hex::encode(assignment.encode()))
+        .map(HostAssignment::encode)
         .collect();
-    assert_eq!(
-        assignments,
-        [VECTOR_111_MEMBER_ASSIGNMENT, VECTOR_111_ADMIN_ASSIGNMENT]
-    );
+    let expected: Vec<Vec<u8>> = config
+        .assignments
+        .iter()
+        .map(HostAssignment::encode)
+        .collect();
+    assert_eq!(assignments, expected);
     let urls: Vec<&str> = record.urls().iter().map(NodeUrl::as_str).collect();
     assert_eq!(urls, VECTOR_49_URLS);
-    let sigs: Vec<String> = record
+    let sigs: Vec<Vec<u8>> = record
         .record_sigs()
         .iter()
-        .map(|sig| hex::encode(sig.encode()))
+        .map(|sig| sig.encode().to_vec())
         .collect();
+    let expected: Vec<Vec<u8>> = pushed.iter().map(|sig| sig.encode().to_vec()).collect();
+    assert_eq!(sigs, expected);
     assert_eq!(
-        sigs,
-        [VECTOR_49_RECORD_SIG_MEMBER, VECTOR_49_RECORD_SIG_ADMIN]
-    );
-    assert_eq!(
-        hex::encode(record.node_list_digest()),
-        VECTOR_49_NODE_LIST_DIGEST
+        record.node_list_digest(),
+        NodeListRecord::new(config)?.node_list_digest()
     );
     assert_eq!(record.encode_frame(), frame);
     Ok(())
 }
 
-/// V1: each of Vector 49's record signatures verifies over its record under
-/// the host key it names.
+/// V1: each of the fixture's record signatures verifies over its record
+/// under the host key it names.
 ///
-/// Mutant (run, then restored): `verify_own_key` verifies over the bare
-/// `record_digest` in place of `signer_digest`.
+/// Mutant (run, then restored): the verifier verifies over the bare
+/// `record_digest` in place of `signer_digest`'s preimage.
 #[test]
 fn vector_49_record_sigs_verify_under_their_own_keys() -> TestResult {
     let record = decode(&vector_49_frame()?)?;
     assert_eq!(record.record_sigs().len(), 2);
-    for sig in record.record_sigs() {
-        sig.verify_own_key(&record)?;
+    for (sig, host) in record.record_sigs().iter().zip(vector_109_hosts()?) {
+        sig.verify_under_key(&record, &host.public_key())?;
     }
     Ok(())
 }
 
-/// V2: a Vector 49 record signature does not verify over a record with
+/// V2: a fixture record signature does not verify over a record with
 /// another `sequence`.
 #[test]
 fn vector_49_record_sig_refuses_another_sequence() -> TestResult {
@@ -235,40 +285,35 @@ fn vector_49_record_sig_refuses_another_sequence() -> TestResult {
     let mut config = vector_49_config()?;
     config.sequence = 2;
     let other = NodeListRecord::new(config)?;
+    let [member_host, _] = vector_109_hosts()?;
     assert_eq!(
-        record.record_sigs()[0].verify_own_key(&other),
-        Err(RecordSigError::Signature(P256Error::VerificationFailed))
+        record.record_sigs()[0].verify_under_key(&other, &member_host.public_key()),
+        Err(RecordSigError::Signature(CompositeError::MlDsaRejected))
     );
     Ok(())
 }
 
-/// E4: Vector 49's inputs through `new` and `push_signature`, the
-/// signatures pushed admin first, give the printed frame byte for byte.
-/// Vector 111's `key_state_head`s are fixture digests no resolved key state
-/// holds, so the signatures come from Vector 109's host keys directly;
+/// E4: the fixture's inputs through `new` and `push_signature`, the same
+/// signatures pushed in descending operator order, give the fixture frame
+/// byte for byte: the encoder sorts them. The signatures come from the host
+/// keys directly;
 /// `record_sig_request_signs_a_node_list_record_under_a_carried_assignment`
 /// covers the request path.
 #[test]
 fn vector_49_encodes_from_its_inputs() -> TestResult {
+    let (frame, sigs) = vector_49_signed()?;
     let config = vector_49_config()?;
-    let assignments = config.assignments.clone();
+    for (assignment, host) in config.assignments.iter().zip(vector_109_hosts()?) {
+        assert_eq!(
+            assignment.host_key_id,
+            *host.public_key().key_id().as_bytes()
+        );
+    }
     let mut record = NodeListRecord::new(config)?;
-    assert_eq!(record.genesis_hash(), &vector_101_genesis_hash()?);
-    assert_eq!(
-        hex::encode(record.node_list_digest()),
-        VECTOR_49_NODE_LIST_DIGEST
-    );
-    for (assignment, host) in assignments.iter().zip(vector_109_hosts()?).rev() {
-        assert_eq!(assignment.host_key, host.public_key().to_compressed());
-        let sig = RecordSig::sign_for_testing(
-            &record,
-            assignment.operator,
-            &host,
-            assignment.key_state_head,
-        )?;
+    for sig in sigs.into_iter().rev() {
         record.push_signature(sig)?;
     }
-    assert_eq!(hex::encode(record.encode_frame()), VECTOR_49_FRAME);
+    assert_eq!(record.encode_frame(), frame);
     Ok(())
 }
 
@@ -429,7 +474,8 @@ fn decode_refuses_more_assignments_than_operators() -> TestResult {
 }
 
 /// X9: an assignment of an unlisted operator, two assignments of one
-/// operator, and a host key that is no point.
+/// operator, and a signature field whose length prefix is past the
+/// signature bound.
 ///
 /// Mutant (run, then restored): the duplicate-operator check deleted.
 #[test]
@@ -445,14 +491,15 @@ fn decode_refuses_each_assignment_rule() -> TestResult {
         decode(&twice),
         Err(NodeListError::DuplicateAssignmentOperator)
     );
-    let mut not_a_point = frame;
-    not_a_point[AT_ASSIGNMENTS + 40] = 0x05;
-    assert_eq!(
-        decode(&not_a_point),
-        Err(NodeListError::Assignment(HostAssignmentError::NotAPoint(
-            AssignmentKeyField::HostKey
-        )))
-    );
+    let mut long_field = frame;
+    let at = AT_ASSIGNMENTS + ASSIGNMENT_SIGNATURE_AT;
+    long_field[at..at + 2].copy_from_slice(&[0xff, 0xff]);
+    assert!(matches!(
+        decode(&long_field),
+        Err(NodeListError::Assignment(
+            HostAssignmentError::SignatureField(_)
+        ))
+    ));
     Ok(())
 }
 
@@ -531,18 +578,20 @@ fn decode_refuses_more_signatures_than_max_operators() -> TestResult {
     Ok(())
 }
 
-/// X15: a record signature whose host key is no point, two in descending
-/// operator order, and two by one operator.
+/// X15: a record signature whose signature field's length prefix is past
+/// the signature bound, two in descending operator order, and two by one
+/// operator.
 #[test]
 fn decode_refuses_each_record_sig_rule() -> TestResult {
     let frame = vector_49_frame()?;
     let second = AT_RECORD_SIGS + RECORD_SIG_LEN;
-    let mut not_a_point = frame.clone();
-    not_a_point[AT_RECORD_SIGS + 32] = 0x05;
-    assert_eq!(
-        decode(&not_a_point),
-        Err(NodeListError::RecordSig(RecordSigError::NotAPoint))
-    );
+    let mut long_field = frame.clone();
+    let at = AT_RECORD_SIGS + RECORD_SIG_SIGNATURE_AT;
+    long_field[at..at + 2].copy_from_slice(&[0xff, 0xff]);
+    assert!(matches!(
+        decode(&long_field),
+        Err(NodeListError::RecordSig(RecordSigError::SignatureField(_)))
+    ));
     let mut descending = frame.clone();
     descending[AT_RECORD_SIGS..second].copy_from_slice(&frame[second..]);
     descending[second..].copy_from_slice(&frame[AT_RECORD_SIGS..second]);
@@ -656,7 +705,7 @@ fn new_refuses_each_config_rule() -> TestResult {
         Err(NodeListError::OperatorNotInSet)
     );
     let mut twice = vector_49_config()?;
-    twice.assignments[1] = twice.assignments[0];
+    twice.assignments[1] = twice.assignments[0].clone();
     assert_eq!(
         NodeListRecord::new(twice),
         Err(NodeListError::DuplicateAssignmentOperator)
@@ -694,7 +743,7 @@ fn new_refuses_a_frame_past_the_blob_bound() -> TestResult {
 #[test]
 fn push_signature_refuses_each_rule() -> TestResult {
     let config = vector_49_config()?;
-    let member = config.assignments[0];
+    let member = config.assignments[0].clone();
     let mut record = NodeListRecord::new(config)?;
     let [member_host, admin_host] = vector_109_hosts()?;
     let entry = ChainEntry::new(ChainEntryFields {
@@ -721,9 +770,9 @@ fn push_signature_refuses_each_rule() -> TestResult {
         &member_host,
         member.key_state_head,
     )?;
-    record.push_signature(sig)?;
+    record.push_signature(sig.clone())?;
     assert_eq!(
-        record.push_signature(sig),
+        record.push_signature(sig.clone()),
         Err(NodeListError::DuplicateSignatureOperator)
     );
     assert_eq!(record.record_sigs(), &[sig]);
@@ -745,16 +794,16 @@ fn one_operator_context(id: &Identity) -> TestResult<(OperatorSet, [u8; 32], Hos
     let operator_set = OperatorSet::new(1, &[id.identifier], id.identifier)?;
     let rest_digest = [0x76; 32];
     let genesis_hash = genesis_hash_from_commitment(&operator_set, &rest_digest);
+    let active = key(ACTIVE)?;
     let mut assignment = HostAssignment {
         operator: id.identifier,
         assign_seq: 0,
-        host_key: host_point(HOST.0),
-        host_wrap_key: host_point(HOST.1),
+        host_key_id: key_id(HOST.0)?,
+        host_wrap_key_id: wrap_key_id(HOST.1)?,
         key_state_head: id.head,
-        signature: [0; 64],
+        signature: sign_active(&active, b"unsigned")?,
     };
-    assignment.signature =
-        sign_prehash_rfc6979(&key(ACTIVE), &assignment.assignment_digest(&genesis_hash))?;
+    assignment.signature = sign_active(&active, &assignment.signed_preimage(&genesis_hash))?;
     Ok((operator_set, rest_digest, assignment))
 }
 
@@ -771,7 +820,7 @@ fn record_sig_request_signs_a_node_list_record_under_a_carried_assignment() -> T
         operator_set,
         rest_digest,
         sequence: 1,
-        assignments: vec![assignment],
+        assignments: vec![assignment.clone()],
         urls: vec![NodeUrl::new(VECTOR_49_URLS[0])?],
     })?;
     let genesis = HeldGenesis::for_testing(*record.genesis_hash());
@@ -790,13 +839,17 @@ fn record_sig_request_signs_a_node_list_record_under_a_carried_assignment() -> T
         operator_state: &state,
         now: SystemTime::now(),
     })?;
-    let signature = sign_prehash_rfc6979(&key(HOST.0), &request.digest())?;
+    let signature = forgeries::sign(
+        &key(HOST.0)?,
+        &request.signed_preimage(),
+        SignatureContext::Host,
+    )?;
     let sig = request.signed(signature)?;
     assert_eq!(sig.record_digest(), &record.node_list_digest());
     record.push_signature(sig)?;
     let received = decode(&record.encode_frame())?;
     assert_eq!(received.encode_frame(), record.encode_frame());
-    received.record_sigs()[0].verify_own_key(&received)?;
+    received.record_sigs()[0].verify_under_key(&received, &key(HOST.0)?.public_key())?;
     received.assignments()[0].accept_current(
         ReaderGenesis::Held(&genesis),
         &FreshState::check(&state, SystemTime::now())?,
@@ -814,7 +867,7 @@ fn record_sig_request_refuses_an_assignment_in_force_for_a_node_list_record() ->
         operator_set,
         rest_digest,
         sequence: 1,
-        assignments: vec![assignment],
+        assignments: vec![assignment.clone()],
         urls: Vec::new(),
     })?;
     let state = id.resolved()?;
@@ -833,5 +886,65 @@ fn record_sig_request_refuses_an_assignment_in_force_for_a_node_list_record() ->
         }),
         Err(RecordSigRequestError::RuleMismatch)
     );
+    Ok(())
+}
+
+/// Spec 25 Vector 49: Vector 101's genesis fields, sequence 1, Vector 111's
+/// two assignments and Vector 49's URLs, under both operators' record
+/// signatures over the printed `node_list_digest`, each the signature spec
+/// 25 prints, checked against its block. The frame is 19,648 bytes, its
+/// SHA-256 is the printed one, and it decodes to those fields and encodes
+/// back to itself.
+#[test]
+fn node_list_matches_vector_49() -> TestResult {
+    use crate::context::test_fixtures::{
+        spec_bytes, vector_101_genesis_record, vector_111_assignments, vector_record_sig,
+    };
+    use sha2::{Digest, Sha256};
+    let genesis = vector_101_genesis_record()?;
+    let assignments = vector_111_assignments()?;
+    let node_list_digest: [u8; 32] = spec_bytes("node_list_digest:")?
+        .try_into()
+        .map_err(|_| "a digest is 32 bytes")?;
+    let mut frame = vec![0x06];
+    frame.extend_from_slice(&genesis.genesis_hash());
+    frame.extend_from_slice(&genesis.operator_set().encode());
+    frame.extend_from_slice(&genesis.rest_digest());
+    frame.extend_from_slice(&1u64.to_be_bytes());
+    frame.extend_from_slice(&2u32.to_be_bytes());
+    for assignment in &assignments {
+        frame.extend_from_slice(&assignment.encode());
+    }
+    frame.extend_from_slice(&2u32.to_be_bytes());
+    for url in VECTOR_49_URLS {
+        frame.extend_from_slice(&u32::try_from(url.len())?.to_be_bytes());
+        frame.extend_from_slice(url.as_bytes());
+    }
+    frame.extend_from_slice(&2u32.to_be_bytes());
+    let mut sigs = Vec::new();
+    for role in ["member", "admin"] {
+        let sig = vector_record_sig(
+            &format!("vector_49.record_sig_{role}"),
+            &node_list_digest,
+            role,
+        )?;
+        frame.extend_from_slice(&sig.encode());
+        sigs.push(sig);
+    }
+    assert_eq!(frame.len(), 19_648);
+    assert_eq!(
+        Sha256::digest(&frame).to_vec(),
+        spec_bytes(
+            "frame = 0x06 ‖ node_list_record (node_list_record 19647 bytes): 19648 bytes, SHA-256"
+        )?
+    );
+    let record = ReceivedNodeListRecord::decode_frame(&frame)?;
+    assert_eq!(record.genesis_hash(), &genesis.genesis_hash());
+    assert_eq!(record.operator_set(), genesis.operator_set());
+    assert_eq!(record.sequence(), 1);
+    assert_eq!(record.assignments(), assignments.as_slice());
+    assert_eq!(record.record_sigs(), sigs.as_slice());
+    assert_eq!(record.node_list_digest(), node_list_digest);
+    assert_eq!(record.encode_frame(), frame);
     Ok(())
 }

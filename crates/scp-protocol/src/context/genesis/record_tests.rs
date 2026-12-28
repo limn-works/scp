@@ -16,7 +16,8 @@ use crate::context::params::{
     Capability, ContextMetadataKey, ContextMode, ContextParams, GenesisParams, VECTOR_111_C,
 };
 use crate::context::roles::RoleDefinition;
-use crate::context::test_fixtures::{REFERENCE_SCALAR, SECONDARY_SCALAR, fixture, scalar_key};
+use crate::context::test_fixtures::{fixture, sign_active, unchecked_signature};
+use scp_crypto::signature_field::ScpSignature;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -42,19 +43,17 @@ fn hex32(text: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
 
 /// Vector 101's `genesis_rest`, 214 bytes, as spec 25 prints it.
 const VECTOR_101_GENESIS_REST: &str = concat!(
-    "6d181b22fcc153b58fc421eb41519b85b60e5520670a5039c14057f57f5375047baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc08",
+    "43b58da5e2567bdc0fc31451a9fcee0d0ad39340c73ff5ec776c2905a340c0ae7baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc08",
     "066d656d6265729ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db10561646d696e441ce1330047569fe7460b348820a07bdd40aa",
     "dd97f543c5a99b00e9f65d2391000000000000000000000000000000000000000000000000000000000000000000000000006553f100744a79e626ffe0718ca9",
     "b4a2b2119e7afffd9f110dcb25625ac2af87860830cb",
 );
 const VECTOR_101_REST_DIGEST: &str =
-    "4fb428e02e1fb92841ce1c444c7673284586da5a82340dad99f01e81540bd136";
+    "019d6b9658a2646074cbbbcbfbe6079bb637350902fc3f97801beda7e9dfebf3";
 const VECTOR_101_GENESIS_HASH: &str =
-    "e84534c48028487af2f57f52b971aef3cb6e4c45cd2ac366679da24403105e12";
+    "b846d8f0ac7611fa67bd69717e95e5e944e9096d11f18a693001ea6f1d198ce9";
 const VECTOR_101_CONTEXT_ID: &str =
     "ctx-2dd43cdeca7275f33b63f803002cf0b690c0afc37f34c088c4ec69fdced1d9bd";
-const VECTOR_101_RECORD_SHA256: &str =
-    "0aaf5fd8097f5eaa352f4d3bf45d83f6ccdb6c5f42a1174be9524052d64e4196";
 
 /// Vector 111's `c`, which Vector 101's `params_hash` commits.
 pub(super) fn vector_111_params() -> Result<GenesisParams, Box<dyn std::error::Error>> {
@@ -78,13 +77,13 @@ struct Raw {
     predecessor: Vec<u8>,
     created_at_secs: u64,
     nonce: [u8; 32],
-    signatures: Vec<[u8; 64]>,
+    signatures: Vec<ScpSignature>,
     tail: Vec<u8>,
 }
 
 impl Raw {
-    /// Vector 101's fields, with placeholder signatures that no check in
-    /// this module reads.
+    /// Vector 101's fields, with well-formed signature fields that no check
+    /// in this module verifies.
     fn vector_101() -> Result<Self, Box<dyn std::error::Error>> {
         Ok(Self {
             set: vector_101_set()?.encode(),
@@ -99,7 +98,7 @@ impl Raw {
             predecessor: Vec::new(),
             created_at_secs: 1_700_000_000,
             nonce: fixture("genesis nonce"),
-            signatures: vec![[0x5a; 64]; 2],
+            signatures: vec![unchecked_signature()?; 2],
             tail: Vec::new(),
         })
     }
@@ -124,7 +123,7 @@ impl Raw {
         let mut out = self.set.clone();
         out.extend_from_slice(&self.rest());
         for signature in &self.signatures {
-            out.extend_from_slice(signature);
+            out.extend_from_slice(signature.as_bytes());
         }
         out.extend_from_slice(&self.tail);
         out
@@ -154,15 +153,21 @@ pub(super) fn vector_101_fields() -> Result<UnsignedGenesisFields, Box<dyn std::
     })
 }
 
-/// Vector 101's record, each operator signing `genesis_hash` in operator
-/// order with its §25.2 key: the member the secondary key, the admin the
-/// reference key.
+/// The seed of the key Vector 101's member operator signs with.
+pub(super) const VECTOR_101_MEMBER_SEED: u8 = 0x02;
+/// The seed of the key Vector 101's admin operator signs with.
+pub(super) const VECTOR_101_ADMIN_SEED: u8 = 0x01;
+
+/// Vector 101's record, each operator's composite key signing the preimage
+/// of `genesis_hash` under `SCP-ACTIVE-SIGNATURE-V1` in operator order: the
+/// member [`VECTOR_101_MEMBER_SEED`]'s key, the admin
+/// [`VECTOR_101_ADMIN_SEED`]'s.
 pub(super) fn vector_101_record() -> Result<GenesisRecord, Box<dyn std::error::Error>> {
     let unsigned = UnsignedGenesis::new(vector_101_fields()?)?;
-    let hash = unsigned.genesis_hash();
+    let preimage = unsigned.signed_preimage();
     let signatures = vec![
-        scp_crypto::p256::sign_prehash_rfc6979(&scalar_key(SECONDARY_SCALAR)?, &hash)?,
-        scp_crypto::p256::sign_prehash_rfc6979(&scalar_key(REFERENCE_SCALAR)?, &hash)?,
+        sign_active(VECTOR_101_MEMBER_SEED, &preimage)?,
+        sign_active(VECTOR_101_ADMIN_SEED, &preimage)?,
     ];
     Ok(unsigned.into_record(signatures, None)?)
 }
@@ -182,7 +187,7 @@ pub(super) fn rebuilt(record: &GenesisRecord) -> Result<GenesisRecord, GenesisRe
         created_at_secs: record.created_at_secs(),
         nonce: record.nonce(),
     })?
-    .into_record(record.signatures().to_vec(), record.consent().copied())
+    .into_record(record.signatures().to_vec(), record.consent().cloned())
 }
 
 /// `ContextParams::for_test` with `edit` applied, as `c`.
@@ -200,8 +205,10 @@ fn decode_under(raw: &mut Raw, params: GenesisParams) -> Result<GenesisRecord, G
     GenesisRecord::decode(&raw.bytes(), params)
 }
 
-/// Vector 101's `genesis_rest` (214 bytes), `rest_digest`, `genesis_hash`,
-/// `context_id`, and the 446-byte record and its SHA-256.
+/// Vector 101's `genesis_rest` (214 bytes), `rest_digest`, `genesis_hash`
+/// and `context_id`, none of which a signature enters, and the record's
+/// 9,782 bytes: the 104-byte operator set, the rest and two 4,732-byte
+/// signature fields.
 ///
 /// Mutants killed: `GENESIS_TAG` in place of `REST_TAG`, a two-byte role
 /// length, the signatures in reverse order, `context_id` without
@@ -214,10 +221,15 @@ fn vector_101_record_encodes_and_digests() -> TestResult {
     assert_eq!(record.rest_digest(), hex32(VECTOR_101_REST_DIGEST)?);
     assert_eq!(record.genesis_hash(), hex32(VECTOR_101_GENESIS_HASH)?);
     assert_eq!(context_id(&record.genesis_hash()), VECTOR_101_CONTEXT_ID);
-    assert_eq!(record.encode().len(), 446);
+    assert_eq!(record.encode().len(), 104 + 214 + 2 * 4732);
     assert_eq!(
-        hex::encode(Sha256::digest(record.encode())),
-        VECTOR_101_RECORD_SHA256
+        genesis_signed_preimage(&record.set_digest(), &record.rest_digest()),
+        [
+            GENESIS_TAG.as_slice(),
+            record.set_digest().as_bytes(),
+            &record.rest_digest()
+        ]
+        .concat()
     );
     Ok(())
 }
@@ -433,10 +445,12 @@ fn decode_refuses_has_predecessor_2() -> TestResult {
 #[test]
 fn decode_refuses_tail_with_zero_pair_digest() -> TestResult {
     let mut raw = Raw::vector_101()?;
-    raw.tail = vec![0x77; 96];
+    raw.tail = vec![0x77; CONSENT_TAIL_LEN];
     assert_eq!(
         GenesisRecord::decode(&raw.bytes(), vector_111_params()?),
-        Err(GenesisRecordError::TailWithoutPair { len: 96 })
+        Err(GenesisRecordError::TailWithoutPair {
+            len: CONSENT_TAIL_LEN
+        })
     );
     Ok(())
 }
@@ -445,7 +459,7 @@ fn decode_refuses_tail_with_zero_pair_digest() -> TestResult {
 fn decode_refuses_tail_with_two_operators() -> TestResult {
     let mut raw = Raw::vector_101()?;
     raw.pair_digest = fixture("pair digest");
-    raw.tail = vec![0x77; 96];
+    raw.tail = vec![0x77; CONSENT_TAIL_LEN];
     assert_eq!(
         GenesisRecord::decode(&raw.bytes(), vector_111_params()?),
         Err(GenesisRecordError::TailWithOperatorCount { count: 2 })
@@ -453,12 +467,13 @@ fn decode_refuses_tail_with_two_operators() -> TestResult {
     Ok(())
 }
 
-/// One byte and 97 bytes after the signatures are refused, on a record
-/// with a zero `pair_digest` and on a one-operator pair record, where 96
-/// would be accepted.
+/// One byte, 96 bytes (the P-256 tail's length) and 4,765 bytes after the
+/// signatures are refused, on a record with a zero `pair_digest` and on a
+/// one-operator pair record, where 4,764 would be accepted.
 #[test]
 fn decode_refuses_trailing_bytes() -> TestResult {
-    for len in [1, 97] {
+    assert_eq!(CONSENT_TAIL_LEN, 4764);
+    for len in [1, 96, CONSENT_TAIL_LEN + 1] {
         let mut raw = Raw::vector_101()?;
         raw.tail = vec![0x77; len];
         assert_eq!(
@@ -488,29 +503,39 @@ fn one_operator_pair() -> Result<Raw, Box<dyn std::error::Error>> {
     let mut raw = Raw::vector_101()?;
     raw.set = OperatorSet::new(1, &[admin()], admin())?.encode();
     raw.operators = vec![(fixture("admin genesis head"), b"admin".to_vec())];
-    raw.signatures = vec![[0x5a; 64]];
+    raw.signatures = vec![unchecked_signature()?];
     raw.pair_digest = fixture("pair digest");
     raw.params_hash = single_admin_params()?.params_hash();
     Ok(raw)
 }
 
-/// A one-operator pair record accepts exactly a 96-byte tail, which reads
-/// back as its consent and re-encodes to itself.
+/// A one-operator pair record accepts exactly a 4,764-byte tail,
+/// `key_state_head ‖ consent (4,732)`, which reads back as its consent and
+/// re-encodes to itself; a consent field whose `len` exceeds 4,730 is
+/// refused as a field.
 #[test]
 fn decode_accepts_a_consent_tail_on_a_one_operator_pair() -> TestResult {
     let mut raw = one_operator_pair()?;
+    let consent = unchecked_signature()?;
     let mut tail = fixture("consent head").to_vec();
-    tail.extend_from_slice(&[0x66; 64]);
-    raw.tail = tail;
+    tail.extend_from_slice(consent.as_bytes());
+    raw.tail = tail.clone();
     let bytes = raw.bytes();
     let record = GenesisRecord::decode(&bytes, single_admin_params()?)?;
     assert_eq!(
         record.consent(),
         Some(&ConsentTail {
             key_state_head: fixture("consent head"),
-            consent: [0x66; 64],
+            consent,
         })
     );
+    let mut bad = one_operator_pair()?;
+    tail[32..34].copy_from_slice(&u16::MAX.to_be_bytes());
+    bad.tail = tail;
+    assert!(matches!(
+        GenesisRecord::decode(&bad.bytes(), single_admin_params()?),
+        Err(GenesisRecordError::ConsentField(_))
+    ));
     let again = rebuilt(&record)?;
     assert_eq!(again.encode(), bytes.as_slice());
     assert_eq!(again, record);
@@ -771,18 +796,22 @@ fn governance_check_refuses_threshold_out_of_range() -> TestResult {
     Ok(())
 }
 
-/// A record with two faults, an undefined role and a 96-byte tail on a
+/// A record with two faults, an undefined role and a 4,764-byte tail on a
 /// record whose `pair_digest` is zero, gets `RoleNotDefined` from the parser
 /// and from the constructor path: both run the field checks first.
 #[test]
 fn two_faults_give_one_variant_from_both_paths() -> TestResult {
     let tail = ConsentTail {
         key_state_head: fixture("consent head"),
-        consent: [0x66; 64],
+        consent: unchecked_signature()?,
     };
     let mut raw = Raw::vector_101()?;
     raw.operators[0].1 = b"ghost".to_vec();
-    raw.tail = [tail.key_state_head.as_slice(), &tail.consent].concat();
+    raw.tail = [
+        tail.key_state_head.as_slice(),
+        tail.consent.as_bytes().as_slice(),
+    ]
+    .concat();
     let mut fields = vector_101_fields()?;
     fields.operators[0].role = "ghost".to_owned();
     let expected = GenesisRecordError::RoleNotDefined { index: 0 };
@@ -837,9 +866,13 @@ fn field_cases() -> Result<Vec<Alike>, Box<dyn std::error::Error>> {
     let base = alike_base;
     let tail = ConsentTail {
         key_state_head: fixture("consent head"),
-        consent: [0x66; 64],
+        consent: unchecked_signature()?,
     };
-    let tail_bytes = [tail.key_state_head.as_slice(), &tail.consent].concat();
+    let tail_bytes = [
+        tail.key_state_head.as_slice(),
+        tail.consent.as_bytes().as_slice(),
+    ]
+    .concat();
     let mut cases = Vec::new();
 
     let (mut raw, mut fields) = base()?;
@@ -896,8 +929,10 @@ fn field_cases() -> Result<Vec<Alike>, Box<dyn std::error::Error>> {
         name: "tail with zero pair digest",
         raw,
         fields,
-        consent: Some(tail),
-        expected: GenesisRecordError::TailWithoutPair { len: 96 },
+        consent: Some(tail.clone()),
+        expected: GenesisRecordError::TailWithoutPair {
+            len: CONSENT_TAIL_LEN,
+        },
     });
 
     let (mut raw, mut fields) = base()?;
@@ -980,7 +1015,7 @@ fn new_refuses_counts_other_than_n() -> TestResult {
     );
     let unsigned = UnsignedGenesis::new(vector_101_fields()?)?;
     assert_eq!(
-        unsigned.into_record(vec![[0x5a; 64]], None),
+        unsigned.into_record(vec![unchecked_signature()?], None),
         Err(GenesisRecordError::SignatureCount {
             expected: 2,
             got: 1

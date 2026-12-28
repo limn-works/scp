@@ -773,7 +773,7 @@ async fn handle_issue_mls_update_actor(
     // identity's wrapping key (spec 09 §9.16.1); with none loaded it fails
     // closed before anything ratchets.
     let wrapping_public_key = match deps.my_wrapping_key() {
-        Ok(key) => *key.public(),
+        Ok(key) => key.public().clone(),
         Err(e) => {
             let _ = reply.send(Err(e));
             return Outcome::ok(());
@@ -782,7 +782,7 @@ async fn handle_issue_mls_update_actor(
     let commit = match cell
         .commit_class_s_keep(deps, context_id, |mut v| {
             let s = v.rest_mut();
-            let out = s.advance_epoch(wrapping_public_key, deps.clock.as_ref())?;
+            let out = s.advance_epoch(&wrapping_public_key, deps.clock.as_ref())?;
             s.epoch_mut().mls_epoch = s.epoch_mut().mls_epoch.saturating_add(1);
             Ok(out.commit_bytes)
         })

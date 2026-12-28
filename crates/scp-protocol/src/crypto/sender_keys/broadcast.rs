@@ -41,7 +41,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::{SenderKey, SenderKeyError};
-use crate::crypto::hpke::p256::P256Point;
+use crate::crypto::hpke::mlkem1024p384;
+use scp_crypto::mlkem1024p384::{KemSharedSecret, MlKem1024P384Enc, MlKem1024P384PublicKey};
 
 /// AES-256-GCM nonce size in bytes.
 const NONCE_SIZE: usize = 12;
@@ -162,9 +163,10 @@ pub struct BroadcastKeyEpochAdvance {
 /// broadcast-key holder cannot re-encrypt chosen plaintext under the
 /// author's signature, and a subscriber still verifies before decrypting
 /// (§5.14.5). [`open_broadcast`] verifies it as an `Ed25519` signature until
-/// SCP-406 moves its call sites, and
+/// SCP-406 moves its call sites. The author's `#active` composite signature
+/// over [`broadcast_envelope_preimage`] travels in no field of this struct:
 /// [`verify_broadcast_envelope`](super::broadcast_arm::verify_broadcast_envelope)
-/// as the author's `#active` P-256 signature over [`broadcast_envelope_digest`].
+/// takes it beside the envelope's signed fields.
 ///
 /// [`encrypt_sender_layer`]: super::encrypt::encrypt_sender_layer
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,9 +187,9 @@ pub struct BroadcastEnvelope {
     pub key_epoch: u64,
     /// Optional provenance metadata for cross-context data flows (§7.7.1).
     pub provenance: Option<crate::provenance::DataProvenance>,
-    /// The author's signature over the ten §9.5.2 fields
-    /// [`build_broadcast_signing_payload`] hashes: `Ed25519` under
-    /// [`open_broadcast`], raw `r || s` P-256 under the broadcast arm.
+    /// The author's `Ed25519` signature over the ten §9.5.2 fields
+    /// [`build_broadcast_signing_payload`] hashes, verified by
+    /// [`open_broadcast`].
     #[serde(with = "crate::serde_util::serde_signature_64")]
     pub signature: [u8; 64],
     /// AES-256-GCM nonce (12 bytes), stored as a top-level field per §5.14.5.
@@ -454,7 +456,41 @@ impl<'a> SigningPayloadFields<'a> {
 pub fn build_broadcast_signing_payload(
     fields: &SigningPayloadFields<'_>,
 ) -> Result<[u8; 32], super::SenderKeyError> {
-    use crate::crypto::canonical::{CanonicalField, canonical_hash};
+    with_envelope_fields(fields, |separator, canonical| {
+        crate::crypto::canonical::canonical_hash(separator, canonical)
+    })
+}
+
+/// The whole `"SCP-BROADCAST-ENVELOPE-V1:"` preimage of
+/// [`build_broadcast_signing_payload`].
+///
+/// The author's `#active` composite key signs these bytes (§9.5), and
+/// [`verify_broadcast_envelope`](super::broadcast_arm::verify_broadcast_envelope)
+/// verifies them.
+///
+/// It has no production caller: the production envelope carries the
+/// `Ed25519` signature over the preimage's hash until SCP-406 moves its call
+/// sites.
+///
+/// # Errors
+///
+/// As [`build_broadcast_signing_payload`].
+pub fn broadcast_envelope_preimage(
+    fields: &SigningPayloadFields<'_>,
+) -> Result<crate::crypto::canonical::SignedPreimage, super::SenderKeyError> {
+    with_envelope_fields(fields, crate::crypto::canonical::SignedPreimage::canonical)
+}
+
+/// The ten §9.5.2 fields of `fields` in preimage order, handed to `build`
+/// with the separator, so the hash and the whole preimage share one table.
+fn with_envelope_fields<T>(
+    fields: &SigningPayloadFields<'_>,
+    build: impl FnOnce(
+        &str,
+        &[crate::crypto::canonical::CanonicalField<'_>],
+    ) -> Result<T, crate::crypto::canonical::CanonicalError>,
+) -> Result<T, super::SenderKeyError> {
+    use crate::crypto::canonical::CanonicalField;
     use sha2::{Digest, Sha256};
 
     let content_hash: [u8; 32] = Sha256::digest(fields.encrypted_content).into();
@@ -466,7 +502,7 @@ pub fn build_broadcast_signing_payload(
             super::SenderKeyError::VerificationFailed(format!("provenance hash failed: {e}"))
         })?;
     let provenance_field = CanonicalField::optional_fixed32(provenance_hash.as_ref());
-    canonical_hash(
+    build(
         "SCP-BROADCAST-ENVELOPE-V1:",
         &[
             CanonicalField::U16(fields.version),
@@ -482,21 +518,6 @@ pub fn build_broadcast_signing_payload(
         ],
     )
     .map_err(|e| super::SenderKeyError::VerificationFailed(format!("canonical hash failed: {e}")))
-}
-
-/// [`build_broadcast_signing_payload`] as the [`PreimageDigest`] a P-256
-/// signer signs and the broadcast arm verifies.
-///
-/// # Errors
-///
-/// As [`build_broadcast_signing_payload`].
-///
-/// [`PreimageDigest`]: crate::crypto::canonical::PreimageDigest
-pub fn broadcast_envelope_digest(
-    fields: &SigningPayloadFields<'_>,
-) -> Result<crate::crypto::canonical::PreimageDigest, super::SenderKeyError> {
-    build_broadcast_signing_payload(fields)
-        .map(crate::crypto::canonical::PreimageDigest::from_canonical_hash)
 }
 
 /// Encrypts `payload` under `key` with `nonce` into the envelope's
@@ -829,6 +850,17 @@ impl BroadcastReplayDetector {
 /// HPKE `info` domain separator for broadcast-key distribution (§5.14.2).
 const BROADCAST_KEY_HPKE_INFO_PREFIX: &[u8] = b"scp-broadcast-key-v1";
 
+/// `BE32(len(field)) || field`, refusing a field a BE32 prefix cannot name
+/// (§9.5.1).
+fn push_be32_prefixed(buf: &mut Vec<u8>, field: &[u8]) -> Result<(), SenderKeyError> {
+    let len = u32::try_from(field.len()).map_err(|_| {
+        SenderKeyError::HpkeEncryptionFailed("info field exceeds 2^32 - 1 bytes".to_owned())
+    })?;
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(field);
+    Ok(())
+}
+
 /// Builds the HPKE `info` for broadcast-key distribution (spec §5.14.2).
 ///
 /// Format: `"scp-broadcast-key-v1" || BE32(len(context_id)) || context_id || BE32(len(author_did)) || author_did || epoch_BE`.
@@ -836,69 +868,72 @@ const BROADCAST_KEY_HPKE_INFO_PREFIX: &[u8] = b"scp-broadcast-key-v1";
 /// prevent boundary-shift ambiguity, matching the sender-key (§9.16.2) and
 /// access-key (§9.17.1) `info` constructions. Distinct from those domain
 /// separators to prevent cross-protocol key confusion.
-#[must_use]
-pub fn build_broadcast_key_hpke_info(context_id: &str, author_did: &str, epoch: u64) -> Vec<u8> {
-    let ctx = context_id.as_bytes();
-    let did = author_did.as_bytes();
+///
+/// # Errors
+///
+/// [`SenderKeyError::HpkeEncryptionFailed`] for a field of 2^32 bytes or more.
+pub fn build_broadcast_key_hpke_info(
+    context_id: &str,
+    author_did: &str,
+    epoch: u64,
+) -> Result<Vec<u8>, SenderKeyError> {
     let mut info = Vec::with_capacity(
-        BROADCAST_KEY_HPKE_INFO_PREFIX.len() + 4 + ctx.len() + 4 + did.len() + 8,
+        BROADCAST_KEY_HPKE_INFO_PREFIX.len() + 4 + context_id.len() + 4 + author_did.len() + 8,
     );
     info.extend_from_slice(BROADCAST_KEY_HPKE_INFO_PREFIX);
-    #[allow(clippy::cast_possible_truncation)] // context_id/DID lengths << u32::MAX
-    let ctx_len = ctx.len() as u32;
-    info.extend_from_slice(&ctx_len.to_be_bytes());
-    info.extend_from_slice(ctx);
-    #[allow(clippy::cast_possible_truncation)]
-    let did_len = did.len() as u32;
-    info.extend_from_slice(&did_len.to_be_bytes());
-    info.extend_from_slice(did);
+    push_be32_prefixed(&mut info, context_id.as_bytes())?;
+    push_be32_prefixed(&mut info, author_did.as_bytes())?;
     info.extend_from_slice(&epoch.to_be_bytes());
-    info
+    Ok(info)
 }
 
 /// Builds the HPKE `aad` for broadcast-key distribution (spec §5.14.2).
 ///
 /// Format: `BE32(len(context_id)) || context_id || BE32(len(author_did)) || author_did || epoch_BE`
 /// — the same encoding as the `info`, without the domain-separator prefix.
-#[must_use]
-pub fn build_broadcast_key_hpke_aad(context_id: &str, author_did: &str, epoch: u64) -> Vec<u8> {
-    let ctx = context_id.as_bytes();
-    let did = author_did.as_bytes();
-    let mut aad = Vec::with_capacity(4 + ctx.len() + 4 + did.len() + 8);
-    #[allow(clippy::cast_possible_truncation)] // context_id/DID lengths << u32::MAX
-    let ctx_len = ctx.len() as u32;
-    aad.extend_from_slice(&ctx_len.to_be_bytes());
-    aad.extend_from_slice(ctx);
-    #[allow(clippy::cast_possible_truncation)]
-    let did_len = did.len() as u32;
-    aad.extend_from_slice(&did_len.to_be_bytes());
-    aad.extend_from_slice(did);
+///
+/// # Errors
+///
+/// [`SenderKeyError::HpkeEncryptionFailed`] for a field of 2^32 bytes or more.
+pub fn build_broadcast_key_hpke_aad(
+    context_id: &str,
+    author_did: &str,
+    epoch: u64,
+) -> Result<Vec<u8>, SenderKeyError> {
+    let mut aad = Vec::with_capacity(4 + context_id.len() + 4 + author_did.len() + 8);
+    push_be32_prefixed(&mut aad, context_id.as_bytes())?;
+    push_be32_prefixed(&mut aad, author_did.as_bytes())?;
     aad.extend_from_slice(&epoch.to_be_bytes());
-    aad
+    Ok(aad)
 }
 
-/// HPKE-seals a 32-byte broadcast key to a subscriber's DHKEM(P-256) wrapping
-/// pubkey (RFC 9180 Base mode, §5.14.2, 09 §9.5).
+/// The length of a sealed broadcast key: the 32-byte key and the 16-byte
+/// AES-256-GCM tag (§9.5).
+pub const SEALED_BROADCAST_KEY_CT_LEN: usize = 32 + mlkem1024p384::TAG_LEN;
+
+/// HPKE-seals a 32-byte broadcast key to a subscriber's MLKEM1024-P384
+/// wrapping public key (RFC 9180 Base mode, §5.14.2, 09 §9.5).
 ///
 /// Returns `(ct, enc)` where `ct` is the HPKE ciphertext (`ciphertext || tag`,
-/// 48 bytes) and `enc` is the 65-byte HPKE encapsulated key. The AEAD nonce is
-/// internal per RFC 9180. `context_id`/`author_did`/`epoch` are bound into both
-/// `info` and `aad` to prevent cross-context/cross-author/cross-epoch replay.
+/// 48 bytes) and `enc` is the 1,665-byte HPKE encapsulated key. The AEAD nonce
+/// is internal per RFC 9180. `context_id`/`author_did`/`epoch` are bound into
+/// both `info` and `aad` to prevent cross-context/cross-author/cross-epoch
+/// replay.
 ///
 /// # Errors
 ///
 /// Returns [`SenderKeyError::HpkeEncryptionFailed`] if HPKE sealing fails.
 pub fn seal_broadcast_key_to_subscriber(
     broadcast_key: &SenderKey,
-    subscriber_wrapping_pub: &P256Point,
+    subscriber_wrapping_pub: &MlKem1024P384PublicKey,
     context_id: &str,
     author_did: &str,
     epoch: u64,
-) -> Result<(Vec<u8>, P256Point), SenderKeyError> {
-    let info = build_broadcast_key_hpke_info(context_id, author_did, epoch);
-    let aad = build_broadcast_key_hpke_aad(context_id, author_did, epoch);
+) -> Result<(Vec<u8>, MlKem1024P384Enc), SenderKeyError> {
+    let info = build_broadcast_key_hpke_info(context_id, author_did, epoch)?;
+    let aad = build_broadcast_key_hpke_aad(context_id, author_did, epoch)?;
 
-    let (enc, ct) = crate::crypto::hpke::p256::seal(
+    let (enc, ct) = mlkem1024p384::seal(
         subscriber_wrapping_pub,
         &info,
         &aad,
@@ -909,34 +944,27 @@ pub fn seal_broadcast_key_to_subscriber(
     Ok((ct, enc))
 }
 
-/// HPKE-opens a sealed broadcast key using a software-held P-256 wrapping
-/// scalar (RFC 9180 Base mode, §5.14.2, 09 §9.5).
+/// HPKE-opens a sealed broadcast key from the KEM shared secret that
+/// `KeyCustody::decapsulate` returned for its `enc` (RFC 9180 Base mode,
+/// §5.14.2, 09 §9.5, ADR-073 decision 7).
 ///
-/// `enc` is the 65-byte HPKE encapsulated key from
-/// [`seal_broadcast_key_to_subscriber`]; it is point-validated before key
-/// agreement. Custody-held wrapping keys must use
-/// [`crate::crypto::hpke::p256::custody::open_with_external_dh`].
+/// The caller checks `sealed` against [`SEALED_BROADCAST_KEY_CT_LEN`] before
+/// it asks custody to decapsulate, so hostile input drives no KEM; this
+/// function repeats the check as defense in depth alongside
+/// `SealedBroadcastKey`'s `serde_bounded_bytes`.
 ///
 /// # Errors
 ///
-/// Returns [`SenderKeyError::HpkeDecryptionFailed`] if `enc` is not a valid
-/// P-256 point, the scalar is invalid, HPKE open fails, or the recovered
-/// plaintext is not exactly 32 bytes.
+/// Returns [`SenderKeyError::HpkeDecryptionFailed`] if `sealed` is not 48
+/// bytes, HPKE open fails (another key or `enc`, another `info`/`aad`, a
+/// tampered `ct`), or the recovered plaintext is not exactly 32 bytes.
 pub fn open_broadcast_key(
     sealed: &[u8],
-    enc: &P256Point,
-    wrapping_secret: &[u8; 32],
+    shared: &KemSharedSecret,
     context_id: &str,
     author_did: &str,
     epoch: u64,
 ) -> Result<SenderKey, SenderKeyError> {
-    // Tight, fail-fast length gate: a legitimate sealed broadcast key ciphertext
-    // is always exactly 48 bytes (32-byte sealed AES-256 key + 16-byte
-    // AES-128-GCM tag). Reject any other length BEFORE the HPKE DH so hostile
-    // input cannot drive a wasted key agreement, and so a wrong-length `ct` that
-    // slipped past the serde-level bound is caught here as well (defense in
-    // depth alongside `SealedBroadcastKey`'s `serde_bounded_bytes`).
-    const SEALED_BROADCAST_KEY_CT_LEN: usize = 48;
     if sealed.len() != SEALED_BROADCAST_KEY_CT_LEN {
         return Err(SenderKeyError::HpkeDecryptionFailed(format!(
             "sealed broadcast key ciphertext must be {SEALED_BROADCAST_KEY_CT_LEN} bytes, got {}",
@@ -944,12 +972,11 @@ pub fn open_broadcast_key(
         )));
     }
 
-    let info = build_broadcast_key_hpke_info(context_id, author_did, epoch);
-    let aad = build_broadcast_key_hpke_aad(context_id, author_did, epoch);
+    let info = build_broadcast_key_hpke_info(context_id, author_did, epoch)?;
+    let aad = build_broadcast_key_hpke_aad(context_id, author_did, epoch)?;
 
-    let plaintext =
-        crate::crypto::hpke::p256::open(wrapping_secret, enc.as_bytes(), &info, &aad, sealed)
-            .map_err(|e| SenderKeyError::HpkeDecryptionFailed(e.to_string()))?;
+    let plaintext = mlkem1024p384::custody::open_with_shared_secret(shared, &info, &aad, sealed)
+        .map_err(|e| SenderKeyError::HpkeDecryptionFailed(e.to_string()))?;
 
     let key_bytes: [u8; 32] = plaintext.as_slice().try_into().map_err(|_| {
         SenderKeyError::HpkeDecryptionFailed(format!(
@@ -1574,9 +1601,12 @@ mod tests {
         let present = build_broadcast_signing_payload(&SigningPayloadFields::of(&with)).unwrap();
         assert_ne!(absent, present);
         assert_eq!(
-            broadcast_envelope_digest(&SigningPayloadFields::of(&envelope))
-                .unwrap()
-                .as_bytes(),
+            <sha2::Sha256 as sha2::Digest>::digest(
+                broadcast_envelope_preimage(&SigningPayloadFields::of(&envelope))
+                    .unwrap()
+                    .as_bytes()
+            )
+            .as_slice(),
             &absent
         );
     }
@@ -1836,61 +1866,126 @@ mod tests {
     // Broadcast key distribution (RFC 9180 HPKE, §5.14.2)
     // -------------------------------------------------------------------
 
-    #[test]
-    fn broadcast_key_hpke_distribution_roundtrip() {
-        let key = generate_broadcast_key("did:dht:author");
-        let subscriber_secret = scp_crypto::p256::P256SecretKey::random(&mut OsRng);
-        let subscriber_pub = subscriber_secret.public_key();
+    /// A generated MLKEM1024-P384 subscriber key from a nonzero seed.
+    fn subscriber(seed: u8) -> scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey {
+        scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey::from_seed(&zeroize::Zeroizing::new(
+            [seed | 0x80; 32],
+        ))
+        .unwrap()
+    }
 
+    /// The subscriber's open as custody runs it: decapsulate `enc` (the
+    /// software custody's `KeyCustody::decapsulate` path), then open.
+    fn open_as_custody(
+        ct: &[u8],
+        enc: &MlKem1024P384Enc,
+        key: &scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey,
+        context_id: &str,
+        author_did: &str,
+        epoch: u64,
+    ) -> Result<SenderKey, SenderKeyError> {
+        let shared = scp_crypto::mlkem1024p384::decapsulate(key, enc);
+        open_broadcast_key(ct, &shared, context_id, author_did, epoch)
+    }
+
+    /// PQ-007 criterion 1, broadcast keys: a broadcast key sealed to a
+    /// generated MLKEM1024-P384 key opens through custody decapsulation; the
+    /// seal is 48 bytes and its `enc` 1,665.
+    #[test]
+    fn broadcast_key_hpke_round_trips_mlkem1024p384() {
+        let key = generate_broadcast_key("did:dht:author");
+        let recipient = subscriber(1);
         let (ct, enc) = seal_broadcast_key_to_subscriber(
             key.key(),
-            &P256Point::from(&subscriber_pub),
+            &recipient.public_key(),
             "ctx-broadcast",
             "did:dht:author",
             0,
         )
         .unwrap();
-
-        // ct is exactly 48 bytes: 32-byte key + 16-byte AEAD tag.
-        assert_eq!(ct.len(), 48);
-
-        let recovered = open_broadcast_key(
-            &ct,
-            &enc,
-            &subscriber_secret.to_scalar_bytes(),
-            "ctx-broadcast",
-            "did:dht:author",
-            0,
-        )
-        .unwrap();
+        assert_eq!(ct.len(), SEALED_BROADCAST_KEY_CT_LEN);
+        assert_eq!(SEALED_BROADCAST_KEY_CT_LEN, 48);
+        assert_eq!(enc.as_bytes().len(), 1665);
+        let recovered =
+            open_as_custody(&ct, &enc, &recipient, "ctx-broadcast", "did:dht:author", 0).unwrap();
         assert_eq!(recovered.as_bytes(), key.key().as_bytes());
     }
 
+    /// Another context, author, epoch or recipient, a tampered `ct` and
+    /// another `enc` each fail the AEAD.
     #[test]
-    fn broadcast_key_hpke_rejects_wrong_context() {
+    fn broadcast_key_hpke_open_fails_on_every_binding_change() {
         let key = generate_broadcast_key("did:dht:author");
-        let subscriber_secret = scp_crypto::p256::P256SecretKey::random(&mut OsRng);
-        let subscriber_pub = subscriber_secret.public_key();
-
+        let recipient = subscriber(1);
+        let intruder = subscriber(2);
         let (ct, enc) = seal_broadcast_key_to_subscriber(
             key.key(),
-            &P256Point::from(&subscriber_pub),
+            &recipient.public_key(),
             "ctx-A",
-            "did:dht:author",
+            "did:dht:alice",
             0,
         )
         .unwrap();
-
-        // Open under a different context_id — wrong info/aad → AEAD failure.
-        let result = open_broadcast_key(
-            &ct,
-            &enc,
-            &subscriber_secret.to_scalar_bytes(),
-            "ctx-B",
-            "did:dht:author",
+        let mut tampered = ct.clone();
+        tampered[0] ^= 0x01;
+        let (_, other_enc) = seal_broadcast_key_to_subscriber(
+            key.key(),
+            &recipient.public_key(),
+            "ctx-A",
+            "did:dht:alice",
             0,
-        );
-        assert!(result.is_err(), "wrong context should fail HPKE open");
+        )
+        .unwrap();
+        // The second seal's `enc` with the first seal's `ct`.
+        assert_ne!(other_enc, enc);
+        for (what, ct, enc, key, ctx, author, epoch) in [
+            (
+                "context",
+                &ct,
+                &enc,
+                &recipient,
+                "ctx-B",
+                "did:dht:alice",
+                0,
+            ),
+            ("author", &ct, &enc, &recipient, "ctx-A", "did:dht:bob", 0),
+            ("epoch", &ct, &enc, &recipient, "ctx-A", "did:dht:alice", 1),
+            (
+                "recipient",
+                &ct,
+                &enc,
+                &intruder,
+                "ctx-A",
+                "did:dht:alice",
+                0,
+            ),
+            (
+                "ciphertext",
+                &tampered,
+                &enc,
+                &recipient,
+                "ctx-A",
+                "did:dht:alice",
+                0,
+            ),
+            (
+                "enc",
+                &ct,
+                &other_enc,
+                &recipient,
+                "ctx-A",
+                "did:dht:alice",
+                0,
+            ),
+        ] {
+            assert!(
+                matches!(
+                    open_as_custody(ct, enc, key, ctx, author, epoch),
+                    Err(SenderKeyError::HpkeDecryptionFailed(_))
+                ),
+                "{what}"
+            );
+        }
     }
 
     #[test]
@@ -1898,7 +1993,7 @@ mod tests {
         // Domain separation: broadcast-key info prefix must differ from the
         // sender-key prefix so a sender-key ciphertext cannot open as a
         // broadcast key over the same keypair.
-        let info = build_broadcast_key_hpke_info("ctx", "did:dht:author", 1);
+        let info = build_broadcast_key_hpke_info("ctx", "did:dht:author", 1).unwrap();
         assert!(info.starts_with(b"scp-broadcast-key-v1"));
         assert!(!info.starts_with(b"scp-sender-key-v1"));
     }
@@ -1907,107 +2002,9 @@ mod tests {
     fn broadcast_key_hpke_info_length_prefixes_prevent_boundary_shift() {
         // ("ab", "c") and ("a", "bc") must produce distinct info despite the
         // same concatenated bytes — length prefixes disambiguate.
-        let a = build_broadcast_key_hpke_info("ab", "c", 0);
-        let b = build_broadcast_key_hpke_info("a", "bc", 0);
+        let a = build_broadcast_key_hpke_info("ab", "c", 0).unwrap();
+        let b = build_broadcast_key_hpke_info("a", "bc", 0).unwrap();
         assert_ne!(a, b);
-    }
-
-    #[test]
-    fn broadcast_key_hpke_rejects_tampered_ciphertext() {
-        // Flipping a single ciphertext bit must make the AEAD open fail.
-
-        let key = generate_broadcast_key("did:dht:author");
-        let subscriber_secret = scp_crypto::p256::P256SecretKey::random(&mut OsRng);
-        let subscriber_pub = subscriber_secret.public_key();
-
-        let (mut ct, enc) = seal_broadcast_key_to_subscriber(
-            key.key(),
-            &P256Point::from(&subscriber_pub),
-            "ctx-broadcast",
-            "did:dht:author",
-            0,
-        )
-        .unwrap();
-
-        ct[0] ^= 0x01;
-
-        let result = open_broadcast_key(
-            &ct,
-            &enc,
-            &subscriber_secret.to_scalar_bytes(),
-            "ctx-broadcast",
-            "did:dht:author",
-            0,
-        );
-        assert!(result.is_err(), "tampered ciphertext must fail HPKE open");
-    }
-
-    #[test]
-    fn broadcast_key_hpke_rejects_tampered_enc() {
-        // Flipping a bit of the encapsulated key changes the recovered DH
-        // shared secret, so the AEAD open must fail.
-
-        let key = generate_broadcast_key("did:dht:author");
-        let subscriber_secret = scp_crypto::p256::P256SecretKey::random(&mut OsRng);
-        let subscriber_pub = subscriber_secret.public_key();
-
-        let (ct, enc) = seal_broadcast_key_to_subscriber(
-            key.key(),
-            &P256Point::from(&subscriber_pub),
-            "ctx-broadcast",
-            "did:dht:author",
-            0,
-        )
-        .unwrap();
-
-        // A malformed enc cannot be a `P256Point`; substitute another valid point.
-        let tampered =
-            P256Point::try_from(scp_crypto::p256::testing::valid_uncompressed_point(7)).unwrap();
-        assert_ne!(tampered, enc);
-
-        let result = open_broadcast_key(
-            &ct,
-            &tampered,
-            &subscriber_secret.to_scalar_bytes(),
-            "ctx-broadcast",
-            "did:dht:author",
-            0,
-        );
-        assert!(result.is_err(), "tampered enc must fail HPKE open");
-    }
-
-    #[test]
-    fn broadcast_key_hpke_rejects_wrong_recipient() {
-        // Sealing to subscriber A's pubkey and opening with subscriber B's
-        // secret must fail: B's DH yields a different shared secret.
-
-        let key = generate_broadcast_key("did:dht:author");
-
-        let recipient_secret = scp_crypto::p256::P256SecretKey::random(&mut OsRng);
-        let recipient_pub = recipient_secret.public_key();
-        let intruder_secret = scp_crypto::p256::P256SecretKey::random(&mut OsRng);
-
-        let (ct, enc) = seal_broadcast_key_to_subscriber(
-            key.key(),
-            &P256Point::from(&recipient_pub),
-            "ctx-broadcast",
-            "did:dht:author",
-            0,
-        )
-        .unwrap();
-
-        let result = open_broadcast_key(
-            &ct,
-            &enc,
-            &intruder_secret.to_scalar_bytes(),
-            "ctx-broadcast",
-            "did:dht:author",
-            0,
-        );
-        assert!(
-            result.is_err(),
-            "opening with the wrong recipient secret must fail HPKE open"
-        );
     }
 
     #[test]
@@ -2023,32 +2020,14 @@ mod tests {
             build_hpke_info as build_sender_key_hpke_info,
         };
 
-        let subscriber_secret = scp_crypto::p256::P256SecretKey::random(&mut OsRng);
-        let subscriber_pub = subscriber_secret.public_key();
-
+        let recipient = subscriber(3);
         let payload = [0x42u8; 32];
-
-        // Seal under the SENDER-KEY domain (different info prefix + aad).
-        let sender_info = build_sender_key_hpke_info("ctx-broadcast", "did:dht:author", 0);
-        let sender_aad = build_sender_key_hpke_aad("ctx-broadcast", "did:dht:author", 0);
-        let (enc, ct) = crate::crypto::hpke::p256::seal(
-            &P256Point::from(&subscriber_pub),
-            &sender_info,
-            &sender_aad,
-            &payload,
-        )
-        .unwrap();
-
-        // Attempt to open it as a BROADCAST key (broadcast info/aad) on the
-        // same keypair + enc + ct. The AEAD must reject the wrong info/aad.
-        let result = open_broadcast_key(
-            &ct,
-            &enc,
-            &subscriber_secret.to_scalar_bytes(),
-            "ctx-broadcast",
-            "did:dht:author",
-            0,
-        );
+        let sender_info = build_sender_key_hpke_info("ctx-broadcast", "did:dht:author", 0).unwrap();
+        let sender_aad = build_sender_key_hpke_aad("ctx-broadcast", "did:dht:author", 0).unwrap();
+        let (enc, ct) =
+            mlkem1024p384::seal(&recipient.public_key(), &sender_info, &sender_aad, &payload)
+                .unwrap();
+        let result = open_as_custody(&ct, &enc, &recipient, "ctx-broadcast", "did:dht:author", 0);
         assert!(
             result.is_err(),
             "a sender-key-domain ciphertext must not open as a broadcast key"
@@ -2057,26 +2036,15 @@ mod tests {
 
     #[test]
     fn broadcast_key_hpke_rejects_wrong_length_sealed() {
-        // The fail-fast 48-byte length gate must fire BEFORE the HPKE DH for any
-        // `sealed` that is not exactly 48 bytes. Both a too-short (47) and a
-        // too-long (49) buffer must be rejected with the length-gate message,
-        // not the slower AEAD-failure path. A valid 65-byte `enc` point and a
-        // dummy wrapping secret are supplied to prove the gate is reached purely
-        // on length, independent of any key agreement.
-        let enc =
-            P256Point::try_from(scp_crypto::p256::testing::valid_uncompressed_point(0)).unwrap();
-        let wrapping_secret = [7u8; 32];
-
+        // The 48-byte length gate fires for any `sealed` that is not exactly
+        // 48 bytes, before the AEAD runs: a 47- and a 49-byte buffer are
+        // refused with the length-gate message.
+        let shared = scp_crypto::mlkem1024p384::KemSharedSecret::from_bytes(
+            zeroize::Zeroizing::new([7u8; 32]),
+        );
         for bad_len in [47usize, 49usize] {
             let sealed = vec![0u8; bad_len];
-            let result = open_broadcast_key(
-                &sealed,
-                &enc,
-                &wrapping_secret,
-                "ctx-broadcast",
-                "did:dht:author",
-                0,
-            );
+            let result = open_broadcast_key(&sealed, &shared, "ctx-broadcast", "did:dht:author", 0);
             let err = result.expect_err("non-48-byte sealed key must be rejected");
             let msg = err.to_string();
             assert!(
@@ -2088,66 +2056,6 @@ mod tests {
                 "length-gate message should report the actual length {bad_len}, got: {msg}"
             );
         }
-    }
-
-    #[test]
-    fn broadcast_key_hpke_rejects_wrong_epoch() {
-        // The epoch is bound into the HPKE info/aad. Sealing at epoch N and
-        // opening at epoch N+1 (same context/author/keys) must fail the AEAD.
-
-        let key = generate_broadcast_key("did:dht:author");
-        let subscriber_secret = scp_crypto::p256::P256SecretKey::random(&mut OsRng);
-        let subscriber_pub = subscriber_secret.public_key();
-
-        let (ct, enc) = seal_broadcast_key_to_subscriber(
-            key.key(),
-            &P256Point::from(&subscriber_pub),
-            "ctx-broadcast",
-            "did:dht:author",
-            0,
-        )
-        .unwrap();
-
-        // Open under a different epoch — wrong info/aad → AEAD failure.
-        let result = open_broadcast_key(
-            &ct,
-            &enc,
-            &subscriber_secret.to_scalar_bytes(),
-            "ctx-broadcast",
-            "did:dht:author",
-            1,
-        );
-        assert!(result.is_err(), "wrong epoch should fail HPKE open");
-    }
-
-    #[test]
-    fn broadcast_key_hpke_rejects_wrong_author() {
-        // The author DID is bound into the HPKE info/aad. Sealing for one author
-        // and opening as another (same context/epoch/keys) must fail the AEAD.
-
-        let key = generate_broadcast_key("did:dht:author");
-        let subscriber_secret = scp_crypto::p256::P256SecretKey::random(&mut OsRng);
-        let subscriber_pub = subscriber_secret.public_key();
-
-        let (ct, enc) = seal_broadcast_key_to_subscriber(
-            key.key(),
-            &P256Point::from(&subscriber_pub),
-            "ctx-broadcast",
-            "did:dht:alice",
-            0,
-        )
-        .unwrap();
-
-        // Open under a different author_did — wrong info/aad → AEAD failure.
-        let result = open_broadcast_key(
-            &ct,
-            &enc,
-            &subscriber_secret.to_scalar_bytes(),
-            "ctx-broadcast",
-            "did:dht:bob",
-            0,
-        );
-        assert!(result.is_err(), "wrong author should fail HPKE open");
     }
 
     /// Spec §25 Vector 35: `DataProvenance` -> `provenance_hash` KAT.

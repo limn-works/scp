@@ -1,34 +1,31 @@
-//! P-256 primitives for SCP (spec §9.5, §9.5.1, §9.10.4).
+//! P-256 primitives for the uses outside standards fix (spec §9.5, §9.10.4.A).
 //!
-//! This module is the single home of SCP's ECDSA P-256 / SHA-256 and P-256 ECDH
-//! arithmetic. It is pure: no custody, no I/O, no async. Every function either
-//! returns its result or a typed [`P256Error`]; nothing falls back.
+//! SCP's own signatures are the composite of ML-DSA-87 and ECDSA on P-384
+//! (§9.5, [`crate::composite`]); no SCP identity signs with P-256. This module
+//! keeps the P-256 arithmetic that the remaining uses need, and nothing else:
 //!
-//! Signature rules (§9.5):
-//! - An SCP signature is the 64-byte raw form `r ‖ s`, each a 32-byte
-//!   big-endian integer, never DER.
-//! - A signer emits the low-`s` form, and a software signer derives its nonce
-//!   under RFC 6979 with SHA-256. SCP signs a 32-byte canonical hash (§9.5.1), so
-//!   the ECDSA message digest **is** that hash and RFC 6979 runs with
-//!   `h1 = digest` (§25.1). [`sign_prehash_rfc6979`] does exactly that.
-//! - A verifier of a §9.5.1 signature rejects high `s`
-//!   ([`verify_prehash_strict`]). MLS-layer signatures and ES256 signatures on a
-//!   UCAN an outside party issued are exempt ([`verify_prehash_lenient`]).
+//! - ES256 (RFC 7518 §3.4) push provider tokens: the Web Push VAPID token
+//!   (RFC 8292) and the APNs provider JWT, which Apple requires to be ES256.
+//!   [`jose`] signs and verifies them; it is the only ECDSA code here.
+//! - Web Push message encryption (RFC 8291): the P-256 ECDH of
+//!   [`crate::webpush`], through [`ecdh_p256`].
+//! - The pseudonym derivation's fixed seed-to-point step (§9.10.4.A):
+//!   [`P256SecretKey::from_seed`] under [`SeedLabel::Pseudonym`].
+//! - Validation of a P-256 point another standard hands SCP, such as an App
+//!   Attest leaf key (§9.3.1).
+//!
+//! It is pure: no custody, no I/O, no async. Every function either returns its
+//! result or a typed [`P256Error`]; nothing falls back.
 //!
 //! Point validation (§9.5): [`P256PublicKey::from_sec1`] accepts only a 33-byte
 //! point led by `0x02`/`0x03` or a 65-byte point led by `0x04`, checks the curve
-//! equation, and rejects the point at infinity. It is the only constructor of
-//! [`P256PublicKey`], so every point reaching [`verify_prehash_strict`],
-//! [`verify_prehash_lenient`], or [`ecdh_p256`] has passed it.
+//! equation, and rejects the point at infinity. It is the only parser of
+//! [`P256PublicKey`], so every point reaching [`jose`] or [`ecdh_p256`] has
+//! passed it.
 //!
 //! Seed to scalar (§9.10.4, §25.2): [`P256SecretKey::from_seed`] runs the FIPS 186-5
 //! Appendix A.2.1 extra-random-bits method: HKDF-Expand-SHA256 the 32-byte seed
 //! to 48 bytes under a label, reduce modulo `n − 1`, add one.
-//!
-//! Participation signer (§7.3.2.1, §25.32 Vector 66):
-//! [`P256SecretKey::from_participation_seed`] runs HKDF-Extract under a fixed
-//! salt first, expands 48 bytes under an info string that carries the
-//! `context_id`, and applies the same A.2.1 reduction.
 
 use ::p256::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
 use ::p256::ecdsa::{Signature, SigningKey, VerifyingKey};
@@ -38,15 +35,15 @@ use ::p256::elliptic_curve::sec1::ToSec1Point;
 use ::p256::{NonZeroScalar, PublicKey};
 use zeroize::{Zeroize, Zeroizing};
 
-/// Length of a SEC1 compressed P-256 point (the signature-verification key
-/// form, §9.5).
+/// Length of a SEC1 compressed P-256 point (the pseudonym point form,
+/// §9.10.4).
 pub const COMPRESSED_POINT_LEN: usize = 33;
 
-/// Length of a SEC1 uncompressed P-256 point (the HPKE and MLS key form,
-/// RFC 9180 §7.1, RFC 9420 §5.1.2).
+/// Length of a SEC1 uncompressed P-256 point (the Web Push `p256dh` form,
+/// RFC 8291 §3.1, and the HPKE key form, RFC 9180 §7.1).
 pub const UNCOMPRESSED_POINT_LEN: usize = 65;
 
-/// Length of a raw `r ‖ s` P-256 signature (§9.5).
+/// Length of a raw `r ‖ s` ES256 signature (RFC 7518 §3.4).
 pub const SIGNATURE_LEN: usize = 64;
 
 /// The P-256 group order minus one, `n − 1`, as a 384-bit integer: the modulus
@@ -59,16 +56,6 @@ const N_MINUS_ONE: NonZero<U384> = NonZero::<U384>::from_be_hex(
      FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632550",
 );
 
-/// The 27 ASCII bytes whose SHA-256 is the HKDF-Extract salt of the
-/// participation signer derivation (§7.3.2.1, registered in §9.18.3 of the
-/// security-model spec).
-pub const PARTICIPATION_SIGNER_SALT_LABEL: &[u8] = b"SCP-PARTICIPATION-SIGNER-V1";
-
-/// The HKDF-Expand `info` prefix of the participation signer derivation
-/// (§7.3.2.1): the full `info` is this prefix followed by the `context_id`'s
-/// UTF-8 bytes, with no length prefix.
-pub const PARTICIPATION_SIGNER_INFO_PREFIX: &[u8] = b"scp-participation-signer:";
-
 /// Errors from the P-256 primitives. Each variant names one rejected input or
 /// one failed check, so a caller can map it without parsing text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -77,8 +64,8 @@ pub enum P256Error {
     /// A SEC1 point encoding was neither 33 nor 65 bytes long.
     #[error("P-256 point encoding must be 33 or 65 bytes, got {0}")]
     InvalidPointLength(usize),
-    /// An uncompressed SEC1 point encoding (the HPKE and MLS wire key form)
-    /// was not exactly 65 bytes long.
+    /// An uncompressed SEC1 point encoding (the Web Push and HPKE wire key
+    /// form) was not exactly 65 bytes long.
     #[error("P-256 uncompressed point must be 65 bytes, got {0} bytes")]
     InvalidUncompressedLength(usize),
     /// A SEC1 point encoding carried a leading byte its length does not allow
@@ -103,15 +90,13 @@ pub enum P256Error {
     /// A signature's `r` or `s` was zero or not below the group order.
     #[error("P-256 signature r or s is zero or not below the group order")]
     SignatureScalarOutOfRange,
-    /// A signature's `s` exceeds `n/2`; §9.5 requires the low form.
-    #[error("P-256 signature s exceeds n/2 (high-s form is rejected under §9.5)")]
+    /// A signature's `s` exceeds `n/2`, which [`jose::es256_verify_strict`]
+    /// rejects.
+    #[error("P-256 signature s exceeds n/2 (the strict ES256 verifier rejects high s)")]
     HighS,
-    /// The signature does not verify under the key and digest.
+    /// The signature does not verify under the key and message.
     #[error("P-256 signature does not verify")]
     VerificationFailed,
-    /// A DER `ECDSA-Sig-Value` was not strict DER.
-    #[error("ECDSA DER signature is malformed: {0}")]
-    MalformedDer(&'static str),
     /// ECDSA signing failed (RFC 6979 produced a nonce yielding `r = 0` or
     /// `s = 0`, probability about 2^-256).
     #[error("P-256 signing failed")]
@@ -187,12 +172,12 @@ impl P256PublicKey {
     }
 
     /// Parses and validates a 65-byte uncompressed SEC1 point, the wire form of
-    /// every HPKE `enc` and DHKEM(P-256) public key (RFC 9180 §7.1.1) and of
-    /// every MLS leaf key (RFC 9420 §5.1.2): `0x04 ‖ x ‖ y`, on the curve, not
-    /// the point at infinity (§9.5 point validation).
+    /// a Web Push `p256dh` key (RFC 8291 §3.1) and of every DHKEM(P-256) key
+    /// (RFC 9180 §7.1.1): `0x04 ‖ x ‖ y`, on the curve, not the point at
+    /// infinity (§9.5 point validation).
     ///
-    /// This is SCP's one parser of a peer-supplied uncompressed point; every
-    /// wire-key check calls it and maps the error into its own type.
+    /// This is SCP's one parser of a peer-supplied uncompressed P-256 point;
+    /// every wire-key check calls it and maps the error into its own type.
     ///
     /// # Errors
     ///
@@ -209,8 +194,7 @@ impl P256PublicKey {
         Self::from_sec1(bytes)
     }
 
-    /// The 33-byte SEC1 compressed form: the §9.5 signature-verification key
-    /// encoding.
+    /// The 33-byte SEC1 compressed form: the §9.10.4 pseudonym point encoding.
     #[must_use]
     pub fn to_compressed(&self) -> [u8; COMPRESSED_POINT_LEN] {
         let encoded = self.0.to_sec1_point(true);
@@ -219,8 +203,8 @@ impl P256PublicKey {
         out
     }
 
-    /// The 65-byte SEC1 uncompressed form: the HPKE (RFC 9180 §7.1) and MLS
-    /// (RFC 9420 §5.1.2) key encoding.
+    /// The 65-byte SEC1 uncompressed form: the Web Push (RFC 8291 §3.1) and
+    /// HPKE (RFC 9180 §7.1) key encoding.
     #[must_use]
     pub fn to_uncompressed(&self) -> [u8; UNCOMPRESSED_POINT_LEN] {
         let encoded = self.0.to_sec1_point(false);
@@ -234,8 +218,8 @@ impl P256PublicKey {
     }
 }
 
-/// A P-256 private key. It signs (ECDSA) and agrees (ECDH); §25.2 uses one key
-/// in both roles, as does DHKEM(P-256).
+/// A P-256 private key. It signs ES256 tokens ([`jose`]) and agrees keys
+/// ([`ecdh_p256`]); §25.2 uses one key in both roles.
 ///
 /// The inner scalar is zeroized on drop by `p256`. `Debug` never prints it.
 #[derive(Clone)]
@@ -261,12 +245,6 @@ impl P256SecretKey {
             .map_err(|_| P256Error::InvalidScalar)
     }
 
-    /// Builds a key from a scalar already known to lie in `[1, n − 1]`.
-    #[must_use]
-    pub(crate) fn from_nonzero_scalar(scalar: NonZeroScalar) -> Self {
-        Self(SigningKey::from(scalar))
-    }
-
     /// Draws a fresh key from `rng`, uniform over `[1, n − 1]`.
     ///
     /// Infallible: it draws 32 bytes at a time and keeps the first draw that
@@ -288,32 +266,7 @@ impl P256SecretKey {
     /// seed-to-scalar reduction under `label` (§9.10.4, §25.2).
     #[must_use]
     pub fn from_seed(label: SeedLabel, seed: &[u8; 32]) -> Self {
-        Self::from_nonzero_scalar(seed_to_scalar(label, seed))
-    }
-
-    /// Derives a context's participation signing key from its
-    /// `participation_signing_seed` (§7.3.2.1, §25.32 Vector 66):
-    ///
-    /// ```text
-    /// salt = SHA-256("SCP-PARTICIPATION-SIGNER-V1")
-    /// info = "scp-participation-signer:" || context_id   // UTF-8, no length prefix
-    /// prk  = HKDF-Extract(salt, seed)
-    /// okm  = HKDF-Expand(prk, info, 48)
-    /// d    = (int(okm) mod (n − 1)) + 1                   // FIPS 186-5 A.2.1
-    /// ```
-    ///
-    /// The reduction is the one [`from_seed`](Self::from_seed) uses.
-    ///
-    /// Wiped: the key's scalar on drop, the 48-byte `okm` (`Zeroizing`), the
-    /// `U384` and `U256` reduction intermediates, and the PRK, the HMAC states
-    /// and the Expand blocks ([`crate::kdf`]). Not wiped: the stack copies
-    /// [`crate::kdf`] names, and those of the `NonZeroScalar` moved by value
-    /// into the signing key.
-    #[must_use]
-    pub fn from_participation_seed(seed: &[u8; 32], context_id: &str) -> Self {
-        Self::from_nonzero_scalar(wide48_to_scalar(&participation_signer_okm(
-            seed, context_id,
-        )))
+        Self(SigningKey::from(seed_to_scalar(label, seed)))
     }
 
     /// The public key `d·G`.
@@ -350,44 +303,13 @@ impl P256SecretKey {
 /// ([`crate::kdf`]). Not wiped: the stack copies [`crate::kdf`] names, and
 /// those of the returned `NonZeroScalar` left on the stack when it moves by
 /// value.
-#[must_use]
-pub(crate) fn seed_to_scalar(label: SeedLabel, seed: &[u8; 32]) -> NonZeroScalar {
+fn seed_to_scalar(label: SeedLabel, seed: &[u8; 32]) -> NonZeroScalar {
     // A 32-byte PRK is `HashLen`, and 48 ≤ 255 · HashLen, so the call cannot
     // fail.
     let mut okm = Zeroizing::new([0u8; 48]);
     let Ok(()) = crate::kdf::hkdf_sha256_expand(seed, &[label.as_bytes()], okm.as_mut()) else {
         unreachable!("a 32-byte PRK is HashLen, and 48 bytes is within 255 * HashLen")
     };
-    wide48_to_scalar(&okm)
-}
-
-/// The 48-byte `okm` of the participation signer derivation (§7.3.2.1):
-/// HKDF-Extract under `SHA-256(PARTICIPATION_SIGNER_SALT_LABEL)`, then
-/// HKDF-Expand under `PARTICIPATION_SIGNER_INFO_PREFIX || context_id`.
-fn participation_signer_okm(seed: &[u8; 32], context_id: &str) -> Zeroizing<[u8; 48]> {
-    use sha2::Digest as _;
-
-    let salt = sha2::Sha256::digest(PARTICIPATION_SIGNER_SALT_LABEL);
-    let Ok(prk) = crate::kdf::hkdf_sha256_extract(salt.as_slice(), seed) else {
-        unreachable!("HMAC-SHA256 accepts keys of any length")
-    };
-    let mut okm = Zeroizing::new([0u8; 48]);
-    // 48 ≤ 255 · HashLen, so the expansion cannot fail.
-    let Ok(()) = crate::kdf::hkdf_sha256_expand(
-        prk.as_slice(),
-        &[PARTICIPATION_SIGNER_INFO_PREFIX, context_id.as_bytes()],
-        okm.as_mut(),
-    ) else {
-        unreachable!("48 bytes is within 255 * HashLen")
-    };
-    okm
-}
-
-/// The FIPS 186-5 A.2.1 reduction both seed-to-scalar derivations share:
-/// `d = (int(okm) mod (n − 1)) + 1`. It wipes its `U384` and `U256`
-/// intermediates; the `NonZeroScalar` it returns by value leaves stack copies
-/// that nothing wipes.
-fn wide48_to_scalar(okm: &Zeroizing<[u8; 48]>) -> NonZeroScalar {
     let mut wide = U384::from_be_slice(okm.as_ref());
     let mut reduced = wide.rem(&N_MINUS_ONE);
     wide.zeroize();
@@ -406,147 +328,9 @@ fn wide48_to_scalar(okm: &Zeroizing<[u8; 48]>) -> NonZeroScalar {
     scalar
 }
 
-/// Signs a 32-byte digest with RFC 6979 deterministic nonces (`h1 = digest`,
-/// §25.1) and returns the low-`s` raw signature (§9.5).
-///
-/// # Errors
-///
-/// [`P256Error::SigningFailed`] if the nonce yields `r = 0` or `s = 0`.
-pub fn sign_prehash_rfc6979(
-    key: &P256SecretKey,
-    digest: &[u8; 32],
-) -> Result<[u8; SIGNATURE_LEN], P256Error> {
-    let signature: Signature = key
-        .0
-        .sign_prehash(digest)
-        .map_err(|_| P256Error::SigningFailed)?;
-    Ok(signature_to_raw(&signature.normalize_s()))
-}
-
-/// Signs a 32-byte digest with RFC 6979 deterministic nonces, as
-/// [`sign_prehash_rfc6979`] does, and returns the raw signature before
-/// low-`s` normalisation, so its `s` may be high.
-///
-/// Test support only: a test that must prove a low-`s` normalisation ran
-/// pins an input whose raw `s` is high. Every §9.5.1 signer uses
-/// [`sign_prehash_rfc6979`].
-///
-/// # Errors
-///
-/// [`P256Error::SigningFailed`] if the nonce yields `r = 0` or `s = 0`.
-#[cfg(any(test, feature = "testing"))]
-pub fn sign_prehash_rfc6979_unnormalized(
-    key: &P256SecretKey,
-    digest: &[u8; 32],
-) -> Result<[u8; SIGNATURE_LEN], P256Error> {
-    let signature: Signature = key
-        .0
-        .sign_prehash(digest)
-        .map_err(|_| P256Error::SigningFailed)?;
-    Ok(signature_to_raw(&signature))
-}
-
-/// Verifies a §9.5.1 signature: exactly 64 bytes, `r` and `s` in `[1, n − 1]`,
-/// `s ≤ n/2`, and a valid ECDSA equation over `digest` with no second hash.
-///
-/// # Errors
-///
-/// [`P256Error::InvalidSignatureLength`], [`P256Error::SignatureScalarOutOfRange`],
-/// [`P256Error::HighS`], or [`P256Error::VerificationFailed`].
-pub fn verify_prehash_strict(
-    key: &P256PublicKey,
-    digest: &[u8; 32],
-    signature: &[u8],
-) -> Result<(), P256Error> {
-    let signature = parse_raw_signature(signature)?;
-    if bool::from(signature.s().is_high()) {
-        return Err(P256Error::HighS);
-    }
-    key.verifying_key()
-        .verify_prehash(digest, &signature)
-        .map_err(|_| P256Error::VerificationFailed)
-}
-
-/// Verifies a raw signature that may carry a high `s`.
-///
-/// Only for the §9.5 carve-out on JOSE ES256 signatures an outside party
-/// issued (RFC 7518 imposes no low-`s` rule), reached through
-/// [`jose::es256_verify_lenient`]. MLS-layer signatures are verified inside
-/// openmls, not here. Every signature built under §9.5.1 goes through
-/// [`verify_prehash_strict`] instead.
-///
-/// # Errors
-///
-/// [`P256Error::InvalidSignatureLength`], [`P256Error::SignatureScalarOutOfRange`],
-/// or [`P256Error::VerificationFailed`].
-pub fn verify_prehash_lenient(
-    key: &P256PublicKey,
-    digest: &[u8; 32],
-    signature: &[u8],
-) -> Result<(), P256Error> {
-    let signature = parse_raw_signature(signature)?;
-    key.verifying_key()
-        .verify_prehash(digest, &signature)
-        .map_err(|_| P256Error::VerificationFailed)
-}
-
-/// Replaces `s` with `n − s` when `s > n/2`; a low-`s` signature is returned
-/// unchanged.
-///
-/// # Errors
-///
-/// [`P256Error::SignatureScalarOutOfRange`] when `r` or `s` is zero or not
-/// below `n`.
-pub fn normalize_low_s(signature: &[u8; SIGNATURE_LEN]) -> Result<[u8; SIGNATURE_LEN], P256Error> {
-    let parsed = parse_raw_signature(signature)?;
-    Ok(signature_to_raw(&parsed.normalize_s()))
-}
-
-/// Converts a strict-DER `ECDSA-Sig-Value` (RFC 3279 §2.2.3) into the raw
-/// 64-byte form, left-padding `r` and `s` to 32 bytes.
-///
-/// Strict means: a SEQUENCE with a short-form length that covers the input
-/// exactly, holding exactly two INTEGERs, each minimally encoded, non-negative,
-/// and at most 32 bytes of magnitude. BER forms (long-form lengths, redundant
-/// leading zeros, indefinite lengths, trailing bytes) are rejected. The high-`s`
-/// form is preserved, not normalized; call [`normalize_low_s`] for that.
-///
-/// # Errors
-///
-/// [`P256Error::MalformedDer`] for an encoding that is not strict DER, and
-/// [`P256Error::SignatureScalarOutOfRange`] when `r` or `s` is zero or not
-/// below `n`.
-pub fn der_to_raw(der: &[u8]) -> Result<[u8; SIGNATURE_LEN], P256Error> {
-    let [tag, len, body @ ..] = der else {
-        return Err(P256Error::MalformedDer("truncated SEQUENCE header"));
-    };
-    if *tag != 0x30 {
-        return Err(P256Error::MalformedDer("expected SEQUENCE tag"));
-    }
-    // A P-256 ECDSA-Sig-Value is at most 2 + 2·(2 + 33) = 72 bytes, so every
-    // DER length here fits the short form; a long form is non-minimal.
-    if *len & 0x80 != 0 {
-        return Err(P256Error::MalformedDer("SEQUENCE length is not short form"));
-    }
-    if usize::from(*len) != body.len() {
-        return Err(P256Error::MalformedDer(
-            "SEQUENCE length does not match the input",
-        ));
-    }
-    let (r, rest) = parse_der_integer(body)?;
-    let (s, rest) = parse_der_integer(rest)?;
-    if !rest.is_empty() {
-        return Err(P256Error::MalformedDer("trailing bytes inside SEQUENCE"));
-    }
-    let mut raw = [0u8; SIGNATURE_LEN];
-    raw[32 - r.len()..32].copy_from_slice(r);
-    raw[SIGNATURE_LEN - s.len()..].copy_from_slice(s);
-    parse_raw_signature(&raw)?;
-    Ok(raw)
-}
-
-/// P-256 ECDH: returns the 32-byte x-coordinate of `d·Q` (SEC1 §3.3.1, the
-/// DHKEM(P-256) `DH` output of RFC 9180 §7.1.1).
+/// P-256 ECDH: returns the 32-byte x-coordinate of `d·Q` (SEC1 §3.3.1), the
+/// shared secret of RFC 8291 §3.1 and the DHKEM(P-256) `DH` output of
+/// RFC 9180 §7.1.1.
 ///
 /// `peer` has already passed §9.5 point validation by construction, which is
 /// what closes the invalid-curve attack §9.5 names.
@@ -558,47 +342,18 @@ pub fn ecdh_p256(key: &P256SecretKey, peer: &P256PublicKey) -> Zeroizing<[u8; 32
     out
 }
 
-/// Checks that `public` is the SEC1 uncompressed encoding of `scalar·G`.
+/// JOSE ES256 (RFC 7518 §3.4): ECDSA P-256 over SHA-256 of the JWS signing
+/// input, with the signature as the fixed 64-byte `r ‖ s`.
 ///
-/// Every site that restores or stores a P-256 key pair from separate scalar
-/// and public-key bytes calls this, so a pair whose halves disagree (a
-/// tampered snapshot, a mixed-up store) fails closed rather than advertising a
-/// public key whose HPKE seals the holder cannot open. The comparison is
-/// constant time over the 65 bytes.
-///
-/// # Errors
-///
-/// - [`P256Error::InvalidScalar`] when `scalar` is zero or not below `n`.
-/// - [`P256Error::VerificationFailed`] when `public` is not `scalar·G`.
-pub fn check_keypair(
-    scalar: &[u8; 32],
-    public: &[u8; UNCOMPRESSED_POINT_LEN],
-) -> Result<(), P256Error> {
-    use ::p256::elliptic_curve::subtle::ConstantTimeEq;
-
-    let derived = P256SecretKey::from_scalar_bytes(scalar)?
-        .public_key()
-        .to_uncompressed();
-    if bool::from(derived.ct_eq(public)) {
-        Ok(())
-    } else {
-        Err(P256Error::VerificationFailed)
-    }
-}
-
-/// JOSE ES256 codec (RFC 7518 §3.4): ECDSA P-256 over SHA-256 of the JWS
-/// signing input, with the signature as the fixed 64-byte `r ‖ s`.
-///
-/// This is only the signature codec and the `alg` value. The relay's APNs
-/// sender signs its provider JWT with it (PUSH-010). It is not wired into UCAN
-/// yet: UCAN issuers resolve through did:dht, which carries only Ed25519 until
-/// the identity key moves to P-256 (SCP-315).
+/// The push provider tokens use it: the relay's APNs sender signs its provider
+/// JWT (Apple requires ES256), and its Web Push sender signs the VAPID token
+/// (RFC 8292 §2). No SCP identity signs or verifies with it (§9.5).
 pub mod jose {
     use sha2::{Digest, Sha256};
 
     use super::{
-        P256Error, P256PublicKey, P256SecretKey, SIGNATURE_LEN, sign_prehash_rfc6979,
-        verify_prehash_lenient, verify_prehash_strict,
+        IsHigh, P256Error, P256PublicKey, P256SecretKey, PrehashSigner, PrehashVerifier,
+        SIGNATURE_LEN, Signature,
     };
 
     /// The JOSE `alg` header value for ECDSA P-256 / SHA-256.
@@ -606,95 +361,80 @@ pub mod jose {
 
     /// Signs a JWS signing input and returns the 64-byte ES256 signature.
     ///
-    /// The input is `BASE64URL(header) '.' BASE64URL(payload)`. The output is
+    /// The input is `BASE64URL(header) '.' BASE64URL(payload)`. The nonce is
+    /// RFC 6979's with SHA-256 over `SHA-256(signing_input)`, and the output is
     /// low-`s`, so it passes both [`es256_verify_strict`] and
     /// [`es256_verify_lenient`].
     ///
     /// # Errors
     ///
-    /// [`P256Error::SigningFailed`], as for [`sign_prehash_rfc6979`].
+    /// [`P256Error::SigningFailed`] if the nonce yields `r = 0` or `s = 0`.
     pub fn es256_sign(
         key: &P256SecretKey,
         signing_input: &[u8],
     ) -> Result<[u8; SIGNATURE_LEN], P256Error> {
-        sign_prehash_rfc6979(key, &Sha256::digest(signing_input).into())
+        let signature: Signature = key
+            .0
+            .sign_prehash(&Sha256::digest(signing_input))
+            .map_err(|_| P256Error::SigningFailed)?;
+        let mut out = [0u8; SIGNATURE_LEN];
+        out.copy_from_slice(&signature.normalize_s().to_bytes());
+        Ok(out)
     }
 
-    /// Verifies an ES256 signature an SCP party issued: 64 bytes, low `s`.
+    /// Verifies an ES256 signature SCP itself issued: 64 bytes, `r` and `s` in
+    /// `[1, n − 1]`, `s ≤ n/2`, and a valid ECDSA equation over
+    /// `SHA-256(signing_input)`.
     ///
     /// # Errors
     ///
-    /// As for [`verify_prehash_strict`]. A DER-encoded signature (a common
-    /// ES256 interop bug) fails with [`P256Error::InvalidSignatureLength`].
+    /// [`P256Error::InvalidSignatureLength`] (a DER-encoded signature, a
+    /// common ES256 interop bug, lands here), [`P256Error::SignatureScalarOutOfRange`],
+    /// [`P256Error::HighS`], or [`P256Error::VerificationFailed`].
     pub fn es256_verify_strict(
         key: &P256PublicKey,
         signing_input: &[u8],
         signature: &[u8],
     ) -> Result<(), P256Error> {
-        verify_prehash_strict(key, &Sha256::digest(signing_input).into(), signature)
+        let signature = parse(signature)?;
+        if bool::from(signature.s().is_high()) {
+            return Err(P256Error::HighS);
+        }
+        verify(key, signing_input, &signature)
     }
 
-    /// Verifies an ES256 signature an outside party issued, accepting high `s`
-    /// (§9.5 carve-out: RFC 7518 imposes no low-`s` rule).
+    /// Verifies an ES256 signature an outside party issued, accepting high `s`:
+    /// RFC 7518 imposes no low-`s` rule.
     ///
     /// # Errors
     ///
-    /// As for [`verify_prehash_lenient`].
+    /// [`P256Error::InvalidSignatureLength`], [`P256Error::SignatureScalarOutOfRange`],
+    /// or [`P256Error::VerificationFailed`].
     pub fn es256_verify_lenient(
         key: &P256PublicKey,
         signing_input: &[u8],
         signature: &[u8],
     ) -> Result<(), P256Error> {
-        verify_prehash_lenient(key, &Sha256::digest(signing_input).into(), signature)
+        verify(key, signing_input, &parse(signature)?)
     }
-}
 
-fn parse_raw_signature(signature: &[u8]) -> Result<Signature, P256Error> {
-    if signature.len() != SIGNATURE_LEN {
-        return Err(P256Error::InvalidSignatureLength(signature.len()));
+    fn verify(
+        key: &P256PublicKey,
+        signing_input: &[u8],
+        signature: &Signature,
+    ) -> Result<(), P256Error> {
+        key.verifying_key()
+            .verify_prehash(&Sha256::digest(signing_input), signature)
+            .map_err(|_| P256Error::VerificationFailed)
     }
-    // `from_slice` splits into r and s and rejects zero or ≥ n for either.
-    Signature::from_slice(signature).map_err(|_| P256Error::SignatureScalarOutOfRange)
-}
 
-fn signature_to_raw(signature: &Signature) -> [u8; SIGNATURE_LEN] {
-    let mut out = [0u8; SIGNATURE_LEN];
-    out.copy_from_slice(&signature.to_bytes());
-    out
-}
-
-/// Parses one strict-DER INTEGER and returns its magnitude (at most 32 bytes,
-/// leading sign-padding zero removed) and the remaining input.
-fn parse_der_integer(input: &[u8]) -> Result<(&[u8], &[u8]), P256Error> {
-    let [tag, len, rest @ ..] = input else {
-        return Err(P256Error::MalformedDer("truncated INTEGER header"));
-    };
-    if *tag != 0x02 {
-        return Err(P256Error::MalformedDer("expected INTEGER tag"));
+    fn parse(signature: &[u8]) -> Result<Signature, P256Error> {
+        if signature.len() != SIGNATURE_LEN {
+            return Err(P256Error::InvalidSignatureLength(signature.len()));
+        }
+        // `from_slice` splits into r and s and rejects zero or ≥ n for either.
+        Signature::from_slice(signature).map_err(|_| P256Error::SignatureScalarOutOfRange)
     }
-    if *len & 0x80 != 0 {
-        return Err(P256Error::MalformedDer("INTEGER length is not short form"));
-    }
-    let len = usize::from(*len);
-    if len == 0 {
-        return Err(P256Error::MalformedDer("empty INTEGER"));
-    }
-    if rest.len() < len {
-        return Err(P256Error::MalformedDer("truncated INTEGER"));
-    }
-    let (value, rest) = rest.split_at(len);
-    let (first, tail) = (value[0], &value[1..]);
-    if first & 0x80 != 0 {
-        return Err(P256Error::MalformedDer("negative INTEGER"));
-    }
-    if first == 0 && tail.first().is_some_and(|b| b & 0x80 == 0) {
-        return Err(P256Error::MalformedDer("non-minimal INTEGER encoding"));
-    }
-    let magnitude = if first == 0 { tail } else { value };
-    if magnitude.len() > 32 {
-        return Err(P256Error::MalformedDer("INTEGER wider than 32 bytes"));
-    }
-    Ok((magnitude, rest))
 }
 
 struct Hex<'a>(&'a [u8]);
@@ -711,68 +451,8 @@ impl core::fmt::Debug for Hex<'_> {
 /// dev-dependencies enable, so no shipped build carries it.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::{
-        P256Error, P256SecretKey, SIGNATURE_LEN, SeedLabel, Signature, UNCOMPRESSED_POINT_LEN,
-        signature_to_raw,
-    };
-    use ::p256::ecdsa::signature::hazmat::RandomizedPrehashSigner;
-    use ::p256::elliptic_curve::rand_core::{TryCryptoRng, TryRng};
-    use core::convert::Infallible;
+    use super::{P256SecretKey, SeedLabel, UNCOMPRESSED_POINT_LEN};
     use sha2::{Digest as _, Sha256};
-
-    /// A byte source that repeats `entropy`, which hedges an RFC 6979 nonce.
-    struct Repeat {
-        entropy: [u8; 32],
-        at: usize,
-    }
-
-    impl TryRng for Repeat {
-        type Error = Infallible;
-
-        fn try_next_u32(&mut self) -> Result<u32, Infallible> {
-            let mut out = [0u8; 4];
-            self.try_fill_bytes(&mut out)?;
-            Ok(u32::from_le_bytes(out))
-        }
-
-        fn try_next_u64(&mut self) -> Result<u64, Infallible> {
-            let mut out = [0u8; 8];
-            self.try_fill_bytes(&mut out)?;
-            Ok(u64::from_le_bytes(out))
-        }
-
-        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
-            for byte in dst {
-                *byte = self.entropy[self.at % 32];
-                self.at += 1;
-            }
-            Ok(())
-        }
-    }
-
-    impl TryCryptoRng for Repeat {}
-
-    /// A low-`s` signature of `digest` under `key`, its nonce hedged by
-    /// `entropy`.
-    ///
-    /// The RFC 6979 nonce takes `entropy` as its additional data, so each
-    /// `entropy` gives another valid signature over one digest, as a
-    /// randomized or hardware signer produces.
-    ///
-    /// # Errors
-    ///
-    /// [`P256Error::SigningFailed`] if the nonce yields `r = 0` or `s = 0`.
-    pub fn sign_prehash_hedged(
-        key: &P256SecretKey,
-        digest: &[u8; 32],
-        entropy: [u8; 32],
-    ) -> Result<[u8; SIGNATURE_LEN], P256Error> {
-        let signature: Signature = key
-            .0
-            .sign_prehash_with_rng(&mut Repeat { entropy, at: 0 }, digest)
-            .map_err(|_| P256Error::SigningFailed)?;
-        Ok(signature_to_raw(&signature.normalize_s()))
-    }
 
     /// A valid 65-byte uncompressed P-256 point (`0x04 ‖ x ‖ y`, on the
     /// curve), distinct per `seed`, for fixtures that need a wire key but not
@@ -797,7 +477,7 @@ pub mod testing {
 
     /// The initiator scalar `i` of the pinned RFC 5903 §8.1 P-256 ECDH vector.
     ///
-    /// Every `dh_agree` implementation compares against this vector (256-bit
+    /// Every P-256 ECDH implementation compares against this vector (256-bit
     /// random ECP group): the scalars `i` and `r` and the x-coordinate of
     /// `i·r·G`, all big-endian hex.
     ///
@@ -821,34 +501,6 @@ pub mod testing {
     /// sides of the vector compute.
     pub const ECDH_VECTOR_SHARED_X: &str =
         "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de";
-
-    /// The wire encodings §9.5 rejects where a 65-byte uncompressed point is
-    /// required, one row per rejection class.
-    ///
-    /// Each row derives from the [`valid_uncompressed_point`] for `seed`, so
-    /// the caller's positive control uses the same point: 32 bytes (the X25519
-    /// length), 64 bytes (the coordinates without the tag), the 33-byte
-    /// compressed form, a valid point under the `0x02` tag at full length, and
-    /// an off-curve point (`x = 0, y = 1`).
-    #[must_use]
-    pub fn invalid_point_encodings(seed: u8) -> [(&'static str, Vec<u8>); 5] {
-        let valid = valid_uncompressed_point(seed);
-        let Ok(point) = super::P256PublicKey::from_uncompressed(&valid) else {
-            unreachable!("valid_uncompressed_point returns a valid point");
-        };
-        let mut wrong_tag = valid;
-        wrong_tag[0] = 0x02;
-        let mut off_curve = [0u8; UNCOMPRESSED_POINT_LEN];
-        off_curve[0] = 0x04;
-        off_curve[64] = 0x01;
-        [
-            ("32 bytes", valid[1..33].to_vec()),
-            ("64 bytes", valid[1..].to_vec()),
-            ("33-byte compressed", point.to_compressed().to_vec()),
-            ("0x02 tag at 65 bytes", wrong_tag.to_vec()),
-            ("off curve", off_curve.to_vec()),
-        ]
-    }
 }
 
 #[cfg(test)]
@@ -857,11 +509,12 @@ mod tests {
     use proptest::prelude::*;
     use sha2::{Digest, Sha256};
 
+    use super::jose::{es256_sign, es256_verify_lenient, es256_verify_strict};
     use super::*;
 
     /// The pinned ECDH vector ([`testing::ECDH_VECTOR_SHARED_X`]) holds for
     /// [`ecdh_p256`] from both sides, and each scalar's public point is the
-    /// vector's: the constant every other `dh_agree` test compares against is
+    /// vector's: the constant every other P-256 ECDH test compares against is
     /// the RFC 5903 §8.1 answer, not a value this crate computed.
     #[test]
     fn ecdh_p256_fixed_vector() {
@@ -996,56 +649,34 @@ mod tests {
         (key.public_key(), sig)
     }
 
-    /// The unnormalised signer returns the raw RFC 6979 signature: over
-    /// many digests it returns both low and high `s`, it always verifies
-    /// leniently, and its low-`s` form is [`sign_prehash_rfc6979`]'s output.
-    #[test]
-    fn unnormalized_rfc6979_is_the_raw_signature() {
-        let key = P256SecretKey::from_scalar_bytes(&[7; 32]).unwrap();
-        let (mut low, mut high) = (0, 0);
-        for b in 0..=u8::MAX {
-            let digest = [b; 32];
-            let raw = sign_prehash_rfc6979_unnormalized(&key, &digest).unwrap();
-            verify_prehash_lenient(&key.public_key(), &digest, &raw).unwrap();
-            let normalized = sign_prehash_rfc6979(&key, &digest).unwrap();
-            assert_eq!(normalize_low_s(&raw).unwrap(), normalized);
-            if raw == normalized {
-                low += 1;
-            } else {
-                high += 1;
-            }
-        }
-        assert!(low > 0 && high > 0, "low {low}, high {high}");
-    }
-
-    /// The §9.5 boundary: `s = (n − 1)/2` is low and passes strict
+    /// The strict ES256 boundary: `s = (n − 1)/2` is low and passes strict
     /// verification; `s = (n + 1)/2` is high, so strict returns `HighS` while
-    /// lenient accepts the same valid signature.
+    /// lenient accepts the same valid signature, and its low form
+    /// `n − s = (n − 1)/2` passes strict.
     #[test]
     fn strict_low_s_boundary_is_exact() {
-        let digest: [u8; 32] = Sha256::digest(b"low-s boundary").into();
+        let message = b"low-s boundary";
+        let digest: [u8; 32] = Sha256::digest(message).into();
 
         let (pk, sig) = key_with_signature_s(&digest, HALF_N_HEX);
-        verify_prehash_lenient(&pk, &digest, &sig).unwrap();
-        assert_eq!(verify_prehash_strict(&pk, &digest, &sig), Ok(()));
-        assert_eq!(normalize_low_s(&sig).unwrap(), sig);
+        es256_verify_lenient(&pk, message, &sig).unwrap();
+        assert_eq!(es256_verify_strict(&pk, message, &sig), Ok(()));
 
         let (pk, sig) = key_with_signature_s(&digest, HALF_N_PLUS_ONE_HEX);
-        verify_prehash_lenient(&pk, &digest, &sig).unwrap();
+        es256_verify_lenient(&pk, message, &sig).unwrap();
         assert_eq!(
-            verify_prehash_strict(&pk, &digest, &sig),
+            es256_verify_strict(&pk, message, &sig),
             Err(P256Error::HighS)
         );
-        // n − (n+1)/2 = (n−1)/2.
-        let normalized = normalize_low_s(&sig).unwrap();
-        assert_eq!(normalized[32..], h::<32>(HALF_N_HEX));
-        assert_eq!(verify_prehash_strict(&pk, &digest, &normalized), Ok(()));
+        let mut low = sig;
+        low[32..].copy_from_slice(&n_minus(&h(HALF_N_PLUS_ONE_HEX)));
+        assert_eq!(low[32..], h::<32>(HALF_N_HEX));
+        assert_eq!(es256_verify_strict(&pk, message, &low), Ok(()));
     }
 
-    /// RFC 6979 Appendix A.2.5, P-256 with SHA-256. SCP signs a 32-byte digest
-    /// with `h1 = digest` (§25.1); with `digest = SHA-256(message)` that is
+    /// RFC 6979 Appendix A.2.5, P-256 with SHA-256: ES256 over the message is
     /// exactly the RFC's computation, so the RFC's `r` must reproduce, and `s`
-    /// must reproduce up to the §9.5 low-`s` normalisation.
+    /// must reproduce up to the low-`s` form [`es256_sign`] emits.
     #[test]
     fn rfc6979_a25_p256_sha256() {
         let x: [u8; 32] = h("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
@@ -1067,7 +698,6 @@ mod tests {
                 "019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083",
             ),
         ] {
-            let digest: [u8; 32] = Sha256::digest(msg).into();
             let r: [u8; 32] = h(r_hex);
             let s: [u8; 32] = h(s_hex);
             let mut rfc_sig = [0u8; 64];
@@ -1075,9 +705,9 @@ mod tests {
             rfc_sig[32..].copy_from_slice(&s);
 
             // The RFC's own signature verifies under the lenient verifier.
-            verify_prehash_lenient(&pk, &digest, &rfc_sig).unwrap();
+            es256_verify_lenient(&pk, msg, &rfc_sig).unwrap();
 
-            let ours = sign_prehash_rfc6979(&key, &digest).unwrap();
+            let ours = es256_sign(&key, msg).unwrap();
             assert_eq!(&ours[..32], &r, "RFC 6979 r mismatch for {msg:?}");
             let s_high = s[0] >= 0x80; // n/2 = 7fffffff80000000…, so s ≥ 0x80… is high
             let expected_s = if s_high { n_minus(&s) } else { s };
@@ -1086,16 +716,15 @@ mod tests {
                 &expected_s,
                 "RFC 6979 s (low-s) mismatch for {msg:?}"
             );
-            verify_prehash_strict(&pk, &digest, &ours).unwrap();
+            es256_verify_strict(&pk, msg, &ours).unwrap();
 
             if s_high {
                 assert_eq!(
-                    verify_prehash_strict(&pk, &digest, &rfc_sig),
+                    es256_verify_strict(&pk, msg, &rfc_sig),
                     Err(P256Error::HighS)
                 );
-                assert_eq!(normalize_low_s(&rfc_sig).unwrap(), ours);
             } else {
-                assert_eq!(normalize_low_s(&rfc_sig).unwrap(), rfc_sig);
+                assert_eq!(ours, rfc_sig);
             }
         }
     }
@@ -1140,174 +769,6 @@ mod tests {
             assert_eq!(P256PublicKey::from_sec1(&pk.to_compressed()).unwrap(), pk);
             assert_eq!(P256PublicKey::from_sec1(&pk.to_uncompressed()).unwrap(), pk);
         }
-    }
-
-    /// §25.32 Vector 66: the participation signer derivation of §7.3.2.1,
-    /// from the seed `00..1f` and the `context_id` `context-alpha`, checked at
-    /// `okm`, at the scalar `d`, and at the compressed and uncompressed public
-    /// key.
-    #[test]
-    fn participation_signer_matches_spec25_vector() {
-        let seed: [u8; 32] = h("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
-        let okm = participation_signer_okm(&seed, "context-alpha");
-        assert_eq!(
-            hex::encode(*okm),
-            "94b394743b1d0d7f09077136f9f6480fbc6a48595db3784e02090535632139f6\
-             1d6f076e62c92fb2317b066580852534"
-        );
-        let key = P256SecretKey::from_participation_seed(&seed, "context-alpha");
-        assert_eq!(
-            hex::encode(*key.to_scalar_bytes()),
-            "0d8976f15845c51e5793b0c8c3ac322299bde6cf0bc448a80008f6b35cd14995"
-        );
-        let pk = key.public_key();
-        assert_eq!(
-            hex::encode(pk.to_compressed()),
-            "02ae8181b600262629a7d73b40f05cb6785e5ae6e34f816db22d260ec50d1ea887"
-        );
-        assert_eq!(
-            hex::encode(pk.to_uncompressed()),
-            "04ae8181b600262629a7d73b40f05cb6785e5ae6e34f816db22d260ec50d1ea8\
-             87a7c9466511badd299368f6880a37710a027e995503b62bd67deeba34655102da"
-        );
-        // The context_id is bound: another context derives another key.
-        assert_ne!(
-            P256SecretKey::from_participation_seed(&seed, "context-beta").public_key(),
-            pk
-        );
-    }
-
-    /// §25.26 Vectors 41 and 42 intermediates, rebuilt in test code from the
-    /// vector's own bytes. Vector 42's challenge is `"SCP-KEY-EVENT-V1:" || D`,
-    /// carried unpadded base64url inside `clientDataJSON`, and its
-    /// `authenticatorData` is `SHA-256("ctx.network") || 0x05 || BE32(0)`.
-    struct Spec2526 {
-        preimage_41: Vec<u8>,
-        digest_41: [u8; 32],
-        digest_42: [u8; 32],
-        challenge_b64url: String,
-        client_data_json: String,
-        client_data_hash: [u8; 32],
-        digest_assertion: [u8; 32],
-    }
-
-    fn spec_25_26() -> Spec2526 {
-        const PREIMAGE_41: &str = "5343502d4b454c2d4556454e542d56313a010000000000000000000000000000\
-             0000000000000000000000000000000000000000000000000000000000000000\
-             0000000000000000000000000000000000000000000000000000000000000100\
-             00000001010000000000000001033b1cac23f45cf1cdfdf0b32f8f777b99166c\
-             1b69649c2295b1517883d47f3027000000010000000100000002033b1cac23f4\
-             5cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f30270101000000\
-             000000000001010223702a648232f2d00713de9289753c2fbd4c4efa7e1e3390\
-             5e3723a412b20aea020100000000000000000101020000000000000000000000\
-             000000000000000000000000000000000000000000000000000100000001421b\
-             e508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb0101\
-             00000001";
-        fn unhex(s: &str) -> Vec<u8> {
-            let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-            hex::decode(compact).unwrap()
-        }
-        fn sha256(parts: &[&[u8]]) -> [u8; 32] {
-            let mut hasher = Sha256::new();
-            for part in parts {
-                hasher.update(part);
-            }
-            hasher.finalize().into()
-        }
-        fn b64url(bytes: &[u8]) -> String {
-            const ALPHABET: &[u8; 64] =
-                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-            let mut out = String::new();
-            for chunk in bytes.chunks(3) {
-                let n = chunk
-                    .iter()
-                    .enumerate()
-                    .fold(0u32, |acc, (i, b)| acc | u32::from(*b) << (16 - 8 * i));
-                for i in 0..=chunk.len() {
-                    out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
-                }
-            }
-            out
-        }
-
-        let preimage_41 = unhex(PREIMAGE_41);
-        let digest_41 = sha256(&[&preimage_41]);
-        // Vector 42's preimage differs from Vector 41's only in the
-        // signature-form list's entry, byte 100.
-        let mut preimage_42 = preimage_41.clone();
-        preimage_42[100] = 0x02;
-        let digest_42 = sha256(&[&preimage_42]);
-        let challenge = [b"SCP-KEY-EVENT-V1:".as_slice(), &digest_42].concat();
-        let challenge_b64url = b64url(&challenge);
-        let client_data_json = format!(
-            "{{\"type\":\"webauthn.get\",\"challenge\":\"{challenge_b64url}\",\
-             \"origin\":\"https://ctx.network\",\"crossOrigin\":false}}"
-        );
-        let client_data_hash = sha256(&[client_data_json.as_bytes()]);
-        let authenticator_data =
-            [sha256(&[b"ctx.network"]).as_slice(), &[0x05, 0, 0, 0, 0]].concat();
-        let digest_assertion = sha256(&[&authenticator_data, &client_data_hash]);
-        Spec2526 {
-            preimage_41,
-            digest_41,
-            digest_42,
-            challenge_b64url,
-            client_data_json,
-            client_data_hash,
-            digest_assertion,
-        }
-    }
-
-    /// §25.26 Vectors 41 and 42: the RFC 6979 signer, keyed with §25.2's
-    /// reference scalar (the root-set member 0 of the vector identity),
-    /// reproduces each vector's 64-byte signature exactly, and each verifies
-    /// strictly. Vector 41 (raw form) signs the preimage digest `D`; Vector 42
-    /// (`WebAuthn` assertion form) signs
-    /// `SHA-256(authenticatorData || SHA-256(clientDataJSON))`, both from
-    /// `spec_25_26`. Each failure message prints the rebuilt intermediates
-    /// beside the values §25.26 prints, so a failure names the step that
-    /// diverged.
-    #[test]
-    fn spec_25_26_vectors_41_42_signatures() {
-        let v = spec_25_26();
-        let key = P256SecretKey::from_seed(
-            SeedLabel::TestVectorKey,
-            &h("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"),
-        );
-        let public_key = key.public_key();
-
-        let signature_41 = sign_prehash_rfc6979(&key, &v.digest_41).unwrap();
-        assert_eq!(
-            hex::encode(signature_41),
-            "8d5c42a8f3082785c0edf45ab32a83281a6aab252cbad008388a6ea7bf52da05\
-             35819066579126c5f4f369fbbe38e8c1a7be35abc913219e517265455a0e9f59"
-                .replace(char::is_whitespace, ""),
-            "Vector 41: preimage length {} (spec 324), byte 100 {:#04x} (spec 0x01), \
-             D {} (spec c339ba3c070fc055d1d5818108d2d246097338f745991112a2a170e6d7845e08)",
-            v.preimage_41.len(),
-            v.preimage_41[100],
-            hex::encode(v.digest_41),
-        );
-        verify_prehash_strict(&public_key, &v.digest_41, &signature_41).unwrap();
-
-        let signature_42 = sign_prehash_rfc6979(&key, &v.digest_assertion).unwrap();
-        assert_eq!(
-            hex::encode(signature_42),
-            "f3741ea8d610913ac86871f7fb17fb5b7cae2b637ca628306d9685133aa46314\
-             3c6821b6b93f2423b675494314d353d2cc7541f6c59c1aa0622145880b2530b5"
-                .replace(char::is_whitespace, ""),
-            "Vector 42: D {} (spec bddbda8dc903dd5a11a9db956b04a74c0d5bc6ad1ad7f6b6c4ff1ada88479621), \
-             challenge {} (spec U0NQLUtFWS1FVkVOVC1WMTq929qNyQPdWhGp25VrBKdMDVvGrRrX9rbE_xraiEeWIQ), \
-             clientDataJSON length {} (spec 155), \
-             SHA-256(clientDataJSON) {} (spec 954673a88759289561e0e9152c64aed1666233e25961ada15be51a397e0594fe), \
-             signed digest {} (spec afd3f466546cddcfbf34deff180070f3a12436e2b31bf18f5752f17d6758f074)",
-            hex::encode(v.digest_42),
-            v.challenge_b64url,
-            v.client_data_json.len(),
-            hex::encode(v.client_data_hash),
-            hex::encode(v.digest_assertion),
-        );
-        verify_prehash_strict(&public_key, &v.digest_assertion, &signature_42).unwrap();
     }
 
     #[test]
@@ -1358,178 +819,47 @@ mod tests {
     fn strict_verify_rejects_malformed_signatures() {
         let key = P256SecretKey::from_seed(SeedLabel::TestVectorKey, &[9u8; 32]);
         let pk = key.public_key();
-        let digest = [0x42u8; 32];
-        let sig = sign_prehash_rfc6979(&key, &digest).unwrap();
-        verify_prehash_strict(&pk, &digest, &sig).unwrap();
+        let message = b"eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJtYWxmb3JtZWQifQ";
+        let sig = es256_sign(&key, message).unwrap();
+        es256_verify_strict(&pk, message, &sig).unwrap();
 
         assert_eq!(
-            verify_prehash_strict(&pk, &digest, &sig[..63]),
+            es256_verify_strict(&pk, message, &sig[..63]),
             Err(P256Error::InvalidSignatureLength(63))
         );
         let mut long = sig.to_vec();
         long.push(0);
         assert_eq!(
-            verify_prehash_strict(&pk, &digest, &long),
+            es256_verify_strict(&pk, message, &long),
             Err(P256Error::InvalidSignatureLength(65))
         );
         let mut r_zero = sig;
         r_zero[..32].fill(0);
         assert_eq!(
-            verify_prehash_strict(&pk, &digest, &r_zero),
+            es256_verify_strict(&pk, message, &r_zero),
             Err(P256Error::SignatureScalarOutOfRange)
         );
         let mut s_n = sig;
         s_n[32..].copy_from_slice(&h::<32>(N_HEX));
         assert_eq!(
-            verify_prehash_strict(&pk, &digest, &s_n),
+            es256_verify_strict(&pk, message, &s_n),
             Err(P256Error::SignatureScalarOutOfRange)
         );
         let mut high = sig;
         let s: [u8; 32] = sig[32..].try_into().unwrap();
         high[32..].copy_from_slice(&n_minus(&s));
         assert_eq!(
-            verify_prehash_strict(&pk, &digest, &high),
+            es256_verify_strict(&pk, message, &high),
             Err(P256Error::HighS)
         );
-        verify_prehash_lenient(&pk, &digest, &high).unwrap();
+        es256_verify_lenient(&pk, message, &high).unwrap();
         assert_eq!(
-            verify_prehash_strict(&pk, &[0x43u8; 32], &sig),
+            es256_verify_strict(&pk, b"other", &sig),
             Err(P256Error::VerificationFailed)
         );
-    }
-
-    #[test]
-    fn der_to_raw_round_trip() {
-        // r = 1, s = 0x80 (needs a sign-padding zero).
-        let der = [0x30, 0x07, 0x02, 0x01, 0x01, 0x02, 0x02, 0x00, 0x80];
-        let raw = der_to_raw(&der).unwrap();
-        assert_eq!(raw[31], 1);
-        assert_eq!(raw[63], 0x80);
-        assert!(raw[..31].iter().all(|b| *b == 0));
-        assert!(raw[32..63].iter().all(|b| *b == 0));
-    }
-
-    fn assert_der_rejected(der: &[u8], expected: P256Error) {
-        assert_eq!(der_to_raw(der), Err(expected), "{der:02x?}");
-    }
-
-    #[test]
-    fn der_rejects_truncated_sequence_header() {
-        assert_der_rejected(
-            &[0x30],
-            P256Error::MalformedDer("truncated SEQUENCE header"),
-        );
-    }
-
-    #[test]
-    fn der_rejects_set_tag() {
-        assert_der_rejected(
-            &[0x31, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01],
-            P256Error::MalformedDer("expected SEQUENCE tag"),
-        );
-    }
-
-    #[test]
-    fn der_rejects_sequence_length_mismatch() {
-        assert_der_rejected(
-            &[0x30, 0x07, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01],
-            P256Error::MalformedDer("SEQUENCE length does not match the input"),
-        );
-    }
-
-    /// BER long form `0x81 0x06` for a 6-byte body: the value fits the short
-    /// form, so the encoding is not minimal.
-    #[test]
-    fn der_rejects_long_form_sequence_length() {
-        assert_der_rejected(
-            &[0x30, 0x81, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01],
-            P256Error::MalformedDer("SEQUENCE length is not short form"),
-        );
-    }
-
-    /// The SEQUENCE length covers the whole input, and a byte follows the
-    /// second INTEGER inside it.
-    #[test]
-    fn der_rejects_trailing_byte_inside_sequence() {
-        assert_der_rejected(
-            &[0x30, 0x07, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01, 0x00],
-            P256Error::MalformedDer("trailing bytes inside SEQUENCE"),
-        );
-    }
-
-    #[test]
-    fn der_rejects_truncated_integer_header() {
-        assert_der_rejected(
-            &[0x30, 0x04, 0x02, 0x01, 0x01, 0x02],
-            P256Error::MalformedDer("truncated INTEGER header"),
-        );
-    }
-
-    #[test]
-    fn der_rejects_wrong_integer_tag() {
-        assert_der_rejected(
-            &[0x30, 0x06, 0x04, 0x01, 0x01, 0x02, 0x01, 0x01],
-            P256Error::MalformedDer("expected INTEGER tag"),
-        );
-    }
-
-    /// BER long form `0x81 0x01` for a 1-byte `r`: the value fits the short
-    /// form, so the encoding is not minimal.
-    #[test]
-    fn der_rejects_long_form_integer_length() {
-        assert_der_rejected(
-            &[0x30, 0x07, 0x02, 0x81, 0x01, 0x01, 0x02, 0x01, 0x01],
-            P256Error::MalformedDer("INTEGER length is not short form"),
-        );
-    }
-
-    #[test]
-    fn der_rejects_empty_integer() {
-        assert_der_rejected(
-            &[0x30, 0x05, 0x02, 0x00, 0x02, 0x01, 0x01],
-            P256Error::MalformedDer("empty INTEGER"),
-        );
-    }
-
-    #[test]
-    fn der_rejects_truncated_integer() {
-        assert_der_rejected(
-            &[0x30, 0x04, 0x02, 0x05, 0x01, 0x01],
-            P256Error::MalformedDer("truncated INTEGER"),
-        );
-    }
-
-    #[test]
-    fn der_rejects_negative_integer() {
-        assert_der_rejected(
-            &[0x30, 0x06, 0x02, 0x01, 0x81, 0x02, 0x01, 0x01],
-            P256Error::MalformedDer("negative INTEGER"),
-        );
-    }
-
-    #[test]
-    fn der_rejects_non_minimal_integer() {
-        assert_der_rejected(
-            &[0x30, 0x07, 0x02, 0x02, 0x00, 0x01, 0x02, 0x01, 0x01],
-            P256Error::MalformedDer("non-minimal INTEGER encoding"),
-        );
-    }
-
-    /// A 33-byte INTEGER whose first byte is not a sign-padding zero carries
-    /// 33 bytes of magnitude.
-    #[test]
-    fn der_rejects_integer_wider_than_32_bytes() {
-        let mut der = vec![0x30, 0x26, 0x02, 0x21];
-        der.extend_from_slice(&[0x01; 33]);
-        der.extend_from_slice(&[0x02, 0x01, 0x01]);
-        assert_der_rejected(&der, P256Error::MalformedDer("INTEGER wider than 32 bytes"));
-    }
-
-    #[test]
-    fn der_rejects_zero_r() {
-        assert_der_rejected(
-            &[0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x01],
-            P256Error::SignatureScalarOutOfRange,
+        assert_eq!(
+            es256_verify_lenient(&pk, b"other", &sig),
+            Err(P256Error::VerificationFailed)
         );
     }
 
@@ -1570,7 +900,10 @@ mod tests {
             Err(P256Error::HighS)
         );
         assert_eq!(jose::es256_verify_lenient(&pk, signing_input, &sig), Ok(()));
-        let low = normalize_low_s(&sig).unwrap();
+        let mut low = sig;
+        low[32..].copy_from_slice(&n_minus(&h(
+            "c50a07d38c3c70e5d8f12daf084a5480a66590c5f293509a8f3f7f8a83a354d5",
+        )));
         assert_eq!(jose::es256_verify_strict(&pk, signing_input, &low), Ok(()));
     }
 
@@ -1645,45 +978,20 @@ mod tests {
         assert_eq!(back.public_key(), a.public_key());
     }
 
-    /// `check_keypair` accepts a matching pair and rejects a mismatched public
-    /// key, a zero scalar and a scalar at or above `n`.
-    #[test]
-    fn check_keypair_accepts_only_matching_pairs() {
-        let key = P256SecretKey::from_seed(SeedLabel::TestVectorKey, &[3; 32]);
-        let other = P256SecretKey::from_seed(SeedLabel::TestVectorKey, &[4; 32]);
-        let scalar = key.to_scalar_bytes();
-        let public = key.public_key().to_uncompressed();
-        assert_eq!(check_keypair(&scalar, &public), Ok(()));
-        assert_eq!(
-            check_keypair(&scalar, &other.public_key().to_uncompressed()),
-            Err(P256Error::VerificationFailed)
-        );
-        assert_eq!(
-            check_keypair(&[0; 32], &public),
-            Err(P256Error::InvalidScalar)
-        );
-        assert_eq!(
-            check_keypair(&h(N_HEX), &public),
-            Err(P256Error::InvalidScalar)
-        );
-        assert_eq!(
-            check_keypair(&[0xff; 32], &public),
-            Err(P256Error::InvalidScalar)
-        );
-    }
-
     proptest! {
-        /// §9.5: every signature this module emits is low-`s` and verifies
-        /// strictly.
+        /// Every ES256 signature this module emits is low-`s` and verifies
+        /// strictly over its signing input.
         #[test]
-        fn every_signature_is_low_s(seed in any::<[u8; 32]>(), digest in any::<[u8; 32]>()) {
+        fn every_signature_is_low_s(
+            seed in any::<[u8; 32]>(),
+            signing_input in proptest::collection::vec(any::<u8>(), 0..256),
+        ) {
             let key = P256SecretKey::from_seed(SeedLabel::TestVectorKey, &seed);
-            let sig = sign_prehash_rfc6979(&key, &digest).unwrap();
+            let sig = es256_sign(&key, &signing_input).unwrap();
             // Equal-length big-endian byte strings compare as integers.
-            let half_n: [u8; 32] = h("7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a8");
+            let half_n: [u8; 32] = h(HALF_N_HEX);
             prop_assert!(sig[32..] <= half_n[..]);
-            prop_assert_eq!(normalize_low_s(&sig).unwrap(), sig);
-            prop_assert!(verify_prehash_strict(&key.public_key(), &digest, &sig).is_ok());
+            prop_assert!(es256_verify_strict(&key.public_key(), &signing_input, &sig).is_ok());
         }
 
         /// `from_sec1` rejects every leading byte outside {02, 03} at 33 bytes

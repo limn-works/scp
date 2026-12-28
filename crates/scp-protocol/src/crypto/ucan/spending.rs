@@ -1038,7 +1038,7 @@ where
     // Step F: Revocation. Computes the SHA-256 CID of the encoded JWT
     // (matching the format produced by `revoke_ucan`) and consults the
     // revocation checker.
-    let revocation_cid = super::revoke::compute_revocation_cid(&token.encoded);
+    let revocation_cid = super::revoke::ucan_identifier(&token.encoded);
     if revocation_checker.is_revoked(&revocation_cid) {
         return Err(SpendingError::Ucan(UcanError::TokenRevoked(revocation_cid)));
     }

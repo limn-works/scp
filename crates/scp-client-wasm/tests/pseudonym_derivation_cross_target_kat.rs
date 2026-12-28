@@ -184,12 +184,9 @@ fn mls_group_derive_pseudonym_serde_path_is_stable_cross_target() {
         SigningKeyId::Active,
     )
     .expect("credential");
-    let group = create_group(
-        &cred,
-        &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
-        &clock,
-    )
-    .expect("create group");
+    let (wrapping_key, _wrapping_private) =
+        scp_protocol::crypto::sender_keys::generate_wrapping_keypair().expect("wrapping key");
+    let group = create_group(&cred, &wrapping_key, &clock).expect("create group");
     let ctx = b"scp-mls-derive-serde-path-kat";
 
     // Determinism: the seed read recovers the same seed each call.

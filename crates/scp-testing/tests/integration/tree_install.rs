@@ -18,7 +18,10 @@ use std::time::Duration;
 
 use scp_clock::SystemClock;
 use scp_crypto::SignError;
-use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::{CompositePublicKey, CompositeSigningKey};
+use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
+use scp_crypto::signature_field::ScpSignature;
 use scp_did::{DID, Identifier, NodeUrl};
 use scp_event_log::leaf::{Actor, ContextLeafInputs, Event};
 use scp_event_log::payload::{KeyPositionRecordedPayload, MembershipChangePayload, encode_payload};
@@ -53,7 +56,7 @@ use scp_protocol::context::{ActorContextExtension, ScpContextGenesis};
 use scp_protocol::node::chain_fetch::{ChainFetch, FetchedChains, HeldTip};
 use scp_protocol::node::key_events::{decode_key_event_frame, encode_key_event_frame};
 use scp_protocol::node::{NodeListSource, PageBlob, PageQuery};
-use scp_protocol::test_kel::{Identity, TestResult, incept, key};
+use scp_protocol::test_kel::{Identity, TestResult, incept, key, public_key, wrap_key};
 use scp_relay_client::BlobLifetime;
 use scp_testing::nodes::{AdversarialNode, AdversarialNodeConfig, NodePolicy};
 use scp_transport::native::node_client::{NodeClient, NodeClientConfig, Publish, SystemResolver};
@@ -668,7 +671,7 @@ async fn a_contest_installs_from_group_state_frames() -> TestResult {
     let fetched = fetch(&reader, &[&withholding], &tips).await;
     let positions = installed(ledger.install(&fetched, &frames)?)?;
     assert_eq!(positions, ledger.positions);
-    let key = key(40).public_key().to_compressed();
+    let key = public_key(40)?;
     let standing = positions.leaf_standing(
         scp_protocol::context::key_positions::AttestedKey {
             identifier: &x.identifier,
@@ -874,31 +877,41 @@ async fn a_departed_identity_costs_no_fetch() -> TestResult {
 /// through.
 #[derive(Clone)]
 struct Port {
-    key: Arc<P256SecretKey>,
+    key: Arc<CompositeSigningKey>,
+    public: CompositePublicKey,
 }
 
 impl Port {
-    fn of(seed: u8) -> Self {
-        Self {
-            key: Arc::new(key(seed)),
-        }
+    fn of(seed: u8) -> TestResult<Self> {
+        let key = key(seed)?;
+        Ok(Self {
+            public: key.public_key(),
+            key: Arc::new(key),
+        })
     }
 }
 
 impl AttestationSigner for Port {
-    fn attesting_key(&self) -> Option<[u8; 33]> {
-        Some(self.key.public_key().to_compressed())
+    fn attesting_key(&self) -> &CompositePublicKey {
+        &self.public
     }
 
-    async fn sign(&self, digest: &[u8; 32]) -> Result<[u8; 64], SignError> {
-        sign_prehash_rfc6979(&self.key, digest).map_err(|e| SignError::Backend(e.to_string()))
+    async fn sign(
+        &self,
+        preimage: &[u8],
+        context: SignatureContext,
+    ) -> Result<ScpSignature, SignError> {
+        let signature = self
+            .key
+            .sign(preimage, context)
+            .map_err(|e| SignError::Backend(e.to_string()))?;
+        ScpSignature::from_composite(&signature).map_err(|e| SignError::Backend(e.to_string()))
     }
 }
 
-fn wrapping_key(seed: u8) -> [u8; 65] {
-    P256SecretKey::from_seed(SeedLabel::TestVectorKey, &[seed; 32])
-        .public_key()
-        .to_uncompressed()
+/// The 1,665-byte MLKEM1024-P384 wrapping key of `seed`.
+fn wrapping_key(seed: u8) -> TestResult<MlKem1024P384PublicKey> {
+    wrap_key(seed)
 }
 
 const BLOCK: GovernanceLeafBlockInput<'static> =
@@ -967,9 +980,10 @@ async fn add(
     port: &Port,
     wrapping: u8,
 ) -> TestResult<ScpMlsGroup> {
+    let wrapping_key = wrapping_key(wrapping)?;
     let minted = mint_attested_key_package(KeyPackageMint {
         identifier,
-        wrapping_key: &wrapping_key(wrapping),
+        wrapping_key: &wrapping_key,
         clock: &SystemClock,
         signer: port,
     })
@@ -1043,11 +1057,11 @@ async fn each_leaf_standing_matches_the_existing_members() -> TestResult {
     ledger.advance(&[tail(&k_b, 2)?])?;
     let positions = ledger.positions.clone();
 
-    let host_port = Port::of(0x3F);
+    let host_port = Port::of(0x3F)?;
     let host_identifier = Identifier::from_bytes([0x3F; 32]);
     let mut host = found_attested_group(ContextLeafFounding {
         leaf_operator: &host_identifier,
-        wrapping_key: &wrapping_key(0x3F),
+        wrapping_key: &wrapping_key(0x3F)?,
         context_extension: &context_extension(&positions)?,
         clock: &SystemClock,
         host_signer: &host_port,
@@ -1064,7 +1078,7 @@ async fn each_leaf_standing_matches_the_existing_members() -> TestResult {
             &mut host,
             &host_port,
             &identifier,
-            &Port::of(seed),
+            &Port::of(seed)?,
             wrapping,
         )
         .await?;
@@ -1073,7 +1087,7 @@ async fn each_leaf_standing_matches_the_existing_members() -> TestResult {
         &mut host,
         &host_port,
         &joiner.identifier,
-        &Port::of(0x37),
+        &Port::of(0x37)?,
         0x45,
     )
     .await?;
@@ -1118,8 +1132,7 @@ async fn each_leaf_standing_matches_the_existing_members() -> TestResult {
             holders: &holders,
             epoch: ledger.epoch,
         },
-    );
-    Ok(())
+    )
 }
 
 /// The identities whose leaves [`check_standings`] reads.
@@ -1139,7 +1152,7 @@ fn check_standings(
     ours: &BTreeMap<u32, (Identifier, LeafStatus)>,
     installed: &KeyPositions,
     who: &Standing<'_>,
-) {
+) -> TestResult {
     let status = |identifier: Identifier| -> Vec<LeafStatus> {
         ours.values()
             .filter(|(at, _)| *at == identifier)
@@ -1157,9 +1170,9 @@ fn check_standings(
     // R's stale leaf is cut off by the recovery, S's is stale by the
     // leaf-key rule, as the existing member reads them.
     let tree = tree_of(who.holders);
-    let standing = |identifier: &Identifier, seed: u8| {
-        let key = key(seed).public_key().to_compressed();
-        installed.leaf_standing(
+    let standing = |identifier: &Identifier, seed: u8| -> TestResult<LeafStanding> {
+        let key = public_key(seed)?;
+        Ok(installed.leaf_standing(
             scp_protocol::context::key_positions::AttestedKey {
                 identifier,
                 active_key: &key,
@@ -1167,15 +1180,16 @@ fn check_standings(
             },
             &tree,
             who.epoch,
-        )
+        ))
     };
     assert_eq!(
-        standing(&who.r, 0x31),
+        standing(&who.r, 0x31)?,
         LeafStanding::Stale(StaleCause::CutOffByRecovery)
     );
-    assert_eq!(standing(&who.r, 0x34), LeafStanding::Current);
+    assert_eq!(standing(&who.r, 0x34)?, LeafStanding::Current);
     assert_eq!(
-        standing(&who.s, 0x24),
+        standing(&who.s, 0x24)?,
         LeafStanding::Stale(StaleCause::NotCurrentInRole)
     );
+    Ok(())
 }

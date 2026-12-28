@@ -317,7 +317,9 @@ fn key_package(did: &str) -> Vec<u8> {
             .expect("credential");
     let (bundle, _signer, _provider) = scp_mls::group::generate_key_package_with_context_params(
         &credential,
-        &scp_crypto::p256::testing::uncompressed_point_for(did),
+        &scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+            .expect("an MLKEM1024-P384 key pair generates")
+            .0,
         &SystemClock,
     )
     .expect("key package");

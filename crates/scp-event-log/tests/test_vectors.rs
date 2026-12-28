@@ -271,31 +271,31 @@ fn different_event_order_produces_different_root() {
 // The vectors above pin the abstract RFC 6962 tree construction. These pin the
 // typed leaf preimage: each leaf is SHA-256(0x00 || rmp_serde(Event)) over a
 // signed `scp_event_log::Event`, and the checkpoint `merkle_root` equals
-// `tree::root`. Every value is printed in `.docs/specs/25-test-vectors.md` and
-// produced by `scripts/gen-test-vectors-p256.py`.
+// `tree::root`.
 //
-// Each event is signed with the §25.2 reference key 1 (P-256, RFC 6979) over
-// the production `compute_event_canonical_hash`, through the scp-crypto
-// primitives. Production event signing and `tree::append`'s signature check
-// are still Ed25519 (rule B of the identity plan); slice S12 moves them to
-// P-256 and asserts these leaves through the signed append path. Until then
-// the log is built with `tree::append_unsigned_event`, which runs the
-// production sequence, hash-chain, leaf-hash, and incremental-root code
-// without the Ed25519 signature check.
+// Each event is signed by §25.2's reference composite key as `#active`,
+// under `SCP-ACTIVE-SIGNATURE-V1` (`09-security-model.md` §9.5), over the
+// bytes the event log hands its signer, `compute_event_canonical_hash`. A
+// composite signature is hedged, so the events carry the signature fields of
+// the §25.1 fixture `tests/conformance/vectors/composite_signatures.json`
+// (`vector_32.event_N`); the tests assert each field's printed SHA-256 and
+// P-384 part, verify it, and assert the leaves and root spec 25 prints. The
+// log is built with `tree::append_unsigned_event`, which runs the production
+// sequence, hash-chain, leaf-hash, and incremental-root code without the
+// event log's own signature check.
 // ---------------------------------------------------------------------------
 
-use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979, verify_prehash_strict};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::{
+    CompositePublicKey, CompositeSigningKey, MLDSA87_SIGNATURE_LEN, verify,
+};
+use scp_crypto::seed::CompositeSeed;
+use scp_crypto::signature_field::ScpSignature;
 use scp_crypto::{CustodyFailure, CustodyFailureKind};
 use scp_event_log::tree::{self, compute_event_canonical_hash};
 use scp_event_log::{
     Event, EventLog, EventLogSigner, EventPayload, EventType, checkpoint, payload,
 };
-
-/// The §25.2 seed-to-scalar label.
-const TEST_VECTOR_KEY_LABEL: &[u8] = b"SCP-TEST-VECTOR-KEY-V1";
-
-/// §25.2 reference seed 1.
-const REFERENCE_SEED_1: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
 
 /// Genesis sentinel `prev_hash` for the first event.
 const KAT_GENESIS_PREV_HASH: [u8; 32] = [0u8; 32];
@@ -311,46 +311,125 @@ const ID_M: &str = "scp:ni4vblzmv5aysoj57nmwlnrzkznatwiks2txqtva66hma3sgqneq";
 const ID_CAROL: &str = "scp:mu3leerpopwlqi4da5g65wgpv5cp4lmvxfpebotmnyugveds37qa";
 const ID_DAVE: &str = "scp:xwseckbpifculwol66dbthmywocvxzfskyzedf2wg6qqr3pywu2q";
 
-/// §25.8 Vector 32 leaves, in append order.
-const EXPECTED_LEAVES: [&str; 9] = [
-    "5f0b7494633bf4e50df0734a73431985184a88ac0d31700f25cf32923b232ba9",
-    "69ac3c845a002b16f0ef612b73419f8cc56ecb061c062328a5c4efbca97c5e79",
-    "4312aeeb911f88a1ba67ed94aa796f4a5660e1c701fa41945dc0f94cf3245465",
-    "65857aebf0d00dc53adf6cb23911b12aeee9b1e57a416c947fe82f2b2c7716b1",
-    "f03d157ae6a4b86f88fdd93140b9e7a57d362d285e80d3f8e9d1a99a0124270b",
-    "e0a65df7a50bb297bf0b06d197dbe21479615b229b81a7c90fb9ff5cbc3e8f42",
-    "74348229437898c2ab6a19e86ced221d41146301c51aaee2c67ef1ff061a6a69",
-    "08a3d79d1f54dec672c3194a60ef6c391c3465a92af01304c603395098ea3649",
-    "2cd931312eea90d2e786f34b1c1891717a803acdbe3a2237416b9139ac4b8b29",
+/// §25.2's reference seed, whose composite key signs Vector 32's events.
+const REFERENCE_SEED_HEX: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+
+/// §25.2's reference composite key.
+fn reference_key() -> CompositeSigningKey {
+    let seed: [u8; 32] = hex::decode(REFERENCE_SEED_HEX).unwrap().try_into().unwrap();
+    CompositeSeed::from_bytes(&zeroize::Zeroizing::new(seed))
+        .expect("a seed")
+        .signing_key()
+        .expect("a composite key")
+}
+
+/// The §25.1 composite signature fixture, the file the generator writes.
+const SIGNATURE_FIXTURE: &str =
+    include_str!("../../../tests/conformance/vectors/composite_signatures.json");
+
+/// The fixture's 4,732-byte signature field `label`.
+fn fixture_signature(label: &str) -> ScpSignature {
+    let fixture: serde_json::Value = serde_json::from_str(SIGNATURE_FIXTURE).unwrap();
+    let field = fixture["signatures"][label]
+        .as_str()
+        .unwrap_or_else(|| panic!("the fixture has no entry {label}"));
+    ScpSignature::decode(&hex::decode(field).unwrap()).unwrap()
+}
+
+/// One Vector 32 event as spec 25 prints it: its signature's P-384 part,
+/// the SHA-256 of its signature field, and its leaf.
+struct PrintedEvent {
+    der: &'static str,
+    field_sha256: &'static str,
+    leaf: &'static str,
+}
+
+/// Vector 32's nine events, in sequence order.
+const VECTOR_32: [PrintedEvent; 9] = [
+    PrintedEvent {
+        der: "30640230159a1576183fb7391e55651e79e2b543034ee120110e395571251112d3bf209b3d734bc3225398d21b229a02d4db14a802302ee96b88e7e3e84816c0e8fcb647f0ddcf0ce225d8c8cca3beb86da01c647484dd7709c9c14594e020381ad4481cda85",
+        field_sha256: "ce1bbbb7e6c0cbbb968e6dba4960675c03d63d58c37c6dcacc4fefd71fe11b1f",
+        leaf: "90c279cba1144364d5e05f096d5d2fb68130fbcca665ca0ef1750792fb5a60c5",
+    },
+    PrintedEvent {
+        der: "30640230286282c8c284a1cf8fdc081259361bcf7a21d1cb9fe0e6d83668347e5d3d06c0c64c182bb53c46b76a4abd34384925a702305518098387312b8e62ba4cdacf142135c9ebe939add3b765a51f2cee298c08046384afc128f6936d5eaa8a334dbd123b",
+        field_sha256: "344e6f879a47611d05862215227c03cefbade76059ab640414a86adeed45c4bd",
+        leaf: "de27acfbb999ff0aa54caa5ca4f156fa957a74ac7438bdb24fb7d52f0e7bf28c",
+    },
+    PrintedEvent {
+        der: "3065023100f75acc109efe8c137f916d5f3f615c194fd1b070815d50dc9284e7da682dc7c27a06fa637880cdcbf811996320ace30402301157bbfc1f297b3958d903576aae0b54e7c85ab781ac6ea35e0e8198c7fa35284bb950e0e357ce79b06649eb67ccc7de",
+        field_sha256: "02f3e5ca728b67136330734390e6f0abb1476ea13492b9e1796ccb10fe838a9b",
+        leaf: "ea552266a31e05dfdb85582e77e8d1b9ac81fc17267aa0a5472deefc60041881",
+    },
+    PrintedEvent {
+        der: "3065023100e20c5130e500761d22a9c6e47b28f2e7ca3fd0cac0356fabd22bc836424a38ae0d7e28ff6f64f206b3ecf1f377cf218202303f2092aea486f711e2898cd170f2d25266df9e34836bd7a4cd9f581df46f780d193be9d778eaeb831f9f7db0a91211e5",
+        field_sha256: "9d0a17f0eeb063824fbf856bdfe027d417bbfb4a6f414b6459d01ff29c47b8e0",
+        leaf: "e90db8ec3035bb566e0fe46589f274624064b18c18069c9039e097baf878142f",
+    },
+    PrintedEvent {
+        der: "306402305f7b66856a302edd6fe56f490ea8e693abcc8dfec5f3800e7af278ff7d5aa94675defe082a33f632ff0a6f1e37a4095b023068d2836f865933763403d65a653430e689c820780d03a71fdd54c44ddfe663672b4cbe3812cad49b088d0b5d2ceb9fde",
+        field_sha256: "519d5bedb25ea1af7e129ce6375511dcfeaf1f31bdeb6bf5cd653aab62739282",
+        leaf: "6c0208c6472fe042b2fe06566f6e626e6dbefe03ebae47f39ec6ec297186d8cc",
+    },
+    PrintedEvent {
+        der: "3064023055673cff2f51fbdde29c9ada3b644aff19104260b552a6aef28d7ad691a5f65a6da98b742620e3f3d80127b9f7ca865c0230131b27dbf946b2d90efe67a8a1aa676ca1a1f2e0d5cb6e4beb97fa10af07efa498f67aea43c7cd33f66d00caf7f37c09",
+        field_sha256: "e68c3e4b5de7bb0b2b0cf4177d07ad8a3ee7e9d5777baddd33b517bdfdf5cfca",
+        leaf: "69caa0a8617a2c639c4416bcdf28c50faf92745416df767fbb45447068f7f076",
+    },
+    PrintedEvent {
+        der: "30640230262117f1bf91a2bec5e598fabb29a580d1f566c37156a947f012ae4942ce51f8bd595a5bbe7152d562fe2acbc43b00990230157ea52ba04522b2a45e06d7734303dafc62b37f09fdd46b9b4cc0308bdf42938515009e2008c3c5681b5d32f2c50b18",
+        field_sha256: "8ab874e11d4a48014a23e7bf347c495ed63cab2a1e4ea19b4e06fd733d8ad5c5",
+        leaf: "e460837b387557ae06ba501a7e4920bc24f1513a068c6e7ed374a1fe6422e3a9",
+    },
+    PrintedEvent {
+        der: "3064023040dd7c295c5314bd3807997842361719b9cb4b17555615a254e87241782cea87a7dd3806565d5f1c65ae659b5902920b023032ae20853f1f4e8752b0d89b9e5cf2c1c59f6c2300a28c23ca7584c0b28aaa1466b51e9d614ee1313a239f5c859792a9",
+        field_sha256: "19f5085ab1d700264e07a2a53447c8290dcee6a54313a66661d052c9a9259243",
+        leaf: "4cd4fee2de5d1e294806d2c2288baad7d7578e169598a8814a328021479474c4",
+    },
+    PrintedEvent {
+        der: "306402307170cd090f7320f2a71576bd05ee3e0c9ec14ae280dcb640edb23b55ad0841d3aef01a3f63d9588cedf669a6182828fa023038bdde6e7c1530b574da5664185914ffb41d05d70b2baae5c6e299b7a9f98a9cff5f60bdbda5451359ec8474909bbd13",
+        field_sha256: "d82dc615ce5cf59a46b67e4e97b050174a6623addb7867b6769c6da453d168e4",
+        leaf: "5e4c6571afada459d6917296ae526e09fbde3652be243b4bf6acab4cbb7a5fe6",
+    },
 ];
 
-/// §25.8 Vector 32 root, which Vector 33 reuses as the checkpoint root.
-const EXPECTED_ROOT: &str = "d161de08f68888a0b13e7fb03e8bbc25758701ab247beb7b6bc2232c87971500";
+/// Vector 32's printed root, which Vector 33's checkpoint carries.
+const VECTOR_32_ROOT: &str = "79be704a706e406e17c426c47ba09da5f04c931124ddf142040c5caf3650b064";
 
-fn reference_key() -> P256SecretKey {
-    assert_eq!(SeedLabel::TestVectorKey.as_bytes(), TEST_VECTOR_KEY_LABEL);
-    let seed: [u8; 32] = hex::decode(REFERENCE_SEED_1).unwrap().try_into().unwrap();
-    P256SecretKey::from_seed(SeedLabel::TestVectorKey, &seed)
+/// A fresh composite `#active` key, for the checkpoint signer.
+fn composite_key() -> CompositeSigningKey {
+    CompositeSeed::generate()
+        .expect("a seed")
+        .signing_key()
+        .expect("a composite key")
 }
 
-fn prehash(digest: &[u8]) -> [u8; 32] {
-    digest.try_into().expect("32-byte canonical hash")
+/// Asserts that `field` is a 4,732-byte signature field whose composite
+/// signature verifies over `message` under `key` and
+/// `SCP-ACTIVE-SIGNATURE-V1`.
+fn assert_active_signature(key: &CompositePublicKey, message: &[u8], field: &[u8]) {
+    let field = ScpSignature::decode(field).expect("a 4,732-byte signature field");
+    verify(key, message, SignatureContext::Active, field.signature())
+        .expect("the composite signature verifies over the message");
 }
 
-/// Signs checkpoints with the §25.2 reference key over the 32-byte canonical
-/// hash `generate_checkpoint` passes it. Slice S12 replaces this with the
-/// production P-256 signer.
-struct ReferenceKeySigner(P256SecretKey);
+/// Signs checkpoints with a composite `#active` key over the bytes
+/// `generate_checkpoint` passes it, returned as the 4,732-byte signature
+/// field.
+struct CompositeEventLogSigner(CompositeSigningKey);
 
 #[async_trait::async_trait]
-impl EventLogSigner for ReferenceKeySigner {
+impl EventLogSigner for CompositeEventLogSigner {
     async fn sign(&self, message: &[u8]) -> Result<Vec<u8>, CustodyFailure> {
-        let digest: [u8; 32] = message.try_into().map_err(|_| CustodyFailure {
-            kind: CustodyFailureKind::Failed,
-            detail: format!("expected a 32-byte digest, got {} bytes", message.len()),
-        })?;
-        sign_prehash_rfc6979(&self.0, &digest)
-            .map(|signature| signature.to_vec())
+        let signature = self
+            .0
+            .sign(message, SignatureContext::Active)
+            .map_err(|e| CustodyFailure {
+                kind: CustodyFailureKind::Failed,
+                detail: e.to_string(),
+            })?;
+        ScpSignature::from_composite(&signature)
+            .map(|field| field.as_bytes().to_vec())
             .map_err(|e| CustodyFailure {
                 kind: CustodyFailureKind::Failed,
                 detail: e.to_string(),
@@ -365,10 +444,9 @@ fn enc<T: serde::Serialize>(value: &T) -> Vec<u8> {
         .data
 }
 
-/// Builds the nine signed Vector 32 events, chaining each `prev_hash` to the
-/// previous production leaf hash.
+/// Builds the nine Vector 32 events, each carrying its fixture signature
+/// field, chaining each `prev_hash` to the previous production leaf hash.
 fn kat_events() -> Vec<Event> {
-    let key = reference_key();
     let spec: Vec<(EventType, u64, Vec<u8>)> = vec![
         (
             EventType::AppBound,
@@ -456,52 +534,81 @@ fn kat_events() -> Vec<Event> {
             prev_hash,
             signature: Vec::new(),
         };
-        let digest = prehash(&compute_event_canonical_hash(&event));
-        let signature = sign_prehash_rfc6979(&key, &digest).unwrap();
-        verify_prehash_strict(&key.public_key(), &digest, &signature)
-            .expect("reference-key event signature must verify");
-        event.signature = signature.to_vec();
+        event.signature = fixture_signature(&format!("vector_32.event_{sequence}"))
+            .as_bytes()
+            .to_vec();
         prev_hash = tree::leaf_hash(&event).expect("leaf hash");
         events.push(event);
     }
     events
 }
 
-/// Appends the Vector 32 events through the production hash-chain and tree
-/// code (see the section comment for why the append is unsigned until S12).
-fn kat_log() -> EventLog {
+/// Appends `events` through the production hash-chain and tree code (see
+/// the section comment for why the append is unsigned).
+fn kat_log(events: Vec<Event>) -> EventLog {
     let mut log = EventLog::new("ctx-kat".to_owned());
-    for event in kat_events() {
+    for event in events {
         tree::append_unsigned_event(&mut log, &event).expect("append KAT event");
     }
     log
 }
 
+/// Vector 32: each of the nine events carries the fixture's 4,732-byte field,
+/// whose SHA-256 and P-384 part spec 25 prints and whose composite signature
+/// verifies over the event's canonical bytes under the reference key; each
+/// leaf is `SHA-256(0x00 || rmp_serde(Event))` and the printed value; each
+/// event's `prev_hash` is the previous leaf; and `tree::root` is the printed
+/// root, the RFC 6962 tree over the leaves: an unbalanced split of eight and
+/// one.
 #[test]
 fn vector_32_typed_leaves_and_root() {
+    let public = reference_key().public_key();
     let events = kat_events();
-    assert_eq!(events.len(), EXPECTED_LEAVES.len());
-    for (i, event) in events.iter().enumerate() {
-        let leaf = tree::leaf_hash(event).unwrap();
+    assert_eq!(events.len(), VECTOR_32.len());
+    let mut leaves = Vec::with_capacity(events.len());
+    let mut prev_hash = KAT_GENESIS_PREV_HASH;
+    for (i, (event, printed)) in events.iter().zip(&VECTOR_32).enumerate() {
         assert_eq!(
-            hex(&leaf),
-            EXPECTED_LEAVES[i],
-            "leaf {i} ({:?})",
-            event.event_type
+            event.prev_hash, prev_hash,
+            "event {i} chains to the previous leaf"
         );
+        assert_eq!(event.signature.len(), 4732, "event {i} signature field");
+        assert_eq!(
+            hex(&Sha256::digest(&event.signature)),
+            printed.field_sha256,
+            "event {i} signature field SHA-256"
+        );
+        let field = ScpSignature::decode(&event.signature).unwrap();
+        assert_eq!(
+            hex(&field.signature()[MLDSA87_SIGNATURE_LEN..]),
+            printed.der,
+            "event {i} P-384 part"
+        );
+        let canonical = compute_event_canonical_hash(event);
+        assert_active_signature(&public, &canonical, &event.signature);
+        assert!(
+            verify(
+                &public,
+                &canonical,
+                SignatureContext::Leaf,
+                field.signature()
+            )
+            .is_err(),
+            "event {i} verifies under another context string"
+        );
+        let leaf = tree::leaf_hash(event).unwrap();
         // The production leaf is RFC 6962 SHA-256(0x00 || rmp_serde(Event)).
-        assert_eq!(leaf, leaf_hash(&rmp_serde::to_vec(event).unwrap()));
+        assert_eq!(
+            leaf,
+            leaf_hash(&rmp_serde::to_vec(event).unwrap()),
+            "leaf {i}"
+        );
+        assert_eq!(hex(&leaf), printed.leaf, "leaf {i}");
+        prev_hash = leaf;
+        leaves.push(leaf);
     }
 
-    let log = kat_log();
-    assert_eq!(hex(&tree::root(&log)), EXPECTED_ROOT, "tree::root");
-
-    // The root is the RFC 6962 tree over the nine leaves: an unbalanced split
-    // of eight and one.
-    let leaves: Vec<[u8; 32]> = EXPECTED_LEAVES
-        .iter()
-        .map(|l| hex::decode(l).unwrap().try_into().unwrap())
-        .collect();
+    let log = kat_log(events);
     let level = |nodes: &[[u8; 32]]| -> Vec<[u8; 32]> {
         nodes
             .chunks(2)
@@ -509,29 +616,32 @@ fn vector_32_typed_leaves_and_root() {
             .collect()
     };
     let eight = level(&level(&level(&leaves[..8])));
-    assert_eq!(hex(&interior_hash(&eight[0], &leaves[8])), EXPECTED_ROOT);
+    assert_eq!(
+        tree::root(&log),
+        interior_hash(&eight[0], &leaves[8]),
+        "tree::root"
+    );
+    assert_eq!(hex(&tree::root(&log)), VECTOR_32_ROOT, "printed root");
 }
 
+/// Vector 33: the checkpoint's `merkle_root` is Vector 32's printed root,
+/// `tree::root` over the Vector 32 log, it covers all nine events, and its
+/// signature is a 4,732-byte field whose composite `#active` signature
+/// verifies over the §23.16.1 canonical bytes `generate_checkpoint` signs.
 #[tokio::test]
 async fn vector_33_checkpoint_root_equals_tree_root() {
-    let log = kat_log();
-    let did: scp_did::DID = ID_EVENT_LOG_ACTOR.into();
-    let key = reference_key();
+    let key = composite_key();
     let public = key.public_key();
-    let cp = checkpoint::generate_checkpoint(&log, &did, 5, &ReferenceKeySigner(key))
+    let log = kat_log(kat_events());
+    let did: scp_did::DID = ID_EVENT_LOG_ACTOR.into();
+    let cp = checkpoint::generate_checkpoint(&log, &did, 5, &CompositeEventLogSigner(key))
         .await
         .expect("generate checkpoint");
 
-    assert_eq!(
-        hex(&cp.merkle_root),
-        EXPECTED_ROOT,
-        "checkpoint merkle_root"
-    );
-    assert_eq!(cp.merkle_root, tree::root(&log));
+    assert_eq!(cp.merkle_root, tree::root(&log), "checkpoint merkle_root");
+    assert_eq!(hex(&cp.merkle_root), VECTOR_32_ROOT, "printed root");
     assert_eq!(cp.event_count, 9, "checkpoint must cover all 9 events");
 
-    // The checkpoint signature covers the §23.16.1 canonical hash. Slice S12
-    // asserts it through the production P-256 checkpoint verifier.
     let canonical = checkpoint::compute_checkpoint_canonical_hash(
         "ctx-kat",
         &did,
@@ -540,8 +650,8 @@ async fn vector_33_checkpoint_root_equals_tree_root() {
         Some(5),
         cp.timestamp,
     );
-    verify_prehash_strict(&public, &prehash(&canonical), &cp.signature)
-        .expect("checkpoint signature must verify over the §23.16.1 canonical hash");
+    assert_eq!(cp.signature.len(), 4732, "checkpoint signature field");
+    assert_active_signature(&public, &canonical, &cp.signature);
 }
 
 // ---------------------------------------------------------------------------

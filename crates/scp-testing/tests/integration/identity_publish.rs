@@ -10,9 +10,12 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use scp_crypto::p256::{P256SecretKey, sign_prehash_rfc6979};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::{CompositePublicKey, CompositeSigningKey};
+use scp_crypto::key_id::SigningAlgorithm;
+use scp_crypto::signature_field::ScpSignature;
 use scp_did::{
-    CustodyType, DID, EntryRole, Identifier, KeyAlgorithm, KeyCondition, KeyEntry, KeyRole, NodeUrl,
+    CustodyType, DID, EntryRole, Identifier, KeyAlgorithm, KeyCondition, KeyRole, NodeUrl,
 };
 use scp_identity::backend::IdentityBackend;
 use scp_identity::kel::IdentityError;
@@ -22,8 +25,8 @@ use scp_identity::network::{
 };
 use scp_kel::constants::MAX_EVENTS_PER_FRAME;
 use scp_kel::{
-    CheckStep, EventPreimage, KeyStateFields, KeyStateSnapshot, RoutingKind, SignatureForm,
-    SignerGroup, encode_preimage, node_list_routing_id, routing_id,
+    CheckStep, EventPreimage, IndexedSignature, KeyStateFields, KeyStateSnapshot, RoutingKind,
+    SignerGroup, SnapshotEntry, encode_preimage, node_list_routing_id, routing_id,
 };
 use scp_node::public_records::PublicRecordTerms;
 use scp_platform::Storage;
@@ -38,7 +41,9 @@ use scp_protocol::identity::attestation::{
     ATTESTATION_TYPE_IDENTITY_LINK, AttestationClaim, AttestationEvidence, IdentityLinkAttestation,
     registry_verification_method,
 };
-use scp_protocol::identity::attestation_p256::identity_link_digest;
+use scp_protocol::identity::attestation_composite::{
+    CompositeIdentityLinkAttestation, identity_link_preimage,
+};
 use scp_protocol::node::{
     IDENTITY_LINK_ATTESTATION_TYPE, IdentityLinkError, IdentityLinkVerdict, NodeListConfig,
     NodeListPointer, NodeListPointerConfig, NodeListRecord, NodeListSource, NodePublisher,
@@ -47,7 +52,7 @@ use scp_protocol::node::{
     encode_service_record, encode_service_record_frame, identity_link_entries,
     verify_identity_link_entry,
 };
-use scp_protocol::test_kel::{Identity, TestResult, host_point, incept, key, point};
+use scp_protocol::test_kel::{Identity, TestResult, incept, key, key_id, public_key, wrap_key_id};
 use scp_protocol::trust::attestation::RevocationStatus;
 use scp_relay_client::BlobLifetime;
 use scp_testing::nodes::{AdversarialNode, AdversarialNodeConfig, NodePolicy};
@@ -72,6 +77,14 @@ const SUBJECT: (u8, u8, u8) = (0x60, 0x61, 0x62);
 const INTERNAL: u16 = 5000;
 
 // --- the node list ---------------------------------------------------------
+
+/// The composite signature of `seed`'s key over the whole `message` under
+/// `context` (`09-security-model.md` §9.5), in its 4,732-byte field.
+fn sign(seed: u8, message: &[u8], context: SignatureContext) -> TestResult<ScpSignature> {
+    Ok(ScpSignature::from_composite(
+        &key(seed)?.sign(message, context)?,
+    )?)
+}
 
 fn operator() -> TestResult<Identity> {
     incept(0x10, ACTIVE, 0x12)?.install_hosts(&[HOST])
@@ -104,14 +117,15 @@ impl Ctx {
         let mut assignment = HostAssignment {
             operator: log.identifier,
             assign_seq: 0,
-            host_key: host_point(HOST.0),
-            host_wrap_key: host_point(HOST.1),
+            host_key_id: key_id(HOST.0)?,
+            host_wrap_key_id: wrap_key_id(HOST.1)?,
             key_state_head: log.head,
-            signature: [0; 64],
+            signature: sign(ACTIVE, b"unsigned", SignatureContext::Active)?,
         };
-        assignment.signature = sign_prehash_rfc6979(
-            &key(ACTIVE),
-            &assignment.assignment_digest(&self.genesis_hash()),
+        assignment.signature = sign(
+            ACTIVE,
+            &assignment.signed_preimage(&self.genesis_hash()),
+            SignatureContext::Active,
         )?;
         let mut urls = urls.to_vec();
         urls.sort_by(|a, b| a.as_str().cmp(b.as_str()));
@@ -119,7 +133,7 @@ impl Ctx {
             operator_set: self.set,
             rest_digest: self.rest,
             sequence,
-            assignments: vec![assignment],
+            assignments: vec![assignment.clone()],
             urls,
         })?;
         let held = HeldGenesis::for_testing(self.genesis_hash());
@@ -138,7 +152,7 @@ impl Ctx {
             operator_state: &state,
             now: SystemTime::now(),
         })?;
-        let signature = sign_prehash_rfc6979(&key(HOST.0), &request.digest())?;
+        let signature = sign(HOST.0, &request.signed_preimage(), SignatureContext::Host)?;
         record.push_signature(request.signed(signature)?)?;
         Ok(record.encode_frame())
     }
@@ -1035,7 +1049,11 @@ fn signed_record(
         sequence,
         entries,
     })?;
-    let signature = sign_prehash_rfc6979(&key(SUBJECT.1), &encoded.signing_digest())?;
+    let signature = sign(
+        SUBJECT.1,
+        encoded.signed_preimage().as_bytes(),
+        SignatureContext::Active,
+    )?;
     Ok(encode_service_record_frame(
         encoded,
         &signature,
@@ -1044,9 +1062,13 @@ fn signed_record(
 }
 
 /// An identity link attestation of `log` signed by its `#active` key.
-fn link(log: &Identity, platform: &str, handle: &str) -> TestResult<IdentityLinkAttestation> {
+fn link(
+    log: &Identity,
+    platform: &str,
+    handle: &str,
+) -> TestResult<CompositeIdentityLinkAttestation> {
     let did = DID::from(log.identifier.to_string());
-    let mut attestation = IdentityLinkAttestation {
+    let unsigned = IdentityLinkAttestation {
         id: IdentityLinkAttestation::compute_id(&did, platform, handle, 1_000),
         attestation_type: Cow::Borrowed(ATTESTATION_TYPE_IDENTITY_LINK),
         issuer: did.clone(),
@@ -1063,17 +1085,22 @@ fn link(log: &Identity, platform: &str, handle: &str) -> TestResult<IdentityLink
         revocation_status: RevocationStatus::Active,
         signature: Vec::new(),
     };
-    sign_link(&mut attestation)?;
-    Ok(attestation)
+    let signature = sign(
+        SUBJECT.1,
+        identity_link_preimage(&unsigned)?.as_bytes(),
+        SignatureContext::Active,
+    )?;
+    Ok(CompositeIdentityLinkAttestation::new(unsigned, signature))
 }
 
-/// Signs `attestation` with the subject's `#active` key.
-fn sign_link(attestation: &mut IdentityLinkAttestation) -> TestResult {
-    attestation.signature = sign_prehash_rfc6979(
-        &key(SUBJECT.1),
-        identity_link_digest(attestation)?.as_bytes(),
-    )?
-    .to_vec();
+/// Signs `attestation` again, after a field changed, with the subject's
+/// `#active` key: the composite over its whole §3.5.2 preimage.
+fn sign_link(attestation: &mut CompositeIdentityLinkAttestation) -> TestResult {
+    attestation.signature = sign(
+        SUBJECT.1,
+        attestation.signing_preimage()?.as_bytes(),
+        SignatureContext::Active,
+    )?;
     Ok(())
 }
 
@@ -1098,8 +1125,6 @@ async fn service_record_carries_verifiable_identity_links() -> TestResult {
     let urls: Vec<NodeUrl> = listed.iter().map(AdversarialNode::url).collect();
     let setup = setup(&urls, &[]).await?;
     setup.net.publish(&log.identifier, log.units()).await?;
-    // Stub — see PQ-014: the attestation and the record sign under P-256,
-    // the form main's `#active` key takes.
     let links = vec![
         link(&log, "github.com", "octocat")?,
         link(&log, "mastodon", "a")?,
@@ -1153,8 +1178,8 @@ async fn service_record_carries_verifiable_identity_links() -> TestResult {
             .iter()
             .find(|attestation| attestation.id == entry.service_endpoint)
             .ok_or("an entry names no published attestation")?;
-        // Stub — see PQ-014: verified under the P-256 `#active` key. Only
-        // the Class 1 platform's link is verified; a signed post's link
+        // Verified under the composite `#active` key. Only the Class 1
+        // platform's link is verified; a signed post's link
         // waits on the consumer's fetch of its proof (§3.5.3).
         let class_one = attestation.claim.platform == "google.com";
         assert_eq!(
@@ -1382,41 +1407,50 @@ async fn a_republication_store_error_keeps_the_observation() -> TestResult {
 
 // --- events R3 discards -------------------------------------------------------
 
+/// The root signer group every event here names: index 0, composite.
 fn root_group() -> SignerGroup {
     SignerGroup {
         indices: vec![0],
-        forms: vec![SignatureForm::Raw],
+        algorithms: vec![SigningAlgorithm::MlDsa87EcdsaP384Sha512],
     }
 }
 
-const fn entry(key: [u8; 33], role: EntryRole, condition: KeyCondition) -> KeyEntry {
-    KeyEntry {
-        key,
+fn entry(key: &CompositePublicKey, role: EntryRole, condition: KeyCondition) -> SnapshotEntry {
+    SnapshotEntry {
+        key_id: *key.key_id().as_bytes(),
         role,
         condition,
         compromised_from: 0,
         custody_type: CustodyType::Software,
-        key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+        key_algorithm: KeyAlgorithm::MlDsa87EcdsaP384Sha512,
     }
 }
 
-/// The unit `BE32(len) ‖ signed preimage ‖ signature` signed by `signer`,
-/// and its digest.
+/// The unit `BE32(len) ‖ signed preimage ‖ signature` signed by
+/// `signing_key`'s composite over the whole signed preimage under `Root`
+/// (§9.7.4.2), and its digest.
 fn signed_unit(
     preimage: &EventPreimage,
-    signing_key: &P256SecretKey,
+    signing_key: &CompositeSigningKey,
 ) -> TestResult<(Vec<u8>, [u8; 32])> {
     let signed = encode_preimage(preimage)?.signed_preimage();
     let digest: [u8; 32] = Sha256::digest(&signed).into();
+    let signature = IndexedSignature::from(ScpSignature::from_composite(
+        &signing_key.sign(&signed, SignatureContext::Root)?,
+    )?);
     let mut unit = u32::try_from(signed.len())?.to_be_bytes().to_vec();
     unit.extend_from_slice(&signed);
-    // Stub — see PQ-014: the event signs under P-256, main's form.
-    unit.extend_from_slice(&sign_prehash_rfc6979(signing_key, &digest)?);
+    unit.extend_from_slice(signature.as_bytes());
     Ok((unit, digest))
 }
 
-/// A `KeyState` at sequence 1 rotating `#active`, with `keys` listed.
-fn key_state(log: &Identity, keys: Vec<KeyEntry>) -> EventPreimage {
+/// A `KeyState` at sequence 1 rotating `#active`, with `keys` listed and
+/// `installed` carried in field 13.
+fn key_state(
+    log: &Identity,
+    keys: Vec<SnapshotEntry>,
+    installed: Vec<CompositePublicKey>,
+) -> EventPreimage {
     EventPreimage::key_state(KeyStateFields {
         identifier: log.identifier,
         sequence: 1,
@@ -1429,50 +1463,56 @@ fn key_state(log: &Identity, keys: Vec<KeyEntry>) -> EventPreimage {
             delegator: Identifier::ZERO,
         },
         seals: Vec::new(),
+        installed_keys: installed,
     })
 }
 
-fn root_entry() -> KeyEntry {
-    entry(
-        key(SUBJECT.0).public_key().to_compressed(),
+fn root_entry() -> TestResult<SnapshotEntry> {
+    Ok(entry(
+        &public_key(SUBJECT.0)?,
         EntryRole::RootMember,
         KeyCondition::Current,
-    )
+    ))
 }
 
 /// A legal rotation's content, signed by the operational `#active` key in
 /// place of the root.
 fn op_signed_key_state(log: &Identity) -> TestResult<(Vec<u8>, [u8; 32])> {
+    let installed = public_key(0x67)?;
     let preimage = key_state(
         log,
         vec![
-            root_entry(),
-            entry(point(0x67), EntryRole::Active, KeyCondition::Current),
+            root_entry()?,
+            entry(&installed, EntryRole::Active, KeyCondition::Current),
             entry(
-                point(SUBJECT.1),
+                &public_key(SUBJECT.1)?,
                 EntryRole::Active,
                 KeyCondition::Superseded,
             ),
         ],
+        vec![installed],
     );
-    signed_unit(&preimage, &key(SUBJECT.1))
+    signed_unit(&preimage, &key(SUBJECT.1)?)
 }
 
 /// A `KeyState` listing two `#active` keys `Current` (R3 indicator A26),
 /// signed by the root.
 fn a26(log: &Identity) -> TestResult<(Vec<u8>, [u8; 32])> {
+    let first = public_key(0x67)?;
+    let second = public_key(0x68)?;
     let preimage = key_state(
         log,
         vec![
-            root_entry(),
-            entry(point(0x67), EntryRole::Active, KeyCondition::Current),
+            root_entry()?,
+            entry(&first, EntryRole::Active, KeyCondition::Current),
             entry(
-                point(SUBJECT.1),
+                &public_key(SUBJECT.1)?,
                 EntryRole::Active,
                 KeyCondition::Superseded,
             ),
-            entry(point(0x68), EntryRole::Active, KeyCondition::Current),
+            entry(&second, EntryRole::Active, KeyCondition::Current),
         ],
+        vec![first, second],
     );
-    signed_unit(&preimage, &key(SUBJECT.0))
+    signed_unit(&preimage, &key(SUBJECT.0)?)
 }

@@ -22,14 +22,20 @@ use super::{
     RunningContextDomain, RunningContextReopen, RunningContextStart, create_context_store,
     open_context_store,
 };
+use crate::context::actor::composite_signer::CompositeCommandSigner;
 use crate::context::store::{ProbeClose, StoreProbe};
 use crate::crypto::wrapping::ErasedCustody;
+use scp_platform::signer::CompositeCustodySigner;
 
-/// An in-memory host custody holding one host wrapping key, and the
-/// connection fence every store it creates or opens is tracked by.
+/// An in-memory host custody for the running-context stores.
+///
+/// It holds one host wrapping key, the composite host key that signs its
+/// wraps (`05-contexts.md` §5.16.5), and the connection fence every store it
+/// creates or opens is tracked by.
 pub struct TestStoreHost {
     custody: ErasedCustody<InMemoryKeyCustody>,
     handle: KeyHandle,
+    host_key: CompositeCommandSigner,
     fence: ConnectionFence,
 }
 
@@ -40,20 +46,25 @@ impl std::fmt::Debug for TestStoreHost {
 }
 
 impl TestStoreHost {
-    /// A custody with one new host wrapping key, whose stores open under
-    /// `fence`.
+    /// A custody with one new host wrapping key and one new composite host
+    /// key, whose stores open under `fence`.
     ///
     /// # Errors
     ///
-    /// The custody's error when the key does not generate.
+    /// The custody's error when a key does not generate.
     pub async fn new(
         fence: ConnectionFence,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let custody = Arc::new(InMemoryKeyCustody::new());
-        let handle = custody.generate_keypair(KeyType::HpkeP256).await?;
+        let handle = custody.generate_keypair(KeyType::HpkeMlKem1024P384).await?;
+        let host_handle = custody.generate_keypair(KeyType::CompositeSigning).await?;
+        let host_key = CompositeCommandSigner::from_custody(
+            CompositeCustodySigner::new(Arc::clone(&custody), host_handle).await?,
+        );
         Ok(Self {
             custody: ErasedCustody(custody),
             handle,
+            host_key,
             fence,
         })
     }
@@ -83,7 +94,7 @@ impl TestStoreHost {
         path: &Path,
         genesis_hash: [u8; 32],
     ) -> Result<ContextSealedStorage, ContextStoreError> {
-        let host = HostWrapping::new(&self.custody, &self.handle).await?;
+        let host = HostWrapping::new(&self.custody, &self.handle, &self.host_key).await?;
         create_context_store(&host, self.config(path, genesis_hash)).await
     }
 
@@ -97,7 +108,7 @@ impl TestStoreHost {
         path: &Path,
         genesis_hash: [u8; 32],
     ) -> Result<ContextSealedStorage, ContextStoreError> {
-        let host = HostWrapping::new(&self.custody, &self.handle).await?;
+        let host = HostWrapping::new(&self.custody, &self.handle, &self.host_key).await?;
         open_context_store(&host, self.config(path, genesis_hash)).await
     }
 }

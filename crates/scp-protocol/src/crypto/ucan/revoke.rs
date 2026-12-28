@@ -595,32 +595,51 @@ pub trait RevocationEventLogger {
 }
 
 // ---------------------------------------------------------------------------
-// Revocation CID computation
+// UCAN identifier
 // ---------------------------------------------------------------------------
 
-/// Computes a revocation CID as the hex-encoded SHA-256 hash of the raw
-/// encoded JWT string (`header.payload.signature`).
+/// A UCAN's identifier: the hex-encoded SHA-256 hash of the token's JWS
+/// signing input, `base64url(header) "." base64url(payload)`.
 ///
-/// The raw JWT string is the canonical form: it is the exact bytes that were
-/// signed, transmitted, and stored. Hashing the raw JWT avoids the
-/// non-canonical serialization problem that arises from deserializing a
-/// payload and re-serializing it (e.g., `serde_json::to_vec` may produce
-/// different key orderings for `serde_json::Value` fields across platforms).
+/// The one identifier SCP gives a UCAN. It keys delegation proofs (`prf`)
+/// and revocation. The input is the encoded token up to its second `.`, so
+/// the signature segment is outside it (`09-security-model.md` §9.5.2 "UCAN
+/// CID computation": "The CID is computed over the UCAN payload only (not
+/// the full JWT including the signature)").
 ///
-/// This produces a fixed-length 64-character lowercase hex string regardless
-/// of token size.
+/// A composite signature has many valid values for one message (§9.5), so
+/// an identifier over the signature would give one token as many
+/// identifiers as it has signatures, and a revocation or a `prf` naming one
+/// would miss the others (PQ-014: "two valid signatures over one token give
+/// one identifier"). The signing input is the exact bytes the issuer signed,
+/// so hashing them avoids re-serializing a decoded payload, whose
+/// `serde_json::Value` fields have no one key order across platforms.
+///
+/// An input with fewer than two `.` carries no signature segment and is
+/// hashed whole. The result is 64 lowercase hex characters whatever the
+/// token's size. It is not the `CIDv1` form of §9.5.2.
 ///
 /// # Arguments
 ///
-/// * `encoded_token` - The full JWT string in `header.payload.signature` form.
+/// * `encoded_token` - The JWT string in `header.payload.signature` form.
 #[must_use]
-pub fn compute_revocation_cid(encoded_token: &str) -> String {
-    let hash = Sha256::digest(encoded_token.as_bytes());
+pub fn ucan_identifier(encoded_token: &str) -> String {
+    let hash = Sha256::digest(signing_input(encoded_token).as_bytes());
     hash.iter().fold(String::with_capacity(64), |mut acc, b| {
         use std::fmt::Write;
         let _ = write!(acc, "{b:02x}");
         acc
     })
+}
+
+/// The encoded token before its second `.`, or the whole input when it has
+/// fewer than two.
+fn signing_input(encoded_token: &str) -> &str {
+    encoded_token
+        .match_indices('.')
+        .nth(1)
+        .and_then(|(at, _)| encoded_token.get(..at))
+        .unwrap_or(encoded_token)
 }
 
 // ---------------------------------------------------------------------------
@@ -629,12 +648,12 @@ pub fn compute_revocation_cid(encoded_token: &str) -> String {
 
 /// Revokes a UCAN token within a context.
 ///
-/// Computes the revocation CID as the hex-encoded SHA-256 hash of the
-/// raw encoded JWT string, then performs the full revocation flow
-/// specified by ADR-016 acceptance criterion 5:
+/// Computes the token's identifier through [`ucan_identifier`], then
+/// performs the full revocation flow specified by ADR-016 acceptance
+/// criterion 5:
 ///
-/// 1. **CID computation** -- Computes the content-hash CID from the raw
-///    encoded token via [`compute_revocation_cid`].
+/// 1. **Identifier** -- Computes the token's identifier, over its JWS
+///    signing input, via [`ucan_identifier`].
 /// 2. **Authorization** -- Verifies the revoker is the token's issuer or the
 ///    context creator via [`RevocationAuthorizer`].
 /// 3. **Revocation** -- Adds the token CID to the context's
@@ -679,7 +698,7 @@ pub fn revoke_ucan(
     event_logger: &impl RevocationEventLogger,
 ) -> Result<String, UcanError> {
     // Step 1: Compute content-hash CID from the raw encoded JWT.
-    let token_cid = compute_revocation_cid(encoded_token);
+    let token_cid = ucan_identifier(encoded_token);
 
     // Step 2: Verify authorization.
     authorizer.authorize_revocation(&token_cid, revoker_did)?;
@@ -822,7 +841,7 @@ pub fn revoke_ucan_with_propagation(
     config: PropagationConfig,
 ) -> Result<String, UcanError> {
     // Step 1: Compute content-hash CID from the raw encoded JWT.
-    let token_cid = compute_revocation_cid(encoded_token);
+    let token_cid = ucan_identifier(encoded_token);
 
     // Step 2: Verify authorization.
     authorizer.authorize_revocation(&token_cid, revoker_did)?;
@@ -1001,7 +1020,7 @@ mod tests {
     /// Build a deterministic encoded token string for revocation tests.
     ///
     /// This is a stable fake JWT string (not cryptographically valid, but
-    /// deterministic) used to test `compute_revocation_cid` and `revoke_ucan`.
+    /// deterministic) used to test `ucan_identifier` and `revoke_ucan`.
     /// The revocation CID is computed by hashing this string, so it must be
     /// identical across test runs.
     fn test_encoded_token() -> &'static str {
@@ -1255,7 +1274,7 @@ mod tests {
         let distributor = MockDistributor::new();
         let logger = MockEventLogger::new();
         let encoded = test_encoded_token();
-        let expected_cid = compute_revocation_cid(encoded);
+        let expected_cid = ucan_identifier(encoded);
 
         let result = revoke_ucan(
             &mut list,
@@ -1296,7 +1315,7 @@ mod tests {
         let distributor = MockDistributor::new();
         let logger = MockEventLogger::new();
         let encoded = test_encoded_token();
-        let expected_cid = compute_revocation_cid(encoded);
+        let expected_cid = ucan_identifier(encoded);
 
         let result = revoke_ucan(
             &mut list,
@@ -1322,7 +1341,7 @@ mod tests {
         let distributor = MockDistributor::new();
         let logger = MockEventLogger::new();
         let encoded = test_encoded_token();
-        let expected_cid = compute_revocation_cid(encoded);
+        let expected_cid = ucan_identifier(encoded);
 
         let result = revoke_ucan(
             &mut list,
@@ -1468,7 +1487,7 @@ mod tests {
         let distributor = MockDistributor::new();
         let logger = MockEventLogger::new();
         let encoded = test_encoded_token();
-        let expected_cid = compute_revocation_cid(encoded);
+        let expected_cid = ucan_identifier(encoded);
         assert_eq!(list.state(&expected_cid), RevocationState::Active);
         revoke_ucan(
             &mut list,
@@ -1483,21 +1502,21 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // compute_revocation_cid -- content hash format
+    // ucan_identifier -- content hash format
     // -----------------------------------------------------------------------
 
     #[test]
     fn revocation_cid_is_deterministic() {
         let encoded = test_encoded_token();
-        let cid1 = compute_revocation_cid(encoded);
-        let cid2 = compute_revocation_cid(encoded);
+        let cid1 = ucan_identifier(encoded);
+        let cid2 = ucan_identifier(encoded);
         assert_eq!(cid1, cid2, "same token must produce same CID");
     }
 
     #[test]
     fn revocation_cid_is_fixed_length_hex() {
         let encoded = test_encoded_token();
-        let cid = compute_revocation_cid(encoded);
+        let cid = ucan_identifier(encoded);
         // SHA-256 hex = 64 characters.
         assert_eq!(cid.len(), 64, "revocation CID must be 64 hex chars");
         assert!(
@@ -1508,8 +1527,8 @@ mod tests {
 
     #[test]
     fn revocation_cid_differs_for_different_tokens() {
-        let cid1 = compute_revocation_cid(test_encoded_token());
-        let cid2 = compute_revocation_cid("header.different-payload.signature");
+        let cid1 = ucan_identifier(test_encoded_token());
+        let cid2 = ucan_identifier("header.different-payload.signature");
         assert_ne!(cid1, cid2, "different tokens must produce different CIDs");
     }
 
@@ -1520,8 +1539,8 @@ mod tests {
         let small_token = test_encoded_token();
         let large_token = format!("header.{}.signature", "x".repeat(10_000));
 
-        let small_cid = compute_revocation_cid(small_token);
-        let large_cid = compute_revocation_cid(&large_token);
+        let small_cid = ucan_identifier(small_token);
+        let large_cid = ucan_identifier(&large_token);
 
         // Both CIDs are the same fixed length regardless of token size.
         assert_eq!(small_cid.len(), 64);
@@ -1530,10 +1549,10 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // compute_revocation_cid -- golden value for cross-bridge consistency
+    // ucan_identifier -- golden value for cross-bridge consistency
     // -----------------------------------------------------------------------
 
-    /// Golden test: verifies that `compute_revocation_cid` produces a known,
+    /// Golden test: verifies that `ucan_identifier` produces a known,
     /// stable CID for a fixed encoded JWT string. This value serves as the
     /// canonical reference for cross-bridge consistency tests.
     ///
@@ -1550,13 +1569,18 @@ mod tests {
         const GOLDEN_TOKEN: &str =
             "eyJhbGciOiJFZERTQSJ9.eyJpc3MiOiJkaWQ6ZGh0Ono2TWtHb2xkZW5UZXN0In0.dGVzdC1zaWc";
 
-        // Golden CID: SHA-256 hex of the raw JWT string above.
+        // Golden CID: SHA-256 hex of the token's signing input, the string
+        // above before its second `.`.
         //
-        // To recompute: echo -n '<GOLDEN_TOKEN>' | sha256sum
+        // To recompute: echo -n '<GOLDEN_TOKEN before its second .>' | sha256sum
         //
         // This value MUST match any future bridge-specific revocation CID
         // tests.
-        let cid = compute_revocation_cid(GOLDEN_TOKEN);
+        let cid = ucan_identifier(GOLDEN_TOKEN);
+        assert_eq!(
+            cid,
+            "597a9f337b08190708735072464ae619e6cc5cb00792a720bb802e6f18a6efd7"
+        );
 
         // Verify format: 64 hex chars.
         assert_eq!(cid.len(), 64, "revocation CID must be 64 hex chars");
@@ -1568,13 +1592,26 @@ mod tests {
         // Verify determinism: same input produces same output.
         assert_eq!(
             cid,
-            compute_revocation_cid(GOLDEN_TOKEN),
+            ucan_identifier(GOLDEN_TOKEN),
             "revocation CID must be deterministic"
         );
 
         // Store the computed golden value for cross-bridge comparison.
-        let expected = compute_revocation_cid(GOLDEN_TOKEN);
+        let expected = ucan_identifier(GOLDEN_TOKEN);
         assert_eq!(cid, expected);
+    }
+
+    /// PQ-014 criterion 3 (`09-security-model.md` §9.5.2 "UCAN CID
+    /// computation"): the identifier does not cover the signature, so two
+    /// signature segments over one signing input give one identifier, and a
+    /// changed payload gives another.
+    #[test]
+    fn revocation_cid_does_not_cover_the_signature() {
+        let one = ucan_identifier("eyJhbGciOiJFZERTQSJ9.eyJpc3MiOiJhbGljZSJ9.c2lnLWE");
+        let two = ucan_identifier("eyJhbGciOiJFZERTQSJ9.eyJpc3MiOiJhbGljZSJ9.c2lnLWI");
+        let other = ucan_identifier("eyJhbGciOiJFZERTQSJ9.eyJpc3MiOiJib2IifQ.c2lnLWE");
+        assert_eq!(one, two);
+        assert_ne!(one, other);
     }
 
     /// Golden test: verifies that different tokens produce different CIDs.
@@ -1582,8 +1619,8 @@ mod tests {
     fn revocation_cid_golden_different_tokens() {
         let token_a = "eyJhbGciOiJFZERTQSJ9.eyJpc3MiOiJhbGljZSJ9.c2lnLWE";
         let token_b = "eyJhbGciOiJFZERTQSJ9.eyJpc3MiOiJib2IifQ.c2lnLWI";
-        let cid_a = compute_revocation_cid(token_a);
-        let cid_b = compute_revocation_cid(token_b);
+        let cid_a = ucan_identifier(token_a);
+        let cid_b = ucan_identifier(token_b);
         assert_ne!(cid_a, cid_b, "different tokens must produce different CIDs");
     }
 
@@ -1614,7 +1651,7 @@ mod tests {
         .unwrap();
 
         // The CID should be the SHA-256 of the raw JWT string.
-        let expected_cid = compute_revocation_cid(encoded);
+        let expected_cid = ucan_identifier(encoded);
         assert_eq!(cid, expected_cid);
 
         // Subsequent lookup by the same CID must find it.
@@ -1624,7 +1661,7 @@ mod tests {
         );
 
         // Re-computing the CID from the same token must also find it.
-        let recomputed_cid = compute_revocation_cid(encoded);
+        let recomputed_cid = ucan_identifier(encoded);
         assert!(
             list.is_revoked(&recomputed_cid),
             "re-computed CID must match stored revocation"
@@ -2042,7 +2079,7 @@ mod tests {
         let distributor = MockDistributor::new();
         let logger = MockEventLogger::new();
         let encoded = test_encoded_token();
-        let expected_cid = compute_revocation_cid(encoded);
+        let expected_cid = ucan_identifier(encoded);
 
         let result = revoke_ucan_with_propagation(
             &mut list,
@@ -2131,7 +2168,7 @@ mod tests {
         let distributor = FailNThenSucceedDistributor::new(1);
         let logger = MockEventLogger::new();
         let encoded = test_encoded_token();
-        let expected_cid = compute_revocation_cid(encoded);
+        let expected_cid = ucan_identifier(encoded);
 
         let result = revoke_ucan_with_propagation(
             &mut list,
@@ -2162,7 +2199,7 @@ mod tests {
         let distributor = FailingDistributor;
         let logger = MockEventLogger::new();
         let encoded = test_encoded_token();
-        let expected_cid = compute_revocation_cid(encoded);
+        let expected_cid = ucan_identifier(encoded);
 
         let result = revoke_ucan_with_propagation(
             &mut list,

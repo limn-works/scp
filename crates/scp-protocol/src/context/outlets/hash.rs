@@ -91,9 +91,9 @@ impl OutletContext {
 /// - `set_digest` is the genesis record's `set_digest` (§5.16.6).
 /// - `rest_digest_0` is the genesis record's `rest_digest` computed with
 ///   `params_hash` replaced by SHA-256(`c_0`). `c_0` is the RFC 8785 form of
-///   the genesis `ContextParams` with each `outlets` entry's signature
-///   replaced by 64 zero bytes
-///   ([`super::OutletRegistrationHeader::encode_with_zeroed_signature`]).
+///   the genesis `ContextParams` with each `outlets` entry's
+///   `signature_digest` replaced by 32 zero bytes
+///   ([`super::OutletRegistrationHeader::encode_with_zeroed_signature_digest`]).
 ///
 /// Its fields are private and its one production constructor is
 /// [`HeldGenesisOutletTerm::from_verified`], which computes both digests

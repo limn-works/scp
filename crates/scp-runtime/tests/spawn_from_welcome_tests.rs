@@ -38,6 +38,7 @@
 use std::sync::Arc;
 
 use ed25519_dalek::{Signer as _, SigningKey};
+use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
 use scp_did::{DID, SigningKeyId};
 use scp_platform::in_memory::InMemoryStorage;
 use scp_platform::testing::InMemoryKeyCustody;
@@ -50,7 +51,6 @@ use scp_protocol::context::{
     InvitationKeyMaterial,
 };
 use scp_protocol::crypto::envelope_seal::hpke_seal_invitation;
-use scp_protocol::crypto::hpke::p256::P256Point;
 
 use scp_runtime_core::context::actor::CommandSigner;
 use scp_runtime_core::context::builder::{
@@ -119,13 +119,13 @@ fn pair_resolver() -> KeyResolver {
     ])
 }
 
-/// `owner`'s wrapping key public point in `sup`, as an HPKE recipient.
-async fn wrapping_point(sup: &Arc<Supervisor>, owner: &DID) -> P256Point {
+/// `owner`'s wrapping public key in `sup`, as an HPKE recipient.
+async fn wrapping_point(sup: &Arc<Supervisor>, owner: &DID) -> MlKem1024P384PublicKey {
     let key = sup
         .load_wrapping_key_for_test(owner)
         .await
         .expect("the owner's wrapping key loads");
-    P256Point::try_from(*key.public()).expect("a wrapping key is a valid P-256 point")
+    key.public().clone()
 }
 
 /// Builds a signed [`ActorInvitationBundle`] (creator = `signer`) carrying `params`,
@@ -188,7 +188,7 @@ fn signed_bundle(
 /// through (use `None` to drive the BLACK-2J-04 precheck).
 fn seal_bundle(
     bundle: &ActorInvitationBundle,
-    recipient: &P256Point,
+    recipient: &MlKem1024P384PublicKey,
     hint_ctx: &str,
     hint_creator: &DID,
     reservation_id: ReservationId,
@@ -220,7 +220,7 @@ fn seal_join_request(
     bundle_context_id: &str,
     bundle_params: &ContextParams,
     welcome_bytes: Vec<u8>,
-    recipient: &P256Point,
+    recipient: &MlKem1024P384PublicKey,
     hint_ctx: &str,
     hint_creator: &DID,
     reservation_id: ReservationId,
@@ -534,10 +534,10 @@ enum CreatorGroup {
 /// When a join test makes Bob's wrapping custody lose his wrapping key.
 #[derive(Clone, Copy)]
 enum WrappingKeyLoss {
-    /// The join's KEM agreement (`dh_agree`) reports key-not-found without
-    /// agreeing.
+    /// The join's decapsulation (`decapsulate`) reports key-not-found without
+    /// decapsulating.
     CannotAgree,
-    /// The join's KEM agreement agrees, then custody destroys the key, so
+    /// The join's decapsulation succeeds, then custody destroys the key, so
     /// every later custody call on the handle is key-not-found.
     AfterAgree,
 }
@@ -566,10 +566,10 @@ async fn run_join_with_wrapping_key_loss(
         Arc::new(
             scp_runtime_types::crypto::key_loss_custody::KeyLossCustody::new(match loss {
                 WrappingKeyLoss::CannotAgree => {
-                    scp_runtime_types::crypto::key_loss_custody::KeyLoss::OnDhAgree
+                    scp_runtime_types::crypto::key_loss_custody::KeyLoss::OnDecapsulate
                 }
                 WrappingKeyLoss::AfterAgree => {
-                    scp_runtime_types::crypto::key_loss_custody::KeyLoss::AfterDhAgree
+                    scp_runtime_types::crypto::key_loss_custody::KeyLoss::AfterDecapsulate
                 }
             }),
         )
@@ -608,19 +608,21 @@ async fn run_join_with_wrapping_key_loss(
         ALICE_DID.to_owned(),
         std::sync::Arc::new(scp_clock::SystemClock),
     ));
-    let alice_wrapping = scp_protocol::crypto::sender_keys::generate_wrapping_keypair().0;
+    let alice_wrapping = scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+        .unwrap()
+        .0;
     let alice_owned = match creator_group {
         CreatorGroup::WrappingOnly => alice_crypto
-            .create_bare_group_owned(alice_wrapping.as_bytes())
+            .create_bare_group_owned(&alice_wrapping)
             .expect("alice creates a wrapping-only group (no 0xFF02)"),
         CreatorGroup::Honest(committed_params) => alice_crypto
             .create_mls_group_with_context(
                 &honest_ext(&group_ctx_id, &committed_params),
-                alice_wrapping.as_bytes(),
+                &alice_wrapping,
             )
             .expect("alice creates the SCP context group (0xFF02)"),
         CreatorGroup::Raw(raw) => alice_crypto
-            .create_mls_group_with_raw_context_params(raw, alice_wrapping.as_bytes())
+            .create_mls_group_with_raw_context_params(raw, &alice_wrapping)
             .expect("alice creates a group over raw 0xFF02 bytes"),
     };
     let add_output = alice_welcome_for_bob(&group_ctx_bytes, alice_owned, &kp_public_bytes);
@@ -1311,9 +1313,9 @@ async fn second_spawn_reusing_a_consumed_reservation_is_rejected() {
     let alice_owned = alice_crypto
         .create_mls_group_with_context(
             &honest_ext(&ctx_id, &joiner_params()),
-            scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
-                .0
-                .as_bytes(),
+            &scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+                .unwrap()
+                .0,
         )
         .unwrap();
     let add_output = alice_welcome_for_bob(&ctx_bytes, alice_owned, &kp_public_bytes);
@@ -1390,9 +1392,9 @@ fn alice_welcome_for(context_id: &str, kp_public_bytes: &[u8]) -> (Arc<NodeMlsFa
     let alice_owned = alice_crypto
         .create_mls_group_with_context(
             &honest_ext(context_id, &joiner_params()),
-            scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
-                .0
-                .as_bytes(),
+            &scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+                .unwrap()
+                .0,
         )
         .expect("alice creates the SCP context group (0xFF02)");
     let add_output = alice_welcome_for_bob(&ctx_bytes, alice_owned, kp_public_bytes);
@@ -1940,7 +1942,7 @@ async fn slow_confirm_consume_times_out_rolls_back_and_releases_the_lock() {
 
     let (sup, _bob_crypto) = bob_supervisor(None);
     let bob_recipient = wrapping_point(&sup, &bob).await;
-    let reserved = bob_recipient;
+    let reserved = bob_recipient.clone();
 
     // Inject a fake key-package store for Bob whose `ConfirmConsume` handler
     // holds the reply channel open and sleeps far past `LIFECYCLE_TIMEOUT`
@@ -1956,7 +1958,7 @@ async fn slow_confirm_consume_times_out_rolls_back_and_releases_the_lock() {
                 // The open reads the reservation's `0xFF01` before the lock;
                 // the fake answers with Bob's wrapping key, so the open passes.
                 KeyPackageCommand::ReservedWrappingKey { reply, .. } => {
-                    let _ = reply.send(Ok(reserved));
+                    let _ = reply.send(Ok(reserved.clone()));
                 }
                 KeyPackageCommand::ConfirmConsume { reply, .. } => {
                     // Keep `reply` alive (so the caller's reply await stays
@@ -2724,9 +2726,9 @@ async fn join_with_edited_bundle(
     let alice_owned = alice_crypto
         .create_mls_group_with_context(
             &honest_ext(&ctx_id, committed),
-            scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
-                .0
-                .as_bytes(),
+            &scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+                .unwrap()
+                .0,
         )
         .expect("alice creates the SCP context group (0xFF02)");
     let welcome =
@@ -3412,14 +3414,10 @@ async fn invite_member_round_trip_stands_up_a_bidirectional_joiner() {
     // deferral). The `Sealed` bundle is the SAME `SealedInvitation` wire type the
     // joiner consumes below — directly usable as the join input with no re-boxing
     // (the runtime `WelcomeJoinRequest` reads its `enc`/`ciphertext` straight off
-    // the bundle). The enc is a 65-byte uncompressed DHKEM(P-256) point (§9.16.2).
+    // the bundle). The enc is a 1,665-byte MLKEM1024-P384 enc (§9.16.2).
     let InviteMemberOutcome::Sealed { bundle, .. } = outcome;
-    assert_eq!(
-        bundle.enc.len(),
-        65,
-        "the sealed enc is a 65-byte P-256 point"
-    );
-    assert_eq!(bundle.enc[0], 0x04, "the sealed enc is uncompressed SEC1");
+    scp_crypto::mlkem1024p384::MlKem1024P384Enc::from_bytes(&bundle.enc)
+        .expect("the sealed enc is a 1,665-byte MLKEM1024-P384 enc");
     let enc = bundle.enc;
     let ciphertext = bundle.ciphertext;
 
@@ -4204,9 +4202,9 @@ async fn spawn_from_welcome_rejects_creator_substitution_before_admin_install() 
     let alice_owned = alice_crypto
         .create_mls_group_with_context(
             &honest_ext(&ctx_id, &params),
-            scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
-                .0
-                .as_bytes(),
+            &scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+                .unwrap()
+                .0,
         )
         .expect("alice creates the honest SCP context group committing creator=Alice");
     let add_output = alice_welcome_for_bob(&ctx_bytes, alice_owned, &kp_public_bytes);
@@ -5012,9 +5010,9 @@ async fn spawn_from_welcome_joiner_is_active_and_send_capable() {
     let alice_owned = alice_crypto
         .create_mls_group_with_context(
             &honest_ext(&group_ctx_id, &joiner_params()),
-            scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
-                .0
-                .as_bytes(),
+            &scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+                .unwrap()
+                .0,
         )
         .expect("alice creates the SCP context group (0xFF02)");
     let add_output = alice_welcome_for_bob(&group_ctx_bytes, alice_owned, &kp_public_bytes);
@@ -5531,19 +5529,20 @@ fn alice_supervisor_counting_bob_deliveries(
     (sup, deliveries)
 }
 
-/// A wrapping public key Mallory controls: the public half of an `HpkeP256`
-/// key in Mallory's own test custody.
-async fn mallory_wrapping_public_key() -> [u8; 65] {
+/// A wrapping public key Mallory controls: the public half of an
+/// `HpkeMlKem1024P384` key in Mallory's own test custody.
+async fn mallory_wrapping_public_key() -> MlKem1024P384PublicKey {
     let custody = InMemoryKeyCustody::new();
     let handle = custody
-        .generate_keypair(KeyType::HpkeP256)
+        .generate_keypair(KeyType::HpkeMlKem1024P384)
         .await
-        .expect("mallory's custody makes an HpkeP256 key");
+        .expect("mallory's custody makes an MLKEM1024-P384 key");
     let public = custody
         .public_key(&handle)
         .await
         .expect("mallory's custody holds the key");
-    <[u8; 65]>::try_from(public.as_bytes()).expect("an HpkeP256 public key is 65 bytes")
+    MlKem1024P384PublicKey::from_bytes(public.as_bytes())
+        .expect("an MLKEM1024-P384 public key is a valid 1,665-byte key")
 }
 
 fn bob_credential() -> scp_mls::credential::ScpCredential {
@@ -5553,7 +5552,7 @@ fn bob_credential() -> scp_mls::credential::ScpCredential {
 
 /// Mallory's `KeyPackage` in Bob's name, with Mallory's wrapping key in `0xFF01`
 /// and no `0xFF03`.
-fn unattested_key_package_for_bob(mallory_wrap: &[u8; 65]) -> Vec<u8> {
+fn unattested_key_package_for_bob(mallory_wrap: &MlKem1024P384PublicKey) -> Vec<u8> {
     use openmls::prelude::tls_codec::Serialize as _;
     let (bundle, _signer, _provider) = scp_mls::group::generate_key_package_with_context_params(
         &bob_credential(),
@@ -5566,7 +5565,7 @@ fn unattested_key_package_for_bob(mallory_wrap: &[u8; 65]) -> Vec<u8> {
 
 /// Mallory's `KeyPackage` in Bob's name, with Mallory's wrapping key in `0xFF01`
 /// and an `0xFF03` that names Bob but is signed by Mallory's `#active` key.
-async fn mallory_signed_key_package_for_bob(mallory_wrap: &[u8; 65]) -> Vec<u8> {
+async fn mallory_signed_key_package_for_bob(mallory_wrap: &MlKem1024P384PublicKey) -> Vec<u8> {
     use scp_runtime_types::crypto::mls::test_support::MintAttestedForTest as _;
     scp_runtime_types::crypto::mls::production_backend::ProductionMlsBackend::new(Arc::new(
         scp_clock::SystemClock,
@@ -5580,7 +5579,7 @@ async fn mallory_signed_key_package_for_bob(mallory_wrap: &[u8; 65]) -> Vec<u8> 
 /// Mallory's `KeyPackage` in Bob's name, with Mallory's leaf keys and wrapping
 /// key, carrying the `0xFF03` attestation copied from Bob's genuine
 /// `KeyPackage` `bob_kp`.
-fn grafted_key_package_for_bob(bob_kp: &[u8], mallory_wrap: &[u8; 65]) -> Vec<u8> {
+fn grafted_key_package_for_bob(bob_kp: &[u8], mallory_wrap: &MlKem1024P384PublicKey) -> Vec<u8> {
     use openmls::prelude::tls_codec::Serialize as _;
     use openmls::prelude::{
         BasicCredential, CredentialWithKey, Extensions, KeyPackage, OpenMlsProvider as _,
@@ -6106,9 +6105,10 @@ async fn assert_join_left_no_trace(
 }
 
 /// `invite_member` seals the invitation to the `0xFF01` of the invitee's
-/// KeyPackage, which is the invitee's wrapping key, with a 65-byte
-/// uncompressed DHKEM(P-256) enc. The ciphertext opens with an agreement on
-/// that key's custody handle and with no other key of the same custody.
+/// KeyPackage, which is the invitee's wrapping key, with a 1,665-byte
+/// MLKEM1024-P384 enc (`09-security-model.md` §9.5). The ciphertext opens with
+/// a decapsulation on that key's custody handle and with no other key of the
+/// same custody.
 #[tokio::test]
 async fn invite_member_seals_to_the_invitee_key_package_wrapping_key() {
     let ctx_id = ctx_hex(0xe1);
@@ -6125,71 +6125,60 @@ async fn invite_member_seals_to_the_invitee_key_package_wrapping_key() {
         .await
         .expect("bob's KeyPackage verifies and carries 0xFF01");
     assert_eq!(
-        advertised.as_bytes(),
+        &advertised,
         wrapping_key.public(),
         "the KeyPackage's 0xFF01 is bob's wrapping key"
     );
 
-    assert_eq!(req.sealed_bundle_enc.len(), 65, "the enc is a P-256 point");
     assert_eq!(
-        req.sealed_bundle_enc[0], 0x04,
-        "the enc is uncompressed SEC1"
+        req.sealed_bundle_enc.len(),
+        scp_crypto::mlkem1024p384::ENC_LEN,
+        "the enc is an MLKEM1024-P384 enc"
     );
-    let enc = scp_protocol::crypto::hpke::p256::validate_enc(&req.sealed_bundle_enc)
-        .expect("the enc is on the curve");
+    scp_crypto::mlkem1024p384::MlKem1024P384Enc::from_bytes(&req.sealed_bundle_enc)
+        .expect("the enc's P-384 part is on the curve");
 
     let custody = bob_sup
         .testing_wrapping_custody()
         .expect("the test supervisor's in-memory wrapping custody");
-    let open_with = |dh: scp_platform::traits::SharedSecret, public: [u8; 65]| {
-        scp_protocol::crypto::envelope_seal::hpke_open_invitation_with_external_dh(
+    let open_with = |shared: &scp_crypto::mlkem1024p384::KemSharedSecret| {
+        scp_protocol::crypto::envelope_seal::hpke_open_invitation(
             &req.sealed_bundle_ct,
-            dh.as_bytes(),
-            &scp_protocol::crypto::hpke::p256::P256Point::try_from(&public[..])
-                .expect("the wrapping key is a P-256 point"),
-            &enc,
+            shared,
             &ctx_id,
             ALICE_DID,
         )
     };
 
-    let dh = custody
-        .dh_agree(wrapping_key.handle_for_test(), enc.as_bytes())
+    let shared = custody
+        .decapsulate(wrapping_key.handle_for_test(), &req.sealed_bundle_enc)
         .await
-        .expect("the wrapping handle agrees");
-    let wire =
-        open_with(dh, *wrapping_key.public()).expect("the wrapping key opens the invitation");
+        .expect("the wrapping handle decapsulates");
+    let wire = open_with(&shared).expect("the wrapping key opens the invitation");
     let bundle = scp_protocol::context::ActorInvitationBundle::from_wire_bytes(&wire)
         .expect("the plaintext is the invitation bundle");
     assert_eq!(bundle.creator_did, DID::from(ALICE_DID));
 
     let other = custody
-        .generate_keypair(KeyType::HpkeP256)
+        .generate_keypair(KeyType::HpkeMlKem1024P384)
         .await
-        .expect("a second P-256 key");
-    let other_public: [u8; 65] = custody
-        .public_key(&other)
+        .expect("a second MLKEM1024-P384 key");
+    let other_shared = custody
+        .decapsulate(&other, &req.sealed_bundle_enc)
         .await
-        .expect("its public key")
-        .as_bytes()
-        .try_into()
-        .expect("65 bytes");
-    let other_dh = custody
-        .dh_agree(&other, enc.as_bytes())
-        .await
-        .expect("the other handle agrees");
+        .expect("the other handle decapsulates");
     assert!(
-        open_with(other_dh, other_public).is_err(),
-        "another P-256 key of the same custody cannot open the invitation"
+        open_with(&other_shared).is_err(),
+        "another wrapping key of the same custody cannot open the invitation"
     );
 }
 
 /// The join opens only through the handle of the joiner's own wrapping key,
-/// read from its record. (i) The record names another P-256 key of the same
+/// read from its record. (i) The record names another wrapping key of the same
 /// custody: the three-way check refuses it as `InvalidKeyPackage`, since the
 /// reserved `0xFF01` differs. (ii) The record names an Ed25519 handle: the
 /// load refuses it as `WrappingKeyHandleInvalid`, since custody reports a
-/// 32-byte key, not the record's 65-byte point. (iii) The record is right and
+/// 32-byte key, not the record's 1,665-byte MLKEM1024-P384 key. (iii) The record is right and
 /// the ciphertext is tampered: the AEAD refuses it as `CryptoFailed`. Each
 /// leaves the reservation live, and the untampered invitation then joins.
 #[tokio::test]
@@ -6210,8 +6199,8 @@ async fn sealed_invitation_opens_only_through_the_invitee_wrapping_handle() {
         .load_wrapping_key_for_test(&bob)
         .await
         .expect("bob's wrapping key");
-    let (genuine_handle, genuine_public) = (*genuine.handle_for_test(), *genuine.public());
-    let point_record = |handle: scp_platform::traits::KeyHandle, public: [u8; 65]| {
+    let (genuine_handle, genuine_public) = (*genuine.handle_for_test(), genuine.public().clone());
+    let point_record = |handle: scp_platform::traits::KeyHandle, public: MlKem1024P384PublicKey| {
         let storage = Arc::clone(&storage);
         let bob_sup = Arc::clone(&bob_sup);
         let bob = bob.clone();
@@ -6228,23 +6217,24 @@ async fn sealed_invitation_opens_only_through_the_invitee_wrapping_handle() {
         }
     };
 
-    // (i) Another P-256 key of the same custody.
+    // (i) Another wrapping key of the same custody.
     let other = custody
-        .generate_keypair(KeyType::HpkeP256)
+        .generate_keypair(KeyType::HpkeMlKem1024P384)
         .await
-        .expect("a second P-256 key");
-    let other_public: [u8; 65] = custody
-        .public_key(&other)
-        .await
-        .expect("its public key")
-        .as_bytes()
-        .try_into()
-        .expect("65 bytes");
+        .expect("a second MLKEM1024-P384 key");
+    let other_public = MlKem1024P384PublicKey::from_bytes(
+        custody
+            .public_key(&other)
+            .await
+            .expect("its public key")
+            .as_bytes(),
+    )
+    .expect("an MLKEM1024-P384 public key");
     point_record(other, other_public).await;
     let err = bob_sup
         .spawn_actor_from_welcome(bob.clone(), copy_request(&req))
         .await
-        .expect_err("another P-256 key cannot open the invitation");
+        .expect_err("another wrapping key cannot open the invitation");
     assert!(
         matches!(
             err,
@@ -6259,7 +6249,7 @@ async fn sealed_invitation_opens_only_through_the_invitee_wrapping_handle() {
         .generate_keypair(KeyType::Ed25519)
         .await
         .expect("an Ed25519 key");
-    point_record(ed25519, genuine_public).await;
+    point_record(ed25519, genuine_public.clone()).await;
     let err = bob_sup
         .spawn_actor_from_welcome(bob.clone(), copy_request(&req))
         .await
@@ -6307,22 +6297,22 @@ async fn join_rejects_a_reservation_whose_wrapping_key_differs_from_the_custody_
     let ctx_id = ctx_hex(0xe3);
     let bob = DID::from(BOB_DID);
     let custody =
-        Arc::new(scp_runtime_types::crypto::dh_counting_custody::DhCountingCustody::new());
+        Arc::new(scp_runtime_types::crypto::kem_counting_custody::KemCountingCustody::new());
     let bob_sup = bob_supervisor_over(None, fresh_mls_storage(), &custody);
     let (reservation_id, _, req) = alice_invites_bob(&ctx_id, &bob_sup).await;
 
     let substitute = custody
         .inner
-        .generate_keypair(KeyType::HpkeP256)
+        .generate_keypair(KeyType::HpkeMlKem1024P384)
         .await
-        .expect("a substitute P-256 key");
+        .expect("a substitute MLKEM1024-P384 key");
     let substitute_public = custody
         .inner
         .public_key(&substitute)
         .await
         .expect("its public key");
     custody.set_public_key_fault(Some(
-        scp_runtime_types::crypto::dh_counting_custody::PublicKeyFault::Bytes(
+        scp_runtime_types::crypto::kem_counting_custody::PublicKeyFault::Bytes(
             substitute_public.as_bytes().to_vec(),
         ),
     ));
@@ -6337,7 +6327,7 @@ async fn join_rejects_a_reservation_whose_wrapping_key_differs_from_the_custody_
         ),
         "expected InvalidKeyPackage, got {err:?}"
     );
-    assert_eq!(custody.dh_calls(), 0, "no agreement runs");
+    assert_eq!(custody.decapsulate_calls(), 0, "no agreement runs");
     assert_join_left_no_trace(&bob_sup, &bob, &reservation_id, &ctx_id).await;
 
     custody.set_public_key_fault(None);
@@ -6347,7 +6337,7 @@ async fn join_rejects_a_reservation_whose_wrapping_key_differs_from_the_custody_
         .expect("with the custody answering truthfully, the same invitation joins");
 }
 
-/// When the wrapping key's record names a P-256 key other than the reserved
+/// When the wrapping key's record names a wrapping key other than the reserved
 /// KeyPackage's `0xFF01`, and custody agrees with the record, the join
 /// refuses before any agreement as `InvalidKeyPackage`, and the reservation
 /// stays live.
@@ -6356,23 +6346,24 @@ async fn join_rejects_a_reserved_wrapping_key_that_differs_from_the_recorded_key
     let ctx_id = ctx_hex(0xea);
     let bob = DID::from(BOB_DID);
     let custody =
-        Arc::new(scp_runtime_types::crypto::dh_counting_custody::DhCountingCustody::new());
+        Arc::new(scp_runtime_types::crypto::kem_counting_custody::KemCountingCustody::new());
     let bob_sup = bob_supervisor_over(None, fresh_mls_storage(), &custody);
     let (reservation_id, _, req) = alice_invites_bob(&ctx_id, &bob_sup).await;
 
     let other = custody
         .inner
-        .generate_keypair(KeyType::HpkeP256)
+        .generate_keypair(KeyType::HpkeMlKem1024P384)
         .await
-        .expect("a second P-256 key");
-    let other_public: [u8; 65] = custody
-        .inner
-        .public_key(&other)
-        .await
-        .expect("its public key")
-        .as_bytes()
-        .try_into()
-        .expect("65 bytes");
+        .expect("a second MLKEM1024-P384 key");
+    let other_public = MlKem1024P384PublicKey::from_bytes(
+        custody
+            .inner
+            .public_key(&other)
+            .await
+            .expect("its public key")
+            .as_bytes(),
+    )
+    .expect("an MLKEM1024-P384 public key");
     bob_sup.wrapping_keys_for_test().remove(&bob);
     scp_runtime_core::store::wrapping_key::store_wrapping_key_handle_for_test(
         bob_sup
@@ -6397,18 +6388,19 @@ async fn join_rejects_a_reserved_wrapping_key_that_differs_from_the_recorded_key
         ),
         "expected InvalidKeyPackage, got {err:?}"
     );
-    assert_eq!(custody.dh_calls(), 0, "no agreement runs");
+    assert_eq!(custody.decapsulate_calls(), 0, "no agreement runs");
     assert_join_left_no_trace(&bob_sup, &bob, &reservation_id, &ctx_id).await;
 }
 
-/// A custody that reports a 33-byte wrapping public key fails the join as
+/// A custody that reports a 33-byte wrapping public key, not a 1,665-byte
+/// MLKEM1024-P384 key, fails the join as
 /// `InvalidKeyPackage` before any agreement, and the reservation stays live.
 #[tokio::test]
-async fn join_rejects_a_custody_wrapping_public_key_that_is_not_a_p256_point() {
+async fn join_rejects_a_custody_wrapping_public_key_that_is_not_an_mlkem1024_p384_key() {
     let ctx_id = ctx_hex(0xeb);
     let bob = DID::from(BOB_DID);
     let custody =
-        Arc::new(scp_runtime_types::crypto::dh_counting_custody::DhCountingCustody::new());
+        Arc::new(scp_runtime_types::crypto::kem_counting_custody::KemCountingCustody::new());
     let bob_sup = bob_supervisor_over(None, fresh_mls_storage(), &custody);
     let (reservation_id, _, req) = alice_invites_bob(&ctx_id, &bob_sup).await;
     let good = bob_sup
@@ -6417,7 +6409,9 @@ async fn join_rejects_a_custody_wrapping_public_key_that_is_not_a_p256_point() {
         .expect("bob's wrapping key");
 
     custody.set_public_key_fault(Some(
-        scp_runtime_types::crypto::dh_counting_custody::PublicKeyFault::Bytes(good[..33].to_vec()),
+        scp_runtime_types::crypto::kem_counting_custody::PublicKeyFault::Bytes(
+            good.as_bytes()[..33].to_vec(),
+        ),
     ));
     let err = bob_sup
         .spawn_actor_from_welcome(bob.clone(), copy_request(&req))
@@ -6430,7 +6424,7 @@ async fn join_rejects_a_custody_wrapping_public_key_that_is_not_a_p256_point() {
         ),
         "expected InvalidKeyPackage, got {err:?}"
     );
-    assert_eq!(custody.dh_calls(), 0, "no agreement runs");
+    assert_eq!(custody.decapsulate_calls(), 0, "no agreement runs");
     assert_join_left_no_trace(&bob_sup, &bob, &reservation_id, &ctx_id).await;
 }
 
@@ -6438,7 +6432,7 @@ async fn join_rejects_a_custody_wrapping_public_key_that_is_not_a_p256_point() {
 #[derive(Clone, Copy, Debug)]
 enum HangingCall {
     PublicKey,
-    DhAgree,
+    Decapsulate,
 }
 
 /// A join whose wrapping-key custody call `call` never answers holds no
@@ -6449,7 +6443,7 @@ async fn join_times_out_on_a_hanging_custody(call: HangingCall, seed: u8) {
     let ctx_id = ctx_hex(seed);
     let bob = DID::from(BOB_DID);
     let custody =
-        Arc::new(scp_runtime_types::crypto::dh_counting_custody::DhCountingCustody::new());
+        Arc::new(scp_runtime_types::crypto::kem_counting_custody::KemCountingCustody::new());
     let bob_sup = bob_supervisor_over(None, fresh_mls_storage(), &custody);
     let (reservation_id, _, req) = alice_invites_bob(&ctx_id, &bob_sup).await;
 
@@ -6458,9 +6452,9 @@ async fn join_times_out_on_a_hanging_custody(call: HangingCall, seed: u8) {
     tokio::time::pause();
     match call {
         HangingCall::PublicKey => custody.set_public_key_fault(Some(
-            scp_runtime_types::crypto::dh_counting_custody::PublicKeyFault::Hang,
+            scp_runtime_types::crypto::kem_counting_custody::PublicKeyFault::Hang,
         )),
-        HangingCall::DhAgree => custody.set_dh_hang(true),
+        HangingCall::Decapsulate => custody.set_decapsulate_hang(true),
     }
     let entered = custody.hang_entered();
     let joining = tokio::spawn({
@@ -6494,7 +6488,7 @@ async fn join_times_out_on_a_hanging_custody(call: HangingCall, seed: u8) {
     assert_join_left_no_trace(&bob_sup, &bob, &reservation_id, &ctx_id).await;
 
     custody.set_public_key_fault(None);
-    custody.set_dh_hang(false);
+    custody.set_decapsulate_hang(false);
     bob_sup
         .spawn_actor_from_welcome(bob, req)
         .await
@@ -6508,11 +6502,11 @@ async fn join_times_out_when_custody_never_answers_public_key() {
     join_times_out_on_a_hanging_custody(HangingCall::PublicKey, 0xec).await;
 }
 
-/// A custody whose `dh_agree` never answers times the join out as
+/// A custody whose `decapsulate` never answers times the join out as
 /// `Custody(TimedOut)` with no bootstrap lock taken.
 #[tokio::test]
-async fn join_times_out_when_custody_never_answers_dh_agree() {
-    join_times_out_on_a_hanging_custody(HangingCall::DhAgree, 0xed).await;
+async fn join_times_out_when_custody_never_answers_decapsulate() {
+    join_times_out_on_a_hanging_custody(HangingCall::Decapsulate, 0xed).await;
 }
 
 /// A custody that cannot agree with the wrapping key fails the join as
@@ -6587,7 +6581,7 @@ async fn invite_then_restart_joiner_then_join_opens_with_the_reloaded_custody_ha
     let ctx_id = ctx_hex(0xe7);
     let bob = DID::from(BOB_DID);
     let custody =
-        Arc::new(scp_runtime_types::crypto::dh_counting_custody::DhCountingCustody::new());
+        Arc::new(scp_runtime_types::crypto::kem_counting_custody::KemCountingCustody::new());
     let storage = fresh_mls_storage();
     let before = bob_supervisor_over(None, Arc::clone(&storage), &custody);
     let (_, _, req) = alice_invites_bob(&ctx_id, &before).await;
@@ -6596,12 +6590,16 @@ async fn invite_then_restart_joiner_then_join_opens_with_the_reloaded_custody_ha
     drop(before);
 
     let after = bob_supervisor_over(None, storage, &custody);
-    let dh_before = custody.dh_calls();
+    let dh_before = custody.decapsulate_calls();
     after
         .spawn_actor_from_welcome(bob.clone(), req)
         .await
         .expect("the restarted joiner opens the invitation");
-    assert_eq!(custody.dh_calls() - dh_before, 1, "the join agrees once");
+    assert_eq!(
+        custody.decapsulate_calls() - dh_before,
+        1,
+        "the join agrees once"
+    );
     assert_eq!(custody.generate_calls(), 1, "the restart generated no key");
     let reloaded = after
         .load_wrapping_key_for_test(&bob)
@@ -6628,7 +6626,7 @@ async fn join_after_restart_with_a_custody_that_lost_the_wrapping_key_fails_befo
     let (reservation_id, _, req) = alice_invites_bob(&ctx_id, &before).await;
     drop(before);
 
-    let lost = Arc::new(scp_runtime_types::crypto::dh_counting_custody::DhCountingCustody::new());
+    let lost = Arc::new(scp_runtime_types::crypto::kem_counting_custody::KemCountingCustody::new());
     let after = bob_supervisor_over(None, Arc::clone(&storage), &lost);
     let err = after
         .spawn_actor_from_welcome(bob.clone(), req)
@@ -6641,7 +6639,7 @@ async fn join_after_restart_with_a_custody_that_lost_the_wrapping_key_fails_befo
         ),
         "expected WrappingKeyHandleInvalid, got {err:?}"
     );
-    assert_eq!(lost.dh_calls(), 0, "no agreement runs");
+    assert_eq!(lost.decapsulate_calls(), 0, "no agreement runs");
     assert_eq!(
         lost.generate_calls(),
         0,
@@ -6667,41 +6665,51 @@ async fn join_after_restart_with_a_custody_that_lost_the_wrapping_key_fails_befo
 /// well-formed enc then joins.
 #[tokio::test]
 async fn join_rejects_a_malformed_enc_before_keypackage_consumption() {
+    use scp_crypto::mlkem1024p384::{ENC_LEN, MLKEM1024_CIPHERTEXT_LEN};
     let ctx_id = ctx_hex(0xe9);
     let bob = DID::from(BOB_DID);
     let custody =
-        Arc::new(scp_runtime_types::crypto::dh_counting_custody::DhCountingCustody::new());
+        Arc::new(scp_runtime_types::crypto::kem_counting_custody::KemCountingCustody::new());
     let bob_sup = bob_supervisor_over(None, fresh_mls_storage(), &custody);
     let (reservation_id, _, req) = alice_invites_bob(&ctx_id, &bob_sup).await;
-    let good: [u8; 65] = req
-        .sealed_bundle_enc
-        .as_slice()
-        .try_into()
-        .expect("a 65-byte enc");
+    let good = req.sealed_bundle_enc.clone();
+    assert_eq!(
+        good.len(),
+        ENC_LEN,
+        "the invitation carries a 1,665-byte enc"
+    );
 
-    // p, the P-256 field prime.
-    let p: [u8; 32] = [
-        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff,
-    ];
-    let with = |edit: &dyn Fn(&mut [u8; 65])| {
-        let mut enc = good;
+    // The enc is the ML-KEM-1024 ciphertext followed by an uncompressed
+    // P-384 point `0x04 || x || y`; `point` is the offset of its tag byte.
+    let point = MLKEM1024_CIPHERTEXT_LEN;
+    // p, the P-384 field prime.
+    let p = hex::decode(
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+    )
+    .expect("the P-384 field prime is hex");
+    let with = |edit: &dyn Fn(&mut [u8])| {
+        let mut enc = good.clone();
         edit(&mut enc);
-        enc.to_vec()
+        enc
     };
-    let compressed = |tag: u8| [&[tag][..], &good[1..33]].concat();
+    let compressed = |tag: u8| [&good[..point], &[tag][..], &good[point + 1..point + 49]].concat();
     let cases: Vec<(&str, Vec<u8>)> = vec![
-        ("32 bytes", good[..32].to_vec()),
-        ("64 bytes", good[1..].to_vec()),
-        ("66 bytes", [good.as_slice(), &[0]].concat()),
+        ("one byte short", good[..ENC_LEN - 1].to_vec()),
+        ("one byte long", [good.as_slice(), &[0]].concat()),
+        ("a 65-byte P-256 enc", good[..65].to_vec()),
         ("a single 0x00", vec![0x00]),
-        ("65 bytes led by 0x00", with(&|e| e[0] = 0x00)),
-        ("33-byte 0x02 compressed", compressed(0x02)),
-        ("33-byte 0x03 compressed", compressed(0x03)),
-        ("x = p", with(&|e| e[1..33].copy_from_slice(&p))),
-        ("y = p", with(&|e| e[33..65].copy_from_slice(&p))),
-        ("off the curve", with(&|e| e[64] ^= 0x01)),
+        ("the point led by 0x00", with(&|e| e[point] = 0x00)),
+        ("a 0x02 compressed point", compressed(0x02)),
+        ("a 0x03 compressed point", compressed(0x03)),
+        (
+            "x = p",
+            with(&|e| e[point + 1..point + 49].copy_from_slice(&p)),
+        ),
+        (
+            "y = p",
+            with(&|e| e[point + 49..point + 97].copy_from_slice(&p)),
+        ),
+        ("off the curve", with(&|e| e[ENC_LEN - 1] ^= 0x01)),
     ];
     let calls_before = custody.calls();
     for (name, enc) in cases {

@@ -34,7 +34,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub use broadcast::{
     BroadcastEnvelope, BroadcastKey, BroadcastKeyEpochAdvance, BroadcastReplayDetector,
-    SealBroadcastParams, SigningPayloadFields, broadcast_envelope_digest,
+    SealBroadcastParams, SigningPayloadFields, broadcast_envelope_preimage,
     build_broadcast_key_hpke_aad, build_broadcast_key_hpke_info, build_broadcast_signing_payload,
     compute_provenance_hash, encrypt_broadcast, generate_broadcast_key, generate_broadcast_nonce,
     open_broadcast, open_broadcast_key, open_broadcast_trusted, rotate_broadcast_key,

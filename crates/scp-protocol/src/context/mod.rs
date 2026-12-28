@@ -121,11 +121,10 @@ pub use group_context_extension::{
     ScpContextBindingError, ScpContextGenesis, StateOrigin, verify_state,
 };
 pub use host_assignment::{
-    AnchoredAssignment, AssignmentInForce, AssignmentKeyField, AssignmentList, AssignmentListError,
-    AssignmentListField, ChainRecordAt, CompressedPoint, CurrentAssignment, HOST_ASSIGN_TAG,
-    HOST_ASSIGNMENT_LEN, HostAssignment, HostAssignmentError, InForceError, NoCurrentAssignment,
-    NotACompressedPoint, VerifiedAssignment, VoidCause, assignments_in_force_at,
-    current_assignment, void_cause,
+    AnchoredAssignment, AssignmentInForce, AssignmentList, AssignmentListError,
+    AssignmentListField, ChainRecordAt, CurrentAssignment, HOST_ASSIGN_TAG, HOST_ASSIGNMENT_LEN,
+    HostAssignment, HostAssignmentError, InForceError, NoCurrentAssignment, VerifiedAssignment,
+    VoidCause, assignments_in_force_at, current_assignment, void_cause,
 };
 pub use inclusion_path::InclusionPath;
 pub use invitation_bundle::{
@@ -157,7 +156,7 @@ pub use params::{
 pub use reattestation::{
     CountedReattestation, CoveredEntries, HEAD_REATTEST_TAG, HeadReattestation, ReattestCheck,
     ReattestError, ReattestSig, ReattestTarget, SignRefusal, SignableInput, head_reattest_digest,
-    reattestation_signable,
+    head_reattest_preimage, reattestation_signable,
 };
 pub use refusal_reason::{RefusalReason, UnknownRefusalReason};
 pub use roles::{
@@ -604,12 +603,12 @@ pub enum ContextError {
     #[error("the attestation signing handle is not the owner's resolved #active key")]
     AttestationSignerNotActiveKey,
 
-    /// A sealed invitation's HPKE `enc` is not a valid DHKEM(P-256) point
-    /// (`09-security-model.md` §9.5, §9.16.2 Open step 1): wrong length, not
-    /// uncompressed SEC1, off the curve, or the identity. It is rejected before
+    /// A sealed invitation's HPKE `enc` is not a valid MLKEM1024-P384 `enc`
+    /// (`09-security-model.md` §9.5, §9.16.2 Open step 1): not 1,665 bytes,
+    /// or a P-384 part off the curve or the identity. It is rejected before
     /// any custody call, so nothing is opened or consumed. The payload is the
     /// validator's reason.
-    #[error("invitation enc is not a valid P-256 point: {0}")]
+    #[error("invitation enc is not a valid MLKEM1024-P384 enc: {0}")]
     InvitationEncMalformed(String),
 
     /// A transport operation failed during messaging.

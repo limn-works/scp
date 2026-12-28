@@ -64,7 +64,7 @@ use scp_event_log::payload::KeyPositionRecordedPayload;
 use scp_kel::ValidatedChain;
 use sha2::{Digest, Sha256};
 
-pub use advance::KeyHistoryAdvance;
+pub use advance::{ADVANCE_LENGTH_PREFIX_BYTES, KeyHistoryAdvance};
 pub use authority::{
     AuthorityInput, CommitSender, ProposalByReference, ProposalKind, ProposalSender,
     check_authority, signer_leaf_is_current,
@@ -95,6 +95,7 @@ pub use tree::{EpochTree, EpochTreeFields, EpochTreeLeaf};
 use crate::context::governance::state::GovernanceState;
 use crate::context::leaf_owner::LeafOwner;
 use crate::jcs::SafeInteger;
+use crate::node::frame::{MAX_RECORD_FRAME_VALUE_LEN, RECORD_FRAME_PREFIX_LEN};
 
 /// The MLS proposal type of a `KeyHistoryAdvance` (`09-security-model.md`
 /// §9.18.7).
@@ -103,9 +104,24 @@ pub const KEY_HISTORY_ADVANCE_PROPOSAL_TYPE: u16 = 0xF000;
 /// The most `KeyHistoryAdvance` proposals one Commit carries (§9.18.17).
 pub const MAX_KEY_ADVANCES_PER_COMMIT: usize = 13;
 
-/// The most bytes the `KeyHistoryAdvance` bodies of one Commit total
-/// (§9.18.17).
-pub const MAX_KEY_ADVANCE_BYTES_PER_COMMIT: usize = 131_072;
+/// The longest key-event record frame, 262,144 bytes (§9.10.12).
+///
+/// It is the 33-byte prefix and a `value` of at most `Max blob size` − 33
+/// bytes, the bound [`crate::node::key_events::encode_key_event_frame`] and
+/// the frame decoder hold every frame to.
+///
+/// `09-security-model.md` §9.18.17's `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` row
+/// names it in prose, "a frame that carries it takes at most 262,144", and
+/// derives the advance bound from it (§9.7.1, "Where advances ride"). One
+/// event of `MAX_EVENT_BYTES` (245,760) with its 4-byte length prefix and
+/// the frame's 20-byte `value` header fits within it.
+pub const MAX_KEY_EVENT_FRAME_BYTES: usize = RECORD_FRAME_PREFIX_LEN + MAX_RECORD_FRAME_VALUE_LEN;
+
+/// The most bytes the `KeyHistoryAdvance` bodies of one Commit total, two
+/// bodies that each carry a full key-event frame and its length prefix,
+/// 524,296 bytes (§9.18.17; §9.7.1, "Where advances ride").
+pub const MAX_KEY_ADVANCE_BYTES_PER_COMMIT: usize =
+    2 * (MAX_KEY_EVENT_FRAME_BYTES + ADVANCE_LENGTH_PREFIX_BYTES);
 
 /// The most positions pending with one `staged_by` after a Commit
 /// (§9.18.17).

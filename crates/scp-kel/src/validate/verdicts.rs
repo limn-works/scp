@@ -13,18 +13,21 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
-use crate::{IndexedSignature, IndexedSignatureError, SignatureForm, verify_indexed};
+use scp_crypto::key_id::{SigningAlgorithm, SigningPublicKey};
+
+use crate::{IndexedSignature, IndexedSignatureError, verify_indexed};
 
 /// The one operation that verifies an indexed signature. The production
 /// implementation is [`Strict`]; a counting implementation in this module's
 /// tests checks the per-index bound.
 pub(super) trait Verify {
-    /// Verifies `signature` under `key` over `digest` in the declared form.
+    /// Verifies `signature` under `key` over the event's whole signed
+    /// preimage, of the algorithm field 7 names.
     fn verify(
         &mut self,
-        key: &[u8; 33],
-        digest: &[u8; 32],
-        declared: SignatureForm,
+        key: &SigningPublicKey,
+        signed_preimage: &[u8],
+        declared: SigningAlgorithm,
         signature: &IndexedSignature,
     ) -> Result<(), IndexedSignatureError>;
 }
@@ -35,20 +38,23 @@ pub(super) struct Strict;
 impl Verify for Strict {
     fn verify(
         &mut self,
-        key: &[u8; 33],
-        digest: &[u8; 32],
-        declared: SignatureForm,
+        key: &SigningPublicKey,
+        signed_preimage: &[u8],
+        declared: SigningAlgorithm,
         signature: &IndexedSignature,
     ) -> Result<(), IndexedSignatureError> {
-        verify_indexed(key, digest, declared, signature)
+        verify_indexed(key, signed_preimage, declared, signature)
     }
 }
 
 /// The key set one signer group verifies against (§9.7.4.2, *The key set
-/// each signer group verifies against*), by index, with its threshold.
+/// each signer group verifies against*), by index, with its threshold. Each
+/// key is one a validated chain tied to its `key_id`: a root member's key
+/// from the field 13 that installed it, or a revealed key whose commitment
+/// matched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct KeySet {
-    pub(super) keys: BTreeMap<u8, [u8; 33]>,
+    pub(super) keys: BTreeMap<u8, SigningPublicKey>,
     pub(super) threshold: u32,
 }
 
@@ -85,9 +91,9 @@ pub(super) struct GroupVerdicts<'u> {
     /// list first names each.
     order: Vec<u8>,
     /// The first signature the signer index list names at each index, with
-    /// the form field 7 declares for it. A later signature under an index
+    /// the algorithm field 7 names for it. A later signature under an index
     /// already present is never stored.
-    first: BTreeMap<u8, (SignatureForm, &'u IndexedSignature)>,
+    first: BTreeMap<u8, (SigningAlgorithm, &'u IndexedSignature)>,
     /// The verdict at each index verified so far.
     verdicts: BTreeMap<u8, Result<(), IndexedSignatureError>>,
 }
@@ -97,13 +103,13 @@ impl<'u> GroupVerdicts<'u> {
     /// `signatures`, verifying against `keys`.
     pub(super) fn new(
         keys: KeySet,
-        signers: impl IntoIterator<Item = (u8, SignatureForm, &'u IndexedSignature)>,
+        signers: impl IntoIterator<Item = (u8, SigningAlgorithm, &'u IndexedSignature)>,
     ) -> Self {
         let mut order = Vec::new();
         let mut first = BTreeMap::new();
-        for (index, form, signature) in signers {
+        for (index, algorithm, signature) in signers {
             if let Entry::Vacant(slot) = first.entry(index) {
-                slot.insert((form, signature));
+                slot.insert((algorithm, signature));
                 order.push(index);
             }
         }
@@ -121,21 +127,23 @@ impl<'u> GroupVerdicts<'u> {
     fn verdict(
         &mut self,
         verifier: &mut impl Verify,
-        digest: &[u8; 32],
+        signed_preimage: &[u8],
         index: u8,
     ) -> Option<&Result<(), IndexedSignatureError>> {
         let key = self.keys.keys.get(&index)?;
-        let &(form, signature) = self.first.get(&index)?;
+        let &(algorithm, signature) = self.first.get(&index)?;
         Some(match self.verdicts.entry(index) {
             Entry::Occupied(verdict) => verdict.into_mut(),
-            Entry::Vacant(slot) => slot.insert(verifier.verify(key, digest, form, signature)),
+            Entry::Vacant(slot) => {
+                slot.insert(verifier.verify(key, signed_preimage, algorithm, signature))
+            }
         })
     }
 
     /// Sub-check 7b for one group: whether the signatures that verify at
     /// distinct indices of its key set reach its threshold. It stops at the
     /// threshold, and step 9 verifies the rest.
-    pub(super) fn verified(&mut self, verifier: &mut impl Verify, digest: &[u8; 32]) -> bool {
+    pub(super) fn verified(&mut self, verifier: &mut impl Verify, signed_preimage: &[u8]) -> bool {
         let threshold = self.keys.threshold;
         let mut count = 0usize;
         for position in 0..self.order.len() {
@@ -145,7 +153,7 @@ impl<'u> GroupVerdicts<'u> {
             let Some(&index) = self.order.get(position) else {
                 break;
             };
-            if matches!(self.verdict(verifier, digest, index), Some(Ok(()))) {
+            if matches!(self.verdict(verifier, signed_preimage, index), Some(Ok(()))) {
                 count = count.saturating_add(1);
             }
         }
@@ -157,18 +165,18 @@ impl<'u> GroupVerdicts<'u> {
     pub(super) fn all_verify(
         &mut self,
         verifier: &mut impl Verify,
-        digest: &[u8; 32],
+        signed_preimage: &[u8],
     ) -> Result<(), Unverified> {
         for position in 0..self.order.len() {
             let Some(&index) = self.order.get(position) else {
                 break;
             };
-            match self.verdict(verifier, digest, index) {
+            match self.verdict(verifier, signed_preimage, index) {
                 Some(Ok(())) => {}
                 Some(Err(error)) => {
                     return Err(Unverified::Failed {
                         index,
-                        error: error.clone(),
+                        error: *error,
                     });
                 }
                 None => return Err(Unverified::OutsideKeySet { index }),
@@ -193,7 +201,10 @@ pub(super) enum Unverified {
 
 #[cfg(test)]
 mod tests {
+    use scp_crypto::slh_dsa::SlhDsaPublicKey;
+
     use super::*;
+    use scp_crypto::slh_dsa::SlhDsaSignature;
 
     /// Counts calls and accepts every signature.
     struct Counting(usize);
@@ -201,9 +212,9 @@ mod tests {
     impl Verify for Counting {
         fn verify(
             &mut self,
-            _: &[u8; 33],
-            _: &[u8; 32],
-            _: SignatureForm,
+            _: &SigningPublicKey,
+            _: &[u8],
+            _: SigningAlgorithm,
             _: &IndexedSignature,
         ) -> Result<(), IndexedSignatureError> {
             self.0 = self.0.saturating_add(1);
@@ -211,47 +222,50 @@ mod tests {
         }
     }
 
-    fn keys() -> KeySet {
-        KeySet {
-            keys: BTreeMap::from([(0, [2; 33])]),
+    /// A one-member key set at threshold 1. Every 48-byte string is an
+    /// SLH-DSA-SHA2-192s public key, and the counting verifier reads none.
+    fn keys() -> Result<KeySet, scp_crypto::slh_dsa::SlhDsaError> {
+        Ok(KeySet {
+            keys: BTreeMap::from([(
+                0,
+                SigningPublicKey::SlhDsaSha2_192s(SlhDsaPublicKey::from_bytes(&[2; 48])?),
+            )]),
             threshold: 1,
-        }
+        })
     }
 
-    fn raw() -> IndexedSignature {
-        IndexedSignature::Raw { signature: [7; 64] }
+    fn signature() -> IndexedSignature {
+        IndexedSignature::SlhDsa(SlhDsaSignature::from_bytes(&[7; 16_224]))
     }
+
+    const ALGORITHM: SigningAlgorithm = SigningAlgorithm::SlhDsaSha2_192s;
 
     #[test]
-    fn one_group_verifies_a_repeated_index_once() {
-        let signature = raw();
-        let mut group = GroupVerdicts::new(
-            keys(),
-            (0..500).map(|_| (0u8, SignatureForm::Raw, &signature)),
-        );
+    fn one_group_verifies_a_repeated_index_once() -> Result<(), scp_crypto::slh_dsa::SlhDsaError> {
+        let signature = signature();
+        let mut group = GroupVerdicts::new(keys()?, (0..500).map(|_| (0u8, ALGORITHM, &signature)));
         let mut counting = Counting(0);
-        assert!(group.verified(&mut counting, &[0; 32]));
-        assert_eq!(group.all_verify(&mut counting, &[0; 32]), Ok(()));
+        assert!(group.verified(&mut counting, b"preimage"));
+        assert_eq!(group.all_verify(&mut counting, b"preimage"), Ok(()));
         assert_eq!(counting.0, 1);
+        Ok(())
     }
 
     #[test]
-    fn no_index_outside_the_key_set_is_verified() {
-        let signature = raw();
+    fn no_index_outside_the_key_set_is_verified() -> Result<(), scp_crypto::slh_dsa::SlhDsaError> {
+        let signature = signature();
         let mut group = GroupVerdicts::new(
-            keys(),
-            [
-                (5u8, SignatureForm::Raw, &signature),
-                (0u8, SignatureForm::Raw, &signature),
-            ],
+            keys()?,
+            [(5u8, ALGORITHM, &signature), (0u8, ALGORITHM, &signature)],
         );
         let mut counting = Counting(0);
-        assert!(group.verified(&mut counting, &[0; 32]));
+        assert!(group.verified(&mut counting, b"preimage"));
         assert_eq!(counting.0, 1);
         assert_eq!(
-            group.all_verify(&mut counting, &[0; 32]),
+            group.all_verify(&mut counting, b"preimage"),
             Err(Unverified::OutsideKeySet { index: 5 })
         );
         assert_eq!(counting.0, 1);
+        Ok(())
     }
 }

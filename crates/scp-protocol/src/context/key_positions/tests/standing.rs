@@ -5,7 +5,7 @@
 //! written from §9.7.1's conditions: the key state at the head lists the
 //! attested key `Current` in `#active`, the head chain carries no abandoning
 //! `CommitmentRollover`, and the key was installed at or above the latest
-//! `RootRecovery`. `identity_x(r)` lists `point(2)` as `#active` at 0 and
+//! `RootRecovery`. `identity_x(r)` lists `point(2)?` as `#active` at 0 and
 //! `point(10 + k − 1)` at each later `seq` k.
 
 use scp_event_log::payload::Heads;
@@ -15,13 +15,13 @@ use super::super::{
 };
 use super::{
     Commit, Identity, Receivers, TestResult, attested, body, committer, head_of, held_by,
-    identity_x, incept, member, points, tail, tree_of,
+    identity_x, incept, member, point, points, tail, tree_of,
 };
 
-/// X's log for the cut-off trace: K (`point(40)`) installed at 4, host
-/// events at 5 to 8, K′ (`point(41)`) installed at 9, which drops K, a host
+/// X's log for the cut-off trace: K (`point(40)?`) installed at 4, host
+/// events at 5 to 8, K′ (`point(41)?`) installed at 9, which drops K, a host
 /// event at 10, a `RootRecovery` at 11 that keeps K′ `Current`, and K″
-/// (`point(42)`) installed at 12.
+/// (`point(42)?`) installed at 12.
 pub(super) fn recovered_x() -> TestResult<Identity> {
     identity_x(3)?
         .rotate(40)?
@@ -51,7 +51,7 @@ pub(super) fn recovery_recorded(x: &Identity) -> TestResult<Receivers> {
 fn each_condition_of_current_decides_the_standing() -> TestResult {
     let x = identity_x(3)?;
     let receivers = held_by(&x)?;
-    let [current, superseded] = points([12, 11]);
+    let [current, superseded] = points([12, 11])?;
     assert_eq!(
         receivers.standing(attested(&x.identifier, &current)),
         LeafStanding::Current
@@ -82,7 +82,7 @@ fn each_condition_of_current_decides_the_standing() -> TestResult {
         receivers.position(&a.identifier)?.shape(),
         PositionShape::Contested
     );
-    let [under_a, under_b] = points([40, 41]);
+    let [under_a, under_b] = points([40, 41])?;
     for key in [&under_a, &under_b] {
         assert_eq!(
             receivers.standing(attested(&a.identifier, key)),
@@ -104,7 +104,7 @@ fn each_condition_of_current_decides_the_standing() -> TestResult {
         receivers.position(&a.identifier)?.presented(),
         [head_of(&c)?]
     );
-    let under_c = points([43])[0];
+    let under_c = point(43)?;
     assert_eq!(
         receivers.standing(attested(&a.identifier, &under_c)),
         LeafStanding::Stale(StaleCause::Presented)
@@ -128,7 +128,7 @@ fn a_held_position_without_its_chain_refuses_the_leaf() -> TestResult {
             chains: None,
         },
     );
-    let current = points([12])[0];
+    let current = point(12)?;
     assert_eq!(
         missing.leaf_standing(
             attested(&x.identifier, &current),
@@ -146,7 +146,7 @@ fn a_held_position_without_its_chain_refuses_the_leaf() -> TestResult {
 fn an_abandoning_rollover_makes_every_leaf_stale() -> TestResult {
     let before = identity_x(3)?;
     let mut receivers = held_by(&before)?;
-    let current = points([12])[0];
+    let current = point(12)?;
     assert_eq!(
         receivers.standing(attested(&before.identifier, &current)),
         LeafStanding::Current
@@ -172,7 +172,7 @@ fn an_abandoning_rollover_makes_every_leaf_stale() -> TestResult {
 #[test]
 fn a_recorded_recovery_cuts_off_every_leaf_placed_before_it() -> TestResult {
     let x = recovered_x()?;
-    let [k, k1, k2] = points([40, 41, 42]);
+    let [k, k1, k2] = points([40, 41, 42])?;
     let mut receivers = Receivers::new()?;
     receivers.commit(&Commit::at(1, &[x.identifier], vec![body(&x, 0, 11)?]))?;
     assert_eq!(
@@ -216,7 +216,7 @@ fn a_recorded_recovery_cuts_off_every_leaf_placed_before_it() -> TestResult {
 #[test]
 fn the_recovery_rule_reads_the_installing_event() -> TestResult {
     let x = recovered_x()?;
-    let [k1, k2] = points([41, 42]);
+    let [k1, k2] = points([41, 42])?;
     let mut receivers = recovery_recorded(&x)?;
     receivers.commit(&Commit::at(3, &[x.identifier], vec![body(&x, 12, 13)?]))?;
     assert_eq!(
@@ -242,7 +242,10 @@ fn installing_sequence_names_the_event_that_installed_the_key() -> TestResult {
         scp_kel::EntryVerdict::Valid { chains } => chains.single().cloned().ok_or("one chain")?,
         other => return Err(format!("expected a valid chain, got {other:?}").into()),
     };
-    let [inception_active, k, k1, k2, host, unlisted] = points([2, 40, 41, 42, 60, 77]);
+    let [inception_active, k, k1, k2, host, unlisted] =
+        [2, 40, 41, 42, 60, 77].map(crate::test_kel::key_id);
+    let [inception_active, k, k1, k2, host, unlisted] =
+        [inception_active?, k?, k1?, k2?, host?, unlisted?];
     assert_eq!(installing_sequence(&chain, &inception_active), Some(0));
     assert_eq!(installing_sequence(&chain, &k), Some(4));
     assert_eq!(installing_sequence(&chain, &k1), Some(9));
@@ -259,7 +262,7 @@ fn installing_sequence_names_the_event_that_installed_the_key() -> TestResult {
 fn standing_is_per_leaf_and_placing_a_leaf_changes_no_other() -> TestResult {
     let x = identity_x(3)?;
     let mut receivers = held_by(&x)?;
-    let [current, superseded] = points([12, 11]);
+    let [current, superseded] = points([12, 11])?;
     let keys = [
         attested(&x.identifier, &current),
         attested(&x.identifier, &superseded),
@@ -286,7 +289,7 @@ fn a_winning_branch_keeps_a_key_it_lists_current() -> TestResult {
     let losing = base.clone().rotate(60)?;
     let winning = base.rollover(70)?;
     let mut receivers = held_by(&losing)?;
-    let [kept, losing_only] = points([12, 60]);
+    let [kept, losing_only] = points([12, 60])?;
     assert_eq!(
         receivers.standing(attested(&losing.identifier, &losing_only)),
         LeafStanding::Current
@@ -325,7 +328,7 @@ fn a_lost_branch_makes_its_leaves_stale() -> TestResult {
         .install_hosts(&[(64, 65)])?;
     let rotating = base.clone().rollover(70)?.rotate(51)?;
     let keeping = base.rollover(71)?;
-    let [k, rotated] = points([12, 51]);
+    let [k, rotated] = points([12, 51])?;
 
     let mut receivers = held_by(&main)?;
     assert_eq!(head_of(&main)?.seq, 6);
@@ -372,7 +375,7 @@ fn a_pending_position_is_held_until_it_lapses() -> TestResult {
     let y = incept(0x31, 0x32, 0x33)?;
     let mut receivers = Receivers::new()?;
     receivers.commit(&Commit::at(1, &[], vec![tail(&y, 0)?]))?;
-    let key = points([0x32])[0];
+    let key = point(0x32)?;
     let tree = tree_of(committer(), &[]);
     assert_eq!(
         receivers.standing_in(attested(&y.identifier, &key), &tree, 1),

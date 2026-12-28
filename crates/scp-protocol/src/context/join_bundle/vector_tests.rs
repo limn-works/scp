@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::context::metadata::StructuralMetadata;
 use crate::context::metadata::tests::vector_111_structural;
-use crate::context::test_fixtures::spec_bytes;
+use crate::context::test_fixtures::{spec_bytes, vector_101_genesis_hash, vector_103_confirmation};
 use crate::test_kel::TestResult;
 
 fn sha256(parts: &[&[u8]]) -> [u8; 32] {
@@ -36,17 +36,51 @@ fn structural_metadata_matches_vector_147() -> TestResult {
     Ok(())
 }
 
+/// Vector 103's confirmation, under the signature spec 25 prints, is the
+/// printed one: its fields before the signature, its `founding_digest` and
+/// its SHA-256; it reads back to itself.
+#[test]
+fn vector_103_founding_confirmation_matches() -> TestResult {
+    let confirmation = vector_103_confirmation()?;
+    let bytes = confirmation.encode();
+    assert_eq!(bytes.len(), 4828);
+    assert_eq!(
+        bytes.get(..96),
+        Some(
+            spec_bytes(
+                "founding_confirmation (4828 bytes), operator ‖ key_state_head ‖ entry_digest_2:"
+            )?
+            .as_slice()
+        )
+    );
+    assert_eq!(
+        confirmation.founding_digest(&vector_101_genesis_hash()?),
+        spec_digest("founding_digest:")?
+    );
+    assert_eq!(
+        sha256(&[bytes.as_slice()]),
+        spec_digest("founding_confirmation SHA-256:")?
+    );
+    assert_eq!(FoundingConfirmation::decode(&bytes)?, confirmation);
+    Ok(())
+}
+
 /// Vector 147's founding confirmations are `BE32(1) ‖` Vector 103's
-/// confirmation, and read and write back to the same bytes.
+/// confirmation, whose SHA-256 Vector 147 prints, and read and write back
+/// to the same bytes.
 #[test]
 fn vector_147_founding_confirmations_match() -> TestResult {
-    let bytes = spec_bytes("founding confirmations (164 bytes):")?;
-    let confirmations = FoundingConfirmations::decode(&bytes)?;
-    let vector_103 =
-        FoundingConfirmation::decode(&spec_bytes("founding_confirmation (160 bytes):")?)?;
-    assert_eq!(confirmations.as_slice(), [vector_103]);
-    assert_eq!(confirmations.encode(), bytes);
-    assert_eq!(FoundingConfirmations::new(vec![vector_103])?, confirmations);
+    let vector_103 = vector_103_confirmation()?;
+    let confirmations = FoundingConfirmations::new(vec![vector_103.clone()])?;
+    let bytes = confirmations.encode();
+    assert_eq!(bytes.len(), 4832);
+    assert_eq!(
+        sha256(&[bytes.as_slice()]),
+        spec_digest("founding confirmations: 4832 bytes, SHA-256")?
+    );
+    let decoded = FoundingConfirmations::decode(&bytes)?;
+    assert_eq!(decoded.as_slice(), std::slice::from_ref(&vector_103));
+    assert_eq!(decoded, confirmations);
     Ok(())
 }
 

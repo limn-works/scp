@@ -7,8 +7,8 @@
 //! statement that binds **all four** of the leaf's own public keys — the
 //! 2,689-byte composite leaf `signature_key`, the two 1,665-byte
 //! MLKEM1024-P384 HPKE keys (the `LeafNode` ratchet-tree `encryption_key` and
-//! the `KeyPackage` `init_key`), and the 65-byte DHKEM(P-256) `scp_wrapping_key`
-//! (`0xFF01`) `wrapping_key` — to the member's `did`
+//! the `KeyPackage` `init_key`), and the 1,665-byte MLKEM1024-P384
+//! `scp_wrapping_key` (`0xFF01`) `wrapping_key` — to the member's `did`
 //! (§9.5.2). The attestation rides in the leaf as an MLS `LeafNode` extension,
 //! mirroring [`crate::wrapping_extension`] (`scp_wrapping_key`, `0xFF01`).
 //!
@@ -107,10 +107,9 @@ pub(crate) const LEAF_SIGNATURE_KEY_SIZE: usize = scp_crypto::composite::PUBLIC_
 pub(crate) const HPKE_PUBLIC_KEY_SIZE: usize =
     scp_protocol::crypto::hpke::mlkem1024p384::PUBLIC_KEY_LEN;
 
-/// Size of the `scp_wrapping_key` (`0xFF01`) value: a 65-byte uncompressed
-/// SEC1 P-256 point.
-// Stub — see PQ-007: the wrapping key becomes a 1,665-byte MLKEM1024-P384 key.
-pub(crate) const WRAPPING_KEY_SIZE: usize = 65;
+/// Size of the `scp_wrapping_key` (`0xFF01`) value: a 1,665-byte
+/// MLKEM1024-P384 public key (§9.5).
+pub(crate) const WRAPPING_KEY_SIZE: usize = crate::wrapping_extension::WRAPPING_KEY_SIZE;
 
 /// Size of the attester's resolved Ed25519 `#active` key, which
 /// verifies the signature until identity signing moves to P-256 (SCP-315).
@@ -187,8 +186,8 @@ pub struct KeyPackageAttestation {
     /// [`leaf_encryption_key`](Self::leaf_encryption_key); distinctness is a
     /// `KeyPackage`-only property.
     pub init_key: [u8; HPKE_PUBLIC_KEY_SIZE],
-    /// The `scp_wrapping_key` (`0xFF01`) LeafNode-extension value: a 65-byte
-    /// DHKEM(P-256) public key used for §9.16 per-sender-key wrapping (§9.5.2 field 5).
+    /// The `scp_wrapping_key` (`0xFF01`) LeafNode-extension value: a 1,665-byte
+    /// MLKEM1024-P384 public key used for §9.16 per-sender-key wrapping (§9.5.2 field 5).
     pub wrapping_key: [u8; WRAPPING_KEY_SIZE],
     /// Which DID verification method signed this attestation: always
     /// `#active` (§9.5.2 field 6, §9.7.1 check 1).
@@ -296,7 +295,7 @@ impl KeyPackageAttestation {
     /// - non-UTF-8 `did` or `signing_key_id`,
     /// - a `leaf_signature_key` that is not a composite public key, an
     ///   `encryption_key` or `init_key` that is not an MLKEM1024-P384 public
-    ///   key, or a `wrapping_key` that is not an uncompressed P-256 point, and
+    ///   key, or a `wrapping_key` that is not an MLKEM1024-P384 public key, and
     /// - a `signing_key_id` that is not exactly `"#active"` (§9.7.1 check 1: a
     ///   `KeyPackage` attestation is signed by the Active Signing Key only).
     ///
@@ -314,7 +313,7 @@ impl KeyPackageAttestation {
         let leaf_signature_key = cursor.take_composite_key("leaf_signature_key")?;
         let leaf_encryption_key = cursor.take_hpke_key("leaf_encryption_key")?;
         let init_key = cursor.take_hpke_key("init_key")?;
-        let wrapping_key = cursor.take_point("wrapping_key")?;
+        let wrapping_key = cursor.take_hpke_key("wrapping_key")?;
 
         let skid_bytes = cursor.take_var_bytes()?;
         let skid_str = core::str::from_utf8(skid_bytes)
@@ -720,7 +719,7 @@ pub fn leaf_facts(key_package: &KeyPackage) -> Result<KeyPackageLeafFacts, MlsEr
         encryption_key: leaf_encryption_key(leaf.encryption_key())?,
         init_key: leaf_public_key(key_package.hpke_init_key().as_slice())?,
         wrapping_key: crate::wrapping_extension::extract_wrapping_key(leaf.extensions())?
-            .map(|point| *point.as_bytes()),
+            .map(|key| *key.as_bytes()),
         not_before: lifetime.not_before(),
         not_after: lifetime.not_after(),
         attestation: KeyPackageAttestation::extract_attestation(leaf.extensions())?,
@@ -823,15 +822,6 @@ impl<'a> Cursor<'a> {
             .map_err(|e| ext_err(format!("scp_keypackage_attestation {field}: {e}")))
     }
 
-    /// Takes a 65-byte public key and validates it as an uncompressed P-256
-    /// point, naming `field` in the error.
-    fn take_point(&mut self, field: &str) -> Result<[u8; WRAPPING_KEY_SIZE], MlsError> {
-        let bytes = self.take(WRAPPING_KEY_SIZE)?;
-        scp_protocol::crypto::hpke::p256::P256Point::try_from(bytes)
-            .map(|point| *point.as_bytes())
-            .map_err(|e| ext_err(format!("scp_keypackage_attestation {field}: {e}")))
-    }
-
     /// Reads a 4-byte big-endian length prefix, then that many bytes.
     fn take_var_bytes(&mut self) -> Result<&'a [u8], MlsError> {
         let len_bytes = self.take(LEN_PREFIX_SIZE)?;
@@ -891,14 +881,9 @@ mod tests {
             .as_bytes()
     }
 
-    /// A P-256 wrapping key from a fixed seed byte.
+    /// An MLKEM1024-P384 wrapping key from a fixed seed byte.
     fn wrapping_key(byte: u8) -> [u8; WRAPPING_KEY_SIZE] {
-        scp_crypto::p256::P256SecretKey::from_seed(
-            scp_crypto::p256::SeedLabel::TestVectorKey,
-            &[byte; 32],
-        )
-        .public_key()
-        .to_uncompressed()
+        *crate::test_wrapping::wrapping_key(byte).as_bytes()
     }
 
     /// An eight-field attestation over fixed keys of the `0xF014` leaf sizes,
@@ -923,11 +908,14 @@ mod tests {
     fn eight_field_preimage_layout() {
         let att = eight_field_attestation();
         let preimage = att.signing_preimage();
-        assert_eq!(preimage.len(), 30 + 60 + 2689 + 1665 + 1665 + 65 + 11 + 16);
+        assert_eq!(
+            preimage.len(),
+            30 + 60 + 2689 + 1665 + 1665 + 1665 + 11 + 16
+        );
         let keys = 30 + 60;
         assert_eq!(&preimage[keys..keys + 2689], &att.leaf_signature_key[..]);
         assert_eq!(
-            &preimage[keys + 2689 + 2 * 1665..keys + 2689 + 2 * 1665 + 65],
+            &preimage[keys + 2689 + 2 * 1665..keys + 2689 + 3 * 1665],
             &att.wrapping_key[..]
         );
     }
@@ -952,17 +940,15 @@ mod tests {
             start + LEAF_SIGNATURE_KEY_SIZE,
             start + LEAF_SIGNATURE_KEY_SIZE + HPKE_PUBLIC_KEY_SIZE,
             start + LEAF_SIGNATURE_KEY_SIZE + 2 * HPKE_PUBLIC_KEY_SIZE,
+            start + LEAF_SIGNATURE_KEY_SIZE + 2 * HPKE_PUBLIC_KEY_SIZE + WRAPPING_KEY_SIZE,
         ];
         let mut rows = Vec::new();
-        // The last byte of fields 2 to 4 is the P-384 point's last `y` byte.
+        // The last byte of fields 2 to 5 is the P-384 point's last `y` byte.
         for end in ends {
             let mut body = valid.clone();
             body[end - 1] ^= 0x01;
             rows.push(body);
         }
-        let mut wrong_prefix = valid;
-        wrong_prefix[ends[2]] = 0x02;
-        rows.push(wrong_prefix);
         for (position, body) in rows.into_iter().enumerate() {
             assert!(
                 matches!(
@@ -1178,7 +1164,6 @@ mod tests {
     // == verify_attestation (§9.7.1 "the checks") ============================
 
     use ed25519_dalek::{Signer, SigningKey};
-    use rand::{RngCore, rngs::OsRng};
 
     const ISSUED: u64 = 1_700_000_000;
     const EXPIRES: u64 = 1_700_086_400; // ISSUED + 86_400 (1 day)
@@ -1200,16 +1185,9 @@ mod tests {
             .as_bytes()
     }
 
-    /// A fresh P-256 wrapping key from a CSPRNG seed.
+    /// A fresh MLKEM1024-P384 wrapping key.
     fn rand_wrap_key() -> [u8; WRAPPING_KEY_SIZE] {
-        let mut seed = [0u8; 32];
-        OsRng.fill_bytes(&mut seed);
-        scp_crypto::p256::P256SecretKey::from_seed(
-            scp_crypto::p256::SeedLabel::TestVectorKey,
-            &seed,
-        )
-        .public_key()
-        .to_uncompressed()
+        *crate::test_wrapping::fresh_wrapping_key().as_bytes()
     }
 
     /// Signs `att` in place under `signer`, over its §9.5.1 `signing_hash()`

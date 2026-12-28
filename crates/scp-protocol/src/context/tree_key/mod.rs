@@ -17,10 +17,13 @@ mod error;
 
 use std::collections::BTreeMap;
 
-use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::{CompositePublicKey, PUBLIC_KEY_LEN, verify as verify_composite};
+use scp_crypto::signature_field::ScpSignature;
 use scp_did::{Identifier, SigningKeyId};
 
 use crate::context::key_positions::{AttestedKey, LeafStanding, StaleCause};
+use crate::crypto::canonical::SignedPreimage;
 
 pub use error::{EpochAlreadyMapped, LeafMapDecodeError, TreeKeyError};
 
@@ -70,8 +73,9 @@ impl LeafStatus {
 pub struct LeafMapEntry {
     /// The identity the leaf's `0xFF03` attestation binds.
     pub identifier: Identifier,
-    /// The attestation's `active_key`: a SEC1 compressed P-256 point.
-    pub active_key: [u8; 33],
+    /// The attestation's `active_key`: the 2,689-byte composite key
+    /// (`09-security-model.md` §9.5.2 `KeyPackageAttestation` field 7).
+    pub active_key: CompositePublicKey,
     /// The leaf's own `signature_key` in the epoch's ratchet tree: the
     /// 2,689-byte composite public key a governance proposal or vote from
     /// the leaf verifies under (`05-contexts.md` §5.9.1 check 2).
@@ -85,50 +89,51 @@ pub struct LeafMapEntry {
 
 /// Bytes of a leaf's `signature_key`: a composite public key
 /// (`09-security-model.md` §9.5).
-pub const LEAF_SIGNATURE_KEY_LEN: usize = scp_crypto::composite::PUBLIC_KEY_LEN;
+pub const LEAF_SIGNATURE_KEY_LEN: usize = PUBLIC_KEY_LEN;
 
-/// The `active_key_algorithm` byte of ECDSA P-256 with SHA-256, the only
-/// algorithm a leaf-map entry holds (§9.18.17).
-const P256_ALGORITHM: u8 = 0x01;
+/// The `active_key_algorithm` byte of the composite signature,
+/// `KEY_ALGORITHM_MLDSA87_ECDSA_P384`, the only algorithm a leaf-map entry
+/// holds (§9.5.2 `KeyPackageAttestation` field 8, §9.18.17).
+const COMPOSITE_ALGORITHM: u8 = 0x01;
 
 impl LeafMapEntry {
     /// The entry of a leaf whose verified attestation names `key` and whose
     /// ratchet-tree `signature_key` is `signature_key`, at the standing
     /// `standing` gives that key in the epoch. The entry starts open.
     ///
-    /// `None` when `key`'s `active_key_algorithm` is not ECDSA P-256 with
-    /// SHA-256 (`0x01`), the only algorithm an entry holds. What a `None`
-    /// means for the map is the caller's verdict.
+    /// `None` when `key`'s `active_key_algorithm` is not the composite's
+    /// (`0x01`), the only algorithm an entry holds. What a `None` means for
+    /// the map is the caller's verdict.
     #[must_use]
     pub fn from_attested(
         key: AttestedKey<'_>,
         signature_key: Box<[u8; LEAF_SIGNATURE_KEY_LEN]>,
         standing: impl FnOnce(AttestedKey<'_>) -> LeafStanding,
     ) -> Option<Self> {
-        (key.active_key_algorithm == P256_ALGORITHM).then(|| Self {
+        (key.active_key_algorithm == COMPOSITE_ALGORITHM).then(|| Self {
             identifier: *key.identifier,
-            active_key: *key.active_key,
+            active_key: key.active_key.clone(),
             signature_key,
             status: standing(key).into(),
             closed: false,
         })
     }
 
-    /// The attested key the entry holds, under ECDSA P-256 with SHA-256,
-    /// the only algorithm an entry is built for.
+    /// The attested key the entry holds, under the composite, the only
+    /// algorithm an entry is built for.
     #[must_use]
     pub const fn attested_key(&self) -> AttestedKey<'_> {
         AttestedKey {
             identifier: &self.identifier,
             active_key: &self.active_key,
-            active_key_algorithm: P256_ALGORITHM,
+            active_key_algorithm: COMPOSITE_ALGORITHM,
         }
     }
 }
 
 /// The encoded length of one entry: `BE32(leaf_index) ‖ identifier (32) ‖
-/// active_key (33) ‖ signature_key (2,689) ‖ status (1) ‖ closed (1)`.
-const ENTRY_LEN: usize = 4 + 32 + 33 + LEAF_SIGNATURE_KEY_LEN + 1 + 1;
+/// active_key (2,689) ‖ signature_key (2,689) ‖ status (1) ‖ closed (1)`.
+const ENTRY_LEN: usize = 4 + 32 + PUBLIC_KEY_LEN + LEAF_SIGNATURE_KEY_LEN + 1 + 1;
 
 /// One epoch's leaf map, from `leaf_index` to the leaf's entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -167,7 +172,7 @@ impl LeafMap {
         for (index, entry) in &self.0 {
             out.extend_from_slice(&index.to_be_bytes());
             out.extend_from_slice(entry.identifier.as_bytes());
-            out.extend_from_slice(&entry.active_key);
+            out.extend_from_slice(entry.active_key.as_bytes());
             out.extend_from_slice(entry.signature_key.as_slice());
             out.push(entry.status.to_byte());
             out.push(u8::from(entry.closed));
@@ -180,8 +185,8 @@ impl LeafMap {
     /// # Errors
     ///
     /// [`LeafMapDecodeError`]: bytes that end early or carry trailing bytes,
-    /// an index not above the previous one, a status above 2, or a `closed`
-    /// byte above 1.
+    /// an index not above the previous one, an `active_key` that fails §9.5
+    /// key validation, a status above 2, or a `closed` byte above 1.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, LeafMapDecodeError> {
         let (count, mut rest) = bytes
             .split_first_chunk::<4>()
@@ -213,7 +218,7 @@ impl LeafMap {
 fn decode_entry(bytes: &[u8; ENTRY_LEN]) -> Result<(u32, LeafMapEntry), LeafMapDecodeError> {
     let (index, rest) = bytes.split_at(4);
     let (identifier, rest) = rest.split_at(32);
-    let (active_key, rest) = rest.split_at(33);
+    let (active_key, rest) = rest.split_at(PUBLIC_KEY_LEN);
     let (signature_key, flags) = rest.split_at(LEAF_SIGNATURE_KEY_LEN);
     let index: [u8; 4] = index
         .try_into()
@@ -221,9 +226,8 @@ fn decode_entry(bytes: &[u8; ENTRY_LEN]) -> Result<(u32, LeafMapEntry), LeafMapD
     let identifier: [u8; 32] = identifier
         .try_into()
         .map_err(|_| LeafMapDecodeError::Truncated)?;
-    let active_key: [u8; 33] = active_key
-        .try_into()
-        .map_err(|_| LeafMapDecodeError::Truncated)?;
+    let active_key =
+        CompositePublicKey::from_bytes(active_key).map_err(|_| LeafMapDecodeError::Key)?;
     let signature_key: [u8; LEAF_SIGNATURE_KEY_LEN] = signature_key
         .try_into()
         .map_err(|_| LeafMapDecodeError::Truncated)?;
@@ -484,31 +488,35 @@ pub fn class_table_row(separator: &str) -> SignatureClass {
 ///
 /// `at` names the epoch whose secrets decrypted the carrying message and the
 /// MLS sender's leaf; `signer` is the identifier the payload names
-/// (`sender_did`, `requester_did`, `blocker`); `digest` is the payload's
-/// §9.5.1 canonical hash, and `signature` the 64-byte low-`s` P-256
-/// signature over it.
+/// (`sender_did`, `requester_did`, `blocker`); `preimage` is the payload's
+/// whole §9.5.1 preimage, and `signature` the `#active` composite signature
+/// over it (§9.5), verified under `SCP-ACTIVE-SIGNATURE-V1`.
 ///
 /// # Errors
 ///
 /// In this order: [`TreeKeyError::NoEntry`], [`TreeKeyError::Closed`],
 /// [`TreeKeyError::Stale`], [`TreeKeyError::Contested`],
 /// [`TreeKeyError::SignerMismatch`], [`TreeKeyError::NotActive`],
-/// [`TreeKeyError::ActiveKeyInvalid`], [`TreeKeyError::SignatureInvalid`].
+/// [`TreeKeyError::SignatureInvalid`].
 pub fn verify_in_group(
     maps: &LeafMaps,
     at: HeldRef,
     signer: &str,
     signing_key_id: SigningKeyId,
-    digest: &[u8; 32],
-    signature: &[u8; 64],
+    preimage: &SignedPreimage,
+    signature: &ScpSignature,
 ) -> Result<(), TreeKeyError> {
     let entry = current_leaf_in_group(maps, at, signer)?;
     if signing_key_id != SigningKeyId::Active {
         return Err(TreeKeyError::NotActive);
     }
-    let key =
-        P256PublicKey::from_sec1(&entry.active_key).map_err(|_| TreeKeyError::ActiveKeyInvalid)?;
-    verify_prehash_strict(&key, digest, signature).map_err(|_| TreeKeyError::SignatureInvalid)
+    verify_composite(
+        &entry.active_key,
+        preimage.as_bytes(),
+        SignatureContext::Active,
+        signature.signature(),
+    )
+    .map_err(|_| TreeKeyError::SignatureInvalid)
 }
 
 /// The sender leaf's entry, when the tree-key arm's standing checks pass.

@@ -2450,7 +2450,7 @@ impl InvocationCaveatBinding {
             caveats: crate::crypto::ucan::validate::TokenNbCaveatResolver
                 .resolve_caveats(token)
                 .unwrap_or_else(InvocationCaveats::empty),
-            ucan_cid: crate::crypto::ucan::revoke::compute_revocation_cid(&token.encoded),
+            ucan_cid: crate::crypto::ucan::revoke::ucan_identifier(&token.encoded),
             ancestors: crate::crypto::ucan::validate::ancestor_counter_caps(token, proof_resolver)?,
         })
     }
@@ -2514,7 +2514,7 @@ pub mod test_binding {
     /// revocation CID.
     #[must_use]
     pub fn cid_of(name: &str) -> String {
-        crate::crypto::ucan::revoke::compute_revocation_cid(&encoded(name))
+        crate::crypto::ucan::revoke::ucan_identifier(&encoded(name))
     }
 
     /// The binding of a token `name` carrying `caveats`, delegated from the

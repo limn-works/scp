@@ -8,8 +8,8 @@
 //!                  ‖ BE8(has_predecessor) ‖ [predecessor (136)]
 //!                  ‖ BE64(created_at_secs) ‖ nonce (32)
 //! rest_digest    = SHA-256(REST_TAG ‖ genesis_rest)
-//! genesis_record = operator_set ‖ genesis_rest ‖ n × signature (64)
-//!                  ‖ [key_state_head (32) ‖ consent (64)]
+//! genesis_record = operator_set ‖ genesis_rest ‖ n × signature (4,732)
+//!                  ‖ [key_state_head (32) ‖ consent (4,732)]
 //! ```
 //!
 //! [`UnsignedGenesis::new`] and [`GenesisRecord::decode`] run one set of
@@ -20,12 +20,13 @@
 //! roles, `creator`, SHA-256(`c`) against `params_hash`, and the
 //! governance clauses. This module verifies no signature.
 
+use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature, SignatureFieldError};
 use scp_did::Identifier;
 use sha2::{Digest, Sha256};
 
 use super::{
     CONSENT_TAIL_LEN, GenesisError, OperatorSet, PREDECESSOR_LEN, REST_TAG, SetDigest,
-    genesis_hash, set_digest,
+    genesis_hash, genesis_signed_preimage, set_digest,
 };
 use crate::bytes::Reader;
 use crate::context::governance::GovernanceModelConfig;
@@ -35,9 +36,6 @@ use crate::context::roles::{
     check_threshold_counts, mode_role_names,
 };
 use crate::crypto::anchored_key::AnchoredKeyError;
-
-/// The bytes of one operator's genesis signature.
-const SIGNATURE_LEN: usize = 64;
 
 /// The bytes of `params_hash`, the first field of `genesis_rest`.
 const PARAMS_HASH_LEN: usize = 32;
@@ -112,6 +110,19 @@ pub enum GenesisRecordError {
     /// `has_predecessor` is neither 0 nor 1.
     #[error("has_predecessor is {0}, neither 0 nor 1")]
     HasPredecessor(u8),
+    /// Operator `index`'s signature field breaks a rule of
+    /// `09-security-model.md` §9.5 "The signature field".
+    #[error("operator {index}'s signature field: {error}")]
+    SignatureField {
+        /// The operator's position, from 0.
+        index: usize,
+        /// The rule the field breaks.
+        error: SignatureFieldError,
+    },
+    /// The consent tail's signature field breaks a rule of §9.5 "The
+    /// signature field".
+    #[error("consent signature field: {0}")]
+    ConsentField(SignatureFieldError),
     /// A consent tail follows the signatures of a record whose
     /// `pair_digest` is zero.
     #[error("{len} bytes follow the signatures of a record whose pair_digest is zero")]
@@ -125,8 +136,8 @@ pub enum GenesisRecordError {
         /// The operators the record lists.
         count: usize,
     },
-    /// The bytes after the last signature are neither 0 nor 96.
-    #[error("{len} bytes follow the signatures, neither 0 nor 96")]
+    /// The bytes after the last signature are neither 0 nor 4,764.
+    #[error("{len} bytes follow the signatures, neither 0 nor 4764")]
     TrailingBytes {
         /// The bytes after the last signature.
         len: usize,
@@ -353,14 +364,15 @@ impl Predecessor {
     }
 }
 
-/// The 96-byte consent tail of a standing pair's genesis whose operators
-/// exclude `id_lo` (§5.16.6 "Standing pair").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The 4,764-byte consent tail of a standing pair's genesis whose
+/// operators exclude `id_lo` (§5.16.6 "Standing pair").
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsentTail {
     /// `id_lo`'s key-state head at signing.
     pub key_state_head: [u8; 32],
-    /// `id_lo`'s `#active` signature over the standing consent digest.
-    pub consent: [u8; 64],
+    /// `id_lo`'s `#active` signature over the preimage of the standing
+    /// consent digest.
+    pub consent: ScpSignature,
 }
 
 /// The fields of a genesis record before its operators sign it: the input
@@ -467,10 +479,18 @@ impl UnsignedGenesis {
         rest_digest(&self.genesis_rest)
     }
 
-    /// The record's `genesis_hash`, the value each operator signs.
+    /// The record's `genesis_hash`, the name of what each operator signs.
     #[must_use]
     pub fn genesis_hash(&self) -> [u8; 32] {
         genesis_hash(&self.set_digest(), &self.rest_digest())
+    }
+
+    /// The preimage of `genesis_hash`: the bytes each operator's `#active`
+    /// key signs under `SCP-ACTIVE-SIGNATURE-V1` (`09-security-model.md`
+    /// §9.5).
+    #[must_use]
+    pub fn signed_preimage(&self) -> Vec<u8> {
+        genesis_signed_preimage(&self.set_digest(), &self.rest_digest())
     }
 
     /// The signed record: `signatures` one per operator in operator order,
@@ -486,7 +506,7 @@ impl UnsignedGenesis {
     /// to a record whose `pair_digest` is zero or whose `n` is not 1.
     pub fn into_record(
         self,
-        signatures: Vec<[u8; SIGNATURE_LEN]>,
+        signatures: Vec<ScpSignature>,
         consent: Option<ConsentTail>,
     ) -> Result<GenesisRecord, GenesisRecordError> {
         let count = self.operator_set.operators().len();
@@ -496,16 +516,16 @@ impl UnsignedGenesis {
                 got: signatures.len(),
             });
         }
-        let tail_len = consent.map_or(0, |_| CONSENT_TAIL_LEN);
+        let tail_len = consent.as_ref().map_or(0, |_| CONSENT_TAIL_LEN);
         check_tail(&self.rest.pair_digest, count, tail_len)?;
         let mut bytes = self.operator_set.encode();
         bytes.extend_from_slice(&self.genesis_rest);
         for signature in &signatures {
-            bytes.extend_from_slice(signature);
+            bytes.extend_from_slice(signature.as_bytes());
         }
         if let Some(tail) = &consent {
             bytes.extend_from_slice(&tail.key_state_head);
-            bytes.extend_from_slice(&tail.consent);
+            bytes.extend_from_slice(tail.consent.as_bytes());
         }
         Ok(GenesisRecord {
             unsigned: self,
@@ -524,7 +544,7 @@ impl UnsignedGenesis {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenesisRecord {
     unsigned: UnsignedGenesis,
-    signatures: Vec<[u8; SIGNATURE_LEN]>,
+    signatures: Vec<ScpSignature>,
     consent: Option<ConsentTail>,
     bytes: Vec<u8>,
 }
@@ -572,18 +592,22 @@ impl GenesisRecord {
         check_fields(&operator_set, &params, &rest)?;
         let mut signatures = Vec::with_capacity(count);
         for index in 0..count {
-            signatures.push(reader.array::<SIGNATURE_LEN>().ok_or(
-                GenesisRecordError::Truncated(GenesisField::Signature { index }),
-            )?);
+            let field = reader
+                .take(SCP_SIGNATURE_BYTES)
+                .ok_or(GenesisRecordError::Truncated(GenesisField::Signature {
+                    index,
+                }))?;
+            signatures.push(
+                ScpSignature::decode(field)
+                    .map_err(|error| GenesisRecordError::SignatureField { index, error })?,
+            );
         }
         let tail = reader.rest();
         check_tail(&rest.pair_digest, count, tail.len())?;
         let consent = match tail.split_first_chunk::<32>() {
             Some((key_state_head, consent)) => Some(ConsentTail {
                 key_state_head: *key_state_head,
-                consent: consent
-                    .try_into()
-                    .map_err(|_| GenesisRecordError::TrailingBytes { len: tail.len() })?,
+                consent: ScpSignature::decode(consent).map_err(GenesisRecordError::ConsentField)?,
             }),
             None => None,
         };
@@ -663,7 +687,7 @@ impl GenesisRecord {
 
     /// One signature per operator, in operator order.
     #[must_use]
-    pub fn signatures(&self) -> &[[u8; SIGNATURE_LEN]] {
+    pub fn signatures(&self) -> &[ScpSignature] {
         &self.signatures
     }
 

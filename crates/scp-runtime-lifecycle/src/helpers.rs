@@ -1712,7 +1712,7 @@ pub async fn create_context(
     let creation_timestamp_secs = deps.clock.now_secs();
     // The creator's leaf publishes the owning identity's wrapping key (spec 09
     // §9.16.1); with none loaded the creation fails closed before any group exists.
-    let wrapping_public_key = *deps.my_wrapping_key()?.public();
+    let wrapping_public_key = deps.my_wrapping_key()?.public().clone();
     let (handle, created_owned_crypto) = deps
         .create_context(
             context_id.clone(),
@@ -5013,7 +5013,9 @@ mod restore_reconcile_tests {
         .expect("joiner credential");
         let (kp_bundle, _signer, _provider) = scp_mls::group::generate_key_package(
             &joiner_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&joiner_cred.did),
+            &scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+                .expect("an MLKEM1024-P384 key pair generates")
+                .0,
             &scp_clock::SystemClock,
         )
         .expect("generate joiner key package");

@@ -40,7 +40,7 @@
 //! See ADR-016 in `.docs/adrs/phase-3.md` for the full specification.
 
 pub mod capability;
-pub mod es256;
+pub mod composite;
 pub mod nonce;
 pub mod replay;
 pub mod revoke;
@@ -50,6 +50,7 @@ pub mod validate;
 use serde::{Deserialize, Serialize};
 
 pub use capability::CapabilityUri;
+pub use composite::{ACTIVE_KID, COMPOSITE_ALG};
 pub use spending::{
     BudgetTracker, DEFAULT_SPENDING_KEY_SCOPE, MintSpendingParams, SpendingCapability,
     SpendingError, SpendingScope,
@@ -256,9 +257,6 @@ pub enum UcanError {
 // UcanHeader
 // ---------------------------------------------------------------------------
 
-/// The `kid` of every ES256 UCAN header, the issuer's `#active` key.
-pub const ES256_KID: &str = "#active";
-
 /// JWT header for a UCAN token.
 ///
 /// SCP UCAN tokens use `EdDSA` (Ed25519) signatures and conform to UCAN
@@ -318,17 +316,17 @@ impl UcanHeader {
         }
     }
 
-    /// Creates the header of a UCAN signed under ES256 by the issuer's
-    /// `#active` key (`09-security-model.md` §9.5, "UCAN signing"):
-    /// `alg` `"ES256"`, `kid` `"#active"`. Under ADR-063 an identity has no
-    /// agent key, so no other `kid` is signed under ES256.
+    /// Creates the header of a UCAN the issuer's `#active` key signs with
+    /// the composite signature (`09-security-model.md` §9.5.2, "UCAN
+    /// signing"): `alg` `"SCP-MLDSA87-ES384"`, `kid` `"#active"`. Under
+    /// ADR-063 an identity has no agent key, so no other `kid` is signed.
     #[must_use]
-    pub fn es256() -> Self {
+    pub fn composite() -> Self {
         Self {
-            alg: scp_crypto::p256::jose::ES256_ALG.to_owned(),
+            alg: COMPOSITE_ALG.to_owned(),
             typ: "JWT".to_owned(),
             ucv: "0.10.0".to_owned(),
-            kid: Some(ES256_KID.to_owned()),
+            kid: Some(ACTIVE_KID.to_owned()),
         }
     }
 

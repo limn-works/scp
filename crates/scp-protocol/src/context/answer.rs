@@ -183,7 +183,7 @@ pub enum AnswerError {
     /// Two record signatures name one operator.
     #[error("two record signatures name one operator")]
     DuplicateOperator,
-    /// A record signature's `host_key` is no P-256 point.
+    /// A record signature's signature field is malformed.
     #[error("record signature: {0}")]
     RecordSig(RecordSigError),
     /// `BE16(reason)` names no code of the §5.16.5 table.

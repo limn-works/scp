@@ -29,6 +29,7 @@
 
 use std::collections::HashMap;
 
+use scp_crypto::mlkem1024p384::{self as kem, MlKem1024P384PrivateKey, MlKem1024P384PublicKey};
 use scp_mls::encrypt::{
     InboundChange, decrypt_with_membership_changes, encrypt, serialize_ciphertext,
 };
@@ -46,7 +47,7 @@ use scp_protocol::crypto::sender_keys::{
 };
 // `generate_wrapping_keypair` is reached only from the `#[cfg(test)]` `from_group`
 // constructor and the unit tests (every production path threads a caller-supplied
-// keypair via `from_group_with_wrapping`), so its import is test-only.
+// key via `from_group_with_wrapping`), so its import is test-only.
 #[cfg(test)]
 use scp_protocol::crypto::sender_keys::generate_wrapping_keypair;
 use zeroize::Zeroizing;
@@ -54,7 +55,7 @@ use zeroize::Zeroizing;
 use crate::error::ClientError;
 
 /// Size of the HPKE-sealed sender key ciphertext (`ct = ciphertext || tag`):
-/// 32-byte key + 16-byte AES-128-GCM tag (§9.16.2).
+/// 32-byte key + 16-byte AES-256-GCM tag (§9.5, §9.16.2).
 const HPKE_SEALED_KEY_SIZE: usize = 48;
 
 /// A single HPKE-sealed sender-key distribution the driver must deliver.
@@ -101,6 +102,100 @@ impl std::fmt::Debug for SenderKeyDistribution {
                 &format_args!("[{} bytes]", self.ciphertext.len()),
             )
             .finish()
+    }
+}
+
+/// Why a stored wrapping seed was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum WrappingSeedError {
+    /// The all-zero seed: a slot a restore wiped, never a seed the operating
+    /// system drew.
+    #[error("the stored seed is all zero")]
+    AllZero,
+    /// The seed names no MLKEM1024-P384 key (§9.5).
+    #[error("{0}")]
+    Kem(#[from] kem::KemError),
+}
+
+/// Expands a stored 32-byte wrapping seed into its MLKEM1024-P384 key (§9.5 "A
+/// private key is a 32-byte seed").
+///
+/// # Errors
+///
+/// [`WrappingSeedError::AllZero`] for the all-zero seed, and
+/// [`WrappingSeedError::Kem`] when the seed names no key.
+pub fn wrapping_key_from_seed(
+    seed: &Zeroizing<[u8; kem::SEED_LEN]>,
+) -> Result<MlKem1024P384PrivateKey, WrappingSeedError> {
+    if seed.iter().all(|b| *b == 0) {
+        return Err(WrappingSeedError::AllZero);
+    }
+    Ok(MlKem1024P384PrivateKey::from_seed(seed)?)
+}
+
+/// `#[serde(with = ...)]` for a member-wrapping-key directory, a list of
+/// `(did, wrapping_key)` pairs.
+///
+/// Each pair encodes as a two-element array, the DID and the 1,665 raw key
+/// bytes; decoding runs §9.5 key validation on each
+/// key ([`scp_protocol::crypto::hpke::mlkem1024p384::serde_public_key`]), so a
+/// directory holding a key of another length or an invalid key is refused at
+/// the decoder.
+pub mod serde_wrapping_directory {
+    use scp_protocol::crypto::hpke::mlkem1024p384::serde_public_key;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::MlKem1024P384PublicKey;
+
+    /// One pair as it is written.
+    #[derive(Serialize)]
+    struct EntryRef<'a>(&'a str, KeyRef<'a>);
+
+    /// A key as it is written: the 1,665 raw bytes.
+    struct KeyRef<'a>(&'a MlKem1024P384PublicKey);
+
+    impl Serialize for KeyRef<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serde_public_key::serialize(self.0, serializer)
+        }
+    }
+
+    /// One pair as it is read.
+    #[derive(Deserialize)]
+    struct Entry(
+        String,
+        #[serde(with = "serde_public_key")] MlKem1024P384PublicKey,
+    );
+
+    /// Writes the directory.
+    ///
+    /// # Errors
+    ///
+    /// The serializer's own error.
+    pub fn serialize<S: Serializer>(
+        directory: &[(String, MlKem1024P384PublicKey)],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(
+            directory
+                .iter()
+                .map(|(did, key)| EntryRef(did, KeyRef(key))),
+        )
+    }
+
+    /// Reads and validates a directory.
+    ///
+    /// # Errors
+    ///
+    /// The deserializer's error, or a custom error when a key fails §9.5
+    /// validation.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<(String, MlKem1024P384PublicKey)>, D::Error> {
+        Ok(Vec::<Entry>::deserialize(deserializer)?
+            .into_iter()
+            .map(|Entry(did, key)| (did, key))
+            .collect())
     }
 }
 
@@ -163,7 +258,7 @@ pub enum Inbound {
         /// fail-closed if absent — §9.16.1, ADR-057). The driver records each in
         /// its member-wrapping-key directory and HPKE-seals its own sender key to
         /// each new member (the bystander re-distribution trigger, INVARIANT 2).
-        added_wrapping_keys: Vec<scp_protocol::crypto::hpke::p256::P256Point>,
+        added_wrapping_keys: Vec<MlKem1024P384PublicKey>,
         /// The tree's leaves after the Commit, as `scp-mls` admitted them
         /// before the merge; the driver points its wrapping-key directory at
         /// them.
@@ -326,24 +421,22 @@ pub struct ContextCryptoState {
     /// announcements are idempotent and the durable routing state is the persisted
     /// peer registry, so this floor is not snapshotted.
     pub recv_announcement_tracker: HashMap<String, (u64, u64)>,
-    /// This participant's **stable wrapping public key** (the 65-byte
-    /// uncompressed DHKEM(P-256) point, §9.16.1, §9.5). Peers
-    /// HPKE-seal their sender keys to it; it is published in this member's MLS
-    /// leaf `scp_wrapping_key` extension and transported in the member-wrapping-key
-    /// directory. Stable across MLS epochs (does not rotate on Update).
-    pub wrapping_public: scp_protocol::crypto::hpke::p256::P256Point,
-    /// This participant's **stable wrapping secret key** (the 32-byte
-    /// DHKEM(P-256) scalar, §9.16.1). Used
-    /// to HPKE-open sender-key distributions sealed to [`Self::wrapping_public`].
-    /// Zeroized on drop; never printed (no `Debug` on this struct).
-    pub wrapping_secret: Zeroizing<[u8; 32]>,
+    /// This participant's **stable wrapping key**, an MLKEM1024-P384 private
+    /// key (§9.5 "HPKE", §9.16.1). Its public half (1,665 bytes,
+    /// [`Self::wrapping_public`]) is published in this member's MLS leaf
+    /// `scp_wrapping_key` extension and recorded in the member-wrapping-key
+    /// directory; peers HPKE-seal their sender keys to it, and this key opens
+    /// them. Stable across MLS epochs (does not rotate on Update). The private
+    /// key wipes itself on drop and implements no `Debug`; its 32-byte seed is
+    /// the one form a snapshot persists.
+    pub(crate) wrapping_key: MlKem1024P384PrivateKey,
     /// The member-wrapping-key **directory**: `did → scp_wrapping_key`. This IS
     /// the authoritative member set (ADR-057 sender-key distribution INVARIANT 1):
     /// there is no parallel `members: Vec<String>` that could drift out of step —
     /// every member recorded here is recorded *with* the wrapping key a peer needs
     /// to HPKE-seal a sender key to it, by construction. Includes this member's
     /// own entry (`did → wrapping_public`); the seal loop skips self.
-    pub member_wrapping_keys: HashMap<String, scp_protocol::crypto::hpke::p256::P256Point>,
+    pub member_wrapping_keys: HashMap<String, MlKem1024P384PublicKey>,
 }
 
 impl ContextCryptoState {
@@ -351,7 +444,7 @@ impl ContextCryptoState {
     /// **fresh** stable wrapping keypair (§9.16.1).
     ///
     /// Generates a fresh local sender key at [`INITIAL_SENDER_KEY_EPOCH`], a fresh
-    /// DHKEM(P-256) wrapping keypair, an empty member-wrapping-key directory, and empty
+    /// MLKEM1024-P384 wrapping key, an empty member-wrapping-key directory, and empty
     /// trackers (a fresh receive replay window — §9.16.1).
     ///
     /// **Test-only** (`#[cfg(test)]`): every production path — creator and joiner
@@ -364,15 +457,25 @@ impl ContextCryptoState {
     /// exists only for single-member / unit-test states where no `KeyPackage` was
     /// pre-published. Gated `#[cfg(test)]` so it can never be reached in a shipped
     /// build.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::SenderKey`] when the random source fails.
     #[cfg(test)]
-    #[must_use]
-    pub(crate) fn from_group(context_id: impl Into<String>, mls_group: ScpMlsGroup) -> Self {
-        let (wrapping_public, wrapping_secret) = generate_wrapping_keypair();
-        Self::from_group_with_wrapping(context_id, mls_group, wrapping_public, wrapping_secret)
+    pub(crate) fn from_group(
+        context_id: impl Into<String>,
+        mls_group: ScpMlsGroup,
+    ) -> Result<Self, ClientError> {
+        let (_, wrapping_key) = generate_wrapping_keypair()?;
+        Ok(Self::from_group_with_wrapping(
+            context_id,
+            mls_group,
+            wrapping_key,
+        ))
     }
 
     /// Builds crypto state around an already-constructed MLS group with a
-    /// **caller-supplied** stable wrapping keypair (§9.16.1).
+    /// **caller-supplied** stable wrapping key (§9.16.1).
     ///
     /// The driver threads the keypair generated at
     /// [`generate_key_package_for_join`](crate::ScpClient::generate_key_package_for_join)
@@ -386,8 +489,7 @@ impl ContextCryptoState {
     pub fn from_group_with_wrapping(
         context_id: impl Into<String>,
         mls_group: ScpMlsGroup,
-        wrapping_public: scp_protocol::crypto::hpke::p256::P256Point,
-        wrapping_secret: Zeroizing<[u8; 32]>,
+        wrapping_key: MlKem1024P384PrivateKey,
     ) -> Self {
         Self {
             mls_group,
@@ -397,10 +499,16 @@ impl ContextCryptoState {
             sender_key_store: SenderKeyStore::new(),
             recv_sequence_tracker: HashMap::new(),
             recv_announcement_tracker: HashMap::new(),
-            wrapping_public,
-            wrapping_secret,
+            wrapping_key,
             member_wrapping_keys: HashMap::new(),
         }
+    }
+
+    /// The 1,665-byte public half of this participant's stable wrapping key
+    /// (§9.5, §9.16.1), the key its MLS leaf publishes.
+    #[must_use]
+    pub fn wrapping_public(&self) -> MlKem1024P384PublicKey {
+        self.wrapping_key.public_key()
     }
 
     /// Admits a member into the wrapping-key directory (§9.16.1, INVARIANT 1).
@@ -421,7 +529,7 @@ impl ContextCryptoState {
     pub fn admit_member_wrapping_key(
         &mut self,
         member_did: &str,
-        wrapping_key: scp_protocol::crypto::hpke::p256::P256Point,
+        wrapping_key: MlKem1024P384PublicKey,
     ) -> Result<(), ClientError> {
         match self.member_wrapping_keys.get(member_did) {
             Some(recorded) if *recorded == wrapping_key => Ok(()),
@@ -443,13 +551,11 @@ impl ContextCryptoState {
     /// [`AddMemberOutput::wrapping_keys`](crate::AddMemberOutput) (all members
     /// incl. self) so a joiner adopts the full directory.
     #[must_use]
-    pub fn wrapping_keys_snapshot(
-        &self,
-    ) -> Vec<(String, scp_protocol::crypto::hpke::p256::P256Point)> {
-        let mut out: Vec<(String, scp_protocol::crypto::hpke::p256::P256Point)> = self
+    pub fn wrapping_keys_snapshot(&self) -> Vec<(String, MlKem1024P384PublicKey)> {
+        let mut out: Vec<(String, MlKem1024P384PublicKey)> = self
             .member_wrapping_keys
             .iter()
-            .map(|(did, wk)| (did.clone(), *wk))
+            .map(|(did, wk)| (did.clone(), wk.clone()))
             .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
@@ -473,7 +579,7 @@ impl ContextCryptoState {
         &mut self,
         local_did: &str,
         target_did: &str,
-        target_wrapping_key: &scp_protocol::crypto::hpke::p256::P256Point,
+        target_wrapping_key: &MlKem1024P384PublicKey,
     ) -> Result<SenderKeyDistribution, ClientError> {
         let (sealed_vec, ephemeral_pubkey) = hpke_seal_sender_key(
             self.local_sender_key.as_bytes(),
@@ -536,7 +642,7 @@ impl ContextCryptoState {
     pub fn distribute_local_key_to(
         &mut self,
         local_did: &str,
-        recipients: &[(String, scp_protocol::crypto::hpke::p256::P256Point)],
+        recipients: &[(String, MlKem1024P384PublicKey)],
     ) -> Result<Vec<SenderKeyDistribution>, ClientError> {
         // Keep the local member's own key discoverable in the store under its DID
         // (mirrors native `distribute_sender_key`).
@@ -588,7 +694,7 @@ impl ContextCryptoState {
     ///    a member cannot attribute a key to a DID it does not control.
     /// 2. **Epoch-poisoning ceiling** ([`MAX_EPOCH_ADVANCE`]) against the stored
     ///    high-water, so a `u64::MAX` epoch cannot wedge future rotations.
-    /// 3. **HPKE open** with this member's wrapping secret — fails closed if the
+    /// 3. **HPKE open** with this member's wrapping key — fails closed if the
     ///    distribution was sealed to a different recipient's wrapping key.
     /// 4. **Monotonic install** via `set_checked` (rejects a stale/replayed epoch).
     fn install_incoming_distribution(
@@ -634,12 +740,15 @@ impl ContextCryptoState {
             )));
         }
 
-        // (3) HPKE open — fails closed for a distribution sealed to another
-        // recipient's wrapping key.
+        // (3) HPKE open (§9.16.2 Open steps 2 and 3). Decoding the response
+        // validated `enc` (step 1); decapsulating under this member's wrapping
+        // key gives the shared secret the key schedule takes. A distribution
+        // sealed to another recipient's key yields another secret, which the
+        // AEAD refuses (ML-KEM rejects implicitly), so this fails closed.
+        let shared = kem::decapsulate(&self.wrapping_key, &response.ephemeral_pubkey);
         let sender_key = hpke_open_sender_key(
             &response.hpke_sealed_key,
-            &response.ephemeral_pubkey,
-            &self.wrapping_secret,
+            &shared,
             &self.context_id,
             &response.sender_did,
             response.epoch,
@@ -952,6 +1061,13 @@ mod tests {
         ScpCredential::new(did.to_owned(), None, SigningKeyId::Active).unwrap()
     }
 
+    /// A valid MLKEM1024-P384 wrapping public key for a test leaf, derived
+    /// from `did` (every test DID is longer than the 32 bytes `DeriveKeyPair`
+    /// takes).
+    fn wrapping_key_for(did: &str) -> Result<MlKem1024P384PublicKey, kem::KemError> {
+        Ok(kem::derive_key_pair(did.as_bytes())?.public_key())
+    }
+
     /// Builds Alice (creator) and Bob (Welcome-joined) crypto states sharing one
     /// MLS group, with sender keys exchanged both ways.
     #[allow(clippy::unwrap_used)]
@@ -960,15 +1076,16 @@ mod tests {
             CTX,
             create_group(
                 &credential(ALICE),
-                &scp_crypto::p256::testing::uncompressed_point_for(ALICE),
+                &wrapping_key_for(ALICE).unwrap(),
                 &SystemClock,
             )
             .unwrap(),
-        );
+        )
+        .unwrap();
 
         let (bundle, signer, provider): (_, LeafSigner, _) = generate_key_package(
             &credential(BOB),
-            &scp_crypto::p256::testing::uncompressed_point_for(BOB),
+            &wrapping_key_for(BOB).unwrap(),
             &SystemClock,
         )
         .unwrap();
@@ -977,7 +1094,7 @@ mod tests {
         let result = add_member(&mut alice.mls_group, kp_in, &EMPTY_BLOCK, &SystemClock).unwrap();
 
         let bob_group = join_group(&result.welcome, provider, signer, &SystemClock).unwrap();
-        let mut bob = ContextCryptoState::from_group(CTX, bob_group);
+        let mut bob = ContextCryptoState::from_group(CTX, bob_group).unwrap();
 
         // Exchange sender keys (out-of-band, mirroring the driver's MISSING SEAM).
         bob.insert_sender_key(ALICE, SenderKey::from_bytes(alice.local_sender_key_bytes()));
@@ -1017,17 +1134,18 @@ mod tests {
             CTX,
             create_group(
                 &credential(ALICE),
-                &scp_crypto::p256::testing::uncompressed_point_for(ALICE),
+                &wrapping_key_for(ALICE).unwrap(),
                 &SystemClock,
             )
             .unwrap(),
-        );
+        )
+        .unwrap();
 
         // Carol joins as an existing member.
         let (carol_bundle, carol_signer, carol_provider): (_, LeafSigner, _) =
             generate_key_package(
                 &credential(CAROL),
-                &scp_crypto::p256::testing::uncompressed_point_for(CAROL),
+                &wrapping_key_for(CAROL).unwrap(),
                 &SystemClock,
             )
             .unwrap();
@@ -1051,14 +1169,15 @@ mod tests {
                 &SystemClock,
             )
             .unwrap(),
-        );
+        )
+        .unwrap();
 
         // Alice adds Bob; Carol (existing member) processes the Commit. Bob's
         // KeyPackage must publish a wrapping key or the add is rejected pre-merge
         // (ADR-057 sender-key distribution INVARIANT 3).
-        let (bob_wk, _bob_wsec) = generate_wrapping_keypair();
+        let (bob_wk, _bob_wsec) = generate_wrapping_keypair().unwrap();
         let (bob_bundle, _bob_signer, _bob_provider): (_, LeafSigner, _) =
-            generate_key_package(&credential(BOB), bob_wk.as_bytes(), &SystemClock).unwrap();
+            generate_key_package(&credential(BOB), &bob_wk, &SystemClock).unwrap();
         let bob_kp_in = scp_mls::wire::parse_key_package_in(
             &bob_bundle.key_package().tls_serialize_detached().unwrap(),
         )
@@ -1243,14 +1362,15 @@ mod tests {
             CTX,
             create_group(
                 &credential(ALICE),
-                &scp_crypto::p256::testing::uncompressed_point_for(ALICE),
+                &wrapping_key_for(ALICE).unwrap(),
                 &SystemClock,
             )
             .unwrap(),
-        );
+        )
+        .unwrap();
         let (bundle, signer, provider): (_, LeafSigner, _) = generate_key_package(
             &credential(BOB),
-            &scp_crypto::p256::testing::uncompressed_point_for(BOB),
+            &wrapping_key_for(BOB).unwrap(),
             &SystemClock,
         )
         .unwrap();
@@ -1258,7 +1378,7 @@ mod tests {
         let kp_in = scp_mls::wire::parse_key_package_in(&kp_bytes).unwrap();
         let result = add_member(&mut alice.mls_group, kp_in, &EMPTY_BLOCK, &SystemClock).unwrap();
         let bob_group = join_group(&result.welcome, provider, signer, &SystemClock).unwrap();
-        let mut bob = ContextCryptoState::from_group(CTX, bob_group);
+        let mut bob = ContextCryptoState::from_group(CTX, bob_group).unwrap();
 
         let ct = alice.encrypt_message(b"one", ALICE, 1).unwrap();
         assert!(
@@ -1330,27 +1450,28 @@ mod tests {
     fn distribution_pair() -> (ContextCryptoState, ContextCryptoState) {
         use scp_mls::group::{add_member, create_group, generate_key_package, join_group};
 
-        let (alice_wpub, alice_wsec) = generate_wrapping_keypair();
-        let alice_group =
-            create_group(&credential(ALICE), alice_wpub.as_bytes(), &SystemClock).unwrap();
-        let mut alice =
-            ContextCryptoState::from_group_with_wrapping(CTX, alice_group, alice_wpub, alice_wsec);
+        let (alice_wpub, alice_wsec) = generate_wrapping_keypair().unwrap();
+        let alice_group = create_group(&credential(ALICE), &alice_wpub, &SystemClock).unwrap();
+        let mut alice = ContextCryptoState::from_group_with_wrapping(CTX, alice_group, alice_wsec);
 
-        let (bob_wpub, bob_wsec) = generate_wrapping_keypair();
+        let (bob_wpub, bob_wsec) = generate_wrapping_keypair().unwrap();
         let (bundle, signer, provider): (_, LeafSigner, _) =
-            generate_key_package(&credential(BOB), bob_wpub.as_bytes(), &SystemClock).unwrap();
+            generate_key_package(&credential(BOB), &bob_wpub, &SystemClock).unwrap();
         let kp_in = scp_mls::wire::parse_key_package_in(
             &bundle.key_package().tls_serialize_detached().unwrap(),
         )
         .unwrap();
         let add = add_member(&mut alice.mls_group, kp_in, &EMPTY_BLOCK, &SystemClock).unwrap();
         let bob_group = join_group(&add.welcome, provider, signer, &SystemClock).unwrap();
-        let mut bob =
-            ContextCryptoState::from_group_with_wrapping(CTX, bob_group, bob_wpub, bob_wsec);
+        let mut bob = ContextCryptoState::from_group_with_wrapping(CTX, bob_group, bob_wsec);
 
         for state in [&mut alice, &mut bob] {
-            state.admit_member_wrapping_key(ALICE, alice_wpub).unwrap();
-            state.admit_member_wrapping_key(BOB, bob_wpub).unwrap();
+            state
+                .admit_member_wrapping_key(ALICE, alice_wpub.clone())
+                .unwrap();
+            state
+                .admit_member_wrapping_key(BOB, bob_wpub.clone())
+                .unwrap();
         }
         (alice, bob)
     }
@@ -1386,22 +1507,62 @@ mod tests {
         );
     }
 
+    /// PQ-007 criterion 4 (§9.5 "HPKE", §9.16.2): a sender key sealed to a
+    /// generated MLKEM1024-P384 wrapping key opens through this file's
+    /// production path, `seal_sender_key_distribution` then `decrypt_message`
+    /// (`install_incoming_distribution`, which decapsulates under the
+    /// recipient's wrapping key), and installs the sealed key. The same frame
+    /// sealed to another generated key does not open at Bob.
+    #[test]
+    fn client_crypto_state_hpke_round_trips_mlkem1024p384() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (mut alice, mut bob) = distribution_pair();
+        let bob_key = bob.wrapping_public();
+        assert_eq!(bob_key.as_bytes().len(), kem::PUBLIC_KEY_LEN);
+
+        let dist = alice.seal_sender_key_distribution(ALICE, BOB, &bob_key)?;
+        let Inbound::SenderKeyInstalled { sender_did, epoch } =
+            bob.decrypt_message(&dist.ciphertext, RecvChannel::App)?
+        else {
+            return Err("the distribution did not install a sender key".into());
+        };
+        assert_eq!(sender_did, ALICE);
+        assert_eq!(epoch, INITIAL_SENDER_KEY_EPOCH);
+        let installed = bob
+            .sender_key_store
+            .get(CTX, ALICE)
+            .ok_or("no key installed for Alice")?;
+        assert_eq!(installed.as_bytes(), alice.local_sender_key.as_bytes());
+
+        let (other_key, _other_private) = generate_wrapping_keypair()?;
+        let misdirected = alice.seal_sender_key_distribution(ALICE, BOB, &other_key)?;
+        assert!(
+            matches!(
+                bob.decrypt_message(&misdirected.ciphertext, RecvChannel::App),
+                Err(ClientError::SenderKey(_))
+            ),
+            "a seal to another wrapping key must not open under Bob's"
+        );
+        Ok(())
+    }
+
     #[test]
     #[allow(clippy::unwrap_used, clippy::expect_used)]
     fn shared_hpke_cross_target_roundtrip_and_wrong_recipient_fails() {
         // The seal/open functions are the SAME shared `scp-protocol` code the native
         // runtime uses, so a native member and a browser member interoperate by
-        // construction. Seal a key to Alice's wrapping key; only Alice's secret
-        // opens it, and Bob's secret does NOT.
-        let (alice_wpub, alice_wsec) = generate_wrapping_keypair();
-        let (_bob_wpub, bob_wsec) = generate_wrapping_keypair();
+        // construction. Seal a key to Alice's wrapping key; only Alice's key
+        // opens it, and Bob's key does NOT.
+        let (alice_wpub, alice_wsec) = generate_wrapping_keypair().unwrap();
+        let (_bob_wpub, bob_wsec) = generate_wrapping_keypair().unwrap();
         let key = generate_sender_key();
 
         let (sealed, enc) =
             hpke_seal_sender_key(key.as_bytes(), &alice_wpub, CTX, ALICE, 1).unwrap();
 
-        let opened = hpke_open_sender_key(&sealed, &enc, &alice_wsec, CTX, ALICE, 1)
-            .expect("the sealed-to recipient opens it");
+        let opened =
+            hpke_open_sender_key(&sealed, &kem::decapsulate(&alice_wsec, &enc), CTX, ALICE, 1)
+                .expect("the sealed-to recipient opens it");
         assert_eq!(
             opened.as_bytes(),
             key.as_bytes(),
@@ -1409,8 +1570,9 @@ mod tests {
         );
 
         assert!(
-            hpke_open_sender_key(&sealed, &enc, &bob_wsec, CTX, ALICE, 1).is_err(),
-            "a wrong-recipient wrapping secret must fail to open (fail-closed)"
+            hpke_open_sender_key(&sealed, &kem::decapsulate(&bob_wsec, &enc), CTX, ALICE, 1)
+                .is_err(),
+            "a wrong-recipient wrapping key must fail to open (fail-closed)"
         );
     }
 
@@ -1418,7 +1580,7 @@ mod tests {
     #[allow(clippy::unwrap_used, clippy::panic)]
     fn distribution_installs_peer_key_and_message_decrypts() {
         let (mut alice, mut bob) = distribution_pair();
-        let bob_wk = *alice.member_wrapping_keys.get(BOB).unwrap();
+        let bob_wk = alice.member_wrapping_keys.get(BOB).unwrap().clone();
 
         // Alice seals her sender key to Bob and frames it as a management message.
         let dist = alice
@@ -1471,7 +1633,7 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     fn distribution_sender_did_mismatch_is_rejected() {
         let (mut alice, mut bob) = distribution_pair();
-        let bob_wk = *alice.member_wrapping_keys.get(BOB).unwrap();
+        let bob_wk = alice.member_wrapping_keys.get(BOB).unwrap().clone();
         // Seal under a FORGED sender DID (so HPKE info/aad are self-consistent for
         // the forged DID and the open succeeds), but Alice authors the MLS frame —
         // so the MLS credential sender (Alice) ≠ the claimed sender_did.
@@ -1502,7 +1664,7 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     fn distribution_epoch_ceiling_rejects_without_store_mutation() {
         let (mut alice, mut bob) = distribution_pair();
-        let bob_wk = *alice.member_wrapping_keys.get(BOB).unwrap();
+        let bob_wk = alice.member_wrapping_keys.get(BOB).unwrap().clone();
         // A u64::MAX epoch far exceeds the stored high-water + MAX_EPOCH_ADVANCE.
         let (sealed, enc) = hpke_seal_sender_key(
             alice.local_sender_key.as_bytes(),
@@ -1558,7 +1720,7 @@ mod tests {
         // Alice seals to CAROL's wrapping key but the frame is delivered to Bob:
         // Bob's wrapping secret cannot open a key sealed to Carol (fail-closed).
         let (mut alice, mut bob) = distribution_pair();
-        let (carol_wpub, _carol_wsec) = generate_wrapping_keypair();
+        let (carol_wpub, _carol_wsec) = generate_wrapping_keypair().unwrap();
         let (sealed, enc) = hpke_seal_sender_key(
             alice.local_sender_key.as_bytes(),
             &carol_wpub,
@@ -1587,7 +1749,7 @@ mod tests {
     fn rotate_sender_key_redistributes_and_stale_epoch_rejected() {
         // Establish the epoch-1 mesh: Alice → Bob, and Alice sends under epoch 1.
         let (mut alice, mut bob) = distribution_pair();
-        let bob_wk = *alice.member_wrapping_keys.get(BOB).unwrap();
+        let bob_wk = alice.member_wrapping_keys.get(BOB).unwrap().clone();
         let dist1 = alice
             .seal_sender_key_distribution(ALICE, BOB, &bob_wk)
             .unwrap();
@@ -1620,10 +1782,7 @@ mod tests {
         );
     }
 
-    fn recorded_key(
-        state: &ContextCryptoState,
-        did: &str,
-    ) -> Option<scp_protocol::crypto::hpke::p256::P256Point> {
+    fn recorded_key(state: &ContextCryptoState, did: &str) -> Option<MlKem1024P384PublicKey> {
         state
             .wrapping_keys_snapshot()
             .into_iter()
@@ -1639,8 +1798,10 @@ mod tests {
         let (mut alice, _bob) = distribution_pair();
         let bob_key = recorded_key(&alice, BOB).unwrap();
 
-        alice.admit_member_wrapping_key(BOB, bob_key).unwrap();
-        let (other_key, _secret) = generate_wrapping_keypair();
+        alice
+            .admit_member_wrapping_key(BOB, bob_key.clone())
+            .unwrap();
+        let (other_key, _secret) = generate_wrapping_keypair().unwrap();
         match alice.admit_member_wrapping_key(BOB, other_key) {
             Err(ClientError::Mls(MlsError::LeafAdmissionRejected { did, reason })) => {
                 assert_eq!(did, BOB);
@@ -1666,10 +1827,9 @@ mod tests {
 
         // Alice admits Mallory honestly; Mallory joins with raw openmls so she
         // can commit without scp-mls admission.
-        let (mallory_key, _mallory_secret) = generate_wrapping_keypair();
+        let (mallory_key, _mallory_secret) = generate_wrapping_keypair().unwrap();
         let (bundle, mallory_signer, mallory_provider): (_, LeafSigner, _) =
-            generate_key_package(&credential(MALLORY), mallory_key.as_bytes(), &SystemClock)
-                .unwrap();
+            generate_key_package(&credential(MALLORY), &mallory_key, &SystemClock).unwrap();
         let kp_in = scp_mls::wire::parse_key_package_in(
             &bundle.key_package().tls_serialize_detached().unwrap(),
         )
@@ -1692,9 +1852,9 @@ mod tests {
                 .unwrap();
 
         // Mallory's KeyPackage claims Bob's DID with Mallory's key.
-        let (forged_key, _forged_secret) = generate_wrapping_keypair();
+        let (forged_key, _forged_secret) = generate_wrapping_keypair().unwrap();
         let (forged, _forged_signer, _forged_provider): (_, LeafSigner, _) =
-            generate_key_package(&credential(BOB), forged_key.as_bytes(), &SystemClock).unwrap();
+            generate_key_package(&credential(BOB), &forged_key, &SystemClock).unwrap();
         let (commit, _welcome, _info) = mallory
             .add_members(
                 &mallory_provider,

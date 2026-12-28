@@ -1,5 +1,9 @@
-//! Mints leaves that carry a ten-field [`LeafAttestation`] signed through a
-//! custody-signer port.
+//! Mints leaves that carry the `0xFF03` attestation of
+//! `09-security-model.md` §9.5.2 ([`LeafAttestation`]).
+//!
+//! A custody-signer port signs it: the 7,482-byte body on a `#active`
+//! `KeyPackage` leaf, over a preimage whose field 5 is the leaf's 1,665-byte
+//! MLKEM1024-P384 wrapping key.
 //!
 //! The leaves are a `KeyPackage` (`09-security-model.md` §9.7.1 site 2),
 //! the context leaf a running context founds its group with (site 1), and,
@@ -20,9 +24,10 @@
 //!    reads the built leaf's keys and lifetime and drops the build; the
 //!    storage zeroizes its values on drop.
 //! 2. The mint fills the unsigned attestation, awaits
-//!    [`AttestationSigner::sign`] over its signing hash, and verifies the
-//!    signature under the port's own key, so no leaf with an unverifiable
-//!    attestation is built.
+//!    [`AttestationSigner::sign`] over its whole signing preimage under its
+//!    role's context string (§9.5), and verifies the signature under the
+//!    port's own composite key, so no leaf with an unverifiable attestation
+//!    is built.
 //! 3. Pass 2 builds the leaf again, with the `0xFF03` extension, while the
 //!    random source replays the recorded draws in order. The mint then
 //!    compares the built leaf's keys and lifetime with the attestation and
@@ -35,10 +40,8 @@
 //! The mints share `keypackage_attestation::leaf_public_key` and
 //! `leaf_encryption_key`, `group::FOUNDING_REQUIRED_EXTENSION_TYPES` and
 //! `FOUNDING_REQUIRED_PROPOSAL_TYPES`, and [`scp_leaf_capabilities`] with
-//! the code main's runtime runs; SCP-406 keeps them when it deletes the
-//! eight-field attestation. The crate-root `mint_attested_key_package` is
-//! this module's; the runtime's function of that name mints the
-//! eight-field form.
+//! the code main's runtime runs. The crate-root `mint_attested_key_package`
+//! is this module's.
 //!
 //! No production path calls these functions; SCP-406 wires them.
 
@@ -52,13 +55,16 @@ use openmls::treesync::LeafNodeSource;
 use openmls_traits::OpenMlsProvider;
 use openmls_traits::random::OpenMlsRand;
 use scp_clock::Clock;
-use scp_crypto::p256::P256PublicKey;
-use scp_crypto::{ScpSigner, SigAlg, SignError};
-use scp_did::{Identifier, KeyAlgorithm};
+use scp_crypto::composite::CompositePublicKey;
+use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
+use scp_crypto::signature_field::ScpSignature;
+use scp_crypto::{CompositeSigner, SignError, SignatureContext};
+use scp_did::Identifier;
 use scp_kel::MaybeSend;
 use scp_kel::recovery_store::MaybeSync;
 use scp_protocol::context::ActorContextExtension;
 use scp_protocol::context::key_positions::LeafRole;
+use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 use crate::capabilities::scp_leaf_capabilities;
@@ -68,11 +74,12 @@ use crate::group::{
     FOUNDING_REQUIRED_EXTENSION_TYPES, FOUNDING_REQUIRED_PROPOSAL_TYPES, SCP_CIPHERSUITE,
     SCP_MAX_PAST_EPOCHS, ScpMlsGroup,
 };
+use crate::keypackage_attestation::composite::InitKeyBinding;
 use crate::keypackage_attestation::{
     HPKE_PUBLIC_KEY_SIZE, LEAF_SIGNATURE_KEY_SIZE, MAX_KEYPACKAGE_ATTESTATION_LIFETIME,
     leaf_encryption_key, leaf_public_key,
 };
-use crate::leaf_attestation::LeafAttestation;
+use crate::leaf_attestation::{LeafAttestation, UnsignedLeafAttestation};
 use crate::lifetime::{KEY_PACKAGE_LIFETIME_MAX_RANGE_SECS, key_package_lifetime};
 use crate::provider::{InMemoryMlsProvider, InMemoryMlsStorage};
 use crate::wrapping_extension::make_wrapping_key_extension;
@@ -89,41 +96,40 @@ pub use replacement::{
 // 12 must admit (§9.18.7).
 const _: () = assert!(KEY_PACKAGE_LIFETIME_MAX_RANGE_SECS <= MAX_KEYPACKAGE_ATTESTATION_LIFETIME);
 
-/// The custody-signer port a mint signs a leaf attestation through.
+/// The custody-signer port a mint signs a leaf attestation through: a
+/// composite key (§9.5) that signs a whole preimage under a context string
+/// and returns the 4,732-byte signature field.
 ///
 /// Its future is [`MaybeSend`] and the signer [`MaybeSync`], so a signer
-/// that is neither `Send` nor `Sync` on wasm32 (the in-browser client's
-/// `WebCrypto` signer) can implement it, while a mint's future is `Send`
-/// on every native target. Every [`ScpSigner`], `scp_platform::CustodySigner`
-/// among them, implements it through the blanket implementation below.
+/// that is neither `Send` nor `Sync` on wasm32 can implement it, while a
+/// mint's future is `Send` on every native target. Every [`CompositeSigner`],
+/// `scp_platform::CompositeCustodySigner` among them, implements it through the
+/// blanket implementation below.
 pub trait AttestationSigner: MaybeSync {
-    /// The signer's 33-byte compressed P-256 public key, or `None` when the
-    /// signer's key is not a P-256 key.
-    fn attesting_key(&self) -> Option<[u8; 33]>;
+    /// The composite public key every signature of this signer verifies
+    /// under, which the attestation names as `active_key` (§9.5.2 field 7).
+    fn attesting_key(&self) -> &CompositePublicKey;
 
-    /// Signs the 32-byte `digest` and returns the 64-byte `r ‖ s`
-    /// signature.
+    /// Signs `preimage` whole under `context` and returns the signature
+    /// field.
     fn sign(
         &self,
-        digest: &[u8; 32],
-    ) -> impl Future<Output = Result<[u8; 64], SignError>> + MaybeSend;
+        preimage: &[u8],
+        context: SignatureContext,
+    ) -> impl Future<Output = Result<ScpSignature, SignError>> + MaybeSend;
 }
 
-impl<T: ScpSigner> AttestationSigner for T {
-    /// `None` unless [`ScpSigner::algorithm`] is
-    /// [`SigAlg::EcdsaP256Sha256`] and the public key is 33 bytes.
-    fn attesting_key(&self) -> Option<[u8; 33]> {
-        if ScpSigner::algorithm(self) != SigAlg::EcdsaP256Sha256 {
-            return None;
-        }
-        <[u8; 33]>::try_from(ScpSigner::public_key(self).as_slice()).ok()
+impl<T: CompositeSigner> AttestationSigner for T {
+    fn attesting_key(&self) -> &CompositePublicKey {
+        CompositeSigner::public_key(self)
     }
 
     fn sign(
         &self,
-        digest: &[u8; 32],
-    ) -> impl Future<Output = Result<[u8; 64], SignError>> + MaybeSend {
-        ScpSigner::sign(self, digest)
+        preimage: &[u8],
+        context: SignatureContext,
+    ) -> impl Future<Output = Result<ScpSignature, SignError>> + MaybeSend {
+        CompositeSigner::sign(self, preimage, context)
     }
 }
 
@@ -131,13 +137,13 @@ impl<T: ScpSigner> AttestationSigner for T {
 pub struct KeyPackageMint<'a, S> {
     /// The identity the `KeyPackage` belongs to.
     pub identifier: &'a Identifier,
-    /// The identity's 65-byte uncompressed P-256 wrapping key, carried in
-    /// the leaf's `0xFF01` extension (§9.16.1).
-    pub wrapping_key: &'a [u8; 65],
+    /// The identity's 1,665-byte MLKEM1024-P384 wrapping key, carried in
+    /// the leaf's `0xFF01` extension (§9.16.1) and preimage field 5.
+    pub wrapping_key: &'a MlKem1024P384PublicKey,
     /// The clock the leaf's `Lifetime` is read from (ADR-057 §Prereq-1).
     pub clock: &'a dyn Clock,
-    /// The port that signs the attestation with the identity's `#active`
-    /// key.
+    /// The port that signs the attestation with the identity's composite
+    /// `#active` key, under `SCP-ACTIVE-SIGNATURE-V1`.
     pub signer: &'a S,
 }
 
@@ -166,14 +172,11 @@ pub struct MintedKeyPackage {
 ///
 /// # Errors
 ///
-/// - [`MlsError::AttestationSignerNotP256`] if the port's key is not a
-///   compressed P-256 point.
-/// - [`MlsError::ExtensionError`] if `mint.wrapping_key` is not an
-///   uncompressed P-256 point, or the leaf extensions cannot be built.
+/// - [`MlsError::ExtensionError`] if the leaf extensions cannot be built.
 /// - [`MlsError::AttestationSign`] if the port fails to sign.
 /// - [`MlsError::KeyPackageAttestationSignatureInvalid`] if the port's
 ///   signature does not verify under the port's key over the attestation's
-///   signing hash. Nothing is built.
+///   signing preimage. Nothing is built.
 /// - [`MlsError::KeyPackageGenerationFailed`] if `openmls` fails a build or
 ///   the random source fails.
 /// - [`MlsError::KeyPackageMintNonDeterministic`] if the second build's leaf
@@ -182,7 +185,7 @@ pub struct MintedKeyPackage {
 pub async fn mint_attested_key_package<S: AttestationSigner>(
     mint: KeyPackageMint<'_, S>,
 ) -> Result<MintedKeyPackage, MlsError> {
-    let active_key = port_key(mint.signer)?;
+    let active_key = mint.signer.attesting_key().clone();
     let draft = draft_key_package(mint.identifier, mint.wrapping_key, mint.clock, active_key)?;
     let attestation = sign_draft(&draft.attestation, mint.signer).await?;
     finish_key_package(draft, attestation)
@@ -192,16 +195,16 @@ pub async fn mint_attested_key_package<S: AttestationSigner>(
 pub struct ContextLeafFounding<'a, S> {
     /// The leaf operator whose host key attests the context leaf.
     pub leaf_operator: &'a Identifier,
-    /// The 65-byte uncompressed P-256 wrapping key the context leaf carries
-    /// in `0xFF01` (§9.16.1).
-    pub wrapping_key: &'a [u8; 65],
+    /// The 1,665-byte MLKEM1024-P384 wrapping key the context leaf carries
+    /// in `0xFF01` (§9.16.1) and preimage field 5.
+    pub wrapping_key: &'a MlKem1024P384PublicKey,
     /// The context parameters the group's `0xFF02` extension binds
     /// (`05-contexts.md` §5.13.3).
     pub context_extension: &'a ActorContextExtension,
     /// The clock the leaf's `Lifetime` is read from (ADR-057 §Prereq-1).
     pub clock: &'a dyn Clock,
-    /// The port that signs the attestation with the leaf operator's host
-    /// key.
+    /// The port that signs the attestation with the leaf operator's
+    /// composite host key, under `SCP-HOST-SIGNATURE-V1`.
     pub host_signer: &'a S,
 }
 
@@ -211,18 +214,17 @@ pub struct ContextLeafFounding<'a, S> {
 ///
 /// The leaf's credential is a [`LeafCredential`] naming
 /// `founding.leaf_operator` and `#host`. The leaf has no `KeyPackage`, so
-/// the attestation's `init_key` carries its `leaf_encryption_key` (§9.5.2
-/// field 4). The group's `group_context` carries the `0xFF02` context
+/// preimage field 4 is `SHA-256(leaf_encryption_key)` (§9.5.2); its
+/// `leaf_node_source` is `key_package`, so the body's binding byte is
+/// `0x01`. The group's `group_context` carries the `0xFF02` context
 /// extension and a `RequiredCapabilities` that lists `0xFF01` and `0xFF02`
 /// as extension types and `0xF000` as a proposal type (§5.13.3, "The type
 /// names the rule set"), and the leaf declares [`scp_leaf_capabilities`].
 ///
 /// # Errors
 ///
-/// - [`MlsError::AttestationSignerNotP256`] if the port's key is not a
-///   compressed P-256 point.
-/// - [`MlsError::ExtensionError`] if `founding.wrapping_key` is not an
-///   uncompressed P-256 point, or an extension cannot be built or encoded.
+/// - [`MlsError::ExtensionError`] if an extension cannot be built or
+///   encoded.
 /// - [`MlsError::AttestationSign`] if the port fails to sign.
 /// - [`MlsError::KeyPackageAttestationSignatureInvalid`] if the port's
 ///   signature does not verify under the port's key. Nothing is built.
@@ -235,35 +237,25 @@ pub struct ContextLeafFounding<'a, S> {
 pub async fn found_attested_group<S: AttestationSigner>(
     founding: ContextLeafFounding<'_, S>,
 ) -> Result<ScpMlsGroup, MlsError> {
-    let active_key = port_key(founding.host_signer)?;
+    let active_key = founding.host_signer.attesting_key().clone();
     let draft = draft_context_leaf(&founding, active_key)?;
     let attestation = sign_draft(&draft.leaf.attestation, founding.host_signer).await?;
     finish_context_leaf(draft, &attestation)
 }
 
-/// The port's compressed P-256 key, checked to be a point.
-fn port_key<S: AttestationSigner>(signer: &S) -> Result<[u8; 33], MlsError> {
-    let key = signer
-        .attesting_key()
-        .ok_or(MlsError::AttestationSignerNotP256)?;
-    P256PublicKey::from_sec1(&key).map_err(|_| MlsError::AttestationSignerNotP256)?;
-    Ok(key)
-}
-
-/// Signs `unsigned` through `signer` and returns it with the signature,
-/// after checking that the signature verifies under the attestation's
-/// `active_key`, which is the port's key.
+/// Signs `unsigned` through `signer`, over its whole preimage under its
+/// role's context string, and returns it with the signature, after checking
+/// that the signature verifies under the attestation's `active_key`, which
+/// is the port's key.
 async fn sign_draft<S: AttestationSigner>(
-    unsigned: &LeafAttestation,
+    unsigned: &UnsignedLeafAttestation,
     signer: &S,
 ) -> Result<LeafAttestation, MlsError> {
-    let digest = unsigned.signing_hash();
     let signature = signer
-        .sign(&digest)
+        .sign(&unsigned.signing_preimage(), unsigned.signing_context())
         .await
         .map_err(MlsError::AttestationSign)?;
-    let mut attestation = unsigned.clone();
-    attestation.signature = signature;
+    let attestation = unsigned.clone().with_signature(signature);
     attestation
         .verify_signature()
         .map_err(|_| MlsError::KeyPackageAttestationSignatureInvalid)?;
@@ -274,12 +266,12 @@ async fn sign_draft<S: AttestationSigner>(
 /// draws pass 1 recorded, the leaf signer, the lifetime, and the credential
 /// bytes. It holds the signer and the draws, so it has no `Debug`.
 struct LeafDraft {
-    attestation: LeafAttestation,
+    attestation: UnsignedLeafAttestation,
     draws: RecordedDraws,
     leaf_signer: LeafSigner,
     lifetime: Lifetime,
     credential: Vec<u8>,
-    wrapping_key: [u8; 65],
+    wrapping_key: MlKem1024P384PublicKey,
 }
 
 /// The keys and lifetime a built leaf holds, for the pass-2 comparison.
@@ -287,7 +279,7 @@ struct LeafDraft {
 struct BuiltLeaf {
     signature_key: [u8; LEAF_SIGNATURE_KEY_SIZE],
     encryption_key: [u8; HPKE_PUBLIC_KEY_SIZE],
-    init_key: [u8; HPKE_PUBLIC_KEY_SIZE],
+    init_key_binding: InitKeyBinding,
     not_before: u64,
     not_after: u64,
 }
@@ -297,10 +289,19 @@ impl BuiltLeaf {
         Self {
             signature_key: attestation.leaf_signature_key,
             encryption_key: attestation.leaf_encryption_key,
-            init_key: attestation.init_key,
+            init_key_binding: attestation.init_key_binding,
             not_before: attestation.issued_at,
             not_after: attestation.expires_at,
         }
+    }
+}
+
+/// Preimage field 4 of a leaf whose `leaf_node_source` is `key_package`:
+/// `SHA-256` of the `KeyPackage` `init_key`, or of the leaf's own
+/// `encryption_key` on a context leaf, which has no `KeyPackage` (§9.5.2).
+fn key_package_binding(init_key: &[u8; HPKE_PUBLIC_KEY_SIZE]) -> InitKeyBinding {
+    InitKeyBinding::KeyPackage {
+        init_key_hash: Sha256::digest(init_key).into(),
     }
 }
 
@@ -308,11 +309,8 @@ impl BuiltLeaf {
 fn leaf_inputs(
     identifier: &Identifier,
     role: LeafRole,
-    wrapping_key: &[u8; 65],
     clock: &dyn Clock,
 ) -> Result<(Vec<u8>, LeafSigner, Lifetime), MlsError> {
-    P256PublicKey::from_uncompressed(wrapping_key)
-        .map_err(|e| MlsError::ExtensionError(format!("wrapping key: {e}")))?;
     let credential = LeafCredential {
         identifier: *identifier,
         role,
@@ -346,31 +344,29 @@ fn attestation_lifetime(clock: &dyn Clock) -> Result<Lifetime, MlsError> {
 }
 
 /// The unsigned attestation over a built leaf's keys.
-const fn unsigned_attestation(
+fn unsigned_attestation(
     identifier: &Identifier,
     role: LeafRole,
     built: &BuiltLeaf,
-    wrapping_key: &[u8; 65],
-    active_key: [u8; 33],
-) -> LeafAttestation {
-    LeafAttestation {
+    wrapping_key: &MlKem1024P384PublicKey,
+    active_key: CompositePublicKey,
+) -> UnsignedLeafAttestation {
+    UnsignedLeafAttestation {
         identifier: *identifier,
         leaf_signature_key: built.signature_key,
         leaf_encryption_key: built.encryption_key,
-        init_key: built.init_key,
-        wrapping_key: *wrapping_key,
+        init_key_binding: built.init_key_binding,
+        wrapping_key: wrapping_key.clone(),
         role,
         active_key,
-        active_key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
         issued_at: built.not_before,
         expires_at: built.not_after,
-        signature: [0; 64],
     }
 }
 
 /// The leaf extensions: `0xFF01`, and `0xFF03` when `attestation` is given.
 fn leaf_extensions(
-    wrapping_key: &[u8; 65],
+    wrapping_key: &MlKem1024P384PublicKey,
     attestation: Option<&LeafAttestation>,
 ) -> Result<Extensions<LeafNode>, MlsError> {
     let mut extensions = vec![make_wrapping_key_extension(wrapping_key)];
@@ -396,7 +392,7 @@ fn signer_key(signer: &LeafSigner) -> [u8; LEAF_SIGNATURE_KEY_SIZE] {
 fn build_key_package(
     rand: &RecordedRand,
     storage: &InMemoryMlsStorage,
-    draft_inputs: (&[u8], &LeafSigner, Lifetime, &[u8; 65]),
+    draft_inputs: (&[u8], &LeafSigner, Lifetime, &MlKem1024P384PublicKey),
     attestation: Option<&LeafAttestation>,
 ) -> Result<(KeyPackageBundle, BuiltLeaf), MlsError> {
     let (credential, signer, lifetime, wrapping_key) = draft_inputs;
@@ -422,7 +418,9 @@ fn build_key_package(
     let built = BuiltLeaf {
         signature_key: leaf_public_key(leaf.signature_key().as_slice())?,
         encryption_key: leaf_encryption_key(leaf.encryption_key())?,
-        init_key: leaf_public_key(key_package.hpke_init_key().as_slice())?,
+        init_key_binding: key_package_binding(&leaf_public_key(
+            key_package.hpke_init_key().as_slice(),
+        )?),
         not_before: key_package.life_time().not_before(),
         not_after: key_package.life_time().not_after(),
     };
@@ -432,12 +430,11 @@ fn build_key_package(
 /// Pass 1 of the `KeyPackage` mint.
 fn draft_key_package(
     identifier: &Identifier,
-    wrapping_key: &[u8; 65],
+    wrapping_key: &MlKem1024P384PublicKey,
     clock: &dyn Clock,
-    active_key: [u8; 33],
+    active_key: CompositePublicKey,
 ) -> Result<LeafDraft, MlsError> {
-    let (credential, leaf_signer, lifetime) =
-        leaf_inputs(identifier, LeafRole::Active, wrapping_key, clock)?;
+    let (credential, leaf_signer, lifetime) = leaf_inputs(identifier, LeafRole::Active, clock)?;
     let rand = RecordedRand::recording();
     let built = {
         let storage = InMemoryMlsStorage::default();
@@ -464,7 +461,7 @@ fn draft_key_package(
         leaf_signer,
         lifetime,
         credential,
-        wrapping_key: *wrapping_key,
+        wrapping_key: wrapping_key.clone(),
     })
 }
 
@@ -527,7 +524,7 @@ fn founding_group_context_extensions(
 fn build_context_group(
     rand: &RecordedRand,
     storage: &InMemoryMlsStorage,
-    leaf: (&[u8], &LeafSigner, Lifetime, &[u8; 65]),
+    leaf: (&[u8], &LeafSigner, Lifetime, &MlKem1024P384PublicKey),
     group_context_extensions: Extensions<GroupContext>,
     attestation: Option<&LeafAttestation>,
 ) -> Result<(MlsGroup, BuiltLeaf), MlsError> {
@@ -567,7 +564,7 @@ fn build_context_group(
     let built = BuiltLeaf {
         signature_key: leaf_public_key(own.signature_key().as_slice())?,
         encryption_key,
-        init_key: encryption_key,
+        init_key_binding: key_package_binding(&encryption_key),
         not_before: leaf_lifetime.not_before(),
         not_after: leaf_lifetime.not_after(),
     };
@@ -582,14 +579,10 @@ fn build_context_group(
 /// Pass 1 of the founding mint.
 fn draft_context_leaf<S>(
     founding: &ContextLeafFounding<'_, S>,
-    active_key: [u8; 33],
+    active_key: CompositePublicKey,
 ) -> Result<ContextLeafDraft, MlsError> {
-    let (credential, leaf_signer, lifetime) = leaf_inputs(
-        founding.leaf_operator,
-        LeafRole::Host,
-        founding.wrapping_key,
-        founding.clock,
-    )?;
+    let (credential, leaf_signer, lifetime) =
+        leaf_inputs(founding.leaf_operator, LeafRole::Host, founding.clock)?;
     let group_context_extensions = founding_group_context_extensions(founding.context_extension)?;
     let rand = RecordedRand::recording();
     let built = {
@@ -619,7 +612,7 @@ fn draft_context_leaf<S>(
             leaf_signer,
             lifetime,
             credential,
-            wrapping_key: *founding.wrapping_key,
+            wrapping_key: founding.wrapping_key.clone(),
         },
         group_context_extensions,
     })

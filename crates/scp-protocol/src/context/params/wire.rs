@@ -427,13 +427,15 @@ impl GenesisParams {
     }
 }
 
-/// The hexadecimal characters of an outlet header's 64-byte signature, the
-/// last characters of its entry in `c` (spec 05 §5.4.1 "Signature scope").
-const SIGNATURE_HEX_LEN: usize = 128;
+/// The hexadecimal characters of an outlet header's 32-byte
+/// `signature_digest`, the last characters of its entry in `c` (spec 05
+/// §5.4.1 "Signature scope").
+const SIGNATURE_HEX_LEN: usize = 64;
 
 /// SHA-256(`c_0`) for an accepted `c` (spec 05 §5.4.1 "Signature scope"):
 /// each string of the top-level `outlets` array keeps every character but
-/// its last [`SIGNATURE_HEX_LEN`], which become `0`, and `c_0` is the
+/// its last [`SIGNATURE_HEX_LEN`], its `signature_digest`, which become
+/// `0`, and `c_0` is the
 /// RFC 8785 form of the result.
 ///
 /// # Errors
@@ -458,7 +460,9 @@ fn params_hash_0(c: &[u8]) -> WireResult<[u8; 32]> {
                 .len()
                 .checked_sub(SIGNATURE_HEX_LEN)
                 .filter(|kept| *kept > 0 && text.is_ascii())
-                .ok_or_else(|| invalid("outlets", "an outlet entry ends with its signature"))?;
+                .ok_or_else(|| {
+                    invalid("outlets", "an outlet entry ends with its signature digest")
+                })?;
             text.truncate(kept);
             text.extend(std::iter::repeat_n('0', SIGNATURE_HEX_LEN));
         }

@@ -79,6 +79,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
 use scp_event_log::tree::{append_unsigned_event, root};
 use scp_event_log::{Event, EventLog};
 use scp_mls::ScpMlsGroup;
@@ -88,7 +89,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::context::PerContextState;
-use crate::crypto_state::ContextCryptoState;
+use crate::crypto_state::{ContextCryptoState, wrapping_key_from_seed};
 use crate::error::ClientError;
 
 /// The on-disk format version of a [`ContextSnapshot`].
@@ -104,10 +105,10 @@ use crate::error::ClientError;
 /// own `MessageSent` local history — ADR-011 / ADR-057 T3). Pre-release: no
 /// migration, a v1 blob is rejected as an unknown version.
 ///
-/// **v3** persists the §9.16.1 stable wrapping keypair (`wrapping_public` +
-/// zeroized `wrapping_secret`) and the member-wrapping-key **directory**
+/// **v3** persists the §9.16.1 stable wrapping key (its 32-byte seed,
+/// `wrapping_seed`, §9.5) and the member-wrapping-key **directory**
 /// (`member_wrapping_keys`, which replaced the bare `members` DID list — ADR-057
-/// sender-key distribution INVARIANT 1/5). Without the persisted secret a
+/// sender-key distribution INVARIANT 1/5). Without the persisted seed a
 /// reopened tab could not HPKE-open the next distribution; without the directory
 /// it could not seal on the next add/rotate. Pre-release: no migration, a v2 blob
 /// is rejected as an unknown version.
@@ -255,22 +256,20 @@ pub struct ContextSnapshot {
     /// complete representation.
     /// Wiped on drop, payloads included.
     buffered_events: Zeroizing<Vec<BufferedEvent>>,
-    /// This participant's §9.16.1 stable wrapping public key: a 65-byte
-    /// uncompressed DHKEM(P-256) point (§9.5). Persisted so a reopened tab
-    /// republishes/uses the same key peers seal to. Decoding rejects any other
-    /// length; [`Self::restore`] checks it against the secret.
-    wrapping_public: scp_protocol::crypto::hpke::p256::P256Point,
-    /// This participant's §9.16.1 stable wrapping secret key: the 32-byte
-    /// DHKEM(P-256) scalar. Persisted
-    /// so a reopened tab can HPKE-open the next distribution sealed to it.
-    /// Wiped on drop. Depends on the backend's authenticated encryption at rest
-    /// (see the module security note).
-    wrapping_secret: Zeroizing<[u8; 32]>,
+    /// This participant's §9.16.1 stable wrapping key as its 32-byte
+    /// MLKEM1024-P384 seed, the form §9.5 gives a private key. [`Self::restore`]
+    /// expands it, so the public key a reopened tab publishes and the key it
+    /// opens with come from one value and cannot disagree. Wiped on drop.
+    /// Depends on the backend's authenticated encryption at rest (see the
+    /// module security note).
+    wrapping_seed: Zeroizing<[u8; 32]>,
     /// The member-wrapping-key **directory**: `(did, scp_wrapping_key)` pairs. This
     /// IS the membership set (ADR-057 sender-key distribution INVARIANT 1) — it
     /// replaced the bare `members` DID list — so a reopened tab can seal sender
-    /// keys to every member on the next add/rotate.
-    member_wrapping_keys: Vec<(String, scp_protocol::crypto::hpke::p256::P256Point)>,
+    /// keys to every member on the next add/rotate. Each key is a 1,665-byte
+    /// MLKEM1024-P384 public key, validated (§9.5) when the snapshot decodes.
+    #[serde(with = "crate::crypto_state::serde_wrapping_directory")]
+    member_wrapping_keys: Vec<(String, MlKem1024P384PublicKey)>,
     /// Per-member next-outgoing message sequence numbers: `(did, sequence)`.
     member_sequence_numbers: Vec<(String, u64)>,
     /// The §9.10.4 peer-pseudonym registry: `(peer_did, record)` pairs — every
@@ -291,9 +290,9 @@ pub struct ContextSnapshot {
 
 impl Drop for ContextSnapshot {
     fn drop(&mut self) {
-        // Exists only as a move guard: `local_sender_key` and `wrapping_secret`
-        // are inline, so restore must take them with `mem::replace` and
-        // `mem::take`, which zero their slots, and a partial move out is a
+        // Exists only as a move guard: `local_sender_key` is inline, so restore
+        // must take it with `mem::replace`, which zeroes its slot, and a
+        // partial move out is a
         // compile error (E0509). Every field wipes itself through its type.
     }
 }
@@ -331,11 +330,7 @@ impl std::fmt::Debug for ContextSnapshot {
                 "buffered_events",
                 &format_args!("[{} events, REDACTED]", self.buffered_events.len()),
             )
-            .field(
-                "wrapping_public",
-                &hex_root(self.wrapping_public.as_bytes()),
-            )
-            .field("wrapping_secret", &"[REDACTED]")
+            .field("wrapping_seed", &"[REDACTED]")
             .field(
                 "member_wrapping_keys",
                 &format_args!("[{} members]", self.member_wrapping_keys.len()),
@@ -458,31 +453,12 @@ impl ContextSnapshot {
             recv_sequence_tracker,
             events: state.events(),
             buffered_events,
-            wrapping_public: crypto.wrapping_public,
-            wrapping_secret: crypto.wrapping_secret.clone(),
+            wrapping_seed: Zeroizing::new(*crypto.wrapping_key.seed()),
             member_wrapping_keys: crypto.wrapping_keys_snapshot(),
             member_sequence_numbers,
             peer_pseudonyms,
             event_log_root: state.event_log_root(),
         })
-    }
-
-    /// Checks the persisted wrapping material against §9.5.
-    ///
-    /// The persisted wrapping secret must be a valid P-256 scalar whose
-    /// public key is exactly the persisted point. Every directory key is a
-    /// [`P256Point`](scp_protocol::crypto::hpke::p256::P256Point), so an invalid
-    /// one already failed the snapshot decode. A corrupt blob fails closed rather
-    /// than installing a key no peer can seal to.
-    fn check_wrapping_material(&self) -> Result<(), ClientError> {
-        scp_crypto::p256::check_keypair(&self.wrapping_secret, self.wrapping_public.as_bytes())
-            .map_err(|e| {
-                ClientError::StorageCorrupt(format!(
-                    "snapshot for context '{}' carries an invalid wrapping keypair: {e}",
-                    self.context_id
-                ))
-            })?;
-        Ok(())
     }
 
     /// Reconstructs a live [`PerContextState`] from this snapshot, verifying the
@@ -517,11 +493,19 @@ impl ContextSnapshot {
             )));
         }
 
-        self.check_wrapping_material()?;
+        // §9.5: the stored seed expands to the wrapping key; a seed that names
+        // no key, or the all-zero seed of a wiped slot, fails closed rather
+        // than installing a key no peer seals to.
+        let wrapping_key = wrapping_key_from_seed(&self.wrapping_seed).map_err(|reason| {
+            ClientError::StorageCorrupt(format!(
+                "snapshot for context '{}' carries an invalid wrapping key: {reason}",
+                self.context_id
+            ))
+        })?;
 
         // Reconstruct crypto state. `deserialize_state` fails closed on a group
-        // that is not on the SCP ciphersuite or whose signer is not a valid P-256
-        // pair.
+        // that is not on the SCP ciphersuite or whose leaf signer is not a
+        // valid key pair.
         let mls_group = ScpMlsGroup::deserialize_state(&self.mls_state)?;
 
         let mut sender_key_store = SenderKeyStore::new();
@@ -548,14 +532,10 @@ impl ContextSnapshot {
             std::mem::replace(&mut self.local_sender_key, SenderKey::from_bytes([0u8; 32]));
 
         // Rebuild the member-wrapping-key directory (the authoritative member set).
-        let member_wrapping_keys: HashMap<String, scp_protocol::crypto::hpke::p256::P256Point> =
+        let member_wrapping_keys: HashMap<String, MlKem1024P384PublicKey> =
             std::mem::take(&mut self.member_wrapping_keys)
                 .into_iter()
                 .collect();
-
-        // Move the wrapping secret out, leaving a zeroed placeholder that is wiped
-        // when the snapshot drops.
-        let wrapping_secret = std::mem::take(&mut self.wrapping_secret);
 
         let crypto = ContextCryptoState {
             mls_group,
@@ -567,8 +547,7 @@ impl ContextSnapshot {
             // In-memory only (idempotent announcements; not snapshotted). A restored
             // context starts with an empty announcement floor — see `RecvChannel`.
             recv_announcement_tracker: HashMap::new(),
-            wrapping_public: self.wrapping_public,
-            wrapping_secret,
+            wrapping_key,
             member_wrapping_keys,
         };
 
@@ -677,7 +656,7 @@ impl ContextSnapshot {
     }
 }
 
-/// Renders public bytes (the Merkle root or the wrapping public key) as a hex
+/// Renders public bytes (the Merkle root) as a hex
 /// string for diagnostics. Never pass secret material.
 fn hex_root(root: &[u8]) -> String {
     let mut s = String::with_capacity(root.len() * 2);
@@ -694,10 +673,14 @@ mod tests {
     use super::*;
     use crate::crypto_state::ContextCryptoState;
     use scp_clock::SystemClock;
+    use scp_crypto::mlkem1024p384 as kem;
     use scp_did::SigningKeyId;
     use scp_event_log::EventType;
     use scp_mls::ScpCredential;
     use scp_mls::group::create_group;
+    use scp_protocol::crypto::sender_keys::{
+        generate_sender_key, generate_wrapping_keypair, hpke_open_sender_key, hpke_seal_sender_key,
+    };
 
     const CTX: &str = "ctx-snapshot-unit";
     const CREATOR: &str = "did:key:z6MkSnapshotUnitCreatorFixtureAAAAAAAAAAAAA";
@@ -706,14 +689,11 @@ mod tests {
     fn fresh_state() -> PerContextState {
         let credential =
             ScpCredential::new(CREATOR.to_owned(), None, SigningKeyId::Active).unwrap();
-        let crypto = ContextCryptoState::from_group(
+        let (wrapping_public, wrapping_key) = generate_wrapping_keypair().unwrap();
+        let crypto = ContextCryptoState::from_group_with_wrapping(
             CTX,
-            create_group(
-                &credential,
-                &scp_crypto::p256::testing::uncompressed_point_for(&credential.did),
-                &SystemClock,
-            )
-            .unwrap(),
+            create_group(&credential, &wrapping_public, &SystemClock).unwrap(),
+            wrapping_key,
         );
         let mut state = PerContextState::new(CTX, CREATOR, crypto);
         state
@@ -886,9 +866,9 @@ mod tests {
             events: Vec<Event>,
             #[serde(deserialize_with = "events_as_arrays")]
             buffered_events: Vec<IntegerArrayEvent>,
-            wrapping_public: scp_protocol::crypto::hpke::p256::P256Point,
-            wrapping_secret: [u8; 32],
-            member_wrapping_keys: Vec<(String, scp_protocol::crypto::hpke::p256::P256Point)>,
+            wrapping_seed: [u8; 32],
+            #[serde(with = "crate::crypto_state::serde_wrapping_directory")]
+            member_wrapping_keys: Vec<(String, MlKem1024P384PublicKey)>,
             member_sequence_numbers: Vec<(String, u64)>,
             peer_pseudonyms: Vec<(String, scp_protocol::context::pseudonym::PseudonymRecord)>,
             event_log_root: [u8; 32],
@@ -922,7 +902,7 @@ mod tests {
         let plain: Plain = rmp_serde::from_slice(&blob).unwrap();
         assert_ne!(plain.mls_state, [] as [u8; 0]);
         assert_eq!(plain.buffered_events.len(), 1);
-        assert_eq!(plain.wrapping_secret, *state.crypto.wrapping_secret);
+        assert_eq!(&plain.wrapping_seed, state.crypto.wrapping_key.seed());
         assert_eq!(
             plain.local_sender_key.as_bytes(),
             state.crypto.local_sender_key.as_bytes()
@@ -935,8 +915,8 @@ mod tests {
             .restore(CREATOR)
             .unwrap();
         assert_eq!(
-            *restored.crypto.wrapping_secret,
-            *state.crypto.wrapping_secret
+            restored.crypto.wrapping_key.seed(),
+            state.crypto.wrapping_key.seed()
         );
         assert_eq!(
             restored.crypto.local_sender_key.as_bytes(),
@@ -988,71 +968,90 @@ mod tests {
         rmp_serde::to_vec_named(&decoded).unwrap()
     }
 
+    /// PQ-007 criterion 4 (§9.5 "HPKE", §9.16.1): a sender key sealed to the
+    /// generated wrapping key of a captured state opens under the key the
+    /// snapshot's production path (`capture`, `to_bytes`, `from_bytes`,
+    /// `restore`) rebuilds from the persisted seed.
     #[test]
-    fn wrapping_public_of_other_than_65_bytes_is_rejected_at_decode() {
-        // §9.5: the stored wrapping public key is the 65-byte uncompressed
-        // DHKEM(P-256) point. A blob carrying a 32-byte key (the retired
-        // X25519 width) fails decode with a typed error under the unchanged
-        // format version; it is never zero-padded or truncated into a key.
-        assert_eq!(SNAPSHOT_FORMAT_VERSION, 4);
+    fn client_snapshot_hpke_round_trips_mlkem1024p384() -> Result<(), Box<dyn std::error::Error>> {
+        let state = fresh_state();
+        let published = state.crypto.wrapping_public();
+        let sender_key = generate_sender_key();
+        let (sealed, enc) =
+            hpke_seal_sender_key(sender_key.as_bytes(), &published, CTX, CREATOR, 1)?;
+
+        let blob = ContextSnapshot::capture(CTX, CREATOR, &state)?.to_bytes()?;
+        let restored = ContextSnapshot::from_bytes(&blob)?.restore(CREATOR)?;
+        assert_eq!(restored.crypto.wrapping_public(), published);
+        let opened = hpke_open_sender_key(
+            &sealed,
+            &kem::decapsulate(&restored.crypto.wrapping_key, &enc),
+            CTX,
+            CREATOR,
+            1,
+        )?;
+        assert_eq!(opened.as_bytes(), sender_key.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn wrapping_seed_of_other_than_32_bytes_is_rejected_at_decode() {
+        // §9.5: the stored wrapping key is its 32-byte seed. A blob carrying 31
+        // bytes fails decode with a typed error; it is never padded into a seed.
         let state = fresh_state();
         let blob = ContextSnapshot::capture(CTX, CREATOR, &state)
             .unwrap()
             .to_bytes()
             .unwrap();
+        let seed = |bytes: &[u8]| {
+            rmpv::Value::Array(bytes.iter().map(|b| rmpv::Value::from(*b)).collect())
+        };
 
-        // Positive control: the untouched blob re-encoded through the same
-        // path decodes.
-        let wrapping_public = state.crypto.wrapping_public.as_bytes().to_vec();
+        // Positive control: the stored seed re-encoded through the same path
+        // decodes.
         let control = rewrite_field(
             &blob,
-            "wrapping_public",
-            rmpv::Value::Binary(wrapping_public),
+            "wrapping_seed",
+            seed(state.crypto.wrapping_key.seed()),
         );
         assert!(
             ContextSnapshot::from_bytes(&control).is_ok(),
             "the re-encoded valid blob decodes"
         );
 
-        let short = rewrite_field(
-            &blob,
-            "wrapping_public",
-            rmpv::Value::Binary(vec![0x42; 32]),
-        );
+        let short = rewrite_field(&blob, "wrapping_seed", seed(&[0x42; 31]));
         match ContextSnapshot::from_bytes(&short) {
             Err(ClientError::StorageCorrupt(msg)) => {
                 assert!(msg.contains("deserializing context snapshot"), "got: {msg}");
-                assert!(msg.contains("got 32 bytes"), "got: {msg}");
             }
             Err(other) => panic!("expected a StorageCorrupt decode error, got {other:?}"),
-            Ok(_) => panic!("a 32-byte wrapping public key must not decode"),
+            Ok(_) => panic!("a 31-byte wrapping seed must not decode"),
         }
     }
 
     #[test]
-    fn mismatched_wrapping_keypair_fails_closed() {
-        // §9.5: restore refuses a stored public key that is a valid point but
-        // not the public key of the stored secret.
+    fn all_zero_wrapping_seed_fails_closed() {
+        // A restore refuses the all-zero seed, the value a wiped slot holds,
+        // rather than expanding it into a key no peer seals to.
         let state = fresh_state();
         let mut snapshot = ContextSnapshot::capture(CTX, CREATOR, &state).unwrap();
-        let (other_public, _other_secret) =
-            scp_protocol::crypto::sender_keys::generate_wrapping_keypair();
-        snapshot.wrapping_public = other_public;
+        snapshot.wrapping_seed = Zeroizing::new([0u8; 32]);
 
         match snapshot.restore(CREATOR) {
             Err(ClientError::StorageCorrupt(msg)) => {
-                assert!(msg.contains("invalid wrapping keypair"), "got: {msg}");
+                assert!(msg.contains("invalid wrapping key"), "got: {msg}");
+                assert!(msg.contains("all zero"), "got: {msg}");
             }
             Err(other) => panic!("expected StorageCorrupt, got {other:?}"),
-            Ok(_) => panic!("a mismatched wrapping keypair must not restore"),
+            Ok(_) => panic!("an all-zero wrapping seed must not restore"),
         }
     }
 
     #[test]
     fn invalid_directory_wrapping_key_fails_at_decode() {
-        // §9.5: every directory key is a `P256Point`, so a stored key that is
-        // not a valid uncompressed P-256 point fails the snapshot decode and
-        // never reaches a later sender-key seal.
+        // §9.5: every directory key is a validated MLKEM1024-P384 public key,
+        // so a stored key of another length or with an invalid P-384 part
+        // fails the snapshot decode and never reaches a later sender-key seal.
         const PEER: &str = "did:key:zSnapshotPeer";
         let state = fresh_state();
         let blob = ContextSnapshot::capture(CTX, CREATOR, &state)
@@ -1067,8 +1066,7 @@ mod tests {
         };
 
         // Positive control: a valid directory key decodes, restores, and is kept.
-        let (peer_public, _peer_secret) =
-            scp_protocol::crypto::sender_keys::generate_wrapping_keypair();
+        let (peer_public, _peer_secret) = generate_wrapping_keypair().unwrap();
         let valid = rewrite_field(
             &blob,
             "member_wrapping_keys",
@@ -1083,11 +1081,16 @@ mod tests {
             Some(&peer_public)
         );
 
-        // The uncompressed tag with the point (0, 0), which is not on the curve,
-        // and a 64-byte key.
-        let mut off_curve = vec![0u8; 65];
-        off_curve[0] = 0x04;
-        for bad in [off_curve, peer_public.as_bytes()[..64].to_vec()] {
+        // A valid ML-KEM-1024 part followed by the uncompressed tag with the
+        // P-384 point (0, 0), which is not on the curve, and a key one byte
+        // short.
+        let mut off_curve = peer_public.as_bytes().to_vec();
+        off_curve[kem::MLKEM1024_ENCAPSULATION_KEY_LEN..].fill(0);
+        off_curve[kem::MLKEM1024_ENCAPSULATION_KEY_LEN] = 0x04;
+        for bad in [
+            off_curve,
+            peer_public.as_bytes()[..kem::PUBLIC_KEY_LEN - 1].to_vec(),
+        ] {
             let len = bad.len();
             match ContextSnapshot::from_bytes(&rewrite_field(
                 &blob,
@@ -1096,7 +1099,7 @@ mod tests {
             )) {
                 Err(ClientError::StorageCorrupt(msg)) => {
                     assert!(msg.contains("deserializing context snapshot"), "got: {msg}");
-                    assert!(msg.contains("P-256 point"), "got: {msg}");
+                    assert!(msg.contains("MLKEM1024-P384 public key"), "got: {msg}");
                 }
                 Err(other) => panic!("expected a StorageCorrupt decode error, got {other:?}"),
                 Ok(_) => panic!("an invalid {len}-byte directory key must not decode"),

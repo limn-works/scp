@@ -701,7 +701,8 @@ async fn blocked_subscriber_key_request_denied() {
 
     // Key request from blocked subscriber should be denied; the wrapping key is
     // a valid point, so the Deny can only come from the block.
-    let (subscriber_pub, _secret) = scp_core::crypto::sender_keys::generate_wrapping_keypair();
+    let (subscriber_pub, _secret) =
+        scp_core::crypto::sender_keys::generate_wrapping_keypair().unwrap();
     let decision = ctx.handle_key_request(
         "did:key:author1",
         "did:key:subscriber1",

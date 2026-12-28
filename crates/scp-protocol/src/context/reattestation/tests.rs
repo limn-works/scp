@@ -2,7 +2,8 @@
 //! re-attestation"): the verifier's count and drop rules, coverage, the
 //! codec, the member client's signable rule, and the collector's assembly.
 
-use scp_crypto::p256::sign_prehash_rfc6979;
+use scp_crypto::SignatureContext;
+use scp_crypto::composite;
 use scp_did::KeyCondition;
 use std::time::SystemTime;
 
@@ -13,7 +14,9 @@ use crate::context::acceptance::{
 use crate::context::chain::{ChainEntry, ChainEntryFields, RecordSig};
 use crate::context::host_assignment::{AssignmentInForce, AssignmentList};
 use crate::context::submission::ItemBuf;
-use crate::context::test_fixtures::{TestOperator, fixture, two_operators};
+use crate::context::test_fixtures::{
+    TestOperator, fixture, flipped, sign_active, sign_with, two_operators,
+};
 use crate::test_kel::{TestResult, key};
 
 /// Two operators at threshold 2 in one context.
@@ -64,7 +67,7 @@ impl Ctx {
         entry_digest: [u8; 32],
     ) -> TestResult<ReattestPost> {
         let op = &self.ops[at];
-        let digest = head_reattest_digest(
+        let preimage = head_reattest_preimage(
             &self.genesis_hash,
             position,
             &entry_digest,
@@ -76,7 +79,7 @@ impl Ctx {
             entry_digest,
             operator: op.operator(),
             key_state_head: op.id.head,
-            signature: sign_prehash_rfc6979(&key(signer), &digest)?,
+            signature: sign_active(signer, &preimage)?,
         })
     }
 
@@ -157,7 +160,7 @@ impl Ctx {
             entry.push_signature(RecordSig::sign_for_testing(
                 &entry,
                 op.operator(),
-                &key(op.host.0),
+                &key(op.host.0)?,
                 op.id.head,
             )?)?;
         }
@@ -209,7 +212,7 @@ fn as_sig(post: &ReattestPost) -> ReattestSig {
     ReattestSig {
         operator: post.operator,
         key_state_head: post.key_state_head,
-        signature: post.signature,
+        signature: post.signature.clone(),
     }
 }
 
@@ -270,7 +273,7 @@ fn reattestation_two_entries_of_one_operator_refused() -> TestResult {
     let c = ctx()?;
     let digest = fixture("reattested entry");
     let sig = as_sig(&c.post(0, POSITION, digest)?);
-    let twice = raw(POSITION, digest, vec![sig, sig]);
+    let twice = raw(POSITION, digest, vec![sig.clone(), sig]);
     assert_eq!(
         c.verify(&twice, &c.seen(&c.both(POSITION, digest)?)?)?,
         Err(ReattestError::RepeatedOperator)
@@ -294,7 +297,7 @@ fn reattestation_one_failing_entry_rest_counted() -> TestResult {
     )?;
     let digest = fixture("reattested entry");
     let mut bad = as_sig(&c.post(0, POSITION, digest)?);
-    bad.signature[20] ^= 0x01;
+    bad.signature = flipped(&bad.signature, 20)?;
     let reattestation = raw(
         POSITION,
         digest,
@@ -338,7 +341,9 @@ fn reattestation_under_host_key_refused() -> TestResult {
     let digest = fixture("reattested entry");
     let under_host = c.post_by(0, c.ops[0].host.0, POSITION, digest)?;
     assert_eq!(
-        c.assemble(POSITION, digest, &[under_host])?.sigs().len(),
+        c.assemble(POSITION, digest, std::slice::from_ref(&under_host))?
+            .sigs()
+            .len(),
         0,
         "the collector drops it"
     );
@@ -471,7 +476,8 @@ fn head_reattestation_round_trips() -> TestResult {
     let c = ctx()?;
     let reattestation = c.both(POSITION, fixture("reattested entry"))?;
     let bytes = reattestation.encode();
-    assert_eq!(bytes.len(), 44 + 2 * 128);
+    assert_eq!(REATTEST_SIG_LEN, 4796);
+    assert_eq!(bytes.len(), 44 + 2 * REATTEST_SIG_LEN);
     assert_eq!(&bytes[40..44], &2u32.to_be_bytes());
     assert_eq!(HeadReattestation::decode(&bytes)?, reattestation);
     assert_eq!(
@@ -492,7 +498,7 @@ fn head_reattestation_rejects_unsorted_operators() -> TestResult {
     let c = ctx()?;
     let reattestation = c.both(POSITION, fixture("reattested entry"))?;
     let mut bytes = reattestation.encode();
-    let (first, second) = bytes[44..].split_at_mut(128);
+    let (first, second) = bytes[44..].split_at_mut(REATTEST_SIG_LEN);
     first.swap_with_slice(second);
     assert_eq!(
         HeadReattestation::decode(&bytes),
@@ -510,10 +516,11 @@ fn head_reattestation_rejects_unsorted_operators() -> TestResult {
     Ok(())
 }
 
-/// `k` = 17 is refused at its full length and before any entry is read,
-/// and `k` = 16 at its full length reads.
+/// `k` = 9 is refused at its full length and before any entry is read,
+/// and `k` = `MAX_OPERATORS` (8) at its full length reads.
 #[test]
 fn head_reattestation_over_max_operators_rejected() -> TestResult {
+    let field = crate::context::test_fixtures::unchecked_signature()?;
     let header = |k: u32| {
         let mut bytes = POSITION.to_be_bytes().to_vec();
         bytes.extend_from_slice(&[0x5a; 32]);
@@ -524,16 +531,17 @@ fn head_reattestation_over_max_operators_rejected() -> TestResult {
         let mut bytes = header(k);
         for at in 0..k {
             bytes.extend_from_slice(&[u8::try_from(at)?; 32]);
-            bytes.extend_from_slice(&[0u8; 96]);
+            bytes.extend_from_slice(&[0u8; 32]);
+            bytes.extend_from_slice(field.as_bytes());
         }
         Ok(bytes)
     };
     assert_eq!(
-        HeadReattestation::decode(&with_entries(17)?),
+        HeadReattestation::decode(&with_entries(9)?),
         Err(ReattestError::TooManyEntries)
     );
     assert_eq!(
-        HeadReattestation::decode(&header(17)),
+        HeadReattestation::decode(&header(9)),
         Err(ReattestError::TooManyEntries)
     );
     assert_eq!(
@@ -541,8 +549,8 @@ fn head_reattestation_over_max_operators_rejected() -> TestResult {
         Err(ReattestError::TooManyEntries)
     );
     assert_eq!(
-        HeadReattestation::decode(&with_entries(16)?)?.sigs().len(),
-        16
+        HeadReattestation::decode(&with_entries(8)?)?.sigs().len(),
+        8
     );
     Ok(())
 }
@@ -709,7 +717,7 @@ impl MoveCase {
             entry.push_signature(RecordSig::sign_for_testing(
                 &entry,
                 op.operator(),
-                &key(host),
+                &key(host)?,
                 head,
             )?)?;
         }
@@ -800,7 +808,7 @@ fn signable_move_refuses_item_hash_mismatch() -> TestResult {
     let item = MoveCase::move_item(m.newest.to_vec())?;
     let entry = m.entry_over(&item, m.old_signers())?;
     let other = MoveCase::move_item(vec![
-        m.newest[0],
+        m.newest[0].clone(),
         m.c.ops[1].assignment(&m.c.genesis_hash, 3)?,
     ])?;
     assert_eq!(
@@ -820,7 +828,7 @@ fn signable_move_refuses_item_hash_mismatch() -> TestResult {
 #[test]
 fn signable_move_refuses_non_move_item() -> TestResult {
     let m = move_case()?;
-    let item = ContextRecord::HostChange(m.newest[0]).encode()?;
+    let item = ContextRecord::HostChange(m.newest[0].clone()).encode()?;
     let entry = m.entry_over(&item, m.old_signers())?;
     assert_eq!(
         m.signable(
@@ -887,13 +895,13 @@ fn signable_move_refuses_missing_own_newest() -> TestResult {
 #[test]
 fn signable_move_refuses_other_assignment_not_current() -> TestResult {
     let m = move_case()?;
-    let mut forged = m.newest[1];
-    forged.signature = sign_prehash_rfc6979(
-        &key(m.c.ops[1].host.0),
-        &forged.assignment_digest(&m.c.genesis_hash),
+    let mut forged = m.newest[1].clone();
+    forged.signature = sign_active(
+        m.c.ops[1].host.0,
+        &forged.signed_preimage(&m.c.genesis_hash),
     )?;
     assert_eq!(
-        m.signable_carrying(vec![m.newest[0], forged])?,
+        m.signable_carrying(vec![m.newest[0].clone(), forged])?,
         Err(SignRefusal::OtherAssignmentNotCurrent {
             operator: m.c.ops[1].operator()
         })
@@ -941,21 +949,19 @@ fn assemble_keeps_one_post_per_operator() -> TestResult {
     let c = ctx()?;
     let digest = fixture("reattested entry");
     let first = c.post(0, POSITION, digest)?;
+    let second = c.post(1, POSITION, digest)?;
     let reattestation = c.assemble(
         POSITION,
         digest,
         &[
-            c.post(1, POSITION, digest)?,
-            first,
-            first,
+            second.clone(),
+            first.clone(),
+            first.clone(),
             c.post(0, POSITION + 1, digest)?,
             c.post(1, POSITION, fixture("another entry"))?,
         ],
     )?;
-    assert_eq!(
-        reattestation.sigs(),
-        &[as_sig(&first), as_sig(&c.post(1, POSITION, digest)?)]
-    );
+    assert_eq!(reattestation.sigs(), &[as_sig(&first), as_sig(&second)]);
     Ok(())
 }
 
@@ -969,7 +975,7 @@ fn assemble_keeps_later_key_state_head() -> TestResult {
     c.ops[0].id = c.ops[0].id.clone().install_hosts(&[(0x1e, 0x1f)])?;
     let later = c.post(0, POSITION, digest)?;
     assert_ne!(earlier.key_state_head, later.key_state_head);
-    for posts in [[earlier, later], [later, earlier]] {
+    for posts in [[earlier.clone(), later.clone()], [later.clone(), earlier]] {
         let reattestation = c.assemble(POSITION, digest, &posts)?;
         assert_eq!(reattestation.sigs(), &[as_sig(&later)]);
     }
@@ -981,10 +987,10 @@ fn assemble_drops_bad_signature() -> TestResult {
     let c = ctx()?;
     let digest = fixture("reattested entry");
     let mut bad = c.post(0, POSITION, digest)?;
-    bad.signature[5] ^= 0x01;
+    bad.signature = flipped(&bad.signature, 5)?;
     let good = c.post(1, POSITION, digest)?;
     assert_eq!(
-        c.assemble(POSITION, digest, &[bad, good])?.sigs(),
+        c.assemble(POSITION, digest, &[bad, good.clone()])?.sigs(),
         &[as_sig(&good)]
     );
     Ok(())
@@ -1008,78 +1014,63 @@ fn reattestation_counts_again_after_active_compromise_repost() -> TestResult {
     c.ops[0].active = 0x1d;
     assert_eq!(c.verify(&reattestation, NO_RECORDS)?, Err(ONE_OF_TWO));
     let repost = c.post(0, POSITION, digest)?;
-    let reassembled = c.assemble(POSITION, digest, &[first_posts[0], first_posts[1], repost])?;
+    let [first_0, first_1] = first_posts;
+    let reassembled = c.assemble(POSITION, digest, &[first_0, first_1, repost.clone()])?;
     assert_eq!(reassembled.sigs()[0], as_sig(&repost));
     assert_eq!(c.verify(&reassembled, NO_RECORDS)??.counted().len(), 2);
     Ok(())
 }
 
-/// Spec 25 Vector 123 (a): the host-change entry at position 3, each
-/// operator's `reattest_digest` at its genesis key-state head, and the
-/// 300-byte `head_reattestation`, whose signatures verify under the
-/// operators' `#active` keys.
+/// `head_reattest_preimage` = `"SCP-CONTEXT-HEAD-REATTEST-V1:"` ‖
+/// `genesis_hash` ‖ `BE64(position)` ‖ `entry_digest` ‖ `operator` ‖
+/// `key_state_head`, spelled out here; `head_reattest_digest` is its
+/// SHA-256; each entry's signature is the `#active` key's over the
+/// preimage whole, not over the digest.
+///
+/// Mutants (run, then restored): `BE64(position)` written little-endian,
+/// and the verifier hashing the preimage before it verifies.
 #[test]
-fn head_reattest_digest_matches_vector_123() -> TestResult {
-    use crate::context::chain::{ChainItem, item_hash};
-    use crate::context::submission::{ItemBytes, ItemKind};
-    use crate::context::test_fixtures::{
-        REFERENCE_SCALAR, SECONDARY_SCALAR, spec_bytes, vector_101_genesis_hash, vector_111_signers,
-    };
-    let genesis_hash = vector_101_genesis_hash()?;
-    let host_change = spec_bytes("host-change item (203 bytes):")?;
-    let entry_digest_3 = ChainEntry::new(ChainEntryFields {
-        genesis_hash,
-        position: 3,
-        item_hash: item_hash(
-            &genesis_hash,
-            ChainItem::Context {
-                kind: ItemKind::ContextRecord,
-                item: ItemBytes::new(&host_change)?,
-            },
-        )?,
-        previous_hash: fixture("founding entry digest 2"),
-    })?
-    .entry_digest();
+fn head_reattest_preimage_is_the_signed_message() -> TestResult {
+    let c = ctx()?;
+    let digest = fixture("reattested entry");
+    let operator = c.ops[0].operator();
+    let head = c.ops[0].id.head;
+    let mut expected = HEAD_REATTEST_TAG.to_vec();
+    expected.extend_from_slice(&c.genesis_hash);
+    expected.extend_from_slice(&POSITION.to_be_bytes());
+    expected.extend_from_slice(&digest);
+    expected.extend_from_slice(operator.as_bytes());
+    expected.extend_from_slice(&head);
+    let preimage = head_reattest_preimage(&c.genesis_hash, POSITION, &digest, &operator, &head);
+    assert_eq!(preimage, expected);
+    let hashed: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&preimage).into();
     assert_eq!(
-        hex::encode(entry_digest_3),
-        "15dd97cdec1f34f11cd71310384061df4087a92f5e6659ce05751869813a3511"
+        head_reattest_digest(&c.genesis_hash, POSITION, &digest, &operator, &head),
+        hashed
     );
-    let bytes = spec_bytes("head_reattestation (300 bytes):")?;
-    let reattestation = HeadReattestation::decode(&bytes)?;
-    assert_eq!(reattestation.encode(), bytes);
-    assert_eq!(reattestation.position(), 3);
-    assert_eq!(reattestation.entry_digest(), &entry_digest_3);
-    let [(member, _), (admin, _)] = vector_111_signers()?;
-    let expected = [
-        (
-            member,
-            SECONDARY_SCALAR,
-            "3df75aa644ca999231f7e12851ef309ee56a57740de5529c6f7b5f4364c000a0",
-        ),
-        (
-            admin,
-            REFERENCE_SCALAR,
-            "538899e00e6a51109ed0c0d548dfe4e950160fad0478b9b61042575752fc7865",
-        ),
-    ];
-    assert_eq!(reattestation.sigs().len(), 2);
-    for (sig, (assignment, scalar, digest)) in reattestation.sigs().iter().zip(expected) {
-        assert_eq!(sig.operator, assignment.operator);
-        assert_eq!(sig.key_state_head, assignment.key_state_head);
-        let computed = head_reattest_digest(
-            &genesis_hash,
-            3,
-            &entry_digest_3,
-            &sig.operator,
-            &sig.key_state_head,
+    let post = c.post(0, POSITION, digest)?;
+    composite::verify(
+        &crate::test_kel::public_key(c.ops[0].active)?,
+        &preimage,
+        SignatureContext::Active,
+        post.signature.signature(),
+    )?;
+    let mut over_digest = as_sig(&post);
+    over_digest.signature = sign_active(c.ops[0].active, &hashed)?;
+    let mut under_host = as_sig(&post);
+    under_host.signature = sign_with(c.ops[0].active, &preimage, SignatureContext::Host)?;
+    for bad in [over_digest, under_host] {
+        assert_eq!(
+            c.verify(
+                &raw(
+                    POSITION,
+                    digest,
+                    vec![bad, as_sig(&c.post(1, POSITION, digest)?)]
+                ),
+                NO_RECORDS
+            )?,
+            Err(ONE_OF_TWO)
         );
-        assert_eq!(hex::encode(computed), digest);
-        let active = scp_crypto::p256::P256SecretKey::from_scalar_bytes(
-            &hex::decode(scalar)?
-                .try_into()
-                .map_err(|_| "a scalar is 32 bytes")?,
-        )?;
-        verify_prehash_strict(&active.public_key(), &computed, &sig.signature)?;
     }
     Ok(())
 }
@@ -1115,12 +1106,13 @@ fn signable_move_refuses_in_force_elsewhere() -> TestResult {
     Ok(())
 }
 
-/// Posts from 17 identities, of which 3 are the operator set's, assemble
+/// Posts from 9 identities, `MAX_OPERATORS` + 1, of which 3 are the
+/// operator set's, assemble
 /// into the 3 operators' entries: a post from outside the set is dropped
 /// before the `MAX_OPERATORS` bound applies, and never appears.
 #[test]
 fn assemble_drops_posts_from_outside_the_operator_set() -> TestResult {
-    let posters = (0..17u8)
+    let posters = (0..9u8)
         .map(|i| TestOperator::new(0x08 + i * 8))
         .collect::<TestResult<Vec<_>>>()?;
     let genesis_hash = fixture("reattestation genesis");
@@ -1141,13 +1133,13 @@ fn assemble_drops_posts_from_outside_the_operator_set() -> TestResult {
         .map(|op| {
             let operator = op.operator();
             let signed =
-                head_reattest_digest(&genesis_hash, POSITION, &digest, &operator, &op.id.head);
+                head_reattest_preimage(&genesis_hash, POSITION, &digest, &operator, &op.id.head);
             Ok(ReattestPost {
                 position: POSITION,
                 entry_digest: digest,
                 operator,
                 key_state_head: op.id.head,
-                signature: sign_prehash_rfc6979(&key(op.active), &signed)?,
+                signature: sign_active(op.active, &signed)?,
             })
         })
         .collect::<TestResult<Vec<_>>>()?;

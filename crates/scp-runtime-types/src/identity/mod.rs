@@ -5,4 +5,4 @@ pub mod blocking;
 pub mod custody_migration;
 
 pub mod scpid;
-pub mod scpid_p256;
+pub mod scpid_composite;

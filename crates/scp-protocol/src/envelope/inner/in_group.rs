@@ -1,42 +1,85 @@
 //! The inner envelope under the tree-key arm (`09-security-model.md` §9.7.1,
 //! "Sent directly": `"SCP-INNER-ENVELOPE-V1:"`; §9.8.1, inner check 1).
 //!
-//! The P-256 digest a sender signs, and the verifier that reads the leaf map
+//! [`CompositeInnerEnvelope`] is the composite form of the inner envelope,
+//! beside the production Ed25519 [`InnerEnvelope`](super::InnerEnvelope),
+//! which no production path replaces with it until SCP-406. Its sender signs
+//! the whole §9.5.2 preimage (§9.5), and the verifier reads the leaf map
 //! entry of the MLS sender leaf in place of a resolved key. The verifier
 //! takes the map and the envelope, and nothing else: it resolves no fragment
 //! and reads no key-event log (`context/tree_key/tests/structural.rs` pins
 //! it).
 
+use std::collections::HashMap;
+
+use scp_crypto::signature_field::ScpSignature;
+use scp_did::SigningKeyId;
+use serde::{Deserialize, Serialize};
+
 use crate::context::tree_key::{HeldRef, LeafMaps, TreeKeyError, verify_in_group};
-use crate::crypto::canonical::PreimageDigest;
-use crate::envelope::EnvelopeError;
 use crate::envelope::inner::{
-    InnerEnvelope, InnerEnvelopeParams, check_inner_version, compute_canonical_hash,
-    compute_provenance_hash,
+    InnerEnvelopeParams, MessageType, Provenance, check_inner_version, compute_provenance_hash,
+    inner_envelope_preimage,
 };
 
-/// The §13.2.1 canonical hash of an inner envelope with `params`, whose
-/// payload hashes to `payload_hash` and whose provenance hashes to
-/// `provenance_hash`: the digest a P-256 sender signs (§9.5.1).
+/// The inner envelope with the sender's composite signature (§13.2.1,
+/// §9.5.2 `InnerEnvelope`).
 ///
-/// # Errors
-///
-/// [`EnvelopeError::SerializationFailed`] when a field exceeds the canonical
-/// hash's length-prefix ceiling.
-pub fn inner_envelope_digest(
-    params: &InnerEnvelopeParams<'_>,
-    payload_hash: &[u8; 32],
-    provenance_hash: &[u8; 32],
-) -> Result<PreimageDigest, EnvelopeError> {
-    compute_canonical_hash(params, payload_hash, provenance_hash)
-        .map(PreimageDigest::from_canonical_hash)
+/// It has the fields of the production
+/// [`InnerEnvelope`](super::InnerEnvelope), with an
+/// `id-MLDSA87-ECDSA-P384-SHA512` signature over the whole
+/// `"SCP-INNER-ENVELOPE-V1:"` preimage of [`inner_envelope_preimage`] in
+/// place of the Ed25519 signature over its SHA-256.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompositeInnerEnvelope {
+    /// Protocol version (§13.2.1), part of the signed preimage.
+    pub version: u16,
+    /// The SCP context identifier, bounded to 1 KiB on deserialization.
+    #[serde(with = "crate::serde_util::serde_bounded_string")]
+    pub context_id: String,
+    /// The sender's full DID, bounded to 1 KiB on deserialization.
+    #[serde(with = "crate::serde_util::serde_bounded_string")]
+    pub sender_did: String,
+    /// MLS epoch number.
+    pub epoch: u64,
+    /// MLS generation number.
+    pub generation: u64,
+    /// SCP per-sender monotonic sequence number.
+    pub sequence: u64,
+    /// Creation timestamp (Unix milliseconds).
+    pub timestamp: u64,
+    /// The type of message, part of the signed preimage.
+    pub message_type: MessageType,
+    /// SHA-256 hash of the original plaintext payload (before padding).
+    #[serde(with = "crate::serde_util::serde_hash_32")]
+    pub payload_hash: [u8; 32],
+    /// The message payload (after bucket padding), bounded to 512 KiB on
+    /// deserialization.
+    #[serde(with = "crate::serde_util::serde_bounded_bytes")]
+    pub payload: Vec<u8>,
+    /// Optional provenance metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
+    /// SHA-256 hash of the serialized provenance (or SHA-256(0x00) if absent).
+    #[serde(with = "crate::serde_util::serde_hash_32")]
+    pub provenance_hash: [u8; 32],
+    /// The verification method (`#active` or `#agent`) that signed.
+    pub signing_key_id: SigningKeyId,
+    /// The sender's composite signature over the whole preimage (§9.5: no
+    /// SHA-256 step).
+    #[serde(with = "crate::crypto::signature_serde::bytes")]
+    pub signature: ScpSignature,
+    /// Forward-compatibility extensions (§13.5.1), outside the signed
+    /// preimage: no security decision reads them.
+    #[serde(flatten)]
+    pub extensions: HashMap<String, rmpv::Value>,
 }
 
 /// Verifies an inner envelope's signature under the tree-key arm (§9.7.1).
 ///
 /// `at` names the epoch whose secrets decrypted the carrying MLS message and
 /// the MLS sender's leaf; `context_id` is the receiver's context, whose
-/// identifier the canonical hash is recomputed over. The signer is
+/// identifier the preimage is recomputed over. The signer is
 /// `inner.sender_did` under `inner.signing_key_id`. Every field the envelope
 /// carries equals the value the signature covers: the carried `context_id`
 /// and `provenance_hash` are compared with the receiver's context and the
@@ -58,7 +101,7 @@ pub fn inner_envelope_digest(
 ///   is not the hash of `inner.provenance`;
 /// - every error of [`verify_in_group`].
 pub fn verify_inner_envelope_in_group(
-    inner: &InnerEnvelope,
+    inner: &CompositeInnerEnvelope,
     maps: &LeafMaps,
     at: HeldRef,
     context_id: &str,
@@ -93,14 +136,14 @@ pub fn verify_inner_envelope_in_group(
         provenance: inner.provenance.clone(),
         signing_key_id: inner.signing_key_id,
     };
-    let digest = inner_envelope_digest(&params, &inner.payload_hash, &provenance_hash)
+    let preimage = inner_envelope_preimage(&params, &inner.payload_hash, &provenance_hash)
         .map_err(|_| TreeKeyError::PreimageUnencodable)?;
     verify_in_group(
         maps,
         at,
         &inner.sender_did,
         inner.signing_key_id,
-        digest.as_bytes(),
+        &preimage,
         &inner.signature,
     )
 }

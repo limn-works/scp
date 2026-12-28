@@ -831,8 +831,9 @@ impl DidResolver for DispatchDidResolver<'_> {
 /// Bridge [`RevocationChecker`] that wraps the context's `RevocationList`.
 ///
 /// Holds a reference to the revocation list from the `ContextRuntime` and
-/// delegates the `is_revoked` check. This uses the content-hash CID format
-/// from `scp_core::crypto::ucan::revoke::compute_revocation_cid`.
+/// delegates the `is_revoked` check. A revocation names a token by
+/// `scp_core::crypto::ucan::revoke::ucan_identifier`, the SHA-256 of its JWS
+/// signing input (`09-security-model.md` §9.5.2).
 pub struct BridgeRevocationChecker<'a> {
     pub revocation_list: &'a scp_core::crypto::ucan::revoke::RevocationList,
 }
@@ -885,7 +886,10 @@ pub fn invocation_caveat_binding(
     let mut proofs = HashMap::new();
     for encoded in proof_tokens.unwrap_or_default() {
         let proof = scp_core::crypto::ucan::validate::parse_ucan(encoded)?;
-        proofs.insert(scp_core::crypto::ucan::mint::compute_cid(&proof), proof);
+        proofs.insert(
+            scp_core::crypto::ucan::revoke::ucan_identifier(&proof.encoded),
+            proof,
+        );
     }
     scp_core::trust::caveats::InvocationCaveatBinding::of_token(
         token,

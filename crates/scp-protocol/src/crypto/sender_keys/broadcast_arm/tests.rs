@@ -1,17 +1,18 @@
-//! SCP-407 criterion 5: a broadcast envelope signed under P-256 verifies
-//! under the broadcast arm (`09-security-model.md` §9.7.1, "The boundary in
+//! A broadcast envelope under the author's `#active` composite signature
+//! (`09-security-model.md` §9.5; PQ-014) verifies under the broadcast arm (`09-security-model.md` §9.7.1, "The boundary in
 //! a broadcast context"), and the content binding holds under it.
 
 use std::time::{Duration, SystemTime};
 
-use scp_crypto::p256::sign_prehash_rfc6979;
+use scp_crypto::SignatureContext;
 
 use super::*;
+use crate::crypto::forgeries::{Forgery, sign_active};
 use crate::crypto::sender_keys::broadcast::{
-    BroadcastKey, SealBroadcastParams, encrypt_broadcast, generate_broadcast_key,
-    generate_broadcast_nonce, seal_broadcast,
+    BroadcastEnvelope, BroadcastKey, SealBroadcastParams, encrypt_broadcast,
+    generate_broadcast_key, generate_broadcast_nonce, seal_broadcast,
 };
-use crate::test_kel::{Identity, TestResult, incept, key, point};
+use crate::test_kel::{Identity, TestResult, incept, key, key_id};
 
 const CONTEXT: &str = "ctx:broadcast-arm";
 
@@ -22,12 +23,28 @@ fn alice() -> TestResult<(Identity, [u8; 32])> {
     Ok((before.rotate(4)?, inception))
 }
 
-/// An envelope from `author` encrypted under `broadcast` and signed by the
-/// key `seed` names, as the send path of `05-contexts.md` §5.14.5 orders it.
-fn envelope(broadcast: &BroadcastKey, seed: u8, payload: &[u8]) -> TestResult<BroadcastEnvelope> {
+/// An envelope and, beside it, its author's `#active` composite signature:
+/// the beside-main arm verifies a signature no wire struct carries.
+#[derive(Debug, Clone)]
+struct Chunk {
+    envelope: BroadcastEnvelope,
+    signature: ScpSignature,
+}
+
+impl Chunk {
+    fn fields(&self) -> SigningPayloadFields<'_> {
+        SigningPayloadFields::of(&self.envelope)
+    }
+}
+
+/// An envelope from `author` encrypted under `broadcast`, and the composite
+/// signature of the key `seed` names over its preimage, as the send path of
+/// `05-contexts.md` §5.14.5 orders it. The envelope's production `Ed25519`
+/// field is zero: no verifier here reads it.
+fn envelope(broadcast: &BroadcastKey, seed: u8, payload: &[u8]) -> TestResult<Chunk> {
     let nonce = generate_broadcast_nonce();
     let encrypted_content = encrypt_broadcast(broadcast, payload, &nonce, CONTEXT, 1)?;
-    let digest = broadcast_envelope_digest(&SigningPayloadFields {
+    let preimage = broadcast_envelope_preimage(&SigningPayloadFields {
         version: crate::envelope::SCP_PROTOCOL_VERSION,
         context_id: CONTEXT,
         author_did: broadcast.author_did(),
@@ -38,8 +55,8 @@ fn envelope(broadcast: &BroadcastKey, seed: u8, payload: &[u8]) -> TestResult<Br
         encrypted_content: &encrypted_content,
         provenance: None,
     })?;
-    let signature = sign_prehash_rfc6979(&key(seed), digest.as_bytes())?;
-    Ok(seal_broadcast(
+    let signature = sign_active(&key(seed)?, preimage.as_bytes())?;
+    let envelope = seal_broadcast(
         broadcast,
         encrypted_content,
         &nonce,
@@ -48,9 +65,13 @@ fn envelope(broadcast: &BroadcastKey, seed: u8, payload: &[u8]) -> TestResult<Br
             sequence: 1,
             timestamp: 1_700_000_000_000,
             provenance: None,
-            signature,
+            signature: [0u8; 64],
         },
-    )?)
+    )?;
+    Ok(Chunk {
+        envelope,
+        signature,
+    })
 }
 
 fn now() -> SystemTime {
@@ -80,8 +101,8 @@ fn signed_step(
         last_sequence,
         drop_event,
     };
-    let signature = sign_prehash_rfc6979(
-        &key(seed),
+    let signature = sign_active(
+        &key(seed)?,
         broadcast_epoch_advance_digest(&fields)?.as_bytes(),
     )?;
     Ok(verify_broadcast_epoch_advance(
@@ -105,11 +126,11 @@ fn step(
 }
 
 /// Key 2, `#active` at Alice's inception.
-fn retired(inception: [u8; 32]) -> [RetiredAuthorKey; 1] {
-    [RetiredAuthorKey {
-        key: point(2),
+fn retired(inception: [u8; 32]) -> TestResult<[RetiredAuthorKey; 1]> {
+    Ok([RetiredAuthorKey {
+        key: key(2)?.public_key(),
         held_at: inception,
-    }]
+    }])
 }
 
 #[test]
@@ -119,7 +140,8 @@ fn an_envelope_under_the_current_key_is_valid() -> TestResult {
     let sealed = envelope(&broadcast, 4, b"post")?;
     assert_eq!(
         verify_broadcast_envelope(
-            &sealed,
+            &sealed.fields(),
+            &sealed.signature,
             &alice.identifier,
             &alice.resolved()?,
             now(),
@@ -132,17 +154,23 @@ fn an_envelope_under_the_current_key_is_valid() -> TestResult {
 }
 
 /// A broadcast-key holder re-encrypts chosen plaintext under the author's
-/// nonce and AAD; the author's P-256 signature no longer covers it.
+/// nonce and AAD; the author's composite signature no longer covers it.
 #[test]
 fn swapped_content_under_the_current_key_has_no_boundary() -> TestResult {
     let (alice, _) = alice()?;
     let broadcast = generate_broadcast_key(&alice.identifier.to_string());
     let mut sealed = envelope(&broadcast, 4, b"author's words")?;
-    sealed.encrypted_content =
-        encrypt_broadcast(&broadcast, b"holder's words", &sealed.nonce, CONTEXT, 1)?;
+    sealed.envelope.encrypted_content = encrypt_broadcast(
+        &broadcast,
+        b"holder's words",
+        &sealed.envelope.nonce,
+        CONTEXT,
+        1,
+    )?;
     assert_eq!(
         verify_broadcast_envelope(
-            &sealed,
+            &sealed.fields(),
+            &sealed.signature,
             &alice.identifier,
             &alice.resolved()?,
             now(),
@@ -168,11 +196,12 @@ fn a_retired_key_is_ordered_against_the_recorded_sequence() -> TestResult {
     for recorded in [1, 2] {
         assert_eq!(
             verify_broadcast_envelope(
-                &sealed,
+                &sealed.fields(),
+                &sealed.signature,
                 &alice.identifier,
                 &state,
                 now(),
-                &retired(inception),
+                &retired(inception)?,
                 &[step(&alice, CONTEXT, above, recorded)?],
             ),
             Ok(ContentVerdict::Valid)
@@ -180,11 +209,12 @@ fn a_retired_key_is_ordered_against_the_recorded_sequence() -> TestResult {
     }
     assert_eq!(
         verify_broadcast_envelope(
-            &sealed,
+            &sealed.fields(),
+            &sealed.signature,
             &alice.identifier,
             &state,
             now(),
-            &retired(inception),
+            &retired(inception)?,
             &[step(&alice, CONTEXT, above, 0)?],
         ),
         Err(ClassArmError::AfterBoundary)
@@ -192,11 +222,12 @@ fn a_retired_key_is_ordered_against_the_recorded_sequence() -> TestResult {
     // A chunk whose `key_epoch` is the step itself is not below it.
     assert_eq!(
         verify_broadcast_envelope(
-            &sealed,
+            &sealed.fields(),
+            &sealed.signature,
             &alice.identifier,
             &state,
             now(),
-            &retired(inception),
+            &retired(inception)?,
             &[step(&alice, CONTEXT, broadcast.epoch(), 1)?],
         ),
         Err(ClassArmError::AfterBoundary)
@@ -215,12 +246,20 @@ fn a_retired_key_without_a_step_has_no_boundary() -> TestResult {
     let sealed = envelope(&broadcast, 2, b"before rotation")?;
     let elsewhere = step(&alice, "ctx:another", broadcast.epoch() + 1, 1)?;
     for (listed, steps) in [
-        (retired(inception).to_vec(), Vec::new()),
-        (retired(inception).to_vec(), vec![elsewhere.clone()]),
+        (retired(inception)?.to_vec(), Vec::new()),
+        (retired(inception)?.to_vec(), vec![elsewhere.clone()]),
         (Vec::new(), vec![elsewhere]),
     ] {
         assert_eq!(
-            verify_broadcast_envelope(&sealed, &alice.identifier, &state, now(), &listed, &steps),
+            verify_broadcast_envelope(
+                &sealed.fields(),
+                &sealed.signature,
+                &alice.identifier,
+                &state,
+                now(),
+                &listed,
+                &steps
+            ),
             NO_BOUNDARY
         );
     }
@@ -241,8 +280,10 @@ fn an_advance_under_the_retired_key_is_refused() -> TestResult {
         last_sequence: 1_000,
         drop_event: Some(&alice.head),
     };
-    let signature =
-        sign_prehash_rfc6979(&key(2), broadcast_epoch_advance_digest(&fields)?.as_bytes())?;
+    let signature = sign_active(
+        &key(2)?,
+        broadcast_epoch_advance_digest(&fields)?.as_bytes(),
+    )?;
     assert_eq!(
         verify_broadcast_epoch_advance(
             &fields,
@@ -263,7 +304,8 @@ fn a_stale_state_leaves_the_envelope_unverified() -> TestResult {
     let sealed = envelope(&broadcast, 4, b"post")?;
     assert_eq!(
         verify_broadcast_envelope(
-            &sealed,
+            &sealed.fields(),
+            &sealed.signature,
             &alice.identifier,
             &alice.resolved()?,
             now() + Duration::from_secs(301),
@@ -285,7 +327,8 @@ fn an_envelope_naming_another_author_is_refused() -> TestResult {
     let sealed = envelope(&broadcast, 4, b"post")?;
     assert_eq!(
         verify_broadcast_envelope(
-            &sealed,
+            &sealed.fields(),
+            &sealed.signature,
             &alice.identifier,
             &alice.resolved()?,
             now(),
@@ -312,22 +355,24 @@ fn a_later_advance_is_not_paired_with_an_earlier_key() -> TestResult {
     let block = signed_step(&alice, 4, CONTEXT, 9, 300, None)?;
     assert_eq!(
         verify_broadcast_envelope(
-            &sealed,
+            &sealed.fields(),
+            &sealed.signature,
             &alice.identifier,
             &state,
             now(),
-            &retired(inception),
+            &retired(inception)?,
             std::slice::from_ref(&block),
         ),
         NO_BOUNDARY
     );
     assert_eq!(
         verify_broadcast_envelope(
-            &sealed,
+            &sealed.fields(),
+            &sealed.signature,
             &alice.identifier,
             &state,
             now(),
-            &retired(inception),
+            &retired(inception)?,
             &[block, step(&alice, CONTEXT, 5, 0)?],
         ),
         Err(ClassArmError::AfterBoundary)
@@ -344,11 +389,12 @@ fn the_rotations_own_advance_is_accepted() -> TestResult {
     let sealed = envelope(&broadcast, 2, b"before rotation")?;
     assert_eq!(
         verify_broadcast_envelope(
-            &sealed,
+            &sealed.fields(),
+            &sealed.signature,
             &alice.identifier,
             &alice.resolved()?,
             now(),
-            &retired(inception),
+            &retired(inception)?,
             &[step(&alice, CONTEXT, 5, 100)?],
         ),
         Ok(ContentVerdict::Valid)
@@ -368,11 +414,12 @@ fn an_advance_naming_another_drop_event_is_refused() -> TestResult {
     let state = twice.resolved()?;
     let verdict = |drop_event: &[u8; 32]| -> TestResult<Result<ContentVerdict, ClassArmError>> {
         Ok(verify_broadcast_envelope(
-            &sealed,
+            &sealed.fields(),
+            &sealed.signature,
             &twice.identifier,
             &state,
             now(),
-            &retired(inception),
+            &retired(inception)?,
             &[signed_step(&twice, 5, CONTEXT, 5, 100, Some(drop_event))?],
         ))
     };
@@ -394,23 +441,117 @@ fn an_advance_naming_a_commitment_rollover_has_no_boundary() -> TestResult {
     let broadcast = generate_broadcast_key(&rolled.identifier.to_string());
     let sealed = envelope(&broadcast, 2, b"before rotation")?;
     let state = rolled.resolved()?;
+    let k2 = key_id(2)?;
     assert!(
         state
             .keys_at(&rolled.head)?
             .iter()
-            .any(|entry| entry.key == point(2) && entry.condition != KeyCondition::Current)
+            .any(|entry| entry.key_id == k2 && entry.condition != KeyCondition::Current)
     );
     let verdict = |drop_event: &[u8; 32]| -> TestResult<Result<ContentVerdict, ClassArmError>> {
         Ok(verify_broadcast_envelope(
-            &sealed,
+            &sealed.fields(),
+            &sealed.signature,
             &rolled.identifier,
             &state,
             now(),
-            &retired(inception),
+            &retired(inception)?,
             &[signed_step(&rolled, 4, CONTEXT, 5, 100, Some(drop_event))?],
         ))
     };
     assert_eq!(verdict(&rolled.head)?, NO_BOUNDARY);
     assert_eq!(verdict(&rotation)?, Ok(ContentVerdict::Valid));
     Ok(())
+}
+
+/// PQ-014 criterion 1, `"SCP-BROADCAST-ENVELOPE-V1:"`: the broadcast arm
+/// refuses `forgery` of the author's current key over the preimage.
+fn broadcast_envelope_refuses(forgery: Forgery) -> TestResult {
+    let (alice, _) = alice()?;
+    let broadcast = generate_broadcast_key(&alice.identifier.to_string());
+    let mut forged = envelope(&broadcast, 4, b"post")?;
+    let preimage = broadcast_envelope_preimage(&forged.fields())?;
+    forged.signature = forgery.sign(&key(4)?, preimage.as_bytes(), SignatureContext::Active)?;
+    assert_eq!(
+        verify_broadcast_envelope(
+            &forged.fields(),
+            &forged.signature,
+            &alice.identifier,
+            &alice.resolved()?,
+            now(),
+            &[],
+            &[]
+        ),
+        NO_BOUNDARY,
+        "{forgery:?}"
+    );
+    Ok(())
+}
+
+/// The broadcast arm refuses the author's key signing the preimage's SHA-256.
+#[test]
+fn broadcast_envelope_refuses_signature_over_digest() -> TestResult {
+    broadcast_envelope_refuses(Forgery::OverDigest)
+}
+
+/// The broadcast arm refuses the preimage signed under another context
+/// string.
+#[test]
+fn broadcast_envelope_refuses_signature_under_other_context_string() -> TestResult {
+    broadcast_envelope_refuses(Forgery::OtherContext)
+}
+
+/// The broadcast arm refuses a signature whose P-384 part alone verifies.
+#[test]
+fn broadcast_envelope_refuses_signature_p384_part_only() -> TestResult {
+    broadcast_envelope_refuses(Forgery::P384Only)
+}
+
+/// PQ-014 criterion 1, `"SCP-BROADCAST-EPOCH-ADVANCE-V1:"`: the attestation
+/// arm refuses `forgery` of the author's current key.
+fn broadcast_epoch_advance_refuses(forgery: Forgery) -> TestResult {
+    let (alice, _) = alice()?;
+    let author_did = alice.identifier.to_string();
+    let fields = BroadcastEpochAdvanceFields {
+        context_id: CONTEXT,
+        author_did: &author_did,
+        epoch: 5,
+        bound_epoch: 3,
+        last_sequence: 100,
+        drop_event: None,
+    };
+    let preimage = broadcast_epoch_advance_digest(&fields)?;
+    let signature = forgery.sign(&key(4)?, preimage.as_bytes(), SignatureContext::Active)?;
+    assert_eq!(
+        verify_broadcast_epoch_advance(
+            &fields,
+            &signature,
+            &alice.identifier,
+            &alice.resolved()?,
+            now()
+        ),
+        Err(ClassArmError::SignatureInvalid),
+        "{forgery:?}"
+    );
+    Ok(())
+}
+
+/// The attestation arm refuses the author's key signing the preimage's
+/// SHA-256.
+#[test]
+fn broadcast_epoch_advance_refuses_signature_over_digest() -> TestResult {
+    broadcast_epoch_advance_refuses(Forgery::OverDigest)
+}
+
+/// The attestation arm refuses the preimage signed under another context
+/// string.
+#[test]
+fn broadcast_epoch_advance_refuses_signature_under_other_context_string() -> TestResult {
+    broadcast_epoch_advance_refuses(Forgery::OtherContext)
+}
+
+/// The attestation arm refuses a signature whose P-384 part alone verifies.
+#[test]
+fn broadcast_epoch_advance_refuses_signature_p384_part_only() -> TestResult {
+    broadcast_epoch_advance_refuses(Forgery::P384Only)
 }

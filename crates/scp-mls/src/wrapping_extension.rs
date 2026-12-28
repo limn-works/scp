@@ -1,6 +1,6 @@
 //! MLS `LeafNode` `scp_wrapping_key` extension for stable wrapping keypairs.
 //!
-//! Each member in an SCP context maintains a single dedicated DHKEM(P-256)
+//! Each member in an SCP context maintains a single dedicated MLKEM1024-P384
 //! keypair used exclusively for HPKE wrapping of sender key distributions (§9.16.1,
 //! §9.16.2). The public key is published as an MLS `LeafNode` extension named
 //! `scp_wrapping_key` so that other members can read it from the MLS tree
@@ -10,8 +10,11 @@
 //! # Extension Type ID
 //!
 //! Uses `0xFF01` from the RFC 9420 §17.3 private-use range (`0xFF00–0xFFFF`).
-//! The payload is the 65-byte SEC1 uncompressed P-256 point (09 §9.5), and
-//! every read validates the point before returning it.
+//! The payload is the 1,665-byte MLKEM1024-P384 public key of
+//! `09-security-model.md` §9.5 "HPKE": the 1,568-byte ML-KEM-1024
+//! encapsulation key, then the 97-byte uncompressed P-384 point. Every read
+//! refuses a payload of any other length and validates the key (§9.5 "Key
+//! validation") before returning it.
 //!
 //! # Stability
 //!
@@ -32,34 +35,35 @@
 use openmls::prelude::*;
 
 use crate::error::MlsError;
-use scp_protocol::crypto::hpke::p256::P256Point;
+use scp_crypto::mlkem1024p384::{self, MlKem1024P384PublicKey};
 
 /// Extension type ID for `scp_wrapping_key` in the RFC 9420 §17.3
 /// private-use range.
 pub const SCP_WRAPPING_KEY_EXTENSION_TYPE: u16 = 0xFF01;
 
-/// Size of the `scp_wrapping_key` payload in bytes: a SEC1 uncompressed P-256
-/// point.
-// Stub — see PQ-007: the `0xFF01` key becomes a 1,665-byte MLKEM1024-P384 key.
-pub const P256_WRAPPING_KEY_SIZE: usize = 65;
+/// Size of the `scp_wrapping_key` payload in bytes: an MLKEM1024-P384
+/// public key (§9.5).
+pub const WRAPPING_KEY_SIZE: usize = mlkem1024p384::PUBLIC_KEY_LEN;
+
+const _: () = assert!(WRAPPING_KEY_SIZE == 1_665);
 
 /// Creates an `Extension::Unknown` containing the `scp_wrapping_key` extension
-/// with the given 65-byte uncompressed P-256 public key.
+/// with the given 1,665-byte MLKEM1024-P384 public key.
 #[must_use]
-pub fn make_wrapping_key_extension(public_key: &[u8; P256_WRAPPING_KEY_SIZE]) -> Extension {
+pub fn make_wrapping_key_extension(public_key: &MlKem1024P384PublicKey) -> Extension {
     Extension::Unknown(
         SCP_WRAPPING_KEY_EXTENSION_TYPE,
-        UnknownExtension(public_key.to_vec()),
+        UnknownExtension(public_key.as_bytes().to_vec()),
     )
 }
 
-/// Extracts the 65-byte P-256 wrapping public key from an `scp_wrapping_key`
+/// Extracts the MLKEM1024-P384 wrapping public key from an `scp_wrapping_key`
 /// extension, if present.
 ///
-/// Returns `None` if the extension is not present. A present payload passes
-/// §9.5 point validation
-/// ([`P256Point`]):
-/// exactly 65 bytes, led by `0x04`, on the curve.
+/// Returns `None` if the extension is not present. A present payload is
+/// exactly 1,665 bytes and passes §9.5 key validation
+/// ([`MlKem1024P384PublicKey::from_bytes`]): the FIPS 203 §7.2 modulus check
+/// on its ML-KEM-1024 part and the point checks on its P-384 part.
 ///
 /// # Errors
 ///
@@ -67,14 +71,29 @@ pub fn make_wrapping_key_extension(public_key: &[u8; P256_WRAPPING_KEY_SIZE]) ->
 /// validation.
 pub fn extract_wrapping_key(
     extensions: &Extensions<LeafNode>,
-) -> Result<Option<P256Point>, MlsError> {
+) -> Result<Option<MlKem1024P384PublicKey>, MlsError> {
     extensions
         .unknown(SCP_WRAPPING_KEY_EXTENSION_TYPE)
-        .map(|ext| {
-            P256Point::try_from(ext.0.as_slice())
-                .map_err(|e| MlsError::ExtensionError(format!("scp_wrapping_key extension: {e}")))
-        })
+        .map(|ext| decode_wrapping_key(&ext.0))
         .transpose()
+}
+
+/// Decodes an `scp_wrapping_key` payload: exactly [`WRAPPING_KEY_SIZE`]
+/// bytes, validated as an MLKEM1024-P384 public key (§9.5).
+///
+/// # Errors
+///
+/// Returns [`MlsError::ExtensionError`] for a payload of another length or
+/// one that fails key validation.
+pub fn decode_wrapping_key(payload: &[u8]) -> Result<MlKem1024P384PublicKey, MlsError> {
+    if payload.len() != WRAPPING_KEY_SIZE {
+        return Err(MlsError::ExtensionError(format!(
+            "scp_wrapping_key extension is {} bytes, expected {WRAPPING_KEY_SIZE}",
+            payload.len()
+        )));
+    }
+    MlKem1024P384PublicKey::from_bytes(payload)
+        .map_err(|e| MlsError::ExtensionError(format!("scp_wrapping_key extension: {e}")))
 }
 
 /// Builds `LeafNodeParameters` containing the `scp_wrapping_key` extension.
@@ -88,7 +107,7 @@ pub fn extract_wrapping_key(
 /// Returns [`MlsError::ExtensionError`] if the extension list cannot be
 /// constructed.
 pub fn leaf_node_params_with_wrapping_key(
-    wrapping_pubkey: &[u8; P256_WRAPPING_KEY_SIZE],
+    wrapping_pubkey: &MlKem1024P384PublicKey,
 ) -> Result<LeafNodeParameters, MlsError> {
     let ext = make_wrapping_key_extension(wrapping_pubkey);
 
@@ -103,8 +122,8 @@ pub fn leaf_node_params_with_wrapping_key(
 
 /// Extracts the `scp_wrapping_key` from the local member's own `LeafNode`.
 ///
-/// Reads the own leaf node's extensions and returns the 65-byte P-256
-/// public key if present.
+/// Reads the own leaf node's extensions and returns the 1,665-byte
+/// MLKEM1024-P384 public key if present.
 ///
 /// # Errors
 ///
@@ -113,7 +132,7 @@ pub fn leaf_node_params_with_wrapping_key(
 /// Returns [`MlsError::ExtensionError`] if the extension data is malformed.
 pub fn extract_own_wrapping_key(
     group: &crate::group::ScpMlsGroup,
-) -> Result<Option<P256Point>, MlsError> {
+) -> Result<Option<MlKem1024P384PublicKey>, MlsError> {
     let g = group.inner()?;
     let own_index = g.own_leaf_index().u32();
     let leaf = g
@@ -158,7 +177,7 @@ pub fn extract_own_wrapping_key(
 pub fn extract_member_wrapping_key(
     group: &crate::group::ScpMlsGroup,
     target_did: &str,
-) -> Result<Option<P256Point>, MlsError> {
+) -> Result<Option<MlKem1024P384PublicKey>, MlsError> {
     let g = group.inner()?;
 
     // Check if target is the local member — we can access own leaf node.
@@ -208,7 +227,7 @@ mod tests {
     use super::*;
     use scp_clock::SystemClock;
 
-    use scp_crypto::p256::testing::valid_uncompressed_point as point;
+    use crate::test_wrapping::{wrapping_key as point, wrapping_key_for};
 
     /// The empty governance leaf block every test Commit here carries.
     const EMPTY_BLOCK: crate::GovernanceLeafBlockInput<'static> =
@@ -235,10 +254,7 @@ mod tests {
         // Build an Extensions<LeafNode> with the wrapping key.
         let extensions = Extensions::<LeafNode>::single(ext).unwrap();
         let extracted = extract_wrapping_key(&extensions).unwrap();
-        assert_eq!(
-            extracted,
-            Some(scp_protocol::crypto::hpke::p256::P256Point::try_from(key).unwrap())
-        );
+        assert_eq!(extracted, Some(key));
     }
 
     #[test]
@@ -248,47 +264,47 @@ mod tests {
         assert_eq!(extracted, None);
     }
 
-    /// The 0xFF01 payload must be a valid 65-byte uncompressed P-256
-    /// point. 3, 32, 33 and 66 bytes, a wrong prefix, and an off-curve point are
-    /// all rejected with `ExtensionError`.
+    /// The 0xFF01 payload must be a 1,665-byte MLKEM1024-P384 public key
+    /// (§9.5): a 65-byte P-256 point, 1,664 and 1,666 bytes, and an empty
+    /// payload are each refused with `ExtensionError`, by
+    /// `decode_wrapping_key` and through `extract_wrapping_key`.
     #[test]
-    fn extract_wrapping_key_rejects_invalid_points() {
+    fn wrapping_key_extension_refuses_other_lengths() {
         let valid = point(1);
-        let mut wrong_prefix = valid;
-        wrong_prefix[0] = 0x02;
-        let mut off_curve = [0u8; 65];
-        off_curve[0] = 0x04;
-        off_curve[64] = 1; // x = 0, y = 1 is not on P-256
-        let mut compressed = valid[..33].to_vec();
-        compressed[0] = 0x02;
-        let mut long = valid.to_vec();
+        let mut long = valid.as_bytes().to_vec();
         long.push(0);
         for payload in [
-            vec![1, 2, 3],
-            vec![0x04; 32],
-            compressed,
+            Vec::new(),
+            vec![0x04; 65],
+            valid.as_bytes()[..1_664].to_vec(),
             long,
-            wrong_prefix.to_vec(),
-            off_curve.to_vec(),
         ] {
             let len = payload.len();
+            assert!(
+                matches!(
+                    decode_wrapping_key(&payload),
+                    Err(MlsError::ExtensionError(_))
+                ),
+                "{len}-byte payload must be refused"
+            );
             let result = extract_wrapping_key(&extensions_with(payload));
             assert!(
                 matches!(result, Err(MlsError::ExtensionError(_))),
-                "{len}-byte payload must be rejected, got {result:?}"
+                "{len}-byte payload must be refused, got {result:?}"
             );
         }
+        assert_eq!(decode_wrapping_key(valid.as_bytes()).unwrap(), valid);
         assert_eq!(
-            extract_wrapping_key(&extensions_with(valid.to_vec())).unwrap(),
-            Some(scp_protocol::crypto::hpke::p256::P256Point::try_from(valid).unwrap())
+            extract_wrapping_key(&extensions_with(valid.as_bytes().to_vec())).unwrap(),
+            Some(valid)
         );
     }
 
-    /// A real cs2 `KeyPackage` carries the 65-byte key: the adder's
+    /// A real cs2 `KeyPackage` carries the 1,665-byte key: the adder's
     /// admission reports it, and the joiner reads the same key back through
     /// `extract_member_wrapping_key` on its own leaf.
     #[test]
-    fn cs2_key_package_carries_65_byte_wrapping_key() {
+    fn cs2_key_package_carries_1665_byte_wrapping_key() {
         let bob_cred = test_credential("bob");
         let bob_wrapping = point(0xBB);
         let (bob_kp, bob_signer, bob_provider) =
@@ -305,15 +321,12 @@ mod tests {
         let add = crate::group::add_member(&mut alice_group, bob_kp_in, &EMPTY_BLOCK, &SystemClock)
             .unwrap();
         assert_eq!(add.admitted_did, bob_cred.did);
-        assert_eq!(
-            add.admitted_wrapping_key,
-            scp_protocol::crypto::hpke::p256::P256Point::try_from(bob_wrapping).unwrap()
-        );
+        assert_eq!(add.admitted_wrapping_key, bob_wrapping);
         let bob_group =
             crate::group::join_group(&add.welcome, bob_provider, bob_signer, &SystemClock).unwrap();
         assert_eq!(
             extract_member_wrapping_key(&bob_group, &bob_cred.did).unwrap(),
-            Some(scp_protocol::crypto::hpke::p256::P256Point::try_from(bob_wrapping).unwrap())
+            Some(bob_wrapping)
         );
     }
 
@@ -323,10 +336,7 @@ mod tests {
         let params = leaf_node_params_with_wrapping_key(&key).unwrap();
         let extensions = params.extensions().unwrap();
         let extracted = extract_wrapping_key(extensions).unwrap();
-        assert_eq!(
-            extracted,
-            Some(scp_protocol::crypto::hpke::p256::P256Point::try_from(key).unwrap())
-        );
+        assert_eq!(extracted, Some(key));
     }
 
     // -----------------------------------------------------------------------
@@ -343,7 +353,7 @@ mod tests {
     }
 
     /// AC: join context -> extract LeafNode -> scp_wrapping_key present with
-    /// the 65-byte P-256 public key.
+    /// the 1,665-byte MLKEM1024-P384 public key.
     #[test]
     fn create_group_with_wrapping_key_includes_extension() {
         let cred = test_credential("alice");
@@ -355,7 +365,7 @@ mod tests {
         let extracted = extract_own_wrapping_key(&group).unwrap();
         assert_eq!(
             extracted,
-            Some(scp_protocol::crypto::hpke::p256::P256Point::try_from(wrapping_key).unwrap()),
+            Some(wrapping_key),
             "own leaf node must contain scp_wrapping_key extension"
         );
     }
@@ -387,7 +397,7 @@ mod tests {
         let bob_extracted = extract_own_wrapping_key(&bob_group).unwrap();
         assert_eq!(
             bob_extracted,
-            Some(scp_protocol::crypto::hpke::p256::P256Point::try_from(bob_wrapping).unwrap()),
+            Some(bob_wrapping),
             "Bob's own leaf node must contain scp_wrapping_key after joining"
         );
     }
@@ -399,12 +409,12 @@ mod tests {
     #[test]
     fn extract_member_wrapping_key_reads_only_the_local_member() {
         let alice_cred = test_credential("alice");
-        let alice_wrapping = scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did);
+        let alice_wrapping = wrapping_key_for(&alice_cred.did);
         let mut alice_group =
             crate::group::create_group(&alice_cred, &alice_wrapping, &SystemClock).unwrap();
 
         let bob_cred = test_credential("bob");
-        let bob_wrapping = scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did);
+        let bob_wrapping = wrapping_key_for(&bob_cred.did);
         let (bob_kp, bob_signer, bob_provider) =
             crate::group::generate_key_package(&bob_cred, &bob_wrapping, &SystemClock).unwrap();
         let bob_kp_in: KeyPackageIn = bob_kp.key_package().clone().into();
@@ -417,12 +427,12 @@ mod tests {
 
         assert_eq!(
             extract_member_wrapping_key(&alice_group, &alice_cred.did).unwrap(),
-            Some(P256Point::try_from(alice_wrapping).unwrap()),
+            Some(alice_wrapping),
             "the local member's DID returns its own leaf's key"
         );
         assert_eq!(
             extract_member_wrapping_key(&bob_group, &bob_cred.did).unwrap(),
-            Some(P256Point::try_from(bob_wrapping).unwrap()),
+            Some(bob_wrapping),
             "a Welcome joiner's own DID returns its own leaf's key"
         );
         assert!(matches!(
@@ -480,7 +490,7 @@ mod tests {
         let alice_extracted = extract_own_wrapping_key(&alice_group).unwrap();
         assert_eq!(
             alice_extracted,
-            Some(scp_protocol::crypto::hpke::p256::P256Point::try_from(wrapping_key).unwrap()),
+            Some(wrapping_key.clone()),
             "scp_wrapping_key must remain identical after epoch advance"
         );
     }
@@ -497,7 +507,7 @@ mod tests {
         let bob_cred = test_credential("bob");
         let (bob_kp, _bob_signer, _bob_provider) = crate::group::generate_key_package(
             &bob_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &wrapping_key_for(&bob_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -521,12 +531,12 @@ mod tests {
         let extracted = extract_own_wrapping_key(&group).unwrap();
         assert_eq!(
             extracted,
-            Some(scp_protocol::crypto::hpke::p256::P256Point::try_from(new_key).unwrap()),
+            Some(new_key.clone()),
             "scp_wrapping_key must change after rotation"
         );
         assert_ne!(
             extracted,
-            Some(scp_protocol::crypto::hpke::p256::P256Point::try_from(original_key).unwrap()),
+            Some(original_key),
             "scp_wrapping_key must differ from original after rotation"
         );
     }
