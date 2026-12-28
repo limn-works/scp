@@ -2255,9 +2255,10 @@ jobs:
   # It is the canonical resolution each leg reproduces, and no leg passes it
   # whole: cargo accepts `--features pkg/feature` only for a selected package
   # or a dependency of one. scripts/check-test-shard-features.py, which the
-  # `testing` leg runs, fails when a workspace member is in no leg or in
+  # `platform` leg runs, fails when a workspace member is in no leg or in
   # two, when a leg command carries any argument besides `-p` and
-  # `--features` that could drop tests, when a selected package resolves to
+  # `--features` that could drop tests, unless other legs run the rest of its
+  # `--partition`, when a selected package resolves to
   # features different from its `--workspace --features $TEST_FEATURES`
   # resolution, and when any package in a leg's graph gets a feature that
   # resolution never gives it. Each leg's `--features` list is the output of
@@ -2285,7 +2286,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: ["bridge-pyo3", "bridge-napi", "bridge-uniffi", "runtime", "runtime-parts", "testing", "platform", "protocol", "identity", "transport", "network"]
+        leg: ["bridge-pyo3", "bridge-napi", "bridge-uniffi", "runtime", "runtime-parts", "testing", "platform", "protocol", "protocol-2", "identity", "transport", "network"]
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -2343,7 +2344,7 @@ jobs:
       # One leg runs the check: it reads ci.yml and the lockfile, which every leg
       # shares, so a second run would only repeat its `cargo tree` calls.
       - name: Check the shards cover every member once under canonical features
-        if: matrix.leg == 'testing'
+        if: matrix.leg == 'platform'
         run: |
           python3 -m pip install --quiet --require-hashes -r .github/requirements/pyyaml.txt
           python3 scripts/check-test-shard-features.py --self-test
@@ -2386,10 +2387,16 @@ jobs:
         if: matrix.leg == 'platform'
         run: |
           cargo nextest run --no-tests=fail -p scp-platform --features scp-platform/filesystem,scp-platform/sqlite
-      - name: Run scp-protocol's tests
+      # In merge-queue run 52192252824 the crate's 5,573 tests compiled in 52 s and ran for
+      # 51 s, so each leg compiles them all and runs half.
+      - name: Run the first half of scp-protocol's tests
         if: matrix.leg == 'protocol'
         run: |
-          cargo nextest run --no-tests=fail -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth
+          cargo nextest run --no-tests=fail -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth --partition count:1/2
+      - name: Run the second half of scp-protocol's tests
+        if: matrix.leg == 'protocol-2'
+        run: |
+          cargo nextest run --no-tests=fail -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth --partition count:2/2
       - name: Run the tests of the identity, cryptography and client crates
         if: matrix.leg == 'identity'
         run: |

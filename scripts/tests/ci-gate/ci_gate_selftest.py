@@ -10075,7 +10075,12 @@ RUST_TEST_SHARDS = (
         f"{NEXTEST} -p scp-platform --features scp-platform/filesystem,scp-platform/sqlite"
     ),
     (
-        f"{NEXTEST} -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth"
+        f"{NEXTEST} -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth "
+        "--partition count:1/2"
+    ),
+    (
+        f"{NEXTEST} -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth "
+        "--partition count:2/2"
     ),
     (
         f"{NEXTEST} -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p "

@@ -25,8 +25,9 @@ fails when any of these holds:
   more than one, or a shard command names a package that is not a workspace member;
 - a shard command is anything other than `cargo nextest run --no-tests=fail`, one or more
   `-p <package>`, and at most one `--features <list>`, because any other argument
-  (`-E`, `--lib`, `--test`, `--partition`, `--exclude`) can drop tests from a package the
-  shard names;
+  (`-E`, `--lib`, `--test`, `--exclude`) can drop tests from a package the shard names.
+  Legs may share one such command under `--partition count:K/N` when their K run from 1 to
+  N, and then count as one shard;
 - a package a shard command selects resolves, in that shard, to a set of feature sets
   different from the canonical resolution's, because the package's own features decide
   which of its tests exist and what code they run;
@@ -287,6 +288,47 @@ def target_failures(
     return failures
 
 
+def take_partition(line: str) -> tuple[str, tuple[int, int] | None]:
+    """Return (the command without its `--partition count:K/N`, (K, N) or None)."""
+    found = re.findall(r" --partition count:(\d+)/(\d+)(?= |$)", line)
+    if len(found) != 1:
+        return line, None
+    return re.sub(r" --partition count:\d+/\d+(?= |$)", "", line), (
+        int(found[0][0]),
+        int(found[0][1]),
+    )
+
+
+def join_partitions(
+    commands: dict[str, str], shards: dict[str, tuple[list[str], list[str]]]
+) -> dict[str, tuple[list[str], list[str]]]:
+    """Return `shards` with the legs that share one command under `--partition` as one shard.
+
+    `commands` maps each leg to its command. Nextest's `count:K/N` runs every N-th test, so
+    N legs that run one command with K from 1 to N run each of its tests once. Any other
+    set of partitions drops tests or runs them twice, and raises.
+    """
+    groups: dict[str, dict[str, tuple[int, int]]] = {}
+    for leg, line in commands.items():
+        whole, partition = take_partition(line)
+        if partition is not None:
+            groups.setdefault(whole, {})[leg] = partition
+    joined = dict(shards)
+    for whole, legs_of in groups.items():
+        total = len(legs_of)
+        if total < 2 or sorted(legs_of.values()) != [
+            (k, total) for k in range(1, total + 1)
+        ]:
+            raise CheckError(
+                f"legs {', '.join(sorted(legs_of))} run `{whole}` as partitions "
+                f"{', '.join(f'{k}/{n}' for k, n in sorted(legs_of.values()))}, which are not "
+                f"every part of one run"
+            )
+        for leg in sorted(legs_of, key=lambda name: legs_of[name])[1:]:
+            del joined[leg]
+    return joined
+
+
 def read_shards(document: dict) -> tuple[str, dict[str, tuple[list[str], list[str]]]]:
     """Return (TEST_FEATURES, {shard: (packages, features)}) out of a parsed workflow."""
     job = (document.get("jobs") or {}).get(JOB)
@@ -296,6 +338,7 @@ def read_shards(document: dict) -> tuple[str, dict[str, tuple[list[str], list[st
     if not canonical:
         raise CheckError(f"job {JOB} sets no `env.TEST_FEATURES`")
     shards: dict[str, tuple[list[str], list[str]]] = {}
+    lines: dict[str, str] = {}
     for step in job.get("steps") or []:
         if not isinstance(step, dict) or "run" not in step:
             continue
@@ -318,10 +361,11 @@ def read_shards(document: dict) -> tuple[str, dict[str, tuple[list[str], list[st
             )
         if shard in shards:
             raise CheckError(f"two steps run shard {shard}")
-        shards[shard] = parse_command(commands[0])
+        lines[shard] = commands[0]
+        shards[shard] = parse_command(take_partition(commands[0])[0])
     if not shards:
         raise CheckError(f"job {JOB} runs no shard command")
-    return canonical, shards
+    return canonical, join_partitions(lines, shards)
 
 
 def read_split(
@@ -807,7 +851,7 @@ def self_test() -> int:
         (
             "a partition",
             "cargo nextest run --no-tests=fail -p c --partition count:1/2",
-            "--partition",
+            "not every part of one run",
         ),
         ("a missing --no-tests=fail", "cargo nextest run -p c", "does not start"),
         (
@@ -1052,6 +1096,34 @@ def self_test() -> int:
             needle in refused,
             refused,
         )
+    def partitioned(second: str) -> dict:
+        document = load_yaml(SELF_TEST_WORKFLOW)
+        steps = document["jobs"]["rust-test"]["steps"]
+        steps[2]["run"] = "cargo nextest run --no-tests=fail -p c --partition count:1/2"
+        steps.append({"if": "matrix.leg == 'two-b'", "run": second})
+        return document
+
+    found = read_shards(
+        partitioned("cargo nextest run --no-tests=fail -p c --partition count:2/2")
+    )[1]
+    expect("two legs that run both parts of one command are one shard", found == shards, found)
+    for label, second in (
+        ("the same part twice", "-p c --partition count:1/2"),
+        ("a part of another length", "-p c --partition count:2/3"),
+        ("a part of another command", "-p c --features c/x --partition count:2/2"),
+        ("a hash partition", "-p c --partition hash:2/2"),
+    ):
+        try:
+            read_shards(partitioned(f"cargo nextest run --no-tests=fail {second}"))
+            refused = "accepted"
+        except CheckError as error:
+            refused = str(error)
+        expect(
+            f"{label} is refused",
+            "not every part of one run" in refused or "--partition" in refused,
+            refused,
+        )
+
     lint = SPLITS[0]
     legs_of = {
         "workspace": "cargo clippy -p a -p b --features a/x --all-targets -- -D warnings",
