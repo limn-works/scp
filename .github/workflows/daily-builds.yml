@@ -100,10 +100,55 @@ jobs:
           cd "$RUNNER_TEMP"
           venv/bin/python -c "import scp_sdk._scp_core as module; print(module.__file__)"
 
+  # ci.yml runs wasm-opt at `-O1`, and a release runs it at wasm-pack's `-O`. This job
+  # leaves SCP_WASM_OPT_LEVEL unset, so both builds and the suite run what a release ships.
+  wasm:
+    name: Build and test the browser package at release optimization
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/pinned-tool
+        with:
+          tool: bun
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: ./.github/actions/rust-cache
+        with:
+          shared-key: wasm32
+          save-if: false
+      - uses: ./.github/actions/cargo-fetch
+      # Job typescript-wasm-check of ci.yml says why these are on PATH before wasm-pack runs.
+      - name: Install wasm-pack and wasm-bindgen
+        uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          fallback: none
+          tool: wasm-pack@0.14.0,wasm-bindgen@0.2.114
+      - name: Install wasm-opt
+        uses: ./.github/actions/pinned-tool
+        with:
+          tool: wasm-opt
+      - name: Install dependencies
+        working-directory: bindings/typescript-wasm
+        run: bun install --frozen-lockfile
+      - name: Build the package
+        working-directory: bindings/typescript-wasm
+        run: bun run build
+      - name: Build the test wasm
+        working-directory: bindings/typescript-wasm
+        run: bun run build:wasm:test
+      - name: Run the suite against both builds
+        working-directory: bindings/typescript-wasm
+        run: bun test
+
   report:
     name: Open an issue
-    needs: [libraries, xcframework, wheel]
-    if: failure() && github.ref == 'refs/heads/main'
+    needs: [libraries, xcframework, wheel, wasm]
+    # A job stopped at its time limit ends in `cancelled`, for which failure() is false.
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -117,7 +162,7 @@ jobs:
           COMMIT: ${{ github.sha }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          failed=$(jq -r '[to_entries[] | select(.value.result == "failure") | .key] | join(", ")' <<< "$FAILED")
+          failed=$(jq -r '[to_entries[] | select(.value.result != "success") | "\(.key) (\(.value.result))"] | join(", ")' <<< "$FAILED")
           body="Failed at $COMMIT: $failed. $RUN"
           issues="repos/$GITHUB_REPOSITORY/issues"
           open=$(gh api --paginate "$issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
