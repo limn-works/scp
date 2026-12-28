@@ -5,7 +5,7 @@
 // `encrypted_file` and `os_keystore` and no other member, and that `in_memory`
 // is a testing-build affordance, "never a peer of the two request values".
 // [CustodyType] therefore has no in-memory entry, and these helpers pass the raw
-// string to the UniFFI `Scp` object through [SCP.inner] instead of going through
+// string to the UniFFI `Scp` object through [SCP.callNative] instead of going through
 // [SCP.identityCreate].
 //
 // Only a native library built with the `testing` cargo feature
@@ -34,4 +34,4 @@ internal const val IN_MEMORY_CUSTODY = "in_memory"
  *   in-memory backend draw its keys from the OS RNG.
  */
 internal suspend fun SCP.identityCreateInMemory(testingSeed: ByteArray? = null): Identity =
-    inner.identityCreate(custody = IN_MEMORY_CUSTODY, testingSeed = testingSeed)
+    callNative { it.identityCreate(custody = IN_MEMORY_CUSTODY, testingSeed = testingSeed) }

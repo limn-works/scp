@@ -1283,11 +1283,36 @@ class CoroutineBridge(
     internal val extended: ExtendedBindings = extendedBindings ?: ExtendedBindings()
 
     /**
-     * The identity handle each open context handle was created or joined with
-     * on this bridge. A broadcast publish that names no identity handle signs
-     * with it (story SCP-294).
+     * The identity handles that created or joined each open context handle on
+     * this bridge. A broadcast publish that names no identity handle signs with
+     * the one identity a handle holds, and refuses when it holds several
+     * (story SCP-294); a [ContextMembership] names its own identity.
      */
-    internal val contextIdentities = ConcurrentHashMap<Long, Long>()
+    private val contextIdentities = ConcurrentHashMap<Long, Set<Long>>()
+
+    /** Records that [identityHandle] created or joined [contextHandle] on this bridge. */
+    internal fun recordContextIdentity(
+        contextHandle: Long,
+        identityHandle: Long,
+    ) {
+        contextIdentities.merge(contextHandle, setOf(identityHandle)) { held, added -> held + added }
+    }
+
+    /** Forgets [identityHandle]'s membership of [contextHandle], after it left. */
+    internal fun forgetContextIdentity(
+        contextHandle: Long,
+        identityHandle: Long,
+    ) {
+        contextIdentities.computeIfPresent(contextHandle) { _, held -> (held - identityHandle).ifEmpty { null } }
+    }
+
+    /** Forgets every identity of [contextHandle], after the context ended. */
+    internal fun forgetContext(contextHandle: Long) {
+        contextIdentities.remove(contextHandle)
+    }
+
+    /** The identity handles that created or joined [contextHandle] on this bridge. */
+    internal fun contextIdentityHandles(contextHandle: Long): Set<Long> = contextIdentities[contextHandle].orEmpty()
 
     /** Identity operations — all FFI, dispatched on IO. */
     val identity = IdentityBridge(nativeBindings, this)
@@ -1407,17 +1432,21 @@ class CoroutineBridge(
      * result or error: a cancellation that arrives mid-call does not replace
      * a suspend that succeeded or failed with a [CancellationException]. The
      * caller observes its cancellation at its next suspension point. The
-     * block stays on the caller's dispatcher because a UniFFI async call
-     * polls a Rust future and blocks no thread.
+     * block runs on [ioDispatcher] through [runUniffiAsync], so the UniFFI
+     * continuation never resumes inline on the Rust thread that completed the
+     * future. The switch to [ioDispatcher] sits inside the [NonCancellable]
+     * block: its result resumes the [NonCancellable] coroutine, never the
+     * cancelled caller, so a caller cancelled mid-call still receives it.
      *
      * @param block The suspend FFI operation.
      * @return The FFI call result.
      * @throws CancellationException if the coroutine was cancelled before the call.
+     * @throws IllegalStateException if [ioDispatcher] runs its tasks inline.
      * @throws BridgeException if the FFI call fails.
      */
     internal suspend fun <T> ffiCallSuspend(block: suspend () -> T): T {
         currentCoroutineContext().ensureActive()
-        return withContext(NonCancellable) { block() }
+        return withContext(NonCancellable) { runUniffiAsync(ioDispatcher, block) }
     }
 
     /**
@@ -1447,6 +1476,33 @@ class CoroutineBridge(
                 }
             }
         }
+}
+
+/**
+ * Runs [block], which calls a UniFFI-generated `suspend fun`, on [dispatcher].
+ * Every suspend call the SDK makes into the UniFFI bridge goes through this
+ * function.
+ *
+ * UniFFI resumes the Kotlin continuation of an async call from the Rust thread
+ * that woke the future, while that thread holds the future's scheduler mutex.
+ * A continuation that resumes inline there polls the future again and relocks
+ * the mutex on the same thread, which never returns. A dispatching
+ * [dispatcher] queues the resumption onto its own thread instead, so the Rust
+ * thread releases the mutex first.
+ *
+ * @throws IllegalStateException before [block] runs when [dispatcher] runs its
+ *   tasks inline (`Dispatchers.Unconfined`, `UnconfinedTestDispatcher`),
+ *   because such a dispatcher resumes the continuation on the Rust thread.
+ */
+internal suspend fun <T> runUniffiAsync(
+    dispatcher: CoroutineDispatcher,
+    block: suspend () -> T,
+): T {
+    check(dispatcher.isDispatchNeeded(currentCoroutineContext())) {
+        "a UniFFI suspend call needs a dispatching I/O dispatcher; $dispatcher runs its tasks " +
+            "inline, which would resume the call on the Rust thread that holds its future"
+    }
+    return withContext(dispatcher) { block() }
 }
 
 /**
@@ -1511,17 +1567,17 @@ class ContextBridge internal constructor(
         consequenceRulesJson: String? = null,
         allowAutomaticAccessRevocation: Boolean = false,
     ): Long {
-        val contextHandle =
-            bridge.ffiCall {
-                bindings.contextCreate(
+        // Recorded inside the block, before ffiCall's post-call cancellation check, so a
+        // create cancelled after the context exists still records its creator.
+        return bridge.ffiCall {
+            bindings
+                .contextCreate(
                     identityHandle,
                     paramsJson,
                     consequenceRulesJson,
                     allowAutomaticAccessRevocation,
-                )
-            }
-        bridge.contextIdentities[contextHandle] = identityHandle
-        return contextHandle
+                ).also { bridge.recordContextIdentity(it, identityHandle) }
+        }
     }
 
     /**
@@ -1562,15 +1618,20 @@ class ContextBridge internal constructor(
      *
      * @param contextHandle Handle from context create.
      * @param identityHandle Handle from identity create or load.
+     * @return The joiner's [ContextMembership]. A broadcast publish through it
+     *   signs as [identityHandle], whichever other identities hold
+     *   [contextHandle] on this bridge.
      */
     suspend fun join(
         contextHandle: Long,
         identityHandle: Long,
         spendingUcanJwt: String? = null,
-    ) {
-        bridge.ffiCall { bindings.contextJoin(contextHandle, identityHandle, spendingUcanJwt) }
-        bridge.contextIdentities.putIfAbsent(contextHandle, identityHandle)
-    }
+    ): ContextMembership =
+        bridge.ffiCall {
+            bindings.contextJoin(contextHandle, identityHandle, spendingUcanJwt)
+            bridge.recordContextIdentity(contextHandle, identityHandle)
+            ContextMembership(contextHandle = contextHandle, identityHandle = identityHandle)
+        }
 
     /**
      * Leave a context gracefully (member action).
@@ -1582,8 +1643,10 @@ class ContextBridge internal constructor(
         contextHandle: Long,
         identityHandle: Long,
     ) {
-        bridge.ffiCall { bindings.contextLeave(contextHandle, identityHandle) }
-        bridge.contextIdentities.remove(contextHandle, identityHandle)
+        bridge.ffiCall {
+            bindings.contextLeave(contextHandle, identityHandle)
+            bridge.forgetContextIdentity(contextHandle, identityHandle)
+        }
     }
 
     /**
@@ -1596,8 +1659,10 @@ class ContextBridge internal constructor(
         contextHandle: Long,
         identityHandle: Long,
     ) {
-        bridge.ffiCall { bindings.contextClose(contextHandle, identityHandle) }
-        bridge.contextIdentities.remove(contextHandle)
+        bridge.ffiCall {
+            bindings.contextClose(contextHandle, identityHandle)
+            bridge.forgetContext(contextHandle)
+        }
     }
 
     /**
@@ -2254,13 +2319,16 @@ class GovernanceBridgeOps internal constructor(
         }
 
     /**
-     * Finalize the cooperative close flow (#559).
+     * Finalize the cooperative close flow (#559): the last step of a close by
+     * governance and of a close at TTL expiry. The bridge then forgets every
+     * identity that created or joined [contextHandle].
      *
      * @param contextHandle Handle from context create.
      */
     suspend fun finalizeClose(contextHandle: Long): Unit =
         bridge.ffiCall {
             bindings.finalizeClose(contextHandle)
+            bridge.forgetContext(contextHandle)
         }
 
     /**
@@ -2389,11 +2457,11 @@ class BroadcastBridgeOps internal constructor(
      *
      * @param contextHandle Handle from context create or join.
      * @param identityHandle Handle from identity create or load for the
-     *   publishing author. Defaults to the identity handle the context was
-     *   created or joined with.
+     *   publishing author. Defaults to the one identity handle that created or
+     *   joined the context on this bridge.
      * @param payload Raw message bytes.
      * @throws BridgeException with `SCP-VALID-7004` if no identity handle is
-     *   passed and the bridge holds none for the context.
+     *   passed and the bridge holds none, or more than one, for the context.
      */
     suspend fun publish(
         contextHandle: Long,
@@ -2494,12 +2562,12 @@ class BroadcastBridgeOps internal constructor(
      *
      * @param contextHandle Handle from context create or join.
      * @param identityHandle Handle from identity create or load for the publishing author.
-     *   Defaults to the identity handle the context was created or joined with.
+     *   Defaults to the one identity handle that created or joined the context on this bridge.
      * @param asset The asset to publish (path, content type, body).
      * @param deployId Optional deploy ID to group assets into atomic deploys.
      * @return A [PublishResult] with blob ID and ETag.
      * @throws BridgeException with `SCP-VALID-7004` if no identity handle is
-     *   passed and the bridge holds none for the context.
+     *   passed and the bridge holds none, or more than one, for the context.
      */
     suspend fun publishAsset(
         contextHandle: Long,
@@ -2529,13 +2597,13 @@ class BroadcastBridgeOps internal constructor(
      *
      * @param contextHandle Handle from context create or join.
      * @param identityHandle Handle from identity create or load for the publishing author.
-     *   Defaults to the identity handle the context was created or joined with.
+     *   Defaults to the one identity handle that created or joined the context on this bridge.
      * @param assets The assets to publish.
      * @param deployId Optional deploy ID to group assets into atomic deploys.
      * @return A [BatchPublishResult] with per-asset results and the shared deploy ID.
      * @throws BridgeException with `SCP-VALID-7004` if no identity handle is
-     *   passed and the bridge holds none for the context, or if any
-     *   path/contentType/deployId is invalid (SCP-297).
+     *   passed and the bridge holds none, or more than one, for the context, or
+     *   if any path/contentType/deployId is invalid (SCP-297).
      */
     suspend fun publishAssets(
         contextHandle: Long,
@@ -2561,18 +2629,28 @@ class BroadcastBridgeOps internal constructor(
 
     /**
      * Resolves the effective identity handle: [explicit] when passed, else the
-     * identity handle [contextHandle] was created or joined with on this
-     * bridge (story SCP-294).
+     * one identity handle that created or joined [contextHandle] on this bridge
+     * (story SCP-294). With several, none of them is the caller's by default,
+     * so the publish is refused rather than signed as another member.
      */
     private fun resolveIdentityHandle(
         contextHandle: Long,
         explicit: Long?,
-    ): Long =
-        explicit ?: bridge.contextIdentities[contextHandle] ?: throw BridgeException(
-            "identityHandle is required: this bridge holds no identity that " +
-                "created or joined context handle $contextHandle",
+    ): Long {
+        if (explicit != null) return explicit
+        val held = bridge.contextIdentityHandles(contextHandle)
+        return held.singleOrNull() ?: throw BridgeException(
+            if (held.isEmpty()) {
+                "identityHandle is required: this bridge holds no identity that " +
+                    "created or joined context handle $contextHandle"
+            } else {
+                "identityHandle is required: ${held.size} identities created or joined " +
+                    "context handle $contextHandle on this bridge; pass one, or publish " +
+                    "through the ContextMembership its join returned"
+            },
             "SCP-VALID-7004",
         )
+    }
 }
 
 // ---------------------------------------------------------------------------

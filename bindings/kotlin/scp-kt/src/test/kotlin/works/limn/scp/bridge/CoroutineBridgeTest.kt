@@ -1110,15 +1110,22 @@ class StubNativeBindings : NativeBindings {
     ): Long {
         lastConsequenceRulesJson = consequenceRulesJson
         lastAllowAutomaticAccessRevocation = allowAutomaticAccessRevocation
+        onContextCreate?.invoke()
         return contextCreateResult
     }
+
+    /** Runs inside [contextCreate], after the context would exist and before it returns. */
+    var onContextCreate: (() -> Unit)? = null
+
+    /** Runs inside [contextJoin], after the join would land and before it returns. */
+    var onContextJoin: (() -> Unit)? = null
 
     override fun contextJoin(
         contextHandle: Long,
         identityHandle: Long,
         spendingUcanJwt: String?,
     ) {
-        // no-op
+        onContextJoin?.invoke()
     }
 
     override fun contextLeave(
