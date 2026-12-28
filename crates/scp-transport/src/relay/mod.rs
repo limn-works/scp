@@ -14,9 +14,14 @@
 //! - [`stun_service`] -- optional, stateless STUN server for NAT
 //!   traversal (spec section 10.12.3). Any SCP relay MAY serve as
 //!   a STUN endpoint.
-//! - [`bridge`] -- BRIDGE relay operation for symmetric NAT fallback
-//!   (spec section 10.12.4). Transparent proxy for self-hosted relays
-//!   behind symmetric NAT.
+//! - [`bridge`] -- node bridging for symmetric NAT fallback (spec section
+//!   10.12.4): `BRIDGE_REGISTER` authentication and the registry of
+//!   registered routing IDs.
+//! - [`bridge_sessions`] -- the bridge node's session table: the session
+//!   frames, their credit, caps and close rules (spec section 10.12.4
+//!   **Sessions**).
+//! - [`source_prefix`] -- the source prefix per-source limits key on, and
+//!   the bridge's `source_tag` (ADR-004 `ipv6_source_prefix`).
 //! - [`push`] -- the relay push sender seam ([`push::PushSender`],
 //!   [`push::PushSendOutcome`]) that sends the §10.7.1 step 5 wake signal,
 //!   with the APNs sender in [`push_apns`] (PUSH-010) and the FCM HTTP v1
@@ -43,6 +48,7 @@
 //! and ADR-033 acceptance criteria 12, 14.
 
 pub mod bridge;
+pub mod bridge_sessions;
 pub mod config;
 pub mod connection;
 #[cfg(test)]
@@ -60,6 +66,7 @@ pub(crate) mod push_test_server;
 #[cfg(any(test, feature = "webpush"))]
 pub mod push_webpush;
 pub mod rate_limit;
+pub mod source_prefix;
 pub mod stun_service;
 pub mod subscription;
 pub mod wellknown;

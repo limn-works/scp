@@ -20,12 +20,13 @@
 # leaves it out; UNCACHED_TARGET_DIRS in scripts/check-workflow-compile-steps.py states
 # why, and that check fails any other group that leaves it out.
 #
-# `generate` must name `--language kotlin` and `--out-dir`. uniffi-bindgen exits 0 and
-# writes nothing when the library holds no UniFFI metadata symbols (a stripped
-# `.symtab`), so this script deletes `<out-dir>/uniffi/scp/scp.kt` before the tool runs
-# and fails unless the tool wrote it again, non-empty. It then prints the file's SHA-256,
-# as a `::notice` under GitHub Actions, where the annotations API serves it without a
-# token, so two jobs' bindings can be compared byte for byte.
+# `generate` must name `--language kotlin` or `--language swift`, and `--out-dir`.
+# uniffi-bindgen exits 0 and writes nothing when the library holds no UniFFI metadata
+# symbols (a stripped `.symtab`), so this script deletes `<out-dir>/uniffi/scp/scp.kt`, or
+# `<out-dir>/scp.swift`, before the tool runs and fails unless the tool wrote it again,
+# non-empty. It then prints the file's SHA-256, as a `::notice` under GitHub Actions,
+# where the annotations API serves it without a token, so two jobs' bindings can be
+# compared byte for byte.
 #
 # Exit codes: the tool's own when the tool fails; otherwise 1 when an argument check, a
 # lock file, the lock check, the build or the output check fails; 0 when all pass.
@@ -58,11 +59,13 @@ if [[ ${1:-} == generate ]]; then
         esac
         i=$((i + 1))
     done
-    if [[ ${#languages[@]} -ne 1 || ${languages[0]} != kotlin ]]; then
-        fail "generate names languages (${languages[*]:-none}); this script checks only the Kotlin output, so pass exactly --language kotlin"
-    fi
+    case "${languages[*]:-}" in
+        kotlin) written=uniffi/scp/scp.kt ;;
+        swift) written=scp.swift ;;
+        *) fail "generate names languages (${languages[*]:-none}); this script checks the output of one, so pass exactly --language kotlin or --language swift" ;;
+    esac
     [[ -n $out_dir ]] || fail "generate names no --out-dir, so this script cannot check what the tool wrote"
-    expected="$out_dir/uniffi/scp/scp.kt"
+    expected="$out_dir/$written"
 fi
 
 [[ -f $TOOL_LOCK ]] || fail "$TOOL_LOCK does not exist"

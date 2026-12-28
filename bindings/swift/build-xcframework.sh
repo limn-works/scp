@@ -20,6 +20,11 @@
 #                                     # test-bridge profile the root Cargo.toml
 #                                     # defines; every other caller keeps release.
 #
+# On Linux x64 only `--dev` works. It compiles the static library alone, with
+# `scripts/apple-cross/` standing in for Apple's C compiler, and CI's Swift jobs link it on
+# a Mac. A Linux runner starts at once where macOS runners queue, and compiles this in
+# less time. The full build ships, so it runs on a Mac.
+#
 # Prerequisites:
 #   - Rust toolchain with Apple targets (auto-installed if missing)
 #   - Xcode command-line outlets (xcodebuild, lipo)
@@ -160,8 +165,17 @@ mkdir -p "$BINDINGS_DIR"
 # ---------------------------------------------------------------------------
 
 command -v cargo >/dev/null 2>&1 || die "cargo not found. Install the Rust toolchain."
-command -v xcodebuild >/dev/null 2>&1 || die "xcodebuild not found. Install Xcode command-line outlets."
-command -v lipo >/dev/null 2>&1 || die "lipo not found. Install Xcode command-line outlets."
+ON_MAC=true
+if [ "$(uname -s)" = Darwin ]; then
+    command -v xcodebuild >/dev/null 2>&1 || die "xcodebuild not found. Install Xcode command-line outlets."
+    command -v lipo >/dev/null 2>&1 || die "lipo not found. Install Xcode command-line outlets."
+elif [ "$DEV_MODE" = true ] && [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+    ON_MAC=false
+    # shellcheck source=../../scripts/apple-cross/env.sh
+    source "$REPO_ROOT/scripts/apple-cross/env.sh"
+else
+    die "the full build needs a Mac, and --dev a Mac or Linux x64"
+fi
 
 # Cargo target directory. Cargo resolves it from `CARGO_TARGET_DIR`, then
 # `build.target-dir` in any `.cargo/config.toml` it reads, then `<workspace>/target`,
@@ -184,17 +198,40 @@ done
 # Step 1: Build host dylib for uniffi-bindgen code generation
 # ---------------------------------------------------------------------------
 
-log "Building host dylib for uniffi-bindgen (aarch64-apple-darwin)"
-# shellcheck disable=SC2086
-cargo build \
-    --profile "$CARGO_PROFILE" \
-    --target "$TARGET_MACOS_ARM" \
-    --manifest-path "$FFI_CRATE_DIR/Cargo.toml" \
-    $EXTRA_FEATURES
+if [ "$ON_MAC" = true ]; then
+    log "Building host dylib for uniffi-bindgen (aarch64-apple-darwin)"
+    # shellcheck disable=SC2086
+    cargo build \
+        --profile "$CARGO_PROFILE" \
+        --target "$TARGET_MACOS_ARM" \
+        --manifest-path "$FFI_CRATE_DIR/Cargo.toml" \
+        $EXTRA_FEATURES
 
-HOST_DYLIB="$TARGET_DIR/$TARGET_MACOS_ARM/$PROFILE_DIR/libscp_ffi_uniffi.dylib"
-if [ ! -f "$HOST_DYLIB" ]; then
-    die "Host dylib not found at $HOST_DYLIB"
+    BINDGEN_LIBRARY="$TARGET_DIR/$TARGET_MACOS_ARM/$PROFILE_DIR/libscp_ffi_uniffi.dylib"
+else
+    # A dylib would need Apple's linker. uniffi-bindgen reads the same metadata from the
+    # static library, and its own small workspace builds beside this one.
+    log "Building the static library (aarch64-apple-darwin, on Linux)"
+    TOOL_LOG="$(mktemp)"
+    scripts/uniffi-bindgen.sh --version > "$TOOL_LOG" 2>&1 &
+    TOOL_BUILD=$!
+    # shellcheck disable=SC2086
+    cargo rustc \
+        --profile "$CARGO_PROFILE" \
+        --target "$TARGET_MACOS_ARM" \
+        --manifest-path "$FFI_CRATE_DIR/Cargo.toml" \
+        --lib --crate-type staticlib \
+        $EXTRA_FEATURES
+    if ! wait "$TOOL_BUILD"; then
+        cat "$TOOL_LOG" >&2
+        die "scripts/uniffi-bindgen.sh did not build"
+    fi
+    rm -f "$TOOL_LOG"
+
+    BINDGEN_LIBRARY="$TARGET_DIR/$TARGET_MACOS_ARM/$PROFILE_DIR/$FFI_LIB_NAME"
+fi
+if [ ! -f "$BINDGEN_LIBRARY" ]; then
+    die "Library for uniffi-bindgen not found at $BINDGEN_LIBRARY"
 fi
 
 # ---------------------------------------------------------------------------
@@ -229,17 +266,25 @@ fi
 # `--no-format`: without it uniffi-bindgen runs `xcrun swift-format <file>`, which prints
 # the formatted source to a pipe nothing reads and leaves the file as it was. That took
 # 7 s for the 24,000 generated lines.
-# shellcheck disable=SC2086
-cargo run \
-    $BINDGEN_PROFILE_FLAGS \
-    -p scp-ffi-uniffi \
-    --bin uniffi-bindgen \
-    $EXTRA_FEATURES \
-    -- generate \
-    --library "$HOST_DYLIB" \
-    --language swift \
-    --no-format \
-    --out-dir "$UNIFFI_OUT_DIR"
+if [ "$ON_MAC" = true ]; then
+    # shellcheck disable=SC2086
+    cargo run \
+        $BINDGEN_PROFILE_FLAGS \
+        -p scp-ffi-uniffi \
+        --bin uniffi-bindgen \
+        $EXTRA_FEATURES \
+        -- generate \
+        --library "$BINDGEN_LIBRARY" \
+        --language swift \
+        --no-format \
+        --out-dir "$UNIFFI_OUT_DIR"
+else
+    scripts/uniffi-bindgen.sh generate \
+        --library "$BINDGEN_LIBRARY" \
+        --language swift \
+        --no-format \
+        --out-dir "$UNIFFI_OUT_DIR"
+fi
 
 # UniFFI generates files named after the crate: scp_ffi_uniffi.swift,
 # scp_ffi_uniffiFFI.h, scp_ffi_uniffiFFI.modulemap. Rename to match

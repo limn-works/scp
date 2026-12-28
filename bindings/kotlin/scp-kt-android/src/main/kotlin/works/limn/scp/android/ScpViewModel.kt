@@ -24,7 +24,6 @@ import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 
 /**
  * Resource handle for an active SCP context tracked by [ScpViewModel].
@@ -286,10 +285,11 @@ abstract class ScpViewModel : ViewModel() {
             if (others.isEmpty()) break
             others.joinAll()
         }
-        // The cleanup coroutine runs on Dispatchers.Unconfined, so without this switch it would
-        // resume from the shutdown on whichever native thread completed that Rust future,
-        // inside the engine being torn down. Dispatchers.IO takes the resumption off it.
-        runCatching { withContext(Dispatchers.IO) { scp.shutdown(bridge) } }
+        // The cleanup coroutine runs on Dispatchers.Unconfined. SCP.shutdown runs the native
+        // call on the bridge's injected I/O dispatcher, which takes the resumption off the
+        // native thread that completed the Rust future; a bridge whose I/O dispatcher runs
+        // inline makes the shutdown throw, which is logged below.
+        runCatching { scp.shutdown(bridge) }
             .onFailure { Log.w(TAG, "SCP shutdown failed during ViewModel cleanup", it) }
     }
 

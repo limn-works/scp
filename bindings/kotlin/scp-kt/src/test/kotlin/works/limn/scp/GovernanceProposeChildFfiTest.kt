@@ -189,9 +189,12 @@ class GovernanceProposeChildFfiTest {
             )
             assertEquals(
                 "SCP-CTX-2040",
-                refusalCode { scp.inner.governanceCoProposeChild(context, did, "not hex") },
+                refusalCode { scp.callNative { it.governanceCoProposeChild(context, did, "not hex") } },
             )
-            assertEquals("SCP-CTX-2048", refusalCode { scp.inner.governanceCoProposeChild(context, did, "00") })
+            assertEquals(
+                "SCP-CTX-2048",
+                refusalCode { scp.callNative { it.governanceCoProposeChild(context, did, "00") } },
+            )
 
             val proposed = scp.governanceProposeChild(context, did, child(listOf(contextId)))
             for (action in listOf(

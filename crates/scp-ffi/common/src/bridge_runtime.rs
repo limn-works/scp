@@ -260,7 +260,34 @@ pub enum ProtocolRepoVariant {
     Sqlite(Arc<ProtocolRepository<Arc<scp_platform::sqlite::SqliteStorage>>>),
 }
 
+/// The delete token store over `storage`, the storage under a bridge's
+/// protocol repository.
+///
+/// Every relay connection the bridge dials keeps the delete token of each
+/// PUBLISH there until the blob's TTL ends (ADR-004 operations 1 and 5), so a
+/// restarted instance over persistent storage can still delete what it
+/// published.
+#[must_use]
+pub fn delete_token_store<S: scp_platform::Storage + 'static>(
+    storage: Arc<S>,
+) -> Arc<dyn scp_transport::delete_token::DeleteTokenStore> {
+    Arc::new(scp_transport::delete_token::StorageDeleteTokenStore::new(
+        storage,
+        Arc::new(scp_clock::SystemClock),
+    ))
+}
+
 impl ProtocolRepoVariant {
+    /// The delete token store over this repository's own storage
+    /// ([`delete_token_store`]).
+    #[must_use]
+    pub fn delete_token_store(&self) -> Arc<dyn scp_transport::delete_token::DeleteTokenStore> {
+        match self {
+            Self::InMemory(repo) => delete_token_store(Arc::clone(repo.storage())),
+            Self::Sqlite(repo) => delete_token_store(Arc::clone(repo.storage())),
+        }
+    }
+
     /// The instance's own storage handle, which `server::node_start` gives to
     /// the node (spec §17.6): the `Arc` this repository's event log, saga
     /// journal and `OpenMLS` view already share, never a second store.

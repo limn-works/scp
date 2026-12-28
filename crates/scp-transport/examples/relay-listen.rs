@@ -63,6 +63,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &sourced,
         Some(&profile),
         scp_transport::native::adapter::CoverTraffic::FromProfile,
+        // An example holds no instance storage; an app passes a
+        // `scp_transport::delete_token::StorageDeleteTokenStore` over its own.
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
     )
     .await
     .map_err(|e| format!("connection failed: {e}"))?;

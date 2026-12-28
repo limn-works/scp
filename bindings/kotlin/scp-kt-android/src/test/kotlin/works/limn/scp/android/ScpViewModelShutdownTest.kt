@@ -14,6 +14,7 @@ package works.limn.scp.android
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.AfterEach
@@ -26,6 +27,8 @@ import works.limn.scp.SCP
 import works.limn.scp.bridge.CoroutineBridge
 import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
@@ -95,6 +98,36 @@ class ScpViewModelShutdownTest {
         lateLeave.countDown()
         awaitStoreReleased("onCleared never shut the held instance down")
         assertEquals(setOf(1L, 2L), stubBindings.leaveCalledHandles.toSet())
+    }
+
+    // The shutdown's native call runs on the bridge's injected I/O dispatcher. Before, the view
+    // model switched to a hard-coded Dispatchers.IO and the call stayed there, so this
+    // dispatcher saw no task.
+    @Test
+    fun `onCleared shuts the held instance down on the bridge's injected dispatcher`() {
+        val dispatches = AtomicInteger()
+        val counting =
+            object : CoroutineDispatcher() {
+                override fun dispatch(
+                    context: CoroutineContext,
+                    block: Runnable,
+                ) {
+                    dispatches.incrementAndGet()
+                    Dispatchers.IO.dispatch(context, block)
+                }
+            }
+        val injected =
+            CoroutineBridge(
+                nativeBindings = stubBindings,
+                ioDispatcher = counting,
+                cpuDispatcher = Dispatchers.IO,
+            )
+        val viewModel = HoldingViewModel(open(), injected)
+
+        viewModel.callOnCleared()
+
+        awaitStoreReleased("onCleared never shut the held instance down")
+        assertTrue(dispatches.get() > 0, "the shutdown never ran on the bridge's injected dispatcher")
     }
 
     // SCP.shutdown needs a bridge; without one onCleared logs and leaves the instance running.

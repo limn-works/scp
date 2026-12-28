@@ -169,8 +169,8 @@ jobs:
   bridge-timings:
     name: Bridge crate recompile timings (${{ matrix.bridge }}, macos-latest)
     if: inputs.measure != 'workspace'
-    # ci.yml's `xcframework` and `pyo3-module-macos` jobs run on `macos-latest`, so the
-    # times this job reports apply to them.
+    # ci.yml's `xcframework` and `pyo3-module-macos` jobs compile these crates on Linux, so
+    # this job's times are not theirs. They apply to a build on a Mac, which a release makes.
     runs-on: macos-latest
     timeout-minutes: 150
     strategy:

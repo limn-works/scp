@@ -3,7 +3,7 @@
 `append_unsigned_event` (`crates/scp-event-log/src/tree.rs`) appends an event with an empty
 `signature`. Two production paths use it: `FfiBridgeProvider` in `crates/scp-ffi/src/mcp.rs`
 records `OutletInvokedEvent` entries (ADR-010 criterion 3) that way, and the runtime event-log
-provider (`crates/scp-runtime/src/context/providers/event_log.rs`) appends every event that
+provider (`crates/scp-runtime-core/src/context/providers/event_log.rs`) appends every event that
 way because it holds no per-event signing key.
 
 **Why the MCP path is unsigned**: `KeyCustody::sign` is async, the call site is synchronous
