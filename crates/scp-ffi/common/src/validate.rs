@@ -109,10 +109,11 @@ pub const MAX_ATTESTATION_PROOF_LEN: usize = 65_536;
 
 /// Maximum number of identity link attestations per DID (spec §3.5.3).
 ///
-/// Unified across the DID document layer (`scp-identity`) and all FFI bridge
-/// attestation stores. A single constant ensures consistent enforcement
-/// everywhere — no divergent limits.
-pub const MAX_IDENTITY_LINK_ATTESTATIONS_PER_DID: usize = 64;
+/// The service record's cap on `ScpIdentityLinkAttestation` entries,
+/// which every FFI bridge attestation store shares, so the record and the
+/// store hold one bound.
+pub const MAX_IDENTITY_LINK_ATTESTATIONS_PER_DID: usize =
+    scp_protocol::node::MAX_IDENTITY_LINK_ENTRIES;
 
 /// Maximum length for a role name (spec §5.9).
 pub const MAX_ROLE_NAME_LEN: usize = 256;

@@ -910,11 +910,13 @@
       "methods": [
         "node_list",
         "observe",
+        "publish",
+        "publish_service_record",
         "read_policy",
         "read_service_record",
         "resolve"
       ],
-      "reason": "reads nodes of the accepted node list through its ports",
+      "reason": "reads nodes of the accepted node list through its ports, and publishes to the publication set through its NodePublisher port, which reports each node's own answer",
       "trait": "IdentityBackend",
       "type": "NodeNetwork<S, C>"
     },
