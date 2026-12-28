@@ -75,8 +75,11 @@ internal fun decodeOutletErrorDescriptor(descriptor: JsonObject): OutletError {
             detail = detail,
             sourceChain = descriptor["source_chain"]?.let(::decodeSourceChain) ?: emptyList(),
             unredactedMessage = descriptor.string("message", "message"),
-            padNonce = descriptor.string("pad_nonce", "pad_nonce"),
-            registrationEventId = descriptor.string("registration_event_id", "registration_event_id"),
+            envelope =
+                OutletEnvelopeIds(
+                    padNonce = descriptor.string("pad_nonce", "pad_nonce"),
+                    registrationEventId = descriptor.string("registration_event_id", "registration_event_id"),
+                ),
         )
     return OutletError.of(errorClass, fields)
 }
@@ -253,8 +256,10 @@ internal fun encodeOutletErrorDescriptor(error: OutletError): JsonObject {
         if (fields.sourceChain.isNotEmpty()) {
             put("source_chain", JsonArray(fields.sourceChain.map(::encodeHop)))
         }
-        fields.padNonce?.let { put("pad_nonce", it) }
-        fields.registrationEventId?.let { put("registration_event_id", it) }
+        fields.envelope?.let {
+            put("pad_nonce", it.padNonce)
+            put("registration_event_id", it.registrationEventId)
+        }
     }
 }
 

@@ -19,20 +19,18 @@ struct FixtureFile {
     let supplementary: [JSONValue]
 }
 
-extension OutletErrorFixtureReading {
-    /// The repository root, five levels above this file
-    /// (`bindings/swift/Tests/SCPTests/…`).
-    static var repoRoot: URL {
-        URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent() // SCPTests
-            .deletingLastPathComponent() // Tests
-            .deletingLastPathComponent() // swift
-            .deletingLastPathComponent() // bindings
-            .deletingLastPathComponent() // repository root
-    }
+/// The repository root, five levels above this file
+/// (`bindings/swift/Tests/SCPTests/…`).
+private let outletFixtureRepoRoot = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent() // SCPTests
+    .deletingLastPathComponent() // Tests
+    .deletingLastPathComponent() // swift
+    .deletingLastPathComponent() // bindings
+    .deletingLastPathComponent() // repository root
 
+extension OutletErrorFixtureReading {
     func loadFixtures() throws -> FixtureFile {
-        let url = Self.repoRoot.appendingPathComponent("tests/conformance/vectors/outlet_error_fixtures.json")
+        let url = outletFixtureRepoRoot.appendingPathComponent("tests/conformance/vectors/outlet_error_fixtures.json")
         let root = try JSONDecoder().decode([String: JSONValue].self, from: Data(contentsOf: url))
         func array(_ key: String) throws -> [JSONValue] {
             guard case let .array(entries)? = root[key], !entries.isEmpty else {

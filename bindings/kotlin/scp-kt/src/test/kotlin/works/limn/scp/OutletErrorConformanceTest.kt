@@ -33,10 +33,9 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /** Gradle runs this module's tests in `bindings/kotlin/scp-kt`, three levels below the repository root. */
-private val errorFixturesFile: File =
-    File(System.getProperty("user.dir"))
-        .parentFile.parentFile.parentFile
-        .resolve("tests/conformance/vectors/outlet_error_fixtures.json")
+private val repositoryRoot = File(System.getProperty("user.dir")).parentFile.parentFile.parentFile
+
+private val errorFixturesFile: File = repositoryRoot.resolve("tests/conformance/vectors/outlet_error_fixtures.json")
 
 private val ERROR_FIXTURES: JsonObject =
     run {

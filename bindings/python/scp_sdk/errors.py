@@ -884,7 +884,10 @@ def _require_exact_keys(raw: Mapping[str, object], keys: frozenset[str], where: 
 def _delay_from_descriptor(value: object, where: str) -> RetryDelay:
     raw = _require_mapping(value, where)
     _require_exact_keys(raw, frozenset({"secs", "nanos"}), where)
-    return RetryDelay(secs=raw["secs"], nanos=raw["nanos"])  # type: ignore[arg-type]
+    return RetryDelay(
+        secs=_require_uint(raw["secs"], _U64_MAX, f"{where} secs"),
+        nanos=_require_uint(raw["nanos"], _NANOS_PER_SEC - 1, f"{where} nanos"),
+    )
 
 
 def _retry_from_descriptor(value: object) -> RetryPolicy:
@@ -943,22 +946,53 @@ def _detail_from_descriptor(value: object) -> OutletErrorDetail:
         )
     names = frozenset(field.name for field in dataclasses.fields(detail_type))
     _require_exact_keys(raw, names | {"shape"}, f"{shape} detail")
-    fields: dict[str, object] = {name: raw[name] for name in names}
-    if detail_type is OutletExecutionPanicDetail:
-        fields["panic_location_hash"] = _byte_list(
-            fields["panic_location_hash"], "execution-panic detail panic_location_hash"
+    where = f"{shape} detail"
+    if detail_type is OutletProtocolDetail:
+        return OutletProtocolDetail(rule=_require_str(raw["rule"], f"{where} rule"))
+    if detail_type is OutletAuthorizationDetail:
+        return OutletAuthorizationDetail(
+            capability=_require_str(raw["capability"], f"{where} capability")
         )
-    elif detail_type is OutletTransportRelayDetail:
-        kind = fields["relay_url_kind"]
+    if detail_type is OutletFieldViolationDetail:
+        return OutletFieldViolationDetail(
+            field_path=_require_str(raw["field_path"], f"{where} field_path"),
+            violation=_require_str(raw["violation"], f"{where} violation"),
+        )
+    if detail_type is OutletExecutionTimeoutDetail:
+        return OutletExecutionTimeoutDetail(
+            elapsed_ms=_require_uint(raw["elapsed_ms"], _U64_MAX, f"{where} elapsed_ms")
+        )
+    if detail_type is OutletExecutionPanicDetail:
+        return OutletExecutionPanicDetail(
+            panic_location_hash=_byte_list(
+                raw["panic_location_hash"], f"{where} panic_location_hash"
+            )
+        )
+    if detail_type is OutletEconomicInsufficientDetail:
+        return OutletEconomicInsufficientDetail(
+            needed=_require_uint(raw["needed"], _U64_MAX, f"{where} needed"),
+            currency=_require_str(raw["currency"], f"{where} currency"),
+        )
+    if detail_type is OutletEconomicAdapterDetail:
+        return OutletEconomicAdapterDetail(
+            adapter_id=_require_str(raw["adapter_id"], f"{where} adapter_id")
+        )
+    if detail_type is OutletTransportRateLimitDetail:
+        return OutletTransportRateLimitDetail(
+            retry_after_secs=_require_uint(
+                raw["retry_after_secs"], _U32_MAX, f"{where} retry_after_secs"
+            )
+        )
+    if detail_type is OutletTransportRelayDetail:
+        kind = raw["relay_url_kind"]
         try:
-            fields["relay_url_kind"] = RelayUrlKind(kind)
+            return OutletTransportRelayDetail(relay_url_kind=RelayUrlKind(kind))
         except ValueError:
             raise OutletDescriptorError(
-                f"transport-relay detail relay_url_kind {kind!r} is not wss, ws-loopback "
-                "or unknown",
+                f"{where} relay_url_kind {kind!r} is not wss, ws-loopback or unknown",
                 "SCP-VALID-7005",
             ) from None
-    return detail_type(**fields)  # type: ignore[arg-type]
+    return OutletGovernanceDetail(action=_require_str(raw["action"], f"{where} action"))
 
 
 def _detail_to_descriptor(detail: OutletErrorDetail) -> dict[str, object]:
@@ -1004,9 +1038,9 @@ def _hop_from_descriptor(value: object) -> ContextHop:
         raw, frozenset({"context_id", "hop_index", "wrapped_code"}), "source_chain entry"
     )
     return ContextHop(
-        context_id=raw["context_id"],  # type: ignore[arg-type]
-        hop_index=raw["hop_index"],  # type: ignore[arg-type]
-        wrapped_code=raw["wrapped_code"],  # type: ignore[arg-type]
+        context_id=_require_str(raw["context_id"], "source_chain entry context_id"),
+        hop_index=_require_uint(raw["hop_index"], _U16_MAX, "source_chain entry hop_index"),
+        wrapped_code=_require_str(raw["wrapped_code"], "source_chain entry wrapped_code"),
     )
 
 

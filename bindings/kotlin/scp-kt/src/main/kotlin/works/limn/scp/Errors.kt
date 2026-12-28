@@ -382,16 +382,14 @@ public data class OutletContextHop(
  * [unredactedMessage] is the developer-facing text as the producer wrote it,
  * kept so [OutletError.toDescriptor] writes back what [OutletError.fromDescriptor]
  * read; [OutletError.message] and every `toString()` print it through
- * [redactPii] instead. [retry], [padNonce] and [registrationEventId] are `null`
- * when the producer did not carry them: an error the bridge raised carries only
- * its code and the `[code] class: slug` text, and an error the SDK raised
- * carries no envelope nonce or registration id.
+ * [redactPii] instead. [retry] and [envelope] are `null` when the producer did
+ * not carry them: an error the bridge raised carries only its code and the
+ * `[code] class: slug` text, and an error the SDK raised carries no envelope
+ * nonce or registration id.
  *
- * @throws MalformedOutletErrorDescriptor when [code] is not `SCP-OUTLET-NNNN`,
- *   [slug] fails the §5.4.4 slug regex or byte cap, [padNonce] is not 32
- *   lowercase hex digits, or [registrationEventId] is not 64.
+ * @throws MalformedOutletErrorDescriptor when [code] is not `SCP-OUTLET-NNNN`
+ *   or [slug] fails the §5.4.4 slug regex or byte cap.
  */
-@Suppress("LongParameterList") // One field per §5.4.4 envelope field the SDK surfaces.
 public data class OutletErrorFields(
     public val code: String,
     public val slug: String,
@@ -399,18 +397,13 @@ public data class OutletErrorFields(
     public val detail: OutletErrorDetail?,
     public val sourceChain: List<OutletContextHop>,
     public val unredactedMessage: String,
-    public val padNonce: String?,
-    public val registrationEventId: String?,
+    public val envelope: OutletEnvelopeIds?,
 ) {
     init {
         val problem =
             when {
                 outletCodeNumber(code) == null -> "code" to "expected SCP-OUTLET- and four digits, got \"$code\""
                 !isCatalogKey(slug) -> "slug" to "\"$slug\" fails the §5.4.4 slug regex or the 256-byte cap"
-                padNonce != null && !PAD_NONCE_HEX.matches(padNonce) ->
-                    "pad_nonce" to "expected 32 lowercase hex digits"
-                registrationEventId != null && !REGISTRATION_EVENT_ID_HEX.matches(registrationEventId) ->
-                    "registration_event_id" to "expected 64 lowercase hex digits"
                 else -> null
             }
         problem?.let { (field, reason) -> rejectOutletErrorField(field, reason) }
@@ -419,7 +412,29 @@ public data class OutletErrorFields(
     /** Prints [unredactedMessage] through [redactPii]. */
     override fun toString(): String =
         "OutletErrorFields(code=$code, slug=$slug, retry=$retry, detail=$detail, sourceChain=$sourceChain, " +
-            "message=${redactPii(unredactedMessage)}, padNonce=$padNonce, registrationEventId=$registrationEventId)"
+            "message=${redactPii(unredactedMessage)}, envelope=$envelope)"
+}
+
+/**
+ * The two identifiers a §5.4.4 wire envelope carries: [padNonce] (tag 11, 32
+ * lowercase hex digits) and [registrationEventId] (the outlet registration's
+ * event id, 64 lowercase hex digits).
+ *
+ * @throws MalformedOutletErrorDescriptor when either is not lowercase hex of
+ *   its length.
+ */
+public data class OutletEnvelopeIds(
+    public val padNonce: String,
+    public val registrationEventId: String,
+) {
+    init {
+        if (!PAD_NONCE_HEX.matches(padNonce)) {
+            rejectOutletErrorField("pad_nonce", "expected 32 lowercase hex digits")
+        }
+        if (!REGISTRATION_EVENT_ID_HEX.matches(registrationEventId)) {
+            rejectOutletErrorField("registration_event_id", "expected 64 lowercase hex digits")
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -603,8 +618,7 @@ internal fun sdkOutletErrorFields(
         detail = detail,
         sourceChain = emptyList(),
         unredactedMessage = message,
-        padNonce = null,
-        registrationEventId = null,
+        envelope = null,
     )
 
 /**
@@ -706,8 +720,7 @@ internal fun outletErrorFromBridge(error: ScpException.Outlet): OutletError? {
             detail = null,
             sourceChain = emptyList(),
             unredactedMessage = error.msg,
-            padNonce = null,
-            registrationEventId = null,
+            envelope = null,
         )
     return OutletError.of(errorClass, fields).also { it.initCause(error) }
 }

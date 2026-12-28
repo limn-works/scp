@@ -336,6 +336,32 @@ class TestDescriptorRefusal:
         with pytest.raises(OutletDescriptorError):
             OutletError.from_descriptor(descriptor)
 
+    @pytest.mark.parametrize(
+        "corrupt",
+        [
+            lambda d: d.__setitem__(
+                "source_chain",
+                [{"context_id": "aa", "hop_index": "0", "wrapped_code": d["code"]}],
+            ),
+            lambda d: d.__setitem__(
+                "source_chain", [{"context_id": 1, "hop_index": 0, "wrapped_code": d["code"]}]
+            ),
+            lambda d: d.__setitem__(
+                "retry",
+                {"policy": "after", "delay": {"secs": "1", "nanos": 0}},
+            ),
+            lambda d: d.__setitem__("detail", {"shape": "governance", "action": 7}),
+        ],
+        ids=["hop-index-str", "context-id-int", "delay-secs-str", "detail-field-int"],
+    )
+    def test_wrong_typed_field_is_refused(self, corrupt: Any) -> None:
+        entry = next(e for e in _entries("fixtures") if e["class"] == "governance")
+        descriptor = _descriptor(entry)
+        corrupt(descriptor)
+        with pytest.raises(OutletDescriptorError) as refused:
+            OutletError.from_descriptor(descriptor)
+        assert refused.value.code == "SCP-VALID-7005"
+
     def test_reserved_tail_code_is_refused(self) -> None:
         descriptor = _descriptor(_entries("fixtures")[0])
         descriptor["code"] = "SCP-OUTLET-6180"
