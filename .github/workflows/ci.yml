@@ -396,20 +396,6 @@ jobs:
       # below lists.
       sqlite-exit: ${{ (steps.filter.outputs.sqlite-exit == 'true' || steps.filter.outputs.toolchain == 'true') && steps.untested.outputs.changes != '[]' }}
     steps:
-      # The checkout then fetches what changed since the copy, in about a third of the time.
-      # .github/workflows/docs-checks-setup.yml saves it on `main`, and the checkout fetches
-      # everything when there is none. For the jobs a docs-only change waits for.
-      - &job-start
-        name: Restore a recent copy of the repository
-        continue-on-error: true
-        timeout-minutes: 1
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            .git
-            ${{ runner.temp }}/docs-checks
-          key: job-start-${{ github.run_id }}
-          restore-keys: job-start-
       - &bounded-git
         name: Bound the checkout's git fetch
         shell: bash
@@ -953,7 +939,6 @@ jobs:
     # Both steps may fail without failing the job, because GitHub would then skip every job
     # that needs it, and those compile every crate when they are given no snapshot.
     steps:
-      - *job-start
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         continue-on-error: true
@@ -2445,7 +2430,19 @@ jobs:
       # `true` when the Rust tests that read prose passed here, so no job has to compile them.
       passed: ${{ steps.checks.outputs.passed }}
     steps:
-      - *job-start
+      # The checkout then fetches what changed since the copy, in about a third of the time.
+      # .github/workflows/docs-checks-setup.yml saves it on `main`, and the checkout fetches
+      # everything when there is none.
+      - name: Restore a recent copy of the repository
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            .git
+            ${{ runner.temp }}/docs-checks
+          key: job-start-${{ github.run_id }}
+          restore-keys: job-start-
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
