@@ -84,8 +84,8 @@ ed25519-dalek = { workspace = true }
 # every other TLS dependency here pins to ring was pulling aws-lc-rs and its `aws-lc-sys` C
 # build in through the ACME client. `ring` forwards to `rcgen/ring` and `hyper-rustls/ring`
 # the same way and enables `dep:rcgen`, so the resolved dependency set is the one below
-# minus aws-lc.
-instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls"] }
+# minus aws-lc. Optional behind the `acme` feature.
+instant-acme = { version = "0.8", optional = true, default-features = false, features = ["ring", "hyper-rustls"] }
 rcgen = "0.14"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 # default-features disabled to avoid quinn's `platform-verifier` feature, which
@@ -158,12 +158,19 @@ scp-transport = { path = "../scp-transport", features = ["testing"] }
 scp-runtime = { path = "../scp-runtime", features = ["testing"] }
 
 [features]
-# `default` holds only `node-bin`, so a shipped `scp-node` binary enables
+# `default` holds `node-bin` and `acme`, so a shipped `scp-node` binary enables
 # neither `allow_unencrypted_storage` nor `testing`, and
 # `scripts/check-shipped-feature-graph.sh` rejects a resolved set that names
 # either. A library consumer (the FFI bridges, `scp-testing`) sets
-# `default-features = false` and links none of the `node-bin` dependencies.
-default = ["node-bin"]
+# `default-features = false` and links none of the `node-bin` dependencies; the
+# bridges take `acme` back through `scp-ffi-common/server`.
+default = ["node-bin", "acme"]
+# The ACME client (`instant-acme`) behind `TlsMode::Acme` on a `Reach::Domain`
+# (the no-nullifiers plan, Track A, slice A3). A build without it refuses
+# `TlsMode::Acme` at start with `NodeError::InvalidConfig` naming this feature,
+# and never serves a self-signed, plaintext or other listener in its place
+# (spec 17 §17.17.1, SCP-CAPSEL-8001).
+acme = ["dep:instant-acme"]
 # What only the `scp-node` binary needs: the Prometheus recorder and exporter,
 # the shared startup utilities (environment parsing, tracing, backend
 # selection), and the redb blob backend an operator can select with

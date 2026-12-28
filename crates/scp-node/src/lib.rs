@@ -1081,12 +1081,8 @@ impl<S: Storage> ApplicationNode<S> {
             );
 
             let result = if let Some(tls) = website_tls {
-                tls::serve_website_tls(listener, tls, merged, shutdown_token.clone())
-                    .await
-                    .map_err(|e| match e {
-                        NodeError::Serve(msg) => std::io::Error::other(msg),
-                        other => std::io::Error::other(other.to_string()),
-                    })
+                tls::serve_website_tls(listener, tls, merged, shutdown_token.clone()).await;
+                Ok(())
             } else {
                 axum::serve(
                     listener.tap_io(http::disable_nagle),
@@ -2251,7 +2247,7 @@ impl NatStrategy for DefaultNatStrategy {
 /// Strategy for TLS certificate provisioning (spec section 18.6.3).
 ///
 /// Abstracted as a trait to enable mock implementations in tests.
-/// Production code uses [`AcmeProvider`](tls::AcmeProvider); tests can inject
+/// Production code uses `tls::AcmeProvider` (the `acme` feature); tests can inject
 /// providers that succeed or fail deterministically.
 pub trait TlsProvider: Send + Sync {
     /// Attempt to provision or load a TLS certificate for the domain.
@@ -2296,7 +2292,8 @@ pub trait TlsProvider: Send + Sync {
     }
 }
 
-/// Blanket [`TlsProvider`] for [`AcmeProvider`](tls::AcmeProvider).
+/// Blanket [`TlsProvider`] for `tls::AcmeProvider`.
+#[cfg(feature = "acme")]
 impl<S: Storage + 'static> TlsProvider for tls::AcmeProvider<S> {
     fn provision(
         &self,
@@ -3243,20 +3240,63 @@ pub(crate) fn generate_dev_token(addr: SocketAddr) -> String {
 // ---------------------------------------------------------------------------
 
 /// Resolves the TLS provider: uses the explicitly provided one, or constructs
-/// a default [`AcmeProvider`](tls::AcmeProvider) for the given domain.
+/// a default `tls::AcmeProvider` for the given domain.
+///
+/// `None` means `TlsMode::Acme`. A build without the `acme` feature refuses
+/// it here too, behind `validate_reach_and_tls`, with the error
+/// [`acme_not_compiled`] returns; this build has the ACME client, so it
+/// never refuses, and the result's `Err` arm exists for the build without.
+///
+/// # Errors
+///
+/// None in this build.
+#[cfg(feature = "acme")]
 pub(crate) fn resolve_tls<S: Storage + 'static>(
     provider: Option<Arc<dyn TlsProvider>>,
     domain: &str,
     storage: &Arc<ProtocolRepository<S>>,
     acme_email: Option<&String>,
-) -> Arc<dyn TlsProvider> {
-    provider.unwrap_or_else(|| {
-        let mut acme = tls::AcmeProvider::new(domain, Arc::clone(storage));
-        if let Some(email) = acme_email {
-            acme = acme.with_email(email);
-        }
-        Arc::new(acme)
-    })
+) -> Result<Arc<dyn TlsProvider>, NodeError> {
+    provider.map_or_else(
+        || {
+            let mut acme = tls::AcmeProvider::new(domain, Arc::clone(storage));
+            if let Some(email) = acme_email {
+                acme = acme.with_email(email);
+            }
+            Ok(Arc::new(acme) as Arc<dyn TlsProvider>)
+        },
+        Ok,
+    )
+}
+
+/// Resolves the TLS provider: uses the explicitly provided one. With no
+/// provider, the domain asked for `TlsMode::Acme`, and this build did not
+/// compile the ACME client, so it refuses (SCP-CAPSEL-8001): no
+/// self-signed, plaintext or other listener stands in for the CA
+/// certificate.
+///
+/// # Errors
+///
+/// [`NodeError::InvalidConfig`] from [`acme_not_compiled`] when `provider`
+/// is `None`.
+#[cfg(not(feature = "acme"))]
+pub(crate) fn resolve_tls<S: Storage + 'static>(
+    provider: Option<Arc<dyn TlsProvider>>,
+    domain: &str,
+    _storage: &Arc<ProtocolRepository<S>>,
+    _acme_email: Option<&String>,
+) -> Result<Arc<dyn TlsProvider>, NodeError> {
+    provider.ok_or_else(|| acme_not_compiled(&format!("TlsMode::Acme for the domain {domain}")))
+}
+
+/// The refusal of `TlsMode::Acme` by a build without the `acme` feature:
+/// [`NodeError::InvalidConfig`] naming `what`, the feature and the rebuild.
+#[must_use]
+pub(crate) fn acme_not_compiled(what: &str) -> NodeError {
+    NodeError::InvalidConfig(format!(
+        "{what} needs the scp-node `acme` feature, which this build did not compile; \
+         rebuild with `cargo build --features acme` (scp-node enables it by default)"
+    ))
 }
 
 // ---------------------------------------------------------------------------

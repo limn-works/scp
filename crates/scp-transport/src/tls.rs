@@ -22,10 +22,13 @@
 //!   (`10-infrastructure-and-self-hosting.md` §10.12.11): TLS 1.3 only,
 //!   X25519MLKEM768 first, then X25519, secp256r1 and secp384r1. That
 //!   surface is the one listener outside §9.13's listener half. Each type
-//!   holds its rustls config privately and serves through
-//!   [`NodeTls::accept`] or [`WebsiteTls::accept`], so no code outside this
-//!   module can take the config out of one, and the website builder is
-//!   private to this module.
+//!   holds its rustls config privately, so no code outside this module can
+//!   take the config out of one, and the website builder is private to this
+//!   module. A node listener handshakes through [`NodeTls::accept`]. A
+//!   [`WebsiteTls`] has no public handshake: it serves only through
+//!   [`WebsiteTls::serve`], which speaks HTTP/1.1 and upgrades no
+//!   connection, so the node protocol (`/scp/v1`, a WebSocket upgrade) cannot
+//!   run over the website surface's classical groups.
 //! - The quinn server and client configs of every node QUIC and HTTP/3
 //!   endpoint are built here too, from a rustls config the caller built on a
 //!   node builder.
@@ -51,10 +54,17 @@
 //! - The group is usable only in TLS 1.3, and it offers no separate classical
 //!   share, so a client sends one key share.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
+use hyper::body::{Body, Incoming};
+use hyper::{Request, Response};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use scp_crypto::mlkem768::{self, MlKemError};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpListener;
 use tokio_rustls::rustls;
 use tokio_rustls::rustls::crypto::ring::kx_group;
 use tokio_rustls::rustls::crypto::{
@@ -67,6 +77,7 @@ use tokio_rustls::rustls::{
     ClientConfig, ConfigBuilder, NamedGroup, PeerMisbehaved, ProtocolVersion, ServerConfig,
     SupportedProtocolVersion, WantsVerifier,
 };
+use tokio_util::sync::CancellationToken;
 
 /// Length of an X25519 public key.
 const X25519_LEN: usize = 32;
@@ -379,6 +390,39 @@ impl NodeTls {
 ///     tokio_rustls::TlsAcceptor::from(std::sync::Arc::clone(&website.config))
 /// }
 /// ```
+///
+/// Nor does it run a handshake for a caller, so no caller can put another
+/// protocol over the stream it would yield:
+///
+/// ```compile_fail,E0624
+/// fn handshake(
+///     website: &scp_transport::tls::WebsiteTls,
+///     io: tokio::net::TcpStream,
+/// ) -> tokio_rustls::Accept<tokio::net::TcpStream> {
+///     website.accept(io)
+/// }
+/// ```
+///
+/// Its one consumer is [`WebsiteTls::serve`], which serves HTTP/1.1 and
+/// upgrades no connection:
+///
+/// ```no_run
+/// async fn serve(website: scp_transport::tls::WebsiteTls, listener: tokio::net::TcpListener) {
+///     website
+///         .serve(
+///             listener,
+///             |_peer| {
+///                 hyper::service::service_fn(|_request| async {
+///                     Ok::<_, std::convert::Infallible>(hyper::Response::new(
+///                         http_body_util::Empty::<bytes::Bytes>::new(),
+///                     ))
+///                 })
+///             },
+///             tokio_util::sync::CancellationToken::new(),
+///         )
+///         .await;
+/// }
+/// ```
 #[derive(Clone)]
 pub struct WebsiteTls {
     config: Arc<ServerConfig>,
@@ -412,9 +456,103 @@ impl WebsiteTls {
         })
     }
 
-    /// Runs the server side of a handshake over `io`.
-    pub fn accept<IO: AsyncRead + AsyncWrite + Unpin>(&self, io: IO) -> tokio_rustls::Accept<IO> {
+    /// Runs the server side of a handshake over `io`. Private: only
+    /// [`Self::serve`] calls it.
+    fn accept<IO: AsyncRead + AsyncWrite + Unpin>(&self, io: IO) -> tokio_rustls::Accept<IO> {
         tokio_rustls::TlsAcceptor::from(Arc::clone(&self.config)).accept(io)
+    }
+
+    /// Serves the website surface on every connection `listener` accepts,
+    /// until `shutdown` is cancelled (§10.12.11).
+    ///
+    /// Each connection runs this config's handshake within
+    /// [`WEBSITE_HANDSHAKE_TIMEOUT`], then HTTP/1.1 to the service
+    /// `service(peer)` returns for its peer address, with hyper's header
+    /// read timeout. The connection upgrades to no other protocol: a
+    /// response `101 Switching Protocols` ends it, and the request's
+    /// `hyper::upgrade::on` future fails. So no WebSocket, and so no
+    /// `/scp/v1`, runs over the surface's classical groups, whatever
+    /// service a caller passes.
+    ///
+    /// On `shutdown` the loop accepts no more connections and waits up to
+    /// [`WEBSITE_DRAIN_TIMEOUT`] for the open ones to close. An accept error
+    /// is logged and the loop goes on.
+    pub async fn serve<M, S, B>(
+        self,
+        listener: TcpListener,
+        service: M,
+        shutdown: CancellationToken,
+    ) where
+        M: Fn(SocketAddr) -> S + Send,
+        S: hyper::service::Service<Request<Incoming>, Response = Response<B>> + Send + 'static,
+        S::Future: Send + 'static,
+        S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+        B: Body + Send + 'static,
+        B::Data: Send,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let active = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(tokio::sync::Notify::new());
+        loop {
+            let (tcp, peer) = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                accepted = listener.accept() => match accepted {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        tracing::warn!(%error, "website TCP accept error");
+                        continue;
+                    }
+                },
+            };
+            if let Err(error) = tcp.set_nodelay(true) {
+                tracing::debug!(%peer, %error, "could not disable Nagle on a website connection");
+            }
+            let handshake = self.accept(tcp);
+            let service = service(peer);
+            let open = Arc::clone(&active);
+            let notify = Arc::clone(&closed);
+            open.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                match tokio::time::timeout(WEBSITE_HANDSHAKE_TIMEOUT, handshake).await {
+                    Ok(Ok(stream)) => {
+                        let served = hyper::server::conn::http1::Builder::new()
+                            .timer(TokioTimer::new())
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
+                        if let Err(error) = served {
+                            tracing::debug!(%peer, %error, "website connection error");
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        tracing::debug!(%peer, %error, "website TLS handshake failed");
+                    }
+                    Err(_elapsed) => {
+                        tracing::debug!(%peer, "website TLS handshake timed out");
+                    }
+                }
+                open.fetch_sub(1, Ordering::Relaxed);
+                notify.notify_waiters();
+            });
+        }
+        let deadline = tokio::time::Instant::now() + WEBSITE_DRAIN_TIMEOUT;
+        loop {
+            // Registered before the count is read, so a close between the
+            // read and the wait still wakes it.
+            let notified = closed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if active.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                tracing::warn!(
+                    open = active.load(Ordering::Relaxed),
+                    "website drain timed out with connections open"
+                );
+                break;
+            }
+        }
     }
 
     /// The key-exchange groups the surface accepts, in its order.
@@ -429,6 +567,13 @@ impl WebsiteTls {
         &self.config.alpn_protocols
     }
 }
+
+/// How long [`WebsiteTls::serve`] waits for a connection's TLS handshake.
+pub const WEBSITE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long [`WebsiteTls::serve`] waits, after shutdown, for open
+/// connections to close.
+pub const WEBSITE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The quinn server config of a node QUIC or HTTP/3 listener, from `tls`,
 /// which the caller built on [`node_server_builder`].
@@ -1013,6 +1158,150 @@ mod tests {
                 AlertDescription::IllegalParameter
             ))
         );
+        Ok(())
+    }
+
+    /// Serves a [`WebsiteTls`] for a fresh self-signed certificate of
+    /// [`NAME`] on a loopback listener, with a service that answers an
+    /// upgrade request `101 Switching Protocols` and reports on the returned
+    /// channel whether the upgrade then completed, and answers any other
+    /// request `200`. Returns the address, the roots that trust the
+    /// certificate, the shutdown token and the channel.
+    async fn serve_website() -> Result<
+        (
+            SocketAddr,
+            rustls::RootCertStore,
+            CancellationToken,
+            tokio::sync::mpsc::UnboundedReceiver<bool>,
+        ),
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        let (certs, key) = chain_and_key(NAME)?;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certs[0].clone())?;
+        let website = WebsiteTls::new(certs, key)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let shutdown = CancellationToken::new();
+        let (reports, upgrades) = tokio::sync::mpsc::unbounded_channel();
+        let service = move |_peer: SocketAddr| {
+            let reports = reports.clone();
+            hyper::service::service_fn(move |mut request: Request<Incoming>| {
+                let reports = reports.clone();
+                async move {
+                    let empty = http_body_util::Empty::<bytes::Bytes>::new();
+                    if !request.headers().contains_key(hyper::header::UPGRADE) {
+                        return Response::builder().status(200).body(empty);
+                    }
+                    let upgrade = hyper::upgrade::on(&mut request);
+                    tokio::spawn(async move {
+                        let _ = reports.send(upgrade.await.is_ok());
+                    });
+                    Response::builder()
+                        .status(hyper::StatusCode::SWITCHING_PROTOCOLS)
+                        .header(hyper::header::CONNECTION, "upgrade")
+                        .header(hyper::header::UPGRADE, "websocket")
+                        .body(empty)
+                }
+            })
+        };
+        tokio::spawn(website.serve(listener, service, shutdown.clone()));
+        Ok((addr, roots, shutdown, upgrades))
+    }
+
+    /// A TLS connection from `client` to `addr`, for [`NAME`].
+    async fn connect(
+        addr: SocketAddr,
+        client: ClientConfig,
+    ) -> Result<
+        tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        let tcp = tokio::net::TcpStream::connect(addr).await?;
+        let name = rustls::pki_types::ServerName::try_from(NAME)?;
+        Ok(tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(name, tcp)
+            .await?)
+    }
+
+    /// §10.12.11 through the surface's one consumer, `WebsiteTls::serve`: a
+    /// node client negotiates X25519MLKEM768, a classical client X25519, both
+    /// in TLS 1.3, and a TLS 1.2 client is refused.
+    #[tokio::test]
+    async fn website_serve_negotiates_x25519mlkem768_or_a_classical_group_in_tls13_only()
+    -> TestResult {
+        let (addr, roots, shutdown, _upgraded) = serve_website().await?;
+        let hybrid = connect(addr, client_trusting(node_client_builder()?, roots.clone())).await?;
+        assert_eq!(
+            negotiated(hybrid.get_ref().1)?,
+            (NamedGroup::X25519MLKEM768, ProtocolVersion::TLSv1_3)
+        );
+        let classical = connect(
+            addr,
+            client_trusting(
+                testing::client_builder(testing::classical_groups(), TLS13_ONLY)?,
+                roots.clone(),
+            ),
+        )
+        .await?;
+        assert_eq!(
+            negotiated(classical.get_ref().1)?,
+            (NamedGroup::X25519, ProtocolVersion::TLSv1_3)
+        );
+        let tls12 = connect(
+            addr,
+            client_trusting(
+                testing::client_builder(testing::classical_groups(), &[&rustls::version::TLS12])?,
+                roots,
+            ),
+        )
+        .await;
+        assert!(tls12.is_err(), "the website surface accepted TLS 1.2");
+        shutdown.cancel();
+        Ok(())
+    }
+
+    /// `WebsiteTls::serve` upgrades no connection: a WebSocket upgrade that
+    /// the service answers `101` never completes, so no `/scp/v1` runs over
+    /// the website surface, while a plain request on it is served.
+    #[tokio::test]
+    async fn website_serve_completes_no_upgrade() -> TestResult {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (addr, roots, shutdown, mut upgraded) = serve_website().await?;
+
+        let mut plain =
+            connect(addr, client_trusting(node_client_builder()?, roots.clone())).await?;
+        plain
+            .write_all(b"GET / HTTP/1.1\r\nHost: node.example\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut response = Vec::new();
+        let mut chunk = [0u8; 512];
+        while !response.windows(4).any(|w| w == b"\r\n\r\n") {
+            let read = plain.read(&mut chunk).await?;
+            if read == 0 {
+                break;
+            }
+            response.extend_from_slice(&chunk[..read]);
+        }
+        assert!(
+            response.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+
+        let mut socket = connect(addr, client_trusting(node_client_builder()?, roots)).await?;
+        socket
+            .write_all(
+                b"GET /scp/v1 HTTP/1.1\r\nHost: node.example\r\nConnection: upgrade\r\n\
+                  Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            )
+            .await?;
+        let completed = tokio::time::timeout(Duration::from_secs(10), upgraded.recv())
+            .await?
+            .ok_or("the service saw no upgrade request")?;
+        assert!(!completed, "the website surface completed an upgrade");
+        shutdown.cancel();
         Ok(())
     }
 
