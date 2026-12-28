@@ -1158,7 +1158,10 @@ fn route(shared: &Shared, msg: RelayMessage) {
             }
         }
         // The bridge frames belong to another client.
-        RelayMessage::BridgeData { .. } => {}
+        RelayMessage::BridgeSessionOpen { .. }
+        | RelayMessage::BridgeData { .. }
+        | RelayMessage::BridgeSessionCredit { .. }
+        | RelayMessage::BridgeSessionClose { .. } => {}
     }
 }
 

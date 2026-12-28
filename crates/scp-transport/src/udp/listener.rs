@@ -938,7 +938,11 @@ async fn dispatch_client_message<S: BlobStorage + 'static>(
             send_dtls_response(sessions, &remote_addr, &RelayMessage::Pong { ts }).await;
         }
         ClientMessage::Ack { .. } => { /* fire-and-forget */ }
-        ClientMessage::BridgeRegister { ref_id, .. } | ClientMessage::BridgeData { ref_id, .. } => {
+        ClientMessage::BridgeRegister { ref_id, .. }
+        | ClientMessage::BridgeSessionOpen { ref_id, .. }
+        | ClientMessage::BridgeData { ref_id, .. }
+        | ClientMessage::BridgeSessionCredit { ref_id, .. }
+        | ClientMessage::BridgeSessionClose { ref_id, .. } => {
             let err = RelayMessage::Err {
                 ref_id,
                 code: 405,
@@ -1180,7 +1184,10 @@ fn extract_ref_id(msg: &ClientMessage) -> Option<String> {
         | ClientMessage::Query { ref_id, .. }
         | ClientMessage::Delete { ref_id, .. }
         | ClientMessage::BridgeRegister { ref_id, .. }
-        | ClientMessage::BridgeData { ref_id, .. } => ref_id.clone(),
+        | ClientMessage::BridgeSessionOpen { ref_id, .. }
+        | ClientMessage::BridgeData { ref_id, .. }
+        | ClientMessage::BridgeSessionCredit { ref_id, .. }
+        | ClientMessage::BridgeSessionClose { ref_id, .. } => ref_id.clone(),
         ClientMessage::Ping { .. } | ClientMessage::Ack { .. } => None,
     }
 }
@@ -1860,7 +1867,7 @@ mod tests {
             public_key: [0x44; 32],
             signature: [0x55; 64],
             timestamp: 0,
-            target_relay_hint: None,
+            target_node_hint: None,
         };
 
         let response = send_and_recv(&client, &bridge_msg).await;

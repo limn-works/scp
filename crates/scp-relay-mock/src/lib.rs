@@ -445,7 +445,10 @@ impl RelayState {
             | ClientMessage::Ack { .. }
             | ClientMessage::Ping { .. }
             | ClientMessage::BridgeRegister { .. }
-            | ClientMessage::BridgeData { .. } => {}
+            | ClientMessage::BridgeSessionOpen { .. }
+            | ClientMessage::BridgeData { .. }
+            | ClientMessage::BridgeSessionCredit { .. }
+            | ClientMessage::BridgeSessionClose { .. } => {}
         }
     }
 

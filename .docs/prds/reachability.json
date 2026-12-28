@@ -855,7 +855,7 @@
       "gate": "gate-reachability-4",
       "priority": "P1",
       "severity": "major",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-relay-client/src/protocol.rs",
         "crates/scp-relay-client/src/error.rs",

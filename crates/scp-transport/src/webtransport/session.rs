@@ -380,9 +380,14 @@ impl<S: BlobStorage + 'static> WebTransportSessionHandler<S> {
             }
             ClientMessage::Ack { .. }
             | ClientMessage::BridgeRegister { .. }
-            | ClientMessage::BridgeData { .. } => Err(WebTransportSessionError::ProtocolError(
-                "ACK, BRIDGE_REGISTER, and BRIDGE_DATA not supported over WebTransport".to_owned(),
-            )),
+            | ClientMessage::BridgeSessionOpen { .. }
+            | ClientMessage::BridgeData { .. }
+            | ClientMessage::BridgeSessionCredit { .. }
+            | ClientMessage::BridgeSessionClose { .. } => {
+                Err(WebTransportSessionError::ProtocolError(
+                    "ACK and the bridge frames are not supported over WebTransport".to_owned(),
+                ))
+            }
         }
     }
 

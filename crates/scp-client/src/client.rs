@@ -1511,12 +1511,15 @@ impl ScpClient {
                     None => Err(ClientError::Transport(reason)),
                 }
             }
-            // OK / EVENT / PONG / BridgeData: control acknowledgements with no
-            // driver state to advance in the participant message path.
+            // OK / EVENT / PONG and the bridge session frames: no driver
+            // state to advance in the participant message path.
             RelayMessage::Ok { .. }
             | RelayMessage::Event { .. }
             | RelayMessage::Pong { .. }
-            | RelayMessage::BridgeData { .. } => Ok(()),
+            | RelayMessage::BridgeSessionOpen { .. }
+            | RelayMessage::BridgeData { .. }
+            | RelayMessage::BridgeSessionCredit { .. }
+            | RelayMessage::BridgeSessionClose { .. } => Ok(()),
         }
     }
 

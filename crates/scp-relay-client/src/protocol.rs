@@ -434,16 +434,15 @@ impl fmt::Debug for ClientMessage {
                 delete_token_hash,
                 write_key,
                 blob,
-            } => f
-                .debug_struct("Publish")
-                .field("ref_id", ref_id)
-                .field("routing_id", routing_id)
-                .field("recipient_hint", recipient_hint)
-                .field("lifetime", lifetime)
-                .field("delete_token_hash", delete_token_hash)
-                .field("write_key", &write_key.as_ref().map(|_| Redacted))
-                .field("blob", blob)
-                .finish(),
+            } => {
+                let mut s = f.debug_struct("Publish");
+                s.field("ref_id", ref_id).field("routing_id", routing_id);
+                s.field("recipient_hint", recipient_hint)
+                    .field("lifetime", lifetime);
+                s.field("delete_token_hash", delete_token_hash);
+                s.field("write_key", &write_key.as_ref().map(|_| Redacted));
+                s.field("blob", blob).finish()
+            }
             Self::Subscribe {
                 ref_id,
                 routing_id,
@@ -486,7 +485,7 @@ impl fmt::Debug for ClientMessage {
                 public_key,
                 signature,
                 timestamp,
-                target_relay_hint,
+                target_node_hint,
             } => f
                 .debug_struct("BridgeRegister")
                 .field("ref_id", ref_id)
@@ -494,20 +493,51 @@ impl fmt::Debug for ClientMessage {
                 .field("public_key", public_key)
                 .field("signature", signature)
                 .field("timestamp", timestamp)
-                .field("target_relay_hint", target_relay_hint)
+                .field("target_node_hint", target_node_hint)
                 .finish(),
+            Self::BridgeSessionOpen {
+                ref_id,
+                session_id,
+                target_routing_id,
+            } => session_frame(f, "BridgeSessionOpen", ref_id.as_ref(), *session_id)
+                .field("target_routing_id", target_routing_id)
+                .finish(),
+            // The payload is the peer's; only its length is printed.
             Self::BridgeData {
                 ref_id,
-                target_routing_id,
+                session_id,
                 payload,
-            } => f
-                .debug_struct("BridgeData")
-                .field("ref_id", ref_id)
-                .field("target_routing_id", target_routing_id)
-                .field("payload", payload)
+            } => session_frame(f, "BridgeData", ref_id.as_ref(), *session_id)
+                .field("payload_len", &payload.len())
+                .finish(),
+            Self::BridgeSessionCredit {
+                ref_id,
+                session_id,
+                bytes,
+            } => session_frame(f, "BridgeSessionCredit", ref_id.as_ref(), *session_id)
+                .field("bytes", bytes)
+                .finish(),
+            Self::BridgeSessionClose {
+                ref_id,
+                session_id,
+                code,
+            } => session_frame(f, "BridgeSessionClose", ref_id.as_ref(), *session_id)
+                .field("code", code)
                 .finish(),
         }
     }
+}
+
+/// A session frame's `Debug` struct, with its `ref` and session ID set.
+fn session_frame<'a, 'b>(
+    f: &'a mut fmt::Formatter<'b>,
+    name: &str,
+    ref_id: Option<&String>,
+    session_id: u64,
+) -> fmt::DebugStruct<'a, 'b> {
+    let mut s = f.debug_struct(name);
+    s.field("ref_id", &ref_id).field("session_id", &session_id);
+    s
 }
 
 /// Why a `DELETE`'s four fields name no [`DeleteProof`] (ADR-004 operation
@@ -772,8 +802,11 @@ impl From<NodeEvent> for EventFields {
 /// | [`Delete`](ClientMessage::Delete) | `DELETE` | Request blob deletion |
 /// | [`Ack`](ClientMessage::Ack) | `ACK` | Delivery receipt |
 /// | [`Ping`](ClientMessage::Ping) | `PING` | Keepalive |
-/// | [`BridgeRegister`](ClientMessage::BridgeRegister) | `BRIDGE_REGISTER` | Register a routing ID for bridge proxying (section 10.12.4) |
-/// | [`BridgeData`](ClientMessage::BridgeData) | `BRIDGE_DATA` | Send proxied data through a bridge (section 10.12.4) |
+/// | [`BridgeRegister`](ClientMessage::BridgeRegister) | `BRIDGE_REGISTER` | Register a routing ID with a bridge node (section 10.12.4) |
+/// | [`BridgeSessionOpen`](ClientMessage::BridgeSessionOpen) | `BRIDGE_SESSION_OPEN` | Open a session to a registered node (section 10.12.4) |
+/// | [`BridgeData`](ClientMessage::BridgeData) | `BRIDGE_DATA` | One frame on a session (section 10.12.4) |
+/// | [`BridgeSessionCredit`](ClientMessage::BridgeSessionCredit) | `BRIDGE_SESSION_CREDIT` | Grant the bridge payload bytes on a session (section 10.12.4) |
+/// | [`BridgeSessionClose`](ClientMessage::BridgeSessionClose) | `BRIDGE_SESSION_CLOSE` | Close a session (section 10.12.4) |
 ///
 /// See ADR-004 in `.docs/adrs/phase-1.md` for the full specification.
 ///
@@ -981,32 +1014,80 @@ pub enum ClientMessage {
         /// Must be within 60 seconds of the server's current time (SCP-247).
         timestamp: u64,
 
-        /// URL hint for reaching this self-hosted relay directly (used for
-        /// informational purposes and potential future direct connection).
+        /// URL hint for reaching this self-hosted node directly
+        /// (`10-infrastructure-and-self-hosting.md` §10.12.4).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        target_relay_hint: Option<String>,
+        target_node_hint: Option<String>,
     },
 
-    /// Send proxied data through a bridge to a registered self-hosted relay
-    /// (spec section 10.12.4).
+    /// A peer opens a session to the self-hosted node registered for
+    /// `target_routing_id` (`10-infrastructure-and-self-hosting.md`
+    /// §10.12.4 **Opening**).
     ///
-    /// Sent by peers to a bridge relay. The bridge forwards the payload
-    /// to the registered self-hosted relay without inspection, modification,
-    /// or caching — a transparent pipe.
+    /// The bridge answers `OK` echoing `ref`, or `ERR` `4030`, `4031`,
+    /// `4032` or `4003`; it answers `4000` when a registered connection sends
+    /// it.
+    #[serde(rename = "BRIDGE_SESSION_OPEN")]
+    BridgeSessionOpen {
+        /// Client-assigned request ID.
+        #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+        ref_id: Option<String>,
+
+        /// The peer's ID for the session, greater than every session ID it
+        /// used on this connection.
+        session_id: u64,
+
+        /// The registered routing ID of the self-hosted node.
+        #[serde(with = "serde_bytes")]
+        target_routing_id: [u8; 32],
+    },
+
+    /// One ADR-004 frame on a session, from a peer or from a registered
+    /// self-hosted node (§10.12.4 **Data**). The bridge copies `payload`
+    /// unchanged to the session's other leg and parses none of it.
     #[serde(rename = "BRIDGE_DATA")]
     BridgeData {
         /// Client-assigned request ID.
         #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
         ref_id: Option<String>,
 
-        /// The routing ID of the target self-hosted relay (32 bytes).
-        #[serde(with = "serde_bytes")]
-        target_routing_id: [u8; 32],
+        /// The session on this connection.
+        session_id: u64,
 
-        /// Opaque payload to forward. The bridge does NOT inspect this.
-        /// Bounded to 512 KiB on deserialization to prevent OOM (#347).
+        /// One ADR-004 frame as one WebSocket message carries it. Bounded to
+        /// 512 KiB on deserialization.
         #[serde(with = "scp_protocol::serde_util::serde_bounded_bytes")]
         payload: Vec<u8>,
+    },
+
+    /// Grants the bridge `bytes` more payload bytes on a session
+    /// (§10.12.4 **Backpressure**).
+    #[serde(rename = "BRIDGE_SESSION_CREDIT")]
+    BridgeSessionCredit {
+        /// Client-assigned request ID.
+        #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+        ref_id: Option<String>,
+
+        /// The session on this connection.
+        session_id: u64,
+
+        /// Further payload bytes the bridge may send on the session.
+        bytes: u32,
+    },
+
+    /// Closes a session with `0` or an ADR-004 error code (§10.12.4
+    /// **Closing**).
+    #[serde(rename = "BRIDGE_SESSION_CLOSE")]
+    BridgeSessionClose {
+        /// Client-assigned request ID.
+        #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+        ref_id: Option<String>,
+
+        /// The session on this connection.
+        session_id: u64,
+
+        /// `0` for an ordinary close, otherwise an ADR-004 error code.
+        code: u16,
     },
 }
 
@@ -1072,7 +1153,11 @@ impl ClientMessage {
             Self::Subscribe { ref_id, .. }
             | Self::Unsubscribe { ref_id, .. }
             | Self::Delete { ref_id, .. }
-            | Self::BridgeRegister { ref_id, .. } => {
+            | Self::BridgeRegister { ref_id, .. }
+            | Self::BridgeSessionOpen { ref_id, .. }
+            | Self::BridgeSessionCredit { ref_id, .. }
+            | Self::BridgeSessionClose { ref_id, .. }
+            | Self::BridgeData { ref_id, .. } => {
                 validate_ref_id(ref_id)?;
             }
             Self::Query {
@@ -1097,18 +1182,6 @@ impl ClientMessage {
                 }
             }
             Self::Ack { .. } | Self::Ping { .. } => {}
-            Self::BridgeData {
-                ref_id, payload, ..
-            } => {
-                validate_ref_id(ref_id)?;
-                // Bridge payload has the same max size as a blob.
-                if payload.is_empty() || payload.len() > MAX_BLOB_SIZE {
-                    return Err(RelayProtocolError::ValidationFailed(format!(
-                        "bridge payload must be 1-{MAX_BLOB_SIZE} bytes, got {}",
-                        payload.len()
-                    )));
-                }
-            }
         }
 
         Ok(())
@@ -1134,7 +1207,10 @@ impl ClientMessage {
 /// | [`Blob`](RelayMessage::Blob) | `BLOB` | Blob delivery |
 /// | [`Event`](RelayMessage::Event) | `EVENT` | Protocol event |
 /// | [`Pong`](RelayMessage::Pong) | `PONG` | Keepalive response |
-/// | [`BridgeData`](RelayMessage::BridgeData) | `BRIDGE_DATA` | Proxied data from bridge (section 10.12.4) |
+/// | [`BridgeSessionOpen`](RelayMessage::BridgeSessionOpen) | `BRIDGE_SESSION_OPEN` | A peer opened a session to a registered node (section 10.12.4) |
+/// | [`BridgeData`](RelayMessage::BridgeData) | `BRIDGE_DATA` | One frame on a session (section 10.12.4) |
+/// | [`BridgeSessionCredit`](RelayMessage::BridgeSessionCredit) | `BRIDGE_SESSION_CREDIT` | The bridge grants payload bytes on a session (section 10.12.4) |
+/// | [`BridgeSessionClose`](RelayMessage::BridgeSessionClose) | `BRIDGE_SESSION_CLOSE` | A session closed (section 10.12.4) |
 ///
 /// See ADR-004 in `.docs/adrs/phase-1.md` for the full specification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1234,20 +1310,75 @@ pub enum RelayMessage {
         ts: u64,
     },
 
-    /// Proxied data delivered through a bridge relay (spec section 10.12.4).
-    ///
-    /// The bridge relay forwards this opaque payload from a peer or
-    /// self-hosted relay. The bridge does NOT inspect, modify, or cache
-    /// the payload.
+    /// To a registered self-hosted node: a peer opened a session to
+    /// `target_routing_id` (`10-infrastructure-and-self-hosting.md`
+    /// §10.12.4 **Opening**, **Caps**).
+    #[serde(rename = "BRIDGE_SESSION_OPEN")]
+    BridgeSessionOpen {
+        /// Request ID; the bridge sets none.
+        #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+        ref_id: Option<String>,
+
+        /// The bridge's ID for the session on this connection, greater than
+        /// every session ID it used on this connection.
+        session_id: u64,
+
+        /// The registered routing ID the peer named.
+        #[serde(with = "serde_bytes")]
+        target_routing_id: [u8; 32],
+
+        /// Equal for the sessions of one source prefix on this connection
+        /// (§10.12.4 **Source tag**).
+        #[serde(with = "serde_bytes")]
+        source_tag: [u8; 16],
+    },
+
+    /// One ADR-004 frame the session's other end sent, unchanged
+    /// (§10.12.4 **Data**).
     #[serde(rename = "BRIDGE_DATA")]
     BridgeData {
-        /// The routing ID of the source (32 bytes).
-        #[serde(with = "serde_bytes")]
-        source_routing_id: [u8; 32],
+        /// Request ID; the bridge sets none.
+        #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+        ref_id: Option<String>,
 
-        /// Opaque payload forwarded through the bridge.
-        #[serde(with = "serde_bytes")]
+        /// The session on this connection.
+        session_id: u64,
+
+        /// The frame the other end sent. Bounded to 512 KiB on
+        /// deserialization.
+        #[serde(with = "scp_protocol::serde_util::serde_bounded_bytes")]
         payload: Vec<u8>,
+    },
+
+    /// The bridge grants `bytes` more payload bytes on a session
+    /// (§10.12.4 **Backpressure**).
+    #[serde(rename = "BRIDGE_SESSION_CREDIT")]
+    BridgeSessionCredit {
+        /// Request ID; the bridge sets none.
+        #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+        ref_id: Option<String>,
+
+        /// The session on this connection.
+        session_id: u64,
+
+        /// Further payload bytes the receiver of this frame may send.
+        bytes: u32,
+    },
+
+    /// The session closed: the code the other end sent, `0` on the peer's
+    /// disconnect, `4032` when the registered connection closed, or `4010`
+    /// or `4035` when the bridge closed it (§10.12.4 **Closing**).
+    #[serde(rename = "BRIDGE_SESSION_CLOSE")]
+    BridgeSessionClose {
+        /// Request ID; the bridge sets none.
+        #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+        ref_id: Option<String>,
+
+        /// The session on this connection.
+        session_id: u64,
+
+        /// `0` or an ADR-004 error code.
+        code: u16,
     },
 }
 
@@ -1494,7 +1625,7 @@ mod tests {
             public_key: [0xAA; 32],
             signature: [0xCC; 64],
             timestamp: 1_700_000_000,
-            target_relay_hint: Some("ws://192.168.1.1:9000/scp/v1".to_string()),
+            target_node_hint: Some("ws://192.168.1.1:9000/scp/v1".to_string()),
         };
 
         let bytes = msg.to_bytes().unwrap();
@@ -1510,7 +1641,7 @@ mod tests {
             public_key: [0xDD; 32],
             signature: [0xEE; 64],
             timestamp: 1_700_000_000,
-            target_relay_hint: None,
+            target_node_hint: None,
         };
 
         let bytes = msg.to_bytes().unwrap();
@@ -1518,17 +1649,93 @@ mod tests {
         assert_eq!(msg, restored);
     }
 
-    #[test]
-    fn bridge_data_client_roundtrip() {
-        let msg = ClientMessage::BridgeData {
-            ref_id: Some("bd-1".to_string()),
-            target_routing_id: [0xDD; 32],
-            payload: vec![0xDE, 0xAD, 0xBE, 0xEF],
-        };
+    /// The wire map of `bytes`, keyed by field name.
+    fn wire_map(bytes: &[u8]) -> std::collections::BTreeMap<String, rmpv::Value> {
+        rmp_serde::from_slice(bytes).unwrap()
+    }
 
+    /// The field names of `map`, sorted.
+    fn field_names(map: &std::collections::BTreeMap<String, rmpv::Value>) -> Vec<&str> {
+        map.keys().map(String::as_str).collect()
+    }
+
+    /// Each session frame a peer or a registered node sends round-trips, and
+    /// its wire map carries exactly the §10.12.4 field names, with
+    /// `session_id`, `bytes` and `code` as integers, `target_routing_id` as
+    /// `bin32` and `payload` as `bin` (`10-infrastructure-and-self-hosting.md`
+    /// §10.12.4 **Sessions**, ADR-004 client frame table).
+    #[test]
+    fn client_session_frames_pin_their_field_names_and_types() {
+        let open = ClientMessage::BridgeSessionOpen {
+            ref_id: Some("o".into()),
+            session_id: 7,
+            target_routing_id: [0xDD; 32],
+        };
+        let data = ClientMessage::BridgeData {
+            ref_id: Some("d".into()),
+            session_id: 7,
+            payload: vec![0xDE, 0xAD],
+        };
+        let credit = ClientMessage::BridgeSessionCredit {
+            ref_id: Some("c".into()),
+            session_id: 7,
+            bytes: 263_168,
+        };
+        let close = ClientMessage::BridgeSessionClose {
+            ref_id: Some("x".into()),
+            session_id: 7,
+            code: 4035,
+        };
+        for (msg, op, fields) in [
+            (
+                &open,
+                "BRIDGE_SESSION_OPEN",
+                vec!["op", "ref", "session_id", "target_routing_id"],
+            ),
+            (
+                &data,
+                "BRIDGE_DATA",
+                vec!["op", "payload", "ref", "session_id"],
+            ),
+            (
+                &credit,
+                "BRIDGE_SESSION_CREDIT",
+                vec!["bytes", "op", "ref", "session_id"],
+            ),
+            (
+                &close,
+                "BRIDGE_SESSION_CLOSE",
+                vec!["code", "op", "ref", "session_id"],
+            ),
+        ] {
+            let bytes = msg.to_bytes().unwrap();
+            assert_eq!(&ClientMessage::from_bytes(&bytes).unwrap(), msg);
+            let map = wire_map(&bytes);
+            assert_eq!(field_names(&map), fields, "{op}");
+            assert_eq!(map["op"].as_str(), Some(op));
+            assert_eq!(map["session_id"].as_u64(), Some(7), "{op}");
+        }
+        let map = wire_map(&open.to_bytes().unwrap());
+        assert_eq!(map["target_routing_id"].as_slice(), Some(&[0xDD; 32][..]));
+        let map = wire_map(&data.to_bytes().unwrap());
+        assert_eq!(map["payload"].as_slice(), Some(&[0xDE, 0xAD][..]));
+        let map = wire_map(&credit.to_bytes().unwrap());
+        assert_eq!(map["bytes"].as_u64(), Some(263_168));
+        let map = wire_map(&close.to_bytes().unwrap());
+        assert_eq!(map["code"].as_u64(), Some(4035));
+    }
+
+    /// A session frame without `ref` carries no `ref` key, and decodes.
+    #[test]
+    fn session_frames_carry_ref_only_when_set() {
+        let msg = ClientMessage::BridgeSessionCredit {
+            ref_id: None,
+            session_id: 1,
+            bytes: 1,
+        };
         let bytes = msg.to_bytes().unwrap();
-        let restored = ClientMessage::from_bytes(&bytes).unwrap();
-        assert_eq!(msg, restored);
+        assert!(!wire_map(&bytes).contains_key("ref"));
+        assert_eq!(ClientMessage::from_bytes(&bytes).unwrap(), msg);
     }
 
     // -----------------------------------------------------------------------
@@ -1664,16 +1871,88 @@ mod tests {
         assert_eq!(msg, restored);
     }
 
+    /// Each session frame the bridge sends round-trips, and its wire map
+    /// carries exactly the §10.12.4 field names; the bridge's
+    /// `BRIDGE_SESSION_OPEN` carries `source_tag` as `bin16`.
     #[test]
-    fn bridge_data_relay_roundtrip() {
-        let msg = RelayMessage::BridgeData {
-            source_routing_id: [0xEE; 32],
+    fn bridge_session_frames_pin_their_field_names_and_types() {
+        let open = RelayMessage::BridgeSessionOpen {
+            ref_id: Some("o".into()),
+            session_id: 9,
+            target_routing_id: [0xEE; 32],
+            source_tag: [0x5A; 16],
+        };
+        let data = RelayMessage::BridgeData {
+            ref_id: Some("d".into()),
+            session_id: 9,
             payload: vec![0x01, 0x02, 0x03, 0x04],
         };
+        let credit = RelayMessage::BridgeSessionCredit {
+            ref_id: Some("c".into()),
+            session_id: 9,
+            bytes: 5,
+        };
+        let close = RelayMessage::BridgeSessionClose {
+            ref_id: Some("x".into()),
+            session_id: 9,
+            code: 4032,
+        };
+        for (msg, op, fields) in [
+            (
+                &open,
+                "BRIDGE_SESSION_OPEN",
+                vec!["op", "ref", "session_id", "source_tag", "target_routing_id"],
+            ),
+            (
+                &data,
+                "BRIDGE_DATA",
+                vec!["op", "payload", "ref", "session_id"],
+            ),
+            (
+                &credit,
+                "BRIDGE_SESSION_CREDIT",
+                vec!["bytes", "op", "ref", "session_id"],
+            ),
+            (
+                &close,
+                "BRIDGE_SESSION_CLOSE",
+                vec!["code", "op", "ref", "session_id"],
+            ),
+        ] {
+            let bytes = msg.to_bytes().unwrap();
+            assert_eq!(&RelayMessage::from_bytes(&bytes).unwrap(), msg);
+            let map = wire_map(&bytes);
+            assert_eq!(field_names(&map), fields, "{op}");
+            assert_eq!(map["op"].as_str(), Some(op));
+            assert_eq!(map["session_id"].as_u64(), Some(9), "{op}");
+        }
+        let map = wire_map(&open.to_bytes().unwrap());
+        assert_eq!(map["source_tag"].as_slice(), Some(&[0x5A; 16][..]));
+        assert_eq!(map["target_routing_id"].as_slice(), Some(&[0xEE; 32][..]));
+        let map = wire_map(&data.to_bytes().unwrap());
+        assert_eq!(map["payload"].as_slice(), Some(&[1, 2, 3, 4][..]));
+        let map = wire_map(&credit.to_bytes().unwrap());
+        assert_eq!(map["bytes"].as_u64(), Some(5));
+        let map = wire_map(&close.to_bytes().unwrap());
+        assert_eq!(map["code"].as_u64(), Some(4032));
+    }
 
-        let bytes = msg.to_bytes().unwrap();
-        let restored = RelayMessage::from_bytes(&bytes).unwrap();
-        assert_eq!(msg, restored);
+    /// A `source_tag` of another length does not decode.
+    #[test]
+    fn a_source_tag_of_another_length_does_not_decode() {
+        let mut map = wire_map(
+            &RelayMessage::BridgeSessionOpen {
+                ref_id: None,
+                session_id: 1,
+                target_routing_id: [0; 32],
+                source_tag: [0; 16],
+            }
+            .to_bytes()
+            .unwrap(),
+        );
+        map.insert("source_tag".into(), rmpv::Value::Binary(vec![0; 15]));
+        let bytes = rmp_serde::to_vec_named(&map).unwrap();
+        assert!(RelayMessage::from_bytes(&bytes).is_err());
     }
 
     // -----------------------------------------------------------------------
@@ -2146,7 +2425,7 @@ mod tests {
             public_key: [0xAA; 32],
             signature: [0xBB; 64],
             timestamp: 1_700_000_000,
-            target_relay_hint: Some("ws://192.168.1.1:9000/scp/v1".to_string()),
+            target_node_hint: Some("ws://192.168.1.1:9000/scp/v1".to_string()),
         };
         assert!(msg.validate().is_ok());
     }
@@ -2159,42 +2438,23 @@ mod tests {
             public_key: [0xAA; 32],
             signature: [0xBB; 64],
             timestamp: 1_700_000_000,
-            target_relay_hint: None,
+            target_node_hint: None,
         };
         let err = msg.validate().unwrap_err();
         assert!(err.to_string().contains("ref_id"));
     }
 
+    /// The bridge, not the decoder, bounds a payload: `validate` admits a
+    /// payload past `MAX_BLOB_SIZE`, which the bridge answers by closing the
+    /// session with `4010` (§10.12.4 **Data**).
     #[test]
-    fn validate_bridge_data_valid() {
+    fn validate_leaves_the_payload_bound_to_the_bridge() {
         let msg = ClientMessage::BridgeData {
             ref_id: None,
-            target_routing_id: [0x00; 32],
-            payload: vec![0x01, 0x02],
-        };
-        assert!(msg.validate().is_ok());
-    }
-
-    #[test]
-    fn validate_bridge_data_empty_payload() {
-        let msg = ClientMessage::BridgeData {
-            ref_id: None,
-            target_routing_id: [0x00; 32],
-            payload: vec![],
-        };
-        let err = msg.validate().unwrap_err();
-        assert!(err.to_string().contains("bridge payload"));
-    }
-
-    #[test]
-    fn validate_bridge_data_payload_too_large() {
-        let msg = ClientMessage::BridgeData {
-            ref_id: None,
-            target_routing_id: [0x00; 32],
+            session_id: 0,
             payload: vec![0x00; MAX_BLOB_SIZE + 1],
         };
-        let err = msg.validate().unwrap_err();
-        assert!(err.to_string().contains("bridge payload"));
+        assert!(msg.validate().is_ok());
     }
 
     // -----------------------------------------------------------------------
@@ -2285,24 +2545,51 @@ mod tests {
                     public_key: [0; 32],
                     signature: [0; 64],
                     timestamp: 0,
-                    target_relay_hint: None,
+                    target_node_hint: None,
                 },
                 "BRIDGE_REGISTER",
             ),
             (
+                ClientMessage::BridgeSessionOpen {
+                    ref_id: None,
+                    session_id: 0,
+                    target_routing_id: [0; 32],
+                },
+                "BRIDGE_SESSION_OPEN",
+            ),
+            (
                 ClientMessage::BridgeData {
                     ref_id: None,
-                    target_routing_id: [0; 32],
+                    session_id: 0,
                     payload: vec![0x01],
                 },
                 "BRIDGE_DATA",
             ),
+            (
+                ClientMessage::BridgeSessionCredit {
+                    ref_id: None,
+                    session_id: 0,
+                    bytes: 1,
+                },
+                "BRIDGE_SESSION_CREDIT",
+            ),
+            (
+                ClientMessage::BridgeSessionClose {
+                    ref_id: None,
+                    session_id: 0,
+                    code: 0,
+                },
+                "BRIDGE_SESSION_CLOSE",
+            ),
         ];
+        assert_client_ops(cases);
+    }
 
+    /// Each message's wire map names its op as `expected_op`.
+    fn assert_client_ops(cases: Vec<(ClientMessage, &str)>) {
         for (msg, expected_op) in cases {
             let bytes = msg.to_bytes().unwrap();
-            let map: std::collections::BTreeMap<String, rmpv::Value> =
-                rmp_serde::from_slice(&bytes).unwrap();
+            let map = wire_map(&bytes);
             let op = map.get("op").unwrap().as_str().unwrap();
             assert_eq!(op, expected_op, "wrong op for {msg:?}");
         }
@@ -2346,11 +2633,37 @@ mod tests {
             ),
             (RelayMessage::Pong { ts: 0 }, "PONG"),
             (
+                RelayMessage::BridgeSessionOpen {
+                    ref_id: None,
+                    session_id: 0,
+                    target_routing_id: [0; 32],
+                    source_tag: [0; 16],
+                },
+                "BRIDGE_SESSION_OPEN",
+            ),
+            (
                 RelayMessage::BridgeData {
-                    source_routing_id: [0; 32],
+                    ref_id: None,
+                    session_id: 0,
                     payload: vec![0x01],
                 },
                 "BRIDGE_DATA",
+            ),
+            (
+                RelayMessage::BridgeSessionCredit {
+                    ref_id: None,
+                    session_id: 0,
+                    bytes: 1,
+                },
+                "BRIDGE_SESSION_CREDIT",
+            ),
+            (
+                RelayMessage::BridgeSessionClose {
+                    ref_id: None,
+                    session_id: 0,
+                    code: 0,
+                },
+                "BRIDGE_SESSION_CLOSE",
             ),
         ];
 
@@ -2618,12 +2931,27 @@ mod tests {
                 public_key: [0; 32],
                 signature: [0; 64],
                 timestamp: 0,
-                target_relay_hint: None,
+                target_node_hint: None,
+            },
+            ClientMessage::BridgeSessionOpen {
+                ref_id: Some("r".into()),
+                session_id: 0,
+                target_routing_id: [0; 32],
             },
             ClientMessage::BridgeData {
                 ref_id: Some("r".into()),
-                target_routing_id: [0; 32],
+                session_id: 0,
                 payload: vec![0x01],
+            },
+            ClientMessage::BridgeSessionCredit {
+                ref_id: Some("r".into()),
+                session_id: 0,
+                bytes: 1,
+            },
+            ClientMessage::BridgeSessionClose {
+                ref_id: Some("r".into()),
+                session_id: 0,
+                code: 0,
             },
         ];
 

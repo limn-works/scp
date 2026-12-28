@@ -741,10 +741,6 @@ fn relay_message_to_event(msg: RelayMessage) -> Option<TransportEvent> {
             event: NodeEvent::BackfillComplete { .. },
             ..
         } => Some(TransportEvent::BackfillComplete),
-        RelayMessage::Event {
-            event: NodeEvent::QueryComplete { .. },
-            ..
-        } => None,
         RelayMessage::Err { code, msg, .. } => {
             if code == scp_relay_client::code::SHUTTING_DOWN {
                 Some(TransportEvent::Terminated {
@@ -756,11 +752,18 @@ fn relay_message_to_event(msg: RelayMessage) -> Option<TransportEvent> {
                 )))
             }
         }
-        // OK, PONG, and BRIDGE_DATA don't map to transport events.
-        // Bridge data is handled by the bridge service layer.
-        RelayMessage::Ok { .. } | RelayMessage::Pong { .. } | RelayMessage::BridgeData { .. } => {
-            None
+        // QUERY completion, OK, PONG and the bridge session frames don't map
+        // to transport events.
+        RelayMessage::Event {
+            event: NodeEvent::QueryComplete { .. },
+            ..
         }
+        | RelayMessage::Ok { .. }
+        | RelayMessage::Pong { .. }
+        | RelayMessage::BridgeSessionOpen { .. }
+        | RelayMessage::BridgeData { .. }
+        | RelayMessage::BridgeSessionCredit { .. }
+        | RelayMessage::BridgeSessionClose { .. } => None,
     }
 }
 

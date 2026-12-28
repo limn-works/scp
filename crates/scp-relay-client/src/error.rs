@@ -85,16 +85,22 @@ pub mod code {
     /// binding already rejected. The node stored no event of the frame.
     pub const KEY_EVENT_ILLEGAL: u16 = 4044;
 
-    /// The relay does not support the BRIDGE operation (section 10.12.4).
-    /// The client should try a different relay configured with
-    /// `bridge: BridgeRole::Enabled`.
+    /// The node brokers no bridging (`10-infrastructure-and-self-hosting.md`
+    /// §10.12.4): its broker role is `BridgeRole::Disabled`.
     pub const BRIDGE_NOT_SUPPORTED: u16 = 4030;
 
-    /// The bridge registration limit has been exceeded for this connection.
+    /// A registration limit, or a session cap on a `BRIDGE_SESSION_OPEN`
+    /// (§10.12.4 **Caps**).
     pub const BRIDGE_LIMIT_EXCEEDED: u16 = 4031;
 
-    /// The target routing ID is not registered on this bridge relay.
+    /// The target routing ID is registered with no connection at this bridge
+    /// node.
     pub const BRIDGE_TARGET_NOT_FOUND: u16 = 4032;
+
+    /// A `BRIDGE_DATA`, `BRIDGE_SESSION_CREDIT` or `BRIDGE_SESSION_CLOSE`
+    /// named a session ID greater than every session ID opened on the
+    /// connection it arrived on (§10.12.4 **Closing**).
+    pub const BRIDGE_SESSION_UNKNOWN: u16 = 4033;
 
     /// Bridge registration authentication failed (SCP-247, §10.12.4).
     ///
@@ -102,6 +108,11 @@ pub mod code {
     /// Ed25519 signature, or the signing DID does not map to the claimed
     /// `routing_id`. The client should fix its signature and retry.
     pub const BRIDGE_AUTH_FAILED: u16 = 4034;
+
+    /// The `BRIDGE_SESSION_CLOSE` code of a session the bridge closed because
+    /// a `BRIDGE_DATA` exceeded its sender's credit (§10.12.4
+    /// **Backpressure**).
+    pub const BRIDGE_FLOW_VIOLATION: u16 = 4035;
 
     /// A push registration or deregistration was rejected (ADR-004, §10.7.1).
     ///
@@ -269,6 +280,8 @@ mod tests {
             code::BRIDGE_LIMIT_EXCEEDED,
             code::BRIDGE_TARGET_NOT_FOUND,
             code::BRIDGE_AUTH_FAILED,
+            code::BRIDGE_SESSION_UNKNOWN,
+            code::BRIDGE_FLOW_VIOLATION,
             code::PUSH_REGISTRATION_REJECTED,
             code::PUSH_PLATFORM_UNAVAILABLE,
             code::PUSH_REGISTRATION_STALE,
@@ -345,7 +358,9 @@ mod tests {
         assert_eq!(code::BRIDGE_NOT_SUPPORTED, 4030);
         assert_eq!(code::BRIDGE_LIMIT_EXCEEDED, 4031);
         assert_eq!(code::BRIDGE_TARGET_NOT_FOUND, 4032);
+        assert_eq!(code::BRIDGE_SESSION_UNKNOWN, 4033);
         assert_eq!(code::BRIDGE_AUTH_FAILED, 4034);
+        assert_eq!(code::BRIDGE_FLOW_VIOLATION, 4035);
         assert_eq!(code::INTERNAL_ERROR, 5000);
         assert_eq!(code::STORAGE_FULL, 5001);
         assert_eq!(code::SHUTTING_DOWN, 5002);

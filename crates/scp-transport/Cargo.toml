@@ -98,6 +98,9 @@ tokio = { workspace = true }
 tokio-tungstenite = { version = "0.24", features = ["connect"] }
 futures = "0.3"
 sha2 = { workspace = true }
+# The bridge node's `source_tag`, HMAC-SHA256 over a peer's source prefix
+# (`10-infrastructure-and-self-hosting.md` §10.12.4 **Source tag**).
+hmac = { workspace = true }
 hex = { workspace = true }
 ed25519-dalek = { workspace = true }
 serde = { workspace = true }

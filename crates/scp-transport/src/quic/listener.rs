@@ -719,7 +719,11 @@ async fn handle_stream<S: BlobStorage + 'static>(
             // ACK is fire-and-forget. Close the stream silently.
             Ok(())
         }
-        ClientMessage::BridgeRegister { ref_id, .. } | ClientMessage::BridgeData { ref_id, .. } => {
+        ClientMessage::BridgeRegister { ref_id, .. }
+        | ClientMessage::BridgeSessionOpen { ref_id, .. }
+        | ClientMessage::BridgeData { ref_id, .. }
+        | ClientMessage::BridgeSessionCredit { ref_id, .. }
+        | ClientMessage::BridgeSessionClose { ref_id, .. } => {
             let err = RelayMessage::Err {
                 ref_id,
                 code: code::BRIDGE_NOT_SUPPORTED,
@@ -2430,7 +2434,7 @@ mod tests {
             public_key,
             signature: signature.to_bytes(),
             timestamp,
-            target_relay_hint: None,
+            target_node_hint: None,
         };
         holder_tx
             .send(Message::Binary(register.to_bytes().unwrap()))
