@@ -49,7 +49,7 @@ use scp_protocol::context::outlets::OutletRegistrationPolicy;
 use scp_protocol::context::params::{CeilingPolicy, ContextMode, MemoryScope};
 use scp_protocol::context::roles::{Capability, CapabilityCeiling};
 use scp_protocol::context::tree_key::LeafStatus;
-use scp_protocol::context::{ScpContextExtension, ScpContextGenesis};
+use scp_protocol::context::{ActorContextExtension, ScpContextGenesis};
 use scp_protocol::node::chain_fetch::{ChainFetch, FetchedChains, HeldTip};
 use scp_protocol::node::key_events::{decode_key_event_frame, encode_key_event_frame};
 use scp_protocol::node::{NodeListSource, PageBlob, PageQuery};
@@ -905,14 +905,14 @@ const BLOCK: GovernanceLeafBlockInput<'static> =
     GovernanceLeafBlockInput::empty("ctx:tree-install");
 
 /// The context extension whose `key_positions_hash` commits `positions`.
-fn context_extension(positions: &KeyPositions) -> TestResult<ScpContextExtension> {
+fn context_extension(positions: &KeyPositions) -> TestResult<ActorContextExtension> {
     let governance = GovernanceModelConfig::Threshold {
         signers: vec![DID::from("did:dht:z6MkHost".to_owned())],
         threshold: 1,
         voting_window_secs: 86_400,
     };
     let ceiling = CapabilityCeiling::new([Capability::MessagesRead]);
-    Ok(ScpContextExtension::for_root(ScpContextGenesis {
+    Ok(ActorContextExtension::for_root(ScpContextGenesis {
         context_id: "ctx:tree-install".to_owned(),
         creator_did: DID::from("did:dht:z6MkHost".to_owned()),
         creation_timestamp_secs: 1_700_000_000,

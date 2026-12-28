@@ -1104,16 +1104,17 @@
       "gate": "gate-rctx-7",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-protocol/src/context/group_context_extension.rs",
+        "crates/scp-protocol/src/context/running_extension.rs",
         "crates/scp-mls/src/context_extension.rs"
       ],
-      "description": "`05-contexts.md` §5.13.3 adds to the `0xFF02` extension the fields a running context owns: `genesis_hash`, `context_leaf_index`, `context_leaf_key`, `join_key_hash`, `operator_set_hash` in its V2 form over the assignments in force, `governance_epoch`, `governance_actor` and `context_update_run`, every 32-byte member as lowercase hex. Rule 11 derives each field after a Commit's leaves, and a member Commit that changes a field rule 11 does not derive is rejected. SCP-338 builds the extension's TTL and promotion-policy fields, which this story extends. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.13.3 adds to the `0xFF02` extension the fields a running context owns: `genesis_hash`, `context_leaf_index`, `context_leaf_key`, `join_key_hash`, `operator_set_hash` in its V2 form over the assignments in force, `governance_epoch`, `governance_actor` and `context_update_run`, every 32-byte member as lowercase hex. Rule 11 derives each field after a Commit's leaves, and a check refuses a Commit whose committed values differ from the derived ones. This story builds the derivation and the check as functions; RCTX-017 makes the running context write the extension at founding, and RCTX-032 makes the member's receive path call the check. SCP-338 builds the extension's TTL and promotion-policy fields, which this story extends. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "The extension carries `genesis_hash`, `context_leaf_index`, `context_leaf_key`, `join_key_hash`, `operator_set_hash`, `governance_epoch`, `governance_actor` and `context_update_run`, every 32-byte member as lowercase hex, and the bytes match spec 25 Vector 111.",
-        "Rule 11 derives each field after a Commit's leaves, one test per Commit kind.",
-        "A member Commit that changes a field that rule 11 does not derive is rejected.",
+        "Rule 11's derivation is a function of the prior running fields, the Commit's author and kind, and the operator set and host assignments in force at the Commit's position, and it gives each field for each Commit kind of §5.16.3 \"What it authors\", one test per kind.",
+        "A check compares a Commit's committed running fields with the derived ones and refuses any that differ, with refusal reason 6 for a reserved field of §5.16.3 and 11 for the others, one test per field. RCTX-017 makes the running context write the extension the check reads, and RCTX-032 makes the member's receive path call it.",
         "`governance_epoch` and `context_update_run` advance as §5.13.3 states.",
         "`operator_set_hash` takes the V2 form over the assignments in force."
       ],
@@ -1124,6 +1125,7 @@
       ],
       "blockedBy": [
         "RCTX-004",
+        "RCTX-006",
         "SCP-338"
       ],
       "sources": [
@@ -1416,7 +1418,9 @@
         "crates/scp-testing/tests/integration/pipeline_wiring.rs",
         "crates/scp-runtime/tests/test_vectors.rs",
         "crates/scp-protocol/src/context/group_context_extension.rs",
-        "crates/scp-runtime-core/src/context/builder.rs"
+        "crates/scp-runtime-core/src/context/builder.rs",
+        "crates/scp-mls/src/attested_mint.rs",
+        "crates/scp-protocol/src/context/running_extension.rs"
       ],
       "description": "`05-contexts.md` §5.16.3 and §5.16.6 \"Founding region\": a `Found` start creates the MLS group under the derived group ID with the context leaf at index 0, attested under `\"#host\"`, and appends genesis, start record and founding Commit at positions 0, 1 and 2. The founding Commit Adds one leaf per genesis operator in ascending order and carries `MemberJoined` with the genesis roles; leaves 0 to F−1 carry `\"#ctx\"` author fields. The epoch-1 `0xFF02` extension takes the §5.16.6 value, and the join-time key is drawn and its hash committed. `09-security-model.md` §9.7.1 states the context-leaf attestation and spec 25 §25.37 the founding vectors, which this story generates from Rust. The founding step is internal to `context_start`, so no FFI, SDK or matrix item applies. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
@@ -1430,7 +1434,8 @@
         "The running context writes `ttl_secs` and `promotion_policy` at founding (§5.13.3 'TTL and promotion policy', §5.16.6 'Founding region'), through the functions SCP-338 gives the shipped creator: the epoch-1 extension of a context founded with a `ttl` of 3,600 s and `Promotable` carries `\"ttl_secs\":3600` and `\"promotion_policy\":1`, and one founded with no TTL and `NoPromotion` carries `\"ttl_secs\":null` and `\"promotion_policy\":0`.",
         "Governance state hash (§5.13.3 'Governance state' and rule 13, ADR-066 decision 25): a created context carries a `0xFF02` extension whose `governance_state_hash` is the `governance_state_hash` (RCTX-062) of the governance state after the founding region, the SHA-256 of the RFC 8785 form of the nine-member value §5.13.3 'Governance state' defines; and a Welcome join and the §5.13.3 state check each reject an MLS group whose `0xFF02` extension omits `governance_state_hash`, one test each, before any authority is installed",
         "Economic policy hash (§5.13.3 'Economic policy' and rule 1): a context created with an economic policy carries a `0xFF02` extension whose `economic_policy_hash` is the SHA-256 of that policy's RFC 8785 form, and one created with none carries the SHA-256 of the 4 bytes `null`; the value is unchanged after a later AddMember Commit; and a Welcome join and the §5.13.3 state check each reject an MLS group whose `0xFF02` extension omits `economic_policy_hash`",
-        "The running context writes the log head (§5.13.3 'Log head', ADR-066 decision 27): a created context carries a `0xFF02` extension whose `log_head_hash` is SHA-256(BE64(count) ‖ merkle_root ‖ head) of the log after the founding region's leaves; a Welcome join and the §5.13.3 state check each reject an MLS group whose `0xFF02` extension omits `log_head_hash`, one test each."
+        "The running context writes the log head (§5.13.3 'Log head', ADR-066 decision 27): a created context carries a `0xFF02` extension whose `log_head_hash` is SHA-256(BE64(count) ‖ merkle_root ‖ head) of the log after the founding region's leaves; a Welcome join and the §5.13.3 state check each reject an MLS group whose `0xFF02` extension omits `log_head_hash`, one test each.",
+        "The running context writes `ScpContextExtension` (RCTX-012), the 24-member extension of §5.13.3, at founding, and `ContextLeafFounding.context_extension` takes that type, so `check_commit_running_fields` decodes the extension of a group `found_attested_group` founds, one test."
       ],
       "actionItems": [
         "Add the lifecycle domain's `found` step: group creation, context leaf, founding region and founding Commit.",
@@ -2171,7 +2176,9 @@
       "severity": "critical",
       "status": "pending",
       "files": [
-        "crates/scp-client/src/member.rs"
+        "crates/scp-client/src/member.rs",
+        "crates/scp-mls/src/context_extension.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
       ],
       "description": "`05-contexts.md` §5.16.7 \"What it verifies\": the member client runs checks 1 to 4 on every chain entry, records an invalid item as its own misconduct observation, treats a reason-1 refusal inside the retained count as an invalid-item observation only for epochs at or after its Welcome's epoch, and ignores a removed member's head after its removal. Check 5, governance, is SCP-330. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
@@ -2181,7 +2188,8 @@
         "A head of a removed member after its removal is ignored (`head_of_removed_member_after_removal_ignored`).",
         "The member client rejects a member item whose `genesis_hash` differs from its context's, one test.",
         "The member client records first-seen for a subscriber item when it verifies the item against an adopted chain that does not list the signing key `Compromised`, and passes that record to the subscriber check, one test each for a recorded and an unrecorded item.",
-        "`FirstSeen::Recorded` is built only from the member client's first-seen record, a type only the member client's store constructs; no other caller of `Submission::check` can pass it."
+        "`FirstSeen::Recorded` is built only from the member client's first-seen record, a type only the member client's store constructs; no other caller of `Submission::check` can pass it.",
+        "The member's receive path that admits a staged Commit calls `check_commit_running_fields` with the running fields `expected_running_fields` derives from the prior group context's extension, the Commit's author and kind, and the operator set and host assignments in force at the Commit's position, each read from the member's chain and none defaulted; `pipeline_wiring.rs` asserts the call, and a Commit it refuses reaches the caller as `SCP-CTX-2157`, one test."
       ],
       "actionItems": [
         "Add chain-entry checks 1 to 4 and the misconduct observation to the member client.",
@@ -2189,7 +2197,9 @@
       ],
       "blockedBy": [
         "RCTX-011",
-        "RCTX-030"
+        "RCTX-030",
+        "RCTX-012",
+        "RCTX-017"
       ],
       "sources": [
         {

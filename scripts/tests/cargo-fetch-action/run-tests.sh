@@ -3,7 +3,7 @@
 # Cases for `.github/actions/cargo-fetch/fetch.sh`, the step every Rust job in
 # `.github/workflows/` runs before its first cargo command that reads the registry.
 #
-# WHAT THE STUBS REPLACE. `cargo` and `sleep` are stubs on PATH, so no case downloads a
+# WHAT THE STUBS REPLACE. `cargo`, `git` and `sleep` are stubs on PATH, so no case downloads a
 # crate or waits out a backoff. The stub cargo fails its first `STUB_FAIL_FETCHES`
 # `fetch` calls with the error chain cargo printed in run 38171293381
 # (`Could not resolve host: index.crates.io`), hangs in its first `STUB_HANG_FETCHES`, fails
@@ -82,6 +82,11 @@ case "${args[0]:-}" in
             echo "error: failed to download from index (offline)" >&2
             exit 101
         fi
+        # fetch.sh sends git nowhere to have cargo name its database directory.
+        if [[ -n ${CARGO_NET_GIT_FETCH_WITH_CLI:-} ]]; then
+            mkdir -p "$HOME/.cargo/git/db/dep-0123abcd"
+            exit 101
+        fi
         count=$(( $(cat "$STUB_STATE/fetches" 2>/dev/null || echo 0) + 1 ))
         echo "$count" > "$STUB_STATE/fetches"
         if (( count <= ${STUB_HANG_FETCHES:-0} )); then
@@ -130,7 +135,14 @@ cat > "$STUB_BIN/sleep" <<'STUB'
 printf '%s\n' "$1" >> "$STUB_STATE/sleeps"
 STUB
 
-chmod +x "$STUB_BIN/cargo" "$STUB_BIN/sleep"
+cat > "$STUB_BIN/git" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$STUB_STATE/git"
+[[ $* == *cat-file* ]] && exit 1
+exit "${STUB_GIT_STATUS:-0}"
+STUB
+
+chmod +x "$STUB_BIN/cargo" "$STUB_BIN/sleep" "$STUB_BIN/git"
 
 case_number=0
 # Runs fetch.sh in a fresh state directory against a fresh checkout holding a Cargo.lock
@@ -152,7 +164,7 @@ run_fetch() {
     : > "$STATE/calls"
     : > "$ENVFILE"
     : > "$OUTFILE"
-    printf 'version = 4\n' > "$CHECKOUT/Cargo.lock"
+    printf 'version = 4\n%s\n' "${LOCK_SOURCE:-}" > "$CHECKOUT/Cargo.lock"
     printf 'version = 4\n' > "$CHECKOUT/fuzz/Cargo.lock"
     local env_args=(HOME="$CHECKOUT")
     local pair with_env=1 with_output=1
@@ -398,6 +410,26 @@ real_fetch
 rc=1
 [[ $RC -ne 0 && ! -s $STALE/env ]] && command grep -q 'version = "0.1.0"' "$STALE/Cargo.lock" && rc=0
 report "the installed cargo refuses a stale lockfile and leaves it as it was" $rc "rc=$RC out=$OUT"
+
+# 27. A git dependency's locked commit is fetched alone, into the database directory cargo
+#     named, before the first attempt.
+COMMIT=be248d4b1306d87a641ce24ed0ffcab2b27967f6
+LOCK_SOURCE="source = \"git+https://example.com/org/dep?rev=$COMMIT#$COMMIT\""
+run_fetch . ""
+rc=1
+[[ $RC -eq 0 && $(fetch_calls) -eq 2 ]] && env_written &&
+    command grep -qx -- "-C $CHECKOUT/.cargo/git/db/dep-0123abcd fetch --quiet --no-tags --depth 1 https://example.com/org/dep +$COMMIT:refs/commit/$COMMIT" "$STATE/git" && rc=0
+report "a git dependency's one commit is fetched before cargo's own fetch" $rc \
+    "rc=$RC calls=$(tr '\n' ';' < "$STATE/calls") git=$(cat "$STATE/git") out=$OUT"
+
+# 28. When that fails, cargo's own fetch still runs and the step succeeds.
+run_fetch . "" STUB_GIT_STATUS=128
+rc=1
+[[ $RC -eq 0 ]] && env_written && command grep -qx '10||fetch --locked' "$STATE/calls" &&
+    command grep -q 'cargo clones what is missing' <<<"$OUT" && rc=0
+report "a commit git cannot fetch is left to cargo" $rc \
+    "rc=$RC calls=$(tr '\n' ';' < "$STATE/calls") out=$OUT"
+LOCK_SOURCE=
 
 echo
 echo "$passed passed, $failed failed"

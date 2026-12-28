@@ -4957,6 +4957,7 @@ dependencies = [
  "sha2 0.10.9",
  "tls_codec",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "wasm-bindgen-test",
  "web-sys",
  "zeroize",

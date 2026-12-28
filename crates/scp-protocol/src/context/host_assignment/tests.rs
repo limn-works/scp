@@ -1265,3 +1265,57 @@ fn current_assignment_needs_a_fresh_operator_state() -> TestResult {
     );
     Ok(())
 }
+
+/// A context-leaf Commit's `operator_set_hash` (`05-contexts.md` §5.13.3
+/// rule 11, §5.16.4) covers the assignments in force at its own position,
+/// not an operator's latest: with a host-change record at position 5, a
+/// TTL-close Commit at position 3 derives the hash over the start record's
+/// assignments, which differs from the hash over the assignments in force
+/// at 5, and the assignments of position 5 are refused for a Commit at 3.
+#[test]
+fn operator_set_hash_uses_assignments_in_force_not_latest() -> TestResult {
+    use crate::context::genesis::operator_set_hash;
+    use crate::context::running_extension::{
+        CommitAuthor, ContextLeafCommit, ContextLeafCommitKind, RunningFields,
+        RunningFieldsDerivationError, expected_running_fields,
+    };
+    let operators = in_force_operators()?;
+    let set = in_force_set(&operators)?;
+    let start = start_record(&operators)?;
+    let change = ContextRecord::HostChange(assignment_of(&operators[0], 1, 1)?);
+    let records = [(1, &start), (5, &change)];
+    let at_3 = in_force(&operators, &records, 3)?;
+    let latest = in_force(&operators, &records, 5)?;
+    let pre = RunningFields {
+        genesis_hash: GENESIS,
+        context_leaf_index: 0,
+        context_leaf_key: CompressedPoint::new(*at_3[0].host_key())?,
+        join_key_hash: [0x4a; 32],
+        operator_set_hash: [0; 32],
+        governance_epoch: 0,
+        governance_actor: None,
+        context_update_run: 0,
+    };
+    let commit = |assignments: &[AssignmentInForce]| {
+        expected_running_fields(
+            &pre,
+            &CommitAuthor::ContextLeaf(ContextLeafCommit {
+                kind: ContextLeafCommitKind::TtlClose { replacement: None },
+                position: 3,
+                operator_set: &set,
+                assignments_in_force: assignments,
+            }),
+        )
+    };
+    let derived = commit(&at_3)?.operator_set_hash;
+    assert_eq!(derived, operator_set_hash(&set, &at_3)?);
+    assert_ne!(derived, operator_set_hash(&set, &latest)?);
+    assert_eq!(
+        commit(&latest),
+        Err(RunningFieldsDerivationError::AssignmentsAtAnotherPosition {
+            commit: 3,
+            assignments: 5
+        })
+    );
+    Ok(())
+}

@@ -2325,20 +2325,22 @@ fn supervisor_with_event_log_and_resolver(
 /// A minimal valid `0xFF02` extension bound to `ctx` for test births. The
 /// export/restore tests below only exercise the crypto MATERIAL + floors, not
 /// the §5.13.3 binding, so any well-formed extension suffices.
-fn test_ctx_ext(ctx: &[u8; 32]) -> scp_protocol::context::ScpContextExtension {
+fn test_ctx_ext(ctx: &[u8; 32]) -> scp_protocol::context::ActorContextExtension {
     let params = scp_protocol::context::ContextParams::for_test();
-    scp_protocol::context::ScpContextExtension::for_root(scp_protocol::context::ScpContextGenesis {
-        context_id: hex::encode(ctx),
-        creator_did: DID(String::new()),
-        creation_timestamp_secs: 1_700_000_000,
-        mode: params.mode,
-        ttl: params.ttl,
-        promotion_policy: params.promotion_policy,
-        governance: &params.governance,
-        ceiling_policy: params.ceiling_policy,
-        ceiling: &scp_protocol::context::roles::CapabilityCeiling::new(params.ceiling.clone()),
-        key_positions: &scp_protocol::context::key_positions::KeyPositions::default(),
-    })
+    scp_protocol::context::ActorContextExtension::for_root(
+        scp_protocol::context::ScpContextGenesis {
+            context_id: hex::encode(ctx),
+            creator_did: DID(String::new()),
+            creation_timestamp_secs: 1_700_000_000,
+            mode: params.mode,
+            ttl: params.ttl,
+            promotion_policy: params.promotion_policy,
+            governance: &params.governance,
+            ceiling_policy: params.ceiling_policy,
+            ceiling: &scp_protocol::context::roles::CapabilityCeiling::new(params.ceiling.clone()),
+            key_positions: &scp_protocol::context::key_positions::KeyPositions::default(),
+        },
+    )
     .expect("build test 0xFF02 extension")
 }
 
@@ -2377,7 +2379,7 @@ fn verified_test_floors(
 fn take_into_actor(
     crypto: &Arc<NodeMlsFactory>,
     ctx: &[u8; 32],
-    ext: &scp_protocol::context::ScpContextExtension,
+    ext: &scp_protocol::context::ActorContextExtension,
 ) -> PerContextState {
     let owned = crypto
         .create_mls_group_with_context(
@@ -2398,7 +2400,7 @@ fn take_into_actor(
 fn actor_export(
     crypto: &Arc<NodeMlsFactory>,
     ctx: &[u8; 32],
-    ext: &scp_protocol::context::ScpContextExtension,
+    ext: &scp_protocol::context::ActorContextExtension,
     sender_key_epochs: Vec<(String, u64)>,
     recv_sequence_floors: Vec<(String, scp_protocol::context::builder::ReceiveFloor)>,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>, ContextError> {
@@ -7372,7 +7374,7 @@ fn rule9_snapshot(
     let Some(committed) = committed else {
         return snapshot;
     };
-    let honest = scp_protocol::context::ScpContextExtension::for_root(
+    let honest = scp_protocol::context::ActorContextExtension::for_root(
         scp_protocol::context::ScpContextGenesis {
             context_id: context_id.to_owned(),
             creator_did: DID(creator.to_owned()),
@@ -10088,7 +10090,7 @@ async fn respawn_from_coalesce_lagged_snapshot_max_merges_floor() {
     // (§5.13.3 rule 9).
     let ctx_ceiling =
         scp_protocol::context::roles::CapabilityCeiling::new(ctx_params.ceiling.clone());
-    let ctx_extension = scp_protocol::context::ScpContextExtension::for_root(
+    let ctx_extension = scp_protocol::context::ActorContextExtension::for_root(
         scp_protocol::context::ScpContextGenesis {
             context_id: ctx_key.clone(),
             creator_did: DID(String::new()),

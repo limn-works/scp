@@ -101,8 +101,8 @@ use crate::crypto::mls::provider::DistributionKind;
 use crate::crypto::mls::provider::MlsCryptoSnapshot;
 use crate::crypto::mls::provider::OwnedMlsCryptoState;
 use crate::crypto::mls::provider::PendingDistribution;
+use scp_protocol::context::ActorContextExtension;
 use scp_protocol::context::ContextError;
-use scp_protocol::context::ScpContextExtension;
 use scp_protocol::context::builder::{
     AddMemberOutput, AdvanceEpochOutput, ContextCreationError, MANAGEMENT_MSG_MAGIC,
     MAX_MANAGEMENT_PAYLOAD_SIZE, OpenResult, OpenedEnvelope, ReceiveFloor, RemoveMemberOutput,
@@ -2203,6 +2203,7 @@ fn received_mls_refusal(e: scp_mls::MlsError) -> ContextError {
             Refusal::GroupContextExtensions(reason) => {
                 ContextError::GroupContextExtensionsRefused(reason)
             }
+            Refusal::RunningFields(reason) => ContextError::CommitRunningFieldsRefused(reason),
         },
         other => ContextError::CryptoFailed(other.to_string()),
     }
@@ -3778,7 +3779,7 @@ impl PerContextState {
     #[cfg(any(test, feature = "testing"))]
     pub fn group_context_extension_for_test(
         &self,
-    ) -> Result<Option<ScpContextExtension>, ContextError> {
+    ) -> Result<Option<ActorContextExtension>, ContextError> {
         Self::group_context_extension(self)
     }
 
@@ -3798,7 +3799,7 @@ impl PerContextState {
     #[allow(dead_code)]
     pub(crate) fn group_context_extension(
         &self,
-    ) -> Result<Option<ScpContextExtension>, ContextError> {
+    ) -> Result<Option<ActorContextExtension>, ContextError> {
         let ContextModeState::Encrypted(crypto) = &self.mode else {
             return Err(ContextError::CryptoFailed(
                 "no MLS group for this context".to_string(),

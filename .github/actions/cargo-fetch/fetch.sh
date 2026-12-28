@@ -33,6 +33,15 @@
 # and the third after 360 s. The last has no limit, so a slow network still finishes. A
 # stopped attempt keeps the packages it downloaded.
 #
+# WHY GIT DEPENDENCIES COME FIRST, ONE COMMIT EACH. For a `git` dependency cargo clones the
+# whole repository, every branch and tag: 317 MB for openmls, 27 s on a quick connection and
+# more than 280 s in job `Docker / relay and node image (scp-node)` of run 52182469916, whose
+# first two attempts were stopped part way. Cargo clones nothing when its git database already
+# holds the locked commit, so before the first attempt `git` fetches that commit alone, 2 s.
+# Cargo names the database directory with a hash of its own, so a cargo whose git can reach
+# no server creates the empty directory first. When any of this fails, or the machine has no
+# git, cargo clones as before.
+#
 # WHY OFFLINE AFTERWARDS. After the fetch, every package the lockfile names is on disk, and
 # `CARGO_NET_OFFLINE=true` makes cargo read only that copy. The variable goes to
 # `$GITHUB_ENV`, so it reaches every later step of the job and every cargo command a script
@@ -192,6 +201,36 @@ $version"
     exit 1
 fi
 
+# Puts the one commit Cargo.lock names for each git dependency into cargo's git database.
+# Returns nonzero as soon as a step fails; the caller ignores that, because the fetch after
+# it downloads whatever is missing.
+seed_git_commits() {
+    local source url commit name database directories
+    command -v git >/dev/null || return 1
+    while read -r source; do
+        url=${source%%[?#]*}
+        commit=${source##*#}
+        name=$(basename "$url" .git)
+        # A pattern that matches nothing stays as written, which -d rejects.
+        directories=("$cargo_home/git/db/$name"-*)
+        if [[ ! -d ${directories[0]} ]]; then
+            # Every https URL becomes a path that does not exist, so git fails at once and
+            # cargo, having created the database, stops there.
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.file:///nonexistent/.insteadOf GIT_CONFIG_VALUE_0=https:// \
+                CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_NET_RETRY=0 \
+                run_for 20 "${cargo_cmd[@]}" fetch --locked >/dev/null 2>&1 || true
+            directories=("$cargo_home/git/db/$name"-*)
+        fi
+        # Two directories of one name are two repositories, and nothing here tells them apart.
+        [[ ${#directories[@]} -eq 1 && -d ${directories[0]} ]] || return 1
+        database=${directories[0]}
+        git -C "$database" cat-file -e "$commit^{commit}" 2>/dev/null && continue
+        GIT_TERMINAL_PROMPT=0 run_for 20 git -C "$database" fetch --quiet --no-tags --depth 1 \
+            "$url" "+$commit:refs/commit/$commit" || return 1
+        printf 'cargo-fetch: fetched commit %s of %s without the rest of its history\n' "$commit" "$url"
+    done < <(sed -n 's/^source = "git+\(https:.*#[0-9a-f]\{40\}\)"$/\1/p' Cargo.lock | sort -u)
+}
+
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 
@@ -205,6 +244,8 @@ if [[ -z $unpack ]] && archives_present &&
     proven="yes"
 elif CARGO_NET_OFFLINE=true "${cargo_cmd[@]}" fetch --locked >"$log" 2>&1; then
     fetched=""
+else
+    seed_git_commits || echo "cargo-fetch: not every git dependency's commit could be fetched alone; cargo clones what is missing"
 fi
 while [[ -n $fetched ]]; do
     printf 'cargo-fetch: attempt %d of %d: %s fetch --locked in %s (%s)\n' \

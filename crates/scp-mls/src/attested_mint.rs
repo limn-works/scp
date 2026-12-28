@@ -57,7 +57,7 @@ use scp_crypto::{ScpSigner, SigAlg, SignError};
 use scp_did::{Identifier, KeyAlgorithm};
 use scp_kel::MaybeSend;
 use scp_kel::recovery_store::MaybeSync;
-use scp_protocol::context::ScpContextExtension;
+use scp_protocol::context::ActorContextExtension;
 use scp_protocol::context::key_positions::LeafRole;
 use zeroize::Zeroizing;
 
@@ -196,7 +196,7 @@ pub struct ContextLeafFounding<'a, S> {
     pub wrapping_key: &'a [u8; 65],
     /// The context parameters the group's `0xFF02` extension binds
     /// (`05-contexts.md` §5.13.3).
-    pub context_extension: &'a ScpContextExtension,
+    pub context_extension: &'a ActorContextExtension,
     /// The clock the leaf's `Lifetime` is read from (ADR-057 §Prereq-1).
     pub clock: &'a dyn Clock,
     /// The port that signs the attestation with the leaf operator's host
@@ -511,7 +511,7 @@ struct ContextLeafDraft {
 /// The `group_context` extensions of a founded group: `0xFF02` and the
 /// `RequiredCapabilities` every SCP group carries.
 fn founding_group_context_extensions(
-    context_extension: &ScpContextExtension,
+    context_extension: &ActorContextExtension,
 ) -> Result<Extensions<GroupContext>, MlsError> {
     let mut extensions = crate::context_extension::group_context_extensions(context_extension)?;
     extensions

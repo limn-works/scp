@@ -41,6 +41,11 @@ const _: () = assert!(
     MAX_RETAINED_BYTES == MAX_RETAINED_SUFFIXES * MAX_EVENTS_PER_SUFFIX_RETAINED * MAX_EVENT_BYTES
 );
 
+/// The seconds between two self-observation passes, and between two
+/// fetches of the node list after the one at launch (§9.18.17; §9.7.4.2
+/// R10; §9.6.3 "The fetch").
+pub const SELF_OBSERVATION_INTERVAL: u64 = 3_600;
+
 /// The most seconds a resolved key state stays fresh (§9.18.7).
 ///
 /// It is the maximum age of the key-event log a party relies on for a key

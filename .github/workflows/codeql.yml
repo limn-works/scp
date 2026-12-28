@@ -21,11 +21,16 @@ permissions:
   actions: read
   packages: read
 
+env:
+  # ci.yml's copy of these two says why.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "15"
+
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 40
     # The toolchain step below refuses to run without it: with rustup's auto-install on,
     # a cargo command outside that step's override would download 1.98.0 with every
     # component and target rust-toolchain.toml lists, in one attempt.

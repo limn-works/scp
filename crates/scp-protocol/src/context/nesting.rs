@@ -307,10 +307,11 @@ pub enum SeverAction {
 
 // The MLS `group_context` extension that binds context parameters (including
 // parent lineage) into the child's cryptographic group identity is defined by
-// [`ScpContextExtension`](super::group_context_extension::ScpContextExtension)
+// [`ActorContextExtension`](super::group_context_extension::ActorContextExtension)
 // (spec §5.13.3). Its parent-governance hash is computed via
-// [`ScpContextExtension::parent_governance_hash`], which supersedes the earlier
-// `MlsGroupContextExtension` type that lived here.
+// `group_context_extension::parent_governance_hash` over the genesis `c`'s
+// `parents` member, which supersedes the earlier `MlsGroupContextExtension`
+// type that lived here.
 
 // ---------------------------------------------------------------------------
 // ContextNesting
@@ -595,10 +596,10 @@ impl ContextNesting {
 
     /// Returns the parent references for this nesting relationship.
     ///
-    /// Used by the runtime to assemble the child's
-    /// [`ScpContextExtension`](super::group_context_extension::ScpContextExtension)
-    /// (spec §5.13.3): the parent-governance hash is derived from these via
-    /// [`ScpContextExtension::parent_governance_hash`](super::group_context_extension::ScpContextExtension::parent_governance_hash).
+    /// The child's parent-governance hash is not derived from these: it is
+    /// over the genesis `c`'s `parents` member (spec §5.13.3 rule 5), which
+    /// [`parent_governance_hash`](super::group_context_extension::parent_governance_hash)
+    /// takes.
     #[must_use]
     pub fn parent_refs(&self) -> Vec<ParentRef> {
         self.parents.values().cloned().collect()
@@ -1361,7 +1362,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Parent references (used to assemble ScpContextExtension, spec §5.13.3)
+    // Parent references (used to assemble ActorContextExtension, spec §5.13.3)
     // -----------------------------------------------------------------------
 
     #[test]

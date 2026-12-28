@@ -277,7 +277,7 @@
       "gate": "gate-relayres-4",
       "priority": "P0",
       "severity": "major",
-      "status": "in-progress",
+      "status": "done",
       "files": [
         "crates/scp-transport/src/native/relay_publisher.rs",
         "crates/scp-transport/src/native/relay_querier.rs",
@@ -377,7 +377,7 @@
           "SCP-007",
           "SCP-378"
         ],
-        "withdrawn": "2026-11-02: the node backend design replaces relay-based resolution. Node backend execution plan code PR C6 deletes the code these stories shipped and the code comments that cite them; the status field records what shipped before the withdrawal."
+        "withdrawn": "2026-11-02: the node backend design replaces relay-based resolution. Node backend execution plan code PR C6 deletes the code these stories shipped and the code comments that cite them. The status `done` records the withdrawal, and before the withdrawal this story was `in-progress`."
       }
     },
     {
@@ -386,7 +386,7 @@
       "gate": "gate-relayres-5",
       "priority": "P1",
       "severity": "major",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-testing/tests/integration/relay_did_resolution.rs",
         "crates/scp-testing/tests/integration/mod.rs"
@@ -438,7 +438,7 @@
           "SCP-007",
           "SCP-378"
         ],
-        "withdrawn": "2026-11-02: the node backend design replaces relay-based resolution. Node backend execution plan code PR C6 deletes the code these stories shipped and the code comments that cite them; the status field records what shipped before the withdrawal."
+        "withdrawn": "2026-11-02: the node backend design replaces relay-based resolution. Node backend execution plan code PR C6 deletes the code these stories shipped and the code comments that cite them. The status `done` records the withdrawal, and before the withdrawal this story was `pending`."
       }
     },
     {
@@ -447,7 +447,7 @@
       "gate": "gate-relayres-6",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-transport/src/traits.rs",
         "crates/scp-transport/src/native/mod.rs",
@@ -508,7 +508,7 @@
           "SCP-007",
           "SCP-378"
         ],
-        "withdrawn": "2026-11-02: the node backend design replaces relay-based resolution. Node backend execution plan code PR C6 deletes the code these stories shipped and the code comments that cite them; the status field records what shipped before the withdrawal."
+        "withdrawn": "2026-11-02: the node backend design replaces relay-based resolution. Node backend execution plan code PR C6 deletes the code these stories shipped and the code comments that cite them. The status `done` records the withdrawal, and before the withdrawal this story was `pending`."
       }
     },
     {
@@ -517,7 +517,7 @@
       "gate": "gate-relayres-7",
       "priority": "P0",
       "severity": "major",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-node/src/config.rs",
         "crates/scp-node/src/self_host.rs",
@@ -573,7 +573,7 @@
           "SCP-007",
           "SCP-378"
         ],
-        "withdrawn": "2026-11-02: the node backend design replaces relay-based resolution. Node backend execution plan code PR C6 deletes the code these stories shipped and the code comments that cite them; the status field records what shipped before the withdrawal."
+        "withdrawn": "2026-11-02: the node backend design replaces relay-based resolution. Node backend execution plan code PR C6 deletes the code these stories shipped and the code comments that cite them. The status `done` records the withdrawal, and before the withdrawal this story was `pending`."
       }
     },
     {
@@ -582,7 +582,7 @@
       "gate": "gate-relayres-8",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-identity/src/backend.rs",
         "crates/scp-identity/src/lib.rs",
@@ -636,7 +636,7 @@
           "SCP-007",
           "SCP-378"
         ],
-        "withdrawn": "2026-11-02: the node backend design replaces relay-based resolution. Node backend execution plan code PR C6 deletes the code these stories shipped and the code comments that cite them; the status field records what shipped before the withdrawal."
+        "withdrawn": "2026-11-02: the node backend design replaces relay-based resolution. Node backend execution plan code PR C6 deletes the code these stories shipped and the code comments that cite them. The status `done` records the withdrawal, and before the withdrawal this story was `pending`."
       }
     },
     {
@@ -645,7 +645,7 @@
       "gate": "gate-relayres-9",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-relay-client/src/lib.rs",
         "crates/scp-transport/src/native/protocol.rs",
@@ -688,7 +688,7 @@
           "SCP-007",
           "SCP-378"
         ],
-        "withdrawn": "2026-11-02: the node backend design replaces relay-based resolution. Node backend execution plan code PR C6 deletes the code these stories shipped and the code comments that cite them; the status field records what shipped before the withdrawal."
+        "withdrawn": "2026-11-02: the node backend design replaces relay-based resolution. Node backend execution plan code PR C6 deletes the code these stories shipped and the code comments that cite them. The status `done` records the withdrawal, and before the withdrawal this story was `pending`."
       }
     },
     {
@@ -697,7 +697,7 @@
       "gate": "gate-relayres-10",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-transport/src/relay/key_event_validation.rs",
         "crates/scp-transport/src/relay/kel_registry.rs",
@@ -780,7 +780,7 @@
           "SCP-007",
           "SCP-378"
         ],
-        "withdrawn": "2026-11-02: the node backend design replaces relay-based resolution. Node backend execution plan code PR C6 deletes the code these stories shipped and the code comments that cite them; the status field records what shipped before the withdrawal."
+        "withdrawn": "2026-11-02: the node backend design replaces relay-based resolution. Node backend execution plan code PR C6 deletes the code these stories shipped and the code comments that cite them. The status `done` records the withdrawal, and before the withdrawal this story was `pending`."
       }
     }
   ]

@@ -28,7 +28,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use scp_client::{
-    ClientError, ContextStatus, LocalSigner, MemoryStorage, RelaySink, ScpClient, Storage,
+    ClientError, ContextStatus, LocalSigner, MemoryStorage, RelaySink, ScpClient, ScpClientConfig,
+    Storage,
 };
 use scp_clock::{Clock, SystemClock, TestClock};
 use scp_protocol::context::context_routing_id;
@@ -548,7 +549,14 @@ fn expect_construction_error_as(did: &str, storage: Arc<dyn Storage>) -> ClientE
     let clock: Arc<dyn Clock> = Arc::new(TestClock::new(seed(200)));
     // The injected sink is irrelevant: restore-on-construct fails before any
     // frame is sent. A throwaway null sink satisfies the signature.
-    match ScpClient::new(signer, storage, clock, Arc::new(NullSink)) {
+    match ScpClient::new(ScpClientConfig {
+        signer,
+        storage,
+        clock,
+        relay_sink: Arc::new(NullSink),
+        node_sockets: Arc::new(common::NoNodeSockets),
+        timer: std::sync::Arc::new(common::NoCadence),
+    }) {
         Ok(_) => panic!("construction must fail closed"),
         Err(e) => e,
     }

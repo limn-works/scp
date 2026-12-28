@@ -288,6 +288,10 @@ pub enum StorageInitError {
         /// The underlying `scp-platform` error rendered via `Display`.
         message: String,
     },
+    /// The build's `NODE_LIST_POINTER` breaks a rule its constructor
+    /// applies, so the SDK does not start (`09-security-model.md` §9.6.4):
+    /// `SCP-IDENT-1138`. Judged before any store opens.
+    ReleasePointerRefused(scp_ffi_common::release_pointer::ReleasePointerRefused),
 }
 
 impl StorageInitError {
@@ -312,6 +316,7 @@ impl StorageInitError {
         match self {
             Self::SqliteOpen { .. } => scp_ffi_common::error_codes::STORAGE_8004,
             Self::LockHeld { .. } => scp_ffi_common::error_codes::STORAGE_8005,
+            Self::ReleasePointerRefused(refusal) => refusal.code(),
         }
     }
 }
@@ -328,11 +333,30 @@ impl std::fmt::Display for StorageInitError {
                     "SQLCipher storage at {path} is held by another store: {message}"
                 )
             }
+            Self::ReleasePointerRefused(refusal) => write!(f, "{refusal}"),
         }
     }
 }
 
 impl std::error::Error for StorageInitError {}
+
+/// The class each construction failure raises: a store that did not open
+/// is a validation error carrying its `SCP-STORAGE-` code, and the build's
+/// refused release pointer is an identity error carrying `SCP-IDENT-1138`
+/// (`09-security-model.md` §9.6.4), the class the `UniFFI` bridge raises
+/// for the same failure.
+impl From<StorageInitError> for crate::error::ScpPyError {
+    fn from(err: StorageInitError) -> Self {
+        let message = err.to_string();
+        let code = err.code().to_owned();
+        match err {
+            StorageInitError::SqliteOpen { .. } | StorageInitError::LockHeld { .. } => {
+                Self::ValidationError { message, code }
+            }
+            StorageInitError::ReleasePointerRefused(_) => Self::IdentityError { message, code },
+        }
+    }
+}
 
 /// Concrete storage provider backing a [`PyBridgeInstance`].
 ///
@@ -655,6 +679,11 @@ impl PyBridgeInstance {
     /// [`StorageInitError::LockHeld`] if another store holds the directory's
     /// advisory lock.
     pub fn with_storage_py(cfg: StorageConfig) -> Result<Self, StorageInitError> {
+        // The build's release pointer is judged before any store opens: a
+        // pointer the constructor refuses never starts an SDK (spec 09
+        // §9.6.4), and a build with no pointer starts.
+        scp_ffi_common::release_pointer::judge_build_release_pointer()
+            .map_err(StorageInitError::ReleasePointerRefused)?;
         match cfg {
             StorageConfig::InMemory => Ok(Self::new_py().with_in_memory_storage()),
             StorageConfig::Sqlite { path, key } => {
@@ -4302,6 +4331,69 @@ mod tests {
             bi.storage_provider().is_some(),
             "with_storage_py(InMemory) must initialize the storage provider"
         );
+    }
+
+    /// A refused release pointer raises the identity class with
+    /// `SCP-IDENT-1138` (spec 09 §9.6.4), the class its code's prefix
+    /// names and the one every other bridge raises, while a store that did
+    /// not open stays a validation error.
+    ///
+    /// Mutant: the construction maps every `StorageInitError` to the
+    /// validation class.
+    #[test]
+    fn a_refused_release_pointer_raises_the_identity_class() {
+        let refused = StorageInitError::ReleasePointerRefused(
+            scp_ffi_common::release_pointer::ReleasePointerRefused::min_list_sequence_zero(),
+        );
+        assert!(matches!(
+            crate::error::ScpPyError::from(refused),
+            crate::error::ScpPyError::IdentityError { ref code, .. } if code == scp_ffi_common::error_codes::IDENT_1138
+        ));
+        let unopened = StorageInitError::SqliteOpen {
+            path: "/unwritable".to_owned(),
+            message: "permission denied".to_owned(),
+        };
+        assert!(matches!(
+            crate::error::ScpPyError::from(unopened),
+            crate::error::ScpPyError::ValidationError { ref code, .. } if code == scp_ffi_common::error_codes::STORAGE_8004
+        ));
+    }
+
+    /// The client construction judges the build's release pointer before
+    /// any store opens (spec 09 §9.6.4): it starts exactly where the
+    /// judgement passes, and otherwise refuses with that refusal and
+    /// `SCP-IDENT-1138`. The refused literal itself is covered in
+    /// `scp_ffi_common::release_pointer`.
+    ///
+    /// Mutant: the construction skips the judgement, so a refused build
+    /// starts.
+    #[test]
+    fn construction_judges_the_release_pointer() -> Result<(), String> {
+        let judged = scp_ffi_common::release_pointer::judge_build_release_pointer();
+        match (
+            PyBridgeInstance::with_storage_py(StorageConfig::InMemory),
+            judged,
+        ) {
+            (Ok(_), Ok(())) => {}
+            (Err(StorageInitError::ReleasePointerRefused(got)), Err(want)) => {
+                assert_eq!(got, want);
+                assert_eq!(
+                    StorageInitError::ReleasePointerRefused(got).code(),
+                    scp_ffi_common::error_codes::IDENT_1138
+                );
+            }
+            (built, judged) => {
+                return Err(format!(
+                    "construction {} where the judgement gave {judged:?}",
+                    if built.is_ok() {
+                        "started"
+                    } else {
+                        "failed otherwise"
+                    }
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// `from_open_failure` keeps the lock-still-held condition apart from

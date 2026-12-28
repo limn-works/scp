@@ -97,3 +97,27 @@ export interface OutletStreamCredit {
  * - `"absent"` — not held.
  */
 export type ContextStatus = "live" | "poisoned" | "absent";
+
+/** The node list a browser client holds (`09-security-model.md` §9.6.3). */
+export interface NodeList {
+  /** The record's sequence. */
+  readonly sequence: bigint;
+  /** The record's node URLs, in ascending byte order. */
+  readonly urls: string[];
+}
+
+/** What one node-list refresh did. */
+export interface NodeListRefresh {
+  /** `"adopted"`, `"unchanged"` or `"none-accepted"`. */
+  readonly outcome: "adopted" | "unchanged" | "none-accepted";
+  /** The adopted record's sequence; present only when `outcome` is `"adopted"`. */
+  readonly sequence?: bigint;
+  /** The sequence of the held record the refresh dropped, if it dropped one. */
+  readonly dropped?: bigint;
+  /** How many record copies the refresh refused. */
+  readonly rejected: number;
+  /** How many reads ended short of exhaustion. */
+  readonly unexhausted: number;
+  /** How many operators resolved to no adopted state. */
+  readonly unresolved: number;
+}
