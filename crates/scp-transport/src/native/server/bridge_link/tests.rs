@@ -949,7 +949,9 @@ async fn a_fan_out_burst_reaches_every_credited_session_of_a_reading_bridge() {
 
     let blob = vec![0x5A; node.server.config.max_blob_size];
     let mut listener = Listener::connect(node.addr).await;
-    listener.send(&publish("p", rid, &blob, None)).await;
+    listener
+        .send(&publish("p", rid, &blob, Some([0x77; 32])))
+        .await;
     assert!(matches!(listener.recv().await, RelayMessage::Ok { .. }));
     let mut reached = std::collections::BTreeSet::new();
     while reached.len() < usize::try_from(SESSIONS).unwrap() {
