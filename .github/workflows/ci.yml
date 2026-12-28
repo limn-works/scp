@@ -398,20 +398,6 @@ jobs:
       # below lists.
       sqlite-exit: ${{ (steps.filter.outputs.sqlite-exit == 'true' || steps.filter.outputs.toolchain == 'true') && steps.untested.outputs.changes != '[]' }}
     steps:
-      # The checkout then fetches what changed since the copy, in about a third of the time.
-      # .github/workflows/docs-checks-setup.yml saves it on `main`, and the checkout fetches
-      # everything when there is none. For the jobs a docs-only change waits for.
-      - &job-start
-        name: Restore a recent copy of the repository
-        continue-on-error: true
-        timeout-minutes: 1
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            .git
-            ${{ runner.temp }}/docs-checks
-          key: job-start-${{ github.run_id }}
-          restore-keys: job-start-
       - &bounded-git
         name: Bound the checkout's git fetch
         shell: bash
@@ -465,9 +451,14 @@ jobs:
           echo "$RUNNER_TEMP/bounded-git" >> "$GITHUB_PATH"
       # Depth 2: a pull_request run checks out the merge commit, whose first parent is
       # the base branch's head, and step native-c reads the base's Cargo.lock from it.
+      # Every other step compares file names or runs a script, so the checkout fetches the
+      # content of scripts/ and the root's files alone, and git fetches Cargo.lock when asked.
+      # Every job waits for this one.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 2
+          filter: blob:none
+          sparse-checkout: scripts
       # `shell: bash` runs the script under `-o pipefail`, so a lockfile the script
       # cannot read (exit 2) fails this job instead of reading as `changed=false`.
       - name: Detect a change to a package that compiles C
@@ -952,12 +943,13 @@ jobs:
     # Both steps may fail without failing the job, because GitHub would then skip every job
     # that needs it, and those compile every crate when they are given no snapshot.
     steps:
-      - *job-start
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         continue-on-error: true
         with:
-          fetch-depth: 2 # `locate` compares the commit with its parent
+          fetch-depth: 2 # `locate` compares the names of the commit's files with its parent's
+          filter: blob:none
+          sparse-checkout: scripts
       # `locate` warns and prints `{}` when the lookup fails, and each job then compiles
       # every crate. The lookup takes 5 to 25 s, so on a change to prose alone it prints
       # `null` at once, and a job that compiles after all looks up its own snapshot.
@@ -2433,7 +2425,20 @@ jobs:
       # `true` when the Rust tests that read prose passed here, so no job has to compile them.
       passed: ${{ steps.checks.outputs.passed }}
     steps:
-      - *job-start
+      # The checkout then fetches what changed since the copy, in about a third of the time.
+      # .github/workflows/docs-checks-setup.yml saves it on `main`, and the checkout fetches
+      # everything when there is none. The other jobs a docs-only change waits for read a few
+      # files and fetch those alone.
+      - name: Restore a recent copy of the repository
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            .git
+            ${{ runner.temp }}/docs-checks
+          key: job-start-${{ github.run_id }}
+          restore-keys: job-start-
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -2449,8 +2454,9 @@ jobs:
         run: |
           grep -qF 'Integration checklist (MANDATORY' AGENTS.md || { echo "AGENTS.md lost 'Integration checklist (MANDATORY'"; exit 1; }
           grep -qF 'NEVER modify enforcement files' AGENTS.md || { echo "AGENTS.md lost 'NEVER modify enforcement files'"; exit 1; }
-      # `[FILE …]` names every prose file a check reads. A change that edits prose and none of
-      # them cannot turn that check red, and leaves it out: scripts/ci-parallel.py.
+      # `[FILE …]` names every prose file a check reads, and `+` the list of tracked files. A
+      # change that edits prose and none of them cannot turn that check red, and leaves it out:
+      # scripts/ci-parallel.py.
       # A self-test runs before the scan it guards: it plants what the scan has to report, so
       # a green scan means it read the tree and not that it can no longer fail. In order:
       #   check-doc-citations       every `§N.M` citation in the artifacts that tell an agent
@@ -2474,8 +2480,8 @@ jobs:
       #                             installs no Rust: the gate proves rustup would dispatch to
       #                             the pin and skips running `rustc`. An agent also runs it
       #                             before a push, where a RUSTUP_TOOLCHAIN can fail it.
-      #   ci-gate --group docs      the self-test checks that read tracked Markdown or list
-      #                             tracked paths; ci-workflow-selftest runs the rest.
+      #   ci-gate --group docs,     the self-test checks that read tracked Markdown, and those
+      #   ci-gate --group paths     that list tracked paths; ci-workflow-selftest runs the rest.
       #   ci-prose-tests            the Rust tests that read a spec, from the programs
       #                             crate-snapshot.yml compiled on `main`, when this change
       #                             edits no file outside prose. On any other it ends at once.
@@ -2492,7 +2498,8 @@ jobs:
             'bash scripts/check-agent-verdict-criterion.sh; bash scripts/tests/agent-verdict-criterion/run-tests.sh' \
             'bash scripts/check-noop-spelling.sh --self-test; bash scripts/check-noop-spelling.sh' \
             'bash scripts/check-toolchain-wiring.sh' \
-            'bash scripts/tests/ci-gate/run-tests.sh --group docs' \
+            'python3.12 scripts/tests/ci-gate/ci_gate_selftest.py --group docs' \
+            '[+] python3.12 scripts/tests/ci-gate/ci_gate_selftest.py --group paths' \
             'python3 scripts/ci-prose-tests.py run --job rust-test-prose-testing --job rust-test-prose-protocol >> "$GITHUB_OUTPUT"'
 
   # ── Rust tests that read prose ──────────────────────────────────────────────

@@ -272,6 +272,9 @@
 # Usage: bash scripts/check-toolchain-wiring.sh
 set -euo pipefail
 
+# Its patterns are ASCII, and `git grep` reads the tree in half the time as bytes.
+export LC_ALL=C
+
 cd "$(dirname "$0")/.."
 
 WORKFLOW_DIR=".github/workflows"

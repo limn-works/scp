@@ -462,10 +462,11 @@ nothing:
                runs the build command in its own step, before the first step
                that runs the suite.
   group-partition
-               CI runs `--group docs` on every pull request and `--group rest`
-               only under the `code` output, so a check missing from GROUPS
-               would run in no job and a check in both would run twice. The
-               assertion fails unless the two groups name every check in
+               CI runs `--group docs` on every pull request, `--group paths`
+               when it adds or deletes a file or touches code, and `--group
+               rest` only under the `code` output, so a check missing from
+               GROUPS would run in no job and a check in two would run twice.
+               The assertion fails unless the groups name every check in
                CHECKS exactly once.
 
 Assertions over an aggregate's verdict read which jobs a scenario selects out
@@ -474,7 +475,7 @@ that expectation by calling `evaluate` in scripts/ci-aggregate-result.py, the
 same function whose verdict they then judged, so each one agreed with that
 function however it behaved.
 
-Run: python3 scripts/tests/ci-gate/ci_gate_selftest.py [--group docs|rest|all]
+Run: python3 scripts/tests/ci-gate/ci_gate_selftest.py [--group docs|paths|rest|all]
 """
 
 from __future__ import annotations
@@ -12966,7 +12967,7 @@ SCRIPT_UNREAD = re.compile(
 SCRIPT_READS_ROUTED_ELSEWHERE = {
     "scripts/tests/ci-gate/ci_gate_selftest.py": (
         "names paths as data for its checks; its `docs` group, which job docs-checks runs on "
-        "every event, holds each check that reads prose"
+        "every event, holds each check that reads prose, and its `paths` group each that lists it"
     ),
 }
 # A (script, token) pair that names a path the script creates in a scratch repository, or
@@ -18693,15 +18694,17 @@ CHECKS: dict[str, Callable[[Inputs], None]] = {
     "module-names": run_module_names,
 }
 
-# CRITERION for GROUPS: a check belongs to `docs` when a file outside the `code`
-# output's patterns can change its verdict — it opens such a file (any root-level
-# `*.md`, anything under `.docs/` or `.claude/`, a `*.md` under `docs/guides/`), or
-# it lists tracked paths, which a prose-only change adds to or removes from. Job
+# CRITERION for GROUPS: a check belongs to `docs` or `paths` when a file outside the `code`
+# output's patterns can change its verdict: to `docs` when it opens such a file (any
+# root-level `*.md`, anything under `.docs/` or `.claude/`, a `*.md` under `docs/guides/`),
+# and to `paths` when it only lists tracked paths, which a prose-only change adds to or
+# removes from. Job
 # ci-workflow-selftest runs `rest` under `needs.changes.outputs.code == 'true'`,
 # so a prose-only pull request skips it; a check in `rest` that read prose would
 # then let that pull request merge without the check ever reading the change.
-# Job docs-checks runs `docs` on every pull request. Every other
-# check opens only `.github/workflows/*`, `scripts/**`, `Cargo.toml` files and
+# Job docs-checks runs `docs` on every pull request, and `paths` on every one but a
+# prose-only change that adds and deletes no file; scripts/tests/ci-parallel fails when a
+# `paths` check opens prose. Every other check opens only `.github/workflows/*`, `scripts/**`, `Cargo.toml` files and
 # `crates/**`, which the `code` output selects. The docs checks:
 #   doc-command  `git ls-files '*.md'` and the text of every Markdown file it
 #                lists, to compare each documented `cargo doc` with job rust-doc.
@@ -18710,7 +18713,8 @@ CHECKS: dict[str, Callable[[Inputs], None]] = {
 #   binding-reads, script-reads
 #                the same listing, against what those tests read.
 GROUPS: dict[str, tuple[str, ...]] = {
-    "docs": ("doc-command", "prose-route", "binding-reads", "script-reads"),
+    "docs": ("doc-command",),
+    "paths": ("prose-route", "binding-reads", "script-reads"),
     "rest": (
         "timeout",
         "action-ref",
@@ -18766,15 +18770,15 @@ GROUPS: dict[str, tuple[str, ...]] = {
 def group_partition_gaps(
     checks: dict[str, Callable[[Inputs], None]], groups: dict[str, tuple[str, ...]]
 ) -> list[str]:
-    """Return each way `groups` fails to split `checks` into `docs` and `rest`.
+    """Return each way `groups` fails to split `checks`.
 
-    CRITERION: CI runs `--group docs` in one job and `--group rest` in another, so
-    a check in neither group runs in no job, and a check in both runs twice. The
-    two groups together must name every check, each exactly once.
+    CRITERION: CI runs `--group docs` and `--group paths` in one job and `--group rest`
+    in another, so a check in no group runs in no job, and a check in two runs twice. The
+    groups together must name every check, each exactly once.
     """
     gaps = []
-    if set(groups) != {"docs", "rest"}:
-        gaps.append(f"groups are {sorted(groups)}, not ['docs', 'rest']")
+    if set(groups) != {"docs", "paths", "rest"}:
+        gaps.append(f"groups are {sorted(groups)}, not ['docs', 'paths', 'rest']")
     assigned = [name for names in groups.values() for name in names]
     gaps += [f"{name} is in no group" for name in checks if name not in assigned]
     gaps += [f"{name} names no check" for name in sorted(set(assigned) - set(checks))]
@@ -18788,21 +18792,21 @@ def group_partition_gaps(
 def check_group_partition() -> None:
     gaps = group_partition_gaps(CHECKS, GROUPS)
     check(
-        "docs ∪ rest is every check, and docs ∩ rest is empty",
+        "the groups hold every check, and no check twice",
         not gaps,
         "; ".join(gaps),
     )
-    # Controls: a check registered in neither group, and one in both, each report.
+    # Controls: a check registered in no group, and one in two, each report.
     planted = {**CHECKS, "planted-unassigned": lambda _inputs: None}
     check(
-        "a check registered in neither group is reported",
+        "a check registered in no group is reported",
         "planted-unassigned is in no group" in group_partition_gaps(planted, GROUPS),
         f"{group_partition_gaps(planted, GROUPS)}",
     )
     shared = GROUPS["rest"][0]
-    overlap = {"docs": (*GROUPS["docs"], shared), "rest": GROUPS["rest"]}
+    overlap = {**GROUPS, "docs": (*GROUPS["docs"], shared)}
     check(
-        "a check registered in both groups is reported",
+        "a check registered in two groups is reported",
         f"{shared} is in more than one group" in group_partition_gaps(CHECKS, overlap),
         f"{group_partition_gaps(CHECKS, overlap)}",
     )
@@ -18838,12 +18842,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--group",
-        choices=("docs", "rest", "all"),
+        choices=("docs", "paths", "rest", "all"),
         default="all",
         help="run the checks GROUPS names under this group; `all` runs every check",
     )
     group = parser.parse_args(argv).group
-    print("group-partition — `--group docs` and `--group rest` run every check once")
+    print("group-partition — the groups together run every check once")
     check_group_partition()
     inputs = load_inputs()
     selected = [

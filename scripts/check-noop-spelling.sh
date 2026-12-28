@@ -83,6 +83,10 @@
 # real check.
 set -euo pipefail
 
+# The patterns name ASCII letters alone, and matching bytes takes a fifth of the time that
+# matching UTF-8 characters does.
+export LC_ALL=C
+
 # The one permitted spelling.
 CANONICAL='NoOp'
 
@@ -106,6 +110,11 @@ PERMITTED_RE="[Nn]${CANONICAL#N}[A-Z]\$"
 find_violations() {
     "$@" | { grep -vE "$PERMITTED_RE" || true; } |
         sed -E 's/:[^A-Z:]([Nn][Oo][Oo][Pp][A-Z])$/:\1/'
+}
+
+scan_tree() {
+    { git grep -I -l -z -i -F --untracked --exclude-standard "$CANONICAL" -- . || true; } |
+        xargs -0 -r grep -IHnoE "$SCAN_RE" --
 }
 
 self_test() {
@@ -180,7 +189,8 @@ main() {
     # tree but not yet staged, while still honouring .gitignore — so a local
     # run catches a violation before it is committed, and a CI run (where
     # everything is already tracked) sees exactly the same set.
-    violations="$(find_violations git grep -I -n -o -E --untracked --exclude-standard "$SCAN_RE" -- .)"
+    # The first search is for the four letters alone, which leaves few files to match.
+    violations="$(find_violations scan_tree)"
 
     if [ -z "$violations" ]; then
         echo "check-noop-spelling: OK (every identifier prefix spelled \`${CANONICAL}\`)."
