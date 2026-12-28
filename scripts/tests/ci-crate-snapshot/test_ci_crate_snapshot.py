@@ -923,7 +923,7 @@ class Workflows(unittest.TestCase):
         cls.rows = [
             {"os": job["runs-on"], "group": None, "name": job_id} | row
             for job_id, job in cls.writer["jobs"].items()
-            if job_id not in {"toolchain", IMAGE_JOB}
+            if job_id not in {"changes", "toolchain", IMAGE_JOB}
             for row in job.get("strategy", {"matrix": {"include": [{}]}})["matrix"]["include"]
         ]
 
