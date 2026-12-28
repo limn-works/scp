@@ -55,7 +55,7 @@
 #     passes the same pair naming `tools/uniffi-bindgen -> target`.
 #   * Check 4 (push runs) fails a job a push runs that writes no cache and that no
 #     writer needs, a writer that runs tests (`cargo nextest run` without `--no-run`,
-#     `wasm-pack test` without `-- --list`, a Gradle `test` task), one that lints with
+#     `wasm-pack test` without `-- --list`, `swift test`, a Gradle `test` task), one that lints with
 #     `-- -D warnings`, one that runs a repository gate script, one that uses an action
 #     outside setup, cache, upload and build (a remote one, and a local one the check
 #     does not know), and a companion job whose `if:` differs from the job it
@@ -118,6 +118,7 @@ FIXTURES=(
     "bad-push-runs-test"
     "bad-push-runs-clippy-deny"
     "bad-push-runs-wasm-test"
+    "bad-push-runs-swift-test"
     "bad-push-runs-gate-script"
     "bad-push-runs-gradle-test"
     "bad-push-runs-unknown-action"
@@ -181,6 +182,7 @@ EXPECTED_EXITS=(
     "1"
     "1"
     "1"
+    "1"
     "0"
     "0"
     "1"
@@ -215,11 +217,12 @@ EXPECTED_SUBSTRINGS=(
     "no leg writes it on a push to refs/heads/main"
     "cache group 'release': no leg writes it on a run of refs/heads/main"
     "stands in for scripts/check-examples-compile.sh in every cache-group writer"
-    "OK: 5 job(s) a push to refs/heads/main can run"
+    "OK: 6 job(s) a push to refs/heads/main can run"
     "job lint can run on a push to refs/heads/main, writes no cache"
     "\`cargo nextest run -p a --features x\` is a cargo command that runs tests or lints"
     "\`cargo clippy -p a -- -D warnings\` is a cargo command that runs tests or lints"
     "\`wasm-pack test --node crates/a\` runs wasm tests"
+    "\`swift test\` runs \`swift\`, which this check does not know"
     "\`bash scripts/check-examples-compile.sh\` runs \`bash\`, which this check does not know"
     "runs Gradle task(s) :a:test that are not compile"
     "uses actions/download-artifact@v4 on a push"

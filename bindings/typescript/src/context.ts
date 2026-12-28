@@ -85,7 +85,47 @@ export function _validateEconomicPolicyJson(json: string): void {
 
 // ---------------------------------------------------------------------------
 // Client-side validation (SCP-297, spec §18.11.9)
+//
+// Each validator applies the rule spec §18.11.9 gives the node's
+// `ContentPath::new`, `MimeType::new` and `validate_deploy_id`. The cases in
+// `tests/conformance/vectors/broadcast_content_inputs.json` pin the verdicts.
 // ---------------------------------------------------------------------------
+
+/** The code a refused content path throws (`.docs/standards/sdk-common.md`). */
+export const CONTENT_PATH_ERROR_CODE = "SCP-VALID-7500";
+
+/** The code a refused MIME type throws (`.docs/standards/sdk-common.md`). */
+export const MIME_TYPE_ERROR_CODE = "SCP-VALID-7501";
+
+/** The code a refused deploy ID throws (`.docs/standards/sdk-common.md`). */
+export const DEPLOY_ID_ERROR_CODE = "SCP-VALID-7502";
+
+/**
+ * Throws when `value` is not a string, or holds a UTF-16 surrogate with no
+ * partner: such a string has no UTF-8 form, so the bridge would receive a
+ * replacement character in its place.
+ */
+function _requireWellFormed(value: unknown, field: string, code: string): asserts value is string {
+  if (typeof value !== "string") {
+    throw new ValidationError(`${field} must be a string, got ${typeof value}`, "SCP-VALID-7005");
+  }
+  for (let i = 0; i < value.length; i++) {
+    const unit = value.charCodeAt(i);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i++;
+        continue;
+      }
+    }
+    if (unit >= 0xd800 && unit <= 0xdfff) {
+      throw new ValidationError(
+        `${field} must be valid UTF-8, but it holds the unpaired surrogate U+${_cpHex(unit)}`,
+        code,
+      );
+    }
+  }
+}
 
 /** Maximum content path length in bytes. */
 const MAX_CONTENT_PATH_BYTES = 1024;
@@ -170,33 +210,37 @@ function _contentPathStructureError(path: string): string | null {
 }
 
 /**
- * Validates a content path before FFI crossing (SCP-297).
+ * Validates a content path before any bridge call (SCP-297).
  *
- * Mirrors the Rust `ContentPath::new` validation from
- * `crates/scp-core/src/context/broadcast_content.rs`.
+ * Applies the rule spec §18.11.9 gives the node's `ContentPath::new`, after
+ * the same NFC normalization.
  *
- * @throws {ValidationError} If the path is invalid.
- * @internal Exported for testing.
+ * @throws {ValidationError} With `SCP-VALID-7500` if the path is invalid,
+ *   naming the rule it breaks.
+ * @internal
  */
 export function _validateContentPath(path: string): void {
-  // NFC-normalize before validation
+  _requireWellFormed(path, "ContentPath", CONTENT_PATH_ERROR_CODE);
   const normalized = path.normalize("NFC");
   const error = _contentPathStructureError(normalized) ?? _contentPathCharError(normalized);
-  if (error) throw new ValidationError(error, "SCP-VALID-7010");
+  if (error) throw new ValidationError(error, CONTENT_PATH_ERROR_CODE);
 }
 
 /**
- * Validates a MIME type before FFI crossing (SCP-297).
+ * Validates a MIME type before any bridge call (SCP-297).
  *
- * Mirrors the Rust `MimeType::new` validation from
- * `crates/scp-core/src/context/broadcast_content.rs`.
+ * Applies the rule spec §18.11.9 gives the node's `MimeType::new`: exactly
+ * `type/subtype`, each part RFC 7230 token characters, no parameters, no
+ * control characters.
  *
- * @throws {ValidationError} If the MIME type is invalid.
- * @internal Exported for testing.
+ * @throws {ValidationError} With `SCP-VALID-7501` if the MIME type is
+ *   invalid, naming the rule it breaks.
+ * @internal
  */
 export function _validateMimeType(contentType: string): void {
+  _requireWellFormed(contentType, "MimeType", MIME_TYPE_ERROR_CODE);
   if (!contentType) {
-    throw new ValidationError("MimeType must not be empty", "SCP-VALID-7011");
+    throw new ValidationError("MimeType must not be empty", MIME_TYPE_ERROR_CODE);
   }
   for (const ch of contentType) {
     const cp = ch.codePointAt(0) ?? 0;
@@ -204,59 +248,70 @@ export function _validateMimeType(contentType: string): void {
     if (cp <= 0x1f || cp === 0x7f || (cp >= 0x80 && cp <= 0x9f)) {
       throw new ValidationError(
         `MimeType must not contain control character U+${cp.toString(16).toUpperCase().padStart(4, "0")}`,
-        "SCP-VALID-7011",
+        MIME_TYPE_ERROR_CODE,
       );
     }
   }
   if (contentType.includes(";")) {
     throw new ValidationError(
       "MimeType must not contain parameters (';' not allowed)",
-      "SCP-VALID-7011",
+      MIME_TYPE_ERROR_CODE,
     );
   }
   const slashCount = [...contentType].filter((c) => c === "/").length;
   if (slashCount !== 1) {
     throw new ValidationError(
       "MimeType must be 'type/subtype' (exactly one '/')",
-      "SCP-VALID-7011",
+      MIME_TYPE_ERROR_CODE,
     );
   }
   const [typePart, subtypePart] = contentType.split("/", 2);
   if (!typePart || !subtypePart) {
-    throw new ValidationError("MimeType type and subtype must both be non-empty", "SCP-VALID-7011");
+    throw new ValidationError(
+      "MimeType type and subtype must both be non-empty",
+      MIME_TYPE_ERROR_CODE,
+    );
   }
   // RFC 7230 §3.2.6 tchar validation
   if (!TCHAR_RE.test(typePart)) {
-    throw new ValidationError("MimeType type part contains invalid characters", "SCP-VALID-7011");
+    throw new ValidationError(
+      "MimeType type part contains invalid characters",
+      MIME_TYPE_ERROR_CODE,
+    );
   }
   if (!TCHAR_RE.test(subtypePart)) {
     throw new ValidationError(
       "MimeType subtype part contains invalid characters",
-      "SCP-VALID-7011",
+      MIME_TYPE_ERROR_CODE,
     );
   }
 }
 
 /**
- * Validates a deploy ID before FFI crossing (SCP-297).
+ * Validates a deploy ID before any bridge call (SCP-297).
  *
- * Mirrors the Rust `validate_deploy_id` from
- * `crates/scp-core/src/context/broadcast_content.rs`.
+ * Applies the rule spec §18.11.9 gives the node's `validate_deploy_id`: 1 to
+ * 128 bytes of ASCII letters, digits, `-` and `_`.
  *
- * @throws {ValidationError} If the deploy ID is invalid.
- * @internal Exported for testing.
+ * @throws {ValidationError} With `SCP-VALID-7502` if the deploy ID is
+ *   invalid, naming the rule it breaks.
+ * @internal
  */
 export function _validateDeployId(deployId: string): void {
+  _requireWellFormed(deployId, "deploy_id", DEPLOY_ID_ERROR_CODE);
   if (!deployId) {
-    throw new ValidationError("deploy_id must not be empty", "SCP-VALID-7012");
+    throw new ValidationError("deploy_id must not be empty", DEPLOY_ID_ERROR_CODE);
   }
   if (new TextEncoder().encode(deployId).length > MAX_DEPLOY_ID_BYTES) {
-    throw new ValidationError(`deploy_id exceeds ${MAX_DEPLOY_ID_BYTES} bytes`, "SCP-VALID-7012");
+    throw new ValidationError(
+      `deploy_id exceeds ${MAX_DEPLOY_ID_BYTES} bytes`,
+      DEPLOY_ID_ERROR_CODE,
+    );
   }
   if (!/^[a-zA-Z0-9\-_]+$/.test(deployId)) {
     throw new ValidationError(
       "deploy_id must be ASCII alphanumeric, '-', or '_'",
-      "SCP-VALID-7012",
+      DEPLOY_ID_ERROR_CODE,
     );
   }
 }

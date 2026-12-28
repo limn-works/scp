@@ -19,7 +19,7 @@
 //!
 //! ## `now_secs` sourcing
 //!
-//! [`CaveatCounterApi::check_and_increment`] does not carry a timestamp (the
+//! [`CaveatCounterApi::reserve_chain`] does not carry a timestamp (the
 //! sliding rate-window needs one). The adapter sources it from the supervisor's
 //! injected clock ([`Supervisor::clock_ref`]) — the SAME clock the on-mailbox
 //! unary path stamps its `now_secs` from — so the two paths share one
@@ -40,7 +40,8 @@ use crate::context::actor::commands::OutletsCommand;
 use crate::context::supervisor::supervisor::Supervisor;
 use crate::store::StoreError;
 use crate::trust::caveat_counters::{CaveatCounterApi, CounterError};
-use scp_protocol::trust::caveat_counters::CounterExhausted;
+use scp_protocol::trust::caveat_counters::{ChainCounterCap, CounterExhausted};
+use scp_protocol::trust::caveats::InvocationCaveats;
 
 scp_runtime_types::pub_under_testing! {
     /// Concrete [`CaveatCounterApi`] implementation routing to the actor-owned
@@ -116,25 +117,22 @@ impl ActorClassSCaveatCounterAdapter {
     /// The outer `Result` carries the persist / transport INFRA outcome (a
     /// dispatch miss, a closed reply channel, or a fail-closed persist error);
     /// the inner `Result` carries the structured admission decision.
-    #[allow(clippy::too_many_arguments)]
     async fn reserve_via_actor(
         &self,
         context_id: &str,
         ucan_cid: &str,
-        kind: CaveatKind,
+        caveats: &InvocationCaveats,
+        ancestors: &[ChainCounterCap],
         amount: u64,
-        cap: u64,
-        window_secs: u32,
         now_secs: u64,
     ) -> Result<Result<(), CounterExhausted>, ContextError> {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let cmd = OutletsCommand::ReserveStreamCaveatCounter {
             context_id: context_id.to_owned(),
             ucan_cid: ucan_cid.to_owned(),
-            kind,
+            caveats: caveats.clone(),
+            ancestors: ancestors.to_vec(),
             amount,
-            cap,
-            window_secs,
             now_secs,
             reply: reply_tx,
         };
@@ -187,27 +185,18 @@ fn context_error_to_counter_store(err: &ContextError) -> CounterError {
 }
 
 impl CaveatCounterApi for ActorClassSCaveatCounterAdapter {
-    fn check_and_increment<'a>(
+    fn reserve_chain<'a>(
         &'a self,
         context_id: &'a str,
         ucan_cid: &'a str,
-        kind: CaveatKind,
+        caveats: &'a InvocationCaveats,
+        ancestors: &'a [ChainCounterCap],
         amount: u64,
-        cap: u64,
-        window_secs: u32,
     ) -> Pin<Box<dyn Future<Output = Result<(), CounterError>> + Send + 'a>> {
         Box::pin(async move {
             let now_secs = self.now_secs()?;
             match self
-                .reserve_via_actor(
-                    context_id,
-                    ucan_cid,
-                    kind,
-                    amount,
-                    cap,
-                    window_secs,
-                    now_secs,
-                )
+                .reserve_via_actor(context_id, ucan_cid, caveats, ancestors, amount, now_secs)
                 .await
             {
                 Ok(Ok(())) => Ok(()),
@@ -236,8 +225,6 @@ impl CaveatCounterApi for ActorClassSCaveatCounterAdapter {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
 
-    use scp_protocol::trust::CaveatKind;
-
     use super::ActorClassSCaveatCounterAdapter;
 
     use crate::trust::caveat_counters::{CaveatCounterApi, CounterError};
@@ -252,8 +239,12 @@ mod tests {
     #[tokio::test]
     async fn dropped_supervisor_fails_closed_as_store_error() {
         let adapter = ActorClassSCaveatCounterAdapter::new(std::sync::Weak::new());
+        let caveats = scp_protocol::trust::caveats::InvocationCaveats {
+            max_calls: Some(5),
+            ..scp_protocol::trust::caveats::InvocationCaveats::empty()
+        };
         let err = adapter
-            .check_and_increment(&ctx_key(), "cid-gone", CaveatKind::MaxCalls, 1, 5, 0)
+            .reserve_chain(&ctx_key(), "cid-gone", &caveats, &[], 0)
             .await
             .expect_err("a dropped Supervisor cannot enforce the cap");
         assert!(

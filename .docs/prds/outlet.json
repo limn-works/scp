@@ -713,9 +713,9 @@
         ".docs/specs/25-test-vectors.md",
         "tests/conformance/vectors/outlet_registration_v3.json"
       ],
-      "description": "ADR-066 decision 31 moves the \u00a75.4.1 preimage to `SCP-OUTLET-REGISTRATION-V3:`, which adds `reads_context_byte` after `kind_byte`, decision 35 adds `capabilities_hash` after it, and decision 33 adds the operator's `key_state_head` after `registered_at_be`, so no V2 signature verifies and the V2 vectors are obsolete (`25-test-vectors.md` \u00a725.24 amendment). This story covers the canonical outlet-registration vectors under V3. SCP-OUT-040 regenerates the fixture as `outlet_registration_v3.json`; this story cannot finish until that file exists. The V1 and V2 vector files are deleted, and their hashes sit in the rejection corpus, because keeping them risks tools validating against the wrong separator. The new vector file documents 12 test cases: minimal Query, minimal Action, Query with cost=None, Query with cost=0, Action with cost>0, registration with aggregate_schema, registration with max-size schema (64 KiB), registration with 100 test vectors, registration with LLM-backed impl hash, registration with remote-service impl hash, multi-caveat UCAN invocation, and a cross-context invocation. Each vector's signature is computed against the V3 preimage and stored alongside the input. The conformance test harness loads these vectors and validates them against every bridge (PyO3, UniFFI-Swift, UniFFI-Kotlin, NAPI).",
+      "description": "ADR-066 decision 31 moves the §5.4.1 preimage to `SCP-OUTLET-REGISTRATION-V3:`, which adds `reads_context_byte` after `kind_byte`, decision 35 adds `capabilities_hash` after it, and decision 33 adds the operator's `key_state_head` after `registered_at_be`, so no V2 signature verifies and the V2 vectors are obsolete (`25-test-vectors.md` §25.24 amendment). This story covers the canonical outlet-registration vectors under V3. SCP-OUT-040 regenerates the fixture as `outlet_registration_v3.json`; this story cannot finish until that file exists. The V1 and V2 vector files are deleted, and their hashes sit in the rejection corpus, because keeping them risks tools validating against the wrong separator. The new vector file documents 12 test cases: minimal Query, minimal Action, Query with cost=None, Query with cost=0, Action with cost>0, registration with aggregate_schema, registration with max-size schema (64 KiB), registration with 100 test vectors, registration with LLM-backed impl hash, registration with remote-service impl hash, multi-caveat UCAN invocation, and a cross-context invocation. Each vector's signature is computed against the V3 preimage and stored alongside the input. The conformance test harness loads these vectors and validates them against every bridge (PyO3, UniFFI-Swift, UniFFI-Kotlin, NAPI).",
       "acceptanceCriteria": [
-        "File tests/conformance/vectors/outlet_registration_v3.json contains the 12 test-vector entries the description names, each signed under the SCP-OUTLET-REGISTRATION-V3 preimage, which carries reads_context_byte and capabilities_hash after kind_byte and ends with the operator's key_state_head (05-contexts.md \u00a75.4.1 'Header and V3', ADR-066 decisions 31, 33, and 35)",
+        "File tests/conformance/vectors/outlet_registration_v3.json contains the 12 test-vector entries the description names, each signed under the SCP-OUTLET-REGISTRATION-V3 preimage, which carries reads_context_byte and capabilities_hash after kind_byte and ends with the operator's key_state_head (05-contexts.md §5.4.1 'Header and V3', ADR-066 decisions 31, 33, and 35)",
         "Each entry has fields: name, input (registration fields, the operator's key_state_head included), expected_preimage (hex-encoded), expected_signature (hex-encoded), operator_did, operator_public_key (hex)",
         "Neither tests/conformance/vectors/tool_registration_v1.json nor tests/conformance/vectors/outlet_registration_v2.json exists; the rejection corpus holds the V1 and V2 hashes",
         "Conformance test runs through every bridge: each V3 vector is sign-verifiable via the Rust core AND via each FFI bridge",
@@ -728,12 +728,13 @@
         "Implement a generator that reads the 12 test-vector specs and emits signed JSON",
         "Wire the new vectors into the conformance harness",
         "Add the negative V1-rejection test",
-        "Document the vectors in \u00a725",
+        "Document the vectors in §25",
         "Run the conformance suite across all bridges"
       ],
       "blockedBy": [
         "SCP-OUT-002",
-        "SCP-OUT-005"
+        "SCP-OUT-005",
+        "SCP-342"
       ],
       "sources": [
         {
@@ -746,7 +747,7 @@
         }
       ],
       "details": {
-        "auditNote": "Partially recovered (#2219), NOT done. LANDED + PASSING: the 12 SCP-OUTLET-REGISTRATION-V2 vectors + v1_rejection_corpus (tests/conformance/vectors/outlet_registration_v2.json) and the Rust-core sign-verify conformance suite (CONF-043..046 + conf_outlet_registration_v2_regen), re-ported from orphaned commit b5a25f142 and regenerated against main's CURRENT §5.4.1 canonical preimage (real kind_byte, description_hash, schema_hash over 3-field OutletSchema, cost_hash, catalog_hash). The orphaned goldens were stale (placeholder kind_byte 0x01, no description_hash/catalog_hash); regen changed every hash (e.g. minimal-query canonical_hash 6aeebe1b… → 40152a10…). §25.24 documents the vectors. UNMET: AC3 'a vector is sign-verifiable via each FFI bridge' — the §5.4.1 registration-signature scheme is unwired in production: register_outlet (registry.rs) neither computes nor verifies a registration signature, and the PyO3/NAPI/UniFFI bridges build OutletRegistration { signature: vec![] }. The suite therefore certifies the Rust core only, NOT the bridges. Wiring registration signing/verification through register_outlet + each bridge is tracked in #2229. WASM is genuinely N/A per ADR-057. Story stays in-progress until #2229 lands."
+        "auditNote": "Rewritten: the V2 vectors and their harness are gone. SCP-OUT-040 regenerated the fixture as tests/conformance/vectors/outlet_registration_v3.json (the 12 named cases plus six reads_context and declared_capabilities cases, and the V1 and V2 rejection corpus); conf_043_outlet_registration_v3_shape, conf_044_outlet_registration_v3_sign_verify, conf_045_outlet_registration_v1_v2_rejected and conf_046_outlet_registration_v3_matches_generator in crates/scp-testing/tests/integration/conformance.rs check criteria 1, 2, 3 and 5 through the Rust core, and 25-test-vectors.md documents the file (criterion 6). Criterion 4 is open: no bridge verifies an outlet registration's operator signature, because each bridge's outlet_register refuses with SCP-OUTLET-6036 under `// Stub — see SCP-342`, and SCP-342 criterion 8 gives verify_outlet_registration_signature its first production caller and its bridge exports and SDK wrappers. This story finishes once SCP-342 lands."
       }
     },
     {
@@ -1449,31 +1450,41 @@
       "gate": "gate-caveats",
       "priority": "P0",
       "severity": "major",
-      "status": "pending",
+      "status": "done",
       "files": [
+        ".docs/specs/07-trust-validation-and-capabilities.md",
+        "crates/scp-protocol/src/crypto/ucan/mod.rs",
+        "crates/scp-runtime-types/src/crypto/ucan/mint.rs",
+        "crates/scp-ffi/common/src/caveats.rs",
+        "crates/scp-ffi/common/src/ucan_errors.rs",
         "crates/scp-ffi/src/ucan.rs",
         "crates/scp-ffi/napi/src/ucan.rs",
-        "crates/scp-ffi/uniffi/src/scp.udl",
+        "crates/scp-ffi/napi/src/scp.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
         "bindings/python/scp_sdk/ucan.py",
+        "bindings/python/scp_sdk/scp.py",
         "bindings/typescript/src/ucan.ts",
+        "bindings/typescript/src/scp.ts",
         "bindings/swift/Sources/SCP/Ucan.swift",
-        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/Ucan.kt"
+        "bindings/swift/Sources/SCP/Scp.swift",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt"
       ],
-      "description": "Expose InvocationCaveats through all 3 FFI bridges (PyO3, UniFFI, NAPI) and 4 SDKs so apps can mint and delegate caveated tokens. Each SDK gets idiomatic constructors: Python InvocationCaveats(amount_max_per_call=100, ...); TypeScript const c: InvocationCaveats = { amountMaxPerCall: 100, ... }; Swift InvocationCaveats(amountMaxPerCall: 100, ...); Kotlin InvocationCaveats(amountMaxPerCall = 100, ...). Each SDK exposes `ucan.mint(caveats: InvocationCaveats, ...)` and `ucan.narrow(parent_token, child_caveats) -> child_token`. Mint-limit errors surface as SCP-OUTLET-6114. Round-trip fidelity enforced via conformance test (SDK-created caveat survives marshal-unmarshal through FFI and back).",
+      "description": "Expose InvocationCaveats through all 3 FFI bridges (PyO3, UniFFI, NAPI) and 4 SDKs so apps can mint and delegate caveated tokens (07-trust-validation-and-capabilities.md §7.3.8, \"Caller-supplied caveats at mint\"). Each SDK gets idiomatic constructors: Python InvocationCaveats(amount_max_per_call=100, ...); TypeScript const c: InvocationCaveats = { amountMaxPerCall: 100n, ... }; Swift InvocationCaveats(amountMaxPerCall: 100, ...); Kotlin InvocationCaveats(amountMaxPerCall = 100uL, ...). UCAN operations are methods on each SDK's SCP object: the mint call (`ucan_mint` / `ucanMint`) takes an optional caveats argument that the root token signs into its `nb`, and the delegate call (`ucan_delegate` / `ucanDelegate`) takes the child's caveats overlay, which the core mint folds onto the parent's set and checks with narrow(parent, child); the delegation is the narrow step, so no separate narrow call exists. Mint-limit errors surface as SCP-OUTLET-6114. Round-trip fidelity enforced via conformance test (SDK-created caveat survives marshal-unmarshal through FFI and back).",
       "acceptanceCriteria": [
         "Every FFI bridge has an InvocationCaveats marshalling shim that round-trips all 12 fields",
-        "Python: InvocationCaveats dataclass with optional fields; ucan.mint accepts caveats param; ucan.narrow(parent, child_caveats) returns a new token",
-        "TypeScript: InvocationCaveats type; ucan.mint + ucan.narrow match",
-        "Swift: InvocationCaveats struct; ucan.mint + ucan.narrow match",
-        "Kotlin: InvocationCaveats data class; ucan.mint + ucan.narrow match",
+        "Python: InvocationCaveats dataclass with optional fields; SCP.ucan_mint accepts a caveats argument; SCP.ucan_delegate(..., caveats=child_caveats) returns a new token whose nb is the parent's set narrowed by the child caveats",
+        "TypeScript: InvocationCaveats type; SCP.ucanMint and SCP.ucanDelegate take caveats the same way",
+        "Swift: InvocationCaveats struct; SCP.ucanMint and SCP.ucanDelegate take caveats the same way",
+        "Kotlin: InvocationCaveats data class; SCP.ucanMint and SCP.ucanDelegate take caveats the same way",
         "Mint-limit violation in any SDK returns SCP-OUTLET-6114 'caveat-mint-limit-exceeded'",
-        "A conformance test per SDK: build a caveats object in the SDK; pass to ucan.mint; decode the returned JWT; assert nb field matches the input caveats",
+        "A conformance test per SDK: build a caveats object in the SDK; pass to the mint call; decode the returned JWT; assert nb field matches the input caveats",
         "cargo test --workspace && pytest && bun test && swift test && gradle test -Pscp.uniffi.cargoFeatures=testing all green"
       ],
       "actionItems": [
+        "Add the caveats field to the core MintParams and DelegateParams",
         "Add InvocationCaveats marshalling to each FFI bridge",
         "Add SDK types per language",
-        "Wire ucan.mint + ucan.narrow",
+        "Wire the caveats argument through ucan_mint and ucan_delegate",
         "Add the round-trip conformance test",
         "Document on each SDK"
       ],
@@ -1488,7 +1499,7 @@
         }
       ],
       "details": {
-        "auditNote": "Downgraded from done (audit): SDK-level InvocationCaveats pass-through on ucan.mint/ucan.narrow is absent across all 4 SDKs (no caveats param, no InvocationCaveats type, no narrow entry point). Spec section 7.3.8 defines the caveat surface; the SDK mint/narrow deferral is tracked in #2221."
+        "auditNote": "Downgraded from done (audit): SDK-level InvocationCaveats pass-through was absent across all 4 SDKs. Rewritten: the story named `ucan.mint` and `ucan.narrow`, but UCAN operations are methods on each SDK's SCP object (`ucan_mint`, `ucan_delegate`), and a delegation is the narrow step, so the criteria name the mint and delegate calls; the Kotlin file `Ucan.kt` does not exist and the wrappers live in `SCP.kt`."
       }
     },
     {

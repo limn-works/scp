@@ -35,6 +35,7 @@ import uniffi.scp.DidDocument
 import uniffi.scp.Event
 import uniffi.scp.Identity
 import uniffi.scp.InviteMemberOutcome
+import uniffi.scp.InvocationCaveats
 import uniffi.scp.KeyCustodyProvider
 import uniffi.scp.McpAllowlistState
 import uniffi.scp.McpInvokeResult
@@ -489,33 +490,57 @@ class SCP internal constructor(
         payload = payload,
     )
 
-    /** Forwards to [NativeScp.broadcastPublishAsset] on [inner]. */
+    /**
+     * Validates the asset's path and content type and [deployId] (spec
+     * section 18.11.9, SCP-297), then forwards to
+     * [NativeScp.broadcastPublishAsset] on [inner].
+     *
+     * @throws ScpException.Validation with [CONTENT_PATH_ERROR_CODE],
+     *   [MIME_TYPE_ERROR_CODE] or [DEPLOY_ID_ERROR_CODE] before any bridge
+     *   call when the path, the content type or [deployId] is invalid.
+     */
     suspend fun broadcastPublishAsset(
         handle: ContextHandle,
         identity: Identity,
         asset: AssetEntry,
         deployId: String?,
-    ): PublishResult =
-        inner.broadcastPublishAsset(
+    ): PublishResult {
+        requireValidAsset(asset.path, asset.contentType)
+        requireValidDeployId(deployId)
+        return inner.broadcastPublishAsset(
             handle = handle,
             identity = identity,
             asset = asset,
             deployId = deployId,
         )
+    }
 
-    /** Forwards to [NativeScp.broadcastPublishAssets] on [inner]. */
+    /**
+     * Validates every asset's path and content type and [deployId] (spec
+     * section 18.11.9, SCP-297), then forwards to
+     * [NativeScp.broadcastPublishAssets] on [inner].
+     *
+     * @throws ScpException.Validation with [CONTENT_PATH_ERROR_CODE],
+     *   [MIME_TYPE_ERROR_CODE] or [DEPLOY_ID_ERROR_CODE] before any bridge
+     *   call when a path, a content type or [deployId] is invalid.
+     */
     suspend fun broadcastPublishAssets(
         handle: ContextHandle,
         identity: Identity,
         assets: List<AssetEntry>,
         deployId: String?,
-    ): BatchPublishResult =
-        inner.broadcastPublishAssets(
+    ): BatchPublishResult {
+        for (asset in assets) {
+            requireValidAsset(asset.path, asset.contentType)
+        }
+        requireValidDeployId(deployId)
+        return inner.broadcastPublishAssets(
             handle = handle,
             identity = identity,
             assets = assets,
             deployId = deployId,
         )
+    }
 
     /**
      * Forwards to [NativeScp.broadcastSubscribe] on [inner].
@@ -2413,13 +2438,22 @@ class SCP internal constructor(
         )
     }
 
-    /** Forwards to [NativeScp.ucanDelegate] on [inner]. */
+    /**
+     * Forwards to [NativeScp.ucanDelegate] on [inner].
+     *
+     * [caveats] is the child's invocation-caveats overlay (spec 07 §7.3.8,
+     * "Caller-supplied caveats at mint"): each field it sets replaces the
+     * parent's value and must narrow it, and each field it leaves `null`
+     * inherits the parent's value.
+     */
+    @Suppress("LongParameterList")
     suspend fun ucanDelegate(
         handle: ContextHandle,
         delegatorDid: String,
         delegateeDid: String,
         parentToken: String,
         capabilities: List<String>,
+        caveats: InvocationCaveats? = null,
     ): UcanToken =
         inner.ucanDelegate(
             handle = handle,
@@ -2427,20 +2461,29 @@ class SCP internal constructor(
             delegateeDid = delegateeDid,
             parentToken = parentToken,
             capabilities = capabilities,
+            caveats = caveats,
         )
 
-    /** Forwards to [NativeScp.ucanMint] on [inner]. */
+    /**
+     * Forwards to [NativeScp.ucanMint] on [inner].
+     *
+     * [caveats] is the invocation-caveat set the root token signs into its
+     * `nb` (spec 07 §7.3.8, "Caller-supplied caveats at mint"); a set that
+     * breaks a mint limit throws `SCP-OUTLET-6114`.
+     */
     suspend fun ucanMint(
         handle: ContextHandle,
         memberDid: String,
         capabilities: List<String>,
         proofs: List<String>?,
+        caveats: InvocationCaveats? = null,
     ): UcanToken =
         inner.ucanMint(
             handle = handle,
             memberDid = memberDid,
             capabilities = capabilities,
             proofs = proofs,
+            caveats = caveats,
         )
 
     /**
@@ -2643,4 +2686,25 @@ class SCP internal constructor(
         // by the typed `StorageConfig` enum. There is no zero-argument
         // factory that silently selects a backend.
     }
+}
+
+/**
+ * Throws [ScpException.Validation] with [CONTENT_PATH_ERROR_CODE] or
+ * [MIME_TYPE_ERROR_CODE] when [path] or [contentType] breaks the rule spec
+ * section 18.11.9 gives the node (SCP-297).
+ */
+private fun requireValidAsset(
+    path: String,
+    contentType: String,
+) {
+    contentPathRefusal(path)?.let { throw ScpException.Validation(msg = it, code = CONTENT_PATH_ERROR_CODE) }
+    mimeTypeRefusal(contentType)?.let { throw ScpException.Validation(msg = it, code = MIME_TYPE_ERROR_CODE) }
+}
+
+/**
+ * Throws [ScpException.Validation] with [DEPLOY_ID_ERROR_CODE] when [deployId]
+ * is present and breaks the rule spec section 18.11.9 gives the node (SCP-297).
+ */
+private fun requireValidDeployId(deployId: String?) {
+    deployId?.let(::deployIdRefusal)?.let { throw ScpException.Validation(msg = it, code = DEPLOY_ID_ERROR_CODE) }
 }

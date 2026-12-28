@@ -247,6 +247,26 @@ pub enum UcanError {
     /// (`SCP-OUTLET-6110`) with slug `authorization.time-box-violation`.
     #[error("caveat time-box violation: {0}")]
     CaveatTimeBoxViolation(String),
+
+    /// A mint or a delegation was given invocation caveats that fail a
+    /// §7.3.8 mint-time check: a mint limit, a mask wider than its field, the
+    /// root `origin_kind` consistency check, or an `origin_kind` that
+    /// disagrees with the delegated stem family
+    /// (`07-trust-validation-and-capabilities.md` §7.3.8, "Caller-supplied
+    /// caveats at mint"). Nothing is signed.
+    ///
+    /// Maps to error code [`crate::CODE_AUTHORIZATION_ATTENUATION`]
+    /// (`SCP-OUTLET-6114`) with the slug from
+    /// [`crate::trust::caveats::CaveatMintError::slug`].
+    #[error("caveat mint refused: {0}")]
+    CaveatMintLimit(crate::trust::caveats::CaveatMintError),
+
+    /// A mint or a delegation was given invocation caveats for a token whose
+    /// capability set carries no outlet stem. Invocation caveats bind outlet
+    /// invocation only (§7.3.8, "Invocation caveats are OUTLET-SCOPED"), so
+    /// the set is refused rather than dropped, and nothing is signed.
+    #[error("invocation caveats given for a token that grants no outlet capability")]
+    CaveatsOnNonOutletToken,
 }
 
 // ---------------------------------------------------------------------------

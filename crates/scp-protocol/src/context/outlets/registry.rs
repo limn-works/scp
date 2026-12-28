@@ -880,6 +880,30 @@ mod tests {
         );
     }
 
+    /// An outlet whose id spells a built-in MCP tool name is refused at
+    /// registration (§5.4.1, reserved outlet ids), so no listed outlet can
+    /// share a name with a built-in.
+    #[test]
+    fn register_outlet_refuses_an_outlet_id_reserved_for_a_builtin_tool() {
+        let role_state = test_role_state("did:dht:z6MkCreator");
+        for reserved in crate::context::outlets::RESERVED_OUTLET_IDS {
+            let mut registry = OutletRegistry::new();
+            let err = register_outlet(
+                &mut registry,
+                &role_state,
+                valid_registration(reserved),
+                "did:dht:z6MkCreator",
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&err, OutletError::InputValidationFailed { message }
+                    if message.contains("reserved for a built-in tool")),
+                "{reserved}: {err:?}"
+            );
+            assert!(!registry.contains(reserved), "{reserved} was installed");
+        }
+    }
+
     #[test]
     fn register_outlet_rejects_empty_operator_did() {
         let role_state = test_role_state("did:dht:z6MkCreator");

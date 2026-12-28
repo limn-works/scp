@@ -24,9 +24,21 @@ name: Crate snapshot
 #
 # This is a separate workflow and not part of cache-warm.yml because a cache-warm.yml job
 # compiles nothing when its entry exists, and saves its entry only when the job ends.
+#
+# Job `docker-image` compiles inside the container image's own build and archives what that
+# left. It runs on both events, because each pull request's image recompiles its changes.
+# No other job runs on a pull request.
 
 on:
   merge_group:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "Dockerfile"
+      - ".github/workflows/crate-snapshot.yml"
+      - "scripts/ci-crate-snapshot.py"
 
 permissions:
   contents: read
@@ -494,6 +506,70 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: crate-snapshot-native-c-universal2
+          path: ${{ runner.temp }}/snapshot.tar.zst
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+
+  docker-image:
+    name: Snapshot docker-image-${{ matrix.binary }}
+    if: >-
+      github.event_name == 'merge_group' ||
+      (github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: crate-snapshot-docker-image-${{ matrix.binary }}-${{ github.ref }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { binary: scp-relay, stage: relay-builder }
+          - { binary: scp-node, stage: node-builder }
+    steps:
+      - *bounded-git
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Pull the buildkit image
+        uses: ./.github/actions/pull-image
+        with:
+          image: mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+          cleanup: false
+      # Nothing is restored first, so the image holds no unit the binary does not use. Both
+      # arguments are the ones ci.yml's docker-image job passes. The export is the
+      # stage's whole file system in one file, because an export to a directory hung when
+      # this was written.
+      - name: Compile the binary inside the container image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        env:
+          DOCKER_BUILD_SUMMARY: "false"
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          context: .
+          target: ${{ matrix.stage }}
+          build-args: |
+            CARGO_PROFILE_RELEASE_OPT_LEVEL=0
+            NODE_BUILDER_BASE=sources
+          outputs: type=tar,dest=${{ runner.temp }}/image.tar
+      # The archiving step reads the workspace's manifests with cargo.
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/cargo-fetch
+      - name: Archive what the build compiled
+        env:
+          BINARY: ${{ matrix.binary }}
+          ONLY: ${{ github.event_name == 'pull_request' && '--ours-only' || '' }}
+        run: |
+          tar -xf "$RUNNER_TEMP/image.tar" build
+          mv build target
+          CARGO_HOME="$PWD/target/cargo-home" python3 scripts/ci-crate-snapshot.py save --compiled $ONLY \
+            --name "docker-image-$BINARY" --archive "$RUNNER_TEMP/snapshot.tar.zst"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: crate-snapshot-docker-image-${{ matrix.binary }}
           path: ${{ runner.temp }}/snapshot.tar.zst
           compression-level: 0
           retention-days: 14

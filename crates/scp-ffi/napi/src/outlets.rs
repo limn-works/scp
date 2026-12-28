@@ -601,14 +601,20 @@ pub(crate) async fn outlet_invoke_on(
         use scp_core::crypto::ucan::validate::CaveatResolver as _;
         scp_core::crypto::ucan::validate::TokenNbCaveatResolver
             .resolve_caveats(&invocation_ucan_token)
-            .map(
-                |caveats| scp_core::context::outlets::InvocationCaveatBinding {
+            .map(|caveats| {
+                scp_ffi_common::invocation_caveat_binding(
+                    &invocation_ucan_token,
                     caveats,
-                    ucan_cid: scp_core::crypto::ucan::revoke::compute_revocation_cid(
-                        &invocation_ucan_token.encoded,
-                    ),
-                },
-            )
+                    proof_tokens.as_deref(),
+                )
+            })
+            .transpose()
+            .map_err(|e| {
+                napi::Error::from(ScpNapiError::Permission {
+                    message: format!("invocation UCAN chain for outlet '{outlet_id}': {e}"),
+                    code: codes::PERM_3001.to_owned(),
+                })
+            })?
     };
 
     // Snapshot the bridge-owned outlet registry and (optionally) the

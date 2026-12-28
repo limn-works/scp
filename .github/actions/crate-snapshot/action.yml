@@ -10,17 +10,21 @@ description: >-
   ./.github/actions/crate-snapshot-finish, then ./.github/actions/rust-cache,
   which restores its group only when `finish` found no complete archive. Any other leg places it after
   ./.github/actions/rust-cache. The job needs `actions: read`. The snapshot is
-  the one named after the calling job and its matrix values, joined by `-`.
+  the one named after the calling job and its matrix values, or input `leg`, joined by `-`.
 inputs:
   artifacts:
     description: The crate-snapshots job's `found` output, which maps a snapshot to its artifact.
     required: true
+  leg:
+    description: What the snapshot's name holds after the job's, in place of every matrix value.
+    required: false
+    default: ""
   background:
     description: Set to `true` to return at once and leave ./.github/actions/crate-snapshot-finish to wait.
     required: false
     default: "false"
   toolchain-file:
-    description: The file that names the toolchain ./.github/actions/rust-toolchain installs next.
+    description: The file that names the toolchain ./.github/actions/rust-toolchain installs next. Empty when the job installs none.
     required: false
     default: rust-toolchain.toml
 runs:
@@ -30,7 +34,7 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-        SNAPSHOT_LEG: ${{ join(matrix.*, '-') }}
+        SNAPSHOT_LEG: ${{ inputs.leg || join(matrix.*, '-') }}
         SNAPSHOT_ARTIFACTS: ${{ inputs.artifacts }}
         SNAPSHOT_BACKGROUND: ${{ inputs.background }}
         SNAPSHOT_TOOLCHAIN: ${{ inputs.toolchain-file }}

@@ -199,11 +199,15 @@ The leaf and the action carry the registration header of §5.4.1, not the regist
 
 ### 5.4.1 Outlet Registration Wire Format
 
-Outlet registrations are serialized as MessagePack (§17.5) and stored in the context's outlet registry. The canonical structure:
+Outlet registrations are serialized as MessagePack (§17.5) and stored in the context's outlet registry.
+**Reserved outlet ids.** `send_message`, `read_messages` and `list_members` are reserved. They name the built-in tools an MCP server exposes for every context beside the context's outlets (`08-products-and-apps-in-the-graph.md` §8.5). If an outlet could carry one of these ids, it would be listed under a built-in's name, and a call meant for the outlet could run the built-in. A registration whose `outlet_id` is reserved is invalid, and a member refuses an outlet leaf, a `RegisterOutlet` action or a registration body that carries one.
+
+The canonical structure:
 
 ```
 OutletRegistration {
   outlet_id:        String,          // Unique within the context. Format: [a-z0-9_-], max 128 chars.
+                                     // Not a reserved outlet id (below).
   kind:             OutletKind,      // Query or Action. See §5.4.2. Absent = Action (fail-safe).
   reads_context:    u8,              // ContextReadAreas the executor reads (below). Absent = 0x0F (fail-safe).
   declared_capabilities: Vec<String>, // §5.3.1 capability names the executor exercises through the invoker's

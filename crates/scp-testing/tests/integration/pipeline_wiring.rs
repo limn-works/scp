@@ -7263,6 +7263,169 @@ fn mcp_resource_access_is_answered_from_real_role_state() {
     );
 }
 
+/// Whether the production `validate_builtin_access` in `code` reads the
+/// context's role state through the bridge's `gate_role_state` from the
+/// provider's own bridge instance, passes that value to
+/// `BuiltinTool::check_call`, and returns that call's verdict as its tail, as
+/// [`answers_resource_access_from_live_role_state`] pins
+/// `validate_resource_access`.
+///
+/// Between the `use` of `AccessRefusal` and the `bi` binding the body may hold
+/// only the refusal a bridge whose send is the SCP-048 stub returns for
+/// `send_message`, which grants nothing. When `lifecycle` is true the body
+/// must hold [`LIFECYCLE_GATE`] between the read and the tail.
+fn answers_builtin_access_from_live_role_state(code: &str, lifecycle: bool) -> bool {
+    const USE: &str = "use scp_mcp::server::AccessRefusal;";
+    const SEND_STUB: &str = "if tool == scp_mcp::namespace::BuiltinTool::SendMessage { return \
+                             Err(AccessRefusal::Unsupported( BUILTIN_SEND_UNAVAILABLE.to_owned(), )); }";
+    const BIND: &str = "let bi = self.upgrade_bi().map_err(AccessRefusal::Unreadable)?;";
+    const TAIL: &str = "let access = tool.check_call(&role_state, &self.agent_did, context_id); \
+                        access.map_err(AccessRefusal::Denied) }";
+    const READS: [&str; 2] = [
+        "let role_state = Self::gate_role_state(&bi, context_id)?;",
+        "let role_state = gate_role_state(&bi, context_id)?;",
+    ];
+    fn_body(code, "validate_builtin_access").is_some_and(|body| {
+        let Some(before_tail) = body.trim_end().strip_suffix(TAIL) else {
+            return false;
+        };
+        let mut before_tail = before_tail.trim_end();
+        if lifecycle {
+            match before_tail.strip_suffix(LIFECYCLE_GATE) {
+                Some(rest) => before_tail = rest.trim_end(),
+                None => return false,
+            }
+        }
+        READS.iter().any(|read| {
+            before_tail
+                .strip_suffix(read)
+                .map(str::trim_end)
+                .and_then(|rest| rest.strip_suffix(BIND))
+                .map(str::trim_end)
+                .map(|rest| rest.strip_suffix(SEND_STUB).map_or(rest, str::trim_end))
+                .and_then(|rest| rest.strip_suffix(USE))
+                .is_some_and(|signature| {
+                    signature.trim_end().ends_with('{') && signature.matches('{').count() == 1
+                })
+        })
+    })
+}
+
+/// Whether `BuiltinTool::check_call` in `src` (`scp-mcp`'s server) maps
+/// `send_message` to `messages:write` and the two read tools to
+/// `messages:read` in their own arms, and grants exactly when
+/// `member_has_capability` holds that capability.
+fn builtin_arms_name_their_capability(src: &str) -> bool {
+    const ARMS: &str = "let (capability, label) = match self { Self::SendMessage => \
+                        (Capability::MessagesWrite, \" \"), Self::ReadMessages | \
+                        Self::ListMembers => (Capability::MessagesRead, \" \"), };";
+    const GRANT: &str = "if role_state.member_has_capability(agent, &capability) { Ok(()) } else {";
+    fn_body(&production_code(src), "check_call").is_some_and(|body| {
+        body.find(ARMS)
+            .is_some_and(|at| body[at + ARMS.len()..].trim_start().starts_with(GRANT))
+    })
+}
+
+/// A built-in tool is a context operation checked against role state, never
+/// an outlet (ADR-015 criterion 2). Each bridge's `validate_builtin_access`
+/// must answer from the role state its `gate_role_state` read, and
+/// `check_call` must name the capability each tool requires, so a bridge that
+/// answers `Ok(())` or reads a stand-in role state, or a swapped arm, turns
+/// this red.
+#[test]
+fn mcp_builtin_access_is_answered_from_real_role_state() {
+    for (bridge, src, lifecycle) in [
+        (
+            "PyO3",
+            include_str!("../../../../crates/scp-ffi/src/mcp.rs"),
+            false,
+        ),
+        (
+            "NAPI",
+            include_str!("../../../../crates/scp-ffi/napi/src/mcp.rs"),
+            false,
+        ),
+        (
+            "UniFFI",
+            include_str!("../../../../crates/scp-ffi/uniffi/src/bridge.rs"),
+            true,
+        ),
+    ] {
+        assert!(
+            answers_builtin_access_from_live_role_state(&production_code(src), lifecycle),
+            "{bridge}'s production `validate_builtin_access` must read the context's role \
+             state through `gate_role_state` from its own bridge instance and return \
+             `BuiltinTool::check_call`'s verdict on it (lifecycle gate required: {lifecycle})"
+        );
+    }
+    assert!(
+        builtin_arms_name_their_capability(include_str!(
+            "../../../../crates/scp-mcp/src/server.rs"
+        )),
+        "`BuiltinTool::check_call` must require `messages:write` for `send_message` and \
+         `messages:read` for `read_messages` and `list_members`, and grant only when \
+         `member_has_capability` holds it"
+    );
+}
+
+/// The built-in gates must go red on a body that grants without the check, on
+/// a stand-in role state, and on swapped arms.
+#[test]
+fn mcp_builtin_gates_refuse_their_regressions() {
+    const BODY: &str = "fn validate_builtin_access(&self, context_id: &str, tool: BuiltinTool) \
+        -> Result<(), AccessRefusal> {\n    use scp_mcp::server::AccessRefusal;\n    \
+        let bi = self.upgrade_bi().map_err(AccessRefusal::Unreadable)?;\n    \
+        let role_state = gate_role_state(&bi, context_id)?;\n    \
+        let access = tool.check_call(&role_state, &self.agent_did, context_id);\n    \
+        access.map_err(AccessRefusal::Denied)\n}\n";
+    const ARMS: &str = "pub fn check_call(self, role_state: &ContextRoleState, agent: &str) \
+        -> Result<(), String> {\n    let (capability, label) = match self {\n        \
+        Self::SendMessage => (Capability::MessagesWrite, \"messages:write\"),\n        \
+        Self::ReadMessages | Self::ListMembers => (Capability::MessagesRead, \"messages:read\"),\n    \
+        };\n    if role_state.member_has_capability(agent, &capability) {\n        Ok(())\n    \
+        } else {\n        Err(label.to_owned())\n    }\n}\n";
+    assert!(answers_builtin_access_from_live_role_state(
+        &production_code(BODY),
+        false
+    ));
+    assert!(builtin_arms_name_their_capability(ARMS));
+    for regression in [
+        BODY.replace(
+            "let access = tool.check_call(&role_state, &self.agent_did, context_id);",
+            "let access: Result<(), String> = Ok(());",
+        ),
+        BODY.replace(
+            "let role_state = gate_role_state(&bi, context_id)?;",
+            "let role_state = ContextRoleState::default();",
+        ),
+        BODY.replace(
+            "use scp_mcp::server::AccessRefusal;",
+            "use scp_mcp::server::AccessRefusal; return Ok(());",
+        ),
+    ] {
+        assert_ne!(regression, BODY);
+        assert!(
+            !answers_builtin_access_from_live_role_state(&production_code(&regression), false),
+            "{regression}"
+        );
+    }
+    let swapped = ARMS
+        .replace("Capability::MessagesWrite", "Capability::Placeholder")
+        .replace("Capability::MessagesRead", "Capability::MessagesWrite")
+        .replace("Capability::Placeholder", "Capability::MessagesRead");
+    let always = ARMS.replace(
+        "if role_state.member_has_capability(agent, &capability) {",
+        "if true || role_state.member_has_capability(agent, &capability) {",
+    );
+    for regression in [swapped, always] {
+        assert_ne!(regression, ARMS);
+        assert!(
+            !builtin_arms_name_their_capability(&regression),
+            "{regression}"
+        );
+    }
+}
+
 // ===========================================================================
 // Durable saga journal — production supervisor construction (§17.16 / ADR-049)
 // ===========================================================================

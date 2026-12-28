@@ -2198,6 +2198,7 @@ PUSH_PLAIN_PROGRAMS = frozenset(
         "sdkmanager",
         "yes",
         "dpkg-query",
+        "tar",
         "tsup",
     }
 )
@@ -2208,6 +2209,7 @@ VERSION_ARGUMENTS = frozenset({"--version", "-version", "-V", "-VV"})
 # about the tree beyond its own outputs existing.
 PUSH_SCRIPTS = {
     "scripts/ci-crate-snapshot.py": "looks up, restores or saves compiled crates, asserting nothing",
+    "scripts/ci-date-by-content.py": "sets source files' modification times, asserting nothing",
     "scripts/compile-examples.sh": "compiles every example target, asserting nothing",
     "scripts/generate-uniffi-kotlin.sh": "builds the UniFFI library and generates Kotlin",
     "scripts/uniffi-bindgen.sh": "builds tools/uniffi-bindgen and generates Kotlin with it",
@@ -2271,6 +2273,8 @@ def push_command_problem(
     if program in PYTHON_PROGRAMS:
         if args[:2] in (["-m", "venv"], ["-m", "pip"]) or args[:1] == ["-c"]:
             return None
+        if args and normalize_path(cwd, args[0]) in PUSH_SCRIPTS:
+            return None
         return f"`{' '.join(words)}` runs Python that is not a venv, pip or inline `-c`"
     if program in ("cargo", "cross"):
         rest = args[1:] if args and args[0].startswith("+") else args
@@ -2299,6 +2303,8 @@ def push_command_problem(
             f"only compiling (`cargo test` needs `--no-run` or `-- --list`, `cargo clippy` "
             f"takes nothing after `--`)"
         )
+    if program == "swift" and args[:1] == ["build"]:
+        return None
     if program == "maturin" and args and args[0] in ("develop", "build"):
         return None
     if program == "wasm-pack" and args:

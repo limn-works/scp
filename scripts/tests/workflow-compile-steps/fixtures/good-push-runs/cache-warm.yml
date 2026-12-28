@@ -31,3 +31,14 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - working-directory: bindings/kotlin
         run: ./gradlew --init-script ../../warm.gradle warmDependencyCache :a:testClasses :a:jar 
+  swift:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 scripts/ci-date-by-content.py bindings/swift/Sources
+      - working-directory: bindings/swift
+        run: swift build --build-tests
+      - uses: actions/cache/save@v4
+        with:
+          key: swift-${{ hashFiles('bindings/swift/**') }}
+          path: bindings/swift/.build

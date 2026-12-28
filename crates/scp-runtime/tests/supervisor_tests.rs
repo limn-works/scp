@@ -13220,6 +13220,15 @@ impl scp_platform::traits::KeyCustody for LockCheckingCustody {
         self.inner.dh_agree(key, peer_public).await
     }
 
+    async fn decapsulate(
+        &self,
+        key: &scp_platform::KeyHandle,
+        enc: &[u8],
+    ) -> Result<scp_crypto::mlkem1024p384::KemSharedSecret, scp_platform::PlatformError> {
+        self.check("decapsulate");
+        self.inner.decapsulate(key, enc).await
+    }
+
     async fn derive_pseudonym(
         &self,
         key: &scp_platform::KeyHandle,
@@ -19421,6 +19430,7 @@ async fn xctx_saga_prepare_b_confused_deputy_aborts_no_execution() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
     let token = scp_runtime_types::crypto::ucan::mint::mint_ucan(
         &params,

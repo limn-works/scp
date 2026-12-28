@@ -148,6 +148,7 @@ async fn validate_ucan_accepts_valid_token() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -197,6 +198,7 @@ async fn validate_ucan_rejects_tampered_signature() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let mut token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -268,6 +270,7 @@ async fn validate_ucan_accepts_delegated_token() {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         },
         &custody_creator,
         &scp_clock::SystemClock,
@@ -293,6 +296,7 @@ async fn validate_ucan_accepts_delegated_token() {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         },
         &custody_delegator,
         &scp_clock::SystemClock,
@@ -361,6 +365,7 @@ async fn validate_ucan_rejects_broken_chain_aud_iss_mismatch() {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         },
         &custody_creator,
         &scp_clock::SystemClock,
@@ -386,6 +391,7 @@ async fn validate_ucan_rejects_broken_chain_aud_iss_mismatch() {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         },
         &custody_b,
         &scp_clock::SystemClock,
@@ -446,6 +452,7 @@ async fn validate_ucan_rejects_unresolvable_proof() {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         },
         &custody,
         &scp_clock::SystemClock,
@@ -504,6 +511,7 @@ async fn validate_ucan_rejects_wrong_issuer() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -564,6 +572,7 @@ async fn validate_ucan_rejects_wrong_root_issuer_in_chain() {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         },
         &custody_non_creator,
         &scp_clock::SystemClock,
@@ -589,6 +598,7 @@ async fn validate_ucan_rejects_wrong_root_issuer_in_chain() {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         },
         &custody_delegator,
         &scp_clock::SystemClock,
@@ -655,6 +665,7 @@ async fn validate_ucan_rejects_audience_mismatch() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -712,6 +723,7 @@ async fn validate_ucan_rejects_missing_capability() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -766,6 +778,7 @@ async fn validate_ucan_accepts_wildcard_capability_grant() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -832,6 +845,7 @@ async fn validate_ucan_rejects_widened_capabilities_in_delegation() {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         },
         &custody_creator,
         &scp_clock::SystemClock,
@@ -857,6 +871,7 @@ async fn validate_ucan_rejects_widened_capabilities_in_delegation() {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         },
         &custody_delegator,
         &scp_clock::SystemClock,
@@ -922,6 +937,7 @@ async fn validate_ucan_rejects_capability_outside_ceiling() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -982,6 +998,7 @@ async fn validate_ucan_rejects_nonce_replay() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1050,6 +1067,7 @@ async fn validate_ucan_rejects_revoked_token() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1108,6 +1126,7 @@ async fn validate_ucan_revocation_uses_content_hash_cid() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1168,6 +1187,7 @@ async fn validate_ucan_rejects_expired_token() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let clock = scp_clock::TestClock::new(scp_clock::SystemClock.now_secs());
@@ -1268,6 +1288,7 @@ async fn parse_and_validate_roundtrip() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let minted = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1335,6 +1356,7 @@ async fn full_pipeline_mint_delegate_parse_validate() {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         },
         &custody_creator,
         &scp_clock::SystemClock,
@@ -1366,6 +1388,7 @@ async fn full_pipeline_mint_delegate_parse_validate() {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         },
         &custody_delegator,
         &scp_clock::SystemClock,
@@ -1548,6 +1571,7 @@ async fn validate_ucan_accepts_self_delegation_with_key_scope() {
         key_scope: Some("#active".to_owned()),
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1614,6 +1638,7 @@ async fn validate_ucan_accepts_matching_key_scope() {
         key_scope: Some("#agent".to_owned()),
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1677,6 +1702,7 @@ async fn validate_ucan_rejects_mismatched_key_scope() {
         key_scope: Some("#agent".to_owned()), // Says #agent
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1736,6 +1762,7 @@ async fn validate_ucan_skips_key_scope_check_when_absent() {
         key_scope: None, // No key scope: legacy token
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1795,6 +1822,7 @@ async fn validate_ucan_scoped_ucan_cannot_be_exercised_by_wrong_key() {
         key_scope: Some("#agent".to_owned()),
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1871,6 +1899,7 @@ async fn validate_ucan_step8_rejects_smuggled_out_of_ceiling_attestation() {
         key_scope: None,
         signing_key_id: None,
         ceiling: Some(mint_ceiling),
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1930,6 +1959,7 @@ async fn validate_ucan_step8_accepts_multi_attestation_all_in_ceiling() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1990,6 +2020,7 @@ async fn validate_ucan_ceiling_violation_does_not_consume_nonce() {
         key_scope: None,
         signing_key_id: None,
         ceiling: Some(mint_ceiling),
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2061,6 +2092,7 @@ async fn evaluate_ucan_does_not_consume_nonce_but_validate_does() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2165,6 +2197,7 @@ async fn evaluate_ucan_reports_bad_signature() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2233,6 +2266,7 @@ async fn evaluate_ucan_reports_out_of_ceiling_attestation() {
         key_scope: None,
         signing_key_id: None,
         ceiling: Some(mint_ceiling),
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2298,6 +2332,7 @@ async fn evaluate_ucan_reports_revoked_token() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2366,6 +2401,7 @@ async fn evaluate_ucan_reports_expired_token() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let clock = scp_clock::TestClock::new(scp_clock::SystemClock.now_secs());
@@ -2452,6 +2488,7 @@ async fn evaluate_ucan_partial_struct_for_ungranted_capability_is_stable() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2530,6 +2567,7 @@ async fn evaluate_ucan_none_capability_valid_token_all_true() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2598,6 +2636,7 @@ async fn evaluate_ucan_none_capability_out_of_ceiling_reports_false() {
         key_scope: None,
         signing_key_id: None,
         ceiling: Some(mint_ceiling),
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2674,6 +2713,7 @@ async fn evaluate_ucan_none_vs_some_for_ungranted_invoked_capability() {
         key_scope: None,
         signing_key_id: None,
         ceiling: None,
+        caveats: None,
     };
 
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2793,6 +2833,7 @@ async fn mint_delegate_validate_outlet(
             key_scope: None,
             signing_key_id: None,
             ceiling: Some(outlet_ceiling()),
+            caveats: None,
         },
         &custody_creator,
         &scp_clock::SystemClock,
@@ -2824,6 +2865,7 @@ async fn mint_delegate_validate_outlet(
             key_scope: None,
             signing_key_id: None,
             ceiling: Some(outlet_ceiling()),
+            caveats: None,
         },
         &custody_delegator,
         &scp_clock::SystemClock,
@@ -2931,6 +2973,7 @@ async fn hand_built_delegated_outlet_token_with_nb_none_is_still_rejected() {
             key_scope: None,
             signing_key_id: None,
             ceiling: Some(outlet_ceiling()),
+            caveats: None,
         },
         &custody_creator,
         &scp_clock::SystemClock,

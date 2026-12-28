@@ -710,6 +710,18 @@ impl TestingCallbackCustody {
         env.spawn_future(async move { this.run_dh_agree(key_id, peer_public).await })
     }
 
+    /// The JS entry point of [`Self::run_decapsulate`].
+    #[napi(js_name = "decapsulate")]
+    pub fn decapsulate<'env>(
+        &self,
+        env: &'env napi::Env,
+        key_id: String,
+        enc: Buffer,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Buffer>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.run_decapsulate(key_id, enc).await })
+    }
+
     /// The JS entry point of [`Self::run_destroy_key`].
     #[napi(js_name = "destroyKey")]
     pub fn destroy_key<'env>(
@@ -838,6 +850,27 @@ impl TestingCallbackCustody {
         let key = testing_handle(&key_id)?;
         self.adapter()?
             .dh_agree(&key, &peer_public)
+            .await
+            .map(|shared| Buffer::from(shared.as_bytes().to_vec()))
+            .map_err(custody_err)
+    }
+
+    /// Runs the adapter's `decapsulate` for `key_id` over `enc` and returns
+    /// the 32-byte KEM shared secret the bridge read from the host.
+    ///
+    /// `enc` reaches the adapter unchanged, so the adapter's own check of its
+    /// length and P-384 part is the one that runs.
+    ///
+    /// # Errors
+    ///
+    /// The code
+    /// [`custody_failure_code`](scp_core::error_codes::custody_failure_code)
+    /// assigns to the custody error, as production reports it.
+    pub async fn run_decapsulate(&self, key_id: String, enc: Buffer) -> napi::Result<Buffer> {
+        use scp_platform::KeyCustody;
+        let key = testing_handle(&key_id)?;
+        self.adapter()?
+            .decapsulate(&key, &enc)
             .await
             .map(|shared| Buffer::from(shared.as_bytes().to_vec()))
             .map_err(custody_err)

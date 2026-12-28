@@ -315,7 +315,9 @@
         }
       ],
       "details": {
-        "superseded_by": ["RCTX-046"],
+        "superseded_by": [
+          "RCTX-046"
+        ],
         "phase": 2,
         "crate": "scp-node"
       }
@@ -774,8 +776,15 @@
       ],
       "details": {
         "phase": 2,
-        "crates": ["scp-ffi", "scp-ffi-napi", "scp-ffi-uniffi"],
-        "bindings": ["typescript", "python"]
+        "crates": [
+          "scp-ffi",
+          "scp-ffi-napi",
+          "scp-ffi-uniffi"
+        ],
+        "bindings": [
+          "typescript",
+          "python"
+        ]
       }
     },
     {
@@ -838,8 +847,17 @@
       ],
       "details": {
         "phase": 2,
-        "crates": ["scp-ffi", "scp-ffi-napi", "scp-ffi-uniffi"],
-        "bindings": ["typescript", "python", "swift", "kotlin"]
+        "crates": [
+          "scp-ffi",
+          "scp-ffi-napi",
+          "scp-ffi-uniffi"
+        ],
+        "bindings": [
+          "typescript",
+          "python",
+          "swift",
+          "kotlin"
+        ]
       }
     },
     {
@@ -848,7 +866,7 @@
       "gate": "gate-http-3",
       "priority": "P1",
       "severity": "moderate",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-ffi/common/src/custody_request.rs",
         "crates/scp-ffi/common/src/custody_file.rs",
@@ -868,7 +886,7 @@
         "bindings/swift/Sources/SCP/Governance.swift",
         "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/bridge/CoroutineBridge.kt"
       ],
-      "description": "Two SDK fixes. (a) The custody request vocabulary of \u00a73.2.2 names the two values a caller passes to create an identity: 'encrypted_file' selects FileKeyCustody at $HOME/.scp/keys.bin sealed under SCP_KEY_PASSPHRASE, and 'os_keystore' selects the host key store reached through a KeyCustodyProvider the caller passes to identity_create_with_custody. Every PyO3, NAPI and UniFFI identity-creating entry point accepts both and fails closed on every other input with the code \u00a73.2.2 states: SCP-IDENT-1003 for 'os_keystore' with no provider, SCP-IDENT-1005 for a provider with any other value, SCP-VALID-7005 for every other string ('file', 'platform', 'software' and 'callback' included), SCP-IDENT-1008 for 'in_memory' in a build without the testing feature, and SCP-VALID-7009 for a testing_seed with any value other than 'in_memory'. No backward-compatible alias exists for 'file', 'platform' or 'callback', because nothing has shipped. An identity created through identity_create_with_custody reports the custody label 'os_keystore'. The four SDK custody types carry the two values and no other member. (b) Swift and Kotlin demand identity/identityHandle on publish methods, while Python and TypeScript default to the context creator. Make identity optional in Swift and Kotlin publish methods, defaulting to the context creator. Per \u00a73.2.2 (custody request vocabulary), \u00a73.10 (identity resolution), ADR-006 (platform adapter), and ADR-025 (Apple platform adapter) and ADR-027 (Android platform adapter), whose 2026-10-10 amendments name 'os_keystore'. Amended 2026-10-10: this story previously kept 'file' on the PyO3 bridge, returned SCP-IDENT-1003 for 'platform', 'software' and 'callback', and labelled a provider-backed identity 'callback'.",
+      "description": "Two SDK fixes. (a) The custody request vocabulary of §3.2.2 names the two values a caller passes to create an identity: 'encrypted_file' selects FileKeyCustody at $HOME/.scp/keys.bin sealed under SCP_KEY_PASSPHRASE, and 'os_keystore' selects the host key store reached through a KeyCustodyProvider the caller passes to identity_create_with_custody. Every PyO3, NAPI and UniFFI identity-creating entry point accepts both and fails closed on every other input with the code §3.2.2 states: SCP-IDENT-1003 for 'os_keystore' with no provider, SCP-IDENT-1005 for a provider with any other value, SCP-VALID-7005 for every other string ('file', 'platform', 'software' and 'callback' included), SCP-IDENT-1008 for 'in_memory' in a build without the testing feature, and SCP-VALID-7009 for a testing_seed with any value other than 'in_memory'. No backward-compatible alias exists for 'file', 'platform' or 'callback', because nothing has shipped. An identity created through identity_create_with_custody reports the custody label 'os_keystore'. The four SDK custody types carry the two values and no other member. (b) Swift's Context.broadcastPublish and Kotlin's BroadcastBridgeOps.publish demand an identity, while the Swift and Kotlin asset publish methods already take an optional one. A Swift Context holds the identity it was created or joined with, and a Kotlin CoroutineBridge records the identity handle each context handle was created or joined with through its ContextBridge; every Swift and Kotlin publish method takes an optional identity and signs with that identity when the caller passes none. A Kotlin publish that names no identity handle on a context the bridge holds none for throws SCP-VALID-7004 before any FFI call. The Python and TypeScript SDKs take the author's DID as a required argument on every publish method, so (b) changes neither. Per §3.2.2 (custody request vocabulary), §3.10 (identity resolution), ADR-006 (platform adapter), and ADR-025 (Apple platform adapter) and ADR-027 (Android platform adapter), whose 2026-10-10 amendments name 'os_keystore'. Amended 2026-12-27: (b) previously said Python and TypeScript default the publishing identity to the context creator; both take the author's DID as a required argument, and Kotlin's default came from a caller-set BroadcastBridgeOps.defaultIdentityHandle that this story replaces with the context's own identity. Amended 2026-10-10: this story previously kept 'file' on the PyO3 bridge, returned SCP-IDENT-1003 for 'platform', 'software' and 'callback', and labelled a provider-backed identity 'callback'.",
       "acceptanceCriteria": [
         "The PyO3, NAPI and UniFFI identity_create entry points, in a build with the testing feature, resolve custody='encrypted_file' to a FileKeyCustody at $HOME/.scp/keys.bin sealed under SCP_KEY_PASSPHRASE",
         "On the PyO3, NAPI and UniFFI bridges, custody='os_keystore' with no KeyCustodyProvider returns SCP-IDENT-1003 and builds no key custody",
@@ -882,23 +900,23 @@
         "Every custody-string rejection on the PyO3, NAPI and UniFFI bridges names 'encrypted_file' and 'os_keystore' as the accepted values and names identity_create_with_custody for 'os_keystore', and none names 'file', 'platform', 'software' or 'callback' as a value to pass",
         "The doc comment of IDENT_1003 in crates/scp-ffi/common/src/error_codes.rs names one condition: 'os_keystore' requested with no KeyCustodyProvider",
         "The Python CustodyType in bindings/python/scp_sdk/types.py, the TypeScript CustodyType in bindings/typescript/src/identity.ts, the Swift CustodyType in bindings/swift/Sources/SCP/Types.swift and the Kotlin CustodyType in bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/Types.kt each carry exactly the members encrypted_file and os_keystore",
-        "Swift publish methods accept optional identity parameter (defaults to context creator)",
-        "Kotlin publish methods accept optional identityHandle parameter (defaults to context creator)",
-        "Unit test on each of the PyO3, NAPI and UniFFI bridges: each row of the \u00a73.2.2 fail-closed table returns that row's code",
+        "Swift Context.broadcastPublish, broadcastPublishAsset and broadcastPublishAssets accept an optional identity parameter that defaults to the identity the Context was created or joined with",
+        "Kotlin BroadcastBridgeOps.publish, publishAsset and publishAssets accept an optional identityHandle parameter that defaults to the identity handle the context was created or joined with through the same CoroutineBridge, and throw SCP-VALID-7004 before any FFI call when the bridge holds none",
+        "Unit test on each of the PyO3, NAPI and UniFFI bridges: each row of the §3.2.2 fail-closed table returns that row's code",
         "Unit test: Python custody=CustodyType.ENCRYPTED_FILE creates an identity in a build with the testing feature",
         "Unit test: Python custody='platform' raises an error carrying SCP-VALID-7005",
         "Unit test: Swift publish without explicit identity succeeds",
         "Unit test: Kotlin publish without explicit identityHandle succeeds"
       ],
       "actionItems": [
-        "Add one shared custody request parser to scp-ffi-common that accepts 'encrypted_file' and 'os_keystore', accepts 'in_memory' only in a testing build, and returns the \u00a73.2.2 code for every other input",
+        "Add one shared custody request parser to scp-ffi-common that accepts 'encrypted_file' and 'os_keystore', accepts 'in_memory' only in a testing build, and returns the §3.2.2 code for every other input",
         "Route the PyO3, NAPI and UniFFI identity-creating entry points through that parser and one custody factory, adding an encrypted_file arm on NAPI and UniFFI",
         "Label a provider-backed identity 'os_keystore' and a file-backed identity 'encrypted_file' on every bridge",
         "Rewrite the IDENT_1003 doc comment and every custody rejection message to name the two request values",
         "Rename the SDK custody type members in Python, TypeScript, Swift and Kotlin to the two request values, and regenerate the Swift bindings",
-        "Make identity parameter optional in Swift Governance.swift publish methods",
-        "Make identityHandle parameter optional in Kotlin CoroutineBridge.kt publish methods",
-        "Add unit tests for every row of the \u00a73.2.2 fail-closed table on each bridge and in Python",
+        "Make the identity parameter optional in the Swift Governance.swift publish methods, defaulting to Context.identity",
+        "Make the identityHandle parameter optional in the Kotlin CoroutineBridge.kt publish methods, defaulting to the identity handle ContextBridge recorded for the context handle",
+        "Add unit tests for every row of the §3.2.2 fail-closed table on each bridge and in Python",
         "Add unit tests for optional identity in Swift and Kotlin"
       ],
       "blockedBy": [
@@ -945,48 +963,43 @@
       "gate": "gate-http-3",
       "priority": "P2",
       "severity": "moderate",
-      "status": "pending",
+      "status": "done",
       "files": [
         "bindings/python/scp_sdk/context.py",
+        "bindings/python/scp_sdk/scp.py",
+        "bindings/python/scp_sdk/server.py",
         "bindings/typescript/src/context.ts",
+        "bindings/typescript/src/scp.ts",
+        "bindings/typescript/src/server.ts",
         "bindings/swift/Sources/SCP/Governance.swift",
-        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/bridge/CoroutineBridge.kt"
+        "bindings/swift/Sources/SCP/Scp.swift",
+        "bindings/swift/Sources/SCP/Server.swift",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/Types.kt",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/SCP.kt",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/Server.kt",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/bridge/CoroutineBridge.kt",
+        "crates/scp-ffi/common/src/error_codes.rs",
+        "crates/scp-protocol/src/context/broadcast_content.rs",
+        "tests/conformance/vectors/broadcast_content_inputs.json",
+        ".docs/standards/sdk-common.md"
       ],
-      "description": "Validate ContentPath, MimeType, and deploy_id at the SDK layer before crossing the FFI boundary, producing clear language-native error messages instead of opaque Rust errors. ContentPath validation: reject traversal patterns (.., ./, //), backslashes, null bytes, control characters, percent-encoded bytes, query strings, fragments; enforce leading slash, max 1024 bytes. MimeType validation: reject CRLF, control characters; enforce type/subtype form. deploy_id validation: 1-128 bytes, ASCII alphanumeric plus '-' and '_'. Per §18.11.9.",
+      "description": "Validate ContentPath, MimeType, and deploy_id at the SDK layer before any bridge call, producing a typed error that names the field and the rule it breaks instead of an opaque Rust error. Each validator applies the rule spec 18 §18.11.9 gives the node's validators in scp-protocol (ContentPath::new, MimeType::new, validate_deploy_id). ContentPath: NFC-normalize first; require a leading '/' and at most 1024 UTF-8 bytes; reject backslashes, '%', '?', '#', null bytes, C0 and C1 control characters and DEL, non-ASCII whitespace and formatting characters, '//', a trailing slash other than the root, and '.' or '..' segments. MimeType: reject an empty value, control characters and ';' parameters; require exactly one '/' with a non-empty type and subtype of RFC 7230 token characters other than '%'. deploy_id: 1 to 128 bytes of ASCII letters, digits, '-' and '_'. A string that holds an unpaired UTF-16 surrogate has no UTF-8 form, so the validator refuses it with the field's code. The call sites are every SDK's broadcast asset publish and batch asset publish (path, content type and deploy_id), deploy commit and deploy rollback (deploy_id), and site projection enable (index_path). A refusal carries SCP-VALID-7500 (ContentPath), SCP-VALID-7501 (MimeType) or SCP-VALID-7502 (deploy_id), registered in .docs/standards/sdk-common.md with one meaning in every SDK. One shared table of cases, tests/conformance/vectors/broadcast_content_inputs.json, holds the verdict for each input; each SDK's tests and an scp-protocol test run it, so an SDK that disagrees with the node fails. Amended 2026-12-27: the codes moved from SCP-VALID-7010/7011/7012, which the native registry gives to UCAN validation; the Kotlin validators live in Types.kt; the call sites now include the Swift Scp extension, the Kotlin SCP wrapper, the four Server files and index_path.",
       "acceptanceCriteria": [
-        "Python context.py validates ContentPath before FFI call",
-        "TypeScript context.ts validates ContentPath before FFI call",
-        "Swift Governance.swift validates ContentPath before FFI call",
-        "Kotlin CoroutineBridge.kt validates ContentPath before FFI call",
-        "ContentPath validation rejects '..' traversal in all 4 SDKs",
-        "ContentPath validation rejects backslashes in all 4 SDKs",
-        "ContentPath validation rejects null bytes in all 4 SDKs",
-        "ContentPath validation enforces leading '/' in all 4 SDKs",
-        "ContentPath validation enforces max 1024 bytes in all 4 SDKs",
-        "MimeType validation rejects CRLF in all 4 SDKs",
-        "MimeType validation enforces type/subtype form in all 4 SDKs",
-        "deploy_id validation rejects empty strings in all 4 SDKs",
-        "deploy_id validation rejects strings over 128 bytes in all 4 SDKs",
-        "deploy_id validation rejects non-ASCII-alphanumeric characters (except '-' and '_') in all 4 SDKs",
-        "Invalid input produces clear error message naming the invalid field and reason",
-        "Unit test per SDK: invalid ContentPath produces clear error",
-        "Unit test per SDK: invalid MimeType produces clear error",
-        "Unit test per SDK: invalid deploy_id produces clear error"
+        "Python, TypeScript, Swift and Kotlin each refuse an invalid ContentPath, MimeType or deploy_id before any bridge call, on every call site the description names",
+        "ContentPath validation applies the §18.11.9 rule (NFC first; leading '/'; at most 1024 bytes; no '\\', '%', '?', '#', null, control, non-ASCII whitespace or formatting characters; no '//', trailing slash other than root, '.' or '..' segment) in all 4 SDKs",
+        "MimeType validation applies the §18.11.9 rule (non-empty; no control characters; no ';'; exactly type/subtype of RFC 7230 token characters other than '%') in all 4 SDKs",
+        "deploy_id validation rejects empty strings, strings over 128 bytes, and characters other than ASCII letters, digits, '-' and '_' in all 4 SDKs",
+        "A refusal carries SCP-VALID-7500, SCP-VALID-7501 or SCP-VALID-7502 and a message naming the field and the rule it breaks",
+        "A value holding an unpaired UTF-16 surrogate is refused with the field's code in every SDK whose strings can hold one",
+        "Each SDK's tests and an scp-protocol test run tests/conformance/vectors/broadcast_content_inputs.json and assert each case's verdict and code",
+        "Each SDK has a test that an invalid input to an asset publish, batch asset publish, deploy commit, deploy rollback and site projection enable is refused with its code before the bridge"
       ],
       "actionItems": [
-        "Add ContentPath validation function to Python context.py",
-        "Add MimeType validation function to Python context.py",
-        "Add deploy_id validation function to Python context.py",
-        "Add ContentPath validation to TypeScript context.ts",
-        "Add MimeType validation to TypeScript context.ts",
-        "Add deploy_id validation to TypeScript context.ts",
-        "Add ContentPath validation to Swift Governance.swift",
-        "Add MimeType validation to Swift Governance.swift",
-        "Add deploy_id validation to Swift Governance.swift",
-        "Add ContentPath validation to Kotlin CoroutineBridge.kt",
-        "Add MimeType validation to Kotlin CoroutineBridge.kt",
-        "Add deploy_id validation to Kotlin CoroutineBridge.kt",
-        "Add unit tests for all validation rules in each SDK"
+        "Register SCP-VALID-7500, 7501 and 7502 in error_codes.rs and the sdk-common.md registry",
+        "Write the shared table tests/conformance/vectors/broadcast_content_inputs.json and an scp-protocol test that runs it",
+        "Apply the §18.11.9 rules and the new codes in the Python, TypeScript, Swift and Kotlin validators",
+        "Call the validators from each SDK's asset publishes, deploy commit, deploy rollback and site projection enable",
+        "Run the shared table and the call-site refusals in each SDK's tests"
       ],
       "blockedBy": [
         "SCP-292"
@@ -999,7 +1012,12 @@
       ],
       "details": {
         "phase": 2,
-        "bindings": ["python", "typescript", "swift", "kotlin"]
+        "bindings": [
+          "python",
+          "typescript",
+          "swift",
+          "kotlin"
+        ]
       }
     }
   ]

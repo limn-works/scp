@@ -769,6 +769,16 @@ mod tests {
         ) -> Result<(), crate::server::AccessRefusal> {
             Ok(())
         }
+        fn validate_builtin_access(
+            &self,
+            _context_id: &str,
+            _tool: crate::namespace::BuiltinTool,
+        ) -> Result<(), crate::server::AccessRefusal> {
+            Ok(())
+        }
+        fn send_message(&self, _context_id: &str, _content: &str) -> Result<(), String> {
+            Ok(())
+        }
         fn context_members(&self, _context_id: &str) -> Result<Vec<MemberInfo>, String> {
             Ok(Vec::new())
         }

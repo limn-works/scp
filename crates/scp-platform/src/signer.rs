@@ -98,6 +98,7 @@ const fn public_key_len(key_type: KeyType) -> usize {
         KeyType::Ed25519 => 32,
         KeyType::P256Signing | KeyType::P256KeyEvent => 33,
         KeyType::HpkeP256 => 65,
+        KeyType::HpkeMlKem1024P384 => scp_crypto::mlkem1024p384::PUBLIC_KEY_LEN,
     }
 }
 
@@ -109,6 +110,7 @@ const fn key_type_of_len(len: usize) -> Option<KeyType> {
         32 => Some(KeyType::Ed25519),
         33 => Some(KeyType::P256Signing),
         65 => Some(KeyType::HpkeP256),
+        scp_crypto::mlkem1024p384::PUBLIC_KEY_LEN => Some(KeyType::HpkeMlKem1024P384),
         _ => None,
     }
 }

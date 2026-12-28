@@ -548,6 +548,62 @@ impl CaveatResolver for TokenNbCaveatResolver {
     }
 }
 
+/// The ancestors of `token` whose signed `nb` carries a counter-bearing cap.
+///
+/// The caps are `max_calls`, `amount_max_cumulative` and `rate_window`; each
+/// ancestor comes with its revocation CID, the key of its counter record.
+///
+/// Spec 07 §7.3.8 "Caveat counters": a counter-bearing cap bounds the whole
+/// subtree of the token that carries it, so an invocation counts against the
+/// counter of every token in its validated chain that carries one. The walk
+/// follows every `prf` reference through `proof_resolver`, the resolver the
+/// validation used, visits each distinct token once, and refuses a chain that
+/// reaches more than
+/// [`MAX_CHAIN_COUNTER_TOKENS`](crate::trust::caveat_counters::MAX_CHAIN_COUNTER_TOKENS)
+/// tokens, the presenting token included.
+///
+/// # Errors
+///
+/// [`UcanError::DelegationChainBroken`] for an unresolvable proof or a chain
+/// past the token bound.
+pub fn ancestor_counter_caps(
+    token: &UcanToken,
+    proof_resolver: &impl ProofResolver,
+) -> Result<Vec<crate::trust::caveat_counters::ChainCounterCap>, UcanError> {
+    use crate::crypto::ucan::revoke::compute_revocation_cid;
+    use crate::trust::caveat_counters::{ChainCounterCap, MAX_CHAIN_COUNTER_TOKENS};
+
+    let mut visited: HashSet<String> = HashSet::new();
+    visited.insert(compute_revocation_cid(&token.encoded));
+    let mut frontier: Vec<String> = token.payload.prf.clone();
+    let mut caps = Vec::new();
+    while let Some(proof_cid) = frontier.pop() {
+        let parent = proof_resolver.resolve_proof(&proof_cid)?;
+        let parent_cid = compute_revocation_cid(&parent.encoded);
+        if !visited.insert(parent_cid.clone()) {
+            continue;
+        }
+        if visited.len() > MAX_CHAIN_COUNTER_TOKENS {
+            return Err(UcanError::DelegationChainBroken(format!(
+                "delegation chain reaches more than {MAX_CHAIN_COUNTER_TOKENS} tokens"
+            )));
+        }
+        if let Some(caveats) = parent
+            .payload
+            .nb
+            .as_ref()
+            .filter(|caveats| caveats.has_counter_bearing_caveat())
+        {
+            caps.push(ChainCounterCap {
+                ucan_cid: parent_cid,
+                caveats: caveats.clone(),
+            });
+        }
+        frontier.extend(parent.payload.prf.iter().cloned());
+    }
+    Ok(caps)
+}
+
 /// Test-only [`CaveatResolver`] keyed by encoded JWT string; it ignores `nb`.
 ///
 /// Tests use it to attach caveats to a token without re-signing its `nb`
@@ -3065,6 +3121,8 @@ mod tests {
     /// (5) rate_window widened (both max and window_secs) at the interior edge.
     #[test]
     fn interior_edge_rejects_widened_rate_window() {
+        // Same max, shorter window: 5 calls a second is looser than 5 a
+        // minute, so the interior edge refuses it by its window alone.
         let root = InvocationCaveats {
             rate_window: Some(RateWindow {
                 max: 5,
@@ -3075,18 +3133,67 @@ mod tests {
         };
         let mid = InvocationCaveats {
             rate_window: Some(RateWindow {
-                max: 50,
-                window_secs: 600,
+                max: 5,
+                window_secs: 1,
             }),
             origin_kind: Some(crate::context::outlets::OutletKind::Action),
             ..InvocationCaveats::empty()
         };
         let leaf = mid.clone();
         match assert_interior_reject(root, mid, leaf) {
-            AttenuationViolation::RateWindowMaxWidened { .. }
-            | AttenuationViolation::RateWindowSecsWidened { .. } => {}
-            other => panic!("expected RateWindow*Widened, got {other:?}"),
+            AttenuationViolation::RateWindowSecsWidened {
+                parent: 60,
+                child: 1,
+            } => {}
+            other => panic!("expected RateWindowSecsWidened 60 -> 1, got {other:?}"),
         }
+    }
+
+    /// Spec 07 §7.3.8 "Caveat counters": the walk returns each ancestor that
+    /// carries a counter-bearing cap, keyed by its own revocation CID, and
+    /// skips an ancestor that carries none.
+    #[test]
+    fn ancestor_counter_caps_returns_every_capped_ancestor() {
+        use crate::crypto::ucan::revoke::compute_revocation_cid;
+        let capped = InvocationCaveats {
+            max_calls: Some(10),
+            origin_kind: Some(crate::context::outlets::OutletKind::Action),
+            ..InvocationCaveats::empty()
+        };
+        let uncapped = InvocationCaveats {
+            origin_kind: Some(crate::context::outlets::OutletKind::Action),
+            ..InvocationCaveats::empty()
+        };
+        let chain = build_depth3(
+            &[CAP],
+            &[CAP],
+            &[CAP],
+            Some(capped.clone()),
+            Some(uncapped),
+            Some(capped.clone()),
+        );
+        let caps = ancestor_counter_caps(&chain.leaf, &chain.proof_resolver).unwrap();
+        assert_eq!(
+            caps,
+            vec![crate::trust::caveat_counters::ChainCounterCap {
+                ucan_cid: compute_revocation_cid("hdr.ROOT.sig"),
+                caveats: capped,
+            }],
+            "the root carries a cap; the mid carries none"
+        );
+    }
+
+    /// A chain the walk cannot resolve refuses rather than counting fewer
+    /// ancestors.
+    #[test]
+    fn ancestor_counter_caps_refuses_an_unresolvable_proof() {
+        let chain = build_depth3(&[CAP], &[CAP], &[CAP], None, None, None);
+        let err = ancestor_counter_caps(&chain.leaf, &InMemoryProofResolver::new())
+            .expect_err("no proof resolves");
+        assert!(
+            matches!(err, UcanError::DelegationChainBroken(_)),
+            "{err:?}"
+        );
     }
 
     /// (6) allowed_target_dids superset at the interior edge.
@@ -3228,7 +3335,7 @@ mod tests {
             800,
             50,
             30,
-            300,
+            900,
             0b0111_1111,
             0b0011_1111,
             CHAIN_NOW + 50_000,
@@ -3242,7 +3349,7 @@ mod tests {
             500,
             10,
             10,
-            120,
+            1200,
             0b0011_1100,
             0b0001_1110,
             CHAIN_NOW + 10_000,

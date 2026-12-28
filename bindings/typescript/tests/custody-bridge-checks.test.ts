@@ -42,8 +42,17 @@ import type {
   CustodyPublicKey,
   KeyCustodyProvider,
 } from "../src/scp";
-import { p256SoftwarePseudonymPoint } from "../src/scp";
+import {
+  mlkem1024p384Decapsulate,
+  mlkem1024p384PublicKey,
+  p256SoftwarePseudonymPoint,
+} from "../src/scp";
 import { ECDH_VECTOR_PUBLIC_I, ECDH_VECTOR_SCALAR_I, HpkeP256Keys } from "./hpke-p256-keys";
+import {
+  MLKEM_VECTOR_ENC,
+  MLKEM_VECTOR_SEED,
+  MLKEM_VECTOR_SHARED_SECRET,
+} from "./mlkem1024p384-vector";
 import { napiSuite } from "./napi-guard";
 
 interface TestingCustody {
@@ -66,6 +75,8 @@ interface TestingCustody {
   reopen(provider: unknown): TestingCustody;
   /** Returns the 32-byte shared secret the bridge read from the host. */
   dhAgree(keyId: string, peerPublic: Buffer): Promise<Buffer>;
+  /** Returns the 32-byte KEM shared secret the bridge read from the host. */
+  decapsulate(keyId: string, enc: Buffer): Promise<Buffer>;
   destroyKey(keyId: string): Promise<void>;
 }
 
@@ -95,12 +106,17 @@ function testingCustodyCtor(): TestingCustodyCtor {
 type Fault = "signThrows" | "sign4001" | "legacy32";
 
 /**
- * A host keychain of Ed25519 identity seeds and real HPKE P-256 keys; it
- * stores no pseudonym.
+ * A host keychain of Ed25519 identity seeds, real HPKE P-256 keys and
+ * MLKEM1024-P384 seeds it runs through the SDK helpers; it stores no
+ * pseudonym.
  */
 class StoreKeychain implements KeyCustodyProvider {
   seeds = new Map<string, Uint8Array>();
   hpke = new HpkeP256Keys();
+  /** MLKEM1024-P384 key id -> its 32-byte seed (spec §17.8). */
+  kem = new Map<string, Uint8Array>();
+  /** How many times the bridge called `decapsulate`. */
+  decapsulateCalls = 0;
   /** Key id -> the role `generateKeypair` minted it in. */
   roles = new Map<string, CustodyKeyRole>();
   next = 1;
@@ -110,12 +126,14 @@ class StoreKeychain implements KeyCustodyProvider {
   constructor(readonly fault?: Fault) {}
 
   generateKeypair(keyType: CustodyKeyType, role: CustodyKeyRole): string {
-    if (keyType !== "ed25519" && keyType !== "hpke-p256") {
-      throw new Error(`this keychain holds ed25519 and hpke-p256 keys, not ${keyType}`);
+    if (keyType !== "ed25519" && keyType !== "hpke-p256" && keyType !== "hpke-mlkem1024-p384") {
+      throw new Error(`this keychain holds no ${keyType} keys`);
     }
     const kid = String(this.next++);
     if (keyType === "hpke-p256") this.hpke.generate(kid);
-    else this.seeds.set(kid, new Uint8Array(crypto.randomBytes(32)));
+    else if (keyType === "hpke-mlkem1024-p384") {
+      this.kem.set(kid, new Uint8Array(crypto.randomBytes(32)));
+    } else this.seeds.set(kid, new Uint8Array(crypto.randomBytes(32)));
     this.roles.set(kid, role);
     return kid;
   }
@@ -142,6 +160,14 @@ class StoreKeychain implements KeyCustodyProvider {
   }
 
   getPublicKey(keyId: string): CustodyPublicKey {
+    const kemSeed = this.kem.get(keyId);
+    if (kemSeed !== undefined) {
+      return {
+        keyType: "hpke-mlkem1024-p384",
+        publicKey: mlkem1024p384PublicKey(kemSeed),
+        role: roleOf(this.roles, keyId),
+      };
+    }
     if (this.hpke.has(keyId)) {
       return {
         keyType: "hpke-p256",
@@ -162,6 +188,8 @@ class StoreKeychain implements KeyCustodyProvider {
   destroyKey(keyId: string): void {
     this.seeds.delete(keyId);
     this.hpke.delete(keyId);
+    this.kem.get(keyId)?.fill(0);
+    this.kem.delete(keyId);
     this.roles.delete(keyId);
   }
 
@@ -171,6 +199,14 @@ class StoreKeychain implements KeyCustodyProvider {
     // An Ed25519 seed cannot agree; an unknown id is the contract's key-not-found.
     this.#seed(keyId);
     throw new Error(`key ${keyId} is ed25519; it cannot agree`);
+  }
+
+  decapsulate(keyId: string, enc: Uint8Array): Uint8Array {
+    this.decapsulateCalls++;
+    const seed = this.kem.get(keyId);
+    if (seed !== undefined) return mlkem1024p384Decapsulate(seed, enc);
+    this.#seed(keyId);
+    throw new Error(`key ${keyId} is not an MLKEM1024-P384 key`);
   }
 
   derivePseudonym(keyId: string, contextId: Uint8Array): Uint8Array {
@@ -281,6 +317,10 @@ class P256Keychain implements KeyCustodyProvider {
     if (this.hpke.has(keyId)) return this.hpke.agree(keyId, peerPublic);
     this.#key(keyId);
     throw new Error(`key ${keyId} is a p256 signing key; it cannot agree`);
+  }
+
+  decapsulate(): Uint8Array {
+    throw new Error("unused");
   }
 
   derivePseudonym(): Uint8Array {
@@ -433,6 +473,44 @@ suite.describe("napi callback custody", () => {
         });
       }
     }
+  });
+
+  test("an hpke-mlkem1024-p384 host key decapsulates through the bridge, and a short enc or a signing key never reaches the host", async () => {
+    const host = new StoreKeychain();
+    const custody = adapter(host);
+    const key = await custody.generateOperationalKeypair("hpke-mlkem1024-p384");
+    expect(host.getPublicKey(key).publicKey.length).toBe(1665);
+    // The host holds Vector 154's seed, so the vector's enc opens to its secret.
+    host.kem.get(key)?.set(Buffer.from(MLKEM_VECTOR_SEED, "hex"));
+    const enc = Buffer.from(MLKEM_VECTOR_ENC, "hex");
+    const shared = await custody.decapsulate(key, enc);
+    expect(shared.toString("hex")).toBe(MLKEM_VECTOR_SHARED_SECRET);
+    expect(host.decapsulateCalls).toBe(1);
+    // A malformed enc is the caller's input, so it reports its own code,
+    // not the custody-failure code.
+    const malformed = await rejectionOf(() => custody.decapsulate(key, enc.subarray(0, 1664)));
+    expect(malformed).toBeInstanceOf(CryptoError);
+    expect((malformed as CryptoError).code).toBe("SCP-CRYPTO-4076");
+    const identity = await custody.generateKeypair();
+    expect(await rejectionOf(() => custody.decapsulate(identity, enc))).toBeInstanceOf(CryptoError);
+    expect(host.decapsulateCalls).toBe(1);
+  });
+
+  test("decapsulate: the adapter's copy of the host secret is zero after the bridge's synchronous read", async () => {
+    const secret = Uint8Array.from({ length: 32 }, (_, i) => 0x60 + i);
+    const provider = Object.assign(new StoreKeychain(), {
+      decapsulate: () => secret,
+    }) as KeyCustodyProvider;
+    const result = toNativeCustodyProvider(provider).decapsulate([
+      "1",
+      Array.from(Buffer.alloc(1665, 1)),
+    ]);
+    if (!result.ok) throw new Error(`host call failed: ${result.message}`);
+    const copy = result.value;
+    expect(copy).toEqual(Array.from(secret));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(copy).toEqual(new Array(32).fill(0));
+    expect(secret.every((b, i) => b === 0x60 + i)).toBe(true);
   });
 
   test("a host that throws KeyNotFoundError for an unseen id rejects with SCP-CRYPTO-4006", async () => {

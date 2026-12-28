@@ -31,6 +31,7 @@ async fn ucan_es256_round_trips() -> TestResult {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         },
         &issuer.signer,
         &scp_clock::SystemClock,

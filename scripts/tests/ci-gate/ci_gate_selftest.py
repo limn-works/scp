@@ -544,7 +544,6 @@ SLOW_WARM_JOBS = frozenset(
         "native-c-universal2",
         "native-c-windows",
         "swift-build-test",
-        "xcframework",
     )
 )
 COLD_BUDGET = re.compile(
@@ -7387,7 +7386,7 @@ def offline_dockerfile_instructions(text: str) -> list[tuple[str, str]]:
 # check_dockerfile_stage_args holds ci.yml to these values.
 DOCKERFILE_STAGE_ARGS = {
     "TARGETARCH": ("amd64", "arm64"),
-    "NODE_BUILDER_BASE": ("relay-builder", "cooked"),
+    "NODE_BUILDER_BASE": ("relay-builder", "sources"),
 }
 
 
@@ -7449,10 +7448,11 @@ def check_docker_legs(doc: dict) -> None:
         inputs = next(
             step["with"] for step in job["steps"] if str(step.get("uses") or "").startswith(DOCKER_BUILD_ACTIONS)
         )
+        # `build-seed` holds libraries and no program, so replacing it builds each binary still.
         if str(inputs.get("build-contexts") or "").split() != [
-            "${{", "matrix.replaced", "}}=${{", "runner.temp", "}}/placeholder"
+            "${{", "matrix.replaced", "}}=${{", "runner.temp", "}}/placeholder", "build-seed=target"
         ]:
-            found.append("build-contexts replaces other than the leg's one stage")
+            found.append("build-contexts replaces other than the leg's one stage and the seed")
         if "NODE_BUILDER_BASE=${{ matrix.node-builder-base }}" not in str(inputs.get("build-args")).splitlines():
             found.append("the build ignores the leg's node-builder-base")
         if {(leg["placeholder"], leg["replaced"]) for leg in legs} != copied or len(legs) != len(copied):
@@ -7475,10 +7475,10 @@ def check_docker_legs(doc: dict) -> None:
     mutant = copy.deepcopy(doc)
     for step in mutant["jobs"]["docker-image"]["steps"]:
         if "build-contexts" in (step.get("with") or {}):
-            step["with"]["build-contexts"] += "\nrelay-builder=${{ runner.temp }}/placeholder"
+            step["with"]["build-contexts"] += "relay-builder=${{ runner.temp }}/placeholder"
     check(
         "a docker-image step that replaces a second stage is reported",
-        gaps(mutant) == ["build-contexts replaces other than the leg's one stage"],
+        gaps(mutant) == ["build-contexts replaces other than the leg's one stage and the seed"],
     )
 
 
@@ -8774,10 +8774,11 @@ def artifact_cache_key_gaps(doc: dict) -> list[str]:
             if step_paths(saves[0]) != step_paths(restore):
                 gaps.append(f"{job_id}: the save and the restore name different paths")
         for upload in uploads:
-            if step_paths(upload) != step_paths(restore):
+            published = uploaded_paths(steps, steps.index(upload))
+            if published != step_paths(restore):
                 gaps.append(
                     f"{job_id}: the restore paths {step_paths(restore)} are not the "
-                    f"upload paths {step_paths(upload)}"
+                    f"upload paths {published}"
                 )
     return gaps
 
@@ -9185,15 +9186,22 @@ MULTI_PATH_PRODUCERS = (
 UPLOADED_FILE_SUFFIXES = (".swift", ".so", ".kt")
 
 
+def uploaded_paths(steps: list[dict], upload: int) -> list[str]:
+    """The paths the upload at index `upload` publishes. An upload of one archive that
+    the step before it packs publishes the paths that step's PACKED_OUTPUTS lists."""
+    packed = str((steps[upload - 1].get("env") or {}).get("PACKED_OUTPUTS") or "") if upload else ""
+    return (packed or str((steps[upload].get("with") or {}).get("path") or "")).split()
+
+
 def multi_path_producer_gaps(doc: dict) -> list[str]:
     """Name each job whose upload lists several paths but is not in the tuple, or
     sits in the tuple with no such upload."""
     uploaders = {
         job_id
         for job_id, job in (doc.get("jobs") or {}).items()
-        for step in job.get("steps") or []
+        for index, step in enumerate(job.get("steps") or [])
         if str(step.get("uses") or "").startswith("actions/upload-artifact")
-        and len(str((step.get("with") or {}).get("path") or "").split()) > 1
+        and len(uploaded_paths(job["steps"], index)) > 1
     }
     listed = {row[0] for row in MULTI_PATH_PRODUCERS}
     return [
@@ -9275,7 +9283,8 @@ def check_multi_path_outputs_are_verified(
         if (step.get("with") or {}).get("name") == artifact
     )
     script = steps[upload - 1].get("run") or ""
-    paths = (steps[upload]["with"]["path"]).split()
+    paths = uploaded_paths(steps, upload)
+    packed = (steps[upload - 1].get("env") or {}).get("PACKED_OUTPUTS")
     check(
         f"{job_id}: the {artifact} upload lists more than one path",
         len(paths) > 1,
@@ -9323,13 +9332,26 @@ def check_multi_path_outputs_are_verified(
             env.pop("ARTIFACT_CACHE_HIT", None)
             if hit:
                 env["ARTIFACT_CACHE_HIT"] = "true"
-            return subprocess.run(
+            if packed:
+                env["PACKED_OUTPUTS"] = packed
+            status = subprocess.run(
                 ["bash", "-c", script],
                 cwd=Path(root, "tree"),
                 env=env,
                 capture_output=True,
                 check=False,
             ).returncode
+            if packed and status == 0:
+                archive = runner_temp / Path(steps[upload]["with"]["path"]).name
+                listing = subprocess.run(
+                    ["tar", "--use-compress-program", "zstd", "-tf", str(archive)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                ).stdout.split()
+                absent = [path for path in paths if not any(name.startswith(path) for name in listing)]
+                check(f"{job_id}: the uploaded archive holds every output", not absent, f"it lacks {absent}")
+            return status
 
     check(
         f"{job_id}: the verify step passes when the build wrote every output",
@@ -16140,8 +16162,8 @@ def check_verified_downloads(documents: list[tuple[Path, dict]]) -> None:
         "a FROM by tag": "FROM rust:slim-bookworm\n",
         "a FROM by tag with a platform": "FROM --platform=$BUILDPLATFORM debian:12 AS base\n",
         "a stage argument that defaults to an image": (
-            f"ARG NODE_BUILDER_BASE=rust:latest\nFROM alpine{digest} AS cooked\n"
-            "FROM cooked AS relay-builder\nFROM ${NODE_BUILDER_BASE}\n"
+            f"ARG NODE_BUILDER_BASE=rust:latest\nFROM alpine{digest} AS sources\n"
+            "FROM sources AS relay-builder\nFROM ${NODE_BUILDER_BASE}\n"
         ),
         "a FROM of an argument no table lists": (
             f"ARG BASE=deps\nFROM alpine{digest} AS deps\nFROM ${{BASE}}\n"
@@ -17016,6 +17038,17 @@ def run_timeout(inputs: Inputs) -> None:
     documents = inputs.documents
     print("timeout — every job in every workflow bounds its own runtime")
     check_bounded_git(documents)
+    for path, doc in documents:
+        if path.name in ("ci.yml", "codeql.yml"):
+            concurrency = doc.get("concurrency") or {}
+            check(
+                f"{path.name} cancels a pull request's run that a newer push replaced, and no other run",
+                concurrency.get("cancel-in-progress") is True
+                and str(concurrency.get("group", "")).endswith(
+                    "-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}"
+                ),
+                "a replaced run holds its machines until it ends",
+            )
     for path, doc in documents:
         # .github/actions/rust-cache digests cache-warm.yml into every cargo cache key, so
         # adding the two lines there would make every cache compile again.

@@ -35,6 +35,7 @@ import type {
   TransportStatus,
   UcanToken,
 } from "../types";
+import type { InvocationCaveats } from "../ucan";
 import { assertTestEnvironment } from "./test-guard";
 
 // ---------------------------------------------------------------------------
@@ -387,6 +388,7 @@ export interface Bridge {
     memberDid: string,
     capabilities: readonly string[],
     proofs?: readonly string[],
+    caveats?: InvocationCaveats,
   ): Promise<UcanToken>;
   ucanRevoke(handle: BridgeContextHandle, token: string, revokerDid: string): Promise<void>;
   ucanDelegate(
@@ -395,6 +397,7 @@ export interface Bridge {
     delegateeDid: string,
     parentToken: string,
     capabilities: readonly string[],
+    caveats?: InvocationCaveats,
   ): Promise<UcanToken>;
 
   // Trust Aggregation

@@ -111,7 +111,8 @@ pub use observe::{
 };
 pub use policy::{DeclaredWritePolicy, WellKnownSource, declared_write_policy};
 pub use publish::{
-    EntryOutcome, PublishDegraded, PublishOutcome, TokioRetryTimer, publish_until_accepted,
+    EntryOutcome, IdentityLinkRead, PublishDeadlines, PublishDegraded, PublishOutcome,
+    TokioRetryTimer, publish_until_accepted,
 };
 pub use resolve::IdentityForkObserved;
 pub use scp_protocol::node::{EntryResult, NodePublisher, NotSentReason, PublishAnswer};
@@ -134,6 +135,8 @@ pub struct NodeNetwork<S, C> {
     /// The publisher's count of the `PUBLISH`es it sent each entry in the
     /// trailing minute (§3.10.6).
     counter: Mutex<PublishCounter>,
+    /// The deadlines a publish cycle runs under (§3.10.5).
+    deadlines: PublishDeadlines,
 }
 
 /// What a network holds of the node list under its pointer.
@@ -206,7 +209,18 @@ impl<S: EncryptedStorage, C> NodeNetwork<S, C> {
             list,
             records: locks::RecordLocks::default(),
             counter: Mutex::new(PublishCounter::default()),
+            deadlines: PublishDeadlines::default(),
         })
+    }
+
+    /// This network with `deadlines` in place of §3.10.5's, so a test sees
+    /// an entry pass its total deadline without waiting out
+    /// `PUBLISH_ENTRY_DEADLINE_SECS`.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub const fn with_publish_deadlines(mut self, deadlines: PublishDeadlines) -> Self {
+        self.deadlines = deadlines;
+        self
     }
 }
 
