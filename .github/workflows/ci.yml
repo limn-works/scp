@@ -436,6 +436,14 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 2
+      # The paths filters below compare with this commit. Given a token they ask GitHub for a
+      # pull request's files instead, and this job failed whenever the repository's runs had
+      # spent the API requests they share for the hour. The action warns that it ignores `base`
+      # on a pull request, which is true only with a token.
+      - name: Find the commit a pull request's merge starts from
+        id: base
+        if: github.event_name == 'pull_request'
+        run: echo "commit=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
       # `shell: bash` runs the script under `-o pipefail`, so a lockfile the script
       # cannot read (exit 2) fails this job instead of reading as `changed=false`.
       - name: Detect a change to a package that compiles C
@@ -461,7 +469,8 @@ jobs:
           # grouping strategy is ALLGREEN, which merges no entry whose own run failed;
           # under HEADGREEN a failed entry can merge with the passing one behind it.
           # Empty on every other event, where the action's default applies.
-          base: ${{ github.event.merge_group.base_sha || inputs.base_sha }}
+          token: ""
+          base: ${{ github.event.merge_group.base_sha || inputs.base_sha || steps.base.outputs.commit }}
           filters: &filters |
             # The files that decide how every lane compiles, rather than what any one lane
             # compiles. The `outputs:` block above ORs this filter into every other lane,
@@ -890,7 +899,8 @@ jobs:
       - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         id: untested
         with:
-          base: ${{ steps.tested.outputs.commit || github.event.merge_group.base_sha || inputs.base_sha }}
+          token: ""
+          base: ${{ steps.tested.outputs.commit || github.event.merge_group.base_sha || inputs.base_sha || steps.base.outputs.commit }}
           filters: *filters
 
   # ── Compiled crates of main ───────────────────────────────────────

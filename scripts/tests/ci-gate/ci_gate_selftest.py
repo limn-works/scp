@@ -11567,8 +11567,11 @@ UNCLEARED_OUTPUTS = {
     "native-c": "${{ steps.native-c.outputs.changed == 'true' || steps.filter.outputs.toolchain == 'true' }}",
 }
 FILTER_BASES = {
-    "filter": "${{ github.event.merge_group.base_sha || inputs.base_sha }}",
-    "untested": "${{ steps.tested.outputs.commit || github.event.merge_group.base_sha || inputs.base_sha }}",
+    "filter": "${{ github.event.merge_group.base_sha || inputs.base_sha || steps.base.outputs.commit }}",
+    "untested": (
+        "${{ steps.tested.outputs.commit || github.event.merge_group.base_sha || inputs.base_sha || "
+        "steps.base.outputs.commit }}"
+    ),
 }
 
 
