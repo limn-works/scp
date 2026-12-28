@@ -261,11 +261,12 @@ impl Storage for MemoryStorage {
 /// "Browser Clients Run Storage In-Process"): taken with [`Storage::claim`]
 /// when the client is built, and given back when the client closes or
 /// drops. Every storage access of the client goes through [`Self::held`],
-/// so a closed client reads and writes nothing.
+/// or through a [`Self::view`] that checks the same hold on every call, so
+/// a closed client reads and writes nothing.
 pub struct StoreHold {
-    pub storage: Arc<dyn Storage>,
-    /// Whether this client still holds the store.
-    held: AtomicBool,
+    storage: Arc<dyn Storage>,
+    /// Whether this client still holds the store, shared with every view.
+    held: Arc<AtomicBool>,
 }
 
 impl StoreHold {
@@ -282,7 +283,7 @@ impl StoreHold {
         {
             Claim::Taken => Ok(Self {
                 storage,
-                held: AtomicBool::new(true),
+                held: Arc::new(AtomicBool::new(true)),
             }),
             Claim::Held => Err(ClientError::StoreHeld),
         }
@@ -301,6 +302,17 @@ impl StoreHold {
         }
     }
 
+    /// A handle to the store for a part of the client that outlives one
+    /// call, such as the node-list reader: every read and write through it
+    /// goes through this hold and fails once the client gave the store
+    /// back, and it neither claims nor releases the store.
+    pub fn view(&self) -> Arc<dyn Storage> {
+        Arc::new(HeldView {
+            storage: Arc::clone(&self.storage),
+            held: Arc::clone(&self.held),
+        })
+    }
+
     /// Gives the store back; the first call releases it, later ones change
     /// nothing.
     pub fn release(&self) {
@@ -313,6 +325,58 @@ impl StoreHold {
 impl Drop for StoreHold {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// A [`StoreHold::view`]: the store, reachable only while the hold stands.
+struct HeldView {
+    storage: Arc<dyn Storage>,
+    held: Arc<AtomicBool>,
+}
+
+impl HeldView {
+    /// The store while the client holds it.
+    fn held(&self) -> Result<&dyn Storage, String> {
+        if self.held.load(Ordering::Acquire) {
+            Ok(self.storage.as_ref())
+        } else {
+            Err(ClientError::ClientClosed.to_string())
+        }
+    }
+}
+
+impl Storage for HeldView {
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.held()?.get(key)
+    }
+
+    fn put(&self, key: &str, value: Vec<u8>) -> Result<(), String> {
+        self.held()?.put(key, value)
+    }
+
+    fn put_if(
+        &self,
+        key: &str,
+        expected: Option<&[u8; 32]>,
+        value: Option<Vec<u8>>,
+    ) -> Result<PutIf, String> {
+        self.held()?.put_if(key, expected, value)
+    }
+
+    /// The client already holds the store, so a view takes nothing.
+    fn claim(&self) -> Result<Claim, String> {
+        self.held().map(|_| Claim::Held)
+    }
+
+    /// Only the hold gives the store back.
+    fn release(&self) {}
+
+    fn delete(&self, key: &str) -> Result<(), String> {
+        self.held()?.delete(key)
+    }
+
+    fn list_keys(&self, prefix: &str) -> Result<Vec<String>, String> {
+        self.held()?.list_keys(prefix)
     }
 }
 
@@ -367,6 +431,28 @@ mod tests {
             store.put_if("k", Some(&revision(b"two")), Some(b"three".to_vec()))?,
             PutIf::Refused { stored: None }
         );
+        Ok(())
+    }
+
+    /// A view of a hold reads and writes the store while the hold stands,
+    /// and nothing once it is released; it never releases the store itself.
+    ///
+    /// Mutant: `HeldView::held` skips the flag; the write after release
+    /// lands.
+    #[test]
+    fn a_view_reaches_the_store_only_while_the_hold_stands() -> Result<(), String> {
+        let store = Arc::new(MemoryStorage::new());
+        let hold =
+            StoreHold::take(Arc::clone(&store) as Arc<dyn Storage>).map_err(|e| e.to_string())?;
+        let view = hold.view();
+        view.put("k", b"one".to_vec())?;
+        view.release();
+        assert_eq!(store.claim()?, Claim::Held);
+        assert_eq!(view.get("k")?, Some(b"one".to_vec()));
+        hold.release();
+        assert!(view.put("k", b"two".to_vec()).is_err());
+        assert!(view.get("k").is_err());
+        assert_eq!(store.get("k")?, Some(b"one".to_vec()));
         Ok(())
     }
 

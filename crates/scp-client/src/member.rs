@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use scp_clock::Clock;
 use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
 use scp_crypto::signer::SignError;
-use scp_did::Identifier;
+use scp_did::{EntryRole, Identifier, KeyCondition};
 use scp_kel::ResolvedState;
 use scp_protocol::context::baseline::ReceivedBaselineFrame;
 use scp_protocol::context::chain::ReceivedChainEntry;
@@ -68,6 +68,8 @@ impl MemberStore {
 
 /// What [`MemberClient::new`] takes (ADR-052, flat-config construction).
 pub struct MemberClientConfig {
+    /// The identifier of the member the client acts as.
+    pub identifier: Identifier,
     /// Signs under the member's identity keys in their custody.
     pub signer: Arc<dyn MemberSigner>,
     /// The member client's hold of its store.
@@ -180,7 +182,10 @@ impl Kept {
 pub struct AnchoredSignature {
     /// The identifier, `key_state_head` and key the signature is under.
     pub anchor: SigningAnchor,
-    /// The signature over the digest the member client was handed.
+    /// The digest the caller built from `anchor`, which the signature
+    /// covers.
+    pub digest: [u8; 32],
+    /// The signature over `digest`.
     pub signature: [u8; 64],
 }
 
@@ -190,6 +195,14 @@ pub enum MemberError {
     /// The signing-anchor source named no anchor.
     #[error("signing anchor: {0}")]
     Anchor(#[from] SigningAnchorError),
+    /// The signing anchor names an identifier other than the member's.
+    #[error("the signing anchor names another identifier than the member's")]
+    AnchorOtherIdentifier,
+    /// The member's key state does not list the anchor's key `Current` in
+    /// the `#active` role at the anchor's `key_state_head`, or holds no
+    /// event at that head (`09-security-model.md` §9.7.4.2 R10).
+    #[error("the signing anchor's key is not Current #active at its head")]
+    AnchorNotCurrent,
     /// The signing anchor's key is no P-256 point.
     #[error("the signing anchor's key is no P-256 point")]
     AnchorKey,
@@ -214,6 +227,7 @@ pub enum MemberError {
 
 /// A member's SDK side of one context (`05-contexts.md` §5.16.7).
 pub struct MemberClient {
+    identifier: Identifier,
     signer: Arc<dyn MemberSigner>,
     store: MemberStore,
     link: Arc<dyn ContextLink>,
@@ -230,6 +244,7 @@ impl MemberClient {
     #[must_use]
     pub fn new(config: MemberClientConfig) -> Self {
         let MemberClientConfig {
+            identifier,
             signer,
             store,
             link,
@@ -238,6 +253,7 @@ impl MemberClient {
             clock,
         } = config;
         Self {
+            identifier,
             signer,
             store,
             link,
@@ -254,30 +270,63 @@ impl MemberClient {
         self.kept.as_ref()
     }
 
-    /// Signs `digest` as a log-anchored signature of the member: under the
-    /// key its signing anchor names, the key its key state lists `Current`
-    /// in the `#active` role at its `key_state_head`
-    /// (`09-security-model.md` §9.7.4.2 R10). The signature is checked
+    /// Signs a log-anchored artifact of the member (`09-security-model.md`
+    /// §9.7.4.2 R10). It reads the member's signing anchor once, and
+    /// `digest_of` builds the artifact's digest from that anchor, so the
+    /// `key_state_head` the artifact names and the key it is signed under
+    /// come from one read. The anchor must name the member's identifier and
+    /// a key the member's resolved key state lists `Current` in the
+    /// `#active` role at that `key_state_head`, and the signature is checked
     /// under that key before it is returned, so no signature under another
     /// key leaves the member client.
     ///
     /// # Errors
     ///
     /// [`MemberError::Anchor`] when the source names no anchor,
-    /// [`MemberError::AnchorKey`] for an anchor key that is no P-256 point,
+    /// [`MemberError::AnchorOtherIdentifier`] for an anchor of another
+    /// identifier, [`MemberError::AnchorKey`] for an anchor key that is no
+    /// P-256 point, [`MemberError::Resolve`] or
+    /// [`MemberError::OtherIdentifier`] when the member's key state cannot
+    /// be read, [`MemberError::AnchorNotCurrent`] for a key its key state
+    /// does not list `Current` in the `#active` role at the anchor's head,
     /// [`MemberError::Sign`] when the signer refuses, and
     /// [`MemberError::SignatureMismatch`] for a signature that does not
     /// verify under the anchor's key.
-    pub async fn sign_anchored(&self, digest: &[u8; 32]) -> Result<AnchoredSignature, MemberError> {
+    pub async fn sign_anchored(
+        &self,
+        digest_of: impl FnOnce(&SigningAnchor) -> [u8; 32],
+    ) -> Result<AnchoredSignature, MemberError> {
         let anchor = self.anchor.signing_anchor().await?;
+        if anchor.identifier != self.identifier {
+            return Err(MemberError::AnchorOtherIdentifier);
+        }
         let key =
             P256PublicKey::from_sec1(&anchor.signing_key).map_err(|_| MemberError::AnchorKey)?;
+        let own = self.resolved_state.resolved_state(&self.identifier).await?;
+        if own.identifier() != &self.identifier {
+            return Err(MemberError::OtherIdentifier);
+        }
+        let at_head = own
+            .key_state_at(&anchor.key_state_head)
+            .map_err(|_| MemberError::AnchorNotCurrent)?;
+        if !at_head.keys.iter().any(|entry| {
+            entry.key == anchor.signing_key
+                && entry.role == EntryRole::Active
+                && entry.condition == KeyCondition::Current
+        }) {
+            return Err(MemberError::AnchorNotCurrent);
+        }
+        let digest = digest_of(&anchor);
         // Stub — see PQ-014: main's P-256 form, which PQ-014 moves to the
         // composite signature of `09-security-model.md` §9.5.
-        let signature = self.signer.sign(&anchor.signing_key, digest).await?;
-        verify_prehash_strict(&key, digest, &signature)
+        let signature = self.signer.sign(&anchor.signing_key, &digest).await?;
+        verify_prehash_strict(&key, &digest, &signature)
             .map_err(|_| MemberError::SignatureMismatch)?;
-        Ok(AnchoredSignature { anchor, signature })
+        Ok(AnchoredSignature {
+            anchor,
+            digest,
+            signature,
+        })
     }
 
     /// The key state a resolution of `identifier` accepted, which the

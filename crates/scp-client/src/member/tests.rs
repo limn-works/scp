@@ -3,16 +3,16 @@
 
 use std::future::Future;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use scp_clock::TestClock;
 use scp_crypto::p256::{P256PublicKey, sign_prehash_rfc6979, verify_prehash_strict};
 use scp_crypto::signer::SignError;
 use scp_kel::ResolutionVerdict;
 use scp_kel::constants::MAX_ATTESTATION_KEY_RESOLUTION_STALENESS;
-use scp_protocol::test_kel::{TestResult, incept, key, point};
+use scp_protocol::test_kel::{Identity, TestResult, incept, key, point};
 
 use super::{
     AnchoredSignature, ChainCopy, Kept, MemberClient, MemberClientConfig, MemberError, MemberStore,
@@ -20,6 +20,7 @@ use super::{
 use crate::error::ClientError;
 use crate::ports::{
     MemberSigner, PortFuture, ResolvedStateError, SigningAnchor, SigningAnchorError,
+    SigningAnchorSource,
 };
 use crate::storage::{Claim, MemoryStorage, Storage};
 use crate::testing::{CountingLink, FixedAnchor, KeyMemberSigner, ResolvedStates};
@@ -49,36 +50,107 @@ struct Ports {
     clock: Arc<TestClock>,
 }
 
-/// The anchor of a member whose `#active` key is `point(active_seed)`.
-fn anchor(active_seed: u8) -> TestResult<SigningAnchor> {
-    let member = incept(1, active_seed, 3)?;
-    Ok(SigningAnchor {
-        identifier: member.identifier,
-        key_state_head: member.head,
-        signing_key: point(active_seed),
-    })
+/// The member every test client acts as: `#active` is `point(2)`.
+fn member() -> TestResult<Identity> {
+    incept(1, 2, 3)
 }
 
-/// A member client over `signer`, `answer` as its anchor, and fresh ports.
-fn client(
+/// The anchor at `identity`'s head under `point(active_seed)`.
+fn anchor_of(identity: &Identity, active_seed: u8) -> SigningAnchor {
+    SigningAnchor {
+        identifier: identity.identifier,
+        key_state_head: identity.head,
+        signing_key: point(active_seed),
+    }
+}
+
+/// The anchor of [`member`] at its inception.
+fn anchor(active_seed: u8) -> TestResult<SigningAnchor> {
+    Ok(anchor_of(&member()?, active_seed))
+}
+
+/// The clock's start as a `SystemTime`.
+fn start() -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(START_SECS)
+}
+
+/// A member client for `identity` over `signer` and `source` as its
+/// anchor, whose resolved-state source holds `identity`'s key state.
+fn client_over(
+    identity: &Identity,
     signer: Arc<dyn MemberSigner>,
-    answer: Result<SigningAnchor, SigningAnchorError>,
-) -> Result<(MemberClient, Ports), ClientError> {
+    source: Arc<dyn SigningAnchorSource>,
+) -> TestResult<(MemberClient, Ports)> {
     let ports = Ports {
         storage: Arc::new(MemoryStorage::new()),
         link: Arc::new(CountingLink::default()),
         states: Arc::new(ResolvedStates::default()),
         clock: Arc::new(TestClock::new(START_SECS)),
     };
+    ports
+        .states
+        .insert(identity.identifier, Ok(identity.resolved_at(start())?));
     let client = MemberClient::new(MemberClientConfig {
+        identifier: identity.identifier,
         signer,
         store: MemberStore::claim(Arc::clone(&ports.storage) as Arc<dyn Storage>)?,
         link: Arc::clone(&ports.link) as _,
-        anchor: Arc::new(FixedAnchor::new(answer)),
+        anchor: source,
         resolved_state: Arc::clone(&ports.states) as _,
         clock: Arc::clone(&ports.clock) as _,
     });
     Ok((client, ports))
+}
+
+/// A member client for [`member`] over `signer`, with `answer` as its
+/// anchor.
+fn client(
+    signer: Arc<dyn MemberSigner>,
+    answer: Result<SigningAnchor, SigningAnchorError>,
+) -> TestResult<(MemberClient, Ports)> {
+    client_over(&member()?, signer, Arc::new(FixedAnchor::new(answer)))
+}
+
+/// The digest of an artifact that names `anchor`'s `key_state_head`.
+fn naming_head(anchor: &SigningAnchor) -> [u8; 32] {
+    anchor.key_state_head
+}
+
+/// A signing-anchor source whose member rotates `#active` between reads:
+/// each read answers the next anchor of its list.
+struct RotatingAnchor(Mutex<Vec<SigningAnchor>>);
+
+impl SigningAnchorSource for RotatingAnchor {
+    fn signing_anchor(&self) -> PortFuture<'_, Result<SigningAnchor, SigningAnchorError>> {
+        let next = {
+            let mut anchors = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if anchors.is_empty() {
+                Err(SigningAnchorError::Unavailable("no anchor left".to_owned()))
+            } else {
+                Ok(anchors.remove(0))
+            }
+        };
+        Box::pin(async move { next })
+    }
+}
+
+/// A member signer holding two keys, which signs under whichever it is
+/// asked for.
+struct TwoKeySigner([KeyMemberSigner; 2]);
+
+impl MemberSigner for TwoKeySigner {
+    fn sign<'a>(
+        &'a self,
+        key: &'a [u8; 33],
+        digest: &'a [u8; 32],
+    ) -> PortFuture<'a, Result<[u8; 64], SignError>> {
+        Box::pin(async move {
+            match self.0[0].sign(key, digest).await {
+                Ok(signature) => Ok(signature),
+                Err(_) => self.0[1].sign(key, digest).await,
+            }
+        })
+    }
 }
 
 /// A member signer that ignores the key it is asked for and signs under
@@ -178,8 +250,9 @@ fn close_closes_the_link_and_gives_the_store_back() -> TestResult {
     Ok(())
 }
 
-/// A log-anchored signature signs under the key the anchor names and
-/// returns that anchor with it (`09-security-model.md` §9.7.4.2 R10).
+/// A log-anchored signature signs, under the key the anchor names, the
+/// digest the caller built from that same anchor, and returns both
+/// (`09-security-model.md` §9.7.4.2 R10).
 ///
 /// Mutant: `sign_anchored` signs under a key other than the anchor's; the
 /// signature does not verify under `point(2)`.
@@ -187,13 +260,90 @@ fn close_closes_the_link_and_gives_the_store_back() -> TestResult {
 fn sign_anchored_signs_under_the_anchor_key() -> TestResult {
     let expected = anchor(2)?;
     let (client, _ports) = client(Arc::new(KeyMemberSigner::new(key(2))), Ok(expected))?;
-    let digest = [7u8; 32];
     let AnchoredSignature {
         anchor: named,
+        digest,
         signature,
-    } = ready(client.sign_anchored(&digest))??;
+    } = ready(client.sign_anchored(naming_head))??;
     assert_eq!(named, expected);
+    assert_eq!(digest, expected.key_state_head);
     verify_prehash_strict(&P256PublicKey::from_sec1(&point(2))?, &digest, &signature)?;
+    Ok(())
+}
+
+/// A member that rotates `#active` between two signatures signs each over
+/// a digest that names the head of the anchor it signs under: one anchor
+/// read serves the digest and the key, so no signature names one key state
+/// and is made under another. An anchor naming the old key at the new head
+/// is refused.
+///
+/// Mutant: `sign_anchored` reads the anchor a second time for the key;
+/// the first signature is made under `point(4)` over a digest naming the
+/// inception head, and does not verify under `point(2)`.
+#[test]
+fn sign_anchored_names_the_anchor_it_signs_under_across_a_rotation() -> TestResult {
+    let before = member()?;
+    let after = before.clone().rotate(4)?;
+    let first = anchor_of(&before, 2);
+    let second = anchor_of(&after, 4);
+    let stale = anchor_of(&after, 2);
+    let (client, _ports) = client_over(
+        &after,
+        Arc::new(TwoKeySigner([
+            KeyMemberSigner::new(key(2)),
+            KeyMemberSigner::new(key(4)),
+        ])),
+        Arc::new(RotatingAnchor(Mutex::new(vec![first, second, stale]))),
+    )?;
+    for (expected, seed) in [(first, 2), (second, 4)] {
+        let signed = ready(client.sign_anchored(naming_head))??;
+        assert_eq!(signed.anchor, expected);
+        assert_eq!(signed.digest, expected.key_state_head);
+        verify_prehash_strict(
+            &P256PublicKey::from_sec1(&point(seed))?,
+            &signed.digest,
+            &signed.signature,
+        )?;
+    }
+    assert_ne!(first.key_state_head, second.key_state_head);
+    assert!(matches!(
+        ready(client.sign_anchored(naming_head))?,
+        Err(MemberError::AnchorNotCurrent)
+    ));
+    Ok(())
+}
+
+/// An anchor that names another identifier than the member's is refused
+/// before anything is signed.
+///
+/// Mutant: `sign_anchored` skips the identifier comparison; the call
+/// signs under the other identity's key.
+#[test]
+fn sign_anchored_refuses_another_identifiers_anchor() -> TestResult {
+    let other = incept(8, 9, 10)?;
+    let (client, _ports) = client(
+        Arc::new(KeyMemberSigner::new(key(9))),
+        Ok(anchor_of(&other, 9)),
+    )?;
+    assert!(matches!(
+        ready(client.sign_anchored(naming_head))?,
+        Err(MemberError::AnchorOtherIdentifier)
+    ));
+    Ok(())
+}
+
+/// An anchor whose key the member's key state does not list `Current` in
+/// the `#active` role at its head is refused, though the signer holds it.
+///
+/// Mutant: `sign_anchored` skips the key-state check; the call signs under
+/// `point(9)`.
+#[test]
+fn sign_anchored_refuses_a_key_not_current_at_the_anchor_head() -> TestResult {
+    let (client, _ports) = client(Arc::new(KeyMemberSigner::new(key(9))), Ok(anchor(9)?))?;
+    assert!(matches!(
+        ready(client.sign_anchored(naming_head))?,
+        Err(MemberError::AnchorNotCurrent)
+    ));
     Ok(())
 }
 
@@ -208,7 +358,7 @@ fn sign_anchored_refuses_without_an_adopted_head() -> TestResult {
         Err(SigningAnchorError::NoAdoptedHead),
     )?;
     assert!(matches!(
-        ready(client.sign_anchored(&[7; 32]))?,
+        ready(client.sign_anchored(naming_head))?,
         Err(MemberError::Anchor(SigningAnchorError::NoAdoptedHead))
     ));
     Ok(())
@@ -219,7 +369,7 @@ fn sign_anchored_refuses_without_an_adopted_head() -> TestResult {
 fn sign_anchored_refuses_a_signer_without_the_anchor_key() -> TestResult {
     let (client, _ports) = client(Arc::new(KeyMemberSigner::new(key(4))), Ok(anchor(2)?))?;
     assert!(matches!(
-        ready(client.sign_anchored(&[7; 32]))?,
+        ready(client.sign_anchored(naming_head))?,
         Err(MemberError::Sign(SignError::KeyUnavailable(_)))
     ));
     Ok(())
@@ -234,7 +384,7 @@ fn sign_anchored_refuses_a_signer_without_the_anchor_key() -> TestResult {
 fn sign_anchored_refuses_a_signature_under_another_key() -> TestResult {
     let (client, _ports) = client(Arc::new(OtherKeySigner(key(4))), Ok(anchor(2)?))?;
     assert!(matches!(
-        ready(client.sign_anchored(&[7; 32]))?,
+        ready(client.sign_anchored(naming_head))?,
         Err(MemberError::SignatureMismatch)
     ));
     Ok(())
@@ -248,7 +398,7 @@ fn sign_anchored_refuses_an_anchor_key_off_the_curve() -> TestResult {
     off_curve.signing_key = [0u8; 33];
     let (client, _ports) = client(Arc::new(KeyMemberSigner::new(key(2))), Ok(off_curve))?;
     assert!(matches!(
-        ready(client.sign_anchored(&[7; 32]))?,
+        ready(client.sign_anchored(naming_head))?,
         Err(MemberError::AnchorKey)
     ));
     Ok(())
@@ -264,7 +414,7 @@ fn sign_anchored_refuses_an_anchor_key_off_the_curve() -> TestResult {
 fn resolved_state_is_the_source_state_while_fresh() -> TestResult {
     let (client, ports) = client(Arc::new(KeyMemberSigner::new(key(2))), Ok(anchor(2)?))?;
     let operator = incept(5, 6, 7)?;
-    let state = operator.resolved_at(UNIX_EPOCH + Duration::from_secs(START_SECS))?;
+    let state = operator.resolved_at(start())?;
     ports.states.insert(operator.identifier, Ok(state.clone()));
     assert_eq!(ready(client.resolved_state(&operator.identifier))??, state);
     ports
@@ -286,7 +436,7 @@ fn resolved_state_refuses_another_identifiers_state() -> TestResult {
     let (client, ports) = client(Arc::new(KeyMemberSigner::new(key(2))), Ok(anchor(2)?))?;
     let asked = incept(5, 6, 7)?;
     let other = incept(8, 9, 10)?;
-    let state = other.resolved_at(UNIX_EPOCH + Duration::from_secs(START_SECS))?;
+    let state = other.resolved_at(start())?;
     ports.states.insert(asked.identifier, Ok(state));
     assert!(matches!(
         ready(client.resolved_state(&asked.identifier))?,

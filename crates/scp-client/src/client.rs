@@ -404,7 +404,7 @@ impl ScpClient {
         let storage = StoreHold::take(config.storage)?;
         let node_inbox = NodeInbox::new();
         let node_list = reading(NodeListReaderConfig {
-            storage: Arc::clone(&storage.storage),
+            storage: storage.view(),
             clock: Arc::clone(&config.clock),
             source: NodeSocketSource::new(NodeSocketSourceConfig {
                 inbox: node_inbox.clone(),
