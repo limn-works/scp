@@ -42,7 +42,7 @@ use scp_runtime_core::push::{
     token_hash_for_test as token_hash,
 };
 
-type TestResult = Result<(), Box<dyn Error>>;
+type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 
 const REGISTRANT: &str = "did:dht:z6MkPushRegistrarTest";
 const RELAY_A: &str = "wss://relay-a.example/scp/v1";
@@ -140,7 +140,7 @@ fn accept_all() -> Answer {
     Box::new(|_, _| Ok(()))
 }
 
-async fn signing_key() -> Result<PushSigningKey<InMemoryKeyCustody>, Box<dyn Error>> {
+async fn signing_key() -> Result<PushSigningKey<InMemoryKeyCustody>, Box<dyn Error + Send + Sync>> {
     let custody = Arc::new(InMemoryKeyCustody::new());
     let handle = custody.generate_keypair(KeyType::P256Signing).await?;
     Ok(PushSigningKey::for_testing(DID(REGISTRANT.to_owned()), custody, handle).await?)
@@ -155,7 +155,7 @@ fn ledger() -> Ledger {
 async fn registrar(
     publisher: Arc<dyn PushRelayPublisher>,
     clock: Arc<dyn Clock>,
-) -> Result<PushRegistrar<InMemoryKeyCustody, InMemoryStorage>, Box<dyn Error>> {
+) -> Result<PushRegistrar<InMemoryKeyCustody, InMemoryStorage>, Box<dyn Error + Send + Sync>> {
     registrar_on(publisher, clock, tokio_clock(), ledger()).await
 }
 
@@ -163,7 +163,7 @@ async fn registrar(
 async fn clocked(
     publisher: Arc<dyn PushRelayPublisher>,
     clock: &Arc<TestClock>,
-) -> Result<PushRegistrar<InMemoryKeyCustody, InMemoryStorage>, Box<dyn Error>> {
+) -> Result<PushRegistrar<InMemoryKeyCustody, InMemoryStorage>, Box<dyn Error + Send + Sync>> {
     registrar_on(
         publisher,
         Arc::clone(clock) as Arc<dyn Clock>,
@@ -178,7 +178,7 @@ async fn registrar_on<S: Storage>(
     clock: Arc<dyn Clock>,
     monotonic_clock: Arc<dyn MonotonicClock>,
     storage: Arc<ProtocolRepository<S>>,
-) -> Result<PushRegistrar<InMemoryKeyCustody, S>, Box<dyn Error>> {
+) -> Result<PushRegistrar<InMemoryKeyCustody, S>, Box<dyn Error + Send + Sync>> {
     let signing_key = signing_key().await?;
     Ok(PushRegistrar::new(PushRegistrarConfig {
         signing_key,
@@ -307,7 +307,7 @@ async fn create_context(
     context_id: [u8; 32],
     pseudonym: [u8; 32],
     relays: &[&str],
-) -> Result<ContextHandle, Box<dyn Error>> {
+) -> Result<ContextHandle, Box<dyn Error + Send + Sync>> {
     let identity = sup.node_identity()?;
     Ok(Box::pin(sup.create_context(
         hex::encode(context_id),
@@ -326,7 +326,7 @@ async fn create_context(
 async fn expect_publishes(
     rx: &mut mpsc::UnboundedReceiver<Published>,
     n: usize,
-) -> Result<Vec<Published>, Box<dyn Error>> {
+) -> Result<Vec<Published>, Box<dyn Error + Send + Sync>> {
     let mut got = Vec::with_capacity(n);
     while got.len() < n {
         let next = tokio::time::timeout(ARRIVAL, rx.recv())
@@ -353,7 +353,7 @@ fn relay_urls(published: &[Published]) -> BTreeSet<String> {
 fn verified_registration(
     published: &Published,
     public_key: &P256PublicKey,
-) -> Result<PushRegistration, Box<dyn Error>> {
+) -> Result<PushRegistration, Box<dyn Error + Send + Sync>> {
     let registration = PushRegistration::from_msgpack(&published.blob)?;
     let relay = PushRelay::direct(&published.relay_url)?;
     let preimage = push_registration_signing_bytes(&registration, &relay)?;
@@ -369,7 +369,7 @@ fn verified_registration(
 fn verified_deregistration(
     published: &Published,
     public_key: &P256PublicKey,
-) -> Result<PushDeregistration, Box<dyn Error>> {
+) -> Result<PushDeregistration, Box<dyn Error + Send + Sync>> {
     let deregistration = PushDeregistration::from_msgpack(&published.blob)?;
     let relay = PushRelay::direct(&published.relay_url)?;
     let preimage = push_deregistration_signing_bytes(&deregistration, &relay)?;
@@ -387,7 +387,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
-fn target(url: &str, ids: &[[u8; 32]]) -> Result<PushTarget, Box<dyn Error>> {
+fn target(url: &str, ids: &[[u8; 32]]) -> Result<PushTarget, Box<dyn Error + Send + Sync>> {
     Ok(PushTarget {
         relay: PushRelay::direct(url)?,
         routing_ids: ids.iter().copied().collect(),
@@ -401,7 +401,7 @@ async fn run_command<S: Storage>(
     registrar: &mut PushRegistrar<InMemoryKeyCustody, S>,
     sup: &Supervisor,
     command: impl FnOnce(oneshot::Sender<Result<RelayOutcomes, PushError>>) -> RegistrarCommand,
-) -> Result<RelayOutcomes, Box<dyn Error>> {
+) -> Result<RelayOutcomes, Box<dyn Error + Send + Sync>> {
     let (reply, answer) = oneshot::channel();
     registrar.handle_command_for_test(command(reply), sup).await;
     Ok(answer.await??)
@@ -821,7 +821,7 @@ async fn wire_codes_map_to_typed_errors() -> TestResult {
         .map(|url| target(url, &[[1; 32]]))
         .collect::<Result<Vec<_>, _>>()?;
     let results = registrar.register(&targets).await?;
-    let outcome = |code: u16| -> Result<&PushError, Box<dyn Error>> {
+    let outcome = |code: u16| -> Result<&PushError, Box<dyn Error + Send + Sync>> {
         match results.get(&format!("wss://relay-{code}.example/scp/v1")) {
             Some(Err(err)) => Ok(err),
             other => Err(format!("relay {code}: {other:?}").into()),
@@ -1343,7 +1343,7 @@ fn stale_step(
     outcome: RelayOutcomes,
     deregistration: bool,
     rx: &mut mpsc::UnboundedReceiver<Published>,
-) -> Result<StaleStep, Box<dyn Error>> {
+) -> Result<StaleStep, Box<dyn Error + Send + Sync>> {
     let sent = drain(rx);
     if sent.len() != 1 || sent[0].relay_url != RELAY_A {
         return Err(format!("one publish to relay A per attempt, got {}", sent.len()).into());
@@ -1380,7 +1380,7 @@ async fn reconcile_until_bound<S: Storage>(
     clock: &TestClock,
     rx: &mut mpsc::UnboundedReceiver<Published>,
     deregistration: bool,
-) -> Result<u64, Box<dyn Error>> {
+) -> Result<u64, Box<dyn Error + Send + Sync>> {
     let first = clock.monotonic_millis();
     let elapsed = || (clock.monotonic_millis() - first) / 1000;
     let mut retries = 0;
@@ -1486,7 +1486,7 @@ async fn always_stale_relay_stops_getting_deregistrations_after_skew_bound() -> 
 /// clock passes it. The registration retried after that is accepted, inside
 /// the bound, and leaves no refusal and no open run. Returns how many
 /// retryable `4062` answers came first.
-async fn register_past_floor(ahead_secs: u64) -> Result<u64, Box<dyn Error>> {
+async fn register_past_floor(ahead_secs: u64) -> Result<u64, Box<dyn Error + Send + Sync>> {
     let floor = T0 + ahead_secs;
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
@@ -1572,7 +1572,7 @@ async fn clocked_registrar(
         PushRegistrar<InMemoryKeyCustody, InMemoryStorage>,
         mpsc::UnboundedReceiver<Published>,
     ),
-    Box<dyn Error>,
+    Box<dyn Error + Send + Sync>,
 > {
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
@@ -2395,7 +2395,7 @@ registrar_tests! {
 }
 
 /// Runs `test` on a runtime with two worker threads and the real clock.
-fn on_two_threads(test: impl Future<Output = TestResult>) -> TestResult {
+fn on_two_threads(test: impl Future<Output = TestResult> + Send) -> TestResult {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
