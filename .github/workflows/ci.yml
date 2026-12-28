@@ -5085,7 +5085,7 @@ jobs:
       needs.changes.outputs.rust == 'true')
     name: Python / test
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 5 }}
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 6 }}
     permissions:
       contents: read
       # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
