@@ -1,7 +1,7 @@
 @testable import SCP
 import XCTest
 
-/// The UCAN wrappers against the real UniFFI bridge: ``SCP/ucanMint(handle:memberDid:capabilities:proofs:)``,
+/// The UCAN wrappers against the real UniFFI bridge: ``SCP/ucanMint(handle:memberDid:capabilities:proofs:caveats:)``,
 /// ``SCP/validateUcanWithResult(handle:encoded:capability:presenterDid:proofTokens:)``
 /// over ``SCP/ucanValidate(handle:token:capability:presentingAgentDid:proofTokens:)``,
 /// and ``SCP/ucanRevoke(handle:token:revokerDid:)`` (SCP-221).
