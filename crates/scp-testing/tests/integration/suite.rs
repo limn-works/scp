@@ -36,6 +36,7 @@ mod harness_meta;
 mod headless_next_set_conformance;
 mod heartbeat_suppression;
 mod identity;
+mod identity_publish;
 mod identity_resolve;
 mod key_state_params;
 mod multi_relay;

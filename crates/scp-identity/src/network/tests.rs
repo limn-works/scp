@@ -244,6 +244,20 @@ impl WellKnownSource for Source {
     }
 }
 
+/// These tests read nodes and publish nothing; a PUBLISH reaches no node.
+impl NodePublisher for Source {
+    type PublishError = &'static str;
+
+    fn publish_retained(
+        &self,
+        _url: &NodeUrl,
+        _routing_id: [u8; 32],
+        _blob: Vec<u8>,
+    ) -> impl Future<Output = Result<PublishAnswer, &'static str>> + Send {
+        std::future::ready(Err("the scripted node set answers no PUBLISH"))
+    }
+}
+
 const NODE: &str = "wss://n.example.com/scp/v1";
 const OTHER: &str = "wss://m.example.com/scp/v1";
 const LISTED_A: &str = "wss://a.example.com/scp/v1";

@@ -3,9 +3,11 @@
 //!
 //! They are one QUERY page from one node for node-list acceptance
 //! (`09-security-model.md` §9.6.3, through
-//! [`scp_protocol::node::NodeListSource`]), and one `.well-known/scp`
+//! [`scp_protocol::node::NodeListSource`]), one `.well-known/scp`
 //! document for `read_policy` (through
-//! [`scp_identity::network::WellKnownSource`]).
+//! [`scp_identity::network::WellKnownSource`]), and one retained PUBLISH
+//! for `publish` and `publish_service_record` (through
+//! [`scp_protocol::node::NodePublisher`], `03-identity.md` §3.10.5).
 //!
 //! Every connection goes through [`NodeClient`], so every dial takes the
 //! dial-time address rule (§9.13). The reader keeps one query link per
@@ -20,9 +22,10 @@ use std::sync::Arc;
 use scp_did::NodeUrl;
 use scp_identity::network::WellKnownSource;
 use scp_kel::MaybeSend;
-use scp_protocol::node::{NodeListSource, PageBlob, PageQuery};
+use scp_protocol::node::{NodeListSource, NodePublisher, PageBlob, PageQuery, PublishAnswer};
+use scp_relay_client::BlobLifetime;
 
-use super::node_client::{DialError, NodeClient, NodeError, NodeLink, Query};
+use super::node_client::{DialError, NodeClient, NodeError, NodeLink, Publish, Query};
 
 /// The most query links a reader keeps open. Past it the reader closes
 /// every held link before it opens another: the nodes a refresh reads are
@@ -93,6 +96,52 @@ impl NodeReader {
                 Err(error)
             }
         }
+    }
+}
+
+impl NodeReader {
+    /// One retained PUBLISH on the held link to `url`. An `ERR` is the
+    /// node's answer; any other failure drops the link, so the next request
+    /// dials again.
+    async fn publish_on_link(
+        &self,
+        url: &NodeUrl,
+        routing_id: [u8; 32],
+        blob: Vec<u8>,
+    ) -> Result<PublishAnswer, NodeError> {
+        let link = self.link(url).await?;
+        let answer = link
+            .publish(Publish {
+                routing_id,
+                recipient_hint: None,
+                lifetime: BlobLifetime::Retained,
+                delete_token_hash: None,
+                write_key: None,
+                blob,
+            })
+            .await;
+        match answer {
+            Ok(_) => Ok(PublishAnswer::Stored),
+            Err(NodeError::Refused { code }) => Ok(PublishAnswer::Refused { code }),
+            Err(error) => {
+                tracing::debug!(url = url.as_str(), %error, "a PUBLISH failed; dropping the link");
+                self.links.lock().await.remove(url.as_str());
+                Err(error)
+            }
+        }
+    }
+}
+
+impl NodePublisher for NodeReader {
+    type PublishError = NodeError;
+
+    fn publish_retained(
+        &self,
+        url: &NodeUrl,
+        routing_id: [u8; 32],
+        blob: Vec<u8>,
+    ) -> impl Future<Output = Result<PublishAnswer, NodeError>> + MaybeSend {
+        self.publish_on_link(url, routing_id, blob)
     }
 }
 

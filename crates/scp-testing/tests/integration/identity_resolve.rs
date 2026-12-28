@@ -33,9 +33,9 @@ use scp_protocol::context::host_assignment::{HostAssignment, current_assignment}
 use scp_protocol::context::submission::HeldGenesis;
 use scp_protocol::node::{
     HeadProvenance, NodeListConfig, NodeListPointer, NodeListPointerConfig, NodeListRecord,
-    NodeListSource, PageBlob, PageQuery, SCP_NODE_TYPE, ServiceEntry, ServiceRecord,
-    ServiceRecordRejection, ServiceRecordVerdict, encode_key_event_frame, encode_service_record,
-    encode_service_record_frame,
+    NodeListSource, NodePublisher, PageBlob, PageQuery, PublishAnswer, SCP_NODE_TYPE, ServiceEntry,
+    ServiceRecord, ServiceRecordRejection, ServiceRecordVerdict, encode_key_event_frame,
+    encode_service_record, encode_service_record_frame,
 };
 use scp_protocol::test_kel::{
     Identity, Inception, TestResult, host_point, incept, incept_from, key, point,
@@ -242,6 +242,19 @@ impl WellKnownSource for Counted {
         url: &NodeUrl,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, Self::FetchError>> + Send {
         self.reader.well_known(url)
+    }
+}
+
+impl NodePublisher for Counted {
+    type PublishError = <NodeReader as NodePublisher>::PublishError;
+
+    fn publish_retained(
+        &self,
+        url: &NodeUrl,
+        routing_id: [u8; 32],
+        blob: Vec<u8>,
+    ) -> impl Future<Output = Result<PublishAnswer, Self::PublishError>> + Send {
+        self.reader.publish_retained(url, routing_id, blob)
     }
 }
 

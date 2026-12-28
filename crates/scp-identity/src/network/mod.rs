@@ -2,9 +2,10 @@
 //! [`IdentityBackend`](crate::backend::IdentityBackend) (`03-identity.md`
 //! §3.10.10).
 //!
-//! The network reaches nodes through two ports, so this crate names no
-//! transport: [`NodeListSource`] (one QUERY page) and [`WellKnownSource`]
-//! (one `.well-known/scp` document). The native transport implements both
+//! The network reaches nodes through three ports, so this crate names no
+//! transport: [`NodeListSource`] (one QUERY page), [`WellKnownSource`]
+//! (one `.well-known/scp` document) and [`NodePublisher`] (one retained
+//! PUBLISH). The native transport implements both
 //! over its node client; the browser client implements them over its
 //! driver. Every piece of network state lives in the instance's encrypted
 //! store.
@@ -85,7 +86,8 @@ use scp_did::{Identifier, NodeUrl};
 use scp_platform::EncryptedStorage;
 use scp_protocol::node::{
     AcceptedNodeList, NodeListPointer, NodeListRejection, NodeListSource, NodeListState,
-    PersistedListError, ResolutionOutcome, ServiceRecordVerdict, release_pointer,
+    PersistedListError, PublishCounter, ResolutionOutcome, ServiceRecordVerdict,
+    SignedServiceRecord, release_pointer,
 };
 
 use crate::backend::{IdentityBackend, sealed};
@@ -96,6 +98,7 @@ mod list;
 mod locks;
 mod observe;
 mod policy;
+mod publish;
 mod resolve;
 mod service_read;
 mod verifier_store;
@@ -103,11 +106,15 @@ mod verifier_store;
 pub use chain_fetch::fetch_held_chains;
 pub use list::{NodeListFetch, fallback_set};
 pub use observe::{
-    ChainObservation, ChainRelation, DiscardedOwnEvent, EntryObservation, EntryReach, EntryResult,
-    ExtendingAct, NotSentReason, OwnDiscardClass, SelfLog, SelfObservation,
+    ChainObservation, ChainRelation, DiscardedOwnEvent, EntryObservation, EntryReach, ExtendingAct,
+    OwnDiscardClass, SelfLog, SelfObservation,
 };
 pub use policy::{DeclaredWritePolicy, WellKnownSource, declared_write_policy};
+pub use publish::{
+    EntryOutcome, PublishDegraded, PublishOutcome, TokioRetryTimer, publish_until_accepted,
+};
 pub use resolve::IdentityForkObserved;
+pub use scp_protocol::node::{EntryResult, NodePublisher, NotSentReason, PublishAnswer};
 pub use verifier_store::ContactTier;
 
 /// The node network: the ports it reads nodes through, and, in a build
@@ -124,6 +131,9 @@ pub struct NodeNetwork<S, C> {
     /// interleave their load and their write, and no identifier waits on
     /// another's.
     records: locks::RecordLocks,
+    /// The publisher's count of the `PUBLISH`es it sent each entry in the
+    /// trailing minute (§3.10.6).
+    counter: Mutex<PublishCounter>,
 }
 
 /// What a network holds of the node list under its pointer.
@@ -195,6 +205,7 @@ impl<S: EncryptedStorage, C> NodeNetwork<S, C> {
             client,
             list,
             records: locks::RecordLocks::default(),
+            counter: Mutex::new(PublishCounter::default()),
         })
     }
 }
@@ -258,6 +269,10 @@ impl<S, C> NodeNetwork<S, C> {
             .as_ref()
             .map_or(&[][..], |list| list.pointer.bootstrap())
     }
+
+    fn lock_counter(&self) -> MutexGuard<'_, PublishCounter> {
+        self.counter.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl<S, C> sealed::Sealed for NodeNetwork<S, C> {}
@@ -265,11 +280,28 @@ impl<S, C> sealed::Sealed for NodeNetwork<S, C> {}
 impl<S, C> IdentityBackend for NodeNetwork<S, C>
 where
     S: EncryptedStorage,
-    C: NodeListSource + WellKnownSource + Send + Sync,
+    C: NodeListSource + WellKnownSource + NodePublisher + Send + Sync,
     C::Error: Send,
+    C::PublishError: Send,
 {
     async fn resolve(&self, identifier: &Identifier) -> Result<ResolutionOutcome, IdentityError> {
         self.resolve_identity(identifier).await
+    }
+
+    async fn publish(
+        &self,
+        identifier: &Identifier,
+        chain: &[Vec<u8>],
+    ) -> Result<PublishOutcome, IdentityError> {
+        self.publish_chain(identifier, chain).await
+    }
+
+    async fn publish_service_record(
+        &self,
+        identifier: &Identifier,
+        record: &SignedServiceRecord,
+    ) -> Result<PublishOutcome, IdentityError> {
+        self.publish_record(identifier, record).await
     }
 
     async fn read_service_record(
