@@ -24,6 +24,8 @@
 
 package works.limn.scp
 
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import uniffi.scp.AssetEntry
 import uniffi.scp.AttestationVerificationResult
 import uniffi.scp.BatchPublishResult
@@ -59,6 +61,7 @@ import uniffi.scp.TrustAggregationInputs
 import uniffi.scp.TrustScoreResult
 import uniffi.scp.UcanToken
 import works.limn.scp.bridge.CoroutineBridge
+import works.limn.scp.bridge.runUniffiAsync
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.logging.Level
@@ -104,7 +107,8 @@ private const val SHUTDOWN_FLUSH_FAILED_CODE = "SCP-STORAGE-8015"
  */
 @Suppress("TooManyFunctions", "LargeClass")
 class SCP internal constructor(
-    internal val inner: NativeScp,
+    private val nativeScp: NativeScp,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     /**
      * Tracks whether a [shutdown] call's teardown has run. Read from the
@@ -134,15 +138,22 @@ class SCP internal constructor(
      * common on-disk case).
      *
      * @param storage Storage configuration. Required — no default.
+     * @param ioDispatcher The dispatcher every call into the native bridge
+     *   runs on, so that no native continuation resumes the caller on a Rust
+     *   thread. It must dispatch: an inline dispatcher such as
+     *   `Dispatchers.Unconfined` fails each call with [IllegalStateException].
      */
-    constructor(storage: StorageConfig) : this(NativeScp.withStorage(storage))
+    constructor(
+        storage: StorageConfig,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    ) : this(NativeScp.withStorage(storage), ioDispatcher)
 
     /**
      * The monotonic identifier for this bridge instance, unique per
      * process. Used by the FFI handle-affinity check.
      */
     val instanceId: ULong
-        get() = inner.instanceId()
+        get() = callNativeBlocking { it.instanceId() }
 
     /**
      * Suspends this bridge instance (mobile/desktop backgrounding).
@@ -183,7 +194,7 @@ class SCP internal constructor(
         timeout: Duration = 5.seconds,
     ) {
         val millis = timeout.inWholeMilliseconds.coerceAtLeast(0).toULong()
-        bridge.ffiCallSuspend { inner.suspend(timeoutMillis = millis) }
+        callNativeTransition(bridge) { it.suspend(timeoutMillis = millis) }
     }
 
     /**
@@ -200,7 +211,7 @@ class SCP internal constructor(
      *   permanently shut down.
      */
     suspend fun resume(bridge: CoroutineBridge) {
-        bridge.ffiCallSuspend { inner.resume() }
+        callNativeTransition(bridge) { it.resume() }
     }
 
     /**
@@ -243,9 +254,9 @@ class SCP internal constructor(
         timeout: Duration = 5.seconds,
     ) {
         val millis = timeout.inWholeMilliseconds.coerceAtLeast(0).toULong()
-        bridge.ffiCallSuspend {
+        callNativeTransition(bridge) { native ->
             try {
-                inner.shutdown(timeoutMillis = millis)
+                native.shutdown(timeoutMillis = millis)
             } catch (e: ScpException.Storage) {
                 // `SCP-STORAGE-8005` and `SCP-STORAGE-8015` are raised after the teardown
                 // ran, so the instance is recorded as shut down.
@@ -301,82 +312,122 @@ class SCP internal constructor(
 
     // ─── Bridge method forwarding (ADR-048 PR 4 — demolition Phase C) ───
     //
-    // Every UniFFI `Scp` method is forwarded through the `inner` handle so
-    // that callers write `scp.identityCreate(...)` as an idiomatic Kotlin
-    // method call. No state is shared with any other [SCP] instance.
+    // Every UniFFI `Scp` method is forwarded so that callers write
+    // `scp.identityCreate(...)` as an idiomatic Kotlin method call. No state is
+    // shared with any other [SCP] instance.
     //
-    // UniFFI generates `suspend fun` for Rust `async fn` methods (dispatched
-    // on the shared tokio runtime internally), and blocking `fun` for
-    // synchronous Rust methods. Callers that need to dispatch the blocking
-    // forwarders off the calling thread should wrap with
-    // `withContext(Dispatchers.IO)` — mirroring the Swift SDK, the SCP class
-    // does not inject a dispatcher around inner calls.
+    // [nativeScp] is private, and these three functions are the only code that
+    // reads it. UniFFI generates `suspend fun` for Rust `async fn` methods and
+    // blocking `fun` for synchronous ones. UniFFI resumes a suspended Kotlin
+    // continuation while it holds the Rust future's scheduler mutex, so a
+    // continuation that resumes inline (a caller on `Dispatchers.Unconfined`)
+    // polls that future again on the same Rust thread, relocks the mutex, and
+    // never returns. [callNative] and [callNativeTransition] therefore run every
+    // suspend call on a dispatching dispatcher through [runUniffiAsync], and
+    // [callNativeBlocking] takes a non-suspend block, in which the compiler
+    // refuses a suspend call. `UniffiDispatchStructureTest` fails when any
+    // other code reads [nativeScp].
 
-    /** Forwards to [NativeScp.accessKeyGenerate] on [inner]. */
+    /**
+     * Runs [block] against the native instance on this instance's I/O
+     * dispatcher, through [runUniffiAsync].
+     */
+    internal suspend fun <T> callNative(block: suspend (NativeScp) -> T): T {
+        return runUniffiAsync(ioDispatcher) { block(nativeScp) }
+    }
+
+    /**
+     * Runs a lifecycle transition (`suspend`, `resume`, `shutdown`) against the
+     * native instance through [CoroutineBridge.ffiCallSuspend], on [bridge]'s
+     * I/O dispatcher, so the transition reports its own outcome to a caller
+     * cancelled mid-call.
+     */
+    private suspend fun <T> callNativeTransition(
+        bridge: CoroutineBridge,
+        block: suspend (NativeScp) -> T,
+    ): T = bridge.ffiCallSuspend { block(nativeScp) }
+
+    /**
+     * Runs a synchronous native call on the calling thread. [block] is not a
+     * suspend function, so it cannot call a UniFFI `suspend fun`.
+     */
+    internal fun <T> callNativeBlocking(block: (NativeScp) -> T): T = block(nativeScp)
+
+    /** Forwards to [NativeScp.accessKeyGenerate]. */
     suspend fun accessKeyGenerate(
         contextId: String,
         memberDid: String,
         callerDid: String,
-    ) = inner.accessKeyGenerate(
-        contextId = contextId,
-        memberDid = memberDid,
-        callerDid = callerDid,
-    )
+    ) = callNative {
+        it.accessKeyGenerate(
+            contextId = contextId,
+            memberDid = memberDid,
+            callerDid = callerDid,
+        )
+    }
 
-    /** Forwards to [NativeScp.accessKeyRestore] on [inner]. */
+    /** Forwards to [NativeScp.accessKeyRestore]. */
     suspend fun accessKeyRestore(
         contextId: String,
         memberDid: String,
         callerDid: String,
-    ) = inner.accessKeyRestore(
-        contextId = contextId,
-        memberDid = memberDid,
-        callerDid = callerDid,
-    )
+    ) = callNative {
+        it.accessKeyRestore(
+            contextId = contextId,
+            memberDid = memberDid,
+            callerDid = callerDid,
+        )
+    }
 
-    /** Forwards to [NativeScp.accessKeyRevoke] on [inner]. */
+    /** Forwards to [NativeScp.accessKeyRevoke]. */
     suspend fun accessKeyRevoke(
         contextId: String,
         memberDid: String,
         callerDid: String,
-    ) = inner.accessKeyRevoke(
-        contextId = contextId,
-        memberDid = memberDid,
-        callerDid = callerDid,
-    )
+    ) = callNative {
+        it.accessKeyRevoke(
+            contextId = contextId,
+            memberDid = memberDid,
+            callerDid = callerDid,
+        )
+    }
 
-    /** Forwards to [NativeScp.addCheckpointCosignature] on [inner]. */
+    /** Forwards to [NativeScp.addCheckpointCosignature]. */
     suspend fun addCheckpointCosignature(
         handle: ContextHandle,
         checkpointJson: String,
         signerDid: String,
         signatureHex: String,
     ): String =
-        inner.addCheckpointCosignature(
-            handle = handle,
-            checkpointJson = checkpointJson,
-            signerDid = signerDid,
-            signatureHex = signatureHex,
-        )
+        callNative {
+            it.addCheckpointCosignature(
+                handle = handle,
+                checkpointJson = checkpointJson,
+                signerDid = signerDid,
+                signatureHex = signatureHex,
+            )
+        }
 
-    /** Forwards to [NativeScp.addressResolve] on [inner]. */
+    /** Forwards to [NativeScp.addressResolve]. */
     fun addressResolve(
         ownerDid: String,
         address: String,
         knownContextsJson: String?,
     ): String =
-        inner.addressResolve(
-            ownerDid = ownerDid,
-            address = address,
-            knownContextsJson = knownContextsJson,
-        )
+        callNativeBlocking {
+            it.addressResolve(
+                ownerDid = ownerDid,
+                address = address,
+                knownContextsJson = knownContextsJson,
+            )
+        }
 
     /**
      * Aggregates all trust engine layers into a single `TrustInput` (§7.3).
      *
      * Every structured input is typed; the SDK serializes to the serde wire
      * shapes internally (ADR-058) via the TrustAggregate.kt encoders and
-     * forwards to [NativeScp.aggregateTrustInput] on [inner] unchanged. An
+     * forwards to [NativeScp.aggregateTrustInput] unchanged. An
      * empty collection is a real value ("no rules apply"), never a request
      * for defaults — the bridge receives `[]` / `{}` exactly as passed.
      *
@@ -408,37 +459,44 @@ class SCP internal constructor(
         cachedAttestations: List<CachedAttestation> = emptyList(),
         challengeResults: List<ChallengeVerification> = emptyList(),
     ): String =
-        inner.aggregateTrustInput(
-            contextId = contextId,
-            subjectDid = subjectDid,
-            inputs =
-                TrustAggregationInputs(
-                    eventsJson = encodeEventLogEntriesJson(events),
-                    merkleRootJson = encodeMerkleRootJson(merkleRoot),
-                    consequenceRulesJson = encodeConsequenceRulesJson(consequenceRules),
-                    thresholdRequirementsJson = encodeThresholdRequirementsJson(thresholdRequirements),
-                    attestorSetsJson = encodeAttestorSetsJson(attestorSets),
-                    cachedAttestationsJson = encodeCachedAttestationsJson(cachedAttestations),
-                    challengeResultsJson = encodeChallengeVerificationsJson(challengeResults),
-                ),
-        )
+        callNative {
+            it.aggregateTrustInput(
+                contextId = contextId,
+                subjectDid = subjectDid,
+                inputs =
+                    TrustAggregationInputs(
+                        eventsJson = encodeEventLogEntriesJson(events),
+                        merkleRootJson = encodeMerkleRootJson(merkleRoot),
+                        consequenceRulesJson = encodeConsequenceRulesJson(consequenceRules),
+                        thresholdRequirementsJson = encodeThresholdRequirementsJson(thresholdRequirements),
+                        attestorSetsJson = encodeAttestorSetsJson(attestorSets),
+                        cachedAttestationsJson = encodeCachedAttestationsJson(cachedAttestations),
+                        challengeResultsJson = encodeChallengeVerificationsJson(challengeResults),
+                    ),
+            )
+        }
 
-    /** Forwards to [NativeScp.broadcastAdmission] on [inner]. */
-    suspend fun broadcastAdmission(handle: ContextHandle): String? = inner.broadcastAdmission(handle = handle)
+    /** Forwards to [NativeScp.broadcastAdmission]. */
+    suspend fun broadcastAdmission(handle: ContextHandle): String? =
+        callNative {
+            it.broadcastAdmission(handle = handle)
+        }
 
-    /** Forwards to [NativeScp.broadcastBlockSubscriber] on [inner]. */
+    /** Forwards to [NativeScp.broadcastBlockSubscriber]. */
     suspend fun broadcastBlockSubscriber(
         handle: ContextHandle,
         subscriberDid: String,
         blockerDid: String,
-    ) = inner.broadcastBlockSubscriber(
-        handle = handle,
-        subscriberDid = subscriberDid,
-        blockerDid = blockerDid,
-    )
+    ) = callNative {
+        it.broadcastBlockSubscriber(
+            handle = handle,
+            subscriberDid = subscriberDid,
+            blockerDid = blockerDid,
+        )
+    }
 
     /**
-     * Forwards to [NativeScp.broadcastHandleKeyRequest] on [inner].
+     * Forwards to [NativeScp.broadcastHandleKeyRequest].
      * [wrappingPubkey] is the requester's 65-byte uncompressed DHKEM(P-256)
      * public key (§5.14.2, §9.5); any other length or an invalid point throws
      * [uniffi.scp.ScpException.Validation] with code `SCP-VALID-7007`.
@@ -449,12 +507,14 @@ class SCP internal constructor(
         requesterDid: String,
         wrappingPubkey: ByteArray,
     ): String? =
-        inner.broadcastHandleKeyRequest(
-            handle = handle,
-            authorDid = authorDid,
-            requesterDid = requesterDid,
-            wrappingPubkey = wrappingPubkey,
-        )
+        callNative {
+            it.broadcastHandleKeyRequest(
+                handle = handle,
+                authorDid = authorDid,
+                requesterDid = requesterDid,
+                wrappingPubkey = wrappingPubkey,
+            )
+        }
 
     /**
      * Opens an HPKE-sealed broadcast key (§5.14.2) using the subscriber's
@@ -467,33 +527,40 @@ class SCP internal constructor(
     fun broadcastOpenKey(
         sealedJson: String,
         wrappingSecret: ByteArray,
-    ): ByteArray = uniffi.scp.broadcastOpenKey(sealedJson = sealedJson, wrappingSecret = wrappingSecret)
+    ): ByteArray =
+        callNativeBlocking {
+            uniffi.scp.broadcastOpenKey(sealedJson = sealedJson, wrappingSecret = wrappingSecret)
+        }
 
-    /** Forwards to [NativeScp.broadcastIsSubscriber] on [inner]. */
+    /** Forwards to [NativeScp.broadcastIsSubscriber]. */
     suspend fun broadcastIsSubscriber(
         handle: ContextHandle,
         did: String,
     ): Boolean =
-        inner.broadcastIsSubscriber(
-            handle = handle,
-            did = did,
-        )
+        callNative {
+            it.broadcastIsSubscriber(
+                handle = handle,
+                did = did,
+            )
+        }
 
-    /** Forwards to [NativeScp.broadcastPublish] on [inner]. */
+    /** Forwards to [NativeScp.broadcastPublish]. */
     suspend fun broadcastPublish(
         handle: ContextHandle,
         identity: Identity,
         payload: ByteArray,
-    ) = inner.broadcastPublish(
-        handle = handle,
-        identity = identity,
-        payload = payload,
-    )
+    ) = callNative {
+        it.broadcastPublish(
+            handle = handle,
+            identity = identity,
+            payload = payload,
+        )
+    }
 
     /**
      * Validates the asset's path and content type and [deployId] (spec
      * section 18.11.9, SCP-297), then forwards to
-     * [NativeScp.broadcastPublishAsset] on [inner].
+     * [NativeScp.broadcastPublishAsset].
      *
      * @throws ScpException.Validation with [CONTENT_PATH_ERROR_CODE],
      *   [MIME_TYPE_ERROR_CODE] or [DEPLOY_ID_ERROR_CODE] before any bridge
@@ -507,18 +574,20 @@ class SCP internal constructor(
     ): PublishResult {
         requireValidAsset(asset.path, asset.contentType)
         requireValidDeployId(deployId)
-        return inner.broadcastPublishAsset(
-            handle = handle,
-            identity = identity,
-            asset = asset,
-            deployId = deployId,
-        )
+        return callNative {
+            it.broadcastPublishAsset(
+                handle = handle,
+                identity = identity,
+                asset = asset,
+                deployId = deployId,
+            )
+        }
     }
 
     /**
      * Validates every asset's path and content type and [deployId] (spec
      * section 18.11.9, SCP-297), then forwards to
-     * [NativeScp.broadcastPublishAssets] on [inner].
+     * [NativeScp.broadcastPublishAssets].
      *
      * @throws ScpException.Validation with [CONTENT_PATH_ERROR_CODE],
      *   [MIME_TYPE_ERROR_CODE] or [DEPLOY_ID_ERROR_CODE] before any bridge
@@ -534,16 +603,18 @@ class SCP internal constructor(
             requireValidAsset(asset.path, asset.contentType)
         }
         requireValidDeployId(deployId)
-        return inner.broadcastPublishAssets(
-            handle = handle,
-            identity = identity,
-            assets = assets,
-            deployId = deployId,
-        )
+        return callNative {
+            it.broadcastPublishAssets(
+                handle = handle,
+                identity = identity,
+                assets = assets,
+                deployId = deployId,
+            )
+        }
     }
 
     /**
-     * Forwards to [NativeScp.broadcastSubscribe] on [inner].
+     * Forwards to [NativeScp.broadcastSubscribe].
      *
      * For a GATED broadcast context, [messagesReadUcanJwt] must carry the
      * `messages:read` UCAN JWT issued to [subscriberDid] by the context
@@ -553,77 +624,94 @@ class SCP internal constructor(
         handle: ContextHandle,
         subscriberDid: String,
         messagesReadUcanJwt: String? = null,
-    ) = inner.broadcastSubscribe(
-        handle = handle,
-        subscriberDid = subscriberDid,
-        messagesReadUcanJwt = messagesReadUcanJwt,
-    )
-
-    /** Forwards to [NativeScp.broadcastSubscriberCount] on [inner]. */
-    suspend fun broadcastSubscriberCount(handle: ContextHandle): ULong? =
-        inner.broadcastSubscriberCount(
+    ) = callNative {
+        it.broadcastSubscribe(
             handle = handle,
+            subscriberDid = subscriberDid,
+            messagesReadUcanJwt = messagesReadUcanJwt,
         )
+    }
 
-    /** Forwards to [NativeScp.broadcastUnblockSubscriber] on [inner]. */
+    /** Forwards to [NativeScp.broadcastSubscriberCount]. */
+    suspend fun broadcastSubscriberCount(handle: ContextHandle): ULong? =
+        callNative {
+            it.broadcastSubscriberCount(
+                handle = handle,
+            )
+        }
+
+    /** Forwards to [NativeScp.broadcastUnblockSubscriber]. */
     suspend fun broadcastUnblockSubscriber(
         handle: ContextHandle,
         subscriberDid: String,
         unblockerDid: String,
-    ) = inner.broadcastUnblockSubscriber(
-        handle = handle,
-        subscriberDid = subscriberDid,
-        unblockerDid = unblockerDid,
-    )
+    ) = callNative {
+        it.broadcastUnblockSubscriber(
+            handle = handle,
+            subscriberDid = subscriberDid,
+            unblockerDid = unblockerDid,
+        )
+    }
 
-    /** Forwards to [NativeScp.broadcastUnsubscribe] on [inner]. */
+    /** Forwards to [NativeScp.broadcastUnsubscribe]. */
     suspend fun broadcastUnsubscribe(
         handle: ContextHandle,
         subscriberDid: String,
         rotateKeys: Boolean,
-    ) = inner.broadcastUnsubscribe(
-        handle = handle,
-        subscriberDid = subscriberDid,
-        rotateKeys = rotateKeys,
-    )
+    ) = callNative {
+        it.broadcastUnsubscribe(
+            handle = handle,
+            subscriberDid = subscriberDid,
+            rotateKeys = rotateKeys,
+        )
+    }
 
-    /** Forwards to [NativeScp.configureLocalTransport] on [inner]. */
-    fun configureLocalTransport(localDid: String) = inner.configureLocalTransport(localDid = localDid)
+    /** Forwards to [NativeScp.configureLocalTransport]. */
+    fun configureLocalTransport(localDid: String) =
+        callNativeBlocking {
+            it.configureLocalTransport(localDid = localDid)
+        }
 
-    /** Forwards to [NativeScp.configureRelayTransport] on [inner]. */
+    /** Forwards to [NativeScp.configureRelayTransport]. */
     suspend fun configureRelayTransport(
         relayUrl: String,
         localDid: String,
-    ) = inner.configureRelayTransport(
-        relayUrl = relayUrl,
-        localDid = localDid,
-    )
+    ) = callNative {
+        it.configureRelayTransport(
+            relayUrl = relayUrl,
+            localDid = localDid,
+        )
+    }
 
-    /** Forwards to [NativeScp.contextClose] on [inner]. */
+    /** Forwards to [NativeScp.contextClose]. */
     suspend fun contextClose(
         handle: ContextHandle,
         identity: Identity,
-    ) = inner.contextClose(
-        handle = handle,
-        identity = identity,
-    )
+    ) = callNative {
+        it.contextClose(
+            handle = handle,
+            identity = identity,
+        )
+    }
 
-    /** Forwards to [NativeScp.contextCreate] on [inner]. */
+    /** Forwards to [NativeScp.contextCreate]. */
     suspend fun contextCreate(
         identity: Identity,
         params: ContextParams,
     ): ContextHandle =
-        inner.contextCreate(
-            identity = identity,
-            params = params,
-        )
+        callNative {
+            it.contextCreate(
+                identity = identity,
+                params = params,
+            )
+        }
 
     /**
      * Creates a context from typed parameters: the SDK encodes
      * [TypedContextParams.consequenceRules] and
      * [TypedContextParams.capabilityRequirements] to the bridge's JSON, passes
      * [TypedContextParams.allowAutomaticAccessRevocation] as written, and
-     * forwards to [NativeScp.contextCreate] on [inner].
+     * forwards to [NativeScp.contextCreate].
      *
      * @throws uniffi.scp.ScpException.Validation with the requirement's code
      *   ([NON_CANONICAL_IDENTIFIER_CODE], [TOO_MANY_CAPABILITY_REQUIREMENTS_CODE],
@@ -635,17 +723,23 @@ class SCP internal constructor(
         params: TypedContextParams,
     ): ContextHandle = contextCreate(identity = identity, params = params.toContextParams())
 
-    /** Forwards to [NativeScp.contextDrainEvents] on [inner]. */
-    suspend fun contextDrainEvents(handle: ContextHandle): List<String> = inner.contextDrainEvents(handle = handle)
+    /** Forwards to [NativeScp.contextDrainEvents]. */
+    suspend fun contextDrainEvents(handle: ContextHandle): List<String> =
+        callNative {
+            it.contextDrainEvents(handle = handle)
+        }
 
-    /** Forwards to [NativeScp.contextExport] on [inner]. */
-    suspend fun contextExport(handle: ContextHandle): ByteArray = inner.contextExport(handle = handle)
+    /** Forwards to [NativeScp.contextExport]. */
+    suspend fun contextExport(handle: ContextHandle): ByteArray = callNative { it.contextExport(handle = handle) }
 
-    /** Forwards to [NativeScp.contextHandleTtlExpiry] on [inner]. */
-    suspend fun contextHandleTtlExpiry(handle: ContextHandle) = inner.contextHandleTtlExpiry(handle = handle)
+    /** Forwards to [NativeScp.contextHandleTtlExpiry]. */
+    suspend fun contextHandleTtlExpiry(handle: ContextHandle) =
+        callNative {
+            it.contextHandleTtlExpiry(handle = handle)
+        }
 
     /**
-     * Forwards to [NativeScp.contextImport] on [inner].
+     * Forwards to [NativeScp.contextImport].
      *
      * [importerIdentity] supplies the §9.10.4 per-context pseudonym derivation
      * material so the importing member routes under its OWN routing ID rather
@@ -654,28 +748,32 @@ class SCP internal constructor(
     suspend fun contextImport(
         data: ByteArray,
         importerIdentity: Identity,
-    ): String = inner.contextImport(data = data, importerIdentity = importerIdentity)
+    ): String = callNative { it.contextImport(data = data, importerIdentity = importerIdentity) }
 
-    /** Forwards to [NativeScp.contextIsMember] on [inner]. */
+    /** Forwards to [NativeScp.contextIsMember]. */
     suspend fun contextIsMember(
         handle: ContextHandle,
         did: String,
     ): Boolean =
-        inner.contextIsMember(
-            handle = handle,
-            did = did,
-        )
+        callNative {
+            it.contextIsMember(
+                handle = handle,
+                did = did,
+            )
+        }
 
-    /** Forwards to [NativeScp.contextJoin] on [inner]. */
+    /** Forwards to [NativeScp.contextJoin]. */
     suspend fun contextJoin(
         handle: ContextHandle,
         identity: Identity,
         spendingUcanJwt: String?,
-    ) = inner.contextJoin(
-        handle = handle,
-        identity = identity,
-        spendingUcanJwt = spendingUcanJwt,
-    )
+    ) = callNative {
+        it.contextJoin(
+            handle = handle,
+            identity = identity,
+            spendingUcanJwt = spendingUcanJwt,
+        )
+    }
 
     /**
      * Joins an existing SCP context by processing a received MLS Welcome,
@@ -718,36 +816,46 @@ class SCP internal constructor(
      * @param reservationId The opaque reservation id returned by
      *   [reserveKeyPackage] for the `KeyPackage` this Welcome addresses.
      *
-     * Forwards to [NativeScp.contextJoinFromWelcome] on [inner].
+     * Forwards to [NativeScp.contextJoinFromWelcome].
      */
     suspend fun contextJoinFromWelcome(
         identity: Identity,
         sealed: SealedInvitation,
         reservationId: String,
     ): ContextHandle =
-        inner.contextJoinFromWelcome(
-            identity = identity,
-            sealed = sealed,
-            reservationId = reservationId,
-        )
+        callNative {
+            it.contextJoinFromWelcome(
+                identity = identity,
+                sealed = sealed,
+                reservationId = reservationId,
+            )
+        }
 
-    /** Forwards to [NativeScp.contextLeave] on [inner]. */
+    /** Forwards to [NativeScp.contextLeave]. */
     suspend fun contextLeave(
         handle: ContextHandle,
         identity: Identity,
-    ) = inner.contextLeave(
-        handle = handle,
-        identity = identity,
-    )
+    ) = callNative {
+        it.contextLeave(
+            handle = handle,
+            identity = identity,
+        )
+    }
 
-    /** Forwards to [NativeScp.contextMemberCount] on [inner]. */
-    suspend fun contextMemberCount(handle: ContextHandle): ULong? = inner.contextMemberCount(handle = handle)
+    /** Forwards to [NativeScp.contextMemberCount]. */
+    suspend fun contextMemberCount(handle: ContextHandle): ULong? =
+        callNative {
+            it.contextMemberCount(handle = handle)
+        }
 
-    /** Forwards to [NativeScp.contextMemberDids] on [inner]. */
-    suspend fun contextMemberDids(handle: ContextHandle): List<String> = inner.contextMemberDids(handle = handle)
+    /** Forwards to [NativeScp.contextMemberDids]. */
+    suspend fun contextMemberDids(handle: ContextHandle): List<String> =
+        callNative {
+            it.contextMemberDids(handle = handle)
+        }
 
     /**
-     * Forwards to [NativeScp.contextNodeList] on [inner] and decodes its JSON
+     * Forwards to [NativeScp.contextNodeList] and decodes its JSON
      * text: the genesis member `node_list` the context committed (spec 05
      * §5.12.3.5), the governance state's `node_list` in force (§5.13.3), and
      * `params_hash`.
@@ -755,20 +863,22 @@ class SCP internal constructor(
      * Throws a `ContextError` when this instance does not serve the context.
      */
     suspend fun contextNodeList(handle: ContextHandle): ContextNodeLists =
-        ContextNodeLists.fromBridge(inner.contextNodeList(handle = handle))
+        ContextNodeLists.fromBridge(callNative { it.contextNodeList(handle = handle) })
 
-    /** Forwards to [NativeScp.contextMemberRole] on [inner]. */
+    /** Forwards to [NativeScp.contextMemberRole]. */
     suspend fun contextMemberRole(
         handle: ContextHandle,
         did: String,
     ): String? =
-        inner.contextMemberRole(
-            handle = handle,
-            did = did,
-        )
+        callNative {
+            it.contextMemberRole(
+                handle = handle,
+                did = did,
+            )
+        }
 
     /**
-     * Forwards to [NativeScp.contextSend] on [inner].
+     * Forwards to [NativeScp.contextSend].
      *
      * Throws a `ContextError` with code `SCP-CTX-2095` when this is a
      * multi-member encrypted context and no peer has announced its routing ID
@@ -781,12 +891,14 @@ class SCP internal constructor(
         identity: Identity,
         payload: ByteArray,
         spendingUcanJwt: String?,
-    ) = inner.contextSend(
-        handle = handle,
-        identity = identity,
-        payload = payload,
-        spendingUcanJwt = spendingUcanJwt,
-    )
+    ) = callNative {
+        it.contextSend(
+            handle = handle,
+            identity = identity,
+            payload = payload,
+            spendingUcanJwt = spendingUcanJwt,
+        )
+    }
 
     /**
      * Reconnects [identity]'s contexts after an offline period, running the
@@ -802,7 +914,7 @@ class SCP internal constructor(
      * read is reported `failed` with a null `tier` and its own `failureCode`
      * (`SCP-TRANS-5102` absent, `SCP-TRANS-5103` unreadable) and keeps
      * `needsReconnect` set; the other contexts reconnect.
-     * Forwards to [NativeScp.contextReconnect] on [inner].
+     * Forwards to [NativeScp.contextReconnect].
      *
      * Catch-up integrity (§9.9.3, §23.7): equivocation where a peer reports the
      * **same** event count with a **different** Merkle root IS detected and
@@ -817,10 +929,12 @@ class SCP internal constructor(
         identity: Identity,
         contextIds: List<String>,
     ): ReconnectReport =
-        inner.contextReconnect(
-            identity = identity,
-            contextIds = contextIds,
-        )
+        callNative {
+            it.contextReconnect(
+                identity = identity,
+                contextIds = contextIds,
+            )
+        }
 
     /**
      * Reserves a single-use MLS `KeyPackage` under [identity] — the first step
@@ -862,9 +976,12 @@ class SCP internal constructor(
      * )
      * ```
      *
-     * Forwards to [NativeScp.reserveKeyPackage] on [inner].
+     * Forwards to [NativeScp.reserveKeyPackage].
      */
-    suspend fun reserveKeyPackage(identity: Identity): ReservedKeyPackage = inner.reserveKeyPackage(identity = identity)
+    suspend fun reserveKeyPackage(identity: Identity): ReservedKeyPackage =
+        callNative {
+            it.reserveKeyPackage(identity = identity)
+        }
 
     /**
      * Invites a member to an existing context, producing a sealed, signed
@@ -900,7 +1017,7 @@ class SCP internal constructor(
      * The bundle carries the context's stored relay set (§5.12.3.1
      * `relay_urls`), which the runtime reads; the caller supplies none.
      *
-     * Forwards to [NativeScp.inviteMember] on [inner].
+     * Forwards to [NativeScp.inviteMember].
      */
     suspend fun inviteMember(
         identity: Identity,
@@ -908,15 +1025,17 @@ class SCP internal constructor(
         inviteeDid: String,
         inviteeKeyPackage: ByteArray,
     ): InviteMemberOutcome =
-        inner.inviteMember(
-            identity = identity,
-            contextId = contextId,
-            inviteeDid = inviteeDid,
-            inviteeKeyPackage = inviteeKeyPackage,
-        )
+        callNative {
+            it.inviteMember(
+                identity = identity,
+                contextId = contextId,
+                inviteeDid = inviteeDid,
+                inviteeKeyPackage = inviteeKeyPackage,
+            )
+        }
 
     /**
-     * Forwards to [NativeScp.contextSubscribe] on [inner].
+     * Forwards to [NativeScp.contextSubscribe].
      *
      * On an active context it throws [uniffi.scp.ScpException.Context] with code
      * `SCP-CTX-2147`, because the bridge has no path that delivers messages yet.
@@ -925,12 +1044,14 @@ class SCP internal constructor(
     suspend fun contextSubscribe(
         handle: ContextHandle,
         listener: MessageListener,
-    ) = inner.contextSubscribe(
-        handle = handle,
-        listener = listener,
-    )
+    ) = callNative {
+        it.contextSubscribe(
+            handle = handle,
+            listener = listener,
+        )
+    }
 
-    /** Forwards to [NativeScp.createGovernanceCheckpoint] on [inner]. */
+    /** Forwards to [NativeScp.createGovernanceCheckpoint]. */
     @Suppress("LongParameterList")
     suspend fun createGovernanceCheckpoint(
         handle: ContextHandle,
@@ -942,18 +1063,20 @@ class SCP internal constructor(
         creatorDid: String,
         creatorSignatureHex: String,
     ): String =
-        inner.createGovernanceCheckpoint(
-            handle = handle,
-            checkpointSeq = checkpointSeq,
-            merkleRootHex = merkleRootHex,
-            eventCount = eventCount,
-            lastEventHashHex = lastEventHashHex,
-            stateSnapshotHashHex = stateSnapshotHashHex,
-            creatorDid = creatorDid,
-            creatorSignatureHex = creatorSignatureHex,
-        )
+        callNative {
+            it.createGovernanceCheckpoint(
+                handle = handle,
+                checkpointSeq = checkpointSeq,
+                merkleRootHex = merkleRootHex,
+                eventCount = eventCount,
+                lastEventHashHex = lastEventHashHex,
+                stateSnapshotHashHex = stateSnapshotHashHex,
+                creatorDid = creatorDid,
+                creatorSignatureHex = creatorSignatureHex,
+            )
+        }
 
-    /** Forwards to [NativeScp.economyAntispamEscalatedCost] on [inner]. */
+    /** Forwards to [NativeScp.economyAntispamEscalatedCost]. */
     @Suppress("LongParameterList")
     fun economyAntispamEscalatedCost(
         contextId: String,
@@ -964,73 +1087,85 @@ class SCP internal constructor(
         floor: ULong?,
         cap: ULong?,
     ): ULong =
-        inner.economyAntispamEscalatedCost(
-            contextId = contextId,
-            senderDid = senderDid,
-            now = now,
-            baseCost = baseCost,
-            thresholdsJson = thresholdsJson,
-            floor = floor,
-            cap = cap,
-        )
+        callNativeBlocking {
+            it.economyAntispamEscalatedCost(
+                contextId = contextId,
+                senderDid = senderDid,
+                now = now,
+                baseCost = baseCost,
+                thresholdsJson = thresholdsJson,
+                floor = floor,
+                cap = cap,
+            )
+        }
 
-    /** Forwards to [NativeScp.economyAntispamRecord] on [inner]. */
+    /** Forwards to [NativeScp.economyAntispamRecord]. */
     fun economyAntispamRecord(
         contextId: String,
         senderDid: String,
         timestamp: ULong,
-    ) = inner.economyAntispamRecord(
-        contextId = contextId,
-        senderDid = senderDid,
-        timestamp = timestamp,
-    )
+    ) = callNativeBlocking {
+        it.economyAntispamRecord(
+            contextId = contextId,
+            senderDid = senderDid,
+            timestamp = timestamp,
+        )
+    }
 
-    /** Forwards to [NativeScp.economyAntispamVelocity] on [inner]. */
+    /** Forwards to [NativeScp.economyAntispamVelocity]. */
     fun economyAntispamVelocity(
         contextId: String,
         senderDid: String,
         now: ULong,
     ): ULong =
-        inner.economyAntispamVelocity(
-            contextId = contextId,
-            senderDid = senderDid,
-            now = now,
-        )
+        callNativeBlocking {
+            it.economyAntispamVelocity(
+                contextId = contextId,
+                senderDid = senderDid,
+                now = now,
+            )
+        }
 
-    /** Forwards to [NativeScp.economyBudgetGrant] on [inner]. */
+    /** Forwards to [NativeScp.economyBudgetGrant]. */
     fun economyBudgetGrant(
         contextId: String,
         did: String,
         amount: ULong,
-    ) = inner.economyBudgetGrant(
-        contextId = contextId,
-        did = did,
-        amount = amount,
-    )
+    ) = callNativeBlocking {
+        it.economyBudgetGrant(
+            contextId = contextId,
+            did = did,
+            amount = amount,
+        )
+    }
 
-    /** Forwards to [NativeScp.economyBudgetRecordSpend] on [inner]. */
+    /** Forwards to [NativeScp.economyBudgetRecordSpend]. */
     fun economyBudgetRecordSpend(
         contextId: String,
         did: String,
         amount: ULong,
-    ) = inner.economyBudgetRecordSpend(
-        contextId = contextId,
-        did = did,
-        amount = amount,
-    )
+    ) = callNativeBlocking {
+        it.economyBudgetRecordSpend(
+            contextId = contextId,
+            did = did,
+            amount = amount,
+        )
+    }
 
-    /** Forwards to [NativeScp.economyBudgetRemaining] on [inner]. */
+    /** Forwards to [NativeScp.economyBudgetRemaining]. */
     fun economyBudgetRemaining(
         contextId: String,
         did: String,
     ): ULong =
-        inner.economyBudgetRemaining(
-            contextId = contextId,
-            did = did,
-        )
+        callNativeBlocking {
+            it.economyBudgetRemaining(
+                contextId = contextId,
+                did = did,
+            )
+        }
 
     /**
-     * Forwards to [NativeScp.economyVerifyPaymentReceipts] on [inner].
+     * Forwards to [NativeScp.economyVerifyPaymentReceipts].
      *
      * Verifies a batch of payment receipts against the configured payment
      * adapter. Maximum 10,000 receipts per call. Returns a JSON object
@@ -1040,11 +1175,11 @@ class SCP internal constructor(
      * for payment validity.
      */
     suspend fun economyVerifyPaymentReceipts(receiptsJson: String): String {
-        return inner.economyVerifyPaymentReceipts(receiptsJson = receiptsJson)
+        return callNative { it.economyVerifyPaymentReceipts(receiptsJson = receiptsJson) }
     }
 
     /**
-     * Forwards to [NativeScp.evaluateInvitation] on [inner].
+     * Forwards to [NativeScp.evaluateInvitation].
      *
      * The `known_did` allowlist (the sole auto-accept trigger, §5.12.2) travels
      * inside [policyJson] -- the policy's `TrustRequirement` `KnownDid` variant.
@@ -1057,28 +1192,32 @@ class SCP internal constructor(
         policyJson: String?,
         spendingJson: String?,
     ): String =
-        inner.evaluateInvitation(
-            paramsJson = paramsJson,
-            inviterDid = inviterDid,
-            identityDid = identityDid,
-            policyJson = policyJson,
-            spendingJson = spendingJson,
-        )
+        callNativeBlocking {
+            it.evaluateInvitation(
+                paramsJson = paramsJson,
+                inviterDid = inviterDid,
+                identityDid = identityDid,
+                policyJson = policyJson,
+                spendingJson = spendingJson,
+            )
+        }
 
-    /** Forwards to [NativeScp.eventLogCheckpoint] on [inner]. */
+    /** Forwards to [NativeScp.eventLogCheckpoint]. */
     suspend fun eventLogCheckpoint(
         handle: ContextHandle,
         identity: Identity,
         epoch: ULong,
     ): Checkpoint =
-        inner.eventLogCheckpoint(
-            handle = handle,
-            identity = identity,
-            epoch = epoch,
-        )
+        callNative {
+            it.eventLogCheckpoint(
+                handle = handle,
+                identity = identity,
+                epoch = epoch,
+            )
+        }
 
     /**
-     * Forwards to [NativeScp.eventLogCheckpointByDid] on [inner].
+     * Forwards to [NativeScp.eventLogCheckpointByDid].
      *
      * Signs with [identity]'s key material and records [did] as the
      * checkpoint sender. The UniFFI bridge has no DID-keyed identity
@@ -1091,27 +1230,31 @@ class SCP internal constructor(
         did: String,
         epoch: ULong,
     ): Checkpoint =
-        inner.eventLogCheckpointByDid(
-            handle = handle,
-            identity = identity,
-            did = did,
-            epoch = epoch,
-        )
+        callNative {
+            it.eventLogCheckpointByDid(
+                handle = handle,
+                identity = identity,
+                did = did,
+                epoch = epoch,
+            )
+        }
 
-    /** Forwards to [NativeScp.eventLogQuery] on [inner]. */
+    /** Forwards to [NativeScp.eventLogQuery]. */
     suspend fun eventLogQuery(
         handle: ContextHandle,
         filterJson: String?,
     ): List<Event> =
-        inner.eventLogQuery(
-            handle = handle,
-            filterJson = filterJson,
-        )
+        callNative {
+            it.eventLogQuery(
+                handle = handle,
+                filterJson = filterJson,
+            )
+        }
 
     /**
      * Proves [claim] from the bridge's log at the head the claim carries, and
      * verifies the proof against that head, through [NativeScp.eventLogVerify]
-     * on [inner].
+     *.
      *
      * The head comes from the caller, never from the prover: the bridge proves
      * from its log at `treeSize` and verifies against `root`, and the returned
@@ -1126,19 +1269,21 @@ class SCP internal constructor(
         handle: ContextHandle,
         claim: EventClaim,
     ): Proof =
-        inner.eventLogVerify(
-            handle = handle,
-            claimJson = claim.toJson(),
-        )
+        callNative {
+            it.eventLogVerify(
+                handle = handle,
+                claimJson = claim.toJson(),
+            )
+        }
 
-    /** Forwards to [NativeScp.finalizeClose] on [inner]. */
-    suspend fun finalizeClose(handle: ContextHandle) = inner.finalizeClose(handle = handle)
+    /** Forwards to [NativeScp.finalizeClose]. */
+    suspend fun finalizeClose(handle: ContextHandle) = callNative { it.finalizeClose(handle = handle) }
 
-    /** Forwards to [NativeScp.getEconomicPolicy] on [inner]. */
-    fun getEconomicPolicy(handle: ContextHandle): String? = inner.getEconomicPolicy(handle = handle)
+    /** Forwards to [NativeScp.getEconomicPolicy]. */
+    fun getEconomicPolicy(handle: ContextHandle): String? = callNativeBlocking { it.getEconomicPolicy(handle = handle) }
 
     /**
-     * Forwards to [NativeScp.governanceApprove] on [inner].
+     * Forwards to [NativeScp.governanceApprove].
      *
      * Returns the bridge's JSON after [checkProposalResponse] checks every
      * name in it.
@@ -1152,15 +1297,17 @@ class SCP internal constructor(
         proposalIdHex: String,
     ): String =
         checkProposalResponse(
-            inner.governanceApprove(
-                handle = handle,
-                voterDid = voterDid,
-                proposalIdHex = proposalIdHex,
-            ),
+            callNative {
+                it.governanceApprove(
+                    handle = handle,
+                    voterDid = voterDid,
+                    proposalIdHex = proposalIdHex,
+                )
+            },
         )
 
     /**
-     * Forwards to [NativeScp.governanceExecute] on [inner].
+     * Forwards to [NativeScp.governanceExecute].
      *
      * Executes a previously-approved governance proposal BY ID. The runtime
      * resolves the authoritative proposal from the context actor's own
@@ -1177,27 +1324,34 @@ class SCP internal constructor(
         proposalIdHex: String,
     ): GovernanceActionResult =
         GovernanceActionResult.fromBridge(
-            inner.governanceExecute(
-                handle = handle,
-                proposalIdHex = proposalIdHex,
-            ),
+            callNative {
+                it.governanceExecute(
+                    handle = handle,
+                    proposalIdHex = proposalIdHex,
+                )
+            },
         )
 
-    /** Forwards to [NativeScp.governanceGetProposal] on [inner]. */
+    /** Forwards to [NativeScp.governanceGetProposal]. */
     suspend fun governanceGetProposal(
         handle: ContextHandle,
         proposalIdHex: String,
     ): String =
-        inner.governanceGetProposal(
-            handle = handle,
-            proposalIdHex = proposalIdHex,
-        )
+        callNative {
+            it.governanceGetProposal(
+                handle = handle,
+                proposalIdHex = proposalIdHex,
+            )
+        }
 
-    /** Forwards to [NativeScp.governanceListProposals] on [inner]. */
-    suspend fun governanceListProposals(handle: ContextHandle): String = inner.governanceListProposals(handle = handle)
+    /** Forwards to [NativeScp.governanceListProposals]. */
+    suspend fun governanceListProposals(handle: ContextHandle): String =
+        callNative {
+            it.governanceListProposals(handle = handle)
+        }
 
     /**
-     * Forwards to [NativeScp.governancePropose] on [inner].
+     * Forwards to [NativeScp.governancePropose].
      *
      * [actionJson] is the JSON of a governance action other than a child
      * context's creation: a child is proposed only through
@@ -1218,15 +1372,17 @@ class SCP internal constructor(
         actionJson: String,
     ): String =
         checkProposalResponse(
-            inner.governancePropose(
-                handle = handle,
-                proposerDid = proposerDid,
-                actionJson = actionJson,
-            ),
+            callNative {
+                it.governancePropose(
+                    handle = handle,
+                    proposerDid = proposerDid,
+                    actionJson = actionJson,
+                )
+            },
         )
 
     /**
-     * Forwards to [NativeScp.governanceProposeChild] on [inner]: proposes
+     * Forwards to [NativeScp.governanceProposeChild]: proposes
      * creating the child context [proposal] describes (spec 05 §5.13.3), with
      * [handle]'s context one of its parents.
      *
@@ -1256,15 +1412,17 @@ class SCP internal constructor(
         proposal: ChildContextProposal,
     ): ChildProposalResponse =
         checkChildProposalResponse(
-            inner.governanceProposeChild(
-                handle = handle,
-                proposerDid = proposerDid,
-                proposal = proposal,
-            ),
+            callNative {
+                it.governanceProposeChild(
+                    handle = handle,
+                    proposerDid = proposerDid,
+                    proposal = proposal,
+                )
+            },
         )
 
     /**
-     * Forwards to [NativeScp.governanceCoProposeChild] on [inner]: proposes
+     * Forwards to [NativeScp.governanceCoProposeChild]: proposes
      * creating the child whose `child_params` another parent's proposer handed
      * over (spec 05 §5.13.3 step 1), with [handle]'s context one more of its
      * parents.
@@ -1288,15 +1446,17 @@ class SCP internal constructor(
         childParams: ChildParams,
     ): ChildProposalResponse =
         checkChildProposalResponse(
-            inner.governanceCoProposeChild(
-                handle = handle,
-                proposerDid = proposerDid,
-                childParamsHex = childParams.toHex(),
-            ),
+            callNative {
+                it.governanceCoProposeChild(
+                    handle = handle,
+                    proposerDid = proposerDid,
+                    childParamsHex = childParams.toHex(),
+                )
+            },
         )
 
     /**
-     * Forwards to [NativeScp.governanceReject] on [inner].
+     * Forwards to [NativeScp.governanceReject].
      *
      * Returns the bridge's JSON after [checkProposalResponse] checks every
      * name in it.
@@ -1310,15 +1470,17 @@ class SCP internal constructor(
         proposalIdHex: String,
     ): String =
         checkProposalResponse(
-            inner.governanceReject(
-                handle = handle,
-                voterDid = voterDid,
-                proposalIdHex = proposalIdHex,
-            ),
+            callNative {
+                it.governanceReject(
+                    handle = handle,
+                    voterDid = voterDid,
+                    proposalIdHex = proposalIdHex,
+                )
+            },
         )
 
     /**
-     * Forwards to [NativeScp.governanceWithdraw] on [inner].
+     * Forwards to [NativeScp.governanceWithdraw].
      *
      * Returns the bridge's JSON after [checkProposalResponse] checks every
      * name in it.
@@ -1332,38 +1494,44 @@ class SCP internal constructor(
         proposalIdHex: String,
     ): String =
         checkProposalResponse(
-            inner.governanceWithdraw(
-                handle = handle,
-                voterDid = voterDid,
-                proposalIdHex = proposalIdHex,
-            ),
+            callNative {
+                it.governanceWithdraw(
+                    handle = handle,
+                    voterDid = voterDid,
+                    proposalIdHex = proposalIdHex,
+                )
+            },
         )
 
-    /** Forwards to [NativeScp.handleDeregister] on [inner]. */
+    /** Forwards to [NativeScp.handleDeregister]. */
     fun handleDeregister(
         discoveryContextId: String,
         handle: String,
         did: String,
     ): String =
-        inner.handleDeregister(
-            discoveryContextId = discoveryContextId,
-            handle = handle,
-            did = did,
-        )
+        callNativeBlocking {
+            it.handleDeregister(
+                discoveryContextId = discoveryContextId,
+                handle = handle,
+                did = did,
+            )
+        }
 
-    /** Forwards to [NativeScp.handleLookup] on [inner]. */
+    /** Forwards to [NativeScp.handleLookup]. */
     fun handleLookup(
         discoveryContextId: String,
         handle: String,
         typeFilter: String?,
     ): String =
-        inner.handleLookup(
-            discoveryContextId = discoveryContextId,
-            handle = handle,
-            typeFilter = typeFilter,
-        )
+        callNativeBlocking {
+            it.handleLookup(
+                discoveryContextId = discoveryContextId,
+                handle = handle,
+                typeFilter = typeFilter,
+            )
+        }
 
-    /** Forwards to [NativeScp.handleRegister] on [inner]. */
+    /** Forwards to [NativeScp.handleRegister]. */
     @Suppress("LongParameterList")
     fun handleRegister(
         discoveryContextId: String,
@@ -1373,20 +1541,25 @@ class SCP internal constructor(
         description: String?,
         tags: List<String>?,
     ): String =
-        inner.handleRegister(
-            discoveryContextId = discoveryContextId,
-            handle = handle,
-            targetJson = targetJson,
-            registrantDid = registrantDid,
-            description = description,
-            tags = tags,
-        )
+        callNativeBlocking {
+            it.handleRegister(
+                discoveryContextId = discoveryContextId,
+                handle = handle,
+                targetJson = targetJson,
+                registrantDid = registrantDid,
+                description = description,
+                tags = tags,
+            )
+        }
 
-    /** Forwards to [NativeScp.identityAttestDevice] on [inner]. */
-    suspend fun identityAttestDevice(identity: Identity): String = inner.identityAttestDevice(identity = identity)
+    /** Forwards to [NativeScp.identityAttestDevice]. */
+    suspend fun identityAttestDevice(identity: Identity): String =
+        callNative {
+            it.identityAttestDevice(identity = identity)
+        }
 
     /**
-     * Forwards to [NativeScp.identityCreate] on [inner], sending
+     * Forwards to [NativeScp.identityCreate], sending
      * [CustodyType.rawValue].
      *
      * [custody] is required and typed: the caller names the key store, and
@@ -1400,10 +1573,10 @@ class SCP internal constructor(
      * test-harness `in_memory` string, which this type does not carry, takes one.
      */
     suspend fun identityCreate(custody: CustodyType): Identity {
-        return inner.identityCreate(custody = custody.rawValue, testingSeed = null)
+        return callNative { it.identityCreate(custody = custody.rawValue, testingSeed = null) }
     }
 
-    /** Forwards to [NativeScp.identityCreateLinkAttestation] on [inner]. */
+    /** Forwards to [NativeScp.identityCreateLinkAttestation]. */
     @Suppress("LongParameterList")
     suspend fun identityCreateLinkAttestation(
         identity: Identity,
@@ -1413,63 +1586,71 @@ class SCP internal constructor(
         verificationMethod: String,
         platformId: String?,
     ): String =
-        inner.identityCreateLinkAttestation(
-            identity = identity,
-            platform = platform,
-            handle = handle,
-            proof = proof,
-            verificationMethod = verificationMethod,
-            platformId = platformId,
-        )
+        callNative {
+            it.identityCreateLinkAttestation(
+                identity = identity,
+                platform = platform,
+                handle = handle,
+                proof = proof,
+                verificationMethod = verificationMethod,
+                platformId = platformId,
+            )
+        }
 
     /**
-     * Forwards to [NativeScp.identityCreateWithCustody] on [inner]: the
+     * Forwards to [NativeScp.identityCreateWithCustody]: the
      * `os_keystore` custody request (spec section 3.2.2). The identity it
      * returns reports `"os_keystore"` from `custodyType()`.
      */
     suspend fun identityCreateWithCustody(provider: KeyCustodyProvider): Identity =
-        inner.identityCreateWithCustody(
-            provider = provider,
-        )
+        callNative {
+            it.identityCreateWithCustody(
+                provider = provider,
+            )
+        }
 
-    /** Forwards to [NativeScp.identityExecuteCustodyMigration] on [inner]. */
+    /** Forwards to [NativeScp.identityExecuteCustodyMigration]. */
     fun identityExecuteCustodyMigration(
         did: String,
         target: String,
         contextIds: List<String>,
     ): String =
-        inner.identityExecuteCustodyMigration(
-            did = did,
-            target = target,
-            contextIds = contextIds,
-        )
+        callNativeBlocking {
+            it.identityExecuteCustodyMigration(
+                did = did,
+                target = target,
+                contextIds = contextIds,
+            )
+        }
 
-    /** Forwards to [NativeScp.identityExecuteRecovery] on [inner]. */
+    /** Forwards to [NativeScp.identityExecuteRecovery]. */
     fun identityExecuteRecovery(
         did: String,
         tier: String,
         contextIds: List<String>,
     ): String =
-        inner.identityExecuteRecovery(
-            did = did,
-            tier = tier,
-            contextIds = contextIds,
-        )
+        callNativeBlocking {
+            it.identityExecuteRecovery(
+                did = did,
+                tier = tier,
+                contextIds = contextIds,
+            )
+        }
 
-    /** Forwards to [NativeScp.identityLinkAttestations] on [inner]. */
-    fun identityLinkAttestations(did: String): String = inner.identityLinkAttestations(did = did)
+    /** Forwards to [NativeScp.identityLinkAttestations]. */
+    fun identityLinkAttestations(did: String): String = callNativeBlocking { it.identityLinkAttestations(did = did) }
 
     /**
-     * Forwards to [NativeScp.identityLoad] on [inner].
+     * Forwards to [NativeScp.identityLoad].
      *
      * An identity created with [identityCreateWithCustody] loads only
      * through [identityLoadWithCustody], which takes its provider: this
      * throws `SCP-IDENT-1003` for one (spec section 17.3).
      */
-    suspend fun identityLoad(did: String): Identity = inner.identityLoad(did = did)
+    suspend fun identityLoad(did: String): Identity = callNative { it.identityLoad(did = did) }
 
     /**
-     * Forwards to [NativeScp.identityLoadWithCustody] on [inner]: loads an
+     * Forwards to [NativeScp.identityLoadWithCustody]: loads an
      * identity created with [identityCreateWithCustody] on this instance's
      * storage, in this process or an earlier one, with the same [provider]
      * (spec section 17.3). The identity's keys, including keys its custody
@@ -1485,45 +1666,49 @@ class SCP internal constructor(
         did: String,
         provider: KeyCustodyProvider,
     ): Identity =
-        inner.identityLoadWithCustody(
-            did = did,
-            provider = provider,
-        )
+        callNative {
+            it.identityLoadWithCustody(
+                did = did,
+                provider = provider,
+            )
+        }
 
-    /** Forwards to [NativeScp.identityMigrate] on [inner]. */
-    suspend fun identityMigrate(identity: Identity): Identity = inner.identityMigrate(identity = identity)
+    /** Forwards to [NativeScp.identityMigrate]. */
+    suspend fun identityMigrate(identity: Identity): Identity = callNative { it.identityMigrate(identity = identity) }
 
-    /** Forwards to [NativeScp.identityRemoveLinkAttestation] on [inner]. */
+    /** Forwards to [NativeScp.identityRemoveLinkAttestation]. */
     fun identityRemoveLinkAttestation(
         did: String,
         attestationId: String,
     ): Boolean =
-        inner.identityRemoveLinkAttestation(
-            did = did,
-            attestationId = attestationId,
-        )
+        callNativeBlocking {
+            it.identityRemoveLinkAttestation(
+                did = did,
+                attestationId = attestationId,
+            )
+        }
 
     /**
-     * Forwards to [NativeScp.identityRemove] on [inner].
+     * Forwards to [NativeScp.identityRemove].
      *
      * Removes the DID from this instance's SCP-side identity registry.
      * Idempotent — succeeds silently when the DID is not present.
      */
-    fun identityRemove(did: String) = inner.identityRemove(did = did)
+    fun identityRemove(did: String) = callNativeBlocking { it.identityRemove(did = did) }
 
     /**
-     * Forwards to [NativeScp.identityRemoveIfPresent] on [inner].
+     * Forwards to [NativeScp.identityRemoveIfPresent].
      *
      * Returns `true` if the identity was found and removed, `false` if the
      * DID was not in the registry.
      */
-    fun identityRemoveIfPresent(did: String): Boolean = inner.identityRemoveIfPresent(did = did)
+    fun identityRemoveIfPresent(did: String): Boolean = callNativeBlocking { it.identityRemoveIfPresent(did = did) }
 
     /**
      * Routes through the UniFFI-generated free function
      * [uniffi.scp.identityResolve]. ADR-048 §1 + §7 Kotlin bullet.
      */
-    suspend fun identityResolve(did: String): DidDocument = uniffi.scp.identityResolve(did = did)
+    suspend fun identityResolve(did: String): DidDocument = callNative { uniffi.scp.identityResolve(did = did) }
 
     /**
      * Routes through the UniFFI-generated free function
@@ -1534,15 +1719,17 @@ class SCP internal constructor(
         did: String,
         tokenBase64: String,
     ): Boolean =
-        uniffi.scp.identityVerifyDeviceAttestation(
-            did = did,
-            tokenBase64 = tokenBase64,
-        )
+        callNative {
+            uniffi.scp.identityVerifyDeviceAttestation(
+                did = did,
+                tokenBase64 = tokenBase64,
+            )
+        }
 
     /**
      * Verifies an identity link attestation per spec §3.5.4.
      *
-     * Forwards to [NativeScp.identityVerifyLinkAttestation] on [inner], which
+     * Forwards to [NativeScp.identityVerifyLinkAttestation], which
      * resolves an issuer's DID document through this instance's resolver
      * before any signature check (§3.5.4 step 1). GitHub issue #2335 finding 2
      * recorded the earlier route through the UniFFI free function
@@ -1568,23 +1755,25 @@ class SCP internal constructor(
         issuerPublicKeyHex: String,
         referenceProof: String,
     ): Boolean =
-        inner.identityVerifyLinkAttestation(
-            attestationJson = attestationJson,
-            issuerPublicKeyHex = issuerPublicKeyHex,
-            referenceProof = referenceProof,
-        )
+        callNative {
+            it.identityVerifyLinkAttestation(
+                attestationJson = attestationJson,
+                issuerPublicKeyHex = issuerPublicKeyHex,
+                referenceProof = referenceProof,
+            )
+        }
 
-    /** Forwards to [NativeScp.isLocalDid] on [inner]. */
-    suspend fun isLocalDid(did: String): Boolean = inner.isLocalDid(did = did)
+    /** Forwards to [NativeScp.isLocalDid]. */
+    suspend fun isLocalDid(did: String): Boolean = callNative { it.isLocalDid(did = did) }
 
-    /** Forwards to [NativeScp.mcpClientConnectSse] on [inner]. */
+    /** Forwards to [NativeScp.mcpClientConnectSse]. */
     suspend fun mcpClientConnectSse(
         url: String,
         authToken: String?,
-    ): String = inner.mcpClientConnectSse(url = url, authToken = authToken)
+    ): String = callNative { it.mcpClientConnectSse(url = url, authToken = authToken) }
 
     /**
-     * Forwards to [NativeScp.mcpClientConnectStdio] on [inner].
+     * Forwards to [NativeScp.mcpClientConnectStdio].
      *
      * `command[0]` is validated against THIS instance's stdio allowlist
      * (per-instance — disabling enforcement on another [Scp] does not
@@ -1592,12 +1781,15 @@ class SCP internal constructor(
      * call [mcpConfigureStdioAllowlist] first; use [mcpGetStdioAllowlist]
      * to inspect the current state.
      */
-    suspend fun mcpClientConnectStdio(command: List<String>): String = inner.mcpClientConnectStdio(command = command)
+    suspend fun mcpClientConnectStdio(command: List<String>): String =
+        callNative {
+            it.mcpClientConnectStdio(command = command)
+        }
 
-    /** Forwards to [NativeScp.mcpClientDisconnect] on [inner]. */
-    suspend fun mcpClientDisconnect(handle: String) = inner.mcpClientDisconnect(handle = handle)
+    /** Forwards to [NativeScp.mcpClientDisconnect]. */
+    suspend fun mcpClientDisconnect(handle: String) = callNative { it.mcpClientDisconnect(handle = handle) }
 
-    /** Forwards to [NativeScp.mcpClientInvoke] on [inner]. */
+    /** Forwards to [NativeScp.mcpClientInvoke]. */
     suspend fun mcpClientInvoke(
         handle: String,
         outletName: String,
@@ -1605,22 +1797,29 @@ class SCP internal constructor(
         contextId: String,
         invokerDid: String,
     ): McpInvokeResult =
-        inner.mcpClientInvoke(
-            handle = handle,
-            outletName = outletName,
-            inputJson = inputJson,
-            contextId = contextId,
-            invokerDid = invokerDid,
-        )
+        callNative {
+            it.mcpClientInvoke(
+                handle = handle,
+                outletName = outletName,
+                inputJson = inputJson,
+                contextId = contextId,
+                invokerDid = invokerDid,
+            )
+        }
 
-    /** Forwards to [NativeScp.mcpClientListTools] on [inner]. */
-    suspend fun mcpClientListTools(handle: String): List<McpOutletInfo> = inner.mcpClientListTools(handle = handle)
+    /** Forwards to [NativeScp.mcpClientListTools]. */
+    suspend fun mcpClientListTools(handle: String): List<McpOutletInfo> =
+        callNative {
+            it.mcpClientListTools(handle = handle)
+        }
 
-    /** Forwards to [NativeScp.mcpConfigureStdioAllowlist] on [inner]. */
+    /** Forwards to [NativeScp.mcpConfigureStdioAllowlist]. */
     fun mcpConfigureStdioAllowlist(additionalBinaries: List<String>) =
-        inner.mcpConfigureStdioAllowlist(
-            additionalBinaries = additionalBinaries,
-        )
+        callNativeBlocking {
+            it.mcpConfigureStdioAllowlist(
+                additionalBinaries = additionalBinaries,
+            )
+        }
 
     /**
      * Disable this instance's stdio allowlist (unrestricted mode).
@@ -1640,120 +1839,138 @@ class SCP internal constructor(
             "[scp] MCP stdio allowlist enforcement disabled — arbitrary subprocess " +
                 "spawning is now permitted on this instance",
         )
-        inner.mcpDisableStdioAllowlist()
+        callNativeBlocking { it.mcpDisableStdioAllowlist() }
     }
 
-    /** Forwards to [NativeScp.mcpGetStdioAllowlist] on [inner]. */
-    fun mcpGetStdioAllowlist(): McpAllowlistState = inner.mcpGetStdioAllowlist()
+    /** Forwards to [NativeScp.mcpGetStdioAllowlist]. */
+    fun mcpGetStdioAllowlist(): McpAllowlistState = callNativeBlocking { it.mcpGetStdioAllowlist() }
 
-    /** Forwards to [NativeScp.mcpResetStdioAllowlist] on [inner]. */
-    fun mcpResetStdioAllowlist() = inner.mcpResetStdioAllowlist()
+    /** Forwards to [NativeScp.mcpResetStdioAllowlist]. */
+    fun mcpResetStdioAllowlist() = callNativeBlocking { it.mcpResetStdioAllowlist() }
 
-    /** Forwards to [NativeScp.mcpServerCreate] on [inner]. */
-    suspend fun mcpServerCreate(config: McpServerConfig): String = inner.mcpServerCreate(config = config)
+    /** Forwards to [NativeScp.mcpServerCreate]. */
+    suspend fun mcpServerCreate(config: McpServerConfig): String = callNative { it.mcpServerCreate(config = config) }
 
-    /** Forwards to [NativeScp.mcpServerStop] on [inner]. */
-    suspend fun mcpServerStop(handle: String) = inner.mcpServerStop(handle = handle)
+    /** Forwards to [NativeScp.mcpServerStop]. */
+    suspend fun mcpServerStop(handle: String) = callNative { it.mcpServerStop(handle = handle) }
 
-    /** Forwards to [NativeScp.migrationState] on [inner]. */
-    suspend fun migrationState(handle: ContextHandle): String? = inner.migrationState(handle = handle)
+    /** Forwards to [NativeScp.migrationState]. */
+    suspend fun migrationState(handle: ContextHandle): String? = callNative { it.migrationState(handle = handle) }
 
-    /** Forwards to [NativeScp.petnameApplyEvent] on [inner]. */
+    /** Forwards to [NativeScp.petnameApplyEvent]. */
     fun petnameApplyEvent(
         ownerDid: String,
         eventJson: String,
-    ) = inner.petnameApplyEvent(
-        ownerDid = ownerDid,
-        eventJson = eventJson,
-    )
+    ) = callNativeBlocking {
+        it.petnameApplyEvent(
+            ownerDid = ownerDid,
+            eventJson = eventJson,
+        )
+    }
 
-    /** Forwards to [NativeScp.petnameContextCount] on [inner]. */
-    fun petnameContextCount(ownerDid: String): UInt = inner.petnameContextCount(ownerDid = ownerDid)
+    /** Forwards to [NativeScp.petnameContextCount]. */
+    fun petnameContextCount(ownerDid: String): UInt = callNativeBlocking { it.petnameContextCount(ownerDid = ownerDid) }
 
-    /** Forwards to [NativeScp.petnameDidCount] on [inner]. */
-    fun petnameDidCount(ownerDid: String): UInt = inner.petnameDidCount(ownerDid = ownerDid)
+    /** Forwards to [NativeScp.petnameDidCount]. */
+    fun petnameDidCount(ownerDid: String): UInt = callNativeBlocking { it.petnameDidCount(ownerDid = ownerDid) }
 
-    /** Forwards to [NativeScp.petnameGetForContext] on [inner]. */
+    /** Forwards to [NativeScp.petnameGetForContext]. */
     fun petnameGetForContext(
         ownerDid: String,
         contextId: String,
     ): String? =
-        inner.petnameGetForContext(
-            ownerDid = ownerDid,
-            contextId = contextId,
-        )
+        callNativeBlocking {
+            it.petnameGetForContext(
+                ownerDid = ownerDid,
+                contextId = contextId,
+            )
+        }
 
-    /** Forwards to [NativeScp.petnameGetForDid] on [inner]. */
+    /** Forwards to [NativeScp.petnameGetForDid]. */
     fun petnameGetForDid(
         ownerDid: String,
         targetDid: String,
     ): String? =
-        inner.petnameGetForDid(
-            ownerDid = ownerDid,
-            targetDid = targetDid,
-        )
+        callNativeBlocking {
+            it.petnameGetForDid(
+                ownerDid = ownerDid,
+                targetDid = targetDid,
+            )
+        }
 
-    /** Forwards to [NativeScp.petnameRemove] on [inner]. */
+    /** Forwards to [NativeScp.petnameRemove]. */
     fun petnameRemove(
         ownerDid: String,
         targetDid: String,
-    ) = inner.petnameRemove(
-        ownerDid = ownerDid,
-        targetDid = targetDid,
-    )
+    ) = callNativeBlocking {
+        it.petnameRemove(
+            ownerDid = ownerDid,
+            targetDid = targetDid,
+        )
+    }
 
-    /** Forwards to [NativeScp.petnameRemoveContext] on [inner]. */
+    /** Forwards to [NativeScp.petnameRemoveContext]. */
     fun petnameRemoveContext(
         ownerDid: String,
         contextId: String,
-    ) = inner.petnameRemoveContext(
-        ownerDid = ownerDid,
-        contextId = contextId,
-    )
+    ) = callNativeBlocking {
+        it.petnameRemoveContext(
+            ownerDid = ownerDid,
+            contextId = contextId,
+        )
+    }
 
-    /** Forwards to [NativeScp.petnameResolveContext] on [inner]. */
+    /** Forwards to [NativeScp.petnameResolveContext]. */
     fun petnameResolveContext(
         ownerDid: String,
         name: String,
     ): String =
-        inner.petnameResolveContext(
-            ownerDid = ownerDid,
-            name = name,
-        )
+        callNativeBlocking {
+            it.petnameResolveContext(
+                ownerDid = ownerDid,
+                name = name,
+            )
+        }
 
-    /** Forwards to [NativeScp.petnameResolveDid] on [inner]. */
+    /** Forwards to [NativeScp.petnameResolveDid]. */
     fun petnameResolveDid(
         ownerDid: String,
         name: String,
     ): String =
-        inner.petnameResolveDid(
-            ownerDid = ownerDid,
-            name = name,
-        )
+        callNativeBlocking {
+            it.petnameResolveDid(
+                ownerDid = ownerDid,
+                name = name,
+            )
+        }
 
-    /** Forwards to [NativeScp.petnameSet] on [inner]. */
+    /** Forwards to [NativeScp.petnameSet]. */
     fun petnameSet(
         ownerDid: String,
         targetDid: String,
         name: String,
-    ) = inner.petnameSet(
-        ownerDid = ownerDid,
-        targetDid = targetDid,
-        name = name,
-    )
+    ) = callNativeBlocking {
+        it.petnameSet(
+            ownerDid = ownerDid,
+            targetDid = targetDid,
+            name = name,
+        )
+    }
 
-    /** Forwards to [NativeScp.petnameSetContext] on [inner]. */
+    /** Forwards to [NativeScp.petnameSetContext]. */
     fun petnameSetContext(
         ownerDid: String,
         contextId: String,
         name: String,
-    ) = inner.petnameSetContext(
-        ownerDid = ownerDid,
-        contextId = contextId,
-        name = name,
-    )
+    ) = callNativeBlocking {
+        it.petnameSetContext(
+            ownerDid = ownerDid,
+            contextId = contextId,
+            name = name,
+        )
+    }
 
-    /** Forwards to [NativeScp.provenanceAttach] on [inner]. */
+    /** Forwards to [NativeScp.provenanceAttach]. */
     @Suppress("LongParameterList")
     fun provenanceAttach(
         sourceContextId: String,
@@ -1764,48 +1981,54 @@ class SCP internal constructor(
         actorDid: String,
         existingChainDepth: UByte?,
     ): String =
-        inner.provenanceAttach(
-            sourceContextId = sourceContextId,
-            sourceType = sourceType,
-            memoryScopeStr = memoryScopeStr,
-            members = members,
-            targetContextId = targetContextId,
-            actorDid = actorDid,
-            existingChainDepth = existingChainDepth,
-        )
+        callNativeBlocking {
+            it.provenanceAttach(
+                sourceContextId = sourceContextId,
+                sourceType = sourceType,
+                memoryScopeStr = memoryScopeStr,
+                members = members,
+                targetContextId = targetContextId,
+                actorDid = actorDid,
+                existingChainDepth = existingChainDepth,
+            )
+        }
 
-    /** Forwards to [NativeScp.registerLocalDid] on [inner]. */
-    suspend fun registerLocalDid(did: String) = inner.registerLocalDid(did = did)
+    /** Forwards to [NativeScp.registerLocalDid]. */
+    suspend fun registerLocalDid(did: String) = callNative { it.registerLocalDid(did = did) }
 
-    /** Forwards to [NativeScp.restoreAllContexts] on [inner]. */
-    suspend fun restoreAllContexts(): String = inner.restoreAllContexts()
+    /** Forwards to [NativeScp.restoreAllContexts]. */
+    suspend fun restoreAllContexts(): String = callNative { it.restoreAllContexts() }
 
-    /** Forwards to [NativeScp.restoreContext] on [inner]. */
-    suspend fun restoreContext(contextId: String) = inner.restoreContext(contextId = contextId)
+    /** Forwards to [NativeScp.restoreContext]. */
+    suspend fun restoreContext(contextId: String) = callNative { it.restoreContext(contextId = contextId) }
 
-    /** Forwards to [NativeScp.scopeDeregister] on [inner]. */
+    /** Forwards to [NativeScp.scopeDeregister]. */
     fun scopeDeregister(
         scopeContextId: String,
         name: String,
         did: String,
     ): String =
-        inner.scopeDeregister(
-            scopeContextId = scopeContextId,
-            name = name,
-            did = did,
-        )
+        callNativeBlocking {
+            it.scopeDeregister(
+                scopeContextId = scopeContextId,
+                name = name,
+                did = did,
+            )
+        }
 
-    /** Forwards to [NativeScp.scopeLookup] on [inner]. */
+    /** Forwards to [NativeScp.scopeLookup]. */
     fun scopeLookup(
         scopeContextId: String,
         name: String,
     ): String =
-        inner.scopeLookup(
-            scopeContextId = scopeContextId,
-            name = name,
-        )
+        callNativeBlocking {
+            it.scopeLookup(
+                scopeContextId = scopeContextId,
+                name = name,
+            )
+        }
 
-    /** Forwards to [NativeScp.scopeRegister] on [inner]. */
+    /** Forwards to [NativeScp.scopeRegister]. */
     @Suppress("LongParameterList")
     fun scopeRegister(
         scopeContextId: String,
@@ -1816,24 +2039,28 @@ class SCP internal constructor(
         description: String?,
         tags: List<String>?,
     ): String =
-        inner.scopeRegister(
-            scopeContextId = scopeContextId,
-            name = name,
-            targetContextId = targetContextId,
-            relayUrls = relayUrls,
-            registrantDid = registrantDid,
-            description = description,
-            tags = tags,
-        )
+        callNativeBlocking {
+            it.scopeRegister(
+                scopeContextId = scopeContextId,
+                name = name,
+                targetContextId = targetContextId,
+                relayUrls = relayUrls,
+                registrantDid = registrantDid,
+                description = description,
+                tags = tags,
+            )
+        }
 
-    /** Forwards to [NativeScp.setEconomicPolicy] on [inner]. */
+    /** Forwards to [NativeScp.setEconomicPolicy]. */
     fun setEconomicPolicy(
         handle: ContextHandle,
         policyJson: String,
-    ) = inner.setEconomicPolicy(
-        handle = handle,
-        policyJson = policyJson,
-    )
+    ) = callNativeBlocking {
+        it.setEconomicPolicy(
+            handle = handle,
+            policyJson = policyJson,
+        )
+    }
 
     /**
      * Routes through the UniFFI-generated free function
@@ -1843,10 +2070,12 @@ class SCP internal constructor(
         lastRelayContact: ULong,
         now: ULong,
     ): String =
-        uniffi.scp.syncClassifyOffline(
-            lastRelayContact = lastRelayContact,
-            now = now,
-        )
+        callNativeBlocking {
+            uniffi.scp.syncClassifyOffline(
+                lastRelayContact = lastRelayContact,
+                now = now,
+            )
+        }
 
     /**
      * Routes through the UniFFI-generated free function
@@ -1859,55 +2088,66 @@ class SCP internal constructor(
         tier1ThresholdSecs: ULong,
         tier2ThresholdSecs: ULong,
     ): String =
-        uniffi.scp.syncClassifyOfflineCustom(
-            lastRelayContact = lastRelayContact,
-            now = now,
-            tier1ThresholdSecs = tier1ThresholdSecs,
-            tier2ThresholdSecs = tier2ThresholdSecs,
-        )
+        callNativeBlocking {
+            uniffi.scp.syncClassifyOfflineCustom(
+                lastRelayContact = lastRelayContact,
+                now = now,
+                tier1ThresholdSecs = tier1ThresholdSecs,
+                tier2ThresholdSecs = tier2ThresholdSecs,
+            )
+        }
 
     /**
      * Routes through the UniFFI-generated free function
      * [uniffi.scp.syncGetPolicy]. ADR-048 §1 + §7 Kotlin bullet.
      */
-    fun syncGetPolicy(): SyncPolicyResult = uniffi.scp.syncGetPolicy()
+    fun syncGetPolicy(): SyncPolicyResult = callNativeBlocking { uniffi.scp.syncGetPolicy() }
 
-    /** Forwards to [NativeScp.tombstoneMigratedContext] on [inner]. */
-    suspend fun tombstoneMigratedContext(handle: ContextHandle) = inner.tombstoneMigratedContext(handle = handle)
+    /** Forwards to [NativeScp.tombstoneMigratedContext]. */
+    suspend fun tombstoneMigratedContext(handle: ContextHandle) =
+        callNative {
+            it.tombstoneMigratedContext(handle = handle)
+        }
 
-    /** Forwards to [NativeScp.outletInterfaceAccept] on [inner]. */
+    /** Forwards to [NativeScp.outletInterfaceAccept]. */
     internal suspend fun outletInterfaceAccept(
         handle: ContextHandle,
         interfaceJson: String,
     ): String =
-        inner.outletInterfaceAccept(
-            handle = handle,
-            interfaceJson = interfaceJson,
-        )
+        callNative {
+            it.outletInterfaceAccept(
+                handle = handle,
+                interfaceJson = interfaceJson,
+            )
+        }
 
-    /** Forwards to [NativeScp.outletInterfaceExpose] on [inner]. */
+    /** Forwards to [NativeScp.outletInterfaceExpose]. */
     internal suspend fun outletInterfaceExpose(
         handle: ContextHandle,
         outletId: String,
         targetContextId: String,
         rateLimitJson: String?,
     ): String =
-        inner.outletInterfaceExpose(
-            handle = handle,
-            outletId = outletId,
-            targetContextId = targetContextId,
-            rateLimitJson = rateLimitJson,
-        )
+        callNative {
+            it.outletInterfaceExpose(
+                handle = handle,
+                outletId = outletId,
+                targetContextId = targetContextId,
+                rateLimitJson = rateLimitJson,
+            )
+        }
 
-    /** Forwards to [NativeScp.outletInterfaceRevoke] on [inner]. */
+    /** Forwards to [NativeScp.outletInterfaceRevoke]. */
     internal suspend fun outletInterfaceRevoke(
         handle: ContextHandle,
         interfaceIdHex: String,
     ): String =
-        inner.outletInterfaceRevoke(
-            handle = handle,
-            interfaceIdHex = interfaceIdHex,
-        )
+        callNative {
+            it.outletInterfaceRevoke(
+                handle = handle,
+                interfaceIdHex = interfaceIdHex,
+            )
+        }
 
     /**
      * Drives the key-bearing in-session reconnect/repair truncated-close for a
@@ -1920,8 +2160,8 @@ class SCP internal constructor(
      * recovery replays the durable saga journal via a separate operator path, not
      * this surface.
      *
-     * Forwards 1:1 to [NativeScp.outletStreamingSagaRecoverTruncatedClose] on
-     * [inner]. On FFI reconnect this authenticates the caller, surfaces the target
+     * Forwards 1:1 to [NativeScp.outletStreamingSagaRecoverTruncatedClose].
+     * On FFI reconnect this authenticates the caller, surfaces the target
      * context's Active Signing Key (resolved per-call from custody), and seals a
      * witness-absent durable prefix to resolve the saga `Committed` — WITHOUT
      * re-opening the stream or re-invoking the outlet executor.
@@ -1941,45 +2181,51 @@ class SCP internal constructor(
     suspend fun recoverStreamingSagaTruncatedClose(
         sagaId: String,
         callerDid: String,
-    ) = inner.outletStreamingSagaRecoverTruncatedClose(sagaId = sagaId, callerDid = callerDid)
+    ) = callNative { it.outletStreamingSagaRecoverTruncatedClose(sagaId = sagaId, callerDid = callerDid) }
 
     /**
-     * Forwards to [NativeScp.outletRegister] on [inner], which throws
+     * Forwards to [NativeScp.outletRegister], which throws
      * `SCP-OUTLET-6036` after validating until SCP-342 builds the outlet Commit.
      */
     internal suspend fun outletRegister(
         handle: ContextHandle,
         definition: OutletDefinition,
     ): String =
-        inner.outletRegister(
-            handle = handle,
-            definition = definition,
-        )
+        callNative {
+            it.outletRegister(
+                handle = handle,
+                definition = definition,
+            )
+        }
 
-    /** Forwards to [NativeScp.outletSessionClose] on [inner]. */
+    /** Forwards to [NativeScp.outletSessionClose]. */
     internal suspend fun outletSessionClose(
         handle: ContextHandle,
         sessionId: String,
-    ) = inner.outletSessionClose(
-        handle = handle,
-        sessionId = sessionId,
-    )
+    ) = callNative {
+        it.outletSessionClose(
+            handle = handle,
+            sessionId = sessionId,
+        )
+    }
 
-    /** Forwards to [NativeScp.outletSessionCreate] on [inner]. */
+    /** Forwards to [NativeScp.outletSessionCreate]. */
     internal suspend fun outletSessionCreate(
         handle: ContextHandle,
         outletId: String,
         sourceContextId: String,
         ttlSeconds: ULong?,
     ): String =
-        inner.outletSessionCreate(
-            handle = handle,
-            outletId = outletId,
-            sourceContextId = sourceContextId,
-            ttlSeconds = ttlSeconds,
-        )
+        callNative {
+            it.outletSessionCreate(
+                handle = handle,
+                outletId = outletId,
+                sourceContextId = sourceContextId,
+                ttlSeconds = ttlSeconds,
+            )
+        }
 
-    /** Forwards to [NativeScp.outletSessionInvoke] on [inner]. */
+    /** Forwards to [NativeScp.outletSessionInvoke]. */
     @Suppress("LongParameterList")
     internal suspend fun outletSessionInvoke(
         handle: ContextHandle,
@@ -1989,74 +2235,89 @@ class SCP internal constructor(
         ucanToken: String,
         proofTokens: List<String>?,
     ): String =
-        inner.outletSessionInvoke(
-            handle = handle,
-            sessionId = sessionId,
-            inputJson = inputJson,
-            identity = identity,
-            ucanToken = ucanToken,
-            proofTokens = proofTokens,
-        )
+        callNative {
+            it.outletSessionInvoke(
+                handle = handle,
+                sessionId = sessionId,
+                inputJson = inputJson,
+                identity = identity,
+                ucanToken = ucanToken,
+                proofTokens = proofTokens,
+            )
+        }
 
-    /** Forwards to [NativeScp.outletVerify] on [inner]. */
+    /** Forwards to [NativeScp.outletVerify]. */
     internal suspend fun outletVerify(
         handle: ContextHandle,
         outletId: String,
     ): OutletVerificationResult =
-        inner.outletVerify(
-            handle = handle,
-            outletId = outletId,
-        )
+        callNative {
+            it.outletVerify(
+                handle = handle,
+                outletId = outletId,
+            )
+        }
 
     /**
-     * Forwards to [NativeScp.outletGet] on [inner]: one `OutletRegistrationTerms`
+     * Forwards to [NativeScp.outletGet]: one `OutletRegistrationTerms`
      * JSON object, or `SCP-OUTLET-6002` when the context holds no outlet [outletId].
      */
     internal suspend fun outletGet(
         handle: ContextHandle,
         outletId: String,
     ): String =
-        inner.outletGet(
-            handle = handle,
-            outletId = outletId,
-        )
+        callNative {
+            it.outletGet(
+                handle = handle,
+                outletId = outletId,
+            )
+        }
 
-    /** Forwards to [NativeScp.outletList] on [inner]: one terms JSON object per registered outlet. */
-    internal suspend fun outletList(handle: ContextHandle): List<String> = inner.outletList(handle = handle)
+    /** Forwards to [NativeScp.outletList]: one terms JSON object per registered outlet. */
+    internal suspend fun outletList(handle: ContextHandle): List<String> = callNative { it.outletList(handle = handle) }
 
-    /** Forwards to [NativeScp.outletInterfaceList] on [inner]: one `OutletInterface` JSON object per interface. */
+    /** Forwards to [NativeScp.outletInterfaceList]: one `OutletInterface` JSON object per interface. */
     internal suspend fun outletInterfaceList(handle: ContextHandle): List<String> {
-        return inner.outletInterfaceList(handle = handle)
+        return callNative { it.outletInterfaceList(handle = handle) }
     }
 
     /**
-     * Forwards to [NativeScp.outletUpdate] on [inner], which validates
+     * Forwards to [NativeScp.outletUpdate], which validates
      * [definition] and then throws `SCP-OUTLET-6036` before any name lookup
      * until SCP-342 builds the outlet Commit.
      */
     internal suspend fun outletUpdate(
         handle: ContextHandle,
         definition: OutletDefinition,
-    ): String = inner.outletUpdate(handle = handle, definition = definition)
+    ): String = callNative { it.outletUpdate(handle = handle, definition = definition) }
 
     /**
-     * Forwards to [NativeScp.outletDeregister] on [inner], which validates
+     * Forwards to [NativeScp.outletDeregister], which validates
      * [outletId] and then throws `SCP-OUTLET-6036` before any lookup until
      * SCP-342 builds the outlet Commit.
      */
     internal suspend fun outletDeregister(
         handle: ContextHandle,
         outletId: String,
-    ) = inner.outletDeregister(handle = handle, outletId = outletId)
+    ) = callNative { it.outletDeregister(handle = handle, outletId = outletId) }
 
-    /** Forwards to [NativeScp.transportConnect] on [inner]. */
-    suspend fun transportConnect(relayUrl: String): TransportManager = inner.transportConnect(relayUrl = relayUrl)
+    /** Forwards to [NativeScp.transportConnect]. */
+    suspend fun transportConnect(relayUrl: String): TransportManager =
+        callNative {
+            it.transportConnect(relayUrl = relayUrl)
+        }
 
-    /** Forwards to [NativeScp.transportDisconnect] on [inner]. */
-    suspend fun transportDisconnect(manager: TransportManager) = inner.transportDisconnect(manager = manager)
+    /** Forwards to [NativeScp.transportDisconnect]. */
+    suspend fun transportDisconnect(manager: TransportManager) =
+        callNative {
+            it.transportDisconnect(manager = manager)
+        }
 
-    /** Forwards to [NativeScp.transportStatus] on [inner]. */
-    suspend fun transportStatus(manager: TransportManager): TransportStatus = inner.transportStatus(manager = manager)
+    /** Forwards to [NativeScp.transportStatus]. */
+    suspend fun transportStatus(manager: TransportManager): TransportStatus =
+        callNative {
+            it.transportStatus(manager = manager)
+        }
 
     /**
      * Issues a challenge request for [CreateChallengeConfig.capabilityUri],
@@ -2085,8 +2346,8 @@ class SCP internal constructor(
      */
     suspend fun trustCreateChallenge(config: CreateChallengeConfig): ChallengeRequest =
         decodeChallengeRequestJson(
-            inner
-                .trustCreateChallenge(
+            callNative {
+                it.trustCreateChallenge(
                     verifier = config.verifier,
                     subject = config.subject,
                     capabilityUri = config.capabilityUri,
@@ -2095,7 +2356,8 @@ class SCP internal constructor(
                     windowSecs = config.windowSecs,
                     evaluatorContextId = evaluatorContextOf(config.testCases),
                     policy = config.policy,
-                ).requestJson,
+                )
+            }.requestJson,
         )
 
     /**
@@ -2123,12 +2385,14 @@ class SCP internal constructor(
         attempt: UInt,
     ): ChallengeResponse =
         decodeChallengeResponseJson(
-            inner.trustRespondToChallenge(
-                subject = subject,
-                requestJson = encodeChallengeRequestJson(request),
-                outputsJson = encodeTestOutputsJson(outputs),
-                attempt = attempt,
-            ),
+            callNative {
+                it.trustRespondToChallenge(
+                    subject = subject,
+                    requestJson = encodeChallengeRequestJson(request),
+                    outputsJson = encodeTestOutputsJson(outputs),
+                    attempt = attempt,
+                )
+            },
         )
 
     /**
@@ -2139,10 +2403,12 @@ class SCP internal constructor(
         did: String,
         contextId: String,
     ): TrustScoreResult =
-        uniffi.scp.trustQueryScore(
-            did = did,
-            contextId = contextId,
-        )
+        callNativeBlocking {
+            uniffi.scp.trustQueryScore(
+                did = did,
+                contextId = contextId,
+            )
+        }
 
     /**
      * Verifies an attestation's Ed25519 signature, evidence, expiry, its own
@@ -2150,17 +2416,19 @@ class SCP internal constructor(
      * (ADR-017, §7.4.4). Takes the typed attestation envelope
      * ([CachedAttestationEnvelope]) and serializes it to the serde wire shape
      * internally (ADR-058), then forwards to [NativeScp.trustVerifyAttestation]
-     * on [inner]. A revocation list that cannot be read throws; it never reads
+     *. A revocation list that cannot be read throws; it never reads
      * as `valid = false`.
      */
     suspend fun trustVerifyAttestation(
         contextId: String,
         attestation: CachedAttestationEnvelope,
     ): AttestationVerificationResult =
-        inner.trustVerifyAttestation(
-            contextId = contextId,
-            attestationJson = encodeAttestationJson(attestation),
-        )
+        callNative {
+            it.trustVerifyAttestation(
+                contextId = contextId,
+                attestationJson = encodeAttestationJson(attestation),
+            )
+        }
 
     /**
      * Grades [response] to [request] and returns the record, signed by
@@ -2190,11 +2458,13 @@ class SCP internal constructor(
         response: ChallengeResponse,
     ): GradedChallenge {
         val graded =
-            inner.trustGradeResponse(
-                verifier = verifier,
-                requestJson = encodeChallengeRequestJson(request),
-                responseJson = encodeChallengeResponseJson(response),
-            )
+            callNative {
+                it.trustGradeResponse(
+                    verifier = verifier,
+                    requestJson = encodeChallengeRequestJson(request),
+                    responseJson = encodeChallengeResponseJson(response),
+                )
+            }
         return GradedChallenge(
             record = decodeChallengeVerificationJson(graded.recordJson),
             caseResults = decodeCaseResultsJson(graded.reasonsJson),
@@ -2235,13 +2505,15 @@ class SCP internal constructor(
         proofTokens: List<String>? = null,
     ): CapabilityValidation =
         CapabilityValidation.fromRecord(
-            inner.ucanEvaluate(
-                handle = handle,
-                token = token,
-                capability = capability,
-                presentingAgentDid = presentingAgentDid,
-                proofTokens = proofTokens,
-            ),
+            callNative {
+                it.ucanEvaluate(
+                    handle = handle,
+                    token = token,
+                    capability = capability,
+                    presentingAgentDid = presentingAgentDid,
+                    proofTokens = proofTokens,
+                )
+            },
         )
 
     /**
@@ -2275,11 +2547,13 @@ class SCP internal constructor(
         cachedAttestations: List<CachedAttestation> = emptyList(),
     ): BehavioralRecord =
         BehavioralRecord.fromView(
-            inner.participationRecord(
-                contextId = contextId,
-                subjectDid = subjectDid,
-                cachedAttestationsJson = encodeCachedAttestationsJson(cachedAttestations),
-            ),
+            callNative {
+                it.participationRecord(
+                    contextId = contextId,
+                    subjectDid = subjectDid,
+                    cachedAttestationsJson = encodeCachedAttestationsJson(cachedAttestations),
+                )
+            },
         )
 
     /**
@@ -2380,7 +2654,7 @@ class SCP internal constructor(
     }
 
     /**
-     * Forwards to [NativeScp.ucanDelegate] on [inner].
+     * Forwards to [NativeScp.ucanDelegate].
      *
      * [caveats] is the child's invocation-caveats overlay (spec 07 §7.3.8,
      * "Caller-supplied caveats at mint"): each field it sets replaces the
@@ -2396,17 +2670,19 @@ class SCP internal constructor(
         capabilities: List<String>,
         caveats: InvocationCaveats? = null,
     ): UcanToken =
-        inner.ucanDelegate(
-            handle = handle,
-            delegatorDid = delegatorDid,
-            delegateeDid = delegateeDid,
-            parentToken = parentToken,
-            capabilities = capabilities,
-            caveats = caveats,
-        )
+        callNative {
+            it.ucanDelegate(
+                handle = handle,
+                delegatorDid = delegatorDid,
+                delegateeDid = delegateeDid,
+                parentToken = parentToken,
+                capabilities = capabilities,
+                caveats = caveats,
+            )
+        }
 
     /**
-     * Forwards to [NativeScp.ucanMint] on [inner].
+     * Forwards to [NativeScp.ucanMint].
      *
      * [caveats] is the invocation-caveat set the root token signs into its
      * `nb` (spec 07 §7.3.8, "Caller-supplied caveats at mint"); a set that
@@ -2419,16 +2695,18 @@ class SCP internal constructor(
         proofs: List<String>?,
         caveats: InvocationCaveats? = null,
     ): UcanToken =
-        inner.ucanMint(
-            handle = handle,
-            memberDid = memberDid,
-            capabilities = capabilities,
-            proofs = proofs,
-            caveats = caveats,
-        )
+        callNative {
+            it.ucanMint(
+                handle = handle,
+                memberDid = memberDid,
+                capabilities = capabilities,
+                proofs = proofs,
+                caveats = caveats,
+            )
+        }
 
     /**
-     * Forwards to [NativeScp.ucanRevoke] on [inner], which refuses every
+     * Forwards to [NativeScp.ucanRevoke], which refuses every
      * revocation: a revocation travels as a Commit carrying a `TokenRevoked`
      * leaf, and no code builds that Commit until SCP-055. Throws
      * `ScpException.Context` with `SCP-CTX-2023` when the context is not
@@ -2439,14 +2717,16 @@ class SCP internal constructor(
         handle: ContextHandle,
         token: String,
         revokerDid: String,
-    ) = inner.ucanRevoke(
-        handle = handle,
-        token = token,
-        revokerDid = revokerDid,
-    )
+    ) = callNative {
+        it.ucanRevoke(
+            handle = handle,
+            token = token,
+            revokerDid = revokerDid,
+        )
+    }
 
     /**
-     * Forwards to [NativeScp.ucanValidate] on [inner].
+     * Forwards to [NativeScp.ucanValidate].
      *
      * [presentingAgentDid] is REQUIRED: the bridge fails closed on an absent
      * presenter rather than defaulting to the token's own `aud` (which would
@@ -2458,13 +2738,15 @@ class SCP internal constructor(
         capability: String,
         presentingAgentDid: String,
         proofTokens: List<String>?,
-    ) = inner.ucanValidate(
-        handle = handle,
-        token = token,
-        capability = capability,
-        presentingAgentDid = presentingAgentDid,
-        proofTokens = proofTokens,
-    )
+    ) = callNative {
+        it.ucanValidate(
+            handle = handle,
+            token = token,
+            capability = capability,
+            presentingAgentDid = presentingAgentDid,
+            proofTokens = proofTokens,
+        )
+    }
 
     /**
      * Verify participation profiles against admission requirements
@@ -2495,19 +2777,20 @@ class SCP internal constructor(
         requirements: List<RequireParticipation>,
         profiles: List<ParticipationProfile>,
     ) {
-        uniffi.scp.verifyParticipationRequirements(
-            expectedSubject = expectedSubject,
-            requirementsJson = encodeRequireParticipationJson(requirements),
-            profileJson = encodeParticipationProfileJson(profiles),
-        )
+        callNativeBlocking {
+            uniffi.scp.verifyParticipationRequirements(
+                expectedSubject = expectedSubject,
+                requirementsJson = encodeRequireParticipationJson(requirements),
+                profileJson = encodeParticipationProfileJson(profiles),
+            )
+        }
     }
 
     /**
      * Verifies that an agent meets a context's capability requirements for
      * admission (spec 07 §7.3.4.4). Serializes the agent capability URIs and
      * the typed [ChallengeVerification] records to the serde wire shape
-     * (ADR-058) and forwards to [NativeScp.checkCapabilityRequirements] on
-     * [inner].
+     * (ADR-058) and forwards to [NativeScp.checkCapabilityRequirements].
      *
      * The requirements are the ones the context's governance holds at the time
      * of the call, set through [TypedContextParams.capabilityRequirements];
@@ -2533,12 +2816,14 @@ class SCP internal constructor(
         agentCapabilities: List<String>,
         challengeVerifications: List<ChallengeVerification>,
     ) {
-        inner.checkCapabilityRequirements(
-            contextId = contextId,
-            subjectDid = subjectDid,
-            agentCapabilitiesJson = encodeAgentCapabilitiesJson(agentCapabilities),
-            challengeVerificationsJson = encodeChallengeVerificationsJson(challengeVerifications),
-        )
+        callNative {
+            it.checkCapabilityRequirements(
+                contextId = contextId,
+                subjectDid = subjectDid,
+                agentCapabilitiesJson = encodeAgentCapabilitiesJson(agentCapabilities),
+                challengeVerificationsJson = encodeChallengeVerificationsJson(challengeVerifications),
+            )
+        }
     }
 
     companion object {
@@ -2551,7 +2836,10 @@ class SCP internal constructor(
          * directory and a raw key handy — it constructs the enum variant
          * for you.
          */
-        fun withStorage(config: StorageConfig): SCP = SCP(NativeScp.withStorage(config))
+        fun withStorage(
+            config: StorageConfig,
+            ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        ): SCP = SCP(NativeScp.withStorage(config), ioDispatcher)
 
         /**
          * Constructs an [SCP] backed by SQLCipher-encrypted on-disk storage.
@@ -2574,6 +2862,7 @@ class SCP internal constructor(
         fun withSqlite(
             dir: File,
             key: ByteArray,
+            ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
         ): SCP =
             SCP(
                 NativeScp.withStorage(
@@ -2582,6 +2871,7 @@ class SCP internal constructor(
                         key = SqliteKeyMaterial.Raw(key = key),
                     ),
                 ),
+                ioDispatcher,
             )
 
         /**
@@ -2612,6 +2902,7 @@ class SCP internal constructor(
         fun withSqlite(
             dir: File,
             passphrase: String,
+            ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
         ): SCP =
             SCP(
                 NativeScp.withStorage(
@@ -2620,6 +2911,7 @@ class SCP internal constructor(
                         key = SqliteKeyMaterial.Passphrase(passphrase = passphrase),
                     ),
                 ),
+                ioDispatcher,
             )
 
         // Storage selection is mandatory (spec §17.6): the only

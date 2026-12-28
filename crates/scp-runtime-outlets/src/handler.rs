@@ -171,9 +171,11 @@ pub async fn dispatch(
                 deps,
                 &context_id,
                 StreamChainReservation {
-                    ucan_cid: &ucan_cid,
-                    caveats: &caveats,
-                    ancestors: &ancestors,
+                    binding: scp_protocol::trust::caveats::InvocationCaveatBinding {
+                        caveats,
+                        ucan_cid,
+                        ancestors,
+                    },
                     amount,
                     now_secs,
                 },
@@ -451,7 +453,7 @@ async fn handle_reserve_outlet_economy(
     context_id: &str,
     invoker_did: &scp_did::DID,
     spending_ucan: Option<&scp_protocol::crypto::ucan::UcanToken>,
-    caveat_binding: Option<&scp_runtime_core::context::outlets::invoke::InvocationCaveatBinding>,
+    caveat_binding: Option<&scp_protocol::trust::caveats::InvocationCaveatBinding>,
     input: &serde_json::Value,
     now_secs: u64,
     reply: oneshot::Sender<
@@ -647,10 +649,10 @@ async fn handle_reverse_stream_grant_escrow(
 
 /// One streaming open's chain reservation, as
 /// [`OutletsCommand::ReserveStreamCaveatCounter`] carries it.
-struct StreamChainReservation<'a> {
-    ucan_cid: &'a str,
-    caveats: &'a scp_protocol::trust::caveats::InvocationCaveats,
-    ancestors: &'a [scp_protocol::trust::caveat_counters::ChainCounterCap],
+struct StreamChainReservation {
+    /// The invocation token's caveats, its counter key and its capped
+    /// ancestors.
+    binding: scp_protocol::trust::caveats::InvocationCaveatBinding,
     amount: u64,
     now_secs: u64,
 }
@@ -661,7 +663,7 @@ struct StreamChainReservation<'a> {
 /// The unary reserve's counter verdict, split across the mailbox: the
 /// supervisor-side stream pump cannot take `&mut` to actor-owned Class-S
 /// state, so
-/// [`CounterVerdict::consume_on`](scp_protocol::context::outlets::guard::CounterVerdict::consume_on)
+/// [`CounterVerdict::reserve_at_stream_open`](scp_protocol::context::outlets::guard::CounterVerdict::reserve_at_stream_open)
 /// runs here on the owned records of the token and of every capped ancestor
 /// (spec 07 §7.3.8 "Caveat counters").
 ///
@@ -679,25 +681,25 @@ async fn handle_reserve_stream_caveat_counter(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
     context_id: &str,
-    reservation: StreamChainReservation<'_>,
+    reservation: StreamChainReservation,
     reply: oneshot::Sender<
         Result<Result<(), scp_protocol::trust::caveat_counters::CounterExhausted>, ContextError>,
     >,
 ) -> Outcome<()> {
     // Phase 1 — pure admission on copies: a rejection touches no owned state
     // and triggers no persist.
-    let (verdict, staged) = scp_protocol::context::outlets::guard::CounterVerdict::consume_on(
+    let staged = match scp_protocol::context::outlets::guard::CounterVerdict::reserve_at_stream_open(
         &cell.class_s().caveat_counters,
-        reservation.ucan_cid,
-        reservation.caveats,
-        reservation.ancestors,
+        &reservation.binding,
         scp_protocol::economy::types::Amount::new(reservation.amount),
         reservation.now_secs,
-    );
-    if let Some(exhausted) = verdict.exhaustion() {
-        let _ = reply.send(Ok(Err(exhausted)));
-        return Outcome::ok(());
-    }
+    ) {
+        Ok(staged) => staged,
+        Err(exhausted) => {
+            let _ = reply.send(Ok(Err(exhausted)));
+            return Outcome::ok(());
+        }
+    };
     if staged.is_empty() {
         let _ = reply.send(Ok(Ok(())));
         return Outcome::ok(());

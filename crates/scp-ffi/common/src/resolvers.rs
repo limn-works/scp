@@ -869,31 +869,29 @@ impl ProofResolver for BridgeProofResolver {
     }
 }
 
-/// The spec 07 §7.3.8 caveat binding of a validated invocation token.
+/// The spec 07 §7.3.8 caveat binding of a presented invocation token.
 ///
-/// The binding holds `caveats` (the token's own `nb`), its counter key, and
-/// every ancestor in its chain that carries a counter-bearing cap, walked
-/// through the proof tokens the caller presented, the same proofs its
-/// validation resolved. Every bridge invoke and stream open builds its binding here, so none can
-/// leave an ancestor's cap uncounted ("Caveat counters": a cap bounds its
-/// token's subtree).
+/// The binding holds the token's own `nb` caveats (empty when it carries
+/// none), its counter key, and every ancestor in its chain that carries a
+/// counter-bearing cap, walked through the proof tokens the caller
+/// presented, the same proofs its validation resolved. Every bridge invoke
+/// and stream open builds its binding here, so none can leave an ancestor's
+/// cap uncounted ("Caveat counters": a cap bounds its token's subtree).
 ///
 /// # Errors
 ///
 /// A proof token that does not parse, or a chain the walk cannot follow.
 pub fn invocation_caveat_binding(
     token: &UcanToken,
-    caveats: scp_core::trust::caveats::InvocationCaveats,
     proof_tokens: Option<&[String]>,
-) -> Result<scp_core::context::outlets::InvocationCaveatBinding, CoreUcanError> {
+) -> Result<scp_core::trust::caveats::InvocationCaveatBinding, CoreUcanError> {
     let mut proofs = HashMap::new();
     for encoded in proof_tokens.unwrap_or_default() {
         let proof = scp_core::crypto::ucan::validate::parse_ucan(encoded)?;
         proofs.insert(scp_core::crypto::ucan::mint::compute_cid(&proof), proof);
     }
-    scp_core::context::outlets::InvocationCaveatBinding::new(
+    scp_core::trust::caveats::InvocationCaveatBinding::of_token(
         token,
-        caveats,
         &BridgeProofResolver { proofs },
     )
 }

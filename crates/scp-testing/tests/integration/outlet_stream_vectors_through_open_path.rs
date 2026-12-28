@@ -49,7 +49,7 @@ use scp_protocol::context::roles::{ContextRoleState, default_ceiling};
 use scp_protocol::economy::types::Amount;
 use scp_protocol::trust::caveats::InvocationCaveats;
 
-use scp_runtime_core::context::InvocationCaveatBinding;
+use scp_protocol::trust::caveats::InvocationCaveatBinding;
 use scp_runtime_core::context::outlets::dispatch::{CancelIdentity, OpenStreamParams};
 use scp_runtime_types::context::outlets::signer::InProcessStreamSigner;
 use scp_runtime_types::context::outlets::stream::{AdmissionCaps, StreamIdentity};

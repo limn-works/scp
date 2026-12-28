@@ -46,11 +46,7 @@ fn funded_budget(amount: u64) -> MemberBudgetTracker {
 }
 
 fn admitting_caveat(caveats: &InvocationCaveats) -> CaveatLayer<'_> {
-    CaveatLayer::presented(
-        caveats,
-        ValueVerdict(Ok(())),
-        CounterVerdict(CounterState::Admit),
-    )
+    CaveatLayer::presented(caveats, Ok(()), CounterVerdict(CounterState::Admit))
 }
 
 fn open_windows() -> RateVerdict {
@@ -228,9 +224,9 @@ fn guard_caveat_layers_run_first_and_in_order() {
     fx.budget = MemberBudgetTracker::new();
     let request = json!({ "q": "x" });
     let schema_failure = || {
-        ValueVerdict(Err(CheckInvocationError::InputSchemaViolation {
+        Err(CheckInvocationError::InputSchemaViolation {
             message: "q".to_owned(),
-        }))
+        })
     };
     let exhausted = || {
         CounterVerdict(CounterState::Exhausted(
@@ -256,7 +252,7 @@ fn guard_caveat_layers_run_first_and_in_order() {
         .expect_err("a value-caveat failure denies");
     assert_eq!(denial.layer, GuardLayer::CaveatValue);
 
-    let guard = CaveatLayer::presented(&open, ValueVerdict(Ok(())), exhausted());
+    let guard = CaveatLayer::presented(&open, Ok(()), exhausted());
     let denial = evaluate_all_layers(&fx.input(&request, guard, None, false))
         .expect_err("an exhausted counter denies");
     assert_eq!(denial.layer, GuardLayer::CaveatCounter);
@@ -419,61 +415,81 @@ fn response_without_provenance_is_denied_only_when_required() {
     .expect("require_provenance unset admits");
 }
 
+/// The counter consume takes one call and the cost from the token's record
+/// copy, refuses on the kind with no capacity left, and stages nothing for a
+/// chain with no counter-bearing caveat.
 #[test]
-fn counter_verdict_stages_on_copies_of_the_records_it_reads() {
-    use std::collections::HashMap;
-    let caveats = InvocationCaveats {
-        max_calls: Some(1),
-        amount_max_cumulative: Some(Amount::new(10)),
-        ..InvocationCaveats::empty()
+fn counter_verdict_consumes_through_the_record_it_is_handed() {
+    let who = invoker();
+    let request = json!({});
+    let call = Invocation {
+        now_secs: NOW,
+        invoker: &who,
+        input: &request,
+        cost: Amount::new(4),
     };
-    let mut records: HashMap<String, CaveatCounters> = HashMap::new();
-    let (verdict, staged) =
-        CounterVerdict::consume_on(&records, "leaf", &caveats, &[], Amount::new(4), NOW);
-    assert_eq!(verdict.exhausted(), None);
+    let binding = InvocationCaveatBinding {
+        caveats: InvocationCaveats {
+            max_calls: Some(1),
+            amount_max_cumulative: Some(Amount::new(10)),
+            ..InvocationCaveats::empty()
+        },
+        ucan_cid: "cid".to_owned(),
+        ancestors: Vec::new(),
+    };
+    let consume = |records: &std::collections::HashMap<String, CaveatCounters>,
+                   binding: &InvocationCaveatBinding| {
+        let (presented, staged) =
+            CounterVerdict::consume_on(ValueVerdict::check(binding, call, None, None), records);
+        (
+            presented.counters.exhausted(),
+            staged.map(|staged| staged.into_parts().0),
+        )
+    };
+    let mut records = std::collections::HashMap::new();
+    let (exhausted, staged) = consume(&records, &binding);
+    assert_eq!(exhausted, None);
     assert!(records.is_empty(), "the verdict writes no record it reads");
+    let staged = staged.expect("a counter-bearing caveat stages");
     let [(cid, record)] = staged.as_slice() else {
         panic!("one staged record, got {staged:?}");
     };
-    assert_eq!(cid, "leaf");
+    assert_eq!(cid, "cid");
     assert_eq!(
         (record.max_calls_used, record.amount_cumulative_used),
         (1, 4),
-        "one call and the cost are staged"
+        "one call and the cost are consumed on the copy"
     );
     records.extend(staged);
 
     // The record has spent its one call, so the next consume refuses on
     // `max_calls` and stages nothing.
-    let (verdict, staged) =
-        CounterVerdict::consume_on(&records, "leaf", &caveats, &[], Amount::new(4), NOW);
-    assert_eq!(verdict.exhausted(), Some(CaveatKind::MaxCalls));
-    assert!(staged.is_empty());
+    assert_eq!(
+        consume(&records, &binding),
+        (Some(CaveatKind::MaxCalls), None)
+    );
 
     // A record with the call left but the cumulative amount spent refuses on
     // `amount_max_cumulative`.
-    let spent = HashMap::from([(
-        "leaf".to_owned(),
+    records.insert(
+        "cid".to_owned(),
         CaveatCounters {
             amount_cumulative_used: 8,
             ..CaveatCounters::default()
         },
-    )]);
-    let (verdict, _) =
-        CounterVerdict::consume_on(&spent, "leaf", &caveats, &[], Amount::new(4), NOW);
-    assert_eq!(verdict.exhausted(), Some(CaveatKind::AmountCumulative));
-
-    // A chain with no counter-bearing caveat stages nothing.
-    let (verdict, staged) = CounterVerdict::consume_on(
-        &HashMap::new(),
-        "leaf",
-        &InvocationCaveats::empty(),
-        &[],
-        Amount::new(4),
-        NOW,
     );
-    assert_eq!(verdict.exhausted(), None);
-    assert!(staged.is_empty());
+    assert_eq!(
+        consume(&records, &binding).0,
+        Some(CaveatKind::AmountCumulative)
+    );
+
+    // A chain with no counter-bearing caveat admits and stages nothing.
+    let free = InvocationCaveatBinding {
+        caveats: InvocationCaveats::empty(),
+        ucan_cid: "cid".to_owned(),
+        ancestors: Vec::new(),
+    };
+    assert_eq!(consume(&records, &free), (None, None));
 }
 
 /// Spec 07 §7.3.8 "Caveat counters": an ancestor's cap bounds every token
@@ -483,16 +499,27 @@ fn counter_verdict_stages_on_copies_of_the_records_it_reads() {
 fn counter_verdict_refusal_at_an_ancestor_stages_no_level() {
     use crate::trust::caveat_counters::ChainCounterCap;
     use std::collections::HashMap;
-    let root = ChainCounterCap {
-        ucan_cid: "root".to_owned(),
+    let who = invoker();
+    let request = json!({});
+    let call = Invocation {
+        now_secs: NOW,
+        invoker: &who,
+        input: &request,
+        cost: Amount::new(0),
+    };
+    let leaf = InvocationCaveatBinding {
         caveats: InvocationCaveats {
             max_calls: Some(1),
             ..InvocationCaveats::empty()
         },
-    };
-    let leaf_caveats = InvocationCaveats {
-        max_calls: Some(1),
-        ..InvocationCaveats::empty()
+        ucan_cid: "leaf".to_owned(),
+        ancestors: vec![ChainCounterCap {
+            ucan_cid: "root".to_owned(),
+            caveats: InvocationCaveats {
+                max_calls: Some(1),
+                ..InvocationCaveats::empty()
+            },
+        }],
     };
     // The root's one call is spent by a sibling; this leaf's counter is fresh.
     let records = HashMap::from([(
@@ -502,19 +529,83 @@ fn counter_verdict_refusal_at_an_ancestor_stages_no_level() {
             ..CaveatCounters::default()
         },
     )]);
-    let (verdict, staged) = CounterVerdict::consume_on(
-        &records,
-        "leaf",
-        &leaf_caveats,
-        std::slice::from_ref(&root),
-        Amount::new(0),
-        NOW,
-    );
-    assert_eq!(verdict.exhausted(), Some(CaveatKind::MaxCalls));
+    let (presented, staged) =
+        CounterVerdict::consume_on(ValueVerdict::check(&leaf, call, None, None), &records);
+    assert_eq!(presented.counters.exhausted(), Some(CaveatKind::MaxCalls));
     assert!(
-        staged.is_empty(),
+        staged.is_none(),
         "a refusal at the root stages the leaf too"
     );
+}
+
+/// The unary counter consume reads the records stored under the presented
+/// token's own CID and its ancestors', for the cost and time its value
+/// verdict was checked for, and stages copies only for a chain with a
+/// counter-bearing caveat; the stored records are untouched.
+#[test]
+fn consume_on_runs_on_the_record_of_the_token_it_checked() {
+    let who = invoker();
+    let request = json!({ "q": "x" });
+    let call = Invocation {
+        now_secs: NOW,
+        invoker: &who,
+        input: &request,
+        cost: Amount::new(4),
+    };
+    let capped = InvocationCaveatBinding {
+        caveats: InvocationCaveats {
+            max_calls: Some(1),
+            ..InvocationCaveats::empty()
+        },
+        ucan_cid: "cid-capped".to_owned(),
+        ancestors: Vec::new(),
+    };
+    // Another token's record has a call left; the capped token's has none.
+    let records = std::collections::HashMap::from([
+        ("cid-other".to_owned(), CaveatCounters::default()),
+        (
+            "cid-capped".to_owned(),
+            CaveatCounters {
+                max_calls_used: 1,
+                ..CaveatCounters::default()
+            },
+        ),
+    ]);
+    let (presented, staged) =
+        CounterVerdict::consume_on(ValueVerdict::check(&capped, call, None, None), &records);
+    assert_eq!(presented.counters.exhausted(), Some(CaveatKind::MaxCalls));
+    assert!(std::ptr::eq(presented.caveats, &raw const capped.caveats));
+    assert!(staged.is_none(), "a refusal stages nothing");
+    assert_eq!(records["cid-capped"].max_calls_used, 1);
+
+    // A first call on a token with no record starts from an empty one, and
+    // stages that token's record alone.
+    let fresh = InvocationCaveatBinding {
+        ucan_cid: "cid-fresh".to_owned(),
+        ..capped.clone()
+    };
+    let (presented, staged) =
+        CounterVerdict::consume_on(ValueVerdict::check(&fresh, call, None, None), &records);
+    assert_eq!(presented.counters.exhausted(), None);
+    let staged = staged
+        .expect("a counter-bearing caveat stages")
+        .into_parts()
+        .0;
+    let [(cid, record)] = staged.as_slice() else {
+        panic!("one staged record, got {staged:?}");
+    };
+    assert_eq!((cid.as_str(), record.max_calls_used), ("cid-fresh", 1));
+
+    // No counter-bearing caveat: admits and stages nothing.
+    let free = InvocationCaveatBinding {
+        caveats: InvocationCaveats::empty(),
+        ucan_cid: "cid-free".to_owned(),
+        ancestors: Vec::new(),
+    };
+    let (presented, staged) =
+        CounterVerdict::consume_on(ValueVerdict::check(&free, call, None, None), &records);
+    assert_eq!(presented.counters.exhausted(), None);
+    assert!(staged.is_none());
 }
 
 /// The forwarded length is the canonical encoding of the whole chunk
@@ -557,4 +648,126 @@ fn forwarded_chunk_length_counts_every_payload_the_caller_receives() {
         value: json!(9_007_199_254_740_993_u64),
     };
     assert!(forwarded_chunk_jcs_len(&unencodable).is_err());
+}
+
+/// The variant names of a guard input's (caveats, outbound, inbound, economy)
+/// layers.
+fn layer_kinds(g: &GuardInput<'_>) -> (&'static str, &'static str, &'static str, &'static str) {
+    (
+        match &g.caveats.0 {
+            CaveatLayerKind::Presented { counters, .. } => {
+                if *counters == CounterVerdict::reserved_at_stream_open() {
+                    "presented-reserved"
+                } else {
+                    "presented"
+                }
+            }
+            CaveatLayerKind::NonePresented => "none",
+            CaveatLayerKind::RunAtTarget => "at-target",
+        },
+        match &g.outbound.0 {
+            OutboundLayerKind::Carried { .. } => "carried",
+            OutboundLayerKind::SameContext => "same-context",
+            OutboundLayerKind::EnforcedByCaller => "by-caller",
+        },
+        match &g.inbound.0 {
+            InboundLayerKind::Carried { .. } => "carried",
+            InboundLayerKind::SameContext => "same-context",
+            InboundLayerKind::EnforcedByTarget => "by-target",
+        },
+        match &g.economy.0 {
+            EconomyLayerKind::Carried { .. } => "carried",
+            EconomyLayerKind::ChargedFromStreamEscrow => "stream-escrow",
+            EconomyLayerKind::ChargedByCaller => "by-caller",
+        },
+    )
+}
+
+/// Each path constructor fixes the layers its path does not carry and keeps
+/// the ones it carries: the variant of every layer, per path.
+#[test]
+fn path_constructors_fix_the_layers_their_path_does_not_carry() {
+    let f = Fixture::new();
+    let request = json!({ "q": "x" });
+    let caveats = InvocationCaveats::empty();
+    let call = Invocation {
+        now_secs: NOW,
+        invoker: &f.who,
+        input: &request,
+        cost: Amount::new(5),
+    };
+    let presented = || PresentedCaveats {
+        caveats: &caveats,
+        value: Ok(()),
+        counters: CounterVerdict(CounterState::Admit),
+    };
+    let stream = || StreamCaveats {
+        caveats: &caveats,
+        value: Ok(()),
+    };
+    let cases = [
+        (
+            GuardInput::same_context_reserve(call, Some(presented()), None, &f.budget),
+            ("presented", "same-context", "same-context", "carried"),
+        ),
+        (
+            GuardInput::same_context_reserve(call, None, None, &f.budget),
+            ("none", "same-context", "same-context", "carried"),
+        ),
+        (
+            GuardInput::same_context_stream_open(call, stream()),
+            (
+                "presented-reserved",
+                "same-context",
+                "same-context",
+                "stream-escrow",
+            ),
+        ),
+        (
+            GuardInput::prepare_a(call, Some(&f.outbound), open_windows(), None, &f.budget),
+            ("at-target", "carried", "by-target", "carried"),
+        ),
+        (
+            GuardInput::prepare_a_stream(call, None, open_windows()),
+            ("at-target", "carried", "by-target", "stream-escrow"),
+        ),
+        (
+            GuardInput::prepare_b_unary(call, Some(presented()), Some(&f.inbound), None),
+            ("presented", "by-caller", "carried", "by-caller"),
+        ),
+        (
+            GuardInput::prepare_b_stream(call, Some(stream()), Some(&f.inbound), None),
+            (
+                "presented-reserved",
+                "by-caller",
+                "carried",
+                "stream-escrow",
+            ),
+        ),
+        (
+            GuardInput::prepare_b_stream(call, None, None, None),
+            ("none", "by-caller", "carried", "stream-escrow"),
+        ),
+    ];
+    for (input, expected) in &cases {
+        assert_eq!(layer_kinds(input), *expected, "{input:?}");
+    }
+
+    let before = ResponseGuardInput::commit_b_before_signing(3, None);
+    assert_eq!(
+        before.provenance,
+        ResponseProvenance::checked_after_signing()
+    );
+    assert!(!before.require_provenance);
+    let after = ResponseGuardInput::with_provenance(
+        3,
+        None,
+        true,
+        ResponseProvenance(ProvenanceState::Missing),
+    );
+    assert!(after.require_provenance);
+    assert_eq!(
+        evaluate_response_layers(&after).map_err(|d| d.layer),
+        Err(GuardLayer::Outbound)
+    );
 }

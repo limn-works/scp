@@ -1128,6 +1128,59 @@ fn the_target_runs_the_invocation_token_layers() {
     );
 }
 
+/// Spec 05 §5.4.2 and spec 06 §6.2.4 "Chain amplification" and "Chain-depth
+/// enforcement": every Prepare-B applies the chain-hop rules, the depth budget
+/// on the outlet's kind and the amplification rule on the origin its UCAN
+/// re-validation read.
+#[test]
+fn prepare_b_applies_the_chain_hop_rules() {
+    assert!(
+        fn_body_contains(
+            SAGA_HANDLER_SRC,
+            "run_prepare_b_checks",
+            "validate_chain_depth"
+        ) && fn_body_contains(SAGA_HANDLER_SRC, "validate_chain_depth", "admit_chain_hop"),
+        "Prepare-B must check the incoming depth against the hop kind's budget"
+    );
+    assert!(
+        fn_body_contains(
+            SAGA_HANDLER_SRC,
+            "validate_ucan_rebind",
+            "query_origin_refusal"
+        ) && fn_body_contains(SAGA_HANDLER_SRC, "query_origin_refusal", "admit_chain_hop"),
+        "Prepare-B's UCAN re-validation must refuse a Query-origin chain at an Action outlet"
+    );
+}
+
+/// Spec 07 §7.3.8: a refusal of the caller's pre-run check (the MCP Invoke
+/// check) runs no outlet, so the settle returns the reserve's caveat counters
+/// with the rest of the reservation; both MCP providers run the Invoke check
+/// there.
+#[test]
+fn a_pre_run_refusal_returns_the_reserved_counters() {
+    assert!(
+        fn_body_contains(MANAGER_SRC, "invoke_outlet_with_economy", "pre_run()")
+            && fn_body_contains(
+                MANAGER_SRC,
+                "invoke_outlet_with_economy",
+                "OutletSettleRequest::NotRun"
+            ),
+        "the managed invocation must settle a pre-run refusal as NotRun"
+    );
+    assert!(
+        fn_body_contains(MANAGER_SRC, "settle_outlet_economy", "return_unrun_call"),
+        "a NotRun settle must return the consumed caveat counters"
+    );
+    let pyo3_mcp_src = include_str!("../../../../crates/scp-ffi/src/mcp.rs");
+    for (name, src) in [("pyo3", pyo3_mcp_src), ("uniffi", UNIFFI_BRIDGE_SRC)] {
+        assert!(
+            fn_body_contains(src, "run_outlet", "let pre_run = move || {")
+                && fn_body_contains(src, "run_outlet", "authorize().map_err"),
+            "the {name} MCP provider must run the Invoke check as the pre-run check"
+        );
+    }
+}
+
 // #2196 — the fail-closed ContextState::Active gate must be wired as the FIRST
 // predicate on every forward-debit outlet reserve path (same-context unary,
 // stream open, and mid-stream grant top-up), and the gate itself must read the

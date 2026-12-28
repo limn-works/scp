@@ -1460,7 +1460,7 @@ jobs:
   # workflow-shape check. Every input they read is code: each suite copies a real script
   # (`scripts/check-toolchain-wiring.sh`, `scripts/check-resolved-rustc.sh`,
   # `scripts/setup-toolchain.sh`, `scripts/hooks/pre-commit`,
-  # `scripts/pre-commit-clippy-scope.py`) into a `mktemp -d` tree and writes its own
+  # `scripts/hooks/pre-push`, `scripts/pre-commit-clippy-scope.py`) into a `mktemp -d` tree and writes its own
   # fixture files there, and the compile-steps check reads `.github/workflows/*.yml`.
   # The `.docs/standards/swift-bindings.md` path one toolchain-wiring case names is a
   # fixture file it writes under that temporary tree, not the repository's copy. So a
@@ -1499,11 +1499,12 @@ jobs:
       # cases commit through the real hook in throwaway repositories with `cargo` stubbed.
       - name: Run pre-commit merge cases
         run: bash scripts/tests/pre-commit-merge/run-tests.sh
-      # The hook lints the workspace members `scripts/pre-commit-clippy-scope.py` selects;
-      # its module docstring states the rule. These cases commit through the real hook with
+      # The pre-push hook lints the workspace members `scripts/pre-commit-clippy-scope.py`
+      # selects; its module docstring states the rule. These cases commit and push through
+      # the real hooks with
       # `cargo` stubbed and compare each recorded `cargo clippy` command with the one that
       # rule requires.
-      - name: Run pre-commit clippy scope cases
+      - name: Run pre-push clippy scope cases
         run: bash scripts/tests/pre-commit-clippy-scope/run-tests.sh
       # bindings/swift/build-xcframework.sh and scripts/generate-uniffi-kotlin.sh started
       # from outside the checkout, with `cargo` stubbed: every cargo command must run from

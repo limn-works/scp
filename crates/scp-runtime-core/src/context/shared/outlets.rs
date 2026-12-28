@@ -19,6 +19,7 @@ use scp_protocol::context::roles::ContextRoleState;
 use scp_protocol::economy::antispam::VelocityRollbackToken;
 use scp_protocol::economy::policy::ObservableMetrics;
 use scp_protocol::economy::types::Amount;
+use scp_protocol::trust::caveat_counters::ConsumedCounters;
 use scp_runtime_types::economy::adapter::PaymentReceipt;
 use scp_runtime_types::economy::integration::PreparedAction;
 use std::future::Future;
@@ -64,6 +65,12 @@ pub struct OutletEconomyTicket {
     pub metrics_for_capture: ObservableMetrics,
     /// Whether a rollback refunds the hard rate-limit slot.
     pub needs_hard_rate_limit_refund: bool,
+    /// The §7.3.8 caveat counters the reserve consumed, which a settle of an
+    /// outlet that never ran returns; `None` when the reserve consumed none.
+    /// Only the reserve's own counter consume produces a [`ConsumedCounters`],
+    /// and the return takes it by value, so a settle returns at most the
+    /// consumption this call made. Boxed: the ticket rides every saga future.
+    pub consumed_counters: Option<Box<ConsumedCounters>>,
     /// Set once the ticket is settled or rolled back, so `Drop` does not fire.
     pub consumed: bool,
 }
@@ -116,6 +123,7 @@ impl OutletEconomyTicket {
             policy_for_capture: None,
             metrics_for_capture: ObservableMetrics::default(),
             needs_hard_rate_limit_refund: true,
+            consumed_counters: None,
             consumed: false,
         }
     }
@@ -142,6 +150,7 @@ impl OutletEconomyTicket {
             policy_for_capture: Some(policy),
             metrics_for_capture: ObservableMetrics::default(),
             needs_hard_rate_limit_refund: true,
+            consumed_counters: None,
             consumed: false,
         }
     }
@@ -570,7 +579,7 @@ pub async fn rollback_outlet_economy(
 // invoker_did/timeout_ms/executor) plus the two phase-handoff closures;
 // bundling them would only obscure the lock-split sequencing.
 #[allow(clippy::too_many_arguments)]
-pub async fn invoke_outlet_with_economy<Reserve, ReserveFut, Settle, SettleFut, F, Fut>(
+pub async fn invoke_outlet_with_economy<Reserve, ReserveFut, Settle, SettleFut, P, F, Fut>(
     registry: &OutletRegistry,
     outlet_id: &OutletId,
     input: serde_json::Value,
@@ -578,6 +587,7 @@ pub async fn invoke_outlet_with_economy<Reserve, ReserveFut, Settle, SettleFut, 
     timeout_ms: Option<u32>,
     reserve: Reserve,
     settle: Settle,
+    pre_run: P,
     executor: F,
 ) -> Result<ManagedOutletInvocationOutput, ContextError>
 where
@@ -585,6 +595,7 @@ where
     ReserveFut: Future<Output = Result<OutletEconomyReservation, ContextError>>,
     Settle: FnOnce(OutletSettleRequest) -> SettleFut,
     SettleFut: Future<Output = Result<OutletSettleOutcome, ContextError>>,
+    P: FnOnce() -> Result<(), String>,
     F: FnOnce(serde_json::Value) -> Fut,
     Fut: Future<Output = Result<serde_json::Value, String>>,
 {
@@ -595,6 +606,20 @@ where
         generation,
         ticket,
     } = reserve().await?;
+
+    // The caller's check between the reserve and the outlet (the MCP Invoke
+    // check, which records the agent token's nonce only for a call the guard
+    // admitted). Its refusal runs no outlet, so the settle returns everything
+    // the reserve took, the caveat counters included.
+    if let Err(refusal) = pre_run() {
+        if let Err(settle_err) = settle(OutletSettleRequest::NotRun { generation, ticket }).await {
+            tracing::error!(
+                settle_error = %settle_err,
+                "outlet-economy settle failed after the pre-run check refused the call"
+            );
+        }
+        return Err(ContextError::PermissionDenied(refusal));
+    }
 
     // Phase 2 — run the non-Send executor supervisor-side, OFF the actor
     // mailbox, so the actor is free to process other commands and a
@@ -689,8 +714,19 @@ pub enum OutletSettleRequest {
         ticket: OutletEconomyTicket,
     },
     /// Executor failed — void escrow + reverse budget / velocity /
-    /// rate-limit.
+    /// rate-limit. The outlet may have run, so the caveat counters stay
+    /// consumed.
     Rollback {
+        /// Spawn-generation of the actor instance the reservation was
+        /// made against. The settle handler rejects if the live actor's
+        /// generation no longer matches.
+        generation: u64,
+        /// The in-flight economy ticket from Phase 1.
+        ticket: OutletEconomyTicket,
+    },
+    /// The pre-run check refused the call, so the outlet never ran: the
+    /// rollback, and the caveat counters the reserve consumed are returned.
+    NotRun {
         /// Spawn-generation of the actor instance the reservation was
         /// made against. The settle handler rejects if the live actor's
         /// generation no longer matches.
@@ -705,7 +741,9 @@ impl OutletSettleRequest {
     #[must_use]
     pub const fn generation(&self) -> u64 {
         match self {
-            Self::Capture { generation, .. } | Self::Rollback { generation, .. } => *generation,
+            Self::Capture { generation, .. }
+            | Self::Rollback { generation, .. }
+            | Self::NotRun { generation, .. } => *generation,
         }
     }
 
@@ -715,7 +753,9 @@ impl OutletSettleRequest {
     /// than dropping it (escrow leak + unbalanced-ticket panic).
     pub fn into_ticket(self) -> OutletEconomyTicket {
         match self {
-            Self::Capture { ticket, .. } | Self::Rollback { ticket, .. } => ticket,
+            Self::Capture { ticket, .. }
+            | Self::Rollback { ticket, .. }
+            | Self::NotRun { ticket, .. } => ticket,
         }
     }
 }
@@ -908,9 +948,9 @@ pub fn reserve_error_to_open_rejection(
 /// The counter reservation covers the invocation token and every capped
 /// ancestor in `binding.ancestors` (spec 07 §7.3.8 "Caveat counters").
 ///
-/// The counters are reserved at the stream open, and the stream escrow
-/// charges the economy (`CounterVerdict::reserved_at_stream_open`,
-/// `EconomyLayer::charged_from_stream_escrow`).
+/// The guard input is `GuardInput::same_context_stream_open`: the counters
+/// are reserved at the stream open, and the stream escrow charges the
+/// economy.
 ///
 /// Returns:
 /// - `Ok((Some(hook), reservation))` (`reservation` is `Some` iff a
@@ -924,7 +964,7 @@ pub fn reserve_error_to_open_rejection(
 ///
 /// The `CaveatPostInputViolation` rejection above.
 pub fn build_stream_post_input_hook(
-    binding: &crate::context::outlets::invoke::InvocationCaveatBinding,
+    binding: &scp_protocol::trust::caveats::InvocationCaveatBinding,
     cost_per_chunk: Amount,
     counter_store: Option<&Arc<dyn crate::trust::CaveatCounterApi>>,
     negotiated_adapter: Option<scp_protocol::economy::types::PaymentAdapterRef>,
@@ -956,40 +996,35 @@ pub fn build_stream_post_input_hook(
         None
     };
 
-    let caveats_owned = caveats.clone();
+    let binding_owned = binding.clone();
     let hook: crate::context::outlets::invoke::CaveatPostInputCheck<'static> = Box::new(
         move |input: &serde_json::Value| {
-            let caveats = caveats_owned.clone();
+            let binding = binding_owned.clone();
             let input = input.clone();
             let negotiated_adapter = negotiated_adapter.clone();
             let target_did = target_did.clone();
             let invoker = invoker.clone();
             Box::pin(async move {
                 use scp_protocol::context::outlets::guard::{
-                    CaveatLayer, CounterVerdict, EconomyLayer, GuardDetail, GuardInput,
-                    InboundLayer, OutboundLayer, ValueVerdict, evaluate_all_layers,
+                    GuardDetail, GuardInput, Invocation, StreamCaveats, ValueVerdict,
+                    evaluate_all_layers,
                 };
-                let value = ValueVerdict::check(
-                    &caveats,
-                    &input,
-                    cost_per_chunk,
-                    negotiated_adapter.as_ref(),
-                    target_did.as_ref(),
-                );
-                evaluate_all_layers(&GuardInput {
+                let call = Invocation {
                     now_secs,
                     invoker: &invoker,
                     input: &input,
                     cost: cost_per_chunk,
-                    caveats: CaveatLayer::presented(
-                        &caveats,
-                        value,
-                        CounterVerdict::reserved_at_stream_open(),
-                    ),
-                    outbound: OutboundLayer::same_context(),
-                    inbound: InboundLayer::same_context(),
-                    economy: EconomyLayer::charged_from_stream_escrow(),
-                })
+                };
+                let value = ValueVerdict::check(
+                    &binding,
+                    call,
+                    negotiated_adapter.as_ref(),
+                    target_did.as_ref(),
+                );
+                evaluate_all_layers(&GuardInput::same_context_stream_open(
+                    call,
+                    StreamCaveats::reserved_at_open(value),
+                ))
                 .map_err(|denial| {
                     let message = denial.to_string();
                     match denial.detail {

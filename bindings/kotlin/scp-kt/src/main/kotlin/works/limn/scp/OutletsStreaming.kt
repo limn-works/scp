@@ -46,7 +46,6 @@ import uniffi.scp.ContextHandle
 import uniffi.scp.OutletStreamAuthority
 import uniffi.scp.ScpException
 import java.util.concurrent.atomic.AtomicBoolean
-import uniffi.scp.Scp as NativeScp
 
 // ---------------------------------------------------------------------------
 // Protocol-class exception hierarchy (mirrors the Python OutletError ->
@@ -670,7 +669,7 @@ internal interface StreamingSagaNative {
  * the instance does not hold.
  */
 internal class ScpStreamingSagaNative(
-    private val inner: NativeScp,
+    private val scp: SCP,
     private val sourceHandle: ContextHandle,
     private val targetContextId: String,
 ) : StreamingSagaNative {
@@ -688,27 +687,29 @@ internal class ScpStreamingSagaNative(
         timeoutMs: UInt?,
         estimatedChunkCount: UInt?,
     ): String =
-        inner.outletStreamingSagaOpen(
-            sourceHandle = sourceHandle,
-            targetContextId = targetContextId,
-            callerDid = callerDid,
-            outletRegistrationId = outletRegistrationId,
-            inputJson = inputJson,
-            assertedNonceHex = assertedNonceHex,
-            timestampMs = timestampMs,
-            chainDepth = chainDepth,
-            authority =
-                OutletStreamAuthority(
-                    ucanToken = ucanToken,
-                    proofTokens = proofTokens,
-                    ucanProofId = ucanProofId,
-                ),
-            timeoutMs = timeoutMs,
-            estimatedChunkCount = estimatedChunkCount,
-        )
+        scp.callNative {
+            it.outletStreamingSagaOpen(
+                sourceHandle = sourceHandle,
+                targetContextId = targetContextId,
+                callerDid = callerDid,
+                outletRegistrationId = outletRegistrationId,
+                inputJson = inputJson,
+                assertedNonceHex = assertedNonceHex,
+                timestampMs = timestampMs,
+                chainDepth = chainDepth,
+                authority =
+                    OutletStreamAuthority(
+                        ucanToken = ucanToken,
+                        proofTokens = proofTokens,
+                        ucanProofId = ucanProofId,
+                    ),
+                timeoutMs = timeoutMs,
+                estimatedChunkCount = estimatedChunkCount,
+            )
+        }
 
     override suspend fun outletStreamingSagaPollNext(sagaId: String): ByteArray? {
-        return inner.outletStreamingSagaPollNext(sagaId = sagaId)
+        return scp.callNative { it.outletStreamingSagaPollNext(sagaId = sagaId) }
     }
 }
 

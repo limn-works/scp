@@ -94,7 +94,11 @@ class Archive(NamedTuple):
     members: tuple[str, ...] = ()
 
 
-BUN_VERSION = "1.3.9"
+# Bun 1.3.9's wasm interpreter corrupts a running module on Linux x64 about once in 350
+# runs of the browser client's exchange and smoke tests: a trap the module cannot raise,
+# or a segfault (oven-sh/bun#17841). 1.4.5 failed none of 3,766 such runs. `.mise.toml`
+# names the same version.
+BUN_VERSION = "1.4.5"
 NASM_VERSION = "2.16.01"
 MATURIN_VERSION = "1.16.0"
 MATURIN_URL = f"https://github.com/PyO3/maturin/releases/download/v{MATURIN_VERSION}/"
@@ -112,16 +116,16 @@ SWIFTLINT_VERSION = "0.65.1"
 PINS: dict[tuple[str, str, str], Archive] = {
     ("bun", "Linux", "X64"): Archive(
         f"https://github.com/oven-sh/bun/releases/download/bun-v{BUN_VERSION}/bun-linux-x64.zip",
-        38812800,
-        "4680e80e44e32aa718560ceae85d22ecfbf2efb8f3641782e35e4b7efd65a1aa",
+        51336055,
+        "94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb",
         ("bun-linux-x64/bun",),
     ),
     # The build for x64 CPUs without AVX2; select() picks it the way setup-bun did
     # (src/utils.ts:106-111 at v2: no `avx2` in /proc/cpuinfo).
     ("bun", "Linux", "X64-baseline"): Archive(
         f"https://github.com/oven-sh/bun/releases/download/bun-v{BUN_VERSION}/bun-linux-x64-baseline.zip",
-        38670145,
-        "104d4d037f4b35e10215c0507e1779691f39c57bd91ddeefe11cad781e3fc4b9",
+        51336091,
+        "dcb23a18a1c2fff12d57bcef696dbbb42eb67fde29f43816ecb595459a24c463",
         ("bun-linux-x64-baseline/bun",),
     ),
     ("nasm", "Windows", "X64"): Archive(

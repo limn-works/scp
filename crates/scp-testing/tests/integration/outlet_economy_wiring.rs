@@ -440,6 +440,7 @@ async fn invoke_outlet_with_economy_deducts_budget_and_records_velocity() {
             Some(&spending_ucan),
             None,
             None,
+            || Ok(()),
             |input: serde_json::Value| async move {
                 Ok::<serde_json::Value, String>(serde_json::json!({"echoed": input}))
             },
@@ -555,6 +556,7 @@ async fn invoke_outlet_with_economy_rejects_insufficient_budget() {
             Some(&spending_ucan),
             None,
             None,
+            || Ok(()),
             |_input: serde_json::Value| async move {
                 panic!("executor must NOT run when the pre-check rejects on budget")
             },
@@ -684,8 +686,8 @@ async fn capped_chain(
 
 /// Delegates a fresh leaf (agent -> `invoker`) under `interior` and invokes
 /// `echo` with it, building the caveat binding the way every bridge does:
-/// the leaf's own `nb` through `TokenNbCaveatResolver`, and its ancestors
-/// through `scp_ffi_common::invocation_caveat_binding` over the two proofs.
+/// `scp_ffi_common::invocation_caveat_binding` over the two proofs, which
+/// takes the leaf's own `nb` and walks its ancestors.
 async fn invoke_with_a_fresh_leaf(
     sup: &Arc<Supervisor>,
     context_id: &str,
@@ -696,7 +698,6 @@ async fn invoke_with_a_fresh_leaf(
         scp_core::crypto::ucan::UcanToken,
     ),
 ) -> Result<(), scp_protocol::context::ContextError> {
-    use scp_core::crypto::ucan::validate::CaveatResolver as _;
     let (root, interior) = chain;
     let leaf = scp_runtime_types::crypto::ucan::mint::delegate_ucan(
         &scp_runtime_types::crypto::ucan::mint::DelegateParams {
@@ -717,15 +718,15 @@ async fn invoke_with_a_fresh_leaf(
     )
     .await
     .expect("leaf delegation");
-    let caveats = scp_core::crypto::ucan::validate::TokenNbCaveatResolver
-        .resolve_caveats(&leaf)
-        .expect("the leaf inherits the root's caveats");
     let binding = scp_ffi_common::invocation_caveat_binding(
         &leaf,
-        caveats,
         Some(&[root.encoded.clone(), interior.encoded.clone()]),
     )
     .expect("the chain resolves through its proofs");
+    assert!(
+        binding.caveats.amount_max_cumulative.is_some(),
+        "the leaf inherits the root's caveats"
+    );
     let mut registry = OutletRegistry::new();
     registry.insert(echo_outlet());
     sup.invoke_outlet_with_economy(
@@ -737,6 +738,7 @@ async fn invoke_with_a_fresh_leaf(
         Some(&signed_spending_ucan_for(invoker)),
         Some(binding),
         None,
+        || Ok(()),
         |input: serde_json::Value| async move { Ok::<serde_json::Value, String>(input) },
     )
     .await
@@ -808,4 +810,116 @@ async fn an_ancestor_amount_max_cumulative_bounds_every_leaf_beneath_it() {
     invoke_with_a_fresh_leaf(&sup, context_id, &keys, &invoker, &other_chain)
         .await
         .expect("a leaf of a second root has its own root's 10");
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: a pre-run refusal runs no outlet and returns what the reserve took.
+// ---------------------------------------------------------------------------
+
+/// The pre-run check (the MCP Invoke check) refuses a call the reserve
+/// admitted, as it does a concurrent replay of the agent token. The outlet
+/// does not run, the call fails with the refusal, and the settle returns what
+/// the reserve took: the budget charge, and the token's one `max_calls` slot,
+/// so the next call on the same token runs and is charged once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_run_refusal_runs_no_outlet_and_returns_the_reserve() {
+    use scp_protocol::trust::caveats::InvocationCaveatBinding;
+    use scp_protocol::trust::caveats::InvocationCaveats;
+
+    let invoker = DID::from("did:dht:z6MkOutletEconomyPreRun");
+    let sup = build_supervisor(invoker.as_ref(), mock_key_resolver());
+    sup.register_local_did(invoker.clone()).await;
+    let context_id = "ctx-pre-run-refusal";
+    let mut params = governance_params_with_outlets(&invoker);
+    params.economic_policy = Some(priced_policy(7));
+    sup.create_context(
+        context_id.to_owned(),
+        params,
+        invoker.clone(),
+        None,
+        Vec::new(),
+    )
+    .await
+    .expect("create_context");
+    let admin_key = signing_key_for_did(&invoker);
+    grant_budget(
+        &sup,
+        context_id,
+        &invoker,
+        &admin_key,
+        &invoker,
+        Amount::new(1_000),
+    )
+    .await;
+    let mut registry = OutletRegistry::new();
+    registry.insert(echo_outlet());
+    let mut caveats = InvocationCaveats::empty();
+    caveats.max_calls = Some(1);
+    let binding = || InvocationCaveatBinding {
+        caveats: caveats.clone(),
+        ucan_cid: "cid-pre-run".to_owned(),
+        ancestors: Vec::new(),
+    };
+    let budget_before = remaining_budget(&sup, context_id, &invoker).await;
+
+    let ran = std::sync::atomic::AtomicBool::new(false);
+    let refused = sup
+        .invoke_outlet_with_economy(
+            context_id,
+            &registry,
+            &OutletId::from("echo"),
+            serde_json::json!({"n": 1}),
+            &invoker,
+            Some(&signed_spending_ucan_for(&invoker)),
+            Some(binding()),
+            None,
+            || Err("the Invoke check refused the outlet run".to_owned()),
+            |input: serde_json::Value| {
+                ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                async move { Ok::<serde_json::Value, String>(input) }
+            },
+        )
+        .await
+        .expect_err("a pre-run refusal fails the call");
+    assert!(
+        !ran.load(std::sync::atomic::Ordering::SeqCst),
+        "the outlet does not run"
+    );
+    assert!(
+        refused
+            .to_string()
+            .contains("the Invoke check refused the outlet run"),
+        "the call fails with the refusal: {refused}"
+    );
+    assert_eq!(
+        remaining_budget(&sup, context_id, &invoker).await,
+        budget_before,
+        "the settle returned the budget charge"
+    );
+
+    // A second spending UCAN: the refused call consumed the first one's
+    // nonce, which a refusal keeps.
+    let admitted = sup
+        .invoke_outlet_with_economy(
+            context_id,
+            &registry,
+            &OutletId::from("echo"),
+            serde_json::json!({"n": 2}),
+            &invoker,
+            Some(&signed_spending_ucan_for(&invoker)),
+            Some(binding()),
+            None,
+            || Ok(()),
+            |input: serde_json::Value| async move {
+                Ok::<serde_json::Value, String>(serde_json::json!({"echoed": input}))
+            },
+        )
+        .await
+        .expect("the max_calls slot came back, so the next call runs");
+    assert_eq!(admitted.output, serde_json::json!({"echoed": {"n": 2}}));
+    assert_eq!(
+        budget_before.value() - remaining_budget(&sup, context_id, &invoker).await.value(),
+        7,
+        "only the call that ran is charged"
+    );
 }

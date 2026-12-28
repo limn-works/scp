@@ -2400,6 +2400,56 @@ impl CheckInvocationError {
     }
 }
 
+/// A presented invocation token's §7.3.8 caveats, their counter key, and the
+/// capped ancestors its invocations also count against.
+///
+/// All three come from the one validated invocation token, so a caveat set
+/// never reaches the counter consume without the key of its own record or
+/// without its chain: `caveats` is the token's `nb` (empty when it carries
+/// none), `ucan_cid` its revocation CID, and `ancestors` every token in its
+/// validated chain whose signed `nb` carries a counter-bearing cap (spec 07
+/// §7.3.8 "Caveat counters": a cap bounds its token's subtree).
+/// [`Self::of_token`] is the one way to derive them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvocationCaveatBinding {
+    /// The validated, narrowed effective invocation caveats (the leaf `nb`).
+    pub caveats: InvocationCaveats,
+    /// Revocation CID of the invocation UCAN, the key of its caveat-counter
+    /// record.
+    pub ucan_cid: String,
+    /// The chain's ancestors that carry a counter-bearing cap, from
+    /// [`crate::crypto::ucan::validate::ancestor_counter_caps`].
+    pub ancestors: Vec<crate::trust::caveat_counters::ChainCounterCap>,
+}
+
+impl InvocationCaveatBinding {
+    /// The binding of a presented invocation token: its `nb` caveats
+    /// (`TokenNbCaveatResolver`, the resolver every outlet-invocation site
+    /// uses; empty when the token carries none), its revocation CID, and the
+    /// ancestors
+    /// [`ancestor_counter_caps`](crate::crypto::ucan::validate::ancestor_counter_caps)
+    /// finds through `proof_resolver`, the resolver its validation used.
+    /// Every binding site (each bridge's invoke and stream open, and
+    /// Prepare-B) builds the binding here, so none can omit the ancestors.
+    ///
+    /// # Errors
+    ///
+    /// The chain walk's [`UcanError`](crate::crypto::ucan::UcanError).
+    pub fn of_token(
+        token: &crate::crypto::ucan::UcanToken,
+        proof_resolver: &impl crate::crypto::ucan::validate::ProofResolver,
+    ) -> Result<Self, crate::crypto::ucan::UcanError> {
+        use crate::crypto::ucan::validate::CaveatResolver as _;
+        Ok(Self {
+            caveats: crate::crypto::ucan::validate::TokenNbCaveatResolver
+                .resolve_caveats(token)
+                .unwrap_or_else(InvocationCaveats::empty),
+            ucan_cid: crate::crypto::ucan::revoke::compute_revocation_cid(&token.encoded),
+            ancestors: crate::crypto::ucan::validate::ancestor_counter_caps(token, proof_resolver)?,
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

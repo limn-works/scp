@@ -79,6 +79,25 @@ class EventLogStreamTest {
         }
     }
 
+    // The bridge's fallback answers a filtered query that matches no stored event with one
+    // LogSummary event; the flow emitted it although the filter excludes it.
+    @Test
+    fun `the flow emits no LogSummary event the caller's filter excludes`() {
+        runTest {
+            val summary = event(sequence = 3uL, type = "LogSummary")
+            val excluding =
+                listOf(
+                    EventLogStreamFilter(eventType = "MemberJoined"),
+                    EventLogStreamFilter(actorDid = "did:dht:alice"),
+                    EventLogStreamFilter(beforeSequence = 3uL),
+                )
+            for (filter in excluding) {
+                val got = pagedEventLog(filter, pageSize = 1) { listOf(summary.copy(actorDid = "")) }.toList()
+                assertEquals(emptyList(), got, "$filter")
+            }
+        }
+    }
+
     @Test
     fun `the caller's filter fields reach every page and the walk starts after afterSequence`() {
         runTest {

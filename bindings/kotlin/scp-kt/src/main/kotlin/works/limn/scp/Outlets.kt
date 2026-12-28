@@ -31,7 +31,6 @@ import uniffi.scp.OutletKind
 import uniffi.scp.OutletVerificationResult
 import uniffi.scp.SagaResult
 import uniffi.scp.ScpException
-import uniffi.scp.Scp as NativeScp
 
 /** The code the SDK raises when the bridge returns an outlet value it cannot decode (§5.4.4 Protocol anchor). */
 private const val MALFORMED_BRIDGE_VALUE_CODE = "SCP-OUTLET-6100"
@@ -601,21 +600,23 @@ internal class ScpOutletNamespace(
     }
 
     override suspend fun invokeCrossContextSaga(options: InvokeCrossContextSagaOptions): SagaResult =
-        scp.inner.outletInvokeCrossContextSaga(
-            sourceHandle = handle,
-            targetContextId = options.target.raw,
-            callerDid = callerDid,
-            outletRegistrationId = options.outletId.raw,
-            inputJson = options.inputJson,
-            assertedNonceHex = options.assertedNonceHex,
-            timestampMs = options.timestampMs,
-            chainDepth = options.chainDepth,
-            ucanProofId = options.ucanProofId,
-        )
+        scp.callNative {
+            it.outletInvokeCrossContextSaga(
+                sourceHandle = handle,
+                targetContextId = options.target.raw,
+                callerDid = callerDid,
+                outletRegistrationId = options.outletId.raw,
+                inputJson = options.inputJson,
+                assertedNonceHex = options.assertedNonceHex,
+                timestampMs = options.timestampMs,
+                chainDepth = options.chainDepth,
+                ucanProofId = options.ucanProofId,
+            )
+        }
 
     override fun invokeCrossContextStreamingSaga(options: InvokeCrossContextStreamingSagaOptions): StreamingSagaHandle =
         StreamingSagaHandle(
-            native = ScpStreamingSagaNative(scp.inner, handle, options.target.raw),
+            native = ScpStreamingSagaNative(scp, handle, options.target.raw),
             params =
                 StreamingSagaOpenParams(
                     callerDid = callerDid,
@@ -640,7 +641,7 @@ internal class ScpOutletNamespace(
  * to). One instance per (native, context) pair.
  */
 internal class ScpOutletStreamNative(
-    private val inner: NativeScp,
+    private val scp: SCP,
     private val handle: ContextHandle,
 ) : OutletStreamNative {
     override suspend fun outletStreamOpen(
@@ -653,32 +654,34 @@ internal class ScpOutletStreamNative(
         timeoutMs: UInt?,
         estimatedChunkCount: UInt?,
     ): String =
-        inner.outletStreamOpen(
-            handle = handle,
-            outletId = outletId,
-            inputJson = inputJson,
-            callerDid = callerDid,
-            ucanToken = ucanToken,
-            proofTokens = proofTokens,
-            spendingUcan = spendingUcan,
-            timeoutMs = timeoutMs,
-            estimatedChunkCount = estimatedChunkCount,
-        )
+        scp.callNative {
+            it.outletStreamOpen(
+                handle = handle,
+                outletId = outletId,
+                inputJson = inputJson,
+                callerDid = callerDid,
+                ucanToken = ucanToken,
+                proofTokens = proofTokens,
+                spendingUcan = spendingUcan,
+                timeoutMs = timeoutMs,
+                estimatedChunkCount = estimatedChunkCount,
+            )
+        }
 
     override suspend fun outletStreamPollNext(handleId: String): ByteArray? {
-        return inner.outletStreamPollNext(handleId = handleId)
+        return scp.callNative { it.outletStreamPollNext(handleId = handleId) }
     }
 
     override suspend fun outletStreamGrantCredit(
         handleId: String,
         callerDid: String,
         grant: UInt,
-    ) = inner.outletStreamGrantCredit(handleId = handleId, callerDid = callerDid, grant = grant)
+    ) = scp.callNative { it.outletStreamGrantCredit(handleId = handleId, callerDid = callerDid, grant = grant) }
 
     override suspend fun outletStreamCancel(
         handleId: String,
         callerDid: String,
-    ) = inner.outletStreamCancel(handleId = handleId, callerDid = callerDid)
+    ) = scp.callNative { it.outletStreamCancel(handleId = handleId, callerDid = callerDid) }
 }
 
 /**
@@ -692,4 +695,4 @@ internal class ScpOutletStreamNative(
 public fun SCP.outlets(
     handle: ContextHandle,
     identity: Identity,
-): OutletNamespace = ScpOutletNamespace(this, handle, identity, ScpOutletStreamNative(inner, handle))
+): OutletNamespace = ScpOutletNamespace(this, handle, identity, ScpOutletStreamNative(this, handle))

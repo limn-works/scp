@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
 # Cases for the language flags in scripts/hooks/pre-commit on a merge commit.
 #
-# THE CRITERION: the hook runs the Rust format and lint steps only when a Rust file this
+# THE CRITERION: the hook runs the Rust format step only when a Rust file this
 # commit stages differs from the copy a merged-in head carries, or, on a commit that is not a
 # merge, when the commit stages a Rust file at all. A merge that brings in a branch's Rust
-# unchanged runs neither step, because that branch's CI already ran both over those files.
-# The lint step also runs for a changed non-Rust path the clippy scope script selects, which
-# `scripts/tests/pre-commit-clippy-scope/run-tests.sh` covers; no path these cases change
-# meets that condition.
+# unchanged skips the step, because that branch's CI already ran it over those files.
 #
 # Each case builds a throwaway repository in `mktemp -d`, copies the real hook and the real
 # `scripts/pre-commit-clippy-scope.py` into it, and commits through that hook. `cargo` and
@@ -55,7 +52,7 @@ if [ "\${1:-}" = scripts/pre-commit-clippy-scope.py ]; then
 fi
 exit 0
 EOF
-printf '#!/usr/bin/env bash\ncat\n' > "$STUBS/rustfmt"
+printf '#!/usr/bin/env bash\necho rustfmt >> "%s"\ncat\n' "$LOG" > "$STUBS/rustfmt"
 chmod +x "$STUBS/cargo" "$STUBS/python3.12" "$STUBS/rustfmt"
 export PATH="$STUBS:$PATH"
 
@@ -84,13 +81,13 @@ new_repo() {
 # assert_steps <name> <want-rust: yes|no>
 assert_steps() {
     local name="$1" want="$2" got=no toolchain=no
-    if command grep -q '^cargo clippy' "$LOG" 2>/dev/null; then got=yes; fi
+    if command grep -q '^rustfmt' "$LOG" 2>/dev/null; then got=yes; fi
     if command grep -q '^check-resolved-rustc.sh' "$LOG" 2>/dev/null; then toolchain=yes; fi
     if [[ "$got" == "$want" && "$toolchain" == yes ]]; then
-        echo "  ok    ${name} (rust lint ran: ${got}, toolchain check ran: ${toolchain})"
+        echo "  ok    ${name} (rust format ran: ${got}, toolchain check ran: ${toolchain})"
         PASSED=$((PASSED + 1))
     else
-        echo "  FAIL  ${name} (rust lint ran: ${got}, want ${want}; toolchain check ran: ${toolchain}, want yes)"
+        echo "  FAIL  ${name} (rust format ran: ${got}, want ${want}; toolchain check ran: ${toolchain}, want yes)"
         sed 's/^/          /' "$LOG" 2>/dev/null || true
         FAILED=$((FAILED + 1))
     fi
@@ -116,7 +113,7 @@ echo "pre-commit — a merge runs a language step only for files that differ fro
 docs_branch_merging_rust_main "$WORK/case1"
 : > "$LOG"
 g commit -q -m "merge main" >/dev/null
-assert_steps "merge whose Rust matches MERGE_HEAD skips the Rust lint" no
+assert_steps "merge whose Rust matches MERGE_HEAD skips the Rust format" no
 
 # Case 2: the resolution edits the Rust file main brought in.
 docs_branch_merging_rust_main "$WORK/case2"
@@ -124,7 +121,7 @@ echo 'fn main() { println!("resolved"); }' > src/main.rs
 git add src/main.rs
 : > "$LOG"
 g commit -q -m "merge main, edit rust" >/dev/null
-assert_steps "merge whose resolution changes a .rs file runs the Rust lint" yes
+assert_steps "merge whose resolution changes a .rs file runs the Rust format" yes
 
 # Case 3: the merging branch itself changed a Rust file, so its copy differs from main's.
 new_repo "$WORK/case3"
@@ -141,7 +138,7 @@ git merge -q --no-ff --no-commit main >/dev/null 2>&1
 # which main does not hold.
 : > "$LOG"
 g commit -q -m "merge main into feature" >/dev/null
-assert_steps "merge where the branch's own .rs differs from MERGE_HEAD runs the Rust lint" yes
+assert_steps "merge where the branch's own .rs differs from MERGE_HEAD runs the Rust format" yes
 
 # Case 4: a plain commit that stages a Rust file.
 new_repo "$WORK/case4"
@@ -149,7 +146,7 @@ echo 'fn main() { println!("plain"); }' > src/main.rs
 git add src/main.rs
 : > "$LOG"
 g commit -q -m "plain rust commit" >/dev/null
-assert_steps "plain commit staging a .rs file runs the Rust lint" yes
+assert_steps "plain commit staging a .rs file runs the Rust format" yes
 
 # Case 5: a plain commit that stages only a doc.
 new_repo "$WORK/case5"
@@ -157,7 +154,7 @@ echo '# notes, plain' > docs/notes.md
 git add docs/notes.md
 : > "$LOG"
 g commit -q -m "plain docs commit" >/dev/null
-assert_steps "plain commit staging no .rs file skips the Rust lint" no
+assert_steps "plain commit staging no .rs file skips the Rust format" no
 
 # Case 6: `MERGE_HEAD` names an object the repository does not hold, so `git diff` fails
 # while the hook lists the changed paths. The hook must exit nonzero at that point, before

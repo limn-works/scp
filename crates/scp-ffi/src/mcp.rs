@@ -1090,18 +1090,15 @@ impl FfiBridgeProvider {
                 let token = scp_core::crypto::ucan::validate::parse_ucan(jwt).map_err(|e| {
                     format!("invalid invocation UCAN for outlet '{outlet_name}': {e}")
                 })?;
-                use scp_core::crypto::ucan::validate::CaveatResolver as _;
-                scp_core::crypto::ucan::validate::TokenNbCaveatResolver
-                    .resolve_caveats(&token)
-                    .map(|caveats| {
-                        scp_ffi_common::invocation_caveat_binding(
-                            &token,
-                            caveats,
-                            self.agent_proof_tokens.as_deref(),
-                        )
-                    })
-                    .transpose()
-                    .map_err(|e| format!("invocation UCAN chain for outlet '{outlet_name}': {e}"))?
+                Some(
+                    scp_ffi_common::invocation_caveat_binding(
+                        &token,
+                        self.agent_proof_tokens.as_deref(),
+                    )
+                    .map_err(|e| {
+                        format!("invocation UCAN chain for outlet '{outlet_name}': {e}")
+                    })?,
+                )
             }
             // A missing token is refused before the Invoke check runs, with the
             // refusal the check gives for it; nothing is spent.
@@ -1123,21 +1120,23 @@ impl FfiBridgeProvider {
         let (handler, output_schema) = dispatch;
         let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
         // The Invoke check records the agent token's nonce, so it is the
-        // executor's first step: the supervisor calls the executor only after
-        // the guard admits, and every refusal before it records nothing. Its
-        // refusal is kept here and returned as the call's refusal.
+        // supervisor's pre-run check: it runs only after the guard admits, so
+        // every refusal before it records nothing, and its refusal runs no
+        // outlet, so the settle returns what the reserve took. Its refusal is
+        // kept here and returned as the call's refusal.
         let refusal: std::sync::Mutex<Option<scp_mcp::server::AccessRefusal>> =
             std::sync::Mutex::new(None);
         let refusal_slot = &refusal;
+        let pre_run = move || {
+            authorize().map_err(|refused| {
+                *refusal_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(refused);
+                "the Invoke check refused the outlet run".to_owned()
+            })
+        };
         let executor = move |input: serde_json::Value| {
-            let authorized = authorize();
             async move {
-                if let Err(refused) = authorized {
-                    *refusal_slot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(refused);
-                    return Err("the Invoke check refused the outlet run".to_owned());
-                }
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 std::thread::spawn(move || {
                     // A dropped receiver (the wait timed out) makes the send
@@ -1162,6 +1161,7 @@ impl FfiBridgeProvider {
                         None,
                         caveat_binding,
                         Some(timeout_ms),
+                        pre_run,
                         executor,
                     )
                     .await
