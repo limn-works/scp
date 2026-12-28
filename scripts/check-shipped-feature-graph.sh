@@ -4841,9 +4841,23 @@ main() {
       ;;
   esac
 
-  # Always run the fixture harness first — a broken gate must fail loud before it
-  # can pass a real (possibly regressed) tree.
-  run_fixtures || exit 1
+  # The gate runs beside the fixture harness, each about 45 s of one processor. Its report
+  # waits for the harness, because a broken gate must fail loud before it can pass a real
+  # (possibly regressed) tree. `if` keeps the harness's rule that no command's status ends
+  # the gate early.
+  local gate_log="" gate_pid="" gate_rc
+  if [[ "${1:-}" != "--self-test" ]]; then
+    gate_log="$(mktemp)"
+    (if run_gate; then exit 0; else exit 1; fi) >"$gate_log" 2>&1 &
+    gate_pid=$!
+  fi
+  if ! run_fixtures; then
+    if [[ -n "$gate_pid" ]]; then
+      wait "$gate_pid" || true
+      rm -f "$gate_log"
+    fi
+    exit 1
+  fi
 
   if [[ "${1:-}" == "--self-test" ]]; then
     echo "--self-test: skipping real workspace gate."
@@ -4851,7 +4865,11 @@ main() {
   fi
 
   echo
-  if run_gate; then
+  gate_rc=0
+  wait "$gate_pid" || gate_rc=$?
+  cat "$gate_log"
+  rm -f "$gate_log"
+  if [[ "$gate_rc" -eq 0 ]]; then
     echo
     echo "G1 PASSED: every shipped artifact's SCP-crate feature set ⊆ this permitted-production allowlist (durability-only + real-backend, zero nullifier exceptions)."
     echo "G1 PASSED: the local-path crate set of every ARTIFACTS entry and of every package a shipping file builds ⊆ PERMITTED_CRATES, and every entry there is reached."
