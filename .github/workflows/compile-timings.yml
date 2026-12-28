@@ -139,8 +139,9 @@ jobs:
           tool: nextest
           fallback: none
       - run: |
+          export RUST_BACKTRACE=1
           for n in a/*; do
             SECONDS=0
-            cargo nextest run --archive-file $n --workspace-remap . --no-fail-fast 2>&1 | grep -vE ' PASS ' | tail -40
+            cargo-nextest nextest run --archive-file $n --workspace-remap . --no-fail-fast 2>&1 | grep -vE ' PASS ' | tail -40
             echo "== $n: $SECONDS s"
           done
