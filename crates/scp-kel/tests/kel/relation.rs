@@ -303,9 +303,9 @@ fn relation_extending_authored_event_is_not_unauthored() -> TestResult {
         reading.relation(),
         ChainRelation::Extending(ExtendingAct::Adopted)
     );
-    assert!(reading.unauthored().is_empty());
+    assert_eq!(reading.unauthored(), [] as [[u8; 32]; 0]);
     let identical = relate(&own, &f.v41.refs(), &[])?;
-    assert!(single(&identical)?.unauthored().is_empty());
+    assert_eq!(single(&identical)?.unauthored(), [] as [[u8; 32]; 0]);
     Ok(())
 }
 

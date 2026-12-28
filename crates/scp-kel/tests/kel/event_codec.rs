@@ -342,7 +342,7 @@ fn a_commitment_rollover_round_trips_with_its_values() -> TestResult {
         f.ring.reveals(f.next.get(..1).ok_or("no next key")?)?
     );
     assert_eq!(preimage.key_state, None);
-    assert!(preimage.installed_keys.is_empty());
+    assert_eq!(preimage.installed_keys, [] as [scp_kel::InstalledKey; 0]);
     Ok(())
 }
 

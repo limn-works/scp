@@ -1062,7 +1062,10 @@ async fn the_inception_carries_the_snapshot() -> TestResult {
             algorithms: vec![COMPOSITE],
         }]
     );
-    assert_eq!(event.revealed_keys, [] as [[u8; 33]; 0]);
+    assert_eq!(
+        event.revealed_keys,
+        [] as [scp_crypto::slh_dsa::SlhDsaPublicKey; 0]
+    );
     let root_set = event.installed_root_set.as_ref().ok_or("no root set")?;
     assert_eq!(root_set.members, [root_entry.key_id]);
     assert_eq!(root_set.threshold, 1);
