@@ -1081,16 +1081,16 @@
       "severity": "critical",
       "status": "in-progress",
       "files": [
-        "crates/scp-runtime/src/context/actor/state.rs",
-        "crates/scp-runtime/src/context/messaging_helpers.rs"
+        "crates/scp-runtime-core/src/context/actor/state.rs",
+        "crates/scp-runtime-messaging/src/helpers.rs"
       ],
-      "description": "Seal and open envelopes on the production send and receive paths. Send: ContextCryptoState::seal serializes the inner envelope, encrypts it with the sender key under the 16-byte epoch and sequence header of spec 09 §9.16.1, then encrypts with MLS and wraps it in an outer envelope. Receive: ContextCryptoState::open decrypts MLS and the sender-key layer and returns the inner envelope with the MLS-credential sender; messaging_helpers::verify_and_unwrap then binds the MLS sender to inner.sender_did, verifies the inner signature, checks the payload hash, and applies the Recovery admin gate. No separate seal_envelope or open_envelope function exists (ADR-002 criteria 4-5).",
+      "description": "Seal and open envelopes on the production send and receive paths. Send: ContextCryptoState::seal serializes the inner envelope, encrypts it with the sender key under the 16-byte epoch and sequence header of spec 09 §9.16.1, then encrypts with MLS; the send path frames that serialized MLS message once in the outer envelope, with no second outer envelope inside its encrypted_blob. Receive: ContextCryptoState::open decrypts MLS and the sender-key layer and returns the inner envelope with the MLS sender; scp_runtime_messaging::helpers::verify_and_unwrap then binds inner.sender_did to the identifier the 0xFF03 attestation on the MLS sender leaf binds, verifies the inner signature under that leaf's leaf map entry, checks the payload hash, and applies the Recovery admin gate. No separate seal_envelope or open_envelope function exists (ADR-002 criteria 4-5).",
       "acceptanceCriteria": [
-        "ContextCryptoState::seal serializes the inner envelope, encrypts it with the sender key under the 16-byte epoch and sequence header (spec 09 §9.16.1), encrypts the result via MLS, and wraps it in an outer envelope",
+        "ContextCryptoState::seal serializes the inner envelope, encrypts it with the sender key under the 16-byte epoch and sequence header (spec 09 §9.16.1), encrypts the result via MLS, and returns the serialized MLS message; the send path frames that message once in the outer envelope, with no second outer envelope inside its encrypted_blob",
         "ContextCryptoState::seal is the only send-path sealing function; no seal_envelope function exists",
         "ContextCryptoState::open decrypts the outer envelope's blob via MLS and the sender-key layer, deserializes the inner envelope, and returns it with the MLS-credential sender DID",
-        "The receive path rejects an inner envelope whose sender_did differs from the MLS-credential sender before resolving any key",
-        "The receive path resolves the verification key for (inner.sender_did, inner.signing_key_id) and rejects if inner signature verification fails",
+        "The receive path rejects an inner envelope whose sender_did differs from the identifier the 0xFF03 attestation on the MLS sender leaf binds, before it reads any key; the identity the MLS credential asserts is never used (ADR-002 criterion 5; 05-contexts.md §5.9.1 'Receive path', check 1)",
+        "The receive path verifies the inner signature under the leaf map entry of the MLS sender leaf in the tree of the epoch that decrypted the envelope (09-security-model.md §9.7.1 tree-key arm; ADR-066 decision 27(d)), never under a key resolved for a DID, and rejects the envelope if verification fails",
         "After signature verification and padding removal, the receive path verifies payload_hash == SHA256(stripped_payload) and rejects on content integrity failure, then applies the Recovery admin gate",
         "The per-sender (epoch, sequence) receive floor advances only after signature, payload-hash, and admin checks succeed; an envelope that fails verification leaves the floor unchanged",
         "Generation replay prevention is delegated to the MLS and sender-key layers",
@@ -1098,14 +1098,14 @@
         "Integration test: a message sealed by one member client opens on another member client and yields the original content; the running context's open is RCTX-025",
         "Test (deliver_incoming_rejects_a_payload_altered_after_signing): deliver_incoming rejects an inner envelope whose payload was replaced after signing with the content integrity failure, and the receive floor does not move",
         "Test (deliver_incoming_rejects_a_signed_payload_hash_that_does_not_match_the_payload): deliver_incoming rejects a validly signed payload_hash that does not match the payload with the content integrity failure, and the receive floor does not move",
-        "Test: an inner envelope claiming a sender other than the MLS sender is rejected without a key lookup",
+        "Test: an inner envelope claiming a sender other than the identifier the MLS sender leaf's 0xFF03 attestation binds is rejected without a key lookup",
         "Test: an envelope with a bad signature leaves the receive floor unchanged, and a valid envelope at the same (epoch, sequence) is then accepted",
         "No unwrap() or expect() in library code"
       ],
       "actionItems": [
-        "Seal in ContextCryptoState::seal (state.rs): serialize the inner envelope via rmp-serde, sender-key encrypt with the §9.16.1 header, MLS encrypt, construct the outer envelope",
+        "Seal in ContextCryptoState::seal (scp-runtime-core, context/actor/state.rs): serialize the inner envelope via rmp-serde, sender-key encrypt with the §9.16.1 header, MLS encrypt, return the serialized MLS message the send path frames",
         "Open in ContextCryptoState::open (state.rs): MLS decrypt, sender-key decrypt, deserialize the inner envelope, return it with the MLS sender",
-        "In messaging_helpers::verify_and_unwrap, bind the MLS sender to inner.sender_did and resolve the key for (inner.sender_did, signing_key_id)",
+        "In scp_runtime_messaging::helpers::verify_and_unwrap, bind inner.sender_did to the MLS sender leaf's attested identifier and verify the inner signature under that leaf's leaf map entry, through the tree-key verifier SCP-407 built and SCP-406 wires",
         "Wire the payload_hash integrity check: SHA256(stripped_payload) == inner_envelope.payload_hash",
         "Advance the receive floor in deliver_incoming only after verify_and_unwrap succeeds",
         "Write the production-path roundtrip, altered-payload, mismatched-payload-hash, sender-binding, and receive-floor tests, each through deliver_incoming",
@@ -1113,7 +1113,8 @@
       ],
       "blockedBy": [
         "SCP-004",
-        "SCP-009"
+        "SCP-009",
+        "SCP-406"
       ],
       "sources": [
         {
@@ -1126,8 +1127,8 @@
         }
       ],
       "details": {
-        "sealPath": "ContextCryptoState::seal: serialize inner envelope -> sender-key encrypt under the §9.16.1 epoch and sequence header -> MLS encrypt -> wrap in outer envelope with routing_id, recipient_hint, blob_ttl",
-        "openPath": "ContextCryptoState::open: MLS decrypt -> sender-key decrypt -> deserialize inner envelope (with MLS sender); messaging_helpers::verify_and_unwrap: bind MLS sender = inner.sender_did -> resolve key for (inner.sender_did, signing_key_id) -> verify inner signature -> strip padding -> verify payload_hash == SHA256(stripped_payload) -> Recovery admin gate; deliver_incoming then advances the receive floor",
+        "sealPath": "ContextCryptoState::seal: serialize inner envelope -> sender-key encrypt under the §9.16.1 epoch and sequence header -> MLS encrypt -> return the serialized MLS message; the send path frames it once in the outer envelope with routing_id, recipient_hint, blob_ttl",
+        "openPath": "ContextCryptoState::open: MLS decrypt -> sender-key decrypt -> deserialize inner envelope (with MLS sender); scp_runtime_messaging::helpers::verify_and_unwrap: bind inner.sender_did = the MLS sender leaf's attested identifier -> take the key from that leaf's leaf map entry -> verify inner signature -> strip padding -> verify payload_hash == SHA256(stripped_payload) -> Recovery admin gate; deliver_incoming then advances the receive floor",
         "superseded_by": [
           "SCP-OUT-002",
           "SCP-OUT-003"
@@ -5188,14 +5189,14 @@
       "files": [
         "crates/scp-media/src/signaling.rs"
       ],
-      "description": "Implement signaling message construction and routing in `scp-media/signaling.rs`. SDP offers/answers and ICE candidates flow as standard SCP messages. Encrypted, authenticated, governed by context, recorded in event log. Signaling messages use a dedicated `MessageType::Signaling` variant.\n\nNo media data touches SCP relays — only signaling messages (small, infrequent) flow through the protocol transport.",
+      "description": "Implement signaling message construction and routing in `scp-media/signaling.rs`. SDP offers/answers and ICE candidates flow as standard SCP messages. Encrypted, authenticated, governed by context, recorded in event log. Signaling messages use a dedicated `MessageType::Signaling` variant.\n\nNo media data touches SCP nodes — only signaling messages (small, infrequent) flow through the protocol transport.",
       "acceptanceCriteria": [
         "SDP offers/answers and ICE candidates flow as standard SCP messages",
         "Signaling messages are encrypted, authenticated, governed by context, recorded in event log",
         "Signaling messages use a dedicated `MessageType::Signaling` variant",
         "SessionDescription contains sdp (String) and sender_did (DID)",
         "Candidate contains candidate (String), sdp_mid (Option<String>), sdp_mline_index (Option<u16>), sender_did (DID)",
-        "Only signaling messages flow through SCP relays — no media data",
+        "Only signaling messages flow through SCP nodes — no media data",
         "`cargo test -p scp-media` passes all signaling tests"
       ],
       "actionItems": [
