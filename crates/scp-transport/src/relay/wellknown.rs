@@ -21,7 +21,7 @@
 //!
 //! See ADR-033 acceptance criteria 12, 14.
 
-use scp_core::well_known::{RelayConfig, RelayEconomicConfig, WellKnownScp};
+use scp_runtime_types::well_known::{RelayConfig, RelayEconomicConfig, WellKnownScp};
 
 use crate::error::TransportError;
 
@@ -117,7 +117,7 @@ pub fn parse_well_known(json: &str) -> Result<WellKnownScp, TransportError> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use scp_core::economy::types::{Amount, CurrencyCode};
+    use scp_protocol::economy::types::{Amount, CurrencyCode};
 
     /// JSON representing a `.well-known/scp` document with economic config.
     const WELL_KNOWN_WITH_ECONOMIC: &str = r#"{

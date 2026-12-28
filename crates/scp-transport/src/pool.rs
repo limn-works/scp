@@ -356,7 +356,7 @@ mod tests {
     use std::sync::Arc;
 
     use futures::stream;
-    use scp_core::envelope::OuterEnvelope;
+    use scp_protocol::envelope::OuterEnvelope;
 
     use super::*;
     use crate::error::TransportError;

@@ -29,7 +29,7 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
-use scp_core::envelope::OuterEnvelope;
+use scp_protocol::envelope::OuterEnvelope;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
@@ -650,7 +650,7 @@ mod tests {
     #[tokio::test]
     async fn webrtc_rejects_oversized_envelope() {
         use futures::StreamExt as _;
-        use scp_core::serde_util::MAX_ENVELOPE_SIZE;
+        use scp_protocol::serde_util::MAX_ENVELOPE_SIZE;
 
         let (adapter, _, provider) = make_adapter();
         adapter.ensure_connected().await.unwrap();
@@ -693,7 +693,7 @@ mod tests {
 
         // Create a minimal outer envelope.
         let envelope = OuterEnvelope {
-            version: scp_core::envelope::outer::SCP_OUTER_ENVELOPE_VERSION,
+            version: scp_protocol::envelope::outer::SCP_OUTER_ENVELOPE_VERSION,
             routing_id: vec![0xAA; 32],
             recipient_hint: None,
             blob_ttl: 3600,

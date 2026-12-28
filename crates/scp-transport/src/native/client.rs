@@ -34,7 +34,7 @@ use tokio::time::Instant;
 
 use futures::{SinkExt, StreamExt};
 use rand::RngCore;
-use scp_core::envelope::OuterEnvelope;
+use scp_protocol::envelope::OuterEnvelope;
 
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
@@ -860,15 +860,15 @@ impl NativeRelayClient {
             .await?;
         Ok(blobs
             .iter()
-            .filter_map(
-                |blob| match scp_core::envelope::OuterEnvelope::unframe_mls_message(blob) {
+            .filter_map(|blob| {
+                match scp_protocol::envelope::OuterEnvelope::unframe_mls_message(blob) {
                     Ok(envelope) => Some(envelope),
                     Err(e) => {
                         tracing::warn!(error = %e, "QUERY: dropping a malformed relay blob");
                         None
                     }
-                },
-            )
+                }
+            })
             .collect())
     }
 

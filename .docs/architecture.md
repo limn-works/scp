@@ -878,7 +878,7 @@ These rules must not be violated. They are enforced by the crate dependency grap
 
 7. **scp-testing is a dev-dependency only.** It must never be imported by production code. It provides InMemoryRelay, InMemoryTransport, SimulatedClock, ScenarioBuilder, trait conformance macros, and distributed assertion utilities.
 
-8. **Dependency direction is strictly downward through layers.** A crate at Layer N may depend on crates at Layer N-1 or below, never at Layer N or above. scp-transport (Layer 2) may depend on scp-core (Layer 1) and scp-platform (Layer 0), but scp-core must never depend on scp-transport.
+8. **Dependency direction is strictly downward through layers.** A crate at Layer N may depend on crates at Layer N-1 or below, never at Layer N or above. scp-transport (Layer 2) may depend on Layer 1 crates and on scp-platform (Layer 0), but scp-core must never depend on scp-transport. scp-transport takes scp-protocol and scp-runtime-types, not scp-core or scp-runtime-core, so it compiles beside the runtime and not after it (ADR-070, amendment of 2026-12-28).
 
 ### 2.6 Transport Layer Architecture
 

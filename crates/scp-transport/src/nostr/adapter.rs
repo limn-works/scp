@@ -34,7 +34,7 @@ use futures::SinkExt;
 use futures::stream::StreamExt;
 use k256::schnorr::signature::Signer;
 use k256::schnorr::{SigningKey, VerifyingKey};
-use scp_core::envelope::OuterEnvelope;
+use scp_protocol::envelope::OuterEnvelope;
 use tokio::sync::{Mutex, broadcast};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, trace, warn};

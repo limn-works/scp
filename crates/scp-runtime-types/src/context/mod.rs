@@ -7,3 +7,4 @@ pub mod invitation_helpers;
 pub mod outlets;
 pub mod policy;
 pub mod supervisor;
+pub mod transport_provider;

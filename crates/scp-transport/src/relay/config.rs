@@ -5,15 +5,15 @@
 //! carries per-action costs, accepted payment adapters, and the payee
 //! DID. Absence of economic configuration means the relay is free.
 //!
-//! Re-exports the canonical type from `scp_core::well_known` and
+//! Re-exports the canonical type from `scp_runtime_types::well_known` and
 //! provides transport-layer helpers for cost comparison and relay
 //! classification.
 //!
 //! See ADR-033 acceptance criterion 12 and spec section 19.8.
 
-pub use scp_core::well_known::RelayEconomicConfig;
+pub use scp_runtime_types::well_known::RelayEconomicConfig;
 
-use scp_core::economy::types::Amount;
+use scp_protocol::economy::types::Amount;
 
 /// Returns the estimated per-publish cost for a relay's economic config.
 ///
@@ -42,7 +42,7 @@ pub const fn is_free_relay(config: Option<&RelayEconomicConfig>) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use scp_core::economy::types::CurrencyCode;
+    use scp_protocol::economy::types::CurrencyCode;
 
     fn sample_economic_config() -> RelayEconomicConfig {
         RelayEconomicConfig {

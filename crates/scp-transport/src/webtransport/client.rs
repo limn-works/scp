@@ -44,7 +44,7 @@ use std::task::{Context, Poll};
 
 use futures::channel::{mpsc, oneshot};
 use futures::{SinkExt, Stream, StreamExt};
-use scp_core::envelope::OuterEnvelope;
+use scp_protocol::envelope::OuterEnvelope;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
@@ -1532,7 +1532,7 @@ mod tests {
     fn relay_frame_to_event_blob_parses_valid_envelope() {
         // Create a valid envelope.
         let routing_id = [0xAA; 32];
-        let env = scp_core::envelope::create_outer_envelope(
+        let env = scp_protocol::envelope::create_outer_envelope(
             &routing_id,
             None,
             3600,
@@ -1636,7 +1636,7 @@ mod tests {
 
         // Build a valid envelope addressed to routing_a so that
         // OuterEnvelope::from_bytes succeeds.
-        let envelope = scp_core::envelope::create_outer_envelope(
+        let envelope = scp_protocol::envelope::create_outer_envelope(
             &routing_a,
             None,
             3600,

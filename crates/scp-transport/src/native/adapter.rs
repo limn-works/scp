@@ -43,7 +43,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use futures::Stream;
-use scp_core::envelope::OuterEnvelope;
+use scp_protocol::envelope::OuterEnvelope;
 use tokio_util::sync::CancellationToken;
 
 use zeroize::Zeroizing;
@@ -729,7 +729,7 @@ fn subscription_message_to_event(msg: SubscriptionMessage) -> Option<TransportEv
 fn relay_message_to_event(msg: RelayMessage) -> Option<TransportEvent> {
     match msg {
         RelayMessage::Blob { blob, .. } => Some(
-            scp_core::envelope::OuterEnvelope::unframe_mls_message(&blob).map_or_else(
+            scp_protocol::envelope::OuterEnvelope::unframe_mls_message(&blob).map_or_else(
                 |e| {
                     tracing::warn!(error = %e, "relay blob refused");
                     TransportEvent::Error(TransportError::from(e))
@@ -775,7 +775,7 @@ mod tests {
     fn relay_blob_to_envelope_event() {
         let routing_id = [0xAA; 32];
         let blob_data = {
-            let env = scp_core::envelope::create_outer_envelope(
+            let env = scp_protocol::envelope::create_outer_envelope(
                 &routing_id,
                 None,
                 3600,
