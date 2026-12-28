@@ -28,10 +28,10 @@ from scp_sdk.errors import ValidationError
 from scp_sdk.scp import SCP
 from scp_sdk.server import Node
 
-_TABLE_PATH = (
-    Path(__file__).resolve().parents[3] / "tests/conformance/vectors/broadcast_content_inputs.json"
+_REPO = Path(__file__).resolve().parents[3]
+_TABLE: dict[str, Any] = json.loads(
+    (_REPO / "tests/conformance/vectors/broadcast_content_inputs.json").read_text(encoding="utf-8")
 )
-_TABLE: dict[str, Any] = json.loads(_TABLE_PATH.read_text(encoding="utf-8"))
 
 _FIELDS: dict[str, tuple[Callable[[str], None], str, str]] = {
     "content_path": (validate_content_path, CONTENT_PATH_ERROR_CODE, "ContentPath"),

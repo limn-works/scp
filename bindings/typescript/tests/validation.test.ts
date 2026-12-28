@@ -10,6 +10,7 @@
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   _validateContentPath,
   _validateDeployId,
@@ -37,11 +38,10 @@ interface InputTable {
   readonly deploy_id: readonly InputCase[];
 }
 
-const TABLE_PATH = join(
-  import.meta.dir,
-  "../../../tests/conformance/vectors/broadcast_content_inputs.json",
-);
-const TABLE = JSON.parse(readFileSync(TABLE_PATH, "utf8")) as InputTable;
+const REPO = fileURLToPath(new URL("../../../", import.meta.url));
+const TABLE = JSON.parse(
+  readFileSync(join(REPO, "tests/conformance/vectors/broadcast_content_inputs.json"), "utf8"),
+) as InputTable;
 
 const FIELDS: Record<Field, { validate: (value: string) => void; code: string; name: string }> = {
   content_path: {

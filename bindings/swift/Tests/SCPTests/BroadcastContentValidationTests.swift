@@ -47,16 +47,16 @@ private struct RefusedPublish {
 /// `scp-protocol`'s server-side validators give each case of
 /// `tests/conformance/vectors/broadcast_content_inputs.json` (spec §18.11.9).
 final class BroadcastContentValidationTests: XCTestCase {
-    private static let tableURL = URL(fileURLWithPath: #filePath)
+    private let repoRoot = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent() // SCPTests
         .deletingLastPathComponent() // Tests
-        .deletingLastPathComponent() // swift
+        .deletingLastPathComponent() // bindings/swift
         .deletingLastPathComponent() // bindings
         .deletingLastPathComponent() // repository root
-        .appendingPathComponent("tests/conformance/vectors/broadcast_content_inputs.json")
 
     private func loadTable() throws -> InputTable {
-        try JSONDecoder().decode(InputTable.self, from: Data(contentsOf: Self.tableURL))
+        let url = repoRoot.appendingPathComponent("tests/conformance/vectors/broadcast_content_inputs.json")
+        return try JSONDecoder().decode(InputTable.self, from: Data(contentsOf: url))
     }
 
     /// Runs `validate` over `cases`: a valid input passes, and an invalid one
