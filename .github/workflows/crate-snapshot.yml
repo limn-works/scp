@@ -80,10 +80,13 @@ jobs:
     if: needs.changes.outputs.compiles == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
-    # GitHub runs 50 macOS jobs at once for the organization, and up to five queue entries
-    # build together, so one entry at a time takes a macOS runner per leg. Linux has room.
+    # Up to five queue entries build together, and GitHub runs about 390 Linux jobs and 50
+    # macOS jobs at once for the organization. With one entry at a time in each leg, these
+    # jobs leave runners for the ones a merge waits for. GitHub keeps only the newest
+    # waiting job of a group, so the entries between the running one and the newest compile
+    # nothing here, and a run may start from an archive a few commits older.
     concurrency:
-      group: crate-snapshot-${{ matrix.name }}-${{ matrix.os == 'macos-latest' && 'queue' || github.run_id }}
+      group: crate-snapshot-${{ matrix.name }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
