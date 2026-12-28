@@ -248,8 +248,10 @@ pub fn decode_signers(
 }
 
 /// The `(key, value)` pairs of an in-memory provider's storage, the form
-/// [`capture_signer_and_storage`] returns them in. Wiped on drop, keys and
-/// values both. A stored struct encodes it as [`stored_bytes::entries`] does.
+/// [`capture_signer_and_storage`] returns them in.
+///
+/// Wiped on drop, keys and values both. A stored struct encodes it as
+/// [`stored_bytes::entries`] does.
 pub type ProviderStorageEntries = Zeroizing<Vec<(Vec<u8>, Vec<u8>)>>;
 
 /// How a stored struct encodes its byte buffers: each buffer is one
