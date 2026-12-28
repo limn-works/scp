@@ -23,7 +23,8 @@ push to `main`, jobs restore the kept entry through the action's fallback and co
 what differs.
 
 It judges the `swift-build-v1-<package>-<os>-<arch>-…` entries of swift-build-cache.yml the
-same way: ci.yml restores the newest one of a package, whatever the rest of its key.
+same way: ci.yml restores the newest one of a package, whatever the rest of its key. The
+`job-start-<run>` entries of docs-checks-setup.yml, one a push, are judged the same way too.
 
 The script leaves every other key alone, and every entry on a ref other than
 `refs/heads/main`. That includes ci.yml's `bridge-artifact-v1-` entries: two pushes can
@@ -41,12 +42,13 @@ import sys
 
 MAIN = "refs/heads/main"
 RUST_KEY = re.compile(r"(v0-rust-.+?-(?:Linux|macOS|Windows)-(?:X64|ARM64)-)[0-9a-f]{16}-")
+JOB_START_KEY = re.compile(r"(job-start-)[0-9]+$")
 SWIFT_KEY = re.compile(r"(swift-build-v1-.+?-macOS-(?:X64|ARM64)-)")
 
 
 def group_of(entry: dict) -> tuple[str, str] | None:
     """What `entry` shares with the entries it replaces, or None to leave it alone."""
-    match = RUST_KEY.match(entry["key"]) or SWIFT_KEY.match(entry["key"])
+    match = next(filter(None, (key.match(entry["key"]) for key in (RUST_KEY, SWIFT_KEY, JOB_START_KEY))), None)
     if match is None or entry["ref"] != MAIN:
         return None
     return match.group(1), entry["version"]
