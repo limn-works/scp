@@ -50,6 +50,36 @@ jobs:
     outputs:
       legs: ${{ steps.legs.outputs.legs }}
     steps:
+      - &bounded-git
+        name: Bound the checkout's git fetch
+        shell: bash
+        run: |
+          # Git's own low-speed limit starts only once a connection is up, so a checkout
+          # whose connection never comes up waits about a minute. This stands in for git
+          # until that fetch ends: it stops a silent one, tries again, and lets a third
+          # attempt run unbounded. A shallow fetch takes under 13 s here, a full one 28 s.
+          [ "$RUNNER_OS" = Linux ] || exit 0
+          mkdir -p "$RUNNER_TEMP/bounded-git"
+          printf '#!/bin/bash\nreal=%q\n' "$(command -v git)" > "$RUNNER_TEMP/bounded-git/git"
+          cat >> "$RUNNER_TEMP/bounded-git/git" <<'GIT'
+          case " $* " in
+            *" fetch "*"--no-recurse-submodules "*) ;;
+            *) exec "$real" "$@" ;;
+          esac
+          limit=45
+          case " $* " in *" --depth="*) limit=15 ;; esac
+          # Every later git call in this job goes straight to the real one.
+          ln -sf "$real" "$0"
+          for _ in 1 2; do
+            timeout -k 5 "$limit" "$real" "$@"
+            status=$?
+            case $status in 124 | 137) ;; *) exit "$status" ;; esac
+            echo "::warning::git fetch did not finish in $limit s, so it was stopped and started again"
+          done
+          exec "$real" "$@"
+          GIT
+          chmod +x "$RUNNER_TEMP/bounded-git/git"
+          echo "$RUNNER_TEMP/bounded-git" >> "$GITHUB_PATH"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
         with:
@@ -83,6 +113,7 @@ jobs:
       # .config/nextest.toml: the default profile, with a report of every outcome.
       NEXTEST_PROFILE: parity
     steps:
+      - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
         with:
@@ -149,6 +180,7 @@ jobs:
     env:
       LEGS: ${{ needs.legs.outputs.legs }}
     steps:
+      - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
