@@ -1437,8 +1437,7 @@ jobs:
       # the gate's three-dot diff needs that commit alone and not the history.
       - name: Name the base branch the gate diffs against
         run: git update-ref "refs/remotes/origin/$GITHUB_BASE_REF" HEAD^1
-      # Self-test MUST run first, following a convention pyi-generated,
-      # block-in-place, no-panic-abort and saga-gating-granularity jobs set: it
+      # Self-test MUST run first, as the self-tests in job source-checks do: it
       # plants an FFI export at a first line and at a last line of a 155 KB
       # diff and proves this gate finds both, then plants a missing export and
       # proves it still rejects that. Its search used to return one verdict
@@ -1627,8 +1626,7 @@ jobs:
         with:
           tool: python
           version: "3.12"
-      # The same pins the sdk-coverage-selftest and pyi-generated jobs carry, for the
-      # same reason: a breaking upstream release cannot red a required check
+      # The same pins job source-checks carries, for the same reason: a breaking upstream release cannot red a required check
       # without a deliberate bump.
       # PyYAML for check-workflow-compile-steps.py, which parses every workflow
       # file and which the toolchain-wiring-cases job installs the same pin for.
@@ -2360,7 +2358,7 @@ jobs:
       #                             cross-checks each key through `cryptography`.
       #   check-sdk-coverage,       the SDK capability matrix and the call rules, both in
       #   check-call-invariants     `.docs/standards/`, against the code. Their unit tests read
-      #                             no prose and run in sdk-coverage-selftest.
+      #                             no prose and run in source-checks.
       #   check-agent-verdict-criterion
       #                             every definition in `.claude/agents/` opens with a
       #                             `## Verdict criterion` section.
@@ -7650,7 +7648,7 @@ jobs:
           tool: python
           version: "3.12"
       # Pinned to a compatible range so a breaking upstream release cannot red
-      # one required status check, matching a pytest pin in sdk-coverage-selftest.
+      # one required status check, matching a pytest pin in source-checks.
       - run: pip install --require-hashes -r .github/requirements/docs-checks.txt # ci-parallel runs checks that import these
       # One after another the three took 141 s, and each uses one of the four cores.
       - name: Run the ci-gate assertions beside the two longest script suites
@@ -7824,7 +7822,7 @@ jobs:
           tool: python
           version: "3.12"
       # Pinned to a compatible range so a breaking upstream release cannot red
-      # one required status check, matching a pytest pin in sdk-coverage-selftest.
+      # one required status check, matching a pytest pin in source-checks.
       - run: pip install --require-hashes -r .github/requirements/pyyaml.txt
       - name: Check job results
         env:
