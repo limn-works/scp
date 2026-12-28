@@ -181,8 +181,9 @@ runs:
     # 3.12.15 link against a directory that runner lacks (run 42014036838,
     # `rust-lld: unable to find library -lpython3.12`). This step deletes each
     # restored run of that build script whose recorded lib_dir differs from the
-    # LIBDIR of the interpreter pyo3 resolves now, with its fingerprint, so cargo
-    # reruns it. A run that records no lib_dir links no libpython and is kept.
+    # LIBDIR of the interpreter pyo3 resolves now, so cargo reruns it. The run's
+    # directory, `<profile>/build/pyo3-build-config/<hash>/`, holds its fingerprint
+    # too. A run that records no lib_dir links no libpython and is kept.
     #
     # The restored tree is data: the step deletes only a real directory whose
     # physical path is the cargo layout under the target directory's physical
@@ -215,8 +216,8 @@ runs:
           real_dir="$(cd -- "$dir" && pwd -P)"
           # `<target>/<profile>/` or `<target>/<triple>/<profile>/`; a glob `*`
           # never matches `/`, so nothing deeper is reached.
-          for config in "$dir"/*/build/pyo3-build-config-*/out/pyo3-build-config.txt \
-            "$dir"/*/*/build/pyo3-build-config-*/out/pyo3-build-config.txt; do
+          for config in "$dir"/*/build/pyo3-build-config/*/out/pyo3-build-config.txt \
+            "$dir"/*/*/build/pyo3-build-config/*/out/pyo3-build-config.txt; do
             candidates+=("$real_dir" "$dir" "$config")
           done
         done <<< "$CACHE_TARGETS"
@@ -243,27 +244,18 @@ runs:
           config="${candidates[i + 2]}"
           run_dir="${config%/out/pyo3-build-config.txt}"
           unit="${run_dir##*/}"
-          profile_dir="${run_dir%/build/"$unit"}"
+          profile_dir="${run_dir%/build/pyo3-build-config/"$unit"}"
           relative="${profile_dir#"$dir"/}"
-          fingerprints="$profile_dir/.fingerprint"
-          fingerprint="$fingerprints/$unit"
-          if [[ ! $unit =~ ^pyo3-build-config-[0-9a-f]+$ || $relative == *[[:cntrl:]]* ]]; then
+          if [[ ! $unit =~ ^[0-9a-f]+$ || $relative == *[[:cntrl:]]* ]]; then
             notice "keeping $config: its path is not cargo's layout"
             continue
           fi
           # A physical path equal to the expected one proves no component is a
           # symlink; the -L tests cover the last component of each.
           if [[ -L $run_dir || -L $run_dir/out || -L $config || ! -f $config ]] \
-            || [[ "$(cd -- "$run_dir" && pwd -P)" != "$real_dir/$relative/build/$unit" ]]; then
+            || [[ "$(cd -- "$run_dir" && pwd -P)" != "$real_dir/$relative/build/pyo3-build-config/$unit" ]]; then
             notice "keeping $config: a component is a symlink or not a regular file"
             continue
-          fi
-          if [[ -e $fingerprint || -L $fingerprint ]]; then
-            if [[ -L $fingerprints || -L $fingerprint || ! -d $fingerprint ]] \
-              || [[ "$(cd -- "$fingerprint" && pwd -P)" != "$real_dir/$relative/.fingerprint/$unit" ]]; then
-              notice "keeping $config: its fingerprint is a symlink or not a directory"
-              continue
-            fi
           fi
           recorded=""
           while IFS= read -r line || [[ -n $line ]]; do
@@ -281,7 +273,4 @@ runs:
           fi
           notice "pyo3 build configuration $run_dir records lib_dir $recorded, but $interpreter has LIBDIR $libdir; removing it so cargo reruns the build script"
           rm -rf -- "$run_dir"
-          if [[ -d $fingerprint ]]; then
-            rm -rf -- "$fingerprint"
-          fi
         done

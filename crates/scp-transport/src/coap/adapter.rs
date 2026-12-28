@@ -222,8 +222,6 @@ impl CoapAdapter {
         token.to_vec()
     }
 
-    /// Sends a raw CoAP packet as a DTLS-encrypted datagram to the relay.
-    #[allow(clippy::significant_drop_tightening)] // guard must outlive session borrow
     /// Sends a CoAP request and receives the response.
     ///
     /// Validates that the response message ID or token matches the request

@@ -877,7 +877,7 @@ mod tests {
         assert_eq!(queued.load(Ordering::Acquire), 0);
         let error = routed.read(&mut [0u8; 16]).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
-        assert!(routed.close().is_empty());
+        assert_eq!(routed.close(), [] as [std::vec::Vec<u8>; 0]);
     }
 
     #[tokio::test]

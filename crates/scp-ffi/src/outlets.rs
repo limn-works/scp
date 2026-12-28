@@ -2406,7 +2406,7 @@ impl crate::scp::PyScp {
 /// Post-migration (Phase 4 PR 4 sub-slice E), outlet operations are exposed as
 /// methods on `SCP`. Only opaque result classes require registration here.
 ///
-/// Called from [`crate::_scp_core`] during module initialization.
+/// Called from [`crate::scp_core_module`] during module initialization.
 ///
 /// # Errors
 ///

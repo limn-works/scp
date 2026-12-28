@@ -2762,7 +2762,7 @@ impl crate::scp::PyScp {
 
 /// Registers MCP bridge functions on the `_scp_core` module.
 ///
-/// Called from [`crate::_scp_core`] during module initialization.
+/// Called from [`crate::scp_core_module`] during module initialization.
 ///
 /// # Errors
 ///

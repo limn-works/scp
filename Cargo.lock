@@ -6059,6 +6059,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "openmls",
+ "openmls_basic_credential",
  "openmls_traits",
  "proc-macro2",
  "quote",
