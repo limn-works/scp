@@ -892,9 +892,17 @@ internal fun <T> rememberScpHotStream(
  * Compose. Call [ScpContextState.refresh] to re-query the state and
  * trigger recomposition.
  *
+ * [queryState] runs on the composition thread, once when the state is
+ * first remembered and again on each [ScpContextState.refresh], so it
+ * returns state the caller already holds and never blocks: every SDK
+ * query that reaches the Rust engine is a `suspend` function, and calling
+ * one through `runBlocking` here parks an Android main thread. Collect a
+ * state that an SDK query or stream produces through [rememberScpFlow] or
+ * [rememberScpStateIn] instead.
+ *
  * @param contextHandle Opaque context handle.
- * @param queryState Lambda that returns the current state string for
- *   a context handle. Typically `{ handle.state() }`.
+ * @param queryState Non-blocking lambda that returns the current state
+ *   string the caller holds for a context handle.
  * @return An [ScpContextState] whose [ScpContextState.value] is
  *   observable Compose state.
  */

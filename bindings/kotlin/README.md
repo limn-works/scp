@@ -191,6 +191,14 @@ suspend fun sendReportingRejection(
 
 `scp-kt/src/test/kotlin/works/limn/scp/quickstart/ReadmeErrorHandling.kt` holds a compiled copy of this block, and `ReadmeQuickStartTest` checks it against this file and calls it on a closed context.
 
+## Android Lifecycle and Compose
+
+The `works.limn:scp-kt-android` artifact ties SCP resources to Android lifecycles (ADR-028); `works.limn:scp-kt` stays free of Android dependencies.
+
+- `flow.asLifecycleFlow(owner, minActiveState)` collects a stream only while `owner` is at `minActiveState` or above and ends the collection when `owner` reaches `DESTROYED`. A context subscription collected this way is released whenever its collection stops: with the default `STARTED`, the subscription closes at ON_STOP and a new one opens at ON_START; with `CREATED`, it stays open through ON_STOP so the app keeps receiving in the background.
+- `ScpViewModel` is the base class for a ViewModel that owns SCP resources. Register each context with `trackContext`, and set `scpInstance` and `scpBridge` to the `SCP` instance the ViewModel owns. When Android clears the ViewModel, `onCleared` leaves every tracked context and then calls `SCP.shutdown` on `scpInstance`, on a coroutine of its own, and returns without waiting. Override `onCleanupFailure` to act on a `leave` that failed.
+- In Compose, `rememberScpContext` runs its `onDispose` callback when the composable leaves composition; that callback launches `leave` on a scope that outlives the composable. `rememberScpFlow`, `rememberScpStateIn` and `rememberScpEventList` expose a stream as Compose `State` and stop collecting on disposal. One `ScpHotStreams`, held by the app container or by a ViewModel every screen shares, serves `rememberContextEvents` and `rememberIncomingMessages`, and its owner calls its `close()` once every screen that used it has left composition.
+
 ## Founding a Context with a Node List
 
 A context founded with the `TypedContextParams` member `nodeList` publishes a node list (spec 09 §9.6.3). `ContextNodeList` takes `entries` and `bootstrap` by name only, so they cannot change places, and `TypedContextParams` encodes it to the UniFFI member `nodeListJson`. The bridge checks the list before any key is generated and refuses a list that breaks a rule with `ScpException.Validation` carrying the rule's code:
