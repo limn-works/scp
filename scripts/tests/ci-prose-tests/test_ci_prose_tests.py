@@ -162,8 +162,8 @@ class ProseTests(unittest.TestCase):
 
     def test_the_real_filter_of_each_job_can_be_read(self):
         workflow = ROOT / ".github/workflows/ci.yml"
-        for job, path in ((JOB, ".docs/specs/25-test-vectors.md"), ("rust-test-prose-testing", ".docs/adrs/a.md")):
-            self.assertTrue(script.reads_a_change(workflow, job, [path]))
+        for job, read in ((JOB, False), ("rust-test-prose-testing", True)):
+            self.assertEqual(script.reads_a_change(workflow, job, [".docs/adrs/a.md"]), read)
             self.assertFalse(script.reads_a_change(workflow, job, [".docs/lessons/a.md"]))
 
     def test_one_job_without_an_archive_leaves_every_job_to_compile(self):

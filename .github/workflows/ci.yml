@@ -905,9 +905,15 @@ jobs:
               - 'LICENSE-AGPL'
               - 'LICENSE-APACHE'
       # The commit the pull request's own green run tested, or nothing. The run names it in
-      # the step above `filter`, which GitHub's API shows without a download.
+      # the step above `filter`, which GitHub's API shows without a download. The lookup takes
+      # 3 s, so a change to prose that no Rust test reads, which selects no job, goes without.
       - id: tested
-        if: github.event_name == 'merge_group'
+        if: >-
+          github.event_name == 'merge_group' && (
+            steps.filter.outputs.code == 'true' ||
+            steps.filter.outputs.rust-prose-testing == 'true' ||
+            steps.filter.outputs.rust-prose-protocol == 'true'
+          )
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci-tested-commit.py >> "$GITHUB_OUTPUT"
