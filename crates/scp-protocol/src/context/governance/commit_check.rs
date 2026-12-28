@@ -45,6 +45,9 @@ use crate::context::params::{Capability, PromotionPolicy};
 use crate::context::tree_key::{HeldRef, LeafMap, LeafMaps, LeafStatus, TreeKeyError};
 
 /// The Commit's sender in epoch `E`.
+///
+/// A caller takes it from the MLS framing's sender index of the Commit,
+/// never from a body field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitCommitter {
     /// The context's context leaf, which authors every executing Commit
@@ -68,6 +71,18 @@ pub enum SignaturesField<'a> {
     Opened(&'a [u8]),
     /// The field is not empty and did not open.
     Unopened,
+}
+
+/// One Remove proposal of the Commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoveProposal {
+    /// The epoch-`E` leaf index the Remove takes.
+    pub leaf_index: u32,
+    /// The proposal's MLS sender: the leaf of its `Sender::Member`, or the
+    /// committer for a Remove the Commit carries by value. A caller takes it
+    /// from the MLS framing's sender index, never from a body field, because
+    /// step 2 authorizes a Remove by the leaf that proposed it.
+    pub sender: CommitCommitter,
 }
 
 /// The MLS group the Commit belongs to.
@@ -108,9 +123,9 @@ pub struct CommitCheckInput<'a> {
     /// The identifier each Add proposal's verified `0xFF03` attestation
     /// binds, in proposal order.
     pub adds: &'a [Identifier],
-    /// The epoch-`E` leaf index each Remove proposal takes, in proposal
-    /// order.
-    pub removes: &'a [u32],
+    /// Each Remove proposal, with the leaf it takes and its MLS sender, in
+    /// proposal order.
+    pub removes: &'a [RemoveProposal],
     /// The `promotion_policy` of the committed `0xFF02` extension
     /// (`05-contexts.md` §5.13.3 rule 10).
     pub promotion_policy: PromotionPolicy,
@@ -121,14 +136,46 @@ pub struct CommitCheckInput<'a> {
     pub reseat: Option<Identifier>,
 }
 
-/// A Commit the check authorizes: its verified leaves, in append order, and
-/// the governance state after them (step 3).
+/// A Commit the check authorizes: its verified leaves and the state after.
+///
+/// The leaves are in append order and the state is step 3's. Only the
+/// check's authorize step, which applies step 2's committer and Remove
+/// rules, builds one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Authorized {
+    leaves: Vec<Event>,
+    state: GovernanceState,
+}
+
+impl Authorized {
     /// The leaves the receiver appends.
-    pub leaves: Vec<Event>,
+    #[must_use]
+    pub fn leaves(&self) -> &[Event] {
+        &self.leaves
+    }
+
     /// The governance state after the leaves.
-    pub state: GovernanceState,
+    #[must_use]
+    pub const fn state(&self) -> &GovernanceState {
+        &self.state
+    }
+
+    /// The leaves and the state after them.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<Event>, GovernanceState) {
+        (self.leaves, self.state)
+    }
+}
+
+/// What authorizes a Commit's Removes at step 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Basis {
+    /// The governance action the Commit executes, under its approvals.
+    Action,
+    /// The re-seat request the Commit's `side` carries.
+    Reseat,
+    /// The committer and the leaves that proposed each Remove.
+    Committer,
 }
 
 /// What a Commit's Add and Remove proposals do that its block does not
@@ -142,6 +189,10 @@ pub enum ProposalShape {
 }
 
 /// Why [`check_commit`] rejects a Commit. A rejected Commit changes nothing.
+///
+/// A message shows integers, validated identifiers, fixed text, and the
+/// escaped `Debug` form of every string field and wrapped source, so no
+/// string a Commit carries reaches it unescaped.
 #[derive(Debug, thiserror::Error)]
 pub enum CommitCheckError {
     /// The epoch-`E` leaf map is not held.
@@ -149,6 +200,21 @@ pub enum CommitCheckError {
     NoTreeView {
         /// The sending epoch.
         epoch: u64,
+    },
+    /// The member committer's epoch-`E` leaf is closed or not `Current`
+    /// (step 2, "Authority from current leaves").
+    #[error("committer leaf {leaf_index} is not current at the sending epoch")]
+    CommitterNotCurrent {
+        /// The committer's leaf index.
+        leaf_index: u32,
+    },
+    /// A Remove after which its member still holds a leaf, which the removed
+    /// leaf did not propose, in a Commit that is not an own-device Commit, by
+    /// a committer without `MemberRemove` (step 2).
+    #[error("remove of leaf {leaf_index} is not authorized")]
+    RemoveNotAuthorized {
+        /// The removed leaf.
+        leaf_index: u32,
     },
     /// The committer leaf is not in the epoch-`E` tree.
     #[error("the committer leaf {leaf_index} is not in the epoch-E tree")]
@@ -164,7 +230,7 @@ pub enum CommitCheckError {
     },
     /// The body or the `signatures` field is malformed, or the
     /// `action_bytes` fail §5.9.1 check 3.
-    #[error(transparent)]
+    #[error("the block does not decode: {0:?}")]
     Wire(#[from] GovernanceWireError),
     /// The block names digests and the `signatures` field is empty.
     #[error("the block names signatures and the signatures field is empty")]
@@ -176,7 +242,7 @@ pub enum CommitCheckError {
     #[error("the signatures field did not open")]
     SignaturesUnopened,
     /// A carried leaf does not decode.
-    #[error("leaf {index} does not decode: {source}")]
+    #[error("leaf {index} does not decode: {source:?}")]
     LeafUndecodable {
         /// The leaf's position in the block.
         index: usize,
@@ -194,7 +260,7 @@ pub enum CommitCheckError {
         total: usize,
     },
     /// The proposal leaf's payload does not decode.
-    #[error("the proposal leaf's payload does not decode: {0}")]
+    #[error("the proposal leaf's payload does not decode: {0:?}")]
     ProposalPayload(EventLogError),
     /// The proposal leaf names another `proposal_id` than the one the block
     /// record and its `action_bytes` give.
@@ -215,7 +281,7 @@ pub enum CommitCheckError {
     #[error("the context leaf records no proposal")]
     RecorderIsContextLeaf,
     /// The execution rules other than the count refuse the action.
-    #[error(transparent)]
+    #[error("the action is not executable: {0:?}")]
     Execution(#[from] NotExecutable),
     /// No leaf of the epoch-`E` tree has a `signature_key` whose SHA-256 is
     /// the record's `leaf_key_hash`.
@@ -238,7 +304,7 @@ pub enum CommitCheckError {
         signer: Identifier,
     },
     /// The signature does not verify under the signer's leaf.
-    #[error("the signature of {signer} does not verify: {source}")]
+    #[error("the signature of {signer} does not verify: {source:?}")]
     Signature {
         /// The signer's identifier.
         signer: Identifier,
@@ -296,7 +362,7 @@ pub enum CommitCheckError {
     #[error("the context's promotion policy is no_promotion")]
     NoPromotion,
     /// A `RemoveOutlet` of an outlet `outlets` does not hold.
-    #[error("no registered outlet {outlet_id}")]
+    #[error("no registered outlet {outlet_id:?}")]
     OutletNotHeld {
         /// The outlet.
         outlet_id: String,
@@ -315,7 +381,7 @@ pub enum CommitCheckError {
         carried: usize,
     },
     /// A carried context-leaf leaf differs from the derived leaf.
-    #[error("leaf {index} differs from the derived leaf: {source}")]
+    #[error("leaf {index} differs from the derived leaf: {source:?}")]
     Leaf {
         /// The leaf's position in the block.
         index: usize,
@@ -324,7 +390,7 @@ pub enum CommitCheckError {
     },
     /// A member-authored leaf fails its verification under the committer's
     /// leaf.
-    #[error("member leaf {index} refused: {source}")]
+    #[error("member leaf {index} refused: {source:?}")]
     MemberLeaf {
         /// The leaf's position in the block.
         index: usize,
@@ -338,13 +404,13 @@ pub enum CommitCheckError {
         index: usize,
     },
     /// The derived leaf could not be built.
-    #[error("the derived leaf could not be built: {0}")]
+    #[error("the derived leaf could not be built: {0:?}")]
     Derive(EventLogError),
     /// The derived leaf breaks the event-log leaf rules.
-    #[error("the derived leaf breaks the leaf rules: {0}")]
+    #[error("the derived leaf breaks the leaf rules: {0:?}")]
     DerivedLeaf(LeafError),
     /// The governance state refuses a verified leaf (step 3).
-    #[error(transparent)]
+    #[error("the governance state refuses a leaf: {0:?}")]
     State(#[from] GovernanceStateError),
     /// A block with no proposal whose class another check decides: a
     /// checkpoint, revocation, key-position, outlet, consequence or TTL-close
@@ -440,7 +506,7 @@ fn removed_members(
     input
         .removes
         .iter()
-        .map(|&leaf_index| {
+        .map(|&RemoveProposal { leaf_index, .. }| {
             map.entry(leaf_index)
                 .map(|entry| entry.identifier)
                 .ok_or(CommitCheckError::NoRemovedLeaf { leaf_index })
@@ -566,7 +632,12 @@ impl View<'_> {
         if held.is_empty() {
             return Err(CommitCheckError::MemberHoldsNoLeaf { member: *member });
         }
-        let taken: BTreeSet<u32> = self.input.removes.iter().copied().collect();
+        let taken: BTreeSet<u32> = self
+            .input
+            .removes
+            .iter()
+            .map(|remove| remove.leaf_index)
+            .collect();
         if taken != held || taken.len() != self.input.removes.len() {
             return Err(CommitCheckError::ProposalsDiffer(ProposalShape::Removes));
         }
@@ -962,7 +1033,7 @@ impl View<'_> {
             sequence = sequence.saturating_add(1);
             leaves.push(event);
         }
-        self.apply(leaves)
+        self.authorize(leaves, Basis::Action)
     }
 
     /// Hands each member-authored leaf, with the signature its digest names,
@@ -992,12 +1063,31 @@ impl View<'_> {
                 .map_err(|source| CommitCheckError::MemberLeaf { index, source })?;
             leaves.push(event);
         }
-        self.apply(leaves)
+        self.authorize(leaves, Basis::Committer)
     }
 
-    /// Step 3: the state after the verified leaves, by the function
-    /// `GovernanceState::from_leaves` folds them with.
-    fn apply(&self, leaves: Vec<Event>) -> Result<Authorized, CommitCheckError> {
+    /// Step 2's committer and Remove rules, then step 3: the state after the
+    /// verified leaves, by the function `GovernanceState::from_leaves` folds
+    /// them with. Every path that authorizes a Commit ends here.
+    ///
+    /// A member committer whose epoch-`E` leaf is closed or not `Current` may
+    /// only replace its own leaf by a current one and carry
+    /// `KeyHistoryAdvance`s, a key-position Commit whose checks are the key
+    /// positions' (`09-security-model.md` §9.7.1, "Authority from current
+    /// leaves"), so this check refuses every Commit it sends. Under
+    /// [`Basis::Committer`], a Remove after which its member still holds a
+    /// leaf is authorized only when the removed leaf proposed it and is
+    /// current at `E`, when the Commit is an own-device Commit, or when the
+    /// committer holds `MemberRemove`.
+    fn authorize(&self, leaves: Vec<Event>, basis: Basis) -> Result<Authorized, CommitCheckError> {
+        if let CommitCommitter::Member { leaf_index } = self.input.committer
+            && !self.is_current(leaf_index)
+        {
+            return Err(CommitCheckError::CommitterNotCurrent { leaf_index });
+        }
+        if basis == Basis::Committer {
+            self.check_removes()?;
+        }
         let mut state = self.input.state.clone();
         for leaf in &leaves {
             match classify_leaf(leaf) {
@@ -1009,6 +1099,49 @@ impl View<'_> {
             }
         }
         Ok(Authorized { leaves, state })
+    }
+
+    /// Whether the epoch-`E` leaf `leaf_index` is open and `Current`.
+    fn is_current(&self, leaf_index: u32) -> bool {
+        self.map
+            .entry(leaf_index)
+            .is_some_and(|entry| !entry.closed && entry.status == LeafStatus::Current)
+    }
+
+    /// Step 2's rule for a Remove after which its member still holds a leaf.
+    fn check_removes(&self) -> Result<(), CommitCheckError> {
+        if self.is_own_device() {
+            return Ok(());
+        }
+        let may_remove = self.committer.is_some_and(|committer| {
+            self.input
+                .state
+                .holds(&committer.to_string(), &Capability::MemberRemove)
+        });
+        for (remove, member) in self.input.removes.iter().zip(&self.removed) {
+            let self_proposed = remove.sender
+                == CommitCommitter::Member {
+                    leaf_index: remove.leaf_index,
+                }
+                && self.is_current(remove.leaf_index);
+            if self.holds_leaf_after(member) && !self_proposed && !may_remove {
+                return Err(CommitCheckError::RemoveNotAuthorized {
+                    leaf_index: remove.leaf_index,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `member` holds a leaf after the Commit's Removes and Adds.
+    fn holds_leaf_after(&self, member: &Identifier) -> bool {
+        self.input.adds.contains(member)
+            || self
+                .removed
+                .iter()
+                .filter(|removed| *removed == member)
+                .count()
+                < self.leaves_of(member).len()
     }
 
     // -- Without a proposal ---------------------------------------------------
@@ -1043,7 +1176,7 @@ impl View<'_> {
         }
         if self.is_own_device() {
             return if received.is_empty() && reset_requests == 0 {
-                self.apply(Vec::new())
+                self.authorize(Vec::new(), Basis::Committer)
             } else {
                 Err(CommitCheckError::LeafCount {
                     derived: 0,
@@ -1059,7 +1192,7 @@ impl View<'_> {
             });
         }
         if received.is_empty() {
-            return self.apply(Vec::new());
+            return self.authorize(Vec::new(), Basis::Committer);
         }
         self.verify_member_leaves(received, signatures)
     }
@@ -1088,7 +1221,7 @@ impl View<'_> {
             return Err(CommitCheckError::ProposalsDiffer(ProposalShape::Removes));
         }
         self.require_adds(&[*requester])?;
-        self.apply(Vec::new())
+        self.authorize(Vec::new(), Basis::Reseat)
     }
 
     /// Whether the Commit is an own-device Commit: a member commits it, and

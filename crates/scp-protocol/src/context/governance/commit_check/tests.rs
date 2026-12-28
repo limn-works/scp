@@ -133,6 +133,9 @@ struct Commit {
     committer: CommitCommitter,
     adds: Vec<Identifier>,
     removes: Vec<u32>,
+    /// The MLS sender of each Remove, by position; a Remove past its end is
+    /// carried by value, so its sender is the committer.
+    senders: Vec<CommitCommitter>,
     promotion: PromotionPolicy,
     group: CommitGroup,
     leaf_count: Option<u64>,
@@ -164,6 +167,7 @@ impl Commit {
             committer: CommitCommitter::ContextLeaf,
             adds: Vec::new(),
             removes: Vec::new(),
+            senders: Vec::new(),
             promotion: PromotionPolicy::Promotable,
             group: CommitGroup::Context,
             leaf_count: None,
@@ -181,6 +185,7 @@ impl Commit {
             },
             adds: Vec::new(),
             removes: Vec::new(),
+            senders: Vec::new(),
             promotion: PromotionPolicy::Promotable,
             group: CommitGroup::Context,
             leaf_count: None,
@@ -201,6 +206,15 @@ impl Commit {
         world: &World,
         signatures: SignaturesField<'_>,
     ) -> Result<Authorized, CommitCheckError> {
+        let removes: Vec<RemoveProposal> = self
+            .removes
+            .iter()
+            .enumerate()
+            .map(|(index, &leaf_index)| RemoveProposal {
+                leaf_index,
+                sender: self.senders.get(index).copied().unwrap_or(self.committer),
+            })
+            .collect();
         check_commit(&CommitCheckInput {
             context_id: CTX,
             body: self.body.as_ref(),
@@ -213,7 +227,7 @@ impl Commit {
             log_head: LOG_HEAD,
             state: &world.state,
             adds: &self.adds,
-            removes: &self.removes,
+            removes: &removes,
             promotion_policy: self.promotion,
             group: self.group,
             reseat: self.reseat,
@@ -1413,6 +1427,106 @@ fn an_empty_block_removing_and_re_adding_a_member_is_rejected() -> TestResult {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Step 2 without a proposal: the Remove and committer rules
+// ---------------------------------------------------------------------------
+
+/// The epoch-[`EPOCH`] leaves of member `n`, ascending.
+fn leaves_of(world: &World, n: u16) -> Vec<u32> {
+    world
+        .maps
+        .iter()
+        .filter(|(epoch, _)| *epoch == EPOCH)
+        .flat_map(|(_, map)| map.iter())
+        .filter(|(_, entry)| entry.identifier == id(n))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// The roster with member 3 holding a second leaf, and that leaf's index.
+fn second_leaf_of_three() -> TestResult<(World, u32)> {
+    let mut world = roster(majority())?;
+    world.admit_leaf(3)?;
+    let second = *leaves_of(&world, 3).get(1).ok_or("no second leaf")?;
+    Ok((world, second))
+}
+
+#[test]
+fn a_remove_of_another_members_second_leaf_without_member_remove_is_rejected() -> TestResult {
+    let (world, second) = second_leaf_of_three()?;
+    let before = world.state.clone();
+    let mut commit = Commit::empty(&world, 4)?;
+    commit.removes = vec![second];
+    assert_rejects!(
+        commit.check(&world),
+        CommitCheckError::RemoveNotAuthorized { leaf_index } if leaf_index == second
+    );
+    assert_eq!(world.state, before);
+    Ok(())
+}
+
+#[test]
+fn a_remove_its_own_current_leaf_proposed_is_authorized() -> TestResult {
+    let (world, second) = second_leaf_of_three()?;
+    let mut commit = Commit::empty(&world, 4)?;
+    commit.removes = vec![second];
+    commit.senders = vec![CommitCommitter::Member { leaf_index: second }];
+    let authorized = commit.check(&world)?;
+    assert!(authorized.leaves().is_empty());
+    assert_eq!(authorized.state(), &world.state);
+    Ok(())
+}
+
+#[test]
+fn an_own_device_remove_is_authorized() -> TestResult {
+    let (world, second) = second_leaf_of_three()?;
+    let mut commit = Commit::empty(&world, 3)?;
+    commit.removes = vec![second];
+    let authorized = commit.check(&world)?;
+    assert!(authorized.leaves().is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_remove_by_a_committer_holding_member_remove_is_authorized() -> TestResult {
+    let (world, second) = second_leaf_of_three()?;
+    assert!(world.state.holds(&text(1), &Capability::MemberRemove));
+    let mut commit = Commit::empty(&world, 1)?;
+    commit.removes = vec![second];
+    let authorized = commit.check(&world)?;
+    assert!(authorized.leaves().is_empty());
+    Ok(())
+}
+
+/// A committer whose epoch-E leaf is not current is refused on the
+/// own-device, empty-Commit and Remove paths.
+#[test]
+fn a_committer_whose_leaf_is_not_current_is_rejected() -> TestResult {
+    let (mut world, second) = second_leaf_of_three()?;
+    world.set_status(3, LeafStatus::Stale)?;
+    let committer = world.at(3)?.leaf_index;
+    let mut own_device = Commit::empty(&world, 3)?;
+    own_device.removes = vec![second];
+    assert_rejects!(
+        own_device.check(&world),
+        CommitCheckError::CommitterNotCurrent { leaf_index } if leaf_index == committer
+    );
+    assert_rejects!(
+        Commit::empty(&world, 3)?.check(&world),
+        CommitCheckError::CommitterNotCurrent { leaf_index } if leaf_index == committer
+    );
+    let (mut world, second) = second_leaf_of_three()?;
+    world.set_status(1, LeafStatus::Stale)?;
+    let committer = world.at(1)?.leaf_index;
+    let mut remove = Commit::empty(&world, 1)?;
+    remove.removes = vec![second];
+    assert_rejects!(
+        remove.check(&world),
+        CommitCheckError::CommitterNotCurrent { leaf_index } if leaf_index == committer
+    );
+    Ok(())
+}
+
 #[test]
 fn an_empty_block_re_seating_a_requester_is_authorized() -> TestResult {
     let world = roster(majority())?;
@@ -1479,4 +1593,28 @@ fn a_vote_whose_signer_leaf_is_not_current_is_rejected() -> TestResult {
         );
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Error text
+// ---------------------------------------------------------------------------
+
+/// A string a Commit carries reaches an error's text escaped, whether the
+/// variant holds it or wraps an error that does.
+#[test]
+fn error_text_escapes_the_strings_a_commit_carries() {
+    let carried = "outlet\n\u{1b}[31mforged";
+    for error in [
+        CommitCheckError::OutletNotHeld {
+            outlet_id: carried.to_owned(),
+        },
+        CommitCheckError::State(GovernanceStateError::NotAMember(carried.to_owned())),
+        CommitCheckError::Execution(NotExecutable::Limit(LimitError::State(
+            GovernanceStateError::UnknownRole(carried.to_owned()),
+        ))),
+    ] {
+        let text = error.to_string();
+        assert!(!text.contains('\n'), "{text:?}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+    }
 }
