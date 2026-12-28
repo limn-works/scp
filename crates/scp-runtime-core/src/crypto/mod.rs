@@ -9,8 +9,6 @@ pub mod broadcast;
 
 pub mod challenge_sign;
 
-pub mod event_leaf;
-
 pub mod identity_link_sign;
 
 pub mod key_destruction;

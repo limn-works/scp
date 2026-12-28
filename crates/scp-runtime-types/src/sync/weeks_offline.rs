@@ -1950,7 +1950,7 @@ mod tests {
             timestamp: 1_700_000_000,
         })
         .unwrap()
-        .signed([0; 64]);
+        .signed(&scp_crypto::signature_field::ScpSignature::decode(&[0; 4732]).unwrap());
         // The nonce is a bin8 of 16 bytes: `c4 10` and the nonce.
         let mut drawn_field = vec![0xc4, 0x10];
         drawn_field.extend_from_slice(drawn.nonce());
@@ -2098,7 +2098,7 @@ mod tests {
             timestamp,
         })
         .unwrap()
-        .signed([0u8; 64])
+        .signed(&scp_crypto::signature_field::ScpSignature::decode(&[0; 4732]).unwrap())
     }
 
     #[test]

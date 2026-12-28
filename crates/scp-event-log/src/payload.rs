@@ -196,6 +196,59 @@ pub struct ContextExpiredPayload {
     pub deadline_unix: u64,
 }
 
+/// Payload for [`EventType::Checkpoint`], the leaf a checkpoint Commit
+/// carries (ADR-066 decision 24).
+///
+/// The positional array `[checkpoint_seq, merkle_root, event_count,
+/// last_event_hash, state_snapshot_hash, created_at, creator_key_state_head,
+/// signature_digest, cosignatures]` that
+/// `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6 fixes. Each
+/// `signature_digest` is the SHA-256 of a 4,732-byte signature field
+/// (`09-security-model.md` §9.5), and the fields themselves travel in the
+/// Commit's `signatures` field ("Signatures beside the block"): the
+/// creator's first, then each cosigner's in `cosignatures` order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointPayload {
+    /// The checkpoint's sequence number.
+    pub checkpoint_seq: u64,
+    /// The Merkle root of the log the checkpoint covers.
+    #[serde(with = "serde_bytes")]
+    pub merkle_root: [u8; 32],
+    /// The number of events the checkpoint covers.
+    pub event_count: u64,
+    /// The leaf hash of the last event the checkpoint covers.
+    #[serde(with = "serde_bytes")]
+    pub last_event_hash: [u8; 32],
+    /// The digest of the state snapshot.
+    #[serde(with = "serde_bytes")]
+    pub state_snapshot_hash: [u8; 32],
+    /// When the creator made the checkpoint (Unix seconds).
+    pub created_at: u64,
+    /// The creator's `key_state_head` when it signed.
+    #[serde(with = "serde_bytes")]
+    pub creator_key_state_head: [u8; 32],
+    /// SHA-256 of the field of the creator's signature.
+    #[serde(with = "serde_bytes")]
+    pub signature_digest: [u8; 32],
+    /// The cosignatures, in the order their fields travel.
+    pub cosignatures: Vec<CheckpointCosignature>,
+}
+
+/// One cosignature of a [`CheckpointPayload`]: the positional array
+/// `[signer_did, key_state_head, signature_digest]`
+/// (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointCosignature {
+    /// The cosigner's identifier, in text form.
+    pub signer_did: String,
+    /// The cosigner's `key_state_head` when it signed.
+    #[serde(with = "serde_bytes")]
+    pub key_state_head: [u8; 32],
+    /// SHA-256 of the field of the cosigner's signature.
+    #[serde(with = "serde_bytes")]
+    pub signature_digest: [u8; 32],
+}
+
 /// Payload for [`EventType::OutletRemoved`].
 ///
 /// The positional array `[outlet_id]`, a string, that
@@ -596,6 +649,38 @@ mod tests {
             expected_len,
             "fixarray element count must equal the struct field count"
         );
+    }
+
+    /// The widest `CheckpointPayload` step 1.6 admits: 95 cosignatures, a
+    /// 56-byte identifier each, every integer a uint64. Every digest is a
+    /// 32-byte binary, so the payload is 201 + 127 × 95 = 12,266 bytes.
+    #[test]
+    fn checkpoint_payload_holds_32_byte_digests() {
+        let cosignature = CheckpointCosignature {
+            signer_did: "x".repeat(56),
+            key_state_head: [0x01; 32],
+            signature_digest: [0x02; 32],
+        };
+        let p = CheckpointPayload {
+            checkpoint_seq: u64::MAX,
+            merkle_root: [0x03; 32],
+            event_count: u64::MAX,
+            last_event_hash: [0x04; 32],
+            state_snapshot_hash: [0x05; 32],
+            created_at: u64::MAX,
+            creator_key_state_head: [0x06; 32],
+            signature_digest: [0x07; 32],
+            cosignatures: vec![cosignature.clone(); 95],
+        };
+        let encoded = encode_payload(&p).unwrap();
+        assert_positional_array(&encoded.data, 9);
+        assert_eq!(encoded.data.len(), 12_266);
+        let one = rmp_serde::to_vec(&cosignature).unwrap();
+        assert_eq!(one.len(), 127);
+        // `[signer_did, key_state_head, signature_digest]`, the digest a
+        // 32-byte binary and not an array of integers.
+        assert_eq!(&one[one.len() - 34..one.len() - 32], &[0xc4, 0x20]);
+        assert_eq!(decode_payload::<CheckpointPayload>(&encoded).unwrap(), p);
     }
 
     #[test]

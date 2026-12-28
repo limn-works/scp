@@ -1,14 +1,19 @@
 //! The governance wire layer of ADR-066.
 //!
 //! It holds the proposal, block proposal, vote and reset-request records,
-//! the governance leaf block's body, the `GovernanceAction` bytes check, and
-//! the four §9.5.2 preimages the records sign.
+//! the governance leaf block's body, the plaintext of the `signatures` field
+//! beside the block, the `GovernanceAction` bytes check, and the four §9.5.2
+//! preimages the records sign.
 //!
 //! - `05-contexts.md` §5.9.1 defines the proposal record, the block proposal
 //!   record, the vote record, the `GovernanceVote` message payload, and the
 //!   checks on `action_bytes`.
 //! - `07-trust-validation-and-capabilities.md` §7.3.1.1 defines the body, the
-//!   reset-request record, and the canonical-encoding rules a receiver applies.
+//!   reset-request record, the `signatures` field ("Signatures beside the
+//!   block"), and the canonical-encoding rules a receiver applies.
+//! - `09-security-model.md` §9.5 defines the composite signature a leaf key
+//!   makes over the whole §9.5.1 preimage under `SCP-LEAF-SIGNATURE-V1`, and
+//!   the 4,732-byte signature field whose SHA-256 a digest names.
 //! - `09-security-model.md` §9.5.2 defines the `"SCP-PROPOSAL-V2:"` proposal
 //!   ID and the `"SCP-GOVERNANCE-PROPOSAL-V1:"`, `"SCP-VOTE-V2:"` and
 //!   `"SCP-RESET-REQUEST-V2:"` preimages, and the reset reason's two text
@@ -18,12 +23,18 @@
 //! header that holds them. This module writes those headers itself and its
 //! decoder refuses any other header, so each record has exactly one encoding.
 //! The block encryption (SCP-328) treats an encoded body as opaque bytes, and
+//! so does the `signatures` field's encryption (`scp_mls::governance_signatures`);
 //! the engine intake (SCP-332) runs the checks that read context state.
 
 use std::fmt;
 use std::str::FromStr;
 
+use scp_crypto::composite::{CompositeSignature, MAX_SIGNATURE_LEN};
+use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature, SignatureFieldError};
 use scp_did::{DID, Identifier, IdentifierError};
+use scp_event_log::EventType;
+use scp_event_log::leaf::{LeafError, ReceivedLeaf};
+use scp_event_log::payload::{CheckpointPayload, decode_payload};
 use sha2::{Digest, Sha256};
 
 use super::child_params::{ChildParams, ChildParamsError};
@@ -35,7 +46,9 @@ use crate::context::outlets::OutletRegistrationTerms;
 use crate::context::outlets::interface::{OutboundPolicy, OutletInterface, PerCallerRateLimit};
 use crate::context::outlets::registry::OutletCost;
 use crate::context::params::{ContextParams, ProjectionOverride, ProjectionPolicy};
-use crate::crypto::canonical::{CanonicalError, CanonicalField, PreimageDigest, canonical_hash};
+use crate::crypto::canonical::{
+    CanonicalError, CanonicalField, canonical_hash, canonical_hash_bytes,
+};
 use crate::economy::types::EconomicPolicy;
 use crate::jcs::{self, IJsonViolation, IntegerBound};
 use crate::trust::consequence::{ConsequenceAction, ConsequenceRule, EnforcementSeverity};
@@ -91,6 +104,29 @@ pub const VOTE_SEPARATOR: &str = "SCP-VOTE-V2:";
 /// its own reset (`09-security-model.md` §9.5.2 `ResetRequest`).
 pub const RESET_REQUEST_SEPARATOR: &str = "SCP-RESET-REQUEST-V2:";
 
+/// The largest `signatures` field of a Commit's `side`
+/// (`07-trust-validation-and-capabilities.md` §7.3.1.1, "Signatures beside
+/// the block").
+///
+/// It is a 12-byte nonce, 96 vote records of at most 4,836 bytes behind
+/// their 4-byte lengths, 8 signature fields of 4,732 bytes, both 4-byte
+/// counts and the 16-byte tag. A receiver refuses a longer field before it
+/// decrypts.
+pub const MAX_SIGNATURES_FIELD_BYTES: usize = 502_532;
+
+/// The largest vote record (`05-contexts.md` §5.9.1, "Vote record").
+pub const MAX_VOTE_RECORD_BYTES: usize = 4_836;
+
+const _: () = assert!(
+    MAX_SIGNATURES_FIELD_BYTES
+        == 12
+            + 4
+            + MAX_GOVERNANCE_APPROVALS * (4 + MAX_VOTE_RECORD_BYTES)
+            + 4
+            + 8 * SCP_SIGNATURE_BYTES
+            + 16
+);
+
 /// The integer range of every number in a `GovernanceAction`
 /// (`05-contexts.md` §5.9.1, "The I-JSON bound on `action_bytes`").
 const ACTION_INTEGER_BOUND: IntegerBound = IntegerBound::Safe;
@@ -138,6 +174,8 @@ pub enum Record {
     ResetRequest,
     /// [`GovernanceBody`].
     Body,
+    /// [`CommitSignatures`], the plaintext of the `signatures` field.
+    Signatures,
 }
 
 impl fmt::Display for Record {
@@ -149,6 +187,7 @@ impl fmt::Display for Record {
             Self::VoteMessage => "vote message",
             Self::ResetRequest => "reset-request record",
             Self::Body => "body",
+            Self::Signatures => "signatures plaintext",
         })
     }
 }
@@ -166,6 +205,10 @@ pub enum Field {
     LeafKeyHash,
     /// A `signature`.
     Signature,
+    /// A reset-request record's `signature_digest`.
+    SignatureDigest,
+    /// A body's vote digest.
+    VoteDigest,
     /// A vote message's `proposal_id`.
     ProposalId,
     /// A reset-request record's `key_package_hash`.
@@ -186,6 +229,8 @@ impl fmt::Display for Field {
             Self::MemberDid => "member_did",
             Self::LeafKeyHash => "leaf_key_hash",
             Self::Signature => "signature",
+            Self::SignatureDigest => "signature_digest",
+            Self::VoteDigest => "vote digest",
             Self::ProposalId => "proposal_id",
             Self::KeyPackageHash => "key_package_hash",
             Self::ReplacedLeafKeyHash => "replaced_leaf_key_hash",
@@ -260,13 +305,77 @@ pub enum GovernanceWireError {
         /// The rule the text breaks.
         source: IdentifierError,
     },
+    /// A record's composite signature is longer than the 4,730 bytes a
+    /// composite signature takes at most (`09-security-model.md` §9.5).
+    #[error("the signature takes {size} bytes, above {max}")]
+    SignatureTooLong {
+        /// The signature's length.
+        size: usize,
+        /// [`MAX_SIGNATURE_LEN`].
+        max: usize,
+    },
+    /// The `signatures` plaintext holds another number of vote records than
+    /// the body names vote digests.
+    #[error("the signatures field holds {found} vote records, the body names {named}")]
+    VoteRecordCount {
+        /// The count the field states.
+        found: usize,
+        /// The number of vote digests the body names.
+        named: usize,
+    },
+    /// The `signatures` plaintext holds another number of signature fields
+    /// than the body names signature digests.
+    #[error("the signatures field holds {found} signatures, the body names {named}")]
+    SignatureCount {
+        /// The count the field states.
+        found: usize,
+        /// The number of signature digests the body names.
+        named: usize,
+    },
+    /// A vote record's SHA-256 is not the vote digest at its position.
+    #[error("vote record {index} does not hash to the body's vote digest")]
+    VoteDigestMismatch {
+        /// The record's position in the field.
+        index: usize,
+    },
+    /// A signature field's SHA-256 is not the signature digest at its
+    /// position.
+    #[error("signature {index} does not hash to the digest that names it")]
+    SignatureDigestMismatch {
+        /// The signature's position in the field.
+        index: usize,
+    },
+    /// A vote record in the `signatures` plaintext is longer than
+    /// [`MAX_VOTE_RECORD_BYTES`].
+    #[error("a vote record of {size} bytes is above {max}")]
+    VoteRecordTooLong {
+        /// The record length the field states.
+        size: usize,
+        /// [`MAX_VOTE_RECORD_BYTES`].
+        max: usize,
+    },
+    /// The `signatures` plaintext ends inside a count, a length, a record or
+    /// a signature field.
+    #[error("the signatures plaintext ends inside an item")]
+    SignaturesTruncated,
+    /// A 4,732-byte field of the `signatures` plaintext is not a signature
+    /// field under §9.5's rules.
+    #[error("a signature field is malformed: {0}")]
+    SignatureField(SignatureFieldError),
+    /// A leaf of the body is not a §9.5.2 leaf, so the digests it names
+    /// cannot be read.
+    #[error("a body leaf does not decode: {0}")]
+    Leaf(LeafError),
+    /// A `Checkpoint` leaf's payload is not a `CheckpointPayload`.
+    #[error("a Checkpoint leaf's payload is not a CheckpointPayload")]
+    CheckpointPayloadUndecodable,
     /// A vote choice other than `0` Approve, `1` Reject or `2` Withdraw.
     #[error("vote choice {value} is not 0, 1 or 2")]
     VoteChoice {
         /// The integer found.
         value: u64,
     },
-    /// A body holds more vote records than [`MAX_GOVERNANCE_APPROVALS`].
+    /// A body holds more vote digests than [`MAX_GOVERNANCE_APPROVALS`].
     #[error("{count} votes exceed MAX_GOVERNANCE_APPROVALS ({max})")]
     TooManyVotes {
         /// The number of votes.
@@ -338,12 +447,12 @@ pub enum GovernanceWireError {
     /// of the two text forms of `09-security-model.md` §9.5.2.
     #[error("reason is not a reset reason's text form: {0}")]
     InvalidReason(ResetReasonError),
-    /// A body with a nil proposal carries vote records.
+    /// A body with a nil proposal carries vote digests.
     #[error("a body with a nil proposal carries votes")]
     VotesWithoutProposal,
-    /// A body carries a vote record whose choice is not `Approve`
-    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1, "Body" item 2).
-    #[error("a body carries a {choice:?} vote; every body vote approves")]
+    /// A Commit carries a vote record whose choice is not `Approve`
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1, step 1.4).
+    #[error("a Commit carries a {choice:?} vote; every carried vote approves")]
     VoteNotApprove {
         /// The choice found.
         choice: VoteChoice,
@@ -470,9 +579,12 @@ impl TryFrom<u64> for VoteChoice {
 ///
 /// [`proposal_id`](Self::proposal_id) is the `"SCP-PROPOSAL-V2:"` proposal ID
 /// over the context, the proposer, the action, `anchor_seq` and
-/// `expires_epoch` (`GovernanceProposal ID`). [`digest`](Self::digest) is the
-/// `"SCP-GOVERNANCE-PROPOSAL-V1:"` hash the proposer's MLS leaf key signs, over
-/// the context, that proposal ID and `leaf_key_hash` (`GovernanceProposal`).
+/// `expires_epoch` (`GovernanceProposal ID`).
+/// [`signed_preimage`](Self::signed_preimage) is the
+/// `"SCP-GOVERNANCE-PROPOSAL-V1:"` preimage the proposer's MLS leaf key signs
+/// whole, over the context, that proposal ID and `leaf_key_hash`
+/// (`GovernanceProposal`), and [`digest`](Self::digest) is its SHA-256, the
+/// structure's name.
 /// A caller never passes a proposal ID, so no caller can pass one that does
 /// not follow from the other fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -514,33 +626,33 @@ impl ProposalPreimage<'_> {
         )?)
     }
 
-    /// The `"SCP-GOVERNANCE-PROPOSAL-V1:"` hash the proposer's MLS leaf key
-    /// signs.
+    /// The `"SCP-GOVERNANCE-PROPOSAL-V1:"` preimage the proposer's MLS leaf
+    /// key signs whole (`09-security-model.md` §9.5).
     ///
     /// # Errors
     ///
     /// [`GovernanceWireError::Canonical`] when `context_id` exceeds the 4-byte
     /// length prefix.
-    pub fn digest(&self) -> Result<[u8; 32], GovernanceWireError> {
+    pub fn signed_preimage(&self) -> Result<LeafPreimage, GovernanceWireError> {
         let proposal_id = self.proposal_id()?;
-        Ok(canonical_hash(
-            GOVERNANCE_PROPOSAL_SEPARATOR,
+        Ok(LeafPreimage(canonical_hash_bytes(
+            GOVERNANCE_PROPOSAL_SEPARATOR.as_bytes(),
             &[
                 CanonicalField::VarBytes(self.context_id.as_bytes()),
                 CanonicalField::Fixed32(&proposal_id),
                 CanonicalField::Fixed32(self.leaf_key_hash),
             ],
-        )?)
+        )?))
     }
 
-    /// [`Self::digest`] as the [`PreimageDigest`] the proposer's MLS leaf
-    /// key signs, so the leaf key signs nothing but an SCP canonical hash.
+    /// SHA-256 of [`Self::signed_preimage`]: the `"SCP-GOVERNANCE-PROPOSAL-V1:"`
+    /// canonical hash, which names the structure and which no key signs.
     ///
     /// # Errors
     ///
-    /// As [`Self::digest`].
-    pub fn signing_digest(&self) -> Result<PreimageDigest, GovernanceWireError> {
-        self.digest().map(PreimageDigest::from_canonical_hash)
+    /// As [`Self::signed_preimage`].
+    pub fn digest(&self) -> Result<[u8; 32], GovernanceWireError> {
+        self.signed_preimage().map(|preimage| preimage.sha256())
     }
 }
 
@@ -567,16 +679,17 @@ pub struct VotePreimage<'a> {
 }
 
 impl VotePreimage<'_> {
-    /// The canonical hash the voter's MLS leaf key signs.
+    /// The `"SCP-VOTE-V2:"` preimage the voter's MLS leaf key signs whole
+    /// (`09-security-model.md` §9.5).
     ///
     /// # Errors
     ///
     /// [`GovernanceWireError::Canonical`] when `context_id` exceeds the 4-byte
     /// length prefix.
-    pub fn digest(&self) -> Result<[u8; 32], GovernanceWireError> {
+    pub fn signed_preimage(&self) -> Result<LeafPreimage, GovernanceWireError> {
         let voter = self.voter_did.to_string();
-        Ok(canonical_hash(
-            VOTE_SEPARATOR,
+        Ok(LeafPreimage(canonical_hash_bytes(
+            VOTE_SEPARATOR.as_bytes(),
             &[
                 CanonicalField::VarBytes(self.context_id.as_bytes()),
                 CanonicalField::Fixed32(self.proposal_id),
@@ -585,18 +698,95 @@ impl VotePreimage<'_> {
                 CanonicalField::Fixed32(self.leaf_key_hash),
                 CanonicalField::U64(self.expires_epoch),
             ],
-        )?)
+        )?))
     }
 
-    /// [`Self::digest`] as the [`PreimageDigest`] the voter's MLS leaf key
-    /// signs, so the leaf key signs nothing but an SCP canonical hash.
+    /// SHA-256 of [`Self::signed_preimage`]: the `"SCP-VOTE-V2:"` canonical
+    /// hash, which names the structure and which no key signs.
     ///
     /// # Errors
     ///
-    /// As [`Self::digest`].
-    pub fn signing_digest(&self) -> Result<PreimageDigest, GovernanceWireError> {
-        self.digest().map(PreimageDigest::from_canonical_hash)
+    /// As [`Self::signed_preimage`].
+    pub fn digest(&self) -> Result<[u8; 32], GovernanceWireError> {
+        self.signed_preimage().map(|preimage| preimage.sha256())
     }
+}
+
+/// The whole §9.5.1 preimage a member's MLS leaf key signs for a proposal or
+/// a vote (`05-contexts.md` §5.9.1; `09-security-model.md` §9.5).
+///
+/// The composite signature signs these bytes under `SCP-LEAF-SIGNATURE-V1`,
+/// never their SHA-256. Only [`ProposalPreimage::signed_preimage`] and
+/// [`VotePreimage::signed_preimage`] build one, so a leaf signer that takes a
+/// `LeafPreimage` signs no bytes a caller chose:
+///
+/// ```compile_fail,E0423
+/// use scp_protocol::context::governance::wire::LeafPreimage;
+/// let _ = LeafPreimage(vec![0; 32]);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeafPreimage(Vec<u8>);
+
+impl LeafPreimage {
+    /// The preimage's bytes, which the composite signature signs.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The preimage's SHA-256, the structure's canonical hash.
+    #[must_use]
+    pub fn sha256(&self) -> [u8; 32] {
+        Sha256::digest(&self.0).into()
+    }
+}
+
+/// A leaf key's composite signature as a proposal or vote record carries it:
+/// at most [`MAX_SIGNATURE_LEN`] (4,730) bytes (`05-contexts.md` §5.9.1).
+///
+/// A value holds no more than that, so every record encodes; it is not known
+/// to verify until `in_group` verifies it under the signer's leaf key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LeafSignature(Vec<u8>);
+
+impl LeafSignature {
+    /// Wraps `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// [`GovernanceWireError::SignatureTooLong`] above [`MAX_SIGNATURE_LEN`].
+    pub fn new(bytes: Vec<u8>) -> Result<Self, GovernanceWireError> {
+        check_signature_len(bytes.len())?;
+        Ok(Self(bytes))
+    }
+
+    /// The signature's bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl TryFrom<CompositeSignature> for LeafSignature {
+    type Error = GovernanceWireError;
+
+    /// # Errors
+    ///
+    /// [`GovernanceWireError::SignatureTooLong`], which no signer's output
+    /// reaches.
+    fn try_from(signature: CompositeSignature) -> Result<Self, Self::Error> {
+        Self::new(signature.into_bytes())
+    }
+}
+
+const fn check_signature_len(size: usize) -> Result<(), GovernanceWireError> {
+    if size > MAX_SIGNATURE_LEN {
+        return Err(GovernanceWireError::SignatureTooLong {
+            size,
+            max: MAX_SIGNATURE_LEN,
+        });
+    }
+    Ok(())
 }
 
 /// The ten fields of the `"SCP-RESET-REQUEST-V2:"` preimage, in its order
@@ -1592,6 +1782,12 @@ impl<'a> Reader<'a> {
             .map_err(|_| GovernanceWireError::NotUtf8 { field })
     }
 
+    fn signature(&mut self) -> Result<LeafSignature, GovernanceWireError> {
+        let bytes = self.bin()?;
+        check_signature_len(bytes.len())?;
+        Ok(LeafSignature(bytes.to_vec()))
+    }
+
     fn identifier(&mut self, field: Field) -> Result<Identifier, GovernanceWireError> {
         Identifier::from_str(self.str(field)?)
             .map_err(|source| GovernanceWireError::InvalidIdentifier { field, source })
@@ -1643,8 +1839,9 @@ pub struct ProposalRecord {
     pub expires_epoch: u64,
     /// SHA-256 of the proposer's leaf `signature_key` ([`leaf_key_hash`]).
     pub leaf_key_hash: [u8; 32],
-    /// The `r ‖ s` P-256 signature over [`ProposalPreimage::digest`].
-    pub signature: [u8; 64],
+    /// The leaf key's composite signature over
+    /// [`ProposalPreimage::signed_preimage`].
+    pub signature: LeafSignature,
     /// The child's genesis parameters and founding operators, present exactly
     /// when the action is a `CreateChildContext`, whose `match_hash` they
     /// hash to.
@@ -1678,14 +1875,21 @@ impl ProposalRecord {
     /// `child_params`.
     pub fn encode(&self) -> Result<Vec<u8>, GovernanceWireError> {
         let items = self.check_child_params()?;
-        let mut out = Vec::with_capacity(180 + self.action.as_bytes().len());
+        let mut out = Vec::with_capacity(
+            4_847
+                + self.action.as_bytes().len()
+                + self
+                    .child_params
+                    .as_ref()
+                    .map_or(0, |c| 5 + c.as_bytes().len()),
+        );
         put_array_header(&mut out, items)?;
         put_str(&mut out, &self.proposer_did.to_string())?;
         put_bin(&mut out, self.action.as_bytes())?;
         put_uint(&mut out, self.anchor_seq);
         put_uint(&mut out, self.expires_epoch);
         put_bin(&mut out, &self.leaf_key_hash)?;
-        put_bin(&mut out, &self.signature)?;
+        put_bin(&mut out, self.signature.as_bytes())?;
         if let Some(child_params) = &self.child_params {
             put_bin(&mut out, child_params.as_bytes())?;
         }
@@ -1721,7 +1925,7 @@ impl ProposalRecord {
         let anchor_seq = reader.uint()?;
         let expires_epoch = reader.uint()?;
         let leaf_key_hash = reader.fixed(Field::LeafKeyHash)?;
-        let signature = reader.fixed(Field::Signature)?;
+        let signature = reader.signature()?;
         let child_params = if found == 7 {
             let child_params = reader.bin()?;
             check_child_params_len(child_params.len())?;
@@ -1774,13 +1978,13 @@ impl ProposalRecord {
     /// The block proposal record a Commit that executes or records this
     /// proposal carries (`05-contexts.md` §5.9.1, "Block proposal record").
     #[must_use]
-    pub const fn to_block_record(&self) -> BlockProposalRecord {
+    pub fn to_block_record(&self) -> BlockProposalRecord {
         BlockProposalRecord {
             proposer_did: self.proposer_did,
             anchor_seq: self.anchor_seq,
             expires_epoch: self.expires_epoch,
             leaf_key_hash: self.leaf_key_hash,
-            signature: self.signature,
+            signature: self.signature.clone(),
         }
     }
 }
@@ -1788,7 +1992,7 @@ impl ProposalRecord {
 /// The block proposal record a Commit's body carries: the proposal record
 /// without `action_bytes` and `child_params` (`05-contexts.md` §5.9.1,
 /// "Block proposal record").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockProposalRecord {
     /// The proposer's identifier.
     pub proposer_did: Identifier,
@@ -1799,7 +2003,7 @@ pub struct BlockProposalRecord {
     /// SHA-256 of the proposer's leaf `signature_key`.
     pub leaf_key_hash: [u8; 32],
     /// The proposal record's signature.
-    pub signature: [u8; 64],
+    pub signature: LeafSignature,
 }
 
 impl BlockProposalRecord {
@@ -1827,7 +2031,7 @@ impl BlockProposalRecord {
         put_uint(out, self.anchor_seq);
         put_uint(out, self.expires_epoch);
         put_bin(out, &self.leaf_key_hash)?;
-        put_bin(out, &self.signature)
+        put_bin(out, self.signature.as_bytes())
     }
 
     fn read(reader: &mut Reader<'_>) -> Result<Self, GovernanceWireError> {
@@ -1837,13 +2041,13 @@ impl BlockProposalRecord {
             anchor_seq: reader.uint()?,
             expires_epoch: reader.uint()?,
             leaf_key_hash: reader.fixed(Field::LeafKeyHash)?,
-            signature: reader.fixed(Field::Signature)?,
+            signature: reader.signature()?,
         })
     }
 }
 
 /// A vote record (`05-contexts.md` §5.9.1, "Vote record").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoteRecord {
     /// The voter's identifier.
     pub voter_did: Identifier,
@@ -1853,11 +2057,45 @@ pub struct VoteRecord {
     pub leaf_key_hash: [u8; 32],
     /// The last `governance_epoch` whose Commit may carry the vote.
     pub expires_epoch: u64,
-    /// The `r ‖ s` P-256 signature over [`VotePreimage::digest`].
-    pub signature: [u8; 64],
+    /// The leaf key's composite signature over
+    /// [`VotePreimage::signed_preimage`].
+    pub signature: LeafSignature,
 }
 
 impl VoteRecord {
+    /// The record's bytes, at most [`MAX_VOTE_RECORD_BYTES`].
+    ///
+    /// # Errors
+    ///
+    /// Only [`GovernanceWireError::Canonical`], which no field reaches.
+    pub fn encode(&self) -> Result<Vec<u8>, GovernanceWireError> {
+        let mut out = Vec::with_capacity(MAX_VOTE_RECORD_BYTES);
+        self.write(&mut out)?;
+        Ok(out)
+    }
+
+    /// Decodes one vote record and refuses trailing bytes.
+    ///
+    /// # Errors
+    ///
+    /// A [`GovernanceWireError`] naming the first rule the bytes break.
+    pub fn decode(bytes: &[u8]) -> Result<Self, GovernanceWireError> {
+        let mut reader = Reader::new(bytes);
+        let record = Self::read(&mut reader)?;
+        reader.finish(Record::Vote)?;
+        Ok(record)
+    }
+
+    /// SHA-256 of the record's bytes: the digest a body names it by
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1, "Body" item 2).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::encode`].
+    pub fn digest(&self) -> Result<[u8; 32], GovernanceWireError> {
+        Ok(Sha256::digest(self.encode()?).into())
+    }
+
     /// The preimage this record's signature covers, with the receiver's
     /// `context_id` and the ID of the proposal the receiver holds.
     #[must_use]
@@ -1882,7 +2120,7 @@ impl VoteRecord {
         put_uint(out, u64::from(self.vote.as_byte()));
         put_bin(out, &self.leaf_key_hash)?;
         put_uint(out, self.expires_epoch);
-        put_bin(out, &self.signature)
+        put_bin(out, self.signature.as_bytes())
     }
 
     fn read(reader: &mut Reader<'_>) -> Result<Self, GovernanceWireError> {
@@ -1892,15 +2130,15 @@ impl VoteRecord {
             vote: VoteChoice::try_from(reader.uint()?)?,
             leaf_key_hash: reader.fixed(Field::LeafKeyHash)?,
             expires_epoch: reader.uint()?,
-            signature: reader.fixed(Field::Signature)?,
+            signature: reader.signature()?,
         })
     }
 }
 
-/// A vote record whose choice is `Approve`, the only vote a body carries
-/// (`07-trust-validation-and-capabilities.md` §7.3.1.1, "Body" item 2). It
+/// A vote record whose choice is `Approve`, the only vote a Commit carries
+/// (`07-trust-validation-and-capabilities.md` §7.3.1.1, step 1.4). It
 /// encodes as a vote record with choice `0`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalRecord {
     /// The voter's identifier.
     pub voter_did: Identifier,
@@ -1908,12 +2146,30 @@ pub struct ApprovalRecord {
     pub leaf_key_hash: [u8; 32],
     /// The last `governance_epoch` whose Commit may carry the vote.
     pub expires_epoch: u64,
-    /// The `r ‖ s` P-256 signature over [`VotePreimage::digest`] with the
-    /// choice `Approve`.
-    pub signature: [u8; 64],
+    /// The leaf key's composite signature over
+    /// [`VotePreimage::signed_preimage`] with the choice `Approve`.
+    pub signature: LeafSignature,
 }
 
 impl ApprovalRecord {
+    /// The record's bytes: the vote record with choice `0`.
+    ///
+    /// # Errors
+    ///
+    /// As [`VoteRecord::encode`].
+    pub fn encode(&self) -> Result<Vec<u8>, GovernanceWireError> {
+        VoteRecord::from(self.clone()).encode()
+    }
+
+    /// SHA-256 of [`Self::encode`], the vote digest a body names.
+    ///
+    /// # Errors
+    ///
+    /// As [`VoteRecord::encode`].
+    pub fn digest(&self) -> Result<[u8; 32], GovernanceWireError> {
+        Ok(Sha256::digest(self.encode()?).into())
+    }
+
     /// The preimage this record's signature covers, with the receiver's
     /// `context_id` and the ID of the proposal the receiver holds.
     #[must_use]
@@ -1968,7 +2224,7 @@ impl TryFrom<VoteRecord> for ApprovalRecord {
 
 /// The `GovernanceVote` message (`0x07`) payload: the proposal ID and one
 /// vote record (`05-contexts.md` §5.9.1, "Message types").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoteMessage {
     /// The proposal the vote is for.
     pub proposal_id: ProposalId,
@@ -1984,7 +2240,7 @@ impl VoteMessage {
     /// Only [`GovernanceWireError::Canonical`], which no field of fixed size
     /// reaches.
     pub fn encode(&self) -> Result<Vec<u8>, GovernanceWireError> {
-        let mut out = Vec::with_capacity(204);
+        let mut out = Vec::with_capacity(1 + 34 + MAX_VOTE_RECORD_BYTES);
         put_array_header(&mut out, 2)?;
         put_bin(&mut out, &self.proposal_id)?;
         self.vote.write(&mut out)?;
@@ -2015,9 +2271,10 @@ impl VoteMessage {
 /// §9.5.2 `ResetRequest`, `23-sync-and-offline-strategy.md` §23.16.7).
 ///
 /// It holds the fields of the `"SCP-RESET-REQUEST-V2:"` preimage except
-/// `context_id`, which a receiver supplies from its own state, and the
-/// member's signature. The reason is a [`ResetReason`], so a record holds one
-/// of the two §9.5.2 text forms and nothing else.
+/// `context_id`, which a receiver supplies from its own state, and the digest
+/// of the member's signature field, which travels beside the block in the
+/// Commit's `signatures` field. The reason is a [`ResetReason`], so a record
+/// holds one of the two §9.5.2 text forms and nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResetRequestRecord {
     /// The reset member.
@@ -2040,8 +2297,9 @@ pub struct ResetRequestRecord {
     nonce: [u8; 16],
     /// Unix seconds.
     pub timestamp: u64,
-    /// The `r ‖ s` P-256 signature over [`ResetRequestPreimage::digest`].
-    pub signature: [u8; 64],
+    /// SHA-256 of the 4,732-byte field of the member's signature over the
+    /// `"SCP-RESET-REQUEST-V2:"` preimage.
+    pub signature_digest: [u8; 32],
 }
 
 /// The fields a member chooses for a reset request (`09-security-model.md`
@@ -2102,8 +2360,9 @@ pub struct ResetRequestConfig<'a> {
 ///     timestamp: 0,
 /// })
 /// .unwrap();
-/// let first = unsigned.signed([1; 64]);
-/// let second = unsigned.signed([2; 64]); // used after `signed` consumed it
+/// # let field = scp_crypto::signature_field::ScpSignature::decode(&[0; 4732]).unwrap();
+/// let first = unsigned.signed(&field);
+/// let second = unsigned.signed(&field); // used after `signed` consumed it
 /// ```
 ///
 /// ```compile_fail,E0599
@@ -2170,7 +2429,7 @@ impl<'a> UnsignedResetRequest<'a> {
                 reason,
                 nonce,
                 timestamp,
-                signature: [0; 64],
+                signature_digest: [0; 32],
             },
         })
     }
@@ -2198,12 +2457,13 @@ impl<'a> UnsignedResetRequest<'a> {
         self.record.preimage(self.context_id).digest()
     }
 
-    /// The record carrying `signature`, the `r ‖ s` P-256 signature over
-    /// [`UnsignedResetRequest::digest`].
+    /// The record naming `signature`, the field of the member's signature
+    /// over the request's preimage, by its SHA-256; the field itself travels
+    /// in the Commit's `signatures` field.
     #[must_use]
-    pub const fn signed(self, signature: [u8; 64]) -> ResetRequestRecord {
+    pub fn signed(self, signature: &ScpSignature) -> ResetRequestRecord {
         let mut record = self.record;
-        record.signature = signature;
+        record.signature_digest = Sha256::digest(signature.as_bytes()).into();
         record
     }
 }
@@ -2268,7 +2528,7 @@ impl ResetRequestRecord {
         put_str(out, &self.reason.to_string())?;
         put_bin(out, &self.nonce)?;
         put_uint(out, self.timestamp);
-        put_bin(out, &self.signature)
+        put_bin(out, &self.signature_digest)
     }
 
     fn read(reader: &mut Reader<'_>) -> Result<Self, GovernanceWireError> {
@@ -2287,7 +2547,7 @@ impl ResetRequestRecord {
             },
             nonce: reader.fixed(Field::Nonce)?,
             timestamp: reader.uint()?,
-            signature: reader.fixed(Field::Signature)?,
+            signature_digest: reader.fixed(Field::SignatureDigest)?,
         })
     }
 }
@@ -2296,17 +2556,21 @@ impl ResetRequestRecord {
 /// (`07-trust-validation-and-capabilities.md` §7.3.1.1, "Body").
 ///
 /// It encodes as a four-item array of the block proposal record or nil, the
-/// vote records, the leaves, and the reset-request records. The two variants
-/// are the bodies the section admits: votes only beside a proposal, every
-/// vote an `Approve`, and reset requests only without a proposal.
+/// SHA-256 digests of the approving vote records, the leaves, and the
+/// reset-request records. The two variants are the bodies the section admits:
+/// vote digests only beside a proposal, and reset requests only without a
+/// proposal. The vote records themselves, and every signature a leaf or a
+/// reset-request record names, travel in the Commit's `signatures` field
+/// ([`CommitSignatures`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GovernanceBody {
     /// A body whose Commit executes or records a proposal.
     Proposal {
         /// The block proposal record.
         proposal: BlockProposalRecord,
-        /// At most [`MAX_GOVERNANCE_APPROVALS`] approvals.
-        approvals: Vec<ApprovalRecord>,
+        /// At most [`MAX_GOVERNANCE_APPROVALS`] vote digests, each the
+        /// SHA-256 of one approving vote record ([`ApprovalRecord::digest`]).
+        vote_digests: Vec<[u8; 32]>,
         /// At most [`MAX_GOVERNANCE_LEAVES_PER_COMMIT`] leaves, each the exact
         /// `rmp_serde(Event)` bytes of one leaf, in append order, whose array
         /// encodes in at most [`MAX_GOVERNANCE_LEAF_BYTES`] bytes.
@@ -2346,15 +2610,15 @@ impl GovernanceBody {
         match self {
             Self::Proposal {
                 proposal,
-                approvals,
+                vote_digests,
                 leaves,
             } => {
-                check_votes(true, approvals.len())?;
+                check_votes(true, vote_digests.len())?;
                 check_leaf_count(leaves.len())?;
                 proposal.write(&mut out)?;
-                put_array_header(&mut out, approvals.len())?;
-                for approval in approvals {
-                    VoteRecord::from(*approval).write(&mut out)?;
+                put_array_header(&mut out, vote_digests.len())?;
+                for digest in vote_digests {
+                    put_bin(&mut out, digest)?;
                 }
                 write_leaves(&mut out, leaves)?;
                 put_array_header(&mut out, 0)?;
@@ -2399,8 +2663,8 @@ impl GovernanceBody {
 
         let vote_count = reader.array()?;
         check_votes(proposal.is_some(), vote_count)?;
-        let approvals = (0..vote_count)
-            .map(|_| ApprovalRecord::try_from(VoteRecord::read(&mut reader)?))
+        let vote_digests = (0..vote_count)
+            .map(|_| reader.fixed(Field::VoteDigest))
             .collect::<Result<Vec<_>, GovernanceWireError>>()?;
 
         let leaves_start = reader.pos;
@@ -2421,7 +2685,7 @@ impl GovernanceBody {
         match proposal {
             Some(proposal) => Ok(Self::Proposal {
                 proposal,
-                approvals,
+                vote_digests,
                 leaves,
             }),
             None if leaves.is_empty() && reset_requests.is_empty() => {
@@ -2433,6 +2697,254 @@ impl GovernanceBody {
             }),
         }
     }
+}
+
+impl GovernanceBody {
+    /// The vote digests the body names, in body order; none without a
+    /// proposal.
+    #[must_use]
+    pub fn vote_digests(&self) -> &[[u8; 32]] {
+        match self {
+            Self::Proposal { vote_digests, .. } => vote_digests,
+            Self::NoProposal { .. } => &[],
+        }
+    }
+
+    /// The signature digests the body names, in the order the `signatures`
+    /// field carries their signatures (`07-trust-validation-and-capabilities.md`
+    /// §7.3.1.1, "Signatures beside the block"): the leaves in order, each
+    /// leaf's own `signature_digest` first, which an all-zero digest leaves
+    /// out because it names no signature, and then the digests its payload
+    /// holds in payload order (a `Checkpoint` leaf's own `signature_digest`,
+    /// then each cosignature's); then the reset-request records in order.
+    ///
+    /// An outlet header's `signature_digest` is not counted, because the
+    /// registration body carries that signature (`05-contexts.md` §5.4).
+    ///
+    /// # Errors
+    ///
+    /// [`GovernanceWireError::Leaf`] for a leaf that does not decode, and
+    /// [`GovernanceWireError::CheckpointPayloadUndecodable`] for a
+    /// `Checkpoint` leaf whose payload is not a [`CheckpointPayload`].
+    pub fn signature_digests(&self) -> Result<Vec<[u8; 32]>, GovernanceWireError> {
+        let (leaves, reset_requests) = match self {
+            Self::Proposal { leaves, .. } => (leaves, &[][..]),
+            Self::NoProposal {
+                leaves,
+                reset_requests,
+            } => (leaves, reset_requests.as_slice()),
+        };
+        let mut named = Vec::new();
+        for bytes in leaves {
+            let leaf = ReceivedLeaf::decode(bytes).map_err(GovernanceWireError::Leaf)?;
+            if *leaf.signature_digest() != [0u8; 32] {
+                named.push(*leaf.signature_digest());
+            }
+            if leaf.event_type() == EventType::Checkpoint {
+                let payload: CheckpointPayload = decode_payload(leaf.payload())
+                    .map_err(|_| GovernanceWireError::CheckpointPayloadUndecodable)?;
+                named.push(payload.signature_digest);
+                named.extend(payload.cosignatures.iter().map(|c| c.signature_digest));
+            }
+        }
+        named.extend(reset_requests.iter().map(|r| r.signature_digest));
+        Ok(named)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The `signatures` field beside the block
+// ---------------------------------------------------------------------------
+
+/// The plaintext of a Commit's `signatures` field
+/// (`07-trust-validation-and-capabilities.md` §7.3.1.1, "Signatures beside
+/// the block"):
+///
+/// ```text
+/// BE32(n) ‖ n × (BE32(len(record)) ‖ record) ‖ BE32(s) ‖ s × signature (4,732)
+/// ```
+///
+/// The vote records stand in the order of their digests in the body, and the
+/// signature fields in the order [`GovernanceBody::signature_digests`] gives.
+/// `scp_mls::governance_signatures` seals and opens it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitSignatures {
+    /// The approving vote records, in the order of the body's vote digests.
+    pub votes: Vec<ApprovalRecord>,
+    /// The signature fields, in the order the body names their digests.
+    pub signatures: Vec<ScpSignature>,
+}
+
+/// The digests a body names, which the `signatures` field must match one for
+/// one ([`GovernanceBody::vote_digests`],
+/// [`GovernanceBody::signature_digests`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NamedDigests<'a> {
+    /// The vote digests, in body order.
+    pub votes: &'a [[u8; 32]],
+    /// The signature digests, in body order.
+    pub signatures: &'a [[u8; 32]],
+}
+
+impl NamedDigests<'_> {
+    /// Whether the body names no digest, so its Commit's `signatures` field
+    /// is empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.votes.is_empty() && self.signatures.is_empty()
+    }
+}
+
+impl CommitSignatures {
+    /// Whether the field carries nothing, so it is sent empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.votes.is_empty() && self.signatures.is_empty()
+    }
+
+    /// The vote digests a body names for these records, in order.
+    ///
+    /// # Errors
+    ///
+    /// As [`VoteRecord::encode`].
+    pub fn vote_digests(&self) -> Result<Vec<[u8; 32]>, GovernanceWireError> {
+        self.votes.iter().map(ApprovalRecord::digest).collect()
+    }
+
+    /// The signature digests a body names for these fields, in order.
+    #[must_use]
+    pub fn signature_digests(&self) -> Vec<[u8; 32]> {
+        self.signatures
+            .iter()
+            .map(|field| Sha256::digest(field.as_bytes()).into())
+            .collect()
+    }
+
+    /// The plaintext's bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`GovernanceWireError::TooManyVotes`] above
+    /// [`MAX_GOVERNANCE_APPROVALS`] records, and
+    /// [`GovernanceWireError::Canonical`] for a count beyond 32 bits.
+    pub fn encode_plaintext(&self) -> Result<Vec<u8>, GovernanceWireError> {
+        check_votes(true, self.votes.len())?;
+        let mut out = Vec::with_capacity(
+            8 + self.votes.len() * (4 + MAX_VOTE_RECORD_BYTES)
+                + self.signatures.len() * SCP_SIGNATURE_BYTES,
+        );
+        out.extend_from_slice(&be32(self.votes.len())?);
+        for vote in &self.votes {
+            let record = vote.encode()?;
+            out.extend_from_slice(&be32(record.len())?);
+            out.extend_from_slice(&record);
+        }
+        out.extend_from_slice(&be32(self.signatures.len())?);
+        for field in &self.signatures {
+            out.extend_from_slice(field.as_bytes());
+        }
+        Ok(out)
+    }
+
+    /// Decodes a plaintext against the digests its body names: as many vote
+    /// records as `named.votes`, each a canonical `Approve` record whose
+    /// SHA-256 is the digest at its position, then as many signature fields
+    /// as `named.signatures`, each a §9.5 field whose SHA-256 is the digest at
+    /// its position, and no byte after them. Each count is compared with its
+    /// named count before any item is read.
+    ///
+    /// # Errors
+    ///
+    /// [`GovernanceWireError::VoteRecordCount`],
+    /// [`GovernanceWireError::SignatureCount`],
+    /// [`GovernanceWireError::VoteRecordTooLong`],
+    /// [`GovernanceWireError::SignaturesTruncated`], every
+    /// [`VoteRecord::decode`] error, [`GovernanceWireError::VoteNotApprove`],
+    /// [`GovernanceWireError::VoteDigestMismatch`],
+    /// [`GovernanceWireError::SignatureField`],
+    /// [`GovernanceWireError::SignatureDigestMismatch`], and
+    /// [`GovernanceWireError::TrailingBytes`].
+    pub fn decode_plaintext(
+        bytes: &[u8],
+        named: NamedDigests<'_>,
+    ) -> Result<Self, GovernanceWireError> {
+        let mut rest = bytes;
+        let found = take_be32(&mut rest)?;
+        if found != named.votes.len() {
+            return Err(GovernanceWireError::VoteRecordCount {
+                found,
+                named: named.votes.len(),
+            });
+        }
+        let mut votes = Vec::with_capacity(found);
+        for (index, digest) in named.votes.iter().enumerate() {
+            let len = take_be32(&mut rest)?;
+            if len > MAX_VOTE_RECORD_BYTES {
+                return Err(GovernanceWireError::VoteRecordTooLong {
+                    size: len,
+                    max: MAX_VOTE_RECORD_BYTES,
+                });
+            }
+            let record = take(&mut rest, len)?;
+            let vote = ApprovalRecord::try_from(VoteRecord::decode(record)?)?;
+            if Sha256::digest(record).as_slice() != digest {
+                return Err(GovernanceWireError::VoteDigestMismatch { index });
+            }
+            votes.push(vote);
+        }
+        let found = take_be32(&mut rest)?;
+        if found != named.signatures.len() {
+            return Err(GovernanceWireError::SignatureCount {
+                found,
+                named: named.signatures.len(),
+            });
+        }
+        let mut signatures = Vec::with_capacity(found);
+        for (index, digest) in named.signatures.iter().enumerate() {
+            let field = take(&mut rest, SCP_SIGNATURE_BYTES)?;
+            let signature =
+                ScpSignature::decode(field).map_err(GovernanceWireError::SignatureField)?;
+            if Sha256::digest(field).as_slice() != digest {
+                return Err(GovernanceWireError::SignatureDigestMismatch { index });
+            }
+            signatures.push(signature);
+        }
+        if !rest.is_empty() {
+            return Err(GovernanceWireError::TrailingBytes {
+                record: Record::Signatures,
+                count: rest.len(),
+            });
+        }
+        Ok(Self { votes, signatures })
+    }
+}
+
+/// `len` as four big-endian bytes.
+fn be32(len: usize) -> Result<[u8; 4], GovernanceWireError> {
+    u32::try_from(len).map(u32::to_be_bytes).map_err(|_| {
+        GovernanceWireError::Canonical(CanonicalError::FieldTooLarge {
+            size: len,
+            max: crate::crypto::canonical::MAX_VAR_BYTES_LEN,
+        })
+    })
+}
+
+/// Takes `len` bytes off the front of `rest`.
+const fn take<'a>(rest: &mut &'a [u8], len: usize) -> Result<&'a [u8], GovernanceWireError> {
+    if rest.len() < len {
+        return Err(GovernanceWireError::SignaturesTruncated);
+    }
+    let (head, tail) = rest.split_at(len);
+    *rest = tail;
+    Ok(head)
+}
+
+/// Takes a big-endian 32-bit count or length off the front of `rest`.
+fn take_be32(rest: &mut &[u8]) -> Result<usize, GovernanceWireError> {
+    let bytes: [u8; 4] = take(rest, 4)?
+        .try_into()
+        .map_err(|_| GovernanceWireError::SignaturesTruncated)?;
+    usize::try_from(u32::from_be_bytes(bytes)).map_err(|_| GovernanceWireError::SignaturesTruncated)
 }
 
 /// Writes the leaves array and checks its encoded size.

@@ -1524,7 +1524,7 @@ fn close_notice_chunk_opens_under_no_head_route_label() -> TestResult {
 
 /// Spec 25 Vector 112's `entry_digest_3`.
 const VECTOR_112_ENTRY_DIGEST_3: &str =
-    "214185b9004f2fa4da943bb56adaef871474dcb2a06c8c99728ebd87da3a5ead";
+    "ae92054b4b384d9cb086286659e983325b5b55c8e47ff622fa34747739edb276";
 
 /// Spec 25 Vector 101's member operator, "genesis operator member".
 const VECTOR_101_MEMBER: &str = "142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40";
@@ -1567,7 +1567,7 @@ fn head_record_matches_vector_121() -> TestResult {
     assert_eq!(fields.key_state_head, fixture("member genesis head"));
     assert_eq!(
         hex::encode(fields.head_digest()),
-        "d3ea0d36ffb5d336257ef4e3ba6113a58936308006516e327cb9d8e2908fb354"
+        "b402eb58a53932dc59da6557ce945a9498ca25a302d87f93e4daa0417b0c1578"
     );
     assert_eq!(
         record.entry().encode(),
@@ -1720,12 +1720,12 @@ fn close_notice_matches_vector_112() -> TestResult {
     item_preimage.extend_from_slice(&item);
     assert_eq!(
         hex::encode(Sha256::digest(&item_preimage)),
-        "43cbed597bf2c3c84bbc7067d3816acccfd3a0ad31260b363a82e9a029ea32a1"
+        "9d695a653b1ef28f0da585dc57275c00673829ffa0f7dcf51cdee8cf56979ac2"
     );
     let entry_bytes = spec_bytes("chain entry (430 bytes):")?;
     assert_eq!(
         hex::encode(Sha256::digest(&entry_bytes)),
-        "70d9df3851b65a0d9a4a31b89dd5b3fcf9ce7a782b8e6304e2ee292ffc716bb9"
+        "cd52d3fe3427c0566192f04a8c924e7b26d37ab71718cefed805580c5c0f512a"
     );
     let entry = ReceivedChainEntry::decode(&entry_bytes)?;
     assert_eq!(hex::encode(entry.entry_digest()), VECTOR_112_ENTRY_DIGEST_3);
@@ -1744,7 +1744,7 @@ fn close_notice_matches_vector_112() -> TestResult {
     assert_eq!(bytes.len(), 33_857);
     assert_eq!(
         hex::encode(Sha256::digest(&bytes)),
-        "2f75a08106057da89f9c856b85303090166ef76d8bd53a14bb6c4d9d223ca773"
+        "0b892ba47e2d86f22b7fd94c7f8c8eab7913cfe70b9cf3ff3d6c7db47e0c9b80"
     );
     let decoded = CloseNotice::decode(&bytes)?;
     assert_eq!(decoded.entry(), &entry);
@@ -1756,7 +1756,7 @@ fn close_notice_matches_vector_112() -> TestResult {
     assert_eq!(sealed.len(), 33_906);
     assert_eq!(
         hex::encode(Sha256::digest(&sealed)),
-        "cd857b19e84be5479a2b09349bbf65f8224a057bd958854ae655d67ef9747efc"
+        "6f2ebb6990e6573b873dd75904a87fefde0f2b0194f710ce642fe1eaa3dfb967"
     );
     Ok(())
 }

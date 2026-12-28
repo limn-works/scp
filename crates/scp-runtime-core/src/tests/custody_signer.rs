@@ -11,16 +11,13 @@ use scp_protocol::test_kel::{Identity, TestResult, incept};
 
 use crate::context::actor::signer::CommandSigner;
 
-/// An identity whose `Current` `#active` key sits in custody, its signer,
-/// and that key's compressed point.
+/// An identity whose `Current` `#active` key sits in custody, and its signer.
 pub struct CustodyIdentity {
     /// The identity: `incept(1, 2, 3)` rotated to the custody key, so key 2
     /// is `Superseded`.
     pub identity: Identity,
     /// The signer over the custody key.
     pub signer: CommandSigner,
-    /// The custody key's compressed point.
-    pub active: [u8; 33],
 }
 
 /// A fresh custody key and an identity rotated to it.
@@ -33,9 +30,5 @@ pub async fn custody_identity() -> TestResult<CustodyIdentity> {
     let signer = CommandSigner::from_custody(
         CustodySigner::new(Arc::clone(&custody), handle, SigAlg::EcdsaP256Sha256).await?,
     );
-    Ok(CustodyIdentity {
-        identity,
-        signer,
-        active,
-    })
+    Ok(CustodyIdentity { identity, signer })
 }

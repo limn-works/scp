@@ -50,11 +50,21 @@ pub enum TreeKeyError {
     /// leaf's `signature_key` (`05-contexts.md` §5.9.1 check 2).
     #[error("the record's leaf_key_hash does not name the sender leaf's signature_key")]
     LeafKeyHashMismatch,
-    /// A governance proposal or vote names a composite leaf key, and the
-    /// record's signature under it is not built yet.
-    // Stub — see PQ-008.
-    #[error("governance signatures under a composite leaf key are not built")]
-    LeafSignaturePending,
+    /// The sender leaf's `signature_key` is not a composite public key
+    /// (`09-security-model.md` §9.5).
+    #[error("the sender leaf's signature_key is not a composite public key")]
+    LeafKeyInvalid,
+    /// A governance proposal's or vote's signature does not verify under the
+    /// sender leaf's `signature_key` over the record's whole §9.5.1 preimage
+    /// and the context string `SCP-LEAF-SIGNATURE-V1` (§9.5).
+    #[error("the record's signature does not verify under the sender leaf's signature_key")]
+    LeafSignatureInvalid,
+    /// A member's leaf a Commit carries names a composite signature under
+    /// its `#active` key, which this verifier cannot check yet: the leaf map
+    /// records the P-256 `active_key`.
+    // Stub — see PQ-014.
+    #[error("a member leaf's composite #active signature is not verified yet")]
+    ActiveSignaturePending,
     /// The payload's `signing_key_id` is not `#active`.
     #[error("signing_key_id is not #active")]
     NotActive,

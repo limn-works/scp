@@ -929,8 +929,8 @@ fn vector_80_largest_payload_and_leaf_match_spec() {
     leaf.extend_from_slice(&payload);
     leaf.extend_from_slice(&[0xdc, 0x00, 0x20]);
     leaf.extend_from_slice(&[0xcc, 0xff].repeat(32));
-    leaf.extend_from_slice(&[0xc4, 0x40]);
-    leaf.extend_from_slice(&[0; 64]);
+    leaf.extend_from_slice(&[0xc4, 0x20]);
+    leaf.extend_from_slice(&[0; 32]);
     leaf.extend_from_slice(&[0xa7]);
     leaf.extend_from_slice(b"#active");
     leaf.extend_from_slice(&[0xc4, 0x20]);
@@ -938,7 +938,7 @@ fn vector_80_largest_payload_and_leaf_match_spec() {
     assert!(block.contains(&format!("leaf ({} bytes), SHA-256:", leaf.len())));
     assert_eq!(
         Sha256::digest(&leaf).to_vec(),
-        digest_after("leaf (1117 bytes), SHA-256:")
+        digest_after("leaf (1085 bytes), SHA-256:")
     );
 
     // The production leaf decoder reads those bytes, and the payload they

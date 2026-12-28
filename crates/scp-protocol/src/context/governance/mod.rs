@@ -579,7 +579,7 @@ where
 /// [`GovernanceError::VotingWindowExpired`] when its `expires_epoch` lies
 /// below the record's governance epoch;
 /// [`GovernanceError::VerificationFailed`] when the stored voter is not an
-/// identifier, the signature is not 64 bytes, or
+/// identifier, the signature is longer than 4,730 bytes, or
 /// [`in_group::verify_vote_in_group`] refuses it.
 fn verify_stored_in_group(
     proposal_id: &ProposalId,
@@ -611,7 +611,7 @@ fn verify_stored_in_group(
                 && accepted.context_id() == context_id
                 && *accepted.voter() == vote.voter_did
                 && accepted.choice() == choice
-                && accepted.signature().as_slice() == vote.signature.as_slice()
+                && accepted.signature().as_bytes() == vote.signature.as_slice()
                 && *accepted.leaf_key_hash() == leaf_key_hash
                 && accepted.expires_epoch() == expires_epoch
         })
@@ -630,11 +630,8 @@ fn verify_stored_in_group(
         vote: choice,
         leaf_key_hash,
         expires_epoch,
-        signature: vote
-            .signature
-            .as_slice()
-            .try_into()
-            .map_err(|_| failed("the signature is not 64 bytes"))?,
+        signature: wire::LeafSignature::new(vote.signature.clone())
+            .map_err(|_| failed("the signature is longer than a composite signature"))?,
     };
     in_group::verify_vote_in_group(
         &record,
@@ -695,7 +692,7 @@ impl in_group::VerifiedVote {
             voter_did: self.voter().clone(),
             vote: expected.clone(),
             timestamp: context.now,
-            signature: self.signature().to_vec(),
+            signature: self.signature().as_bytes().to_vec(),
             rule: VoteRule::InGroup {
                 leaf_key_hash: *self.leaf_key_hash(),
                 expires_epoch: self.expires_epoch(),
@@ -1524,8 +1521,8 @@ pub enum VoteRule {
     /// An Ed25519 signature under the voter's identity key over
     /// [`vote_signing_digest`] of the vote's fields.
     Ed25519,
-    /// A P-256 signature under the voter's MLS leaf `signature_key` over the
-    /// `"SCP-VOTE-V2:"` preimage (`05-contexts.md` §5.9.1;
+    /// A composite signature under the voter's MLS leaf `signature_key` over
+    /// the whole `"SCP-VOTE-V2:"` preimage (`05-contexts.md` §5.9.1;
     /// [`in_group::verify_vote_in_group`]). It holds only the vote record's
     /// fields the signature covers; the MLS epoch, sender leaf and
     /// governance epoch a verifier checks it at come from the verifier's own
