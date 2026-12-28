@@ -17,6 +17,7 @@ use super::{
     StreamSettleOutcome, reconcile_stream_reservations, reverse_stream_escrow, settle_outlet_stream,
 };
 use scp_protocol::context::ContextState;
+use scp_protocol::trust::caveat_counters::CaveatCounters;
 use scp_runtime_core::context::actor::class_s::ClassSCell;
 use scp_runtime_core::context::actor::deps::ActorDeps;
 use scp_runtime_core::context::actor::state::PerContextState;
@@ -27,7 +28,6 @@ use scp_runtime_core::context::outlets::stream_settlement_adapter::{
     ActorEscrowRefundSink, ActorStreamSettlementSink,
 };
 use scp_runtime_core::context::supervisor::supervisor::{SinkHandoff, Supervisor};
-use scp_runtime_core::trust::caveat_counters::CaveatCounters;
 use scp_runtime_types::economy::adapter::{
     AdapterCapabilities, CountingPaymentAdapter, PaymentAdapter, PaymentAdapterDyn,
     PaymentAuthorization, PaymentError, PaymentMetadata, PaymentReceipt, RefundConfirmation,

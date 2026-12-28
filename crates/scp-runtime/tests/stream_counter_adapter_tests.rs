@@ -3,8 +3,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use scp_protocol::trust::CaveatKind;
+use scp_protocol::trust::caveat_counters::CounterExhausted;
 use scp_runtime_core::context::supervisor::supervisor::Supervisor;
-use scp_runtime_core::trust::caveat_counters::{CaveatCounterApi, CounterError, CounterExhausted};
+use scp_runtime_core::trust::caveat_counters::{CaveatCounterApi, CounterError};
 use std::sync::Arc;
 
 use scp_did::DID;

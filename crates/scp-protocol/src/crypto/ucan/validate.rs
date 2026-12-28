@@ -922,52 +922,9 @@ fn verify_caveat_time_box(
     caveats: &crate::trust::caveats::InvocationCaveats,
     clock: &dyn Clock,
 ) -> Result<(), UcanError> {
-    let now = clock.now_secs();
-
-    if let Some(valid_from) = caveats.valid_from
-        && now < valid_from
-    {
-        return Err(UcanError::CaveatTimeBoxViolation(format!(
-            "valid_from: now={now} < valid_from={valid_from}"
-        )));
-    }
-    if let Some(valid_until) = caveats.valid_until
-        && now > valid_until
-    {
-        return Err(UcanError::CaveatTimeBoxViolation(format!(
-            "valid_until: now={now} > valid_until={valid_until}"
-        )));
-    }
-
-    if let Some(hours_mask) = caveats.hours_of_day {
-        // UTC hour 0..=23 from `now` (Unix seconds). The arithmetic is
-        // exact: `(now / 3600) % 24` is the UTC hour-of-day with no
-        // calendar awareness, matching the spec's "current_utc_hour"
-        // shorthand.
-        #[allow(clippy::cast_possible_truncation)]
-        let current_hour = ((now / 3600) % 24) as u8;
-        if !hours_mask.contains_hour(current_hour) {
-            return Err(UcanError::CaveatTimeBoxViolation(format!(
-                "hours_of_day: current_utc_hour={current_hour} not in mask 0x{:08x}",
-                hours_mask.bits()
-            )));
-        }
-    }
-
-    if let Some(days_mask) = caveats.days_of_week {
-        // 1970-01-01 was a Thursday (weekday=4 with Sun=0). Each Unix
-        // day shifts weekday forward by 1.
-        #[allow(clippy::cast_possible_truncation)]
-        let current_weekday = (((now / 86_400) + 4) % 7) as u8;
-        if !days_mask.contains_day(current_weekday) {
-            return Err(UcanError::CaveatTimeBoxViolation(format!(
-                "days_of_week: current_utc_weekday={current_weekday} not in mask 0x{:02x}",
-                days_mask.bits()
-            )));
-        }
-    }
-
-    Ok(())
+    caveats
+        .check_time_box(clock.now_secs())
+        .map_err(UcanError::CaveatTimeBoxViolation)
 }
 
 // ---------------------------------------------------------------------------

@@ -290,6 +290,46 @@ pub struct OutletEconomyReservation {
     pub ticket: OutletEconomyTicket,
 }
 
+/// Why the Phase-1 economy reserve refused an invocation.
+#[derive(Debug)]
+pub enum ReserveOutletError {
+    /// The invocation guard (spec §7.3.8 "The invocation guard") denied the
+    /// invocation; nothing was consumed.
+    Denied {
+        /// The layer that denied and what it refused.
+        denial: scp_protocol::context::outlets::guard::GuardDenial,
+        /// The invoking member.
+        invoker: DID,
+        /// The invocation's evaluated cost.
+        cost: Amount,
+    },
+    /// The reserve failed for a reason other than a guard denial.
+    Failed(ContextError),
+}
+
+impl From<ContextError> for ReserveOutletError {
+    fn from(err: ContextError) -> Self {
+        Self::Failed(err)
+    }
+}
+
+impl From<ReserveOutletError> for ContextError {
+    /// The same-context mapping: a denial becomes the
+    /// [`InvocationError`] the denying check has always returned.
+    fn from(err: ReserveOutletError) -> Self {
+        match err {
+            ReserveOutletError::Denied {
+                denial,
+                invoker,
+                cost,
+            } => invocation_error_to_context(invoke::guard_denial_to_invocation_error(
+                denial, &invoker, cost,
+            )),
+            ReserveOutletError::Failed(err) => err,
+        }
+    }
+}
+
 impl std::fmt::Debug for OutletEconomyReservation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OutletEconomyReservation")
@@ -847,25 +887,32 @@ pub fn reserve_error_to_open_rejection(
 /// [`ActorClassSCaveatCounterAdapter`](crate::context::outlets::stream_counter_adapter::ActorClassSCaveatCounterAdapter)).
 ///
 /// A stream validates its input ONCE at open (§5.4.5), so this hook is run
-/// exactly once by `open_stream_session` before the pump spawns. It composes
-/// the SAME enforcement the non-streaming `invoke` path runs:
+/// exactly once by `open_stream_session` before the pump spawns. It runs the
+/// spec 07 §7.3.8 invocation guard (`evaluate_all_layers`) the unary paths
+/// run, at `now_secs` (the open instant), for `invoker`:
 ///
-/// - synchronous local checks — `input_schema`, `amount_max_per_call` (gated
-///   against `cost_per_chunk`, the §19.5 per-invocation pricing unit),
-///   `allowed_adapters`, `allowed_target_dids`;
+/// - the caveat time-box and the value caveats — `input_schema`,
+///   `amount_max_per_call` (gated against `cost_per_chunk`, the §19.5
+///   per-invocation pricing unit), `allowed_adapters`, `allowed_target_dids`;
 /// - the durable counter CAS — `max_calls`, `amount_max_cumulative`,
 ///   `rate_window` — committed NOT here but at the FINAL open-time gate via the
 ///   returned [`StreamCounterReservation`](crate::context::outlets::dispatch::StreamCounterReservation)
 ///   (R4 HIGH-2), so a rejected open burns no counter capacity.
 ///
-/// `negotiated_adapter` and `target_did` are `None` — the streaming open
-/// surface (parity with `outlet_invoke`) negotiates neither a payment adapter
-/// nor a cross-context target DID.
+/// `negotiated_adapter` is the adapter the hosting context negotiates (its
+/// configured payment adapter), checked against `allowed_adapters`.
+/// `target_did` is the cross-context target the stream runs in, checked
+/// against `allowed_target_dids`: the streaming saga passes the target
+/// context's own identifier (spec 06 §6.2.4 "Prepare"); a same-context open
+/// names no cross-context target, so a token that sets
+/// `allowed_target_dids` fails closed there.
+///
+/// The counters are reserved at the stream open, and the stream escrow
+/// charges the economy (`CounterVerdict::reserved_at_stream_open`,
+/// `EconomyLayer::charged_from_stream_escrow`).
 ///
 /// Returns:
-/// - `Ok((None, None))` when the effective caveat set carries no §7.3.8
-///   post-input constraint;
-/// - `Ok((Some(hook), reservation))` otherwise (`reservation` is `Some` iff a
+/// - `Ok((Some(hook), reservation))` (`reservation` is `Some` iff a
 ///   counter-bearing cap is present AND a counter store is configured);
 /// - `Err(CaveatPostInputViolation)` — FAIL CLOSED — when the effective caveats
 ///   carry a counter-bearing cap but no counter store is available (unreachable
@@ -879,12 +926,12 @@ pub fn build_stream_post_input_hook(
     caveats: &InvocationCaveats,
     cost_per_chunk: Amount,
     counter_store: Option<&Arc<dyn crate::trust::CaveatCounterApi>>,
+    negotiated_adapter: Option<scp_protocol::economy::types::PaymentAdapterRef>,
+    target_did: Option<DID>,
+    invoker: DID,
+    now_secs: u64,
 ) -> Result<StreamPostInputBuild, crate::context::outlets::dispatch::OpenStreamRejection> {
     use scp_protocol::context::outlets::error_codes;
-
-    if !caveats.requires_post_input_check() {
-        return Ok((None, None));
-    }
 
     let reservation = if caveats.has_counter_bearing_caveat() {
         match counter_store {
@@ -907,28 +954,57 @@ pub fn build_stream_post_input_hook(
     };
 
     let caveats_owned = caveats.clone();
-    let hook: crate::context::outlets::invoke::CaveatPostInputCheck<'static> =
-        Box::new(move |input: &serde_json::Value| {
+    let hook: crate::context::outlets::invoke::CaveatPostInputCheck<'static> = Box::new(
+        move |input: &serde_json::Value| {
             let caveats = caveats_owned.clone();
             let input = input.clone();
+            let negotiated_adapter = negotiated_adapter.clone();
+            let target_did = target_did.clone();
+            let invoker = invoker.clone();
             Box::pin(async move {
-                caveats
-                    .check_invocation_local(&input, cost_per_chunk, None, None)
-                    .map_err(|err| {
-                        use scp_protocol::trust::caveats::CheckInvocationError;
-                        let message = err.to_string();
-                        match err {
-                            CheckInvocationError::InputSchemaViolation { .. } => {
-                                InvocationError::InputValidationFailed { message }
-                            }
-                            other => InvocationError::CaveatViolation {
-                                slug: other.slug().to_owned(),
-                                message,
+                use scp_protocol::context::outlets::guard::{
+                    CaveatLayer, CounterVerdict, EconomyLayer, GuardDetail, GuardInput,
+                    InboundLayer, OutboundLayer, ValueVerdict, evaluate_all_layers,
+                };
+                let value = ValueVerdict::check(
+                    &caveats,
+                    &input,
+                    cost_per_chunk,
+                    negotiated_adapter.as_ref(),
+                    target_did.as_ref(),
+                );
+                evaluate_all_layers(&GuardInput {
+                    now_secs,
+                    invoker: &invoker,
+                    input: &input,
+                    cost: cost_per_chunk,
+                    caveats: CaveatLayer::presented(
+                        &caveats,
+                        value,
+                        CounterVerdict::reserved_at_stream_open(),
+                    ),
+                    outbound: OutboundLayer::same_context(),
+                    inbound: InboundLayer::same_context(),
+                    economy: EconomyLayer::charged_from_stream_escrow(),
+                })
+                .map_err(|denial| {
+                    let message = denial.to_string();
+                    match denial.detail {
+                        GuardDetail::Caveat(
+                            scp_protocol::trust::caveats::CheckInvocationError::InputSchemaViolation {
+                                ..
                             },
-                        }
-                    })
+                        ) => InvocationError::InputValidationFailed { message },
+                        _ => crate::context::outlets::invoke::guard_denial_to_invocation_error(
+                            denial,
+                            &invoker,
+                            cost_per_chunk,
+                        ),
+                    }
+                })
             })
-        });
+        },
+    );
     Ok((Some(hook), reservation))
 }
 

@@ -2390,13 +2390,13 @@ pub enum OutletsCommand {
     /// its open-time per-kind `check_and_increment` back through this command
     /// via `crate::context::outlets::stream_counter_adapter::ActorClassSCaveatCounterAdapter`.
     ///
-    /// The handler runs [`crate::trust::CaveatCounters::try_consume`] against
+    /// The handler runs [`scp_protocol::trust::caveat_counters::CaveatCounters::try_consume`] against
     /// the owned `ClassSState.caveat_counters` record keyed by `ucan_cid`. An
     /// ADMITTED consume rides a fail-closed `commit_class_s_keep` (durable via
     /// the ADR-049 §9 snapshot); an EXHAUSTED consume mutates nothing and does
     /// NOT persist. The reply's outer `Result` carries the persist / transport
     /// infrastructure outcome; the inner `Result` carries the structured
-    /// [`crate::trust::CounterExhausted`] so the pump maps the precise §7.3.8
+    /// [`scp_protocol::trust::caveat_counters::CounterExhausted`] so the pump maps the precise §7.3.8
     /// slug (`maxCalls` / `amountMaxCumulative` / `rateWindow`).
     ReserveStreamCaveatCounter {
         /// Context identifier string.
@@ -2417,7 +2417,12 @@ pub enum OutletsCommand {
         now_secs: u64,
         /// Oneshot reply: outer `Result` = persist/transport infra outcome;
         /// inner `Result` = the structured admission decision.
-        reply: oneshot::Sender<Result<Result<(), crate::trust::CounterExhausted>, ContextError>>,
+        reply: oneshot::Sender<
+            Result<
+                Result<(), scp_protocol::trust::caveat_counters::CounterExhausted>,
+                ContextError,
+            >,
+        >,
     },
 
     /// Off-mailbox streaming §7.3.8 value-caveat counter RELEASE on actor-owned
@@ -2425,7 +2430,7 @@ pub enum OutletsCommand {
     /// reservation to the counter at close-time settlement (SCP R4 HIGH-1), or
     /// rolls back an earlier-kind increment when a later kind rejects the open.
     ///
-    /// The handler runs [`crate::trust::CaveatCounters::release`] (infallible /
+    /// The handler runs [`scp_protocol::trust::caveat_counters::CaveatCounters::release`] (infallible /
     /// saturating at `0`) against the owned record keyed by `ucan_cid` under a
     /// fail-closed `commit_class_s_keep`. The reply carries only the persist /
     /// transport infrastructure outcome — release itself never rejects.
@@ -2948,12 +2953,18 @@ pub struct PreparedAFields {
     /// `reserve_outlet_economy`
     /// mechanism so Prepare-A reuses the single-context reserve/settle split.
     pub reservation: crate::context::shared::outlets::OutletEconomyReservation,
+    /// The caller interface's `OutboundPolicy.require_provenance` (spec
+    /// §6.2.0.1), carried to Commit-B so the target refuses a response whose
+    /// receipt does not verify. `true` when the interface sets no policy (the
+    /// `OutboundPolicy` default).
+    pub require_provenance: bool,
 }
 
 impl std::fmt::Debug for PreparedAFields {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedAFields")
             .field("reservation", &self.reservation)
+            .field("require_provenance", &self.require_provenance)
             .finish()
     }
 }
@@ -2977,6 +2988,16 @@ pub struct PreparedBFields {
     /// B's re-derived inbound depth = `incoming chain_depth + 1` (spec §6.2.4
     /// "Chain-depth enforcement"). NOT the caller-asserted advisory depth.
     pub recorded_chain_depth: u8,
+    /// The target interface's `InboundPolicy` at Prepare-B, if it sets one.
+    /// The streaming seal task bounds the stream's data chunks by its
+    /// `max_response_bytes` (spec 06 §6.2.0.1); the unary Commit-B reads the
+    /// policy again on the target actor.
+    pub inbound_policy: Option<scp_protocol::context::outlets::interface::InboundPolicy>,
+    /// The invocation token the target resolved from its own store by
+    /// `ucan_proof_id` and validated: its caveats and CID. `None` for an
+    /// ungated outlet. The streaming open builds its §7.3.8 check and counter
+    /// reservation from it (spec 06 §6.2.0.1, the streaming paragraph).
+    pub caveat_binding: Option<crate::context::outlets::invoke::InvocationCaveatBinding>,
 }
 
 /// Carrier for a §6.2.4 saga POLICY rejection that rides the Prepare-phase
@@ -3170,8 +3191,22 @@ pub struct CommitBSettleOutcome {
 /// Reply-channel type alias for [`SagaPhaseMessage::CommitBReserve`].
 pub type CommitBReserveReply = oneshot::Sender<Result<CommitBReserveOutcome, ContextError>>;
 
+/// The result of a [`SagaPhaseMessage::CommitBSettle`]: the settled receipt
+/// and output, or the target's refusal of the response (spec §6.2.0.1 "Size
+/// and provenance checks": `SCP-SAGA-13071` for a response over
+/// `max_response_bytes`, `SCP-SAGA-13072` for a receipt that does not verify
+/// when `require_provenance` is set). A refusal captures and appends nothing;
+/// the FSM ends the saga `Aborted` without retrying.
+#[derive(Debug)]
+pub enum CommitBSettleResult {
+    /// The response passed the response layers and Commit-B landed.
+    Settled(CommitBSettleOutcome),
+    /// The target refused the response.
+    Refused(SagaReject),
+}
+
 /// Reply-channel type alias for [`SagaPhaseMessage::CommitBSettle`].
-pub type CommitBSettleReply = oneshot::Sender<Result<CommitBSettleOutcome, ContextError>>;
+pub type CommitBSettleReply = oneshot::Sender<Result<CommitBSettleResult, ContextError>>;
 
 /// Reply payload for [`SagaPhaseMessage::CommitBStreamSettle`] (ADR-061 seal
 /// phase; spec §6.2.5 streaming saga). The seal-close over the durable
@@ -3342,6 +3377,38 @@ pub struct PrepareBStreamingFields {
     pub economic_policy: Option<scp_protocol::economy::types::EconomicPolicy>,
 }
 
+/// The fields of [`SagaPhaseMessage::PrepareAStreaming`].
+#[derive(Debug, Clone)]
+pub struct PrepareAStreamingFields {
+    /// Durable saga identifier, for the refusal's diagnostics.
+    pub saga_id: scp_runtime_types::context::supervisor::saga_journal::SagaId,
+    /// Caller DID — the channel-authenticated initiator.
+    pub caller_did: scp_did::DID,
+    /// Context-local outlet registration id being invoked at the target.
+    pub outlet_registration_id: String,
+    /// The invocation UCAN's proof id in the caller's store, if the
+    /// invocation presents one.
+    pub ucan_proof_id: Option<String>,
+    /// The stream's open input, checked against the value caveats and
+    /// `max_payload_bytes`.
+    pub input: serde_json::Value,
+}
+
+/// Outcome of [`SagaPhaseMessage::PrepareAStreaming`].
+#[derive(Debug)]
+pub enum PrepareAStreamingOutcome {
+    /// Every request layer admitted and the two outbound windows were
+    /// consumed. `require_provenance` is the caller's
+    /// `OutboundPolicy.require_provenance` (`true` when no policy is set).
+    Admitted {
+        /// Whether the seal task refuses a chunk whose signature does not
+        /// verify with `SCP-SAGA-13072`.
+        require_provenance: bool,
+    },
+    /// A request layer refused; carries the structural `SCP-SAGA-13xxx` code.
+    Rejected(SagaReject),
+}
+
 /// See [`ContextCommand::SagaPhase`]. The per-phase messages the supervisor
 /// FSM dispatches to a participant actor for a cross-context outlet-invocation
 /// saga (spec §6.2.4). Each variant carries a typed `oneshot` reply.
@@ -3377,11 +3444,38 @@ pub enum SagaPhaseMessage {
         caller_did: scp_did::DID,
         /// Context-local outlet registration id being invoked at the target.
         outlet_registration_id: String,
+        /// The invocation UCAN's proof id in the caller's store, if the
+        /// invocation presents one. Prepare-A checks the attenuation of every
+        /// edge of its chain and reads its `nb` caveats for the invocation
+        /// guard (spec §6.2.4 "Prepare").
+        ucan_proof_id: Option<String>,
+        /// The invocation input the guard checks (value caveats and
+        /// `max_payload_bytes`).
+        input: serde_json::Value,
         /// Oneshot reply channel. A §6.2.4 policy reject rides
         /// `Ok(PrepareAOutcome::Rejected(SagaReject))` (carrying the structural
         /// `SCP-SAGA-13xxx` code); the `Err(ContextError)` channel carries only
         /// codeless mailbox / Class-S-persist failures.
         reply: oneshot::Sender<Result<PrepareAOutcome, ContextError>>,
+    },
+    /// Prepare-A of the streaming saga — runs on the LOCAL caller-context
+    /// actor before the target reserves the stream escrow (spec 06 §6.2.0.1
+    /// "Size and provenance checks", the streaming paragraph). Checks that the
+    /// caller holds `outlet:interface`, runs the invocation guard's request
+    /// layers (the presenting token's caveat time-box and value checks, the
+    /// `OutboundPolicy`: `allowed_callers`, both §6.2.0.2 windows and
+    /// `max_payload_bytes`), consumes the two windows only once the guard
+    /// admits, and replies the caller's `require_provenance` for the seal
+    /// task. It reserves no escrow: the stream escrow and the caveat counters
+    /// are reserved by the target at open.
+    PrepareAStreaming {
+        /// The caller-side request fields, boxed to keep this variant small.
+        fields: Box<PrepareAStreamingFields>,
+        /// Oneshot reply channel. A policy refusal rides
+        /// `Ok(PrepareAStreamingOutcome::Rejected(SagaReject))`; the
+        /// `Err(ContextError)` channel carries only mailbox and persist
+        /// failures.
+        reply: oneshot::Sender<Result<PrepareAStreamingOutcome, ContextError>>,
     },
     /// Prepare-B — runs on the LOCAL target-context actor. Resolves the UCAN
     /// proof and re-runs §7 validation re-bound to `caller_did` +
@@ -3476,6 +3570,10 @@ pub enum SagaPhaseMessage {
         /// the signer authorized for `target_context_id` per call, and the
         /// receipt is signed through it inside the turn (Decision 7a).
         target_signer: crate::context::actor::signer::CommandSigner,
+        /// The caller interface's `OutboundPolicy.require_provenance`, from
+        /// Prepare-A: when set, the target verifies the receipt it signed
+        /// before it captures or appends anything.
+        require_provenance: bool,
         /// Oneshot reply channel. See [`CommitBSettleReply`].
         reply: CommitBSettleReply,
     },

@@ -4550,18 +4550,26 @@ fn session_invoke_admits_a_supervisor_only_capability_holder() {
             .expect("the supervisor grants the capability, so the session invocation proceeds");
         let output: serde_json::Value =
             serde_json::from_str(&output_json).expect("the result is JSON text");
+        // The session invocation runs the guarded same-context invocation, so
+        // the text carries that path's echo-mode output, and the session
+        // counts the call.
         assert_eq!(
             output,
             serde_json::json!({
                 "outlet": outlet_id,
-                "session_id": session_id,
+                "context": ctx_id,
                 "status": "validated",
-                "call_count": 1,
-                "session_state": null,
+                "input_valid": true,
+                "invoker_did": invoker,
                 "validated_input": {"a": "x", "b": "y"},
             }),
             "the JSON text carries the echo-mode output unchanged"
         );
+        let call_count = runtime::with_context(scp.bridge_instance(), &ctx_id, |rt| {
+            Ok(rt.session_store.get(&session_id).map(|s| s.call_count))
+        })
+        .expect("the context is registered");
+        assert_eq!(call_count, Some(1), "the session counts the admitted call");
     });
 }
 
@@ -4603,109 +4611,6 @@ fn session_invoke_refuses_a_member_the_supervisor_did_not_grant() {
                 .contains("does not have invocation capability"),
             "the refusal must come from the capability gate: {err}"
         );
-    });
-}
-
-/// The cross-context source-capability gate refuses an invoker the source
-/// context's supervisor never granted an invocation capability, although the
-/// target context grants it and the UCAN is valid.
-///
-/// The companion to `cross_context_invoke_admits_a_supervisor_only_capability_holder`:
-/// this test goes red when the source gate stops refusing.
-#[cfg(all(feature = "testing", feature = "outlet-capability-test-grant"))]
-#[test]
-fn cross_context_invoke_refuses_a_source_member_the_supervisor_did_not_grant() {
-    Python::with_gil(|py| {
-        setup();
-        let scp = _scp_core::scp::PyScp::new_in_memory_for_test();
-        let owner = published_identity_did(py, &scp);
-        let invoker = published_identity_did(py, &scp);
-        runtime::init_context_manager_for_test(scp.bridge_instance())
-            .expect("the test supervisor initializes");
-        let (source_ctx, _source_outlet, _source_ucan) =
-            supervisor_only_member_context(py, &scp, &owner, &invoker, false);
-        let (target_ctx, target_outlet, target_ucan) =
-            supervisor_only_member_context(py, &scp, &owner, &invoker, true);
-
-        let input = PyDict::new(py);
-        input.set_item("a", "x").unwrap();
-        input.set_item("b", "y").unwrap();
-        let err = scp
-            .outlet_invoke_cross_context(
-                py,
-                &source_ctx,
-                &target_ctx,
-                &target_outlet,
-                &input.as_borrowed(),
-                &invoker,
-                &target_ucan,
-                1,
-                None,
-            )
-            .expect_err(
-                "the source supervisor grants no invocation capability, so the gate refuses",
-            );
-        assert!(
-            err.to_string()
-                .contains("does not have invocation capability"),
-            "the refusal must come from the source capability gate: {err}"
-        );
-    });
-}
-
-/// The cross-context source-capability gate admits an invoker whose capability
-/// exists ONLY in the source context's supervisor role state.
-///
-/// Past the gate the call checks chain
-/// depth, validates the input against the target outlet's schema, and answers in
-/// echo mode because the fixture registers no handler. The test asserts that
-/// echo-mode output, so a refusal at the gate or at any earlier check turns it red.
-#[cfg(all(feature = "testing", feature = "outlet-capability-test-grant"))]
-#[test]
-fn cross_context_invoke_admits_a_supervisor_only_capability_holder() {
-    Python::with_gil(|py| {
-        setup();
-        let scp = _scp_core::scp::PyScp::new_in_memory_for_test();
-        // Published BEFORE the supervisor is built, so the supervisor snapshots
-        // the document-backed resolver the UCAN signature check needs.
-        let owner = published_identity_did(py, &scp);
-        let invoker = published_identity_did(py, &scp);
-        runtime::init_context_manager_for_test(scp.bridge_instance())
-            .expect("the test supervisor initializes");
-        let (source_ctx, _source_outlet, _source_ucan) =
-            supervisor_only_member_context(py, &scp, &owner, &invoker, true);
-        let (target_ctx, target_outlet, target_ucan) =
-            supervisor_only_member_context(py, &scp, &owner, &invoker, true);
-
-        let input = PyDict::new(py);
-        input.set_item("a", "x").unwrap();
-        input.set_item("b", "y").unwrap();
-        let result = scp.outlet_invoke_cross_context(
-            py,
-            &source_ctx,
-            &target_ctx,
-            &target_outlet,
-            &input.as_borrowed(),
-            &invoker,
-            &target_ucan,
-            1,
-            None,
-        );
-        let output = result.expect(
-            "the source context's supervisor grants the capability, so the cross-context invocation proceeds",
-        );
-        let output = output.bind(py);
-        let field = |key: &str| -> String {
-            output
-                .get_item(key)
-                .expect("echo-mode output carries the requested key")
-                .extract()
-                .expect("echo-mode output values are strings")
-        };
-        assert_eq!(field("status"), "validated");
-        assert_eq!(field("source_context"), source_ctx);
-        assert_eq!(field("target_context"), target_ctx);
-        assert_eq!(field("outlet"), target_outlet);
     });
 }
 

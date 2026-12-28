@@ -71,10 +71,30 @@
 //! use scp_core::store::wrapping_key::store_wrapping_key_handle;
 //! ```
 //!
-//! Running a cross-context outlet invocation outside its saga:
+//! Running a cross-context outlet stream outside the streaming saga, through
+//! the deleted best-effort bridge or its Supervisor entry:
+//!
+//! ```compile_fail,E0432
+//! use scp_core::context::outlets::invoke::invoke_outlet_cross_context;
+//! ```
+//!
+//! ```compile_fail,E0599
+//! fn open(supervisor: &std::sync::Arc<scp_core::context::supervisor::Supervisor>) {
+//!     let _ = supervisor.open_outlet_stream_cross_context();
+//! }
+//! ```
+//!
+//! Running an outlet executor without the invocation guard (the dispatch pump
+//! calls it only after the guard admits):
 //!
 //! ```compile_fail,E0603
-//! use scp_core::context::outlets::invoke::invoke_outlet_cross_context;
+//! use scp_core::context::outlets::invoke::invoke_outlet;
+//! ```
+//!
+//! The same module's guarded helpers stay reachable:
+//!
+//! ```
+//! use scp_core::context::outlets::invoke::has_outlet_invocation_capability;
 //! ```
 //!
 //! Authorizing an outlet payment outside the invocation path:
@@ -292,9 +312,7 @@ pub mod context {
         pub use scp_runtime_core::context::outlets::invoke;
         pub use scp_runtime_core::context::outlets::invoke::{
             InvocationError, has_outlet_call_capability, has_outlet_invocation_capability,
-            has_outlet_query_capability, invoke_outlet, invoke_outlet_aggregating,
-            invoke_outlet_with_cancellation_aggregating, one_shot_to_stream,
-            validate_outlet_invocation_ucan,
+            has_outlet_query_capability, one_shot_to_stream, validate_outlet_invocation_ucan,
         };
         pub use scp_runtime_core::context::outlets::session;
         pub use scp_runtime_core::context::outlets::session::{

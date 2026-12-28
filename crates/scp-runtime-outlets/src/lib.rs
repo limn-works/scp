@@ -58,19 +58,9 @@ impl scp_runtime_core::context::domains::OutletsDomain for Outlets {
         reserve: scp_runtime_core::context::domains::ReserveOutletEconomyRequest<'_>,
     ) -> Result<
         scp_runtime_core::context::shared::outlets::OutletEconomyReservation,
-        scp_protocol::context::ContextError,
+        scp_runtime_core::context::shared::outlets::ReserveOutletError,
     > {
-        crate::helpers::reserve_outlet_economy(
-            cell,
-            deps,
-            reserve.context_id,
-            reserve.invoker_did,
-            reserve.spending_ucan,
-            reserve.caveat_binding,
-            reserve.input,
-            reserve.now_secs,
-        )
-        .await
+        crate::helpers::reserve_outlet_economy(cell, deps, reserve).await
     }
 
     async fn reverse_caller_reservation_record(

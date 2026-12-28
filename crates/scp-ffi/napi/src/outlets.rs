@@ -746,185 +746,6 @@ pub(crate) async fn outlet_verify_on(
 }
 
 // ---------------------------------------------------------------------------
-// Cross-context outlet invocation
-// ---------------------------------------------------------------------------
-
-/// Per-bridge-instance implementation of [`Scp::outlet_invoke_cross_context`](crate::scp::Scp::outlet_invoke_cross_context).
-///
-/// The target is named by its context id (spec 06 §6.2 `target_context`),
-/// not by a handle: its lifecycle gate asks the target's supervisor actor by
-/// that id, and its UCAN state is built from the ceiling of the role state
-/// that actor returns.
-///
-/// # Errors
-///
-/// `SCP-VALID-*` for a malformed `target_context_id`, `SCP-OUTLET-6011` when
-/// the target's actor does not report it `Active`, and the errors of the
-/// source gate, the chain-depth check and the UCAN pipeline.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn outlet_invoke_cross_context_on(
-    bi: &crate::runtime::NapiBridgeInstance,
-    source_handle: &NapiContextHandle,
-    target_context_id: String,
-    outlet_id: String,
-    input_json: String,
-    invoker_did: String,
-    ucan_token: String,
-    chain_depth: u8,
-    proof_tokens: Option<Vec<String>>,
-) -> napi::Result<String> {
-    crate::napi_check_handle!(&bi.core, source_handle);
-    scp_ffi_common::validate::validate_context_id(&target_context_id)
-        .map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
-    // Validate both contexts are active; the target gate also reads the target
-    // context's role state for the UCAN pipeline below.
-    let target_refusal = |msg: String| ScpNapiError::Outlet {
-        message: format!("cannot invoke cross-context outlet: {msg}"),
-        code: codes::OUTLET_6011.to_owned(),
-    };
-    crate::runtime::require_active_context_before_authz(
-        bi,
-        &source_handle.context_id(),
-        "use source context",
-        |msg| ScpNapiError::Outlet {
-            message: format!("cannot invoke cross-context outlet: {msg}"),
-            code: codes::OUTLET_6010.to_owned(),
-        },
-    )
-    .await
-    .map_err(napi::Error::from)?;
-
-    let target_role_state = crate::runtime::active_role_state_before_authz(
-        bi,
-        &target_context_id,
-        "use target context",
-        target_refusal,
-    )
-    .await
-    .map_err(napi::Error::from)?;
-
-    let source_context_id = source_handle.context_id();
-
-    // Validate chain depth (context-configurable, default 8 per ADR-043).
-    let max_chain_depth = {
-        let supervisor = crate::runtime::supervisor(bi)?;
-        let source_max = supervisor
-            .context_params(&source_context_id)
-            .await
-            .and_then(|p| p.max_chain_depth);
-        scp_core::provenance::attach::effective_max_chain_depth(source_max)
-    };
-    if chain_depth > max_chain_depth {
-        return Err(ScpNapiError::Outlet {
-            message: format!(
-                "cross-context chain depth {chain_depth} exceeds maximum {max_chain_depth}"
-            ),
-            code: codes::OUTLET_6012.to_owned(),
-        }
-        .into());
-    }
-
-    // Ensure target context UCAN state is registered, built from the ceiling
-    // of the role state the target's actor returned above.
-    let target_ceiling: Vec<String> = target_role_state
-        .ceiling()
-        .iter()
-        .map(|capability| capability.name().into_owned())
-        .collect();
-    crate::runtime::ensure_registered_id(bi, &target_context_id, &target_ceiling)?;
-
-    // Primary authorization: UCAN token validation via the full 11-step
-    // ADR-016 pipeline against the TARGET context's ceiling.
-    // See spec §6.2, §8, ADR-016, and issue #319.
-    let proof_resolver = crate::ucan::build_proof_resolver_from_tokens(proof_tokens.as_deref())
-        .map_err(|e| {
-            napi::Error::from(ScpNapiError::Permission {
-                message: format!("failed to build proof resolver: {e}"),
-                code: codes::PERM_3001.to_owned(),
-            })
-        })?;
-    validate_ucan_for_outlet(
-        bi,
-        &target_context_id,
-        &outlet_id,
-        &invoker_did,
-        &ucan_token,
-        &proof_resolver,
-        &target_role_state,
-    )
-    .map_err(napi::Error::from)?;
-
-    let input_value: serde_json::Value = serde_json::from_str(&input_json).map_err(|e| {
-        napi::Error::from(ScpNapiError::Outlet {
-            message: format!("invalid input JSON: {e}"),
-            code: codes::OUTLET_6002.to_owned(),
-        })
-    })?;
-
-    let output = crate::runtime::with_context(bi, &target_context_id, |rt| {
-        let registration =
-            rt.outlet_registry
-                .get(&outlet_id)
-                .ok_or_else(|| ScpNapiError::Outlet {
-                    message: format!(
-                        "outlet '{outlet_id}' not found in target context '{target_context_id}'"
-                    ),
-                    code: codes::OUTLET_6002.to_owned(),
-                })?;
-
-        // Validate input against the outlet's input schema.
-        scp_core::context::outlets::validate_value_against_schema(
-            &input_value,
-            &registration.schema.input_schema,
-        )
-        .map_err(|e| ScpNapiError::Outlet {
-            message: format!("input validation failed: {e}"),
-            code: codes::OUTLET_6002.to_owned(),
-        })?;
-
-        // Dispatch to handler or echo mode.
-        let output = if let Some(handler) = rt.outlet_handlers.get(&outlet_id) {
-            let handler = handler.clone();
-            let out = handler(input_value.clone()).map_err(|e| ScpNapiError::Outlet {
-                message: format!("cross-context outlet handler for '{outlet_id}' failed: {e}"),
-                code: codes::OUTLET_6002.to_owned(),
-            })?;
-
-            scp_core::context::outlets::validate_value_against_schema(
-                &out,
-                &registration.schema.output_schema,
-            )
-            .map_err(|msg| ScpNapiError::Outlet {
-                message: format!("output validation failed for outlet '{outlet_id}': {msg}"),
-                code: codes::OUTLET_6002.to_owned(),
-            })?;
-
-            out
-        } else {
-            serde_json::json!({
-                "outlet": outlet_id,
-                "source_context": source_context_id,
-                "target_context": target_context_id,
-                "status": "validated",
-                "chain_depth": chain_depth,
-                "invoker_did": invoker_did,
-                "validated_input": input_value,
-            })
-        };
-
-        Ok(output)
-    })
-    .map_err(napi::Error::from)?;
-
-    serde_json::to_string(&output).map_err(|e| {
-        napi::Error::from(ScpNapiError::Outlet {
-            message: format!("failed to serialize cross-context output: {e}"),
-            code: codes::OUTLET_6013.to_owned(),
-        })
-    })
-}
-
-// ---------------------------------------------------------------------------
 // Cross-context outlet-invocation saga (§6.2.4, ADR-049 §3a)
 // ---------------------------------------------------------------------------
 
@@ -1356,6 +1177,18 @@ pub(crate) async fn outlet_session_create_on(
 }
 
 /// Per-bridge-instance implementation of [`Scp::outlet_session_invoke`](crate::scp::Scp::outlet_session_invoke).
+///
+/// Resolves the session's outlet, refuses an absent or expired session, and
+/// then runs the call through [`outlet_invoke_on`], so it reaches the outlet
+/// only through `Supervisor::invoke_outlet_with_economy`, whose reserve runs
+/// the spec 07 §7.3.8 invocation guard. A successful call increments the
+/// session's call count.
+///
+/// # Errors
+///
+/// `SCP-OUTLET-6017` when the supervisor does not report the context `Active`,
+/// `SCP-OUTLET-6018` for an absent session, `SCP-OUTLET-6019` for an expired
+/// one, and every error `outlet_invoke_on` returns.
 pub(crate) async fn outlet_session_invoke_on(
     bi: &crate::runtime::NapiBridgeInstance,
     handle: &NapiContextHandle,
@@ -1368,7 +1201,7 @@ pub(crate) async fn outlet_session_invoke_on(
     crate::napi_check_handle!(&bi.core, handle);
     // The supervisor actor answers the lifecycle question, never the
     // handle's cached string — see `crate::runtime::active_role_state_before_authz`.
-    let role_state = crate::runtime::active_role_state_before_authz(
+    crate::runtime::active_role_state_before_authz(
         bi,
         &handle.context_id(),
         "invoke session in context",
@@ -1380,9 +1213,9 @@ pub(crate) async fn outlet_session_invoke_on(
     let context_id = handle.context_id();
     crate::runtime::ensure_registered(bi, handle)?;
 
-    // Look up the outlet_id from the session before UCAN validation so we can
-    // validate against the correct outlet capability.
-    let outlet_id_for_ucan = crate::runtime::with_context(bi, &context_id, |rt| {
+    // Resolve the session's outlet and refuse an expired session before the
+    // invocation consumes anything.
+    let outlet_id = crate::runtime::with_context(bi, &context_id, |rt| {
         let session = rt
             .session_store
             .get(&session_id)
@@ -1390,40 +1223,6 @@ pub(crate) async fn outlet_session_invoke_on(
                 message: format!("session '{session_id}' not found"),
                 code: codes::OUTLET_6018.to_owned(),
             })?;
-        Ok(session.outlet_id.clone())
-    })
-    .map_err(napi::Error::from)?;
-
-    // Primary authorization: UCAN token validation via the full 11-step
-    // ADR-016 pipeline. See spec §6.2, §8, ADR-016, and issue #319.
-    let proof_resolver = crate::ucan::build_proof_resolver_from_tokens(proof_tokens.as_deref())
-        .map_err(|e| {
-            napi::Error::from(ScpNapiError::Permission {
-                message: format!("failed to build proof resolver: {e}"),
-                code: codes::PERM_3001.to_owned(),
-            })
-        })?;
-    validate_ucan_for_outlet(
-        bi,
-        &context_id,
-        &outlet_id_for_ucan,
-        &invoker_did,
-        &ucan_token,
-        &proof_resolver,
-        &role_state,
-    )
-    .map_err(napi::Error::from)?;
-
-    let output = crate::runtime::with_context(bi, &context_id, |rt| {
-        let session = rt
-            .session_store
-            .get(&session_id)
-            .ok_or_else(|| ScpNapiError::Outlet {
-                message: format!("session '{session_id}' not found"),
-                code: codes::OUTLET_6018.to_owned(),
-            })?;
-
-        // Check expiry.
         let now_ms = scp_clock::SystemClock.now_millis();
         if session.is_expired(now_ms) {
             rt.session_store.remove(&session_id);
@@ -1432,65 +1231,33 @@ pub(crate) async fn outlet_session_invoke_on(
                 code: codes::OUTLET_6019.to_owned(),
             });
         }
-
-        let outlet_id = session.outlet_id.clone();
-        let current_state = session.state.clone();
-        let call_count = session.call_count;
-
-        let input_value: serde_json::Value =
-            serde_json::from_str(&input_json).map_err(|e| ScpNapiError::Outlet {
-                message: format!("invalid input JSON: {e}"),
-                code: codes::OUTLET_6002.to_owned(),
-            })?;
-
-        // Validate input against outlet's input schema if outlet is registered.
-        if let Some(registration) = rt.outlet_registry.get(&outlet_id) {
-            scp_core::context::outlets::validate_value_against_schema(
-                &input_value,
-                &registration.schema.input_schema,
-            )
-            .map_err(|e| ScpNapiError::Outlet {
-                message: format!("input validation failed: {e}"),
-                code: codes::OUTLET_6002.to_owned(),
-            })?;
-        }
-
-        // Execute via handler or echo mode.
-        let (new_state, output) = if let Some(handler) = rt.outlet_handlers.get(&outlet_id) {
-            let handler = handler.clone();
-            let out = handler(input_value).map_err(|e| ScpNapiError::Outlet {
-                message: format!("outlet handler for '{outlet_id}' failed: {e}"),
-                code: codes::OUTLET_6002.to_owned(),
-            })?;
-            (current_state, out)
-        } else {
-            let out = serde_json::json!({
-                "outlet": outlet_id,
-                "session_id": session_id,
-                "status": "validated",
-                "call_count": call_count + 1,
-                "invoker_did": invoker_did,
-                "validated_input": input_value,
-            });
-            (current_state, out)
-        };
-
-        // Update session state and increment call count.
-        if let Some(session) = rt.session_store.get_mut(&session_id) {
-            session.state = new_state;
-            session.call_count = session.call_count.saturating_add(1);
-        }
-
-        Ok(output)
+        Ok(session.outlet_id.clone())
     })
     .map_err(napi::Error::from)?;
 
-    serde_json::to_string(&output).map_err(|e| {
-        napi::Error::from(ScpNapiError::Outlet {
-            message: format!("failed to serialize session invoke output: {e}"),
-            code: codes::OUTLET_6020.to_owned(),
-        })
+    // The one guarded same-context path: UCAN validation, the caveat binding,
+    // and `Supervisor::invoke_outlet_with_economy` (spec 07 §7.3.8).
+    let output = outlet_invoke_on(
+        bi,
+        handle,
+        outlet_id,
+        input_json,
+        invoker_did,
+        ucan_token,
+        proof_tokens,
+        None,
+    )
+    .await?;
+
+    crate::runtime::with_context(bi, &context_id, |rt| {
+        if let Some(session) = rt.session_store.get_mut(&session_id) {
+            session.call_count = session.call_count.saturating_add(1);
+        }
+        Ok(())
     })
+    .map_err(napi::Error::from)?;
+
+    Ok(output)
 }
 
 /// Per-bridge-instance implementation of [`Scp::outlet_session_close`](crate::scp::Scp::outlet_session_close).

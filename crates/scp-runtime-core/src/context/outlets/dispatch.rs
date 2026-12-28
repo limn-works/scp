@@ -1657,13 +1657,13 @@ fn counter_error_to_open_rejection(err: &crate::trust::CounterError) -> OpenStre
     // `authorization.rate-exceeded`.
     let slug = match err {
         crate::trust::CounterError::Exhausted(exhausted) => match exhausted {
-            crate::trust::CounterExhausted::MaxCalls { .. } => {
+            scp_protocol::trust::caveat_counters::CounterExhausted::MaxCalls { .. } => {
                 error_codes::SLUG_AUTHORIZATION_DENIED
             }
-            crate::trust::CounterExhausted::AmountCumulative { .. } => {
+            scp_protocol::trust::caveat_counters::CounterExhausted::AmountCumulative { .. } => {
                 error_codes::SLUG_AUTHORIZATION_CUMULATIVE_EXCEEDED
             }
-            crate::trust::CounterExhausted::RateWindow { .. } => {
+            scp_protocol::trust::caveat_counters::CounterExhausted::RateWindow { .. } => {
                 error_codes::SLUG_AUTHORIZATION_RATE_EXCEEDED
             }
         },
@@ -2122,7 +2122,7 @@ fn spawn_pump_task(
 /// so shutdown waits for it (ADR-049 Decision 16).
 pub type StreamTask = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
 
-/// Maps a synchronous [`invoke_outlet`] open failure to its correct
+/// Maps a synchronous `invoke_outlet` open failure to its correct
 /// [`OpenStreamRejection`] class (#2196 error-masking fix).
 ///
 /// `invoke_outlet`'s synchronous validation (before the receiver is allocated)
@@ -2170,7 +2170,7 @@ fn invocation_error_to_open_rejection(err: &InvocationError) -> OpenStreamReject
 /// Runs the §5.4.5 round-5 5-step admission sequence, reserves escrow
 /// (Action outlets) or installs a zero-escrow ledger (Query / zero-cost
 /// outlets), pins the stream identity, builds the credit and cancel-ack
-/// trackers, calls [`invoke_outlet`] to launch the underlying executor
+/// trackers, calls `invoke_outlet` to launch the underlying executor
 /// pump, and spawns a wrapping pump task that consults the trackers in
 /// lockstep with chunk emission.
 ///
@@ -2178,7 +2178,7 @@ fn invocation_error_to_open_rejection(err: &InvocationError) -> OpenStreamReject
 ///
 /// Returns [`OpenStreamRejection`] for synchronous open-time failures
 /// (admission / escrow / estimate-bound). Synchronous failures from
-/// the underlying [`invoke_outlet`] (context not active, capability
+/// the underlying `invoke_outlet` (context not active, capability
 /// denial, schema) are translated into the open-time rejection
 /// envelope by the caller via
 /// [`OpenStreamRejection::to_open_error`].

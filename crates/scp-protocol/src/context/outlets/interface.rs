@@ -13,10 +13,24 @@
 //! 3. Target context admin calls [`accept_outlet_interface`] with an
 //!    [`InboundPolicy`] to accept.
 //! 4. Either context may call [`revoke_outlet_interface`] to tear down.
-//! 5. Participants invoke via [`invoke_cross_context`], which checks both
-//!    approvals, enforces dual rate limits, and records events in both contexts.
+//! 5. Participants invoke through the cross-context saga (spec §6.2.4), whose
+//!    invocation guard ([`super::guard::evaluate_all_layers`]) checks the
+//!    interface's policies and both rate limits.
 //!
 //! See ADR-010 in `.docs/adrs/phase-2.md` and spec §6.2.0.1, §6.2.0.2.
+//!
+//! No function here runs an outlet: the protocol-level cross-context
+//! invocation that ran one outside the saga's guard is gone.
+//!
+//! ```compile_fail,E0432
+//! use scp_protocol::context::outlets::interface::invoke_cross_context;
+//! ```
+//!
+//! The module's consent functions stay public:
+//!
+//! ```
+//! use scp_protocol::context::outlets::interface::accept_outlet_interface;
+//! ```
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -25,12 +39,11 @@ use scp_clock::Clock;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::lifecycle::{OutletStatus, sha256_json};
+use super::lifecycle::OutletStatus;
 use super::{DID, OutletError, OutletId, OutletKind, has_admin_role};
 use super::{OutletRegistrationTerms, OutletRegistry};
 use crate::context::roles::ContextRoleState;
 use crate::provenance::DataProvenance;
-use crate::provenance::attach::{SourceContextInfo, attach_provenance, effective_max_chain_depth};
 
 // ---------------------------------------------------------------------------
 // ContextId
@@ -216,7 +229,7 @@ impl OutletInterfaceDefaults {
 /// Policy set by the exposing context (Context A) for a outlet interface.
 ///
 /// Controls who can call through the interface and under what constraints.
-/// All fields are enforced in [`invoke_cross_context`]:
+/// The invocation guard ([`super::guard::evaluate_all_layers`]) enforces it:
 /// - `allowed_callers`: checked before execution (empty = any member).
 /// - `max_calls_per_minute`: enforced by the per-interface [`RateLimit`].
 /// - `max_payload_bytes`: request input size checked before execution.
@@ -230,13 +243,13 @@ impl OutletInterfaceDefaults {
 pub struct OutboundPolicy {
     /// DIDs in the source context authorized to use this interface.
     /// Empty means any member with the `OutletInterface` capability.
-    /// Enforced in [`invoke_cross_context`].
+    /// Enforced by the invocation guard.
     pub allowed_callers: Vec<DID>,
     /// Maximum calls per minute from the source context's perspective.
     /// Enforced by the per-interface [`RateLimit`].
     pub max_calls_per_minute: u32,
     /// Maximum request payload size in bytes. Default: 65536 (64 KiB).
-    /// Enforced in [`invoke_cross_context`] by checking serialized input size.
+    /// Enforced by the invocation guard on the input's canonical bytes.
     pub max_payload_bytes: u32,
     /// Whether responses must carry provenance. Default: true.
     /// Advisory: signals expectation to the calling context.
@@ -284,7 +297,7 @@ impl OutboundPolicy {
 /// Policy set by the consuming context (Context B) for a outlet interface.
 ///
 /// Controls which roles in the source context can call and response constraints.
-/// Fields are enforced in [`invoke_cross_context`]:
+/// The cross-context saga enforces it (spec §6.2.4):
 /// - `allowed_source_roles`: advisory — role-based filtering is enforced by
 ///   the source context's governance engine (via the kind-aware
 ///   `has_outlet_invocation_capability`), not repeated here. The field signals
@@ -307,7 +320,7 @@ pub struct InboundPolicy {
     /// Enforced by the per-interface [`RateLimit`].
     pub max_calls_per_minute: u32,
     /// Maximum response payload size in bytes. Default: 65536 (64 KiB).
-    /// Enforced in [`invoke_cross_context`] by checking serialized output size.
+    /// Enforced by the response layers on the output's canonical bytes.
     pub max_response_bytes: u32,
     /// Whether callers must present spending UCANs. Default: false.
     /// Advisory: UCAN validation happens at the governance layer.
@@ -987,7 +1000,7 @@ impl RateLimit {
             // base window resets (handled above at the window-expiry check).
 
             // Lazily anchor the burst window to the first actual burst call,
-            // not construction/base-window-reset time (#588 R2-01).
+            // not construction/base-window-reset time.
             if self.burst_count == 0 {
                 self.burst_window_start = now;
             }
@@ -1008,6 +1021,18 @@ impl RateLimit {
         } else {
             false
         }
+    }
+
+    /// Reports whether [`Self::check_and_increment`] would admit a call now,
+    /// without consuming anything.
+    ///
+    /// Runs the same step on a copy of the window (a handful of integers), so
+    /// the verdict cannot drift from the consume. The invocation guard
+    /// (`context::outlets::guard`) evaluates this verdict; the runtime calls
+    /// [`Self::check_and_increment`] only after the guard admits.
+    #[must_use]
+    pub fn would_admit(&self, clock: &dyn Clock) -> bool {
+        self.clone().check_and_increment(clock)
     }
 
     /// Returns the number of seconds until the current window resets.
@@ -1159,7 +1184,70 @@ impl PerCallerRateLimit {
                 burst_count: 0,
                 burst_window_start: now,
             });
+        Self::admit_step(
+            state,
+            self.max_calls_per_caller,
+            self.burst_allowance,
+            self.burst_window,
+            now,
+            window_ms,
+        )
+    }
 
+    /// Reports whether [`Self::check_and_increment`] would admit `caller_did`
+    /// now, without consuming anything or evicting any caller.
+    ///
+    /// Runs the same capacity rule and the same per-caller step as the
+    /// consume, on a copy of the one caller's state, so the verdict cannot
+    /// drift from the consume. The invocation guard
+    /// (`context::outlets::guard`) evaluates this verdict; the runtime calls
+    /// [`Self::check_and_increment`] only after the guard admits.
+    #[must_use]
+    pub fn would_admit(&self, caller_did: &DID, clock: &dyn Clock) -> bool {
+        let now = clock.now_millis();
+        let window_ms = u64::try_from(self.window.as_millis()).unwrap_or(u64::MAX);
+        if self.callers.len() >= MAX_TRACKED_CALLERS && !self.callers.contains_key(caller_did) {
+            // The consume evicts expired callers first; count the survivors.
+            let live = self
+                .callers
+                .values()
+                .filter(|s| now.saturating_sub(s.window_start) < window_ms)
+                .count();
+            if live >= MAX_TRACKED_CALLERS {
+                return false;
+            }
+        }
+        let mut state = self
+            .callers
+            .get(caller_did)
+            .cloned()
+            .unwrap_or(CallerState {
+                count: 0,
+                window_start: now,
+                burst_count: 0,
+                burst_window_start: now,
+            });
+        Self::admit_step(
+            &mut state,
+            self.max_calls_per_caller,
+            self.burst_allowance,
+            self.burst_window,
+            now,
+            window_ms,
+        )
+    }
+
+    /// One caller's window step: reset an expired window, then take a base
+    /// call or a burst call (spec §6.2.0.2). Shared by
+    /// [`Self::check_and_increment`] and [`Self::would_admit`].
+    fn admit_step(
+        state: &mut CallerState,
+        max_calls_per_caller: u64,
+        burst_allowance: u32,
+        burst_window: Duration,
+        now: u64,
+        window_ms: u64,
+    ) -> bool {
         // If the window has expired for this caller, reset both base and burst.
         if now.saturating_sub(state.window_start) >= window_ms {
             state.count = 0;
@@ -1168,10 +1256,10 @@ impl PerCallerRateLimit {
             state.burst_window_start = now;
         }
 
-        if state.count < self.max_calls_per_caller {
+        if state.count < max_calls_per_caller {
             state.count += 1;
             true
-        } else if self.burst_allowance > 0 {
+        } else if burst_allowance > 0 {
             // Base limit exhausted — try burst allowance (spec §6.2.0.2).
             // The burst window is a deadline: all burst calls must occur within
             // burst_window of the FIRST burst call. Once burst_allowance is
@@ -1179,19 +1267,19 @@ impl PerCallerRateLimit {
             // base window resets (handled above at the window-expiry check).
 
             // Lazily anchor the burst window to the first actual burst call,
-            // not construction/base-window-reset time (#588 R2-01).
+            // not construction/base-window-reset time.
             if state.burst_count == 0 {
                 state.burst_window_start = now;
             }
 
-            let burst_window_ms = self.burst_window.as_millis() as u64;
+            let burst_window_ms = u64::try_from(burst_window.as_millis()).unwrap_or(u64::MAX);
 
             // If the burst window has expired, burst is dead until base resets.
             if now.saturating_sub(state.burst_window_start) >= burst_window_ms {
                 return false;
             }
 
-            if state.burst_count < self.burst_allowance {
+            if state.burst_count < burst_allowance {
                 state.burst_count += 1;
                 true
             } else {
@@ -1264,6 +1352,171 @@ pub struct OutletInterface {
     pub outbound_policy: Option<OutboundPolicy>,
     /// Inbound policy set by the target context (§6.2.0.1).
     pub inbound_policy: Option<InboundPolicy>,
+}
+
+/// The verdict of an interface's §6.2.0.2 outbound windows for one caller.
+///
+/// Only [`OutletInterface::outbound_rate_verdict`] produces one, and it is
+/// neither `Copy` nor `Clone`, so one verdict reaches one guard input. A
+/// holder reads it:
+///
+/// ```
+/// use scp_protocol::context::outlets::interface::RateVerdict;
+/// fn admits(verdict: &RateVerdict) -> bool {
+///     verdict.result().is_ok()
+/// }
+/// ```
+///
+/// but cannot duplicate it:
+///
+/// ```compile_fail,E0599
+/// use scp_protocol::context::outlets::interface::RateVerdict;
+/// fn twice(verdict: RateVerdict) -> (RateVerdict, RateVerdict) {
+///     (verdict.clone(), verdict)
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct RateVerdict(Result<(), super::guard::RateExhausted>);
+
+impl RateVerdict {
+    /// `Ok(())` when both windows admit, else the first that refuses.
+    ///
+    /// # Errors
+    ///
+    /// The [`RateExhausted`](super::guard::RateExhausted) window.
+    pub const fn result(&self) -> Result<(), super::guard::RateExhausted> {
+        self.0
+    }
+
+    /// A verdict for the guard's unit tests, which state window results the
+    /// interface would produce.
+    #[cfg(test)]
+    pub(super) const fn for_guard_test(result: Result<(), super::guard::RateExhausted>) -> Self {
+        Self(result)
+    }
+}
+
+impl OutletInterface {
+    /// The §6.2.0.2 verdict of this interface's outbound windows for
+    /// `caller_did` now, without consuming anything: the per-interface window
+    /// first, then the per-caller window. A window the interface does not
+    /// configure admits. The invocation guard
+    /// ([`super::guard::evaluate_all_layers`]) reads this verdict; the caller
+    /// consumes both windows with [`Self::consume_outbound_windows`] only
+    /// after the guard admits.
+    ///
+    /// The verdict names the first window that would refuse the call.
+    #[must_use]
+    pub fn outbound_rate_verdict(&self, caller_did: &DID, clock: &dyn Clock) -> RateVerdict {
+        RateVerdict(self.outbound_windows_admit(caller_did, clock))
+    }
+
+    fn outbound_windows_admit(
+        &self,
+        caller_did: &DID,
+        clock: &dyn Clock,
+    ) -> Result<(), super::guard::RateExhausted> {
+        if let Some(rate_limit) = &self.rate_limit
+            && !rate_limit.would_admit(clock)
+        {
+            return Err(super::guard::RateExhausted::Interface {
+                retry_after_secs: rate_limit.retry_after_secs(clock),
+            });
+        }
+        if let Some(per_caller) = &self.per_caller_rate_limit
+            && !per_caller.would_admit(caller_did, clock)
+        {
+            return Err(super::guard::RateExhausted::Caller {
+                retry_after_secs: per_caller.retry_after_secs_for(caller_did, clock),
+            });
+        }
+        Ok(())
+    }
+
+    /// Consumes one unit of each configured §6.2.0.2 outbound window for
+    /// `caller_did`, both or neither: it checks both windows first and
+    /// increments them only when both admit. Called in the same synchronous
+    /// step as the invocation guard that admitted on
+    /// [`Self::outbound_rate_verdict`].
+    ///
+    /// The returned [`OutboundWindowsTaken`] holds both windows as they stood
+    /// before the consume. Dropping it keeps the consume; a caller whose call
+    /// is refused after the consume (spec 06 §6.2.0.1: "A refused call
+    /// consumes nothing, the escrow refusal included") hands it to
+    /// [`Self::release_outbound_windows`].
+    ///
+    /// # Errors
+    ///
+    /// The window that refused, when the windows moved between the verdict
+    /// and the consume; neither window is then consumed.
+    pub fn consume_outbound_windows(
+        &mut self,
+        caller_did: &DID,
+        clock: &dyn Clock,
+    ) -> Result<OutboundWindowsTaken, super::guard::RateExhausted> {
+        self.outbound_windows_admit(caller_did, clock)?;
+        let taken = OutboundWindowsTaken {
+            caller: caller_did.clone(),
+            rate_limit: self.rate_limit.clone(),
+            caller_state: self
+                .per_caller_rate_limit
+                .as_ref()
+                .and_then(|per_caller| per_caller.callers.get(caller_did).cloned()),
+        };
+        if let Some(rate_limit) = self.rate_limit.as_mut()
+            && !rate_limit.check_and_increment(clock)
+        {
+            return Err(super::guard::RateExhausted::Interface {
+                retry_after_secs: rate_limit.retry_after_secs(clock),
+            });
+        }
+        if let Some(per_caller) = self.per_caller_rate_limit.as_mut()
+            && !per_caller.check_and_increment(caller_did, clock)
+        {
+            return Err(super::guard::RateExhausted::Caller {
+                retry_after_secs: per_caller.retry_after_secs_for(caller_did, clock),
+            });
+        }
+        Ok(taken)
+    }
+
+    /// Returns the two outbound windows a refused call consumed: the
+    /// per-interface window and `taken`'s caller's entry in the per-caller
+    /// window go back to the state [`Self::consume_outbound_windows`] found.
+    /// The caller runs it in the same actor turn as the consume, so no other
+    /// call's consume lies between them.
+    pub fn release_outbound_windows(&mut self, taken: OutboundWindowsTaken) {
+        let OutboundWindowsTaken {
+            caller,
+            rate_limit,
+            caller_state,
+        } = taken;
+        self.rate_limit = rate_limit;
+        if let Some(per_caller) = self.per_caller_rate_limit.as_mut() {
+            match caller_state {
+                Some(state) => {
+                    per_caller.callers.insert(caller, state);
+                }
+                None => {
+                    per_caller.callers.remove(&caller);
+                }
+            }
+        }
+    }
+}
+
+/// An interface's two §6.2.0.2 outbound windows for one caller before a
+/// consume.
+///
+/// [`OutletInterface::consume_outbound_windows`] returns it, so a call
+/// refused after the consume can return both windows
+/// ([`OutletInterface::release_outbound_windows`]). Neither `Copy` nor
+/// `Clone`: one consume is released at most once.
+#[derive(Debug, PartialEq, Eq)]
+pub struct OutboundWindowsTaken {
+    caller: DID,
+    rate_limit: Option<RateLimit>,
+    caller_state: Option<CallerState>,
 }
 
 /// Spec §6.2.0.1 step-4 `AcceptOutletInterface` governance-action payload.
@@ -1362,9 +1615,7 @@ pub struct CrossContextOutletEvent {
     pub output_hash: Option<String>,
     /// Provenance metadata for this cross-context data flow (§7.7.1).
     ///
-    /// Attached automatically by [`invoke_cross_context`] from the source
-    /// context's [`SourceContextInfo`]. Records origin, counterparties,
-    /// chain depth, and economic provenance.
+    /// Records origin, counterparties, chain depth, and economic provenance.
     pub provenance: Option<DataProvenance>,
 }
 
@@ -1659,289 +1910,6 @@ pub fn accept_outlet_interface_with_kind(
 }
 
 // ---------------------------------------------------------------------------
-// invoke_cross_context
-// ---------------------------------------------------------------------------
-
-/// Invokes a outlet across context boundaries.
-///
-/// Performs the following checks:
-/// 1. Chain depth against the source context's configured max (spec §24.4).
-/// 2. Both `approved_by_source` and `approved_by_target` must be `true`.
-/// 3. Per-interface rate limit is checked (spec §6.2.0.2).
-/// 4. Per-caller rate limit is checked independently (spec §6.2.0.2).
-/// 5. Source context governance checks outbound (invoker has outlet invoke
-///    capability in source context).
-/// 6. Target context governance checks inbound (outlet exists in target
-///    registry and target context is active).
-///
-/// Returns the outlet output along with event payloads for both the source
-/// and target event logs.
-///
-/// # Arguments
-///
-/// * `source_context` - The source context handle.
-/// * `interface` - The cross-context outlet interface (mutated for rate limit
-///   tracking).
-/// * `input` - JSON input to pass to the outlet.
-/// * `invoker_did` - The DID of the participant invoking the outlet.
-/// * `source_role_state` - Source context role state for governance checks.
-/// * `target_registry` - Target context outlet registry.
-/// * `chain_depth` - Current cross-context chain depth (0 for first hop).
-/// * `executor` - Synchronous executor for the outlet (returns Result).
-///
-/// # Errors
-///
-/// Returns [`OutletError::ChainDepthExceeded`] if `chain_depth` exceeds the
-/// source context's effective max chain depth (default 8 per ADR-043).
-/// Returns [`OutletError::InterfaceNotApproved`] if either context has not
-/// approved the interface.
-/// Returns [`OutletError::InterfaceRateLimited`] if either the per-interface
-/// or per-caller rate limit is exceeded.
-/// Returns [`OutletError::InterfaceCallerNotAllowed`] if the invoker is not
-/// in the outbound policy's `allowed_callers` list.
-/// Returns [`OutletError::InterfacePayloadTooLarge`] if the serialized input
-/// exceeds the outbound policy's `max_payload_bytes`.
-/// Returns [`OutletError::InterfaceResponseTooLarge`] if the serialized output
-/// exceeds the inbound policy's `max_response_bytes`.
-/// Returns [`OutletError::InterfaceAdminRequired`] if the invoker lacks the
-/// required capability in the source context.
-#[allow(clippy::too_many_arguments)]
-pub fn invoke_cross_context<F>(
-    source_context_id: &str,
-    source_max_chain_depth: Option<u8>,
-    interface: &mut OutletInterface,
-    input: &serde_json::Value,
-    invoker_did: &DID,
-    source_role_state: &ContextRoleState,
-    target_registry: &OutletRegistry,
-    chain_depth: u8,
-    executor: F,
-    clock: &dyn Clock,
-    source_context_info: &SourceContextInfo,
-) -> Result<
-    (
-        serde_json::Value,
-        CrossContextOutletEvent,
-        CrossContextOutletEvent,
-    ),
-    OutletError,
->
-where
-    F: FnOnce(&serde_json::Value) -> Result<serde_json::Value, String>,
-{
-    // 0. Enforce chain depth limit from the source context's configured max
-    // (spec §24.4). Falls back to DEFAULT_MAX_CHAIN_DEPTH (8) when unconfigured (ADR-043).
-    let max_depth = effective_max_chain_depth(source_max_chain_depth);
-    if chain_depth > max_depth {
-        return Err(OutletError::ChainDepthExceeded {
-            depth: chain_depth,
-            max_depth,
-        });
-    }
-
-    // 1. Both sides must have approved.
-    if !interface.approved_by_source || !interface.approved_by_target {
-        return Err(OutletError::InterfaceNotApproved {
-            source_approved: interface.approved_by_source,
-            target_approved: interface.approved_by_target,
-        });
-    }
-
-    // Verify the source context matches the interface.
-    if interface.source_context != source_context_id {
-        return Err(OutletError::InterfaceContextMismatch {
-            expected: interface.source_context.clone(),
-            actual: source_context_id.to_owned(),
-        });
-    }
-
-    // 2. Check per-interface rate limit (spec §6.2.0.2).
-    #[allow(clippy::cast_possible_truncation)]
-    if let Some(ref mut rate_limit) = interface.rate_limit
-        && !rate_limit.check_and_increment(clock)
-    {
-        // Window durations are always far below u64::MAX milliseconds.
-        let window_ms = rate_limit.window.as_millis() as u64;
-        let retry_after_secs = rate_limit.retry_after_secs(clock);
-        return Err(OutletError::InterfaceRateLimited {
-            max_calls: rate_limit.max_calls,
-            window_ms,
-            retry_after_secs,
-        });
-    }
-
-    // 3. Check per-caller rate limit independently (spec §6.2.0.2).
-    #[allow(clippy::cast_possible_truncation)]
-    if let Some(ref mut per_caller_rl) = interface.per_caller_rate_limit
-        && !per_caller_rl.check_and_increment(invoker_did, clock)
-    {
-        let window_ms = per_caller_rl.window.as_millis() as u64;
-        let retry_after_secs = per_caller_rl.retry_after_secs_for(invoker_did, clock);
-        return Err(OutletError::InterfaceRateLimited {
-            max_calls: per_caller_rl.max_calls_per_caller,
-            window_ms,
-            retry_after_secs,
-        });
-    }
-
-    // 4. Outbound policy enforcement (§6.2.0.1): allowed_callers and payload size.
-    if let Some(ref outbound) = interface.outbound_policy {
-        // allowed_callers: empty means any member with OutletInterface capability.
-        if !outbound.allowed_callers.is_empty() && !outbound.allowed_callers.contains(invoker_did) {
-            return Err(OutletError::InterfaceCallerNotAllowed {
-                did: invoker_did.to_string(),
-            });
-        }
-
-        // max_payload_bytes: check serialized input size.
-        let input_bytes = serde_json::to_vec(input).unwrap_or_default();
-        if input_bytes.len() > outbound.max_payload_bytes as usize {
-            return Err(OutletError::InterfacePayloadTooLarge {
-                actual: input_bytes.len(),
-                max: outbound.max_payload_bytes,
-            });
-        }
-    }
-
-    // 5. Source context governance: the invoker (a member of the SOURCE context)
-    // must hold the kind-appropriate split capability for the TARGET outlet.
-    // JUDGMENT: this gate authorizes initiating a cross-context call to the
-    // TARGET outlet — it gates THAT outlet's invocation, not a distinct
-    // source-only authority — so per spec §5.4.2 the two stems stay independent
-    // on this surface too: a Query target requires OutletQuery(id)/OutletQueryAll
-    // and an Action target requires OutletCall(id)/OutletCallAll. The target
-    // registry is the authority for the outlet's kind; an outlet absent from it
-    // defaults to the Action stem so the existence check in step 6 produces the
-    // OutletNotFound error rather than this gate.
-    let target_kind = target_registry
-        .get(&interface.outlet_id)
-        .map_or(OutletKind::Action, |registration| registration.kind);
-    if !super::has_outlet_invocation_capability(
-        source_role_state,
-        invoker_did,
-        &interface.outlet_id,
-        target_kind,
-    ) {
-        return Err(OutletError::InterfaceInvokerNotAuthorized {
-            did: invoker_did.to_string(),
-            outlet_id: interface.outlet_id.clone(),
-        });
-    }
-
-    // 6. Target context governance: outlet must exist in target registry.
-    if !target_registry.contains(&interface.outlet_id) {
-        return Err(OutletError::OutletNotFound {
-            outlet_id: interface.outlet_id.clone(),
-        });
-    }
-
-    // 7. Execute the outlet.
-    let output =
-        executor(input).map_err(|msg| OutletError::InterfaceExecutionFailed { message: msg })?;
-
-    // 8. Inbound policy enforcement (§6.2.0.1): response payload size.
-    if let Some(ref inbound) = interface.inbound_policy {
-        let response_bytes = serde_json::to_vec(&output).unwrap_or_default();
-        if response_bytes.len() > inbound.max_response_bytes as usize {
-            return Err(OutletError::InterfaceResponseTooLarge {
-                actual: response_bytes.len(),
-                max: inbound.max_response_bytes,
-            });
-        }
-    }
-
-    // 9. Attach provenance (§7.7.1, §24.3).
-    let provenance =
-        build_invocation_provenance(source_context_info, &interface.target_context, chain_depth);
-
-    // 10. Build event payloads for both contexts.
-    let (source_event, target_event) =
-        build_cross_context_events(interface, input, &output, invoker_did, &provenance)?;
-
-    Ok((output, source_event, target_event))
-}
-
-/// Constructs [`DataProvenance`] for a cross-context outlet invocation (§7.7.1).
-///
-/// When `chain_depth > 0`, synthesizes a minimal existing provenance record so
-/// [`attach_provenance`] correctly increments the chain depth and extends the
-/// chain path. On the first hop (`chain_depth == 0`), no existing provenance
-/// is passed and `chain_depth` starts at 0.
-fn build_invocation_provenance(
-    source_context_info: &SourceContextInfo,
-    target_context: &ContextId,
-    chain_depth: u8,
-) -> DataProvenance {
-    let existing = if chain_depth > 0 {
-        Some(DataProvenance {
-            source_context: source_context_info.context_id.clone(),
-            source_type: source_context_info.source_type,
-            counterparties: Vec::new(),
-            purpose: None,
-            discovery_method: source_context_info.discovery_method.clone(),
-            age: source_context_info.data_age,
-            memory_scope: source_context_info.memory_scope,
-            chain_depth: chain_depth.saturating_sub(1),
-            chain_path: None,
-            payment_amount: None,
-            payment_adapter: None,
-            payment_receipt_id: None,
-        })
-    } else {
-        None
-    };
-
-    attach_provenance(
-        source_context_info,
-        target_context,
-        existing.as_ref(),
-        None, // pseudonym key — applied upstream by the context manager
-        None, // payment info — not available at this layer
-    )
-}
-
-/// Builds matched event payloads for the source and target contexts of a
-/// cross-context outlet invocation. Both events share the same `request_id`.
-fn build_cross_context_events(
-    interface: &OutletInterface,
-    input: &serde_json::Value,
-    output: &serde_json::Value,
-    invoker_did: &DID,
-    provenance: &DataProvenance,
-) -> Result<(CrossContextOutletEvent, CrossContextOutletEvent), OutletError> {
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let input_hash = sha256_json(input)?;
-    let output_hash = Some(sha256_json(output)?);
-
-    let source_event = CrossContextOutletEvent {
-        request_id: request_id.clone(),
-        outlet_id: interface.outlet_id.clone(),
-        source_context: interface.source_context.clone(),
-        target_context: interface.target_context.clone(),
-        invoker_did: invoker_did.to_owned(),
-        status: OutletStatus::Success,
-        input_hash: input_hash.clone(),
-        output_hash: output_hash.clone(),
-        provenance: Some(provenance.clone()),
-    };
-
-    let target_event = CrossContextOutletEvent {
-        request_id,
-        outlet_id: interface.outlet_id.clone(),
-        source_context: interface.source_context.clone(),
-        target_context: interface.target_context.clone(),
-        invoker_did: invoker_did.to_owned(),
-        status: OutletStatus::Success,
-        input_hash,
-        output_hash,
-        provenance: Some(provenance.clone()),
-    };
-
-    Ok((source_event, target_event))
-}
-
-// ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1951,12 +1919,8 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
-    use crate::context::MemoryScope;
     use crate::context::outlets::registry::{OutletRegistry, OutletSchema, register_outlet};
     use crate::context::roles::{Capability, CapabilityCeiling, ContextRoleState, RoleDefinition};
-    use crate::provenance::attach::SourceContextInfo;
-    use crate::provenance::evaluate::{SourceContextState, evaluate_quality};
-    use crate::provenance::{CounterpartyPolicy, DiscoveryMethod, SourceType};
 
     // -----------------------------------------------------------------------
     // Test helpers
@@ -2060,33 +2024,6 @@ mod tests {
         };
         register_outlet(&mut registry, role_state, registration, registrant_did).unwrap();
         registry
-    }
-
-    /// Creates a test `SourceContextInfo` for a given context ID and member DID.
-    fn test_source_context_info(context_id: &str, member_did: &str) -> SourceContextInfo {
-        SourceContextInfo {
-            context_id: context_id.to_owned(),
-            source_type: SourceType::Persistent,
-            memory_scope: MemoryScope::Full,
-            members: vec![DID::from(member_did)],
-            discovery_method: DiscoveryMethod::OutOfBand,
-            data_age: Duration::from_secs(0),
-            purpose: Some("cross-context outlet invocation".to_owned()),
-            counterparty_policy: CounterpartyPolicy::Full,
-        }
-    }
-
-    /// Simple synchronous executor that adds two numbers.
-    fn add_executor(input: &serde_json::Value) -> Result<serde_json::Value, String> {
-        let a = input
-            .get("a")
-            .and_then(serde_json::Value::as_f64)
-            .ok_or_else(|| "missing field 'a'".to_owned())?;
-        let b = input
-            .get("b")
-            .and_then(serde_json::Value::as_f64)
-            .ok_or_else(|| "missing field 'b'".to_owned())?;
-        Ok(serde_json::json!({"result": a + b}))
     }
 
     // -----------------------------------------------------------------------
@@ -2338,459 +2275,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // invoke_cross_context: happy path
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn invoke_cross_context_succeeds_with_full_approval() {
-        let admin_did = "did:dht:z6MkAdmin";
-        let source_role_state = test_role_state("ctx-source", admin_did);
-        let source_context = test_context_id("ctx-source");
-        let target_role_state = test_role_state("ctx-target", admin_did);
-        let target_registry = setup_registry_with_outlet(&target_role_state, admin_did);
-
-        let mut interface = OutletInterface {
-            source_context: "ctx-source".to_owned(),
-            target_context: "ctx-target".to_owned(),
-            outlet_id: "calculator".to_owned(),
-            rate_limit: None,
-            inbound_rate_limit: None,
-            per_caller_rate_limit: None,
-            approved_by_source: true,
-            approved_by_target: true,
-            outbound_policy: None,
-            inbound_policy: None,
-        };
-
-        let input = serde_json::json!({"a": 3, "b": 4});
-        let (output, source_event, target_event) = invoke_cross_context(
-            &source_context,
-            None,
-            &mut interface,
-            &input,
-            &DID::from(admin_did),
-            &source_role_state,
-            &target_registry,
-            0,
-            add_executor,
-            &scp_clock::SystemClock,
-            &test_source_context_info("ctx-source", admin_did),
-        )
-        .unwrap();
-
-        assert_eq!(output, serde_json::json!({"result": 7.0}));
-
-        // Both events should record the cross-context call.
-        assert_eq!(source_event.outlet_id, "calculator");
-        assert_eq!(source_event.source_context, "ctx-source");
-        assert_eq!(source_event.target_context, "ctx-target");
-        assert_eq!(source_event.invoker_did, admin_did);
-        assert_eq!(source_event.status, OutletStatus::Success);
-        assert!(!source_event.input_hash.is_empty());
-        assert!(source_event.output_hash.is_some());
-
-        assert_eq!(target_event.outlet_id, "calculator");
-        assert_eq!(target_event.source_context, "ctx-source");
-        assert_eq!(target_event.target_context, "ctx-target");
-        assert_eq!(target_event.invoker_did, admin_did);
-
-        // Both events share the same request_id.
-        assert_eq!(source_event.request_id, target_event.request_id);
-    }
-
-    // -----------------------------------------------------------------------
-    // invoke_cross_context: fails when only one side approved
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn invoke_cross_context_fails_when_only_source_approved() {
-        let admin_did = "did:dht:z6MkAdmin";
-        let source_role_state = test_role_state("ctx-source", admin_did);
-        let source_context = test_context_id("ctx-source");
-        let target_role_state = test_role_state("ctx-target", admin_did);
-        let target_registry = setup_registry_with_outlet(&target_role_state, admin_did);
-
-        let mut interface = OutletInterface {
-            source_context: "ctx-source".to_owned(),
-            target_context: "ctx-target".to_owned(),
-            outlet_id: "calculator".to_owned(),
-            rate_limit: None,
-            inbound_rate_limit: None,
-            per_caller_rate_limit: None,
-            approved_by_source: true,
-            approved_by_target: false, // Target has NOT approved
-            outbound_policy: None,
-            inbound_policy: None,
-        };
-
-        let result = invoke_cross_context(
-            &source_context,
-            None,
-            &mut interface,
-            &serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(admin_did),
-            &source_role_state,
-            &target_registry,
-            0,
-            add_executor,
-            &scp_clock::SystemClock,
-            &test_source_context_info("ctx-source", admin_did),
-        );
-
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                OutletError::InterfaceNotApproved {
-                    source_approved: true,
-                    target_approved: false,
-                }
-            ),
-            "expected InterfaceNotApproved, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn invoke_cross_context_fails_when_only_target_approved() {
-        let admin_did = "did:dht:z6MkAdmin";
-        let source_role_state = test_role_state("ctx-source", admin_did);
-        let source_context = test_context_id("ctx-source");
-        let target_role_state = test_role_state("ctx-target", admin_did);
-        let target_registry = setup_registry_with_outlet(&target_role_state, admin_did);
-
-        let mut interface = OutletInterface {
-            source_context: "ctx-source".to_owned(),
-            target_context: "ctx-target".to_owned(),
-            outlet_id: "calculator".to_owned(),
-            rate_limit: None,
-            inbound_rate_limit: None,
-            per_caller_rate_limit: None,
-            approved_by_source: false, // Source has NOT approved
-            approved_by_target: true,
-            outbound_policy: None,
-            inbound_policy: None,
-        };
-
-        let result = invoke_cross_context(
-            &source_context,
-            None,
-            &mut interface,
-            &serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(admin_did),
-            &source_role_state,
-            &target_registry,
-            0,
-            add_executor,
-            &scp_clock::SystemClock,
-            &test_source_context_info("ctx-source", admin_did),
-        );
-
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                OutletError::InterfaceNotApproved {
-                    source_approved: false,
-                    target_approved: true,
-                }
-            ),
-            "expected InterfaceNotApproved, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn invoke_cross_context_fails_when_neither_side_approved() {
-        let admin_did = "did:dht:z6MkAdmin";
-        let source_role_state = test_role_state("ctx-source", admin_did);
-        let source_context = test_context_id("ctx-source");
-        let target_role_state = test_role_state("ctx-target", admin_did);
-        let target_registry = setup_registry_with_outlet(&target_role_state, admin_did);
-
-        let mut interface = OutletInterface {
-            source_context: "ctx-source".to_owned(),
-            target_context: "ctx-target".to_owned(),
-            outlet_id: "calculator".to_owned(),
-            rate_limit: None,
-            inbound_rate_limit: None,
-            per_caller_rate_limit: None,
-            approved_by_source: false,
-            approved_by_target: false,
-            outbound_policy: None,
-            inbound_policy: None,
-        };
-
-        let result = invoke_cross_context(
-            &source_context,
-            None,
-            &mut interface,
-            &serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(admin_did),
-            &source_role_state,
-            &target_registry,
-            0,
-            add_executor,
-            &scp_clock::SystemClock,
-            &test_source_context_info("ctx-source", admin_did),
-        );
-
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            OutletError::InterfaceNotApproved { .. }
-        ));
-    }
-
-    // -----------------------------------------------------------------------
-    // invoke_cross_context: rate limiting rejects calls beyond limit
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn invoke_cross_context_rate_limiting_rejects_beyond_limit() {
-        let admin_did = "did:dht:z6MkAdmin";
-        let source_role_state = test_role_state("ctx-source", admin_did);
-        let source_context = test_context_id("ctx-source");
-        let target_role_state = test_role_state("ctx-target", admin_did);
-        let target_registry = setup_registry_with_outlet(&target_role_state, admin_did);
-
-        let mut interface = OutletInterface {
-            source_context: "ctx-source".to_owned(),
-            target_context: "ctx-target".to_owned(),
-            outlet_id: "calculator".to_owned(),
-            // Zero burst to test base limit rejection.
-            rate_limit: Some(RateLimit::with_burst(
-                2,
-                Duration::from_hours(1),
-                0,
-                Duration::from_secs(1),
-                &scp_clock::SystemClock,
-            )),
-            inbound_rate_limit: None,
-            per_caller_rate_limit: None,
-            approved_by_source: true,
-            approved_by_target: true,
-            outbound_policy: None,
-            inbound_policy: None,
-        };
-
-        let input = serde_json::json!({"a": 1, "b": 2});
-
-        // First call: should succeed.
-        let result1 = invoke_cross_context(
-            &source_context,
-            None,
-            &mut interface,
-            &input,
-            &DID::from(admin_did),
-            &source_role_state,
-            &target_registry,
-            0,
-            add_executor,
-            &scp_clock::SystemClock,
-            &test_source_context_info("ctx-source", admin_did),
-        );
-        assert!(result1.is_ok(), "first call should succeed");
-
-        // Second call: should succeed (at limit).
-        let result2 = invoke_cross_context(
-            &source_context,
-            None,
-            &mut interface,
-            &input,
-            &DID::from(admin_did),
-            &source_role_state,
-            &target_registry,
-            0,
-            add_executor,
-            &scp_clock::SystemClock,
-            &test_source_context_info("ctx-source", admin_did),
-        );
-        assert!(result2.is_ok(), "second call should succeed");
-
-        // Third call: should be rejected (over limit).
-        let result3 = invoke_cross_context(
-            &source_context,
-            None,
-            &mut interface,
-            &input,
-            &DID::from(admin_did),
-            &source_role_state,
-            &target_registry,
-            0,
-            add_executor,
-            &scp_clock::SystemClock,
-            &test_source_context_info("ctx-source", admin_did),
-        );
-        assert!(result3.is_err());
-        let err = result3.unwrap_err();
-        assert!(
-            matches!(err, OutletError::InterfaceRateLimited { max_calls: 2, .. }),
-            "expected InterfaceRateLimited, got {err:?}"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // invoke_cross_context: both event logs record the call
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn invoke_cross_context_both_event_logs_record_provenance() {
-        let admin_did = "did:dht:z6MkAdmin";
-        let source_role_state = test_role_state("ctx-source", admin_did);
-        let source_context = test_context_id("ctx-source");
-        let target_role_state = test_role_state("ctx-target", admin_did);
-        let target_registry = setup_registry_with_outlet(&target_role_state, admin_did);
-
-        let mut interface = OutletInterface {
-            source_context: "ctx-source".to_owned(),
-            target_context: "ctx-target".to_owned(),
-            outlet_id: "calculator".to_owned(),
-            rate_limit: None,
-            inbound_rate_limit: None,
-            per_caller_rate_limit: None,
-            approved_by_source: true,
-            approved_by_target: true,
-            outbound_policy: None,
-            inbound_policy: None,
-        };
-
-        let input = serde_json::json!({"a": 10, "b": 20});
-        let (output, source_event, target_event) = invoke_cross_context(
-            &source_context,
-            None,
-            &mut interface,
-            &input,
-            &DID::from(admin_did),
-            &source_role_state,
-            &target_registry,
-            0,
-            add_executor,
-            &scp_clock::SystemClock,
-            &test_source_context_info("ctx-source", admin_did),
-        )
-        .unwrap();
-
-        // Verify provenance in source event.
-        assert_eq!(source_event.invoker_did, admin_did);
-        assert_eq!(source_event.source_context, "ctx-source");
-        assert_eq!(source_event.target_context, "ctx-target");
-        assert_eq!(source_event.status, OutletStatus::Success);
-
-        // Verify provenance in target event.
-        assert_eq!(target_event.invoker_did, admin_did);
-        assert_eq!(target_event.source_context, "ctx-source");
-        assert_eq!(target_event.target_context, "ctx-target");
-        assert_eq!(target_event.status, OutletStatus::Success);
-
-        // Both events have correct hashes.
-        let expected_input_hash = sha256_json(&input).unwrap();
-        let expected_output_hash = sha256_json(&output).unwrap();
-        assert_eq!(source_event.input_hash, expected_input_hash);
-        assert_eq!(source_event.output_hash, Some(expected_output_hash.clone()));
-        assert_eq!(target_event.input_hash, expected_input_hash);
-        assert_eq!(target_event.output_hash, Some(expected_output_hash));
-
-        // Events share the same request_id for correlation.
-        assert_eq!(source_event.request_id, target_event.request_id);
-        // Request IDs are UUID v4 format.
-        assert_eq!(source_event.request_id.len(), 36);
-    }
-
-    // -----------------------------------------------------------------------
-    // invoke_cross_context: invoker without capability
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn invoke_cross_context_rejects_invoker_without_capability() {
-        let admin_did = "did:dht:z6MkAdmin";
-        let member_did = "did:dht:z6MkMember";
-        let source_role_state =
-            test_role_state_with_non_admin_member("ctx-source", admin_did, member_did);
-        let source_context = test_context_id("ctx-source");
-        let target_role_state = test_role_state("ctx-target", admin_did);
-        let target_registry = setup_registry_with_outlet(&target_role_state, admin_did);
-
-        let mut interface = OutletInterface {
-            source_context: "ctx-source".to_owned(),
-            target_context: "ctx-target".to_owned(),
-            outlet_id: "calculator".to_owned(),
-            rate_limit: None,
-            inbound_rate_limit: None,
-            per_caller_rate_limit: None,
-            approved_by_source: true,
-            approved_by_target: true,
-            outbound_policy: None,
-            inbound_policy: None,
-        };
-
-        let result = invoke_cross_context(
-            &source_context,
-            None,
-            &mut interface,
-            &serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(member_did),
-            &source_role_state,
-            &target_registry,
-            0,
-            add_executor,
-            &scp_clock::SystemClock,
-            &test_source_context_info("ctx-source", admin_did),
-        );
-
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            OutletError::InterfaceInvokerNotAuthorized { .. }
-        ));
-    }
-
-    // -----------------------------------------------------------------------
-    // invoke_cross_context: outlet not found in target
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn invoke_cross_context_rejects_when_outlet_not_in_target_registry() {
-        let admin_did = "did:dht:z6MkAdmin";
-        let source_role_state = test_role_state("ctx-source", admin_did);
-        let source_context = test_context_id("ctx-source");
-        let target_registry = OutletRegistry::new(); // Empty target registry
-
-        let mut interface = OutletInterface {
-            source_context: "ctx-source".to_owned(),
-            target_context: "ctx-target".to_owned(),
-            outlet_id: "calculator".to_owned(),
-            rate_limit: None,
-            inbound_rate_limit: None,
-            per_caller_rate_limit: None,
-            approved_by_source: true,
-            approved_by_target: true,
-            outbound_policy: None,
-            inbound_policy: None,
-        };
-
-        let result = invoke_cross_context(
-            &source_context,
-            None,
-            &mut interface,
-            &serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(admin_did),
-            &source_role_state,
-            &target_registry,
-            0,
-            add_executor,
-            &scp_clock::SystemClock,
-            &test_source_context_info("ctx-source", admin_did),
-        );
-
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            OutletError::OutletNotFound { .. }
-        ));
-    }
-
-    // -----------------------------------------------------------------------
     // RateLimit: window reset
     // -----------------------------------------------------------------------
 
@@ -2891,154 +2375,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // invoke_cross_context: chain depth exceeded
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn invoke_cross_context_rejects_chain_depth_exceeding_max() {
-        let admin_did = "did:dht:z6MkAdmin";
-        let source_role_state = test_role_state("ctx-source", admin_did);
-        let source_context = test_context_id("ctx-source");
-        let target_role_state = test_role_state("ctx-target", admin_did);
-        let target_registry = setup_registry_with_outlet(&target_role_state, admin_did);
-
-        let mut interface = OutletInterface {
-            source_context: "ctx-source".to_owned(),
-            target_context: "ctx-target".to_owned(),
-            outlet_id: "calculator".to_owned(),
-            rate_limit: None,
-            inbound_rate_limit: None,
-            per_caller_rate_limit: None,
-            approved_by_source: true,
-            approved_by_target: true,
-            outbound_policy: None,
-            inbound_policy: None,
-        };
-
-        // Chain depth 9 exceeds DEFAULT_MAX_CHAIN_DEPTH (8).
-        let result = invoke_cross_context(
-            &source_context,
-            None,
-            &mut interface,
-            &serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(admin_did),
-            &source_role_state,
-            &target_registry,
-            9,
-            add_executor,
-            &scp_clock::SystemClock,
-            &test_source_context_info("ctx-source", admin_did),
-        );
-
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                OutletError::ChainDepthExceeded {
-                    depth: 9,
-                    max_depth: 8,
-                }
-            ),
-            "expected ChainDepthExceeded, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn invoke_cross_context_allows_chain_depth_at_max() {
-        let admin_did = "did:dht:z6MkAdmin";
-        let source_role_state = test_role_state("ctx-source", admin_did);
-        let source_context = test_context_id("ctx-source");
-        let target_role_state = test_role_state("ctx-target", admin_did);
-        let target_registry = setup_registry_with_outlet(&target_role_state, admin_did);
-
-        let mut interface = OutletInterface {
-            source_context: "ctx-source".to_owned(),
-            target_context: "ctx-target".to_owned(),
-            outlet_id: "calculator".to_owned(),
-            rate_limit: None,
-            inbound_rate_limit: None,
-            per_caller_rate_limit: None,
-            approved_by_source: true,
-            approved_by_target: true,
-            outbound_policy: None,
-            inbound_policy: None,
-        };
-
-        // Chain depth 8 == DEFAULT_MAX_CHAIN_DEPTH, should succeed.
-        let result = invoke_cross_context(
-            &source_context,
-            None,
-            &mut interface,
-            &serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(admin_did),
-            &source_role_state,
-            &target_registry,
-            8,
-            add_executor,
-            &scp_clock::SystemClock,
-            &test_source_context_info("ctx-source", admin_did),
-        );
-
-        assert!(
-            result.is_ok(),
-            "chain depth at max should succeed: {result:?}"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // invoke_cross_context: executor failure propagates
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn invoke_cross_context_executor_failure_propagates() {
-        let admin_did = "did:dht:z6MkAdmin";
-        let source_role_state = test_role_state("ctx-source", admin_did);
-        let source_context = test_context_id("ctx-source");
-        let target_role_state = test_role_state("ctx-target", admin_did);
-        let target_registry = setup_registry_with_outlet(&target_role_state, admin_did);
-
-        let mut interface = OutletInterface {
-            source_context: "ctx-source".to_owned(),
-            target_context: "ctx-target".to_owned(),
-            outlet_id: "calculator".to_owned(),
-            rate_limit: None,
-            inbound_rate_limit: None,
-            per_caller_rate_limit: None,
-            approved_by_source: true,
-            approved_by_target: true,
-            outbound_policy: None,
-            inbound_policy: None,
-        };
-
-        let failing_executor = |_input: &serde_json::Value| -> Result<serde_json::Value, String> {
-            Err("computation failed".to_owned())
-        };
-
-        let result = invoke_cross_context(
-            &source_context,
-            None,
-            &mut interface,
-            &serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(admin_did),
-            &source_role_state,
-            &target_registry,
-            0,
-            failing_executor,
-            &scp_clock::SystemClock,
-            &test_source_context_info("ctx-source", admin_did),
-        );
-
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            matches!(err, OutletError::InterfaceExecutionFailed { .. }),
-            "expected InterfaceExecutionFailed, got {err:?}"
-        );
-        assert!(err.to_string().contains("computation failed"));
-    }
-
-    // -----------------------------------------------------------------------
     // OutboundPolicy / InboundPolicy defaults
     // -----------------------------------------------------------------------
 
@@ -3115,6 +2451,116 @@ mod tests {
         assert!(!rl.check_and_increment(&bob, &scp_clock::SystemClock));
     }
 
+    /// The two §6.2.0.2 windows are consumed both or neither: a per-caller
+    /// window with no budget left refuses the call, and the per-interface
+    /// window, which would admit, is left unconsumed.
+    #[test]
+    fn consume_outbound_windows_consumes_both_or_neither() {
+        let alice: DID = "did:dht:z6MkAlice".into();
+        let mut interface = OutletInterface {
+            source_context: "ctx-source".to_owned(),
+            target_context: "ctx-target".to_owned(),
+            outlet_id: "calculator".to_owned(),
+            rate_limit: Some(RateLimit::with_burst(
+                5,
+                Duration::from_hours(1),
+                0,
+                Duration::from_secs(1),
+                &scp_clock::SystemClock,
+            )),
+            inbound_rate_limit: None,
+            per_caller_rate_limit: Some(PerCallerRateLimit::with_burst(
+                0,
+                Duration::from_hours(1),
+                0,
+                Duration::from_secs(1),
+            )),
+            approved_by_source: true,
+            approved_by_target: true,
+            outbound_policy: None,
+            inbound_policy: None,
+        };
+        assert!(matches!(
+            interface.consume_outbound_windows(&alice, &scp_clock::SystemClock),
+            Err(crate::context::outlets::guard::RateExhausted::Caller { .. })
+        ));
+        assert_eq!(
+            interface.rate_limit.as_ref().map(|r| r.current_count),
+            Some(0),
+            "the per-interface window is not consumed when the per-caller window refuses"
+        );
+        assert!(
+            interface
+                .outbound_rate_verdict(&alice, &scp_clock::SystemClock)
+                .result()
+                .is_err()
+        );
+
+        interface.per_caller_rate_limit = None;
+        let _kept = interface
+            .consume_outbound_windows(&alice, &scp_clock::SystemClock)
+            .expect("both windows admit");
+        assert_eq!(
+            interface.rate_limit.as_ref().map(|r| r.current_count),
+            Some(1)
+        );
+    }
+
+    /// A released consume returns both windows: the per-interface count and
+    /// the caller's per-caller entry are as the consume found them, for a
+    /// caller the per-caller window had never seen and for one it had.
+    #[test]
+    fn release_outbound_windows_returns_both_windows() {
+        let alice: DID = "did:dht:z6MkAlice".into();
+        let mut interface = OutletInterface {
+            source_context: "ctx-source".to_owned(),
+            target_context: "ctx-target".to_owned(),
+            outlet_id: "calculator".to_owned(),
+            rate_limit: Some(RateLimit::with_burst(
+                5,
+                Duration::from_hours(1),
+                0,
+                Duration::from_secs(1),
+                &scp_clock::SystemClock,
+            )),
+            inbound_rate_limit: None,
+            per_caller_rate_limit: Some(PerCallerRateLimit::with_burst(
+                5,
+                Duration::from_hours(1),
+                0,
+                Duration::from_secs(1),
+            )),
+            approved_by_source: true,
+            approved_by_target: true,
+            outbound_policy: None,
+            inbound_policy: None,
+        };
+        let fresh = interface.clone();
+        let taken = interface
+            .consume_outbound_windows(&alice, &scp_clock::SystemClock)
+            .expect("both windows admit");
+        assert_ne!(interface, fresh, "the consume moved both windows");
+        interface.release_outbound_windows(taken);
+        assert_eq!(interface, fresh, "an unseen caller leaves no entry behind");
+
+        let _kept = interface
+            .consume_outbound_windows(&alice, &scp_clock::SystemClock)
+            .expect("both windows admit");
+        let seen = interface.clone();
+        let taken = interface
+            .consume_outbound_windows(&alice, &scp_clock::SystemClock)
+            .expect("both windows admit");
+        assert_eq!(
+            interface
+                .per_caller_rate_limit
+                .as_ref()
+                .map(|p| p.callers[&alice].count),
+            Some(2)
+        );
+        interface.release_outbound_windows(taken);
+        assert_eq!(interface, seen, "a seen caller's entry is restored");
+    }
+
     #[test]
     fn per_caller_rate_limit_window_reset() {
         // Use a long window so CI timing can't cause spurious resets.
@@ -3189,73 +2635,6 @@ mod tests {
     // -----------------------------------------------------------------------
     // Chain depth reads from context config
     // -----------------------------------------------------------------------
-
-    #[test]
-    fn invoke_cross_context_uses_context_configured_chain_depth() {
-        let admin_did = "did:dht:z6MkAdmin";
-        let source_role_state = test_role_state("ctx-source", admin_did);
-        // Context with max_chain_depth = 1.
-        let source_context = "ctx-source".to_owned();
-        let source_max_chain_depth = Some(1u8);
-        let target_role_state = test_role_state("ctx-target", admin_did);
-        let target_registry = setup_registry_with_outlet(&target_role_state, admin_did);
-
-        let mut interface = OutletInterface {
-            source_context: "ctx-source".to_owned(),
-            target_context: "ctx-target".to_owned(),
-            outlet_id: "calculator".to_owned(),
-            rate_limit: None,
-            inbound_rate_limit: None,
-            per_caller_rate_limit: None,
-            approved_by_source: true,
-            approved_by_target: true,
-            outbound_policy: None,
-            inbound_policy: None,
-        };
-
-        // Depth 1 should succeed (at limit).
-        let result = invoke_cross_context(
-            &source_context,
-            source_max_chain_depth,
-            &mut interface,
-            &serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(admin_did),
-            &source_role_state,
-            &target_registry,
-            1,
-            add_executor,
-            &scp_clock::SystemClock,
-            &test_source_context_info("ctx-source", admin_did),
-        );
-        assert!(result.is_ok());
-
-        // Depth 2 should fail (exceeds configured max of 1).
-        let result = invoke_cross_context(
-            &source_context,
-            source_max_chain_depth,
-            &mut interface,
-            &serde_json::json!({"a": 1, "b": 2}),
-            &DID::from(admin_did),
-            &source_role_state,
-            &target_registry,
-            2,
-            add_executor,
-            &scp_clock::SystemClock,
-            &test_source_context_info("ctx-source", admin_did),
-        );
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                OutletError::ChainDepthExceeded {
-                    depth: 2,
-                    max_depth: 1
-                }
-            ),
-            "expected ChainDepthExceeded with depth=2, max=1, got {err:?}"
-        );
-    }
 
     // -----------------------------------------------------------------------
     // Revocation event
@@ -3435,94 +2814,6 @@ mod tests {
         assert_eq!(rl.burst_allowance, MAX_BURST_ALLOWANCE);
     }
 
-    #[test]
-    fn invoke_cross_context_burst_allows_calls_above_limit() {
-        let admin_did = "did:dht:z6MkAdmin";
-        let source_role_state = test_role_state("ctx-source", admin_did);
-        let source_context = test_context_id("ctx-source");
-        let target_role_state = test_role_state("ctx-target", admin_did);
-        let target_registry = setup_registry_with_outlet(&target_role_state, admin_did);
-
-        // Base limit: 2 calls, burst allowance: 5.
-        let mut interface = OutletInterface {
-            source_context: "ctx-source".to_owned(),
-            target_context: "ctx-target".to_owned(),
-            outlet_id: "calculator".to_owned(),
-            rate_limit: Some(RateLimit::with_burst(
-                2,
-                Duration::from_hours(1),
-                5,
-                Duration::from_secs(1),
-                &scp_clock::SystemClock,
-            )),
-            inbound_rate_limit: None,
-            per_caller_rate_limit: None,
-            approved_by_source: true,
-            approved_by_target: true,
-            outbound_policy: None,
-            inbound_policy: None,
-        };
-
-        let input = serde_json::json!({"a": 1, "b": 2});
-
-        // First 2 calls: within base limit.
-        for i in 0..2 {
-            let result = invoke_cross_context(
-                &source_context,
-                None,
-                &mut interface,
-                &input,
-                &DID::from(admin_did),
-                &source_role_state,
-                &target_registry,
-                0,
-                add_executor,
-                &scp_clock::SystemClock,
-                &test_source_context_info("ctx-source", admin_did),
-            );
-            assert!(result.is_ok(), "base call {i} should succeed");
-        }
-
-        // Next 5 calls: within burst allowance.
-        for i in 0..5 {
-            let result = invoke_cross_context(
-                &source_context,
-                None,
-                &mut interface,
-                &input,
-                &DID::from(admin_did),
-                &source_role_state,
-                &target_registry,
-                0,
-                add_executor,
-                &scp_clock::SystemClock,
-                &test_source_context_info("ctx-source", admin_did),
-            );
-            assert!(result.is_ok(), "burst call {i} should succeed");
-        }
-
-        // 8th call: exceeds burst allowance.
-        let result = invoke_cross_context(
-            &source_context,
-            None,
-            &mut interface,
-            &input,
-            &DID::from(admin_did),
-            &source_role_state,
-            &target_registry,
-            0,
-            add_executor,
-            &scp_clock::SystemClock,
-            &test_source_context_info("ctx-source", admin_did),
-        );
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            matches!(err, OutletError::InterfaceRateLimited { max_calls: 2, .. }),
-            "expected InterfaceRateLimited, got {err:?}"
-        );
-    }
-
     // -----------------------------------------------------------------------
     // Burst window expiry within base window (F-06, #588)
     // -----------------------------------------------------------------------
@@ -3687,133 +2978,6 @@ mod tests {
         assert!(
             !rl.check_and_increment(&alice, &scp_clock::SystemClock),
             "per-caller burst must NOT renew after burst window expires within base window"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // invoke_cross_context: provenance attachment (§7.7.1)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn invoke_cross_context_attaches_provenance_with_correct_source_context() {
-        let admin_did = "did:dht:z6MkAdmin";
-        let source_role_state = test_role_state("ctx-source", admin_did);
-        let source_context = test_context_id("ctx-source");
-        let target_role_state = test_role_state("ctx-target", admin_did);
-        let target_registry = setup_registry_with_outlet(&target_role_state, admin_did);
-
-        let mut interface = OutletInterface {
-            source_context: "ctx-source".to_owned(),
-            target_context: "ctx-target".to_owned(),
-            outlet_id: "calculator".to_owned(),
-            rate_limit: None,
-            inbound_rate_limit: None,
-            per_caller_rate_limit: None,
-            approved_by_source: true,
-            approved_by_target: true,
-            outbound_policy: None,
-            inbound_policy: None,
-        };
-
-        let src_info = SourceContextInfo {
-            context_id: "ctx-source".to_owned(),
-            source_type: SourceType::Persistent,
-            memory_scope: MemoryScope::Full,
-            members: vec![DID::from(admin_did)],
-            discovery_method: DiscoveryMethod::OutOfBand,
-            data_age: Duration::from_secs(0),
-            purpose: Some("test invocation".to_owned()),
-            counterparty_policy: CounterpartyPolicy::Full,
-        };
-
-        let input = serde_json::json!({"a": 5, "b": 10});
-        let (_output, source_event, target_event) = invoke_cross_context(
-            &source_context,
-            None,
-            &mut interface,
-            &input,
-            &DID::from(admin_did),
-            &source_role_state,
-            &target_registry,
-            0,
-            add_executor,
-            &scp_clock::SystemClock,
-            &src_info,
-        )
-        .unwrap();
-
-        // Both events carry provenance.
-        let prov = source_event.provenance.as_ref().unwrap();
-        assert_eq!(prov.source_context, "ctx-source");
-        assert_eq!(prov.source_type, SourceType::Persistent);
-        assert_eq!(prov.memory_scope, MemoryScope::Full);
-        assert_eq!(prov.chain_depth, 0);
-        assert!(prov.chain_path.is_none());
-        assert_eq!(prov.purpose, Some("test invocation".to_owned()));
-        // Counterparties include the admin DID (Full policy).
-        assert_eq!(prov.counterparties, vec![DID::from(admin_did)]);
-
-        // Target event carries the same provenance.
-        let target_prov = target_event.provenance.as_ref().unwrap();
-        assert_eq!(target_prov.source_context, "ctx-source");
-        assert_eq!(target_prov.chain_depth, 0);
-    }
-
-    #[test]
-    fn invoke_cross_context_provenance_evaluates_to_persistent_verifiable() {
-        let admin_did = "did:dht:z6MkAdmin";
-        let source_role_state = test_role_state("ctx-source", admin_did);
-        let source_context = test_context_id("ctx-source");
-        let target_role_state = test_role_state("ctx-target", admin_did);
-        let target_registry = setup_registry_with_outlet(&target_role_state, admin_did);
-
-        let mut interface = OutletInterface {
-            source_context: "ctx-source".to_owned(),
-            target_context: "ctx-target".to_owned(),
-            outlet_id: "calculator".to_owned(),
-            rate_limit: None,
-            inbound_rate_limit: None,
-            per_caller_rate_limit: None,
-            approved_by_source: true,
-            approved_by_target: true,
-            outbound_policy: None,
-            inbound_policy: None,
-        };
-
-        let src_info = SourceContextInfo {
-            context_id: "ctx-source".to_owned(),
-            source_type: SourceType::Persistent,
-            memory_scope: MemoryScope::Full,
-            members: vec![DID::from(admin_did)],
-            discovery_method: DiscoveryMethod::OutOfBand,
-            data_age: Duration::from_secs(0),
-            purpose: None,
-            counterparty_policy: CounterpartyPolicy::Full,
-        };
-
-        let input = serde_json::json!({"a": 1, "b": 2});
-        let (_output, source_event, _target_event) = invoke_cross_context(
-            &source_context,
-            None,
-            &mut interface,
-            &input,
-            &DID::from(admin_did),
-            &source_role_state,
-            &target_registry,
-            0,
-            add_executor,
-            &scp_clock::SystemClock,
-            &src_info,
-        )
-        .unwrap();
-
-        // Evaluate quality: persistent source, active context -> PersistentVerifiable.
-        let prov = source_event.provenance.as_ref().unwrap();
-        let quality = evaluate_quality(Some(prov), &SourceContextState::Active);
-        assert_eq!(
-            quality,
-            crate::provenance::ProvenanceQuality::PersistentVerifiable,
-            "persistent + active source should evaluate to PersistentVerifiable"
         );
     }
 

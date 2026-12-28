@@ -17,6 +17,8 @@
 
 use scp_crypto::CustodyFailure;
 use scp_protocol::context::builder::ContextCreationError;
+#[cfg(feature = "resolvers")]
+use scp_protocol::context::outlets::errors::DetailBody;
 use scp_protocol::context::{CeilingDeclaration, ContextError};
 
 use crate::error_codes as codes;
@@ -186,8 +188,59 @@ pub fn coded_creation_failure(
     }
 }
 
+/// The error an MCP tool call returns when the guarded invocation of
+/// `outlet_name` fails with `err`.
+///
+/// A reserve that finds the context not `Active` refuses the call as the
+/// Invoke check's lifecycle gate does: a [`scp_mcp::server::AccessRefusal`]
+/// whose text withholds the state ([`crate::CONTEXT_NOT_ACTIVE_WITHHELD`]).
+/// The reserve runs before the Invoke check, so this refusal answers before
+/// the caller is authorized and must not say whether the context closed.
+/// Every other failure is an
+/// [`scp_mcp::server::OutletInvokeError::Failed`]; a timeout's message names
+/// the configured duration.
+#[cfg(feature = "resolvers")]
+#[must_use]
+pub fn outlet_invocation_error(
+    outlet_name: &str,
+    err: &ContextError,
+) -> scp_mcp::server::OutletInvokeError {
+    match err {
+        ContextError::OutletContextNotActive { .. }
+        | ContextError::ContextNotActive
+        | ContextError::ContextClosed
+        | ContextError::ContextExpired => scp_mcp::server::OutletInvokeError::Refused(
+            scp_mcp::server::AccessRefusal::Denied(format!(
+                "cannot invoke outlet '{outlet_name}': {}",
+                crate::CONTEXT_NOT_ACTIVE_WITHHELD
+            )),
+        ),
+        _ => {
+            scp_mcp::server::OutletInvokeError::Failed(outlet_invocation_failure(outlet_name, err))
+        }
+    }
+}
+
+/// The message of a failed guarded invocation of `outlet_name`.
+///
+/// An execution timeout names the duration the supervisor bounded the handler
+/// by (the `elapsed_ms` of its §5.4.4
+/// `ExecutionTimeout` detail), so the caller sees the configured limit; every
+/// other failure keeps its `[<code>] <class>: <slug>` rendering.
+#[cfg(feature = "resolvers")]
+fn outlet_invocation_failure(outlet_name: &str, err: &ContextError) -> String {
+    if let ContextError::Outlet(surface) = err
+        && let Some(DetailBody::ExecutionTimeout { elapsed_ms }) = &surface.detail
+    {
+        return format!("outlet handler for '{outlet_name}' timed out after {elapsed_ms}ms: {err}");
+    }
+    format!("outlet '{outlet_name}' invocation failed: {err}")
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "resolvers")]
+    use super::outlet_invocation_failure;
     use super::{
         ContextErrorClass, classify_context_error, coded_creation_failure, has_dedicated_code,
     };
@@ -531,6 +584,95 @@ mod tests {
         assert_eq!(
             classify_context_error(&ContextError::MemberNotFound("x".into())),
             ContextErrorClass::Generic
+        );
+    }
+
+    /// A timed-out invocation names the duration its handler was bounded by;
+    /// another outlet failure keeps the surface's code and slug.
+    #[cfg(feature = "resolvers")]
+    #[test]
+    fn an_outlet_timeout_names_its_configured_duration() {
+        use scp_protocol::context::outlets::error_codes::{
+            CODE_EXECUTION_FAULT, SLUG_EXECUTION_HANDLER_PANIC, SLUG_EXECUTION_TIMEOUT,
+        };
+        use scp_protocol::context::outlets::errors::{DetailBody, OutletErrorSurface};
+        let timeout = ContextError::Outlet(Box::new(OutletErrorSurface::from_code(
+            CODE_EXECUTION_FAULT,
+            SLUG_EXECUTION_TIMEOUT,
+            Some(DetailBody::ExecutionTimeout { elapsed_ms: 50 }),
+        )));
+        let message = outlet_invocation_failure("calc", &timeout);
+        assert!(
+            message.contains("timed out after 50ms"),
+            "the message names the duration: {message}"
+        );
+        assert!(message.contains(SLUG_EXECUTION_TIMEOUT), "{message}");
+
+        let fault = ContextError::Outlet(Box::new(OutletErrorSurface::from_code(
+            CODE_EXECUTION_FAULT,
+            SLUG_EXECUTION_HANDLER_PANIC,
+            None,
+        )));
+        let message = outlet_invocation_failure("calc", &fault);
+        assert!(!message.contains("timed out"), "{message}");
+        assert!(message.contains(CODE_EXECUTION_FAULT), "{message}");
+    }
+
+    /// A reserve that finds the context not `Active` is an Invoke-gate
+    /// refusal whose text withholds the state; an outlet failure stays a
+    /// failure that keeps its code.
+    #[cfg(feature = "resolvers")]
+    #[test]
+    fn a_context_that_is_not_active_refuses_the_tool_call_without_its_state() {
+        use super::outlet_invocation_error;
+        use scp_mcp::server::{AccessRefusal, OutletInvokeError};
+        use scp_protocol::context::ContextState;
+        use scp_protocol::context::outlets::error_codes::{
+            CODE_EXECUTION_FAULT, SLUG_EXECUTION_HANDLER_PANIC,
+        };
+        use scp_protocol::context::outlets::errors::OutletErrorSurface;
+
+        for err in [
+            ContextError::OutletContextNotActive {
+                current_state: ContextState::Closing,
+            },
+            ContextError::ContextNotActive,
+            ContextError::ContextClosed,
+            ContextError::ContextExpired,
+        ] {
+            let refused = outlet_invocation_error("calc", &err);
+            let message = match &refused {
+                OutletInvokeError::Refused(AccessRefusal::Denied(message)) => message.clone(),
+                other => format!("not a refusal: {other:?}"),
+            };
+            assert!(
+                matches!(
+                    &refused,
+                    OutletInvokeError::Refused(AccessRefusal::Denied(_))
+                ),
+                "{err:?} must refuse the call: {message}"
+            );
+            assert!(
+                message.contains(crate::CONTEXT_NOT_ACTIVE_WITHHELD),
+                "{err:?}: {message}"
+            );
+            for state in ["closing", "closed", "expired", "active state"] {
+                assert!(
+                    !message.to_lowercase().contains(state),
+                    "{err:?} must withhold the state: {message}"
+                );
+            }
+        }
+
+        let fault = ContextError::Outlet(Box::new(OutletErrorSurface::from_code(
+            CODE_EXECUTION_FAULT,
+            SLUG_EXECUTION_HANDLER_PANIC,
+            None,
+        )));
+        let failed = outlet_invocation_error("calc", &fault);
+        assert!(
+            matches!(&failed, OutletInvokeError::Failed(message) if message.contains(CODE_EXECUTION_FAULT)),
+            "an outlet failure stays a failure: {failed:?}"
         );
     }
 }

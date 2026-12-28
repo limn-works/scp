@@ -105,6 +105,13 @@ const IDENTITY_UNFINISHED_SRC: &str =
 const OUTLETS_INVOKE_SRC: &str =
     include_str!("../../../../crates/scp-runtime-core/src/context/outlets/invoke.rs");
 
+// The cross-context saga's actor handlers (Prepare-A, Prepare-B, Commit-B):
+// the `invocation_guard_*` assertions below pin that each calls the
+// invocation guard (spec 07 §7.3.8 "The invocation guard").
+const SAGA_HANDLER_SRC: &str = include_str!("../../../../crates/scp-runtime-saga/src/handler.rs");
+const OUTLET_GUARD_SRC: &str =
+    include_str!("../../../../crates/scp-protocol/src/context/outlets/guard.rs");
+
 // FFI bridge sources. PR #1606 / C4 wired all 3 of these to
 // `ContextManager::invoke_outlet_with_economy` so per-invocation pricing,
 // spending UCAN, velocity tracking, budget enforcement, and the hard
@@ -964,14 +971,15 @@ fn send_message_calls_seal() {
 // not weaken any existing check).
 #[test]
 fn reserve_outlet_economy_enforces_value_caveats() {
+    // The reserve runs the local check through the guard's value verdict,
+    // which only `ValueVerdict::check` produces (spec 07 §7.3.8 "The
+    // invocation guard").
     assert!(
-        fn_body_contains(
-            MANAGER_SRC,
-            "reserve_outlet_economy",
-            "check_invocation_local"
-        ),
+        fn_body_contains(MANAGER_SRC, "reserve_outlet_economy", "ValueVerdict::check")
+            && fn_body_contains(OUTLET_GUARD_SRC, "check", "check_invocation_local"),
         "reserve_outlet_economy must run the §7.3.8 synchronous local caveat \
-         check (check_invocation_local) before consuming counter capacity"
+         check (check_invocation_local, through ValueVerdict::check) before consuming \
+         counter capacity"
     );
     assert!(
         fn_body_contains(
@@ -982,9 +990,19 @@ fn reserve_outlet_economy_enforces_value_caveats() {
         "reserve_outlet_economy must consume the counter-bearing §7.3.8 caveats \
          (consume_caveat_counters)"
     );
+    // The counter-bearing kinds are consumed by the guard's counter verdict,
+    // which writes into the owned record through `CaveatCounters::try_consume`.
     assert!(
-        fn_body_contains(MANAGER_SRC, "consume_caveat_counters", "try_consume"),
-        "consume_caveat_counters must call CaveatCounters::try_consume"
+        fn_body_contains(
+            MANAGER_SRC,
+            "consume_caveat_counters",
+            "CounterVerdict::consume_on"
+        ),
+        "consume_caveat_counters must consume through CounterVerdict::consume_on"
+    );
+    assert!(
+        fn_body_contains(OUTLET_GUARD_SRC, "consume_on", "try_consume"),
+        "CounterVerdict::consume_on must call CaveatCounters::try_consume"
     );
     // The counter consume rides a fail-closed KEEP combinator on BOTH the paid
     // path (folded into commit_class_s_keep_compensating) and the free path
@@ -994,6 +1012,119 @@ fn reserve_outlet_economy_enforces_value_caveats() {
         fn_body_contains(MANAGER_SRC, "reserve_outlet_economy", "commit_class_s_keep"),
         "reserve_outlet_economy must consume caveat counters through a \
          commit_class_s_keep-family combinator (KEEP on persist failure)"
+    );
+}
+
+// Spec 07 §7.3.8 "The invocation guard": one pure function evaluates every
+// authorization layer, and the same-context reserve, the cross-context
+// Prepare-A, the Prepare-B check, the Commit-B response check and the
+// streaming seal all call it. Prepare-A reaches the guard
+// through `reserve_outlet_economy` on the caller path, carrying its outbound
+// layer; the target runs the token's layers at Prepare-B (spec 06 §6.2.4
+// "Prepare"). `outlet_handler_dispatch_sites_are_guarded` checks, with a syn
+// parse, that every outlet handler dispatch site reaches one of these paths.
+#[test]
+fn invocation_guard_is_called_on_every_outlet_authorization_path() {
+    assert!(
+        fn_body_contains(OUTLET_GUARD_SRC, "evaluate_all_layers", "check_time_box")
+            && fn_body_contains(OUTLET_GUARD_SRC, "evaluate_all_layers", "can_spend")
+            && fn_body_contains(
+                OUTLET_GUARD_SRC,
+                "evaluate_all_layers",
+                "check_spending_capability"
+            ),
+        "evaluate_all_layers must evaluate the time-box, spending and budget layers itself"
+    );
+    assert!(
+        fn_body_contains(MANAGER_SRC, "reserve_outlet_economy", "guard_reserve")
+            && fn_body_contains(MANAGER_SRC, "guard_reserve", "evaluate_all_layers"),
+        "the same-context reserve must run the invocation guard (evaluate_all_layers)"
+    );
+    assert!(
+        fn_body_contains(SAGA_HANDLER_SRC, "prepare_a", "reserve_outlet_economy")
+            && fn_body_contains(
+                SAGA_HANDLER_SRC,
+                "prepare_a",
+                "ReservePath::CrossContextCaller"
+            ),
+        "Prepare-A must reserve through reserve_outlet_economy on the caller path"
+    );
+    assert!(
+        fn_body_contains(SAGA_HANDLER_SRC, "prepare_a_streaming", "prepare_a_inputs")
+            && fn_body_contains(
+                SAGA_HANDLER_SRC,
+                "prepare_a_streaming",
+                "evaluate_all_layers"
+            ),
+        "the streaming Prepare-A must run the invocation guard's request layers"
+    );
+    assert!(
+        fn_body_contains(
+            OUTLETS_INVOKE_SRC,
+            "run_streaming_saga_seal_task",
+            "forwarded_chunk_jcs_len"
+        ) && fn_body_contains(
+            OUTLETS_INVOKE_SRC,
+            "run_streaming_saga_seal_task",
+            "ResponseProvenance::of_stream_chunk"
+        ),
+        "the streaming seal must measure every forwarded payload and verify each chunk's provenance"
+    );
+    assert!(
+        fn_body_contains(
+            SAGA_HANDLER_SRC,
+            "validate_inbound_policy",
+            "evaluate_all_layers"
+        ),
+        "Prepare-B's inbound policy check must run the invocation guard"
+    );
+    assert!(
+        fn_body_contains(
+            SAGA_HANDLER_SRC,
+            "commit_b_first_settle",
+            "evaluate_response_layers"
+        ),
+        "Commit-B must run the response layers before it records the response"
+    );
+}
+
+/// Spec 06 §6.2.4 "Prepare": the caller reserve owns its outbound windows and
+/// resolves no invocation token; Prepare-B runs the resolved token's caveat
+/// layers and stages its counters.
+#[test]
+fn the_target_runs_the_invocation_token_layers() {
+    assert!(
+        fn_body_contains(
+            MANAGER_SRC,
+            "reserve_outlet_economy",
+            "outbound_rate_verdict"
+        ) && fn_body_contains(
+            MANAGER_SRC,
+            "reserve_outlet_economy",
+            "consume_outbound_windows"
+        ),
+        "the caller reserve must compute and consume both outbound windows itself"
+    );
+    assert!(
+        fn_body_contains(SAGA_HANDLER_SRC, "prepare_a", "prepare_a_inputs")
+            && !fn_body_contains(SAGA_HANDLER_SRC, "prepare_a_inputs", "xctx_ucan_proofs"),
+        "Prepare-A must resolve no invocation token: the target is its one authority"
+    );
+    assert!(
+        fn_body_contains(
+            SAGA_HANDLER_SRC,
+            "run_prepare_b_checks",
+            "validate_ucan_rebind"
+        ) && fn_body_contains(
+            SAGA_HANDLER_SRC,
+            "validate_inbound_policy",
+            "ValueVerdict::check"
+        ) && fn_body_contains(
+            SAGA_HANDLER_SRC,
+            "validate_inbound_policy",
+            "CounterVerdict::consume_on"
+        ) && fn_body_contains(SAGA_HANDLER_SRC, "prepare_b", "caveat_counters.insert"),
+        "Prepare-B must run the resolved token's caveat layers and consume its counters at staging"
     );
 }
 
@@ -3610,7 +3741,7 @@ fn invoke_outlet_with_economy_enforces_hard_rate_limit() {
 
 /// D4: every Phase 1 failure branch in `reserve_outlet_economy` MUST refund
 /// the hard rate limit token. We expect at least 3 inline refund sites:
-/// `economy_pre_check` failure, `record_spend` failure, and
+/// guard denial, `record_spend` failure, and
 /// `authorize_outlet_payment` failure. Dropping any branch leaks a
 /// rate-limit token on failure.
 #[test]
@@ -3625,7 +3756,7 @@ fn invoke_outlet_with_economy_refunds_hard_rate_limit_on_every_phase1_failure() 
     assert!(
         refund_sites >= 3,
         "reserve_outlet_economy must have at least 3 inline hard_rate_limit_mut().refund sites \
-         (economy_pre_check failure, record_spend failure, authorize_outlet_payment failure); \
+         (guard denial, record_spend failure, authorize_outlet_payment failure); \
          found {refund_sites}. Dropping any branch leaks a rate-limit token on failure."
     );
 }

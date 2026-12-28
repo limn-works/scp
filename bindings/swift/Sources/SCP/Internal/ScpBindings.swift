@@ -3218,34 +3218,12 @@ public protocol ScpProtocol: AnyObject, Sendable {
     func outletInvoke(handle: ContextHandle, outletId: String, inputJson: String, identity: Identity, ucanToken: String?, proofTokens: [String]?, spendingUcanJwt: String?) async throws  -> String
     
     /**
-     * Per-instance equivalent of the free-function
-     * `outlet_invoke_cross_context`.
-     *
-     * Routes through `&*self.inner`. Rejects any `ContextHandle` or
-     * `Identity` whose `instance_id` does not match this `SCP`'s.
-     *
-     * The target is named by its context id (spec 06 §6.2 `target_context`),
-     * not by a handle: the lifecycle gate asks the target's supervisor actor
-     * by that id, and the target's UCAN state takes its ceiling from the role
-     * state that actor returns. The target's outlet registry is the one this
-     * instance holds for the id.
-     *
-     * # Errors
-     *
-     * `SCP-VALID-*` for a malformed `target_context_id`, `SCP-OUTLET-6011`
-     * when the target's actor does not report it `Active` or this instance
-     * holds no handle for it, `SCP-OUTLET-6002` for an outlet the target does
-     * not hold, and the errors of the source gate and the UCAN pipeline.
-     */
-    func outletInvokeCrossContext(sourceHandle: ContextHandle, targetContextId: String, outletId: String, inputJson: String, identity: Identity, ucanToken: String, chainDepth: UInt8, proofTokens: [String]?) async throws  -> String
-    
-    /**
      * Invokes an outlet across context boundaries as an atomic two-phase saga
      * (spec §6.2.4, ADR-049 §3a).
      *
-     * Unlike [`Self::outlet_invoke_cross_context`] (the synchronous,
-     * single-context-side path), this drives the full §6.2.4 cross-context
-     * outlet-invocation saga over the two CO-RESIDENT participant contexts
+     * This is the one cross-context unary invocation: it drives the full
+     * §6.2.4 cross-context outlet-invocation saga, whose Prepare-A and
+     * Prepare-B run the spec 07 §7.3.8 invocation guard, over the two CO-RESIDENT participant contexts
      * (caller + target): Prepare-A / Prepare-B authorize and stage both sides,
      * the outlet executes EXACTLY ONCE supervisor-side at Commit-B, and each
      * side records its own event-log entry. Both contexts MUST be co-resident
@@ -3392,6 +3370,12 @@ public protocol ScpProtocol: AnyObject, Sendable {
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` or
      * `Identity` whose `instance_id` does not match this `SCP`'s.
+     *
+     * Resolves the session's outlet, refuses an absent or expired session, and
+     * then runs the call through [`Self::outlet_invoke`], so it reaches the
+     * outlet only through `Supervisor::invoke_outlet_with_economy`, whose
+     * reserve runs the spec 07 §7.3.8 invocation guard. A successful call
+     * increments the session's call count.
      */
     func outletSessionInvoke(handle: ContextHandle, sessionId: String, inputJson: String, identity: Identity, ucanToken: String, proofTokens: [String]?) async throws  -> String
     
@@ -6900,49 +6884,12 @@ open func outletInvoke(handle: ContextHandle, outletId: String, inputJson: Strin
 }
     
     /**
-     * Per-instance equivalent of the free-function
-     * `outlet_invoke_cross_context`.
-     *
-     * Routes through `&*self.inner`. Rejects any `ContextHandle` or
-     * `Identity` whose `instance_id` does not match this `SCP`'s.
-     *
-     * The target is named by its context id (spec 06 §6.2 `target_context`),
-     * not by a handle: the lifecycle gate asks the target's supervisor actor
-     * by that id, and the target's UCAN state takes its ceiling from the role
-     * state that actor returns. The target's outlet registry is the one this
-     * instance holds for the id.
-     *
-     * # Errors
-     *
-     * `SCP-VALID-*` for a malformed `target_context_id`, `SCP-OUTLET-6011`
-     * when the target's actor does not report it `Active` or this instance
-     * holds no handle for it, `SCP-OUTLET-6002` for an outlet the target does
-     * not hold, and the errors of the source gate and the UCAN pipeline.
-     */
-open func outletInvokeCrossContext(sourceHandle: ContextHandle, targetContextId: String, outletId: String, inputJson: String, identity: Identity, ucanToken: String, chainDepth: UInt8, proofTokens: [String]?)async throws  -> String  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_scp_ffi_uniffi_fn_method_scp_outlet_invoke_cross_context(
-                    self.uniffiClonePointer(),
-                    FfiConverterTypeContextHandle_lower(sourceHandle),FfiConverterString.lower(targetContextId),FfiConverterString.lower(outletId),FfiConverterString.lower(inputJson),FfiConverterTypeIdentity_lower(identity),FfiConverterString.lower(ucanToken),FfiConverterUInt8.lower(chainDepth),FfiConverterOptionSequenceString.lower(proofTokens)
-                )
-            },
-            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
-            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
-            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterString.lift,
-            errorHandler: FfiConverterTypeScpError_lift
-        )
-}
-    
-    /**
      * Invokes an outlet across context boundaries as an atomic two-phase saga
      * (spec §6.2.4, ADR-049 §3a).
      *
-     * Unlike [`Self::outlet_invoke_cross_context`] (the synchronous,
-     * single-context-side path), this drives the full §6.2.4 cross-context
-     * outlet-invocation saga over the two CO-RESIDENT participant contexts
+     * This is the one cross-context unary invocation: it drives the full
+     * §6.2.4 cross-context outlet-invocation saga, whose Prepare-A and
+     * Prepare-B run the spec 07 §7.3.8 invocation guard, over the two CO-RESIDENT participant contexts
      * (caller + target): Prepare-A / Prepare-B authorize and stage both sides,
      * the outlet executes EXACTLY ONCE supervisor-side at Commit-B, and each
      * side records its own event-log entry. Both contexts MUST be co-resident
@@ -7164,6 +7111,12 @@ open func outletSessionCreate(handle: ContextHandle, outletId: String, sourceCon
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` or
      * `Identity` whose `instance_id` does not match this `SCP`'s.
+     *
+     * Resolves the session's outlet, refuses an absent or expired session, and
+     * then runs the call through [`Self::outlet_invoke`], so it reaches the
+     * outlet only through `Supervisor::invoke_outlet_with_economy`, whose
+     * reserve runs the spec 07 §7.3.8 invocation guard. A successful call
+     * increments the session's call count.
      */
 open func outletSessionInvoke(handle: ContextHandle, sessionId: String, inputJson: String, identity: Identity, ucanToken: String, proofTokens: [String]?)async throws  -> String  {
     return
@@ -23920,9 +23873,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_invoke() != 47804) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_invoke_cross_context() != 8006) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_invoke_cross_context_saga() != 63936) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -23938,7 +23888,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_session_create() != 284) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_session_invoke() != 37173) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_session_invoke() != 4159) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_stream_cancel() != 50575) {
