@@ -6870,25 +6870,25 @@ mod tests {
 
     /// Prepare-B reports the caller's stems on the outlet for the caller's
     /// wrap of a returned outlet error (spec 05 §5.4.4 "Cross-context
-    /// wrapping"): a token holding only the Query outlet's
-    /// `outlet_query:{id}` holds one stem, and a token holding
-    /// `outlet_call:{id}` as well holds both.
+    /// wrapping"): a token holding only a Query outlet's `outlet_query:{id}`
+    /// and a token holding only an Action outlet's `outlet_call:{id}` each
+    /// hold one stem. No token Prepare-B admits holds both: the mint refuses a
+    /// root carrying both stem families, a delegation only narrows its
+    /// parent, and `validate_ucan` refuses a presented token whose
+    /// attestations span both families (`OriginKindMixedStem`), so the
+    /// re-validation for the other stem always fails.
     #[tokio::test]
     async fn prepare_b_reports_the_callers_stem_holding() {
+        use scp_protocol::context::outlets::OutletKind;
         use scp_protocol::context::outlets::errors::OutletStemHolding;
         let (custody, handle, creator_did, creator_key) = issuer_identity().await;
         let deps = build_deps(creator_did.clone(), creator_key, Box::new(OkPersistence)).await;
         let now_ms = deps.clock.now_millis();
-        let query_stem = format!("outlet_query:{OUTLET}");
-        let call_stem = format!("outlet_call:{OUTLET}");
-        for (ctx_byte, caps, expected) in [
-            (0x7A, vec![query_stem.clone()], OutletStemHolding::One),
-            (
-                0x7B,
-                vec![query_stem.clone(), call_stem.clone()],
-                OutletStemHolding::Both,
-            ),
+        for (ctx_byte, stem, kind) in [
+            (0x7A, "outlet_query", OutletKind::Query),
+            (0x7B, "outlet_call", OutletKind::Action),
         ] {
+            let caps = vec![format!("{stem}:{OUTLET}")];
             let token =
                 mint_ucan_for(ctx_byte, &creator_did, &handle, &custody, CALLER, &caps).await;
             let (mut cell, req) =
@@ -6900,14 +6900,13 @@ mod tests {
                             Capability::OutletQueryAll,
                         ]))
                         .expect("well-formed built-in ceiling");
-                    st.governance_mut().registered_outlets[0].kind =
-                        scp_protocol::context::outlets::OutletKind::Query;
+                    st.governance_mut().registered_outlets[0].kind = kind;
                 })
                 .await;
             let (tx, rx) = oneshot::channel();
             let _ = prepare_b(&mut cell, &deps, req, tx).await;
-            let prepared = expect_prepared_b(rx.await.unwrap(), "the token covers the query stem");
-            assert_eq!(prepared.stem_holding, expected, "{caps:?}");
+            let prepared = expect_prepared_b(rx.await.unwrap(), "the token covers the kind's stem");
+            assert_eq!(prepared.stem_holding, OutletStemHolding::One, "{caps:?}");
         }
     }
 

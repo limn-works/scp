@@ -19632,9 +19632,37 @@ async fn xctx_saga_closing_caller_rejected_at_prepare_a_no_execution() {
     );
 }
 
+/// The fixed error every Prepare-B refusal before admission reaches the
+/// caller as (spec 05 §5.4.4 "Cross-context wrapping"):
+/// `SCP-OUTLET-6110` `authorization.denied`, no detail, and a chain of the
+/// caller's own hop only.
+fn assert_pre_admission_refusal(err: &SagaError) {
+    let SagaError::OutletFailed { error } = err else {
+        panic!("expected the pre-admission OutletFailed, got {err:?}");
+    };
+    assert_eq!(
+        error.code,
+        scp_protocol::context::outlets::error_codes::CODE_AUTHORIZATION_DENIED,
+        "{err:?}"
+    );
+    assert_eq!(error.slug, "authorization.denied", "{err:?}");
+    assert_eq!(error.detail, None, "{err:?}");
+    assert_eq!(
+        error.source_chain,
+        vec![scp_protocol::context::outlets::errors::ContextHop {
+            context_id: hex::encode(XCTX_CALLER),
+            hop_index: 0,
+            wrapped_code: scp_protocol::context::outlets::error_codes::CODE_AUTHORIZATION_DENIED
+                .to_owned(),
+        }],
+        "{err:?}"
+    );
+}
+
 /// Prepare-B reject (confused deputy): the caller references a UCAN proof in
 /// B's store that is delegated to a DIFFERENT principal. Prepare-B rejects
-/// (SCP-SAGA-13013), the saga ABORTS, the outlet NEVER executes, and the
+/// (SCP-SAGA-13013), which the caller receives as the fixed pre-admission
+/// error; the saga ABORTS, the outlet NEVER executes, and the
 /// participant-context-set reservation is released (a follow-up saga over
 /// the same set is NOT `ActorBusy`).
 #[tokio::test]
@@ -19732,17 +19760,9 @@ async fn xctx_saga_prepare_b_confused_deputy_aborts_no_execution() {
         )
         .await
         .expect_err("confused-deputy proof must abort the saga");
-    assert!(
-        matches!(
-            &err,
-            SagaError::Aborted {
-                reason: SagaAbortReason::Rejected,
-                code: 13013,
-                ..
-            }
-        ),
-        "expected SCP-SAGA-13013 confused-deputy Aborted/Rejected, got {err:?}"
-    );
+    // The caller holds no stem the target admitted, so the 13013 refusal
+    // reaches it as the fixed pre-admission error (spec 05 §5.4.4).
+    assert_pre_admission_refusal(&err);
     // The outlet NEVER executed.
     assert_eq!(
         calls.load(Ordering::SeqCst),
@@ -19777,6 +19797,154 @@ async fn xctx_saga_prepare_b_confused_deputy_aborts_no_execution() {
     assert!(
         !matches!(err2, SagaError::Busy { .. }),
         "the aborted saga must RELEASE its reservation (no SagaBusy), got {err2:?}"
+    );
+}
+
+/// How a pre-admission refusal case shapes the target and the request.
+#[derive(Clone, Copy, Debug)]
+enum PreAdmissionCause {
+    /// The target no longer registers the outlet (`SCP-SAGA-13016`).
+    Deregistered,
+    /// The outlet declares a capability and the call carries no proof
+    /// (`SCP-SAGA-13012`).
+    GatedWithoutProof,
+    /// A Query outlet and a token holding only `outlet_call:{id}`
+    /// (`SCP-SAGA-13013`).
+    KindMismatch,
+}
+
+/// Runs one unary saga from `XCTX_CALLER` that the target refuses before it
+/// admits the call for `cause`, and returns the error and the number of
+/// times the outlet ran.
+async fn pre_admission_refusal_for(cause: PreAdmissionCause) -> (SagaError, usize) {
+    use scp_platform::testing::InMemoryKeyCustody;
+    use scp_platform::traits::{KeyCustody, KeyType};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let custody = InMemoryKeyCustody::new();
+    let creator_handle = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
+    let creator_pk = custody.public_key(&creator_handle).await.unwrap();
+    let creator_did = format!("did:dht:z{}", zbase32::encode(creator_pk.as_bytes()));
+    let creator_key =
+        ed25519_dalek::VerifyingKey::from_bytes(creator_pk.as_bytes().try_into().unwrap()).unwrap();
+    let supervisor = xctx_supervisor(creator_did.clone(), creator_key);
+    let caller_did = "did:dht:z6MkXctxPreAdmissionCaller";
+    let caller_state = xctx_caller_state(caller_did, &creator_did);
+    let mut target_state = xctx_target_state(caller_did, &creator_did);
+    let mut ucan_proof_id = None;
+    match cause {
+        PreAdmissionCause::Deregistered => {
+            target_state.governance_mut().registered_outlets.clear();
+        }
+        PreAdmissionCause::GatedWithoutProof => {
+            target_state.governance_mut().registered_outlets[0].declared_capabilities =
+                vec!["messages:read".to_owned()];
+        }
+        PreAdmissionCause::KindMismatch => {
+            target_state.governance_mut().registered_outlets[0].kind =
+                scp_protocol::context::outlets::OutletKind::Query;
+            let ctx_hex = hex::encode(XCTX_TARGET);
+            let caps = vec![format!("outlet_call:{XCTX_OUTLET}")];
+            let params = scp_runtime_types::crypto::ucan::mint::MintParams {
+                issuer_did: &creator_did,
+                issuer_key: &creator_handle,
+                audience_did: caller_did,
+                context_id: &ctx_hex,
+                capabilities: &caps,
+                lifetime_secs: 3600,
+                not_before: None,
+                proofs: vec![],
+                facts: None,
+                key_scope: None,
+                signing_key_id: None,
+                ceiling: None,
+            };
+            let token = scp_runtime_types::crypto::ucan::mint::mint_ucan(
+                &params,
+                &custody,
+                &scp_clock::SystemClock,
+            )
+            .await
+            .expect("mint");
+            target_state
+                .xctx_ucan_proofs
+                .proofs
+                .insert("proof-call-only".to_owned(), token);
+            ucan_proof_id = Some("proof-call-only".to_owned());
+        }
+    }
+    Box::pin(spawn_xctx_pair(&supervisor, caller_state, target_state)).await;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_exec = Arc::clone(&calls);
+    let executor = move |_input: serde_json::Value| {
+        let calls = Arc::clone(&calls_for_exec);
+        async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(serde_json::json!({ "result": 3 }))
+        }
+    };
+    let now_ms = supervisor.clock_ref_for_test().expect("clock").now_millis();
+    let err = supervisor
+        .start_cross_context_outlet_invocation_saga(
+            CrossContextOutletInvocationRequest {
+                caller_context_id: XCTX_CALLER,
+                target_context_id: XCTX_TARGET,
+                caller_did: DID(caller_did.to_owned()),
+                outlet_registration_id: XCTX_OUTLET.to_owned(),
+                ucan_proof_id,
+                input: serde_json::json!({ "a": 1, "b": 2 }),
+                asserted_chain_depth: 1,
+                asserted_nonce: [0x45u8; 16],
+                asserted_timestamp_ms: now_ms,
+            },
+            SagaSigners {
+                target: CommandSigner::local_ed25519(ed25519_dalek::SigningKey::from_bytes(
+                    &[7u8; 32],
+                )),
+                caller: CommandSigner::local_ed25519(ed25519_dalek::SigningKey::from_bytes(
+                    &[8u8; 32],
+                )),
+            },
+            executor,
+        )
+        .await
+        .expect_err("the target refuses the call before it admits it");
+    (err, calls.load(Ordering::SeqCst))
+}
+
+/// Spec 05 §5.4.4 "Cross-context wrapping" (SCP-OUT-029 criterion 14): a
+/// caller that holds no stem on the outlet receives the same error, byte for
+/// byte, for a deregistered outlet, a gated outlet called without a proof,
+/// and a proof of the wrong kind: `SCP-OUTLET-6110` `authorization.denied`,
+/// no detail, and its own hop only, with no outlet id, DID or validator text.
+#[tokio::test]
+async fn xctx_saga_pre_admission_refusals_reach_a_stemless_caller_as_one_error() {
+    let mut errors = Vec::new();
+    for cause in [
+        PreAdmissionCause::Deregistered,
+        PreAdmissionCause::GatedWithoutProof,
+        PreAdmissionCause::KindMismatch,
+    ] {
+        let (err, calls) = Box::pin(pre_admission_refusal_for(cause)).await;
+        assert_pre_admission_refusal(&err);
+        assert_eq!(calls, 0, "{cause:?}: the outlet never runs");
+        let rendered = format!("{err:?} {err}");
+        for leak in [XCTX_OUTLET, "did:", "SCP-SAGA-"] {
+            assert!(
+                !rendered.contains(leak),
+                "{cause:?} leaks {leak}: {rendered}"
+            );
+        }
+        errors.push(err);
+    }
+    assert_eq!(
+        errors[0], errors[1],
+        "deregistered and gated-without-proof differ"
+    );
+    assert_eq!(
+        errors[1], errors[2],
+        "gated-without-proof and kind mismatch differ"
     );
 }
 
@@ -20039,6 +20207,58 @@ async fn xctx_saga_overlapping_set_is_saga_busy() {
     drop(held);
 }
 
+/// The caller context every `lift_run_saga_error_for_test` call names.
+const LIFT_CALLER_CONTEXT: [u8; 32] = [0xaa; 32];
+
+/// Every Prepare-B refusal the target returns before it admits the call
+/// (`SCP-SAGA-13012`, `13013`, `13016`) lifts to one error, byte for byte:
+/// `SCP-OUTLET-6110` `authorization.denied` with no detail and a chain of
+/// the caller's hop only, carrying none of the refusal's text (spec 05
+/// §5.4.4 "Cross-context wrapping").
+#[test]
+fn lift_collapses_every_pre_admission_refusal_to_one_error() {
+    let lifted: Vec<SagaError> = [13012_u16, 13013, 13016]
+        .into_iter()
+        .map(|code| {
+            Supervisor::lift_run_saga_error_for_test(
+                SagaId(format!("saga-pre-admission-{code}")),
+                &LIFT_CALLER_CONTEXT,
+                RunSagaError::from_test_parts(RunSagaErrorTestParts {
+                    error: ContextError::PermissionDenied(format!(
+                        "SCP-SAGA-{code}: outlet 'secret-outlet' refused caller_did 'did:key:z6Mk'"
+                    )),
+                    needs_repair: false,
+                    saga_code: Some(code),
+                }),
+            )
+        })
+        .collect();
+    let SagaError::OutletFailed { error } = &lifted[0] else {
+        panic!("expected OutletFailed, got {:?}", lifted[0]);
+    };
+    assert_eq!(
+        error.code,
+        scp_protocol::context::outlets::error_codes::CODE_AUTHORIZATION_DENIED
+    );
+    assert_eq!(error.slug, "authorization.denied");
+    assert_eq!(error.detail, None);
+    assert_eq!(error.source_chain.len(), 1);
+    assert_eq!(
+        error.source_chain[0].context_id,
+        hex::encode(LIFT_CALLER_CONTEXT)
+    );
+    assert_eq!(
+        error.source_chain[0].wrapped_code,
+        scp_protocol::context::outlets::error_codes::CODE_AUTHORIZATION_DENIED
+    );
+    let rendered = format!("{:?}", lifted[0]);
+    assert!(
+        !rendered.contains("secret-outlet") && !rendered.contains("did:"),
+        "{rendered}"
+    );
+    assert!(lifted.windows(2).all(|w| w[0] == w[1]), "{lifted:?}");
+}
+
 /// `lift_run_saga_error` reads the `SCP-SAGA-13xxx` `code` STRUCTURALLY off
 /// `RunSagaError::saga_code` (carried from the [`SagaReject`] reject path) —
 /// it NEVER parses the message string. This pins the parse-removal: the
@@ -20051,20 +20271,21 @@ fn lift_reads_saga_code_structurally_not_from_message() {
     // Structural code wins even when the MESSAGE bears a different token.
     //
     // The decoy token MUST be a VALID `u16` code (`13050 < u16::MAX`) that
-    // DIFFERS from the structural `13013`. A token like `99999` would not
+    // DIFFERS from the structural `13025`. A token like `99999` would not
     // exercise this assertion: codes are `u16`, so a reintroduced
     // `parse::<u16>()` on `99999` would OVERFLOW → `None` → fall back to the
-    // structural `13013` for the WRONG reason (parse failure, not "we never
-    // parse"). `13050` parses cleanly to a value `≠ 13013`, so a message-first
+    // structural `13025` for the WRONG reason (parse failure, not "we never
+    // parse"). `13050` parses cleanly to a value `≠ 13025`, so a message-first
     // parse would yield `13050` and this assert would catch the regression.
     let lifted = Supervisor::lift_run_saga_error_for_test(
         SagaId("saga-structural".to_owned()),
+        &LIFT_CALLER_CONTEXT,
         RunSagaError::from_test_parts(RunSagaErrorTestParts {
             error: ContextError::PermissionDenied(
                 "SCP-SAGA-13050: a message whose embedded token is NOT the real code".to_owned(),
             ),
             needs_repair: false,
-            saga_code: Some(13013),
+            saga_code: Some(13025),
         }),
     );
     assert!(
@@ -20072,11 +20293,11 @@ fn lift_reads_saga_code_structurally_not_from_message() {
             lifted,
             SagaError::Aborted {
                 reason: SagaAbortReason::Rejected,
-                code: 13013,
+                code: 13025,
                 ..
             }
         ),
-        "the lift must read the STRUCTURAL saga_code (13013), never the message's token (13050)"
+        "the lift must read the STRUCTURAL saga_code (13025), never the message's token (13050)"
     );
 
     // A `None` structural code falls back to the generic `13067` EVEN WHEN
@@ -20084,6 +20305,7 @@ fn lift_reads_saga_code_structurally_not_from_message() {
     // wrongly recover 13050 here).
     let lifted = Supervisor::lift_run_saga_error_for_test(
         SagaId("saga-none".to_owned()),
+        &LIFT_CALLER_CONTEXT,
         RunSagaError::from_test_parts(RunSagaErrorTestParts {
             error: ContextError::InvalidState(
                 "SCP-SAGA-13050: a codeless terminal whose message happens to embed a token"
@@ -20119,6 +20341,7 @@ fn lift_run_saga_error_maps_every_terminal() {
     let saga_id = SagaId("saga-lift-test".to_owned());
     let lifted = Supervisor::lift_run_saga_error_for_test(
         saga_id.clone(),
+        &LIFT_CALLER_CONTEXT,
         RunSagaError::from_test_parts(RunSagaErrorTestParts {
             error: ContextError::InvalidState("commit retries exhausted".to_owned()),
             needs_repair: true,
@@ -20135,6 +20358,7 @@ fn lift_run_saga_error_maps_every_terminal() {
     // rides `saga_code`).
     let lifted = Supervisor::lift_run_saga_error_for_test(
         SagaId("saga-rl".to_owned()),
+        &LIFT_CALLER_CONTEXT,
         RunSagaError::from_test_parts(RunSagaErrorTestParts {
             error: ContextError::RateLimited {
                 resource: "outlet_interface".to_owned(),
@@ -20164,10 +20388,11 @@ fn lift_run_saga_error_maps_every_terminal() {
     // carrying its STRUCTURAL code.
     let lifted = Supervisor::lift_run_saga_error_for_test(
         SagaId("saga-rej".to_owned()),
+        &LIFT_CALLER_CONTEXT,
         RunSagaError::from_test_parts(RunSagaErrorTestParts {
-            error: ContextError::PermissionDenied("confused-deputy".to_owned()),
+            error: ContextError::PermissionDenied("source role not allowed".to_owned()),
             needs_repair: false,
-            saga_code: Some(13013),
+            saga_code: Some(13025),
         }),
     );
     assert!(
@@ -20175,13 +20400,19 @@ fn lift_run_saga_error_maps_every_terminal() {
             lifted,
             SagaError::Aborted {
                 reason: SagaAbortReason::Rejected,
-                code: 13013,
+                code: 13025,
                 ..
             }
         ),
-        "a coded policy reject (the 13013 confused-deputy case) must lift to Aborted/Rejected carrying its structural code"
+        "a coded policy reject (the 13025 source-role case) must lift to Aborted/Rejected carrying its structural code"
     );
+}
 
+/// `lift_run_saga_error` maps a codeless terminal: a Prepare-phase timeout
+/// falls back to the generic `13067`, and a Prepare-phase `ActorBusy` lifts
+/// to `Aborted{ParticipantUnavailable}` / `SCP-SAGA-13068`.
+#[test]
+fn lift_run_saga_error_maps_every_codeless_terminal() {
     // A genuinely-reachable prefix-less abort — the Prepare-phase 30s
     // timeout, which surfaces as a `TransportTimeout` carrying NO
     // `SCP-SAGA-` prefix — must fall back to the generic saga-abort code
@@ -20190,6 +20421,7 @@ fn lift_run_saga_error_maps_every_terminal() {
     // never occurred.
     let lifted = Supervisor::lift_run_saga_error_for_test(
         SagaId("saga-timeout".to_owned()),
+        &LIFT_CALLER_CONTEXT,
         RunSagaError::from_test_parts(RunSagaErrorTestParts {
             error: ContextError::TransportTimeout(
                 "saga PrepareA exceeded 30s phase budget".to_owned(),
@@ -20216,6 +20448,7 @@ fn lift_run_saga_error_maps_every_terminal() {
     // Rejected/13067.
     let lifted = Supervisor::lift_run_saga_error_for_test(
         SagaId("saga-participant-unavailable".to_owned()),
+        &LIFT_CALLER_CONTEXT,
         RunSagaError::from_test_parts(RunSagaErrorTestParts {
             error: ContextError::ActorBusy("mailbox full for 30 seconds".to_owned()),
             needs_repair: false,
@@ -20268,6 +20501,7 @@ fn lift_run_saga_error_mark_resolved_failure_is_needs_repair_not_aborted() {
     // double-charging retry). This documents the bug the fix closes.
     let aborted = Supervisor::lift_run_saga_error_for_test(
         SagaId("saga-mark-resolved-bug".to_owned()),
+        &LIFT_CALLER_CONTEXT,
         RunSagaError::from_test_parts(RunSagaErrorTestParts {
             error: ContextError::InvalidState(mark_resolved_msg.clone()),
             needs_repair: false,
@@ -20293,6 +20527,7 @@ fn lift_run_saga_error_mark_resolved_failure_is_needs_repair_not_aborted() {
     let saga_id = SagaId("saga-mark-resolved-fixed".to_owned());
     let repaired = Supervisor::lift_run_saga_error_for_test(
         saga_id.clone(),
+        &LIFT_CALLER_CONTEXT,
         RunSagaError::from_test_parts(RunSagaErrorTestParts {
             error: ContextError::InvalidState(mark_resolved_msg),
             needs_repair: true,
@@ -20318,6 +20553,7 @@ fn lift_run_saga_error_mark_resolved_failure_is_needs_repair_not_aborted() {
 fn lift_run_saga_error_propagates_token_bucket_none_backoff() {
     let lifted = Supervisor::lift_run_saga_error_for_test(
         SagaId("saga-token-bucket".to_owned()),
+        &LIFT_CALLER_CONTEXT,
         RunSagaError::from_test_parts(RunSagaErrorTestParts {
             error: ContextError::RateLimited {
                 resource: "outlet_call".to_owned(),
@@ -20365,6 +20601,7 @@ fn lift_run_saga_error_propagates_token_bucket_none_backoff() {
 fn lift_run_saga_error_participant_unavailable_is_retryable_not_rejected() {
     let lifted = Supervisor::lift_run_saga_error_for_test(
         SagaId("saga-participant-unavailable".to_owned()),
+        &LIFT_CALLER_CONTEXT,
         RunSagaError::from_test_parts(RunSagaErrorTestParts {
             error: ContextError::ActorBusy("mailbox full for 30 seconds".to_owned()),
             needs_repair: false,
@@ -20426,6 +20663,7 @@ fn lift_run_saga_error_actor_busy_with_needs_repair_is_needs_repair_not_aborted(
     let saga_id = SagaId("saga-commit-phase-actor-busy".to_owned());
     let lifted = Supervisor::lift_run_saga_error_for_test(
         saga_id.clone(),
+        &LIFT_CALLER_CONTEXT,
         RunSagaError::from_test_parts(RunSagaErrorTestParts {
             error: ContextError::ActorBusy(
                 "commit-phase send to participant failed after retries".to_owned(),

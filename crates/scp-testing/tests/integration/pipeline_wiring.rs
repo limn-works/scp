@@ -1201,6 +1201,22 @@ fn a_cross_context_outlet_failure_is_wrapped_for_the_caller() {
     );
     assert!(
         fn_body_contains(
+            SUPERVISOR_SRC,
+            "lift_run_saga_error",
+            "collapse_pre_admission_refusal"
+        ) && fn_body_contains(
+            SUPERVISOR_SRC,
+            "start_cross_context_streaming_outlet_invocation_saga",
+            "collapse_pre_admission_refusal"
+        ) && fn_body_contains(
+            SUPERVISOR_SRC,
+            "pre_admission_refusal",
+            "OutletStemHolding::Neither"
+        ),
+        "every Prepare-B refusal before admission must reach the caller as the stemless collapse"
+    );
+    assert!(
+        fn_body_contains(
             SAGA_HANDLER_SRC,
             "validate_ucan_rebind",
             "OutletStemHolding::Both"

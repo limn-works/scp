@@ -412,8 +412,9 @@ pub struct SagaOutput {
 ///   retry with back-off. `contended_context` names the shared context id.
 /// - [`SagaError::SupervisorShutDown`] — the streaming saga was refused because
 ///   Supervisor shutdown had begun (`SCP-CTX-2138`); nothing was staged.
-/// - [`SagaError::OutletFailed`] — the target's outlet failed at Commit-B;
-///   the saga aborted and the caller receives the wrapped outlet error.
+/// - [`SagaError::OutletFailed`] — the target's outlet failed at Commit-B,
+///   or the target refused the call before it admitted it; the saga aborted
+///   and the caller receives the wrapped outlet error.
 ///
 /// The variants carry the canonical `SCP-SAGA-13xxx` code (`SCP-CTX-2138` for
 /// `SupervisorShutDown`) in their `Display`
@@ -469,11 +470,14 @@ pub enum SagaError {
         /// Human-readable detail naming the refused operation.
         message: String,
     },
-    /// The target's outlet failed at Commit-B, so the saga aborted with
-    /// nothing recorded on either side, and the caller receives the outlet
-    /// error its context wrapped (spec 05 §5.4.4 "Cross-context wrapping"):
-    /// the innermost outlet's code, slug, class, retry and detail, with the
-    /// caller's context prepended to `source_chain`. Renders as
+    /// The target's outlet failed at Commit-B, or the target refused the
+    /// call before it admitted it, so the saga aborted with nothing recorded
+    /// on either side, and the caller receives the outlet error its context
+    /// wrapped (spec 05 §5.4.4 "Cross-context wrapping"): for a Commit-B
+    /// failure, the innermost outlet's code, slug, class, retry and detail,
+    /// with the caller's context prepended to `source_chain`; for a refusal
+    /// before admission, one fixed `SCP-OUTLET-6110` `authorization.denied`
+    /// whatever the cause. Renders as
     /// `[<code>] <class>: <slug>`, the [`ContextError::Outlet`] form.
     #[error("[{code}] {class}: {slug}",
         code = .error.code, class = .error.class.as_wire(), slug = .error.slug)]
@@ -488,6 +492,41 @@ pub enum SagaError {
 /// lifts a reject carrying it and an outlet error to
 /// [`SagaError::OutletFailed`].
 const EXECUTOR_FAILED_SAGA_CODE: u16 = 13057;
+
+/// The Prepare-B refusals the target returns before it admits the call, each
+/// of which a caller holding neither outlet stem would otherwise read: an
+/// unknown or deregistered outlet (`SCP-SAGA-13016`), a gated outlet with no
+/// or an unresolvable proof (`13012`), and a proof that fails re-validation
+/// or lacks the outlet's stem or a declared capability (`13013`).
+const PRE_ADMISSION_REFUSAL_SAGA_CODES: [u16; 3] = [13012, 13013, 13016];
+
+/// The one error a caller receives for every refusal the target returns
+/// before it admits the call (spec 05 §5.4.4 "Cross-context wrapping"): the
+/// query-oracle collapse for a caller holding neither stem, so the error
+/// carries `SCP-OUTLET-6110` `authorization.denied`, no detail, no outlet
+/// id, no DID, no validator text, and a chain of exactly the caller's hop.
+fn pre_admission_refusal(caller_context_id: &[u8; 32]) -> SagaError {
+    use scp_protocol::context::outlets::error_codes::SLUG_AUTHORIZATION_DENIED;
+    SagaError::OutletFailed {
+        error: Box::new(wrap_cross_context_error(
+            caller_context_id,
+            OutletErrorSurface::from_class(SLUG_AUTHORIZATION_DENIED, None),
+            OutletStemHolding::Neither,
+            &|_| false,
+        )),
+    }
+}
+
+/// [`pre_admission_refusal`] when `saga_code` is one of
+/// [`PRE_ADMISSION_REFUSAL_SAGA_CODES`]; `None` otherwise.
+fn collapse_pre_admission_refusal(
+    caller_context_id: &[u8; 32],
+    saga_code: Option<u16>,
+) -> Option<SagaError> {
+    saga_code
+        .filter(|code| PRE_ADMISSION_REFUSAL_SAGA_CODES.contains(code))
+        .map(|_| pre_admission_refusal(caller_context_id))
+}
 
 scp_runtime_types::pub_under_testing! {
     /// The step of a cross-context streaming saga's B-side open that returned an
@@ -8497,7 +8536,7 @@ impl Supervisor {
         let saga_id = SagaId::new();
         self.run_saga(saga_id.clone(), saga_input, Some(ctx), reservation)
             .await
-            .map_err(|run_err| Self::lift_run_saga_error(saga_id, run_err))
+            .map_err(|run_err| Self::lift_run_saga_error(saga_id, &caller_context_id, run_err))
     }
 
     /// The streaming-saga FSM driver (SCP-OUT-046 #134; ADR-061 seal phase).
@@ -8705,6 +8744,7 @@ impl Supervisor {
                         .await;
                     return Err(Self::lift_run_saga_error(
                         saga_id,
+                        &caller_context_id,
                         RunSagaError {
                             error: reject.error,
                             needs_repair: false,
@@ -8757,13 +8797,9 @@ impl Supervisor {
                     .saga_journal
                     .mark_resolved(saga_id.clone(), SagaTerminalState::Aborted, false)
                     .await;
-                return Err(SagaError::Aborted {
-                    reason: SagaAbortReason::Rejected,
-                    code: 13067,
-                    message: format!(
-                        "streaming saga: outlet '{outlet_id}' not found in the target registry"
-                    ),
-                });
+                // An unknown outlet is a refusal before the target admits
+                // the call (spec 05 §5.4.4).
+                return Err(pre_admission_refusal(&caller_context_id));
             };
             let descriptor = crate::context::outlets::invoke::CrossContextVerificationDescriptor {
                 operator_pk: *phase1.params.operator_signer.verifying_key(),
@@ -8856,6 +8892,11 @@ impl Supervisor {
                         .saga_journal
                         .mark_resolved(saga_id.clone(), SagaTerminalState::Aborted, false)
                         .await;
+                    if let Some(collapsed) =
+                        collapse_pre_admission_refusal(&caller_context_id, reject.code)
+                    {
+                        return Err(collapsed);
+                    }
                     return Err(SagaError::Aborted {
                         reason: SagaAbortReason::Rejected,
                         code: reject.code.unwrap_or(13067),
@@ -9322,7 +9363,15 @@ impl Supervisor {
     /// `13067` — NOT a specific reject code — when the terminal carries none
     /// (codeless aborts such as a Prepare-phase timeout, a token-bucket ECON rate
     /// limit, or journal I/O, whose message string carries the specific cause).
-    fn lift_run_saga_error(saga_id: SagaId, run_err: RunSagaError) -> SagaError {
+    ///
+    /// A Prepare-B refusal the target returns before it admits the call
+    /// lifts to the fixed [`pre_admission_refusal`] for `caller_context_id`
+    /// (spec 05 §5.4.4 "Cross-context wrapping").
+    fn lift_run_saga_error(
+        saga_id: SagaId,
+        caller_context_id: &[u8; 32],
+        run_err: RunSagaError,
+    ) -> SagaError {
         let RunSagaError {
             error,
             needs_repair,
@@ -9331,6 +9380,9 @@ impl Supervisor {
         let message = error.to_string();
         if needs_repair {
             return SagaError::NeedsRepair { saga_id, message };
+        }
+        if let Some(collapsed) = collapse_pre_admission_refusal(caller_context_id, saga_code) {
+            return collapsed;
         }
         // The target's outlet failed at Commit-B: the caller receives the
         // outlet error its context wrapped (spec 05 §5.4.4).
@@ -11447,6 +11499,27 @@ impl Supervisor {
         }
     }
 
+    /// The hop contexts of `chain` that `caller_did`, the receiving caller,
+    /// is a member of: the cross-context wrap keeps only those hops (spec 05
+    /// §5.4.4 "Cross-context wrapping"). A chain at or past the cap collapses
+    /// whatever the membership, so it is not looked up.
+    async fn member_hop_contexts(
+        &self,
+        caller_did: &DID,
+        chain: &[scp_protocol::context::outlets::errors::ContextHop],
+    ) -> std::collections::HashSet<String> {
+        let mut members = std::collections::HashSet::new();
+        if chain.len() >= usize::from(scp_protocol::context::outlets::errors::MAX_TRAIL_PAD_DEPTH) {
+            return members;
+        }
+        for hop in chain {
+            if self.is_member(&hop.context_id, caller_did.as_ref()).await {
+                members.insert(hop.context_id.clone());
+            }
+        }
+        members
+    }
+
     /// First (non-replay) Commit-B: run the supervisor-side executor (off the
     /// actor mailbox per ADR-049 §3) EXACTLY ONCE, stash its output in `ctx`, and
     /// send [`SagaPhaseMessage::CommitBSettle`](crate::context::actor::commands::SagaPhaseMessage::CommitBSettle) with the captured output and the
@@ -11505,10 +11578,14 @@ impl Supervisor {
                         .prepared_b
                         .as_ref()
                         .map_or(OutletStemHolding::Neither, |b| b.stem_holding);
+                    let member_hops = self
+                        .member_hop_contexts(&ctx.caller_did, &outlet_error.source_chain)
+                        .await;
                     let wrapped = wrap_cross_context_error(
-                        &hex::encode(ctx.caller_context_id),
+                        &ctx.caller_context_id,
                         *outlet_error,
                         holding,
+                        &|context_id| member_hops.contains(context_id),
                     );
                     return Err(CommitPhaseError::Refused(SagaReject {
                         code: Some(EXECUTOR_FAILED_SAGA_CODE),

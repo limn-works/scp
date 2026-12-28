@@ -364,8 +364,8 @@ impl Supervisor {
 
     /// Test access to `Self::lift_run_saga_error` (ADR-070 §6.2).
     #[must_use]
-    pub fn lift_run_saga_error_for_test(a0: SagaId, a1: RunSagaError) -> SagaError {
-        Self::lift_run_saga_error(a0, a1)
+    pub fn lift_run_saga_error_for_test(a0: SagaId, a1: &[u8; 32], a2: RunSagaError) -> SagaError {
+        Self::lift_run_saga_error(a0, a1, a2)
     }
 
     /// Test access to `Self::load_wrapping_key` (ADR-070 §6.2).

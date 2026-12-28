@@ -2447,8 +2447,11 @@ async fn xctx_streaming_saga_rejects_payload_over_max_payload_bytes_at_open() {
 /// §6.2.4 "Prepare"): a token in the caller's store is never read, a token in
 /// the target's store that fails the target's §7 validation is refused with
 /// `SCP-SAGA-13013`, and a `ucan_proof_id` the target's store cannot resolve
-/// with `SCP-SAGA-13012`. Each refusal releases the stream escrow and the
-/// outlet never runs.
+/// with `SCP-SAGA-13012`. Both are refusals before the target admits the
+/// call, so the caller receives one identical error for the two (spec 05
+/// §5.4.4 "Cross-context wrapping"): `SCP-OUTLET-6110`
+/// `authorization.denied`, no detail, and the caller's hop only. Each refusal
+/// releases the stream escrow and the outlet never runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn xctx_streaming_saga_resolves_the_token_at_the_target() {
     use scp_protocol::crypto::ucan::{Attenuation, UcanHeader, UcanPayload, UcanToken};
@@ -2477,7 +2480,8 @@ async fn xctx_streaming_saga_resolves_the_token_at_the_target() {
         encoded: "hdr.streaming-caveated.sig".to_owned(),
     };
 
-    for (in_target_store, want) in [(true, 13013), (false, 13012)] {
+    let mut refusals = Vec::new();
+    for in_target_store in [true, false] {
         let (supervisor, invoked) = ss_guard_supervisor();
         let mut caller = ss_caller_state_for(SS_CALLER, SS_TARGET);
         let mut target = ss_paid_target_state(SS_TARGET);
@@ -2499,7 +2503,31 @@ async fn xctx_streaming_saga_resolves_the_token_at_the_target() {
             &invoked,
         ))
         .await;
-        ss_expect_aborted(result, want);
+        let Err(err) = result else {
+            panic!("in_target_store={in_target_store}: the stream opened");
+        };
+        let SagaError::OutletFailed { error } = &err else {
+            panic!("in_target_store={in_target_store}: expected OutletFailed, got {err:?}");
+        };
+        assert_eq!(
+            error.code,
+            scp_protocol::context::outlets::error_codes::CODE_AUTHORIZATION_DENIED,
+            "{err:?}"
+        );
+        assert_eq!(error.slug, "authorization.denied", "{err:?}");
+        assert_eq!(error.detail, None, "{err:?}");
+        assert_eq!(
+            error.source_chain,
+            vec![scp_protocol::context::outlets::errors::ContextHop {
+                context_id: hex::encode(SS_CALLER),
+                hop_index: 0,
+                wrapped_code:
+                    scp_protocol::context::outlets::error_codes::CODE_AUTHORIZATION_DENIED
+                        .to_owned(),
+            }],
+            "{err:?}"
+        );
+        refusals.push(err);
         assert_eq!(invoked.load(Ordering::SeqCst), 0, "the outlet never runs");
         assert_eq!(
             ss_remaining_budget(&supervisor, &hex::encode(SS_TARGET), &ss_invoker()).await,
@@ -2507,6 +2535,10 @@ async fn xctx_streaming_saga_resolves_the_token_at_the_target() {
             "the refusal released the stream escrow"
         );
     }
+    assert_eq!(
+        refusals[0], refusals[1],
+        "the 13013 and 13012 refusals differ"
+    );
 }
 
 /// A capped (`max_calls = 1`) `outlet_call` token for `SS_OUTLET` in

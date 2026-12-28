@@ -337,9 +337,10 @@ mod tests {
             OutletErrorSurface, OutletStemHolding, wrap_cross_context_error,
         };
         let wrapped = wrap_cross_context_error(
-            "aa",
+            &[0xaa; 32],
             OutletErrorSurface::from_code(CODE_EXECUTION_FAULT, SLUG_EXECUTION_HANDLER_PANIC, None),
             OutletStemHolding::One,
+            &|_| true,
         );
         let parts = decompose_saga_error(SagaError::OutletFailed {
             error: Box::new(wrapped.clone()),
