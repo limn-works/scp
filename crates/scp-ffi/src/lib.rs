@@ -84,6 +84,7 @@ pub mod discovery;
 pub mod error;
 pub mod event_log;
 pub mod identity;
+pub(crate) mod log_bridge;
 pub mod mcp;
 pub mod media;
 pub mod outlet_stream;
@@ -206,6 +207,10 @@ fn version() -> &'static str {
 pub fn _scp_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Step 1: Initialize the tokio runtime.
     init_runtime()?;
+
+    // Step 1b: Forward Rust `tracing` events to Python `logging` under the
+    // `scp_sdk` logger (ADR-014 criterion 9).
+    log_bridge::install(m.py())?;
 
     // Step 2: Register exception class hierarchy.
     error::register_exceptions(m)?;

@@ -3029,7 +3029,7 @@
       "gate": "gate-3",
       "priority": "P0",
       "severity": "major",
-      "status": "in-progress",
+      "status": "done",
       "files": [
         "bindings/python/scp_sdk/scp.py",
         "bindings/python/scp_sdk/event_log.py",
