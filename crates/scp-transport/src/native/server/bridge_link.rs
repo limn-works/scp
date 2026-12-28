@@ -692,8 +692,14 @@ impl CountedSink for SessionSink {
 /// Writes the sessions' frames to the bridge, one at a time, until the
 /// link stops; a write that fails or outlasts
 /// [`RelayConfig::bridged_write_timeout`] stops the link.
+///
+/// The closing handshake is itself a write, bounded by the same timeout,
+/// and is skipped after a write failed, timed out or was abandoned when the
+/// link stopped: a bridge that takes no frame takes no close either, and
+/// the connection drops with the sink.
 async fn write_frames(mut sink: BridgeSink, link: Arc<LinkState>) {
     let timeout = link.node.config.bridged_write_timeout;
+    let mut writable = true;
     loop {
         // Created before the check, so work queued between the check and
         // the wait wakes it.
@@ -701,7 +707,12 @@ async fn write_frames(mut sink: BridgeSink, link: Arc<LinkState>) {
         match link.next_frame() {
             Some(Ok(next)) => {
                 let written = tokio::select! {
-                    () = link.stop.cancelled() => break,
+                    // A write abandoned mid-frame leaves nothing a close
+                    // could follow.
+                    () = link.stop.cancelled() => {
+                        writable = false;
+                        break;
+                    }
                     written = tokio::time::timeout(timeout, sink.send(Message::Binary(next.bytes))) => written,
                 };
                 link.sent(next.frees);
@@ -710,6 +721,7 @@ async fn write_frames(mut sink: BridgeSink, link: Arc<LinkState>) {
                         timed_out = written.is_err(),
                         "the bridge connection took no frame; closing it"
                     );
+                    writable = false;
                     break;
                 }
             }
@@ -721,7 +733,9 @@ async fn write_frames(mut sink: BridgeSink, link: Arc<LinkState>) {
         }
     }
     link.stop.cancel();
-    let _ = sink.close().await;
+    if writable {
+        let _ = tokio::time::timeout(timeout, sink.close()).await;
+    }
 }
 
 /// Reads the bridge's frames until the connection closes or the link stops,

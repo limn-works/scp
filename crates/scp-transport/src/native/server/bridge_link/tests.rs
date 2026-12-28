@@ -249,12 +249,19 @@ impl Scripted {
         .await;
     }
 
-    /// Opens `sid`, checks the node's opening grant is the next frame, and
-    /// grants the node `credit` bytes.
+    /// Opens `sid`, checks the node's opening grant is its first frame for
+    /// `sid`, and grants the node `credit` bytes. Credit the node grants back
+    /// on an earlier session may arrive first and is skipped.
     async fn open(&mut self, node: &Node, sid: u64, source_tag: [u8; 16], credit: u32) {
         self.send_open(sid, source_tag).await;
+        let first = loop {
+            match self.next().await {
+                ClientMessage::BridgeSessionCredit { session_id, .. } if session_id < sid => {}
+                frame => break frame,
+            }
+        };
         assert_eq!(
-            self.next().await,
+            first,
             ClientMessage::BridgeSessionCredit {
                 ref_id: None,
                 session_id: sid,
