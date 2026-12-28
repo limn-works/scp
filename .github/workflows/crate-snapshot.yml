@@ -73,23 +73,31 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: rust-test-testing, group: workspace-debug, os: ubuntu-latest }
-          - { name: rust-test-runtime, group: workspace-debug, os: ubuntu-latest }
-          - { name: rust-test-protocol, group: workspace-debug, os: ubuntu-latest }
-          - { name: rust-test-bridge-pyo3, group: workspace-debug, os: ubuntu-latest }
-          - { name: rust-test-bridge-napi, group: workspace-debug, os: ubuntu-latest }
-          - { name: rust-test-bridge-uniffi, group: workspace-debug, os: ubuntu-latest }
-          - { name: rust-test-platform, group: workspace-debug, os: ubuntu-latest }
-          - { name: rust-test-identity, group: workspace-debug, os: ubuntu-latest }
-          - { name: rust-test-network, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-test-testing, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
+          - { name: rust-test-runtime, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
+          - { name: rust-test-runtime-parts, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
+          - { name: rust-test-protocol, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
+          - { name: rust-test-protocol-2, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
+          - { name: rust-test-bridge-pyo3, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
+          - { name: rust-test-bridge-napi, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
+          - { name: rust-test-bridge-uniffi, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
+          - { name: rust-test-platform, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
+          - { name: rust-test-identity, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
+          - { name: rust-test-network, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
+          - { name: rust-test-transport, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-prose-testing, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-test-prose-protocol, group: workspace-debug, os: ubuntu-latest }
           - { name: uniffi-cdylib-linux, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-build-uniffi-production-lint, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-build-uniffi-production-test, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-clippy-workspace, group: workspace-check, os: ubuntu-latest }
-          - { name: rust-doctest, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-clippy-workspace-ffi, group: workspace-check, os: ubuntu-latest }
+          - { name: rust-clippy-workspace-bridges, group: workspace-check, os: ubuntu-latest }
+          - { name: rust-doctest-workspace, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-doctest-workspace-bridges, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-clippy-examples, group: clippy-examples, os: ubuntu-latest }
+          - { name: rust-clippy-examples-2, group: clippy-examples, os: ubuntu-latest }
+          - { name: rust-clippy-examples-3, group: clippy-examples, os: ubuntu-latest }
           - { name: rust-clippy-packages-network, group: clippy-packages, os: ubuntu-latest }
           - { name: rust-clippy-packages-node-network, group: clippy-packages, os: ubuntu-latest }
           - { name: rust-clippy-packages-platform, group: clippy-packages, os: ubuntu-latest }
@@ -106,7 +114,8 @@ jobs:
           - { name: rust-test-optional-features-node-http3, group: optional-features, os: ubuntu-latest }
           - { name: rust-test-optional-features-transport-network, group: optional-features, os: ubuntu-latest }
           - { name: rust-test-optional-features-transport-push, group: optional-features, os: ubuntu-latest }
-          - { name: rust-test-optional-features-node-relay, group: optional-features, os: ubuntu-latest }
+          - { name: rust-test-optional-features-node-cloud, group: optional-features, os: ubuntu-latest }
+          - { name: rust-test-optional-features-relay-cloud, group: optional-features, os: ubuntu-latest }
           - { name: rust-test-optional-features-transport-local, group: optional-features, os: ubuntu-latest }
           - { name: rust-test-optional-features-transport-wake, group: optional-features, os: ubuntu-latest }
           - { name: rust-test-optional-features-transport-blob, group: optional-features, os: ubuntu-latest }
@@ -129,6 +138,7 @@ jobs:
           - { name: rust-test-napi-production-bridge, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-test-napi-production-common, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-test-napi-production-common-server, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-shipped-napi-addon, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-build-pyo3-production, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-test-pyo3-production, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-build-uniffi-library, group: workspace-debug, os: ubuntu-latest }
@@ -213,10 +223,13 @@ jobs:
           } >> "$GITHUB_ENV"
       - uses: ./.github/actions/rust-toolchain
         with:
+          toolchain-file: ${{ matrix.toolchain-file || 'rust-toolchain.toml' }}
+          directory: .
           components: clippy
           targets: ${{ matrix.group == 'wasm32' && 'wasm32-unknown-unknown' || matrix.group == 'android-x86_64-testing' && 'x86_64-linux-android' || '' }}
       - uses: ./.github/actions/rust-cache
-        if: matrix.group != 'android-x86_64-testing'
+        # rust-test's legs restore no entry: none holds what their nightly compiled.
+        if: matrix.group != 'android-x86_64-testing' && !matrix.toolchain-file
         with:
           shared-key: ${{ matrix.group }}
           save-if: false
@@ -249,14 +262,17 @@ jobs:
   # Every job that restores an archive in the background restores this one too, in place of
   # the 8 to 10 s rustup takes. clippy is in it so that one archive serves all of them.
   toolchain:
-    name: Snapshot the toolchain (${{ matrix.os }})
+    name: Snapshot the toolchain (${{ matrix.os }}, ${{ matrix.toolchain-file }})
     if: github.event_name == 'merge_group'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - { os: ubuntu-latest, toolchain-file: rust-toolchain.toml }
+          - { os: macos-latest, toolchain-file: rust-toolchain.toml }
+          - { os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
     steps:
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -266,12 +282,16 @@ jobs:
           version: "3.12"
       - uses: ./.github/actions/rust-toolchain
         with:
+          toolchain-file: ${{ matrix.toolchain-file }}
+          directory: .
           components: clippy
       - uses: ./.github/actions/cargo-fetch
       - id: archive
+        env:
+          TOOLCHAIN_FILE: ${{ matrix.toolchain-file }}
         run: |
           python3 scripts/ci-crate-snapshot.py save-toolchain --archive "$RUNNER_TEMP/toolchain.tar.zst"
-          echo "name=$(python3 scripts/ci-crate-snapshot.py toolchain-name)" >> "$GITHUB_OUTPUT"
+          echo "name=$(python3 scripts/ci-crate-snapshot.py toolchain-name --toolchain-file "$TOOLCHAIN_FILE")" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: crate-snapshot-${{ steps.archive.outputs.name }}
@@ -335,9 +355,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: standalone-crates-lint }
-          - { name: standalone-crates-test-1-of-2 }
-          - { name: standalone-crates-test-2-of-2 }
+          - { name: standalone-crates-lint-1-of-2 }
+          - { name: standalone-crates-lint-2-of-2 }
+          - { name: standalone-crates-test-1-of-4 }
+          - { name: standalone-crates-test-2-of-4 }
+          - { name: standalone-crates-test-3-of-4 }
+          - { name: standalone-crates-test-4-of-4 }
     steps:
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0

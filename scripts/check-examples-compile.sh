@@ -149,6 +149,13 @@
 #     it made the gate exit 1 instead, because the injected cfg desynchronized the lib
 #     from its dependency features. Review covers build-configuration edits. No human
 #     has ruled this acceptable.
+# PARTS. `--part I/N` compiles the example targets of the packages at positions I, I+N, I+2N
+# among those that have any, so the N parts together compile what a run without it does. A
+# package's own feature closure recompiles most of the workspace, so each package costs 40 to
+# 55 s in CI and the parts run on separate runners. Every part runs assertion 2 and the
+# source scan over the whole workspace. Check `leg-commands` of
+# scripts/tests/ci-gate/ci_gate_selftest.py fails unless ci.yml runs every part.
+#
 # No hook guards this script. AGENTS.md lists it among the enforcement files a human must
 # approve weakening, and review enforces that rule.
 #
@@ -157,8 +164,18 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+part=1 parts=1
+if [ "$#" -gt 0 ]; then
+  if [ "$#" -ne 2 ] || [ "$1" != --part ] || [[ ! $2 =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] ||
+    [ "${BASH_REMATCH[1]}" -gt "${BASH_REMATCH[2]}" ]; then
+    echo "FAIL: usage: $0 [--part I/N], with I from 1 to N, not '$*'." >&2; exit 2
+  fi
+  part="${BASH_REMATCH[1]}" parts="${BASH_REMATCH[2]}"
+fi
+
 status=0
 checked=0
+with_examples=0
 
 # cfg_scan FILE LABEL: fail when FILE holds a construct the header's source rules reject.
 # Each hit prints on its own line, indented, so a case can match a hit that is not the first.
@@ -290,12 +307,14 @@ EOF
   fi
 
   [ -n "$TGT_TSV" ] || continue
+  with_examples=$((with_examples + 1))
   while IFS=$'\t' read -r name src; do
     [ -n "$name" ] || continue
-    checked=$((checked + 1))
-    echo "── $pkg::$name  ($src)"
     case "$src" in /*) srcfile="$src" ;; *) srcfile="$pkgdir/$src" ;; esac
     cfg_scan "$srcfile" "$pkg example '$name'"
+    [ $(((with_examples - part) % parts)) -eq 0 ] || continue
+    checked=$((checked + 1))
+    echo "── $pkg::$name  ($src)"
     if ! cargo clippy -p "$pkg" --example "$name" -- -D warnings </dev/null; then
       echo "FAIL: $pkg example '$name' does not compile." >&2
       status=1
@@ -313,6 +332,6 @@ if [ "$status" -ne 0 ]; then
   echo >&2
   echo "Fix the example, or stop publishing a file no target compiles." >&2
 else
-  echo "OK: $checked example target(s) compile; every published examples/*.rs is a target source."
+  echo "OK: $checked example target(s) compile$([ "$parts" -eq 1 ] || echo " in part $part/$parts"); every published examples/*.rs is a target source."
 fi
 exit "$status"

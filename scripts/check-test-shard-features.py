@@ -25,8 +25,9 @@ fails when any of these holds:
   more than one, or a shard command names a package that is not a workspace member;
 - a shard command is anything other than `cargo nextest run --no-tests=fail`, one or more
   `-p <package>`, and at most one `--features <list>`, because any other argument
-  (`-E`, `--lib`, `--test`, `--partition`, `--exclude`) can drop tests from a package the
-  shard names;
+  (`-E`, `--lib`, `--test`, `--exclude`) can drop tests from a package the shard names.
+  Legs may share one such command under `--partition count:K/N` when their K run from 1 to
+  N, and then count as one shard;
 - a package a shard command selects resolves, in that shard, to a set of feature sets
   different from the canonical resolution's, because the package's own features decide
   which of its tests exist and what code they run;
@@ -54,6 +55,14 @@ any other argument, names a `--test` target with more than one `-p`, names a tar
 package lacks, or resolves a selected package to features other than the canonical
 resolution's, so each target compiles the code its shard compiles.
 
+Job rust-clippy lints the workspace, and job rust-doctest runs its doc tests, in package
+shards too, for the same reason: one command over every package waited on the bridges'
+checks and builds, which start after every other crate. SPLITS below names each job, the
+one command form its shards take, and the `env:` value that holds its canonical features.
+The coverage and feature rules above hold for each split against `cargo tree --workspace
+--features <that value>`, so a package is linted, and its doc tests compiled, with the
+features one `--workspace` command would give it.
+
 `--legs` prints one line per shard, `<shard>` then a tab then the shard command's `-p` and
 `--features` arguments, read out of the workflow without invoking cargo.
 `.github/workflows/compile-timings.yml` builds each line's arguments under `--timings`, so
@@ -75,6 +84,7 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 import tomllib
 import yaml
@@ -103,6 +113,31 @@ BINARY_ID = re.compile(r"binary_id\(([A-Za-z0-9_-]+)::([A-Za-z0-9_]+)\)")
 #
 # Test binaries the default nextest filter leaves out. None today.
 UNRUN_BINARIES: set[tuple[str, str]] = set()
+
+
+
+class Split(NamedTuple):
+    """A job whose legs each run one command over their own packages of the workspace."""
+
+    job: str
+    env: str
+    prefix: tuple[str, ...]
+    suffix: tuple[str, ...]
+
+
+SPLITS = (
+    Split(
+        "rust-clippy",
+        "WORKSPACE_CLIPPY_FEATURES",
+        ("cargo", "clippy"),
+        ("--all-targets", "--", "-D", "warnings"),
+    ),
+    Split("rust-doctest", "DOC_FEATURES", ("cargo", "test", "--doc"), ()),
+)
+# A split job may have legs that run other commands. The legs of the split are `workspace`
+# and every leg whose name starts with `workspace-`.
+SPLIT_LEG = re.compile(r"workspace(-.+)?")
+NEXTEST_PREFIX = ("cargo", "nextest", "run", "--no-tests=fail")
 
 FeatureGraph = dict[str, set[frozenset[str]]]
 
@@ -139,20 +174,30 @@ def shard_of_condition(condition: object) -> str | None:
     return values[0]
 
 
-def parse_command(line: str) -> tuple[list[str], list[str]]:
+def parse_command(
+    line: str,
+    prefix: tuple[str, ...] = NEXTEST_PREFIX,
+    suffix: tuple[str, ...] = (),
+) -> tuple[list[str], list[str]]:
     """Return (packages, features) of one shard command, or raise CheckError."""
-    packages, features, _ = parse_targeted(line, targets_allowed=False)
+    packages, features, _ = parse_targeted(line, False, prefix, suffix)
     return packages, features
 
 
 def parse_targeted(
-    line: str, targets_allowed: bool = True
+    line: str,
+    targets_allowed: bool = True,
+    prefix: tuple[str, ...] = NEXTEST_PREFIX,
+    suffix: tuple[str, ...] = (),
 ) -> tuple[list[str], list[str], list[str]]:
     """Return (packages, features, targets) of one command; targets are `lib` or `test:<name>`."""
     tokens = shlex.split(line)
-    prefix = ["cargo", "nextest", "run", "--no-tests=fail"]
-    if tokens[: len(prefix)] != prefix:
+    if tuple(tokens[: len(prefix)]) != prefix:
         raise CheckError(f"`{line}` does not start with `{' '.join(prefix)}`")
+    if suffix:
+        if tuple(tokens[-len(suffix) :]) != suffix:
+            raise CheckError(f"`{line}` does not end with `{' '.join(suffix)}`")
+        tokens = tokens[: -len(suffix)]
     packages: list[str] = []
     features: list[str] | None = None
     targets: list[str] = []
@@ -243,6 +288,47 @@ def target_failures(
     return failures
 
 
+def take_partition(line: str) -> tuple[str, tuple[int, int] | None]:
+    """Return (the command without its `--partition count:K/N`, (K, N) or None)."""
+    found = re.findall(r" --partition count:(\d+)/(\d+)(?= |$)", line)
+    if len(found) != 1:
+        return line, None
+    return re.sub(r" --partition count:\d+/\d+(?= |$)", "", line), (
+        int(found[0][0]),
+        int(found[0][1]),
+    )
+
+
+def join_partitions(
+    commands: dict[str, str], shards: dict[str, tuple[list[str], list[str]]]
+) -> dict[str, tuple[list[str], list[str]]]:
+    """Return `shards` with the legs that share one command under `--partition` as one shard.
+
+    `commands` maps each leg to its command. Nextest's `count:K/N` runs every N-th test, so
+    N legs that run one command with K from 1 to N run each of its tests once. Any other
+    set of partitions drops tests or runs them twice, and raises.
+    """
+    groups: dict[str, dict[str, tuple[int, int]]] = {}
+    for leg, line in commands.items():
+        whole, partition = take_partition(line)
+        if partition is not None:
+            groups.setdefault(whole, {})[leg] = partition
+    joined = dict(shards)
+    for whole, legs_of in groups.items():
+        total = len(legs_of)
+        if total < 2 or sorted(legs_of.values()) != [
+            (k, total) for k in range(1, total + 1)
+        ]:
+            raise CheckError(
+                f"legs {', '.join(sorted(legs_of))} run `{whole}` as partitions "
+                f"{', '.join(f'{k}/{n}' for k, n in sorted(legs_of.values()))}, which are not "
+                f"every part of one run"
+            )
+        for leg in sorted(legs_of, key=lambda name: legs_of[name])[1:]:
+            del joined[leg]
+    return joined
+
+
 def read_shards(document: dict) -> tuple[str, dict[str, tuple[list[str], list[str]]]]:
     """Return (TEST_FEATURES, {shard: (packages, features)}) out of a parsed workflow."""
     job = (document.get("jobs") or {}).get(JOB)
@@ -252,6 +338,7 @@ def read_shards(document: dict) -> tuple[str, dict[str, tuple[list[str], list[st
     if not canonical:
         raise CheckError(f"job {JOB} sets no `env.TEST_FEATURES`")
     shards: dict[str, tuple[list[str], list[str]]] = {}
+    lines: dict[str, str] = {}
     for step in job.get("steps") or []:
         if not isinstance(step, dict) or "run" not in step:
             continue
@@ -274,10 +361,46 @@ def read_shards(document: dict) -> tuple[str, dict[str, tuple[list[str], list[st
             )
         if shard in shards:
             raise CheckError(f"two steps run shard {shard}")
-        shards[shard] = parse_command(commands[0])
+        lines[shard] = commands[0]
+        shards[shard] = parse_command(take_partition(commands[0])[0])
     if not shards:
         raise CheckError(f"job {JOB} runs no shard command")
-    return canonical, shards
+    return canonical, join_partitions(lines, shards)
+
+
+def read_split(
+    document: dict, split: Split
+) -> tuple[str, dict[str, tuple[list[str], list[str]]]]:
+    """Return (canonical features, {leg: (packages, features)}) of one split job."""
+    job = (document.get("jobs") or {}).get(split.job)
+    if not isinstance(job, dict):
+        raise CheckError(f"the workflow declares no job {split.job}")
+    canonical = str((job.get("env") or {}).get(split.env) or "").strip()
+    if not canonical:
+        raise CheckError(f"job {split.job} sets no `env.{split.env}`")
+    form = " ".join(split.prefix)
+    legs: dict[str, tuple[list[str], list[str]]] = {}
+    for step in job.get("steps") or []:
+        if not isinstance(step, dict) or "run" not in step:
+            continue
+        leg = shard_of_condition(step.get("if"))
+        lines = [
+            line for line in logical_lines(str(step["run"])) if line.startswith(form)
+        ]
+        if leg is None or not SPLIT_LEG.fullmatch(leg):
+            if any("--workspace" in line for line in lines) or (lines and leg is None):
+                raise CheckError(
+                    f"job {split.job} runs `{lines[0]}` outside its `workspace` legs"
+                )
+            continue
+        if len(lines) != 1 or leg in legs:
+            raise CheckError(
+                f"leg {leg} of job {split.job} does not run exactly one `{form}` command"
+            )
+        legs[leg] = parse_command(lines[0], split.prefix, split.suffix)
+    if not legs:
+        raise CheckError(f"job {split.job} runs no `workspace` leg")
+    return canonical, legs
 
 
 def default_filter_exclusions(config_text: str | None) -> set[tuple[str, str]]:
@@ -538,6 +661,32 @@ def check(workflow: Path) -> int:
             f"{len(notes)} unselected dependency(ies) resolve with fewer features than canonical"
             + (f": {'; '.join(notes)}" if notes else "")
         )
+    for split in SPLITS:
+        split_features, split_legs = read_split(document, split)
+        failures += [
+            f"job {split.job}: {failure}"
+            for failure in coverage_failures(members, split_legs)
+        ]
+        expected, error = resolve(["--workspace"], split_features.split(","))
+        if expected is None:
+            failures.append(
+                f"job {split.job}: the canonical resolution failed:\n{error}"
+            )
+            continue
+        for leg, (packages, features) in split_legs.items():
+            graph, error = resolve(selection_args(packages), features)
+            if graph is None:
+                failures.append(
+                    f"job {split.job} leg {leg}: cargo tree rejected the command:\n{error}"
+                )
+                continue
+            found, notes = feature_failures(expected, graph, packages)
+            failures += [f"job {split.job} leg {leg}: {failure}" for failure in found]
+            print(
+                f"job {split.job} leg {leg}: {len(packages)} package(s), {len(notes)} "
+                f"unselected dependency(ies) resolve with fewer features than canonical"
+                + (f": {'; '.join(notes)}" if notes else "")
+            )
     for failure in failures:
         print(f"FAIL  {failure}")
     if failures:
@@ -545,6 +694,7 @@ def check(workflow: Path) -> int:
         return 1
     print(
         f"check-test-shard-features: {len(shards)} shards cover every workspace member once, "
+        f"so do the workspace legs of {' and '.join(split.job for split in SPLITS)}, "
         f"each selected package of every shard and of {len(readers)} prose reader command(s) "
         f"resolves to its canonical features, and the default nextest "
         + (
@@ -558,7 +708,18 @@ def check(workflow: Path) -> int:
 
 def suggest(workflow: Path) -> int:
     document = load_yaml(workflow.read_text(encoding="utf-8"))
-    canonical_features, shards = read_shards(document)
+    status = 0
+    for canonical_features, shards in [
+        read_shards(document),
+        *(read_split(document, split) for split in SPLITS),
+    ]:
+        status |= suggest_shards(canonical_features, shards)
+    return status
+
+
+def suggest_shards(
+    canonical_features: str, shards: dict[str, tuple[list[str], list[str]]]
+) -> int:
     canonical, error = resolve(["--workspace"], canonical_features.split(","))
     if canonical is None:
         print(error)
@@ -690,7 +851,7 @@ def self_test() -> int:
         (
             "a partition",
             "cargo nextest run --no-tests=fail -p c --partition count:1/2",
-            "--partition",
+            "not every part of one run",
         ),
         ("a missing --no-tests=fail", "cargo nextest run -p c", "does not start"),
         (
@@ -935,6 +1096,98 @@ def self_test() -> int:
             needle in refused,
             refused,
         )
+    def partitioned(second: str) -> dict:
+        document = load_yaml(SELF_TEST_WORKFLOW)
+        steps = document["jobs"]["rust-test"]["steps"]
+        steps[2]["run"] = "cargo nextest run --no-tests=fail -p c --partition count:1/2"
+        steps.append({"if": "matrix.leg == 'two-b'", "run": second})
+        return document
+
+    found = read_shards(
+        partitioned("cargo nextest run --no-tests=fail -p c --partition count:2/2")
+    )[1]
+    expect("two legs that run both parts of one command are one shard", found == shards, found)
+    for label, second in (
+        ("the same part twice", "-p c --partition count:1/2"),
+        ("a part of another length", "-p c --partition count:2/3"),
+        ("a part of another command", "-p c --features c/x --partition count:2/2"),
+        ("a hash partition", "-p c --partition hash:2/2"),
+    ):
+        try:
+            read_shards(partitioned(f"cargo nextest run --no-tests=fail {second}"))
+            refused = "accepted"
+        except CheckError as error:
+            refused = str(error)
+        expect(
+            f"{label} is refused",
+            "not every part of one run" in refused or "--partition" in refused,
+            refused,
+        )
+
+    lint = SPLITS[0]
+    legs_of = {
+        "workspace": "cargo clippy -p a -p b --features a/x --all-targets -- -D warnings",
+        "workspace-c": "cargo clippy -p c --all-targets -- -D warnings",
+        "packages": "cargo clippy -p a --features a/z --all-targets -- -D warnings",
+    }
+
+    def split_document(commands: dict[str, str], env: dict[str, str]) -> dict:
+        steps = [
+            {"if": f"matrix.leg == '{leg}'", "run": f"export X=1\n{run}"}
+            for leg, run in commands.items()
+        ]
+        return {"jobs": {lint.job: {"env": env, "steps": steps}}}
+
+    features = {lint.env: "a/x"}
+    found = read_split(split_document(legs_of, features), lint)
+    expect(
+        "a split job's workspace legs are read, and its other legs are not",
+        found == ("a/x", {"workspace": (["a", "b"], ["a/x"]), "workspace-c": (["c"], [])}),
+        found,
+    )
+    for label, commands, env, needle in (
+        ("no canonical features", legs_of, {}, lint.env),
+        (
+            "a lint allowance",
+            {**legs_of, "workspace-c": "cargo clippy -p c --all-targets -- -A warnings"},
+            features,
+            "does not end with",
+        ),
+        (
+            "a leg without --all-targets",
+            {**legs_of, "workspace-c": "cargo clippy -p c -- -D warnings"},
+            features,
+            "does not end with",
+        ),
+        (
+            "an excluded package",
+            {
+                **legs_of,
+                "workspace-c": "cargo clippy --workspace --exclude a --all-targets -- -D warnings",
+            },
+            features,
+            "--workspace",
+        ),
+        (
+            "a workspace leg that runs no command",
+            {**legs_of, "workspace-c": "true"},
+            features,
+            "does not run exactly one",
+        ),
+        (
+            "a --workspace command on another leg",
+            {**legs_of, "packages": "cargo clippy --workspace"},
+            features,
+            "outside its `workspace` legs",
+        ),
+        ("no workspace leg", {"packages": legs_of["packages"]}, features, "no `workspace` leg"),
+    ):
+        try:
+            read_split(split_document(commands, env), lint)
+            refused = "accepted"
+        except CheckError as error:
+            refused = str(error)
+        expect(f"a split job with {label} is refused", needle in refused, refused)
     if failures:
         print(f"check-test-shard-features self-test: {failures} case(s) failed")
         return 1

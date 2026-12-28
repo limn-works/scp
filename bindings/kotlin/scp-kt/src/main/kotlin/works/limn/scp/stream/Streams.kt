@@ -22,10 +22,13 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import uniffi.scp.ContextHandle
+import uniffi.scp.Event
+import works.limn.scp.SCP
 import works.limn.scp.bridge.BridgeException
 import works.limn.scp.bridge.ContextBindings
-import works.limn.scp.bridge.InfraBindings
 import works.limn.scp.bridge.MessageCallback
+import java.math.BigInteger
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -68,125 +71,110 @@ interface EventContextBindings : ContextBindings {
 }
 
 /**
- * Factory for cold [Flow] streams over paginated query results.
+ * Filter for [ColdStreamFactory.eventLog]. Each field is optional and narrows the log the way the
+ * UniFFI `event_log_query` filter field of the same name does: [eventType] `event_type`,
+ * [actorDid] `actor_did`, [afterSequence] `after_sequence`, and [beforeSequence]
+ * `before_sequence`. The flow owns `limit`, its page size, and moves `after_sequence` forward one
+ * page at a time, starting after [afterSequence], or at the first event when [afterSequence] is
+ * `null`.
+ */
+data class EventLogStreamFilter(
+    val eventType: String? = null,
+    val actorDid: String? = null,
+    val afterSequence: ULong? = null,
+    val beforeSequence: ULong? = null,
+)
+
+/**
+ * Factory for cold [Flow] streams over a context's event log, the one paged query the UniFFI
+ * bridge exports. The bridge exports no message-history query and no search query, so this
+ * factory offers no stream for either.
  *
- * Cold streams are lazy: no FFI work occurs until the flow is collected.
- * Each collection triggers a fresh query. Cancelling collection stops
- * the iteration — no resources remain open.
+ * A cold stream runs no query until it is collected, and each collection starts a fresh walk of
+ * the log from its filter's [EventLogStreamFilter.afterSequence].
  *
  * ## Backpressure
  *
- * Cold streams use the collector's consumption rate as natural backpressure.
- * Each page is fetched only after the previous page's items have been emitted
- * and consumed by the collector. No internal buffering beyond the current page.
+ * A collection holds one page of at most `pageSize` events and asks [SCP.eventLogQuery] for the
+ * next page only after the collector has taken every event of the current one, so the
+ * collector's rate bounds the query rate and nothing buffers beyond one page.
  *
- * ## Stream types
+ * ## Cancellation
  *
- * - **Message history**: Paginated retrieval of past messages in a context.
- * - **Event log query**: Paginated retrieval of event log entries.
+ * [SCP.eventLogQuery] opens no native subscription, so a cancelled collector leaves nothing to
+ * release: cancellation ends the flow at its next emission or at its next query, and no later
+ * page is fetched.
  *
- * @param infraBindings The infrastructure FFI bindings for event log queries.
- * @param ioDispatcher Dispatcher for FFI calls. Defaults to [Dispatchers.IO].
+ * @param scp The SDK instance whose bridge answers each page's query.
  */
 class ColdStreamFactory(
-    private val infraBindings: InfraBindings,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val scp: SCP,
 ) {
     /**
-     * Cold flow of event log entries for a context, fetched page by page.
+     * Cold flow of the events in [handle]'s log that [filter] admits, in sequence order.
      *
-     * Each emission is a JSON-encoded page of event log entries. The flow
-     * terminates when the query returns an empty page (no more results).
+     * Each page asks for at most [pageSize] events after the last sequence emitted. The flow
+     * ends after a page shorter than [pageSize], or after a page that holds no event past the
+     * last sequence emitted, so a bridge answer that does not move forward, such as the bridge's
+     * `LogSummary` event for a log with no stored events, ends the flow instead of repeating.
      *
-     * Collection triggers the first query. Cancelling the collector stops
-     * fetching subsequent pages.
-     *
-     * @param contextHandle Handle from context create or join.
-     * @param filterJson JSON-encoded query filter (e.g., event type, time range).
-     * @param pageSize Number of entries per page.
-     * @return Cold [Flow] of JSON-encoded event log pages.
+     * @param handle Handle from context create or join.
+     * @param filter Narrows the log; the flow sets `limit` and `after_sequence` itself.
+     * @param pageSize Events per query, at least 1.
+     * @throws IllegalArgumentException at the call, before any collection, when [pageSize] is
+     *   below 1.
      */
-    fun eventLogPages(
-        contextHandle: Long,
-        filterJson: String,
-        pageSize: Int = 50,
-    ): Flow<String> = paginatedEventQuery(contextHandle, filterJson, pageSize)
-
-    /**
-     * Cold flow of message history for a context, fetched page by page.
-     *
-     * Each emission is a JSON-encoded page of historical messages. The flow
-     * terminates when the query returns an empty page.
-     *
-     * Note: Currently delegates to the same FFI binding as [eventLogPages]
-     * (`infraBindings.eventLogQuery`). These will diverge when separate
-     * message-history FFI bindings are added.
-     *
-     * @param contextHandle Handle from context create or join.
-     * @param filterJson JSON-encoded query filter (e.g., time range, sender).
-     * @param pageSize Number of messages per page.
-     * @return Cold [Flow] of JSON-encoded message history pages.
-     */
-    fun messageHistoryPages(
-        contextHandle: Long,
-        filterJson: String,
-        pageSize: Int = 50,
-    ): Flow<String> = paginatedEventQuery(contextHandle, filterJson, pageSize)
-
-    /**
-     * Shared implementation for paginated event/message queries.
-     *
-     * Both [eventLogPages] and [messageHistoryPages] currently use the same
-     * FFI binding ([InfraBindings.eventLogQuery]). This shared function
-     * eliminates the duplication. When separate FFI bindings exist for
-     * message history, the two public functions will diverge.
-     */
-    private fun paginatedEventQuery(
-        contextHandle: Long,
-        filterJson: String,
-        pageSize: Int,
-    ): Flow<String> =
-        flow {
-            var offset = 0
-            while (true) {
-                val paginatedFilter = buildPaginatedFilter(filterJson, offset, pageSize)
-                val page =
-                    withContext(ioDispatcher) {
-                        infraBindings.eventLogQuery(contextHandle, paginatedFilter)
-                    }
-                if (page == "[]" || page.isBlank()) break
-                emit(page)
-                offset += pageSize
-            }
-        }
+    fun eventLog(
+        handle: ContextHandle,
+        filter: EventLogStreamFilter = EventLogStreamFilter(),
+        pageSize: Int = DEFAULT_EVENT_LOG_PAGE_SIZE,
+    ): Flow<Event> = pagedEventLog(filter, pageSize) { filterJson -> scp.eventLogQuery(handle, filterJson) }
 }
 
 /**
- * Build a paginated filter JSON by injecting offset and limit parameters.
- *
- * Appends pagination fields to the filter. The Rust engine's event log
- * query accepts `_offset` and `_limit` fields for cursor-based pagination.
- *
- * @param baseFilter The original filter JSON.
- * @param offset The current page offset.
- * @param pageSize The page size (limit).
- * @return JSON string with pagination fields injected.
+ * The paging loop of [ColdStreamFactory.eventLog] over one [query] function, which receives the
+ * bridge's filter JSON for each page and returns that page's events.
  */
-internal fun buildPaginatedFilter(
-    baseFilter: String,
-    offset: Int,
+internal fun pagedEventLog(
+    filter: EventLogStreamFilter,
     pageSize: Int,
-): String {
-    val trimmed = baseFilter.trimEnd()
-    if (trimmed == "{}" || trimmed.isBlank()) {
-        return """{"_offset":$offset,"_limit":$pageSize}"""
+    query: suspend (filterJson: String) -> List<Event>,
+): Flow<Event> {
+    require(pageSize > 0) { "pageSize must be at least 1, got $pageSize" }
+    return flow {
+        var cursor = filter.afterSequence
+        var more = true
+        while (more) {
+            val page = query(eventLogPageFilterJson(filter, cursor, pageSize))
+            val after = cursor
+            val fresh = if (after == null) page else page.filter { it.sequence > after }
+            fresh.forEach { emit(it) }
+            if (fresh.isNotEmpty()) cursor = fresh.maxOf { it.sequence }
+            more = fresh.isNotEmpty() && page.size >= pageSize
+        }
     }
-    val insertPoint = trimmed.lastIndexOf('}')
-    if (insertPoint < 0) return """{"_offset":$offset,"_limit":$pageSize}"""
-    val prefix = trimmed.substring(0, insertPoint).trimEnd()
-    val separator = if (prefix.endsWith('{')) "" else ","
-    return """$prefix$separator"_offset":$offset,"_limit":$pageSize}"""
 }
+
+/**
+ * The `event_log_query` filter JSON for one page: [filter]'s fields, `after_sequence` set to
+ * [cursor] when one exists, and `limit` set to [pageSize]. A sequence is written as an unquoted
+ * JSON integer of its full unsigned value, because the bridge reads it as a `u64`.
+ */
+internal fun eventLogPageFilterJson(
+    filter: EventLogStreamFilter,
+    cursor: ULong?,
+    pageSize: Int,
+): String =
+    buildJsonObject {
+        filter.eventType?.let { put("event_type", it) }
+        filter.actorDid?.let { put("actor_did", it) }
+        cursor?.let { put("after_sequence", BigInteger(it.toString())) }
+        filter.beforeSequence?.let { put("before_sequence", BigInteger(it.toString())) }
+        put("limit", pageSize)
+    }.toString()
+
+/** Events per query when a caller of [ColdStreamFactory.eventLog] names no page size. */
+private const val DEFAULT_EVENT_LOG_PAGE_SIZE = 50
 
 /**
  * Factory for hot streams that deliver real-time events via [SharedFlow].

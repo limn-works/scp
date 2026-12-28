@@ -1663,7 +1663,7 @@ UNCACHED_TARGET_DIRS = {
         "cache-warm.yml's workspace-debug and gradle jobs; the build costs 25-33 s each "
         "time. Naming the directory in this group would add the tool's dependency "
         "artifacts (449 MB in a local macOS debug build) to an entry every "
-        "workspace-debug reader downloads on every run, rust-test's legs among them, "
+        "workspace-debug reader downloads on every run, "
         "and lift the Actions cache over the 9 GB steady state its budget holds. The "
         "android-x86_64-testing group holds the directory, because uniffi-cdylib-android "
         "builds the tool on every run"
@@ -1734,6 +1734,17 @@ def twin_signatures(signatures: set[str]) -> set[str]:
                 words = signature.split(" ")
                 covered.add(" ".join([words[0], gate] + words[2:]))
     return covered
+
+
+def without_part(signature: str) -> str:
+    """A gate script's signature with its `--part I/N` removed.
+
+    A part compiles some of what the whole script does, so a writer that covers the script
+    covers each part.
+    """
+    if run_file_path(signature) not in SCRIPT_TWINS:
+        return signature
+    return re.sub(r" --part [0-9]+/[0-9]+(?= |$)", "", signature)
 
 
 SCRIPT_DIR_EXPRESSIONS = (
@@ -2081,7 +2092,7 @@ def check_group_coverage(workflows_dir: Path, repo_root: Path) -> list[str]:
                         continue
                     covered |= twin_signatures(writer.extraction.signatures)
             compared_signatures = {
-                s
+                without_part(s)
                 for s in reader.extraction.signatures
                 if run_file_path(s) not in SCRIPTS_COMPILING_ELSEWHERE
             }

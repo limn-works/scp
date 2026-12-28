@@ -6545,29 +6545,30 @@
       "gate": "gate-6",
       "priority": "P2",
       "severity": "major",
-      "status": "pending",
+      "status": "in-progress",
       "files": [
         "bindings/kotlin/src/main/kotlin/works/limn/scp/stream/Streams.kt"
       ],
-      "description": "Implement streaming API for the Kotlin SDK using Flow and Channel. Flow preferred for cold streams (lazy, on-demand data), Channel for hot streams (real-time events). Must decide Flow vs Channel assignment per stream type.",
+      "description": "Implement the streaming API of the Kotlin SDK with Flow and SharedFlow: a cold Flow for a paged query, which does FFI work only while collected, and a hot SharedFlow for real-time events the Rust engine pushes.\n\nCorrection to criterion 1: it named message history and search results, but the UniFFI bridge exports no message-history query and no search query; the context event log (`Scp.event_log_query`) is the one paged query it exports. The earlier `ColdStreamFactory.messageHistoryPages` returned the event log under a message-history name, and both cold flows paged with `_offset` and `_limit` fields that `event_log_query` ignores, so against the real bridge they never reached an empty page and never ended. Criterion 1 now names the event log and the bridge's own `after_sequence` and `limit` fields.\n\nOpen: criteria 2 and 4 hold for the Kotlin layer over the `ContextBindings` and `EventContextBindings` interfaces, which no production class implements, so no hot stream reaches the Rust engine. UniFFI `context_subscribe` refuses with SCP-CTX-2147 and returns no subscription to release until RCTX-042, whose criterion 6 makes it deliver each message, and no bridge exports a context-event subscription for `EventContextBindings.contextSubscribeEvents`.",
       "acceptanceCriteria": [
-        "Cold streams (message history, search results) exposed as Kotlin Flow",
-        "Hot streams (real-time events, incoming messages) exposed as Kotlin Channel or SharedFlow",
-        "Backpressure handled correctly for both Flow and Channel",
-        "Stream cleanup occurs on coroutine scope cancellation",
+        "The context event log is exposed as a cold Kotlin `Flow<Event>` that pages through `SCP.eventLogQuery` with the bridge's `after_sequence` and `limit` filter fields, ends after a page shorter than the page size or a page with no event past its cursor, and runs no query until collected.",
+        "Hot streams (real-time events, incoming messages) exposed as Kotlin Channel or SharedFlow, delivered from the Rust engine's native subscription.",
+        "Backpressure is stated and bounded: the cold flow holds one page and fetches the next only after the collector took every event of the current one; a hot SharedFlow keeps 64 extra slots and drops the oldest; a `callbackFlow` keeps `Channel.BUFFERED` (64) and closes with SCP-CTX-2001 on overflow.",
+        "Cancelling a collector's coroutine scope releases the native subscription its `callbackFlow` opened, and stops a cold flow before its next query.",
         "JUnit 5 tests verify stream behavior for both cold and hot patterns"
       ],
       "actionItems": [
-        "Classify SCP streaming operations as cold (Flow) or hot (Channel/SharedFlow)",
-        "Implement Flow wrappers for cold stream operations",
+        "Page the event log cold flow over SCP.eventLogQuery by after_sequence and limit",
+        "Delete messageHistoryPages and the _offset/_limit filter builder",
         "Implement Channel or SharedFlow wrappers for hot stream operations",
         "Wire backpressure handling into both stream types",
-        "Add JUnit 5 tests for stream behavior and cleanup"
+        "Add JUnit 5 tests for stream behavior and cleanup, one against the real bridge for the cold flow"
       ],
       "blockedBy": [
         "SCP-115",
         "SCP-106",
-        "SCP-211"
+        "SCP-211",
+        "RCTX-042"
       ],
       "sources": [
         {
@@ -10002,20 +10003,20 @@
       "id": "SCP-220",
       "title": "Wire UniFFI bridge to scp-core for UCAN and event log",
       "gate": "gate-audit",
-      "status": "pending",
+      "status": "done",
       "blockedBy": [
         "SCP-078"
       ],
       "files": [
         "crates/scp-ffi/uniffi/src/bridge.rs"
       ],
-      "description": "The UniFFI bridge (SCP-078) has stub functions for UCAN validation/minting/revocation and event log query/verification that return 'not yet connected to runtime' errors. Wire these to scp-core implementations. Scope: ucan_validate/mint/revoke, event_log_query/verify (5 stubs in bridge.rs). Identity/KeyCustody wiring is SCP-214.",
+      "description": "The UniFFI bridge (SCP-078) had stub functions for UCAN validation, minting and revocation and for event log query and verification that returned 'not yet connected to runtime' errors. Wire these to the Rust core. Scope: ucan_validate, ucan_mint, ucan_revoke, event_log_query, event_log_verify on the UniFFI `Scp` object in bridge.rs. Identity and KeyCustody wiring is SCP-214.\n\nCorrections to the original criteria, each made because a later artifact changed what the criterion names: (1) ucan_mint's signing is no longer deferred, because SCP-214 wired KeyCustody and the bridge now signs with the custody it holds for the live context creator. (2) ucan_revoke no longer calls a local revocation: ADR-066 decision 28 and `07-trust-validation-and-capabilities.md` §7.3.1.1 \"With a revocation\" make a revocation one Commit that carries a `TokenRevoked` leaf, and SCP-055 criterion 9 makes every bridge's ucan_revoke refuse with SCP-PERM-3031 under `// Stub — see SCP-055` until SCP-055 builds that Commit, so this story's criterion is the refusal and SCP-055 owns the revocation. (3) event_log_query and event_log_verify read the supervisor's event log, the log of record since the bridges moved onto the shared Supervisor (spec section 17.3, \"Event log write failures\"), through `ContextManager::event_log_entries`, and the Merkle proofs come from the `scp-event-log` crate, which `scp-core` re-exports.",
       "acceptanceCriteria": [
-        "ucan_validate calls scp-core 11-step UCAN validation pipeline (verify_ucan_chain)",
-        "ucan_mint calls scp-core mint_ucan (signing deferred to KeyCustody wiring in SCP-214)",
-        "ucan_revoke calls scp-core UCAN revocation",
-        "event_log_query calls scp-core EventLog query with filter parameters",
-        "event_log_verify calls scp-core Merkle verification",
+        "ucan_validate runs the scp-core 11-step UCAN validation pipeline (`validate_ucan`) with the context's revocation list and its real nonce tracker, the supervisor's ceiling and the supervisor's creator DID.",
+        "ucan_mint calls scp-core `mint_ucan` and signs with the custody this bridge instance holds for the live context creator.",
+        "ucan_revoke runs its handle check, token and DID validation and lifecycle gate (SCP-CTX-2023), then refuses with SCP-PERM-3031 and changes no state, as SCP-055 criterion 9 requires.",
+        "event_log_query reads the supervisor's event log and applies the filter fields `after_sequence`, `before_sequence`, `event_type`, `actor_did` and `limit`.",
+        "event_log_verify proves inclusion and absence with `scp_event_log::proof` over the bridge tree synced from the supervisor's event log.",
         "cargo build -p scp-ffi-uniffi compiles without errors",
         "No 'not yet connected to runtime' errors remain in bridge.rs"
       ],
@@ -10028,14 +10029,24 @@
         }
       ],
       "actionItems": [
-        "Wire ucan_validate in uniffi/src/bridge.rs to scp-core verify_ucan_chain",
-        "Wire ucan_mint in uniffi/src/bridge.rs to scp-core mint_ucan (KeyCustody signing deferred to SCP-214)",
-        "Wire ucan_revoke in uniffi/src/bridge.rs to scp-core UCAN revocation",
-        "Wire event_log_query in uniffi/src/bridge.rs to scp-core EventLog query",
-        "Wire event_log_verify in uniffi/src/bridge.rs to scp-core Merkle verification",
-        "Verify cargo build -p scp-ffi-uniffi compiles without errors after wiring"
+        "Wire ucan_validate in uniffi/src/bridge.rs to scp-core validate_ucan",
+        "Wire ucan_mint in uniffi/src/bridge.rs to scp-core mint_ucan over the creator's retained custody",
+        "Make ucan_revoke refuse with SCP-PERM-3031 under the SCP-055 stub",
+        "Wire event_log_query in uniffi/src/bridge.rs to the supervisor's event log and the shared filter",
+        "Wire event_log_verify in uniffi/src/bridge.rs to scp_event_log proof generation and verification",
+        "Test event_log_query with each filter field"
       ],
-      "details": {},
+      "details": {
+        "criteriaEvidence": {
+          "1": "bridge.rs tests ucan_validate_evaluate_and_delegate_compare_against_the_supervisor_ceiling, ucan_validate_and_evaluate_use_the_supervisor_creator, ucan_revocation_and_nonce_survive_a_bridge_instance_restart",
+          "2": "bridge.rs tests ucan_mint_works_over_callback_custody, ucan_mint_signs_with_the_registry_creator_key_not_the_handle_custody",
+          "3": "bridge.rs tests ucan_revoke_refuses_with_perm_3031_and_changes_nothing, ucan_revoke_without_bridge_state_refuses_with_perm_3031",
+          "4": "tests/e2e_bridge.rs event_log_query_applies_each_filter_field, event_log_query_returns_events",
+          "5": "bridge.rs test a_proof_covers_the_supervisor_log_and_fails_once_released",
+          "6": "the CI rust-clippy and rust-test jobs build scp-ffi-uniffi",
+          "7": "`git grep -n 'not yet connected to runtime' -- crates/scp-ffi/uniffi` prints nothing"
+        }
+      },
       "blockedByIssues": [
         307
       ]
@@ -15320,7 +15331,7 @@
       "gate": "gate-audit",
       "priority": "P0",
       "severity": "critical",
-      "status": "in-progress",
+      "status": "done",
       "files": [
         "crates/scp-protocol/src/context/roles.rs",
         "crates/scp-protocol/src/context/mod.rs",
@@ -15351,16 +15362,16 @@
         "`ContextRoleState` has no per-member signer grant: a member in the signer set holds `GovernanceVote` and `GovernancePropose` only while it is a member and the ceiling in effect contains them (test `signer_set_member_holds_propose_only_under_ceiling`)",
         "Admission writes nothing for signers and cannot fail on a signer rule: a member that genesis `signers` names, admitted by `AddMember` or by a self-service join under a ceiling without `GovernancePropose`, is admitted, holds `GovernanceVote` and not `GovernancePropose`, and holds `GovernancePropose` after the ceiling is raised (tests `add_member_admits_named_signer_under_proposeless_ceiling` and `self_service_join_admits_named_signer_under_proposeless_ceiling`)",
         "`execute_add_member` checks the admission before the MLS add with `check_admission`, which returns an `Admission` value that the infallible `admit` after the add consumes, so no `?` follows the MLS add and an undefined role changes no state (test `add_member_with_undefined_role_changes_nothing`)",
-        "`execute_add_signer` returns `ContextError::CeilingExcludesSignerCapability` and changes no state when the ceiling in effect lacks `GovernanceVote` (test `add_signer_rejected_when_ceiling_lacks_governance_vote`), and adds the member to the signer set otherwise (test `add_signer_in_ceiling_grants_both`)",
+        "`ContextRoleState::add_signer` returns `ContextError::CeilingExcludesSignerCapability` through `RoleError::into_signer_error` and changes no state when the ceiling in effect lacks `GovernanceVote` (test `add_signer_refuses_before_any_write`). `execute_add_signer` writes the signer set only through it; a `Threshold` context holds signers, so `check_signer_ceiling` already refuses a ceiling write that drops `GovernanceVote` and leaves the state unchanged (test `threshold_ceiling_keeps_governance_vote_for_add_signer`), and `execute_add_signer` adds the member to the signer set under a ceiling holding `GovernanceVote` (test `add_signer_in_ceiling_grants_both`)",
         "`RemoveSigner` and the `RemoveInactiveSigner` change of a `ReconfigureGovernance` remove the member from the signer set, after which it holds no signer capability (tests `remove_signer_keeps_role_governance_capabilities` and `remove_inactive_signer_withdraws_signer_capabilities`, the second failing before this story)",
         "A `ChangeRole` keeps a member's place in the signer set (test `change_role_keeps_signer_governance_grant`)",
         "One table names the governance models each `GovernanceAction` is valid under, checked when a proposal is created and again before execution: `AddSigner`, `RemoveSigner`, `ModifyThreshold` and `ReconfigureGovernance` outside `Threshold` return `ContextError::GovernanceModelForbidsAction` and change no state (test `model_table_refuses_threshold_actions_outside_threshold`, failing before this story for `ModifyThreshold`); an `AddSigner` proposal under `Majority` is refused at creation and stores no proposal (test `threshold_only_action_refused_at_proposal_under_majority`)",
         "A `SuspendAccess` is a deny-all marker checked first: a later `AddSigner` or role promotion of the blocked member gives it nothing, and a `RestoreAccess` restores exactly the capabilities it names (tests `full_block_denies_rights_that_arrive_later` in `scp-protocol` and `suspend_access_then_add_signer_and_promotion_stay_denied` in the runtime, failing before this story)",
-        "Role definitions are never serialized: `ContextSnapshot.role_state` is a `RoleStateRecord` without them, and `ContextRoleState::from_record` derives them from the genesis `ContextParams`. The role-state check that a running context in `Import` or `Resume` mode and a restarted member client run on the state they load refuses, with `ContextError::RoleStateRejected`, a stored record whose assignment names a non-genesis role, whose assignment, suspension or block names a non-member, whose signer set is non-empty outside `Threshold` or exceeds its cap, whose `threshold_value` is outside `1..=signers` under `Threshold`, whose ceiling differs from the genesis ceiling under an immutable ceiling policy, or whose stored governance configuration names another model, admin, signer set or threshold than the params and role state give, or whose role-state record names no admin (test `role_state_check_refuses_inconsistent_role_state`, one case per rule, each with a control whose absent configuration is rebuilt); `from_record` also refuses a record whose `context_id` names another context or whose ceiling breaks the ceiling-entry grammar (test `from_record_refuses_another_context_and_a_malformed_ceiling`, whose malformed ceiling is built with `CapabilityCeiling::new`), and a stored record that carries a `role_definitions` field, or any other field the record does not define, fails to decode (test `deserialize_record_refuses_role_definitions_and_unknown_fields`)",
+        "Role definitions are never serialized: `ContextSnapshot.role_state` is a `RoleStateRecord` without them, and `ContextRoleState::from_record` derives them from the genesis `ContextParams`. The role-state check that a running context in `Import` or `Resume` mode and a restarted member client run on the state they load refuses, with `ContextError::RoleStateRejected`, a stored record whose assignment names a non-genesis role, whose assignment, suspension or block names a non-member, whose signer set is non-empty outside `Threshold` or exceeds its cap, whose `threshold_value` is outside `1..=signers` under `Threshold`, whose ceiling differs from the genesis ceiling under an immutable ceiling policy, or whose stored governance configuration names another model, admin, signer set or threshold than the params and role state give, or whose role-state record names no admin (tests `import_refuses_inconsistent_role_state` and `restore_refuses_inconsistent_role_state`, one case per rule, each beside controls under `SingleAdmin` and `Threshold` and one whose absent configuration is rebuilt); `from_record` also refuses a record whose `context_id` names another context or whose ceiling breaks the ceiling-entry grammar (test `from_record_refuses_another_context_and_a_malformed_ceiling`, whose malformed ceiling is built with `CapabilityCeiling::new`), and a stored record that carries a `role_definitions` field, or any other field the record does not define, fails to decode (test `deserialize_export_refuses_role_definitions_and_unknown_fields`)",
         "Context creation and Welcome join build role state from the genesis params, its custom `roles` and its signers included (test `created_context_holds_genesis_custom_roles`, failing before this story)",
         "A receiver rejects an inbound application message whose sender's role gives `MessagesWrite` after the ceiling lowers to drop `MessagesWrite` (test `receiver_rejects_message_write_after_ceiling_lowered`)",
         "No test helper widens a right: the fixture writer `assign_fixture_capabilities` refuses a capability the ceiling in effect lacks (test `fixture_capabilities_refuse_out_of_ceiling`), and the `outlet-capability-test-grant` seam writes through it and returns an error for a capability the ceiling lacks (test `test_grant_seam_refuses_capability_outside_ceiling`)",
-        "`parse_governance` returns a typed error for a `threshold`, `majority` or `unanimity` request with an empty signer or voter list and never returns `SingleAdmin` for one (test `parse_governance_refuses_empty_signers_and_voters`)",
+        "`GovernanceInput::into_config` returns `ContextParamsError::EmptySignerList` for a `threshold` request with an empty signer list and never returns `SingleAdmin` for one (test `threshold_without_signers_is_refused`); a `majority` or `unanimity` request carries no voter list, because their voters are the members that hold `GovernanceVote` (`05-contexts.md` §5.13.3, \"Governance policy\"), and `GovernanceInput::from_json` refuses a key the model does not take",
         "`member_capabilities`, `signer_grants`, `grant_signer`, `grant_for_test`, `grant_signer_capabilities`, `ContextRoleState::ceiling_mut` and `CapabilityCeiling::capabilities_mut` have zero occurrences in `crates/`; `role_definitions` and `assignments` are private fields of `ContextRoleState` and of `ContextRoleClassCParts`, `members` is private to `scp-protocol`, only genesis (`new`), admission (`check_admission` then `admit`), `remove_member` and `from_record` change it outside test fixtures, and its doc lists every writer, `ContextRoleClassCParts` holds `members` by shared reference, `empty_for_test` and `empty_for_test_with_ceiling` compile only under `cfg(any(test, feature = \"testing\"))`, and `compile_fail` doctests pinned to error E0616 show code outside `scp-protocol` cannot name them, each paired with a compiling control",
         "The governance engine keeps no signer set and no threshold: every decision of `ThresholdEngine` reads both from the `GovernanceContext` that `build_governance_context` fills from the role state and the stored `threshold_value`, and a signer counts only while it holds `GovernanceVote` (tests `a_raised_threshold_applies_to_the_next_tally`, `a_removed_signer_neither_votes_nor_counts` and `a_departed_signer_stays_in_the_set_and_cannot_sign`). Through the actor, after `RemoveSigner` C the vote of C does not count, after `AddSigner` D the vote of D counts, and after `ModifyThreshold` from 2 to 3 two approvals do not approve, live, and after a restart (`05-contexts.md` §5.16.7 \"Restart\") (tests `removed_signer_vote_does_not_count`, `added_signer_vote_counts` and `raised_threshold_needs_three_approvals`, each failing before this story)",
         "`RemoveSigner` and the `RemoveInactiveSigner` change of a `ReconfigureGovernance` remove the removed signer's votes from pending proposals (test `remove_signer_drops_the_removed_signers_pending_votes`, failing before this story)",
@@ -15371,8 +15382,8 @@
         "The `SingleAdmin` engine stores no admin and reads it from the `GovernanceContext` the runtime fills from the role state's admin, which only an executed `TransferAdmin` changes: after Alice transfers the admin to Bob, Bob's proposal executes and Alice's is refused, live and after a restart (tests `single_admin_reads_the_admin_from_the_roster` and `transfer_admin_moves_single_admin_authority_live_and_after_restore`, the second failing before this story)",
         "The Welcome joiner checks the genesis custom roles with `ContextRoleState::check_genesis_roles`, the function context creation uses, inside `validate_params`, so a custom role outside the ceiling fails the join and leaves the KeyPackage unconsumed (test `welcome_rejects_a_custom_role_outside_the_ceiling_before_the_kp_consume`, failing before this story)",
         "`execute_add_member` adds the membership-list entry in the same fail-closed Class-S step as the role-state admission, so a failed persist cannot leave the role state holding a member the membership list lacks (test `add_member_persist_failure_keeps_role_state_and_membership_together`, failing before this story)",
-        "`ContextRoleState::check_signer_ceiling` is the one statement of the rule that a non-empty signer set holds a ceiling containing `GovernanceVote`; `from_genesis`, `from_record`, `set_ceiling`, `add_signer`, `restore_signers`, creation's `validate_params` and `GovernanceAction::check_model` call it, so the role-state check of a record with signers under a ceiling without `GovernanceVote` fails with `RoleStateError::SignerCeilingLacksVote`, and a `set_ceiling` without `GovernanceVote` on a state with signers fails with `ContextError::CeilingExcludesSignerCapability` and leaves the state unchanged (ADR-031 §6).",
-        "Every path that calls `ContextRoleState::admit` (`AddMember`, self-service join, Welcome join and the testing-only member insert) writes the membership-list entry in the same fail-closed step as the admission, so a self-service join whose persist fails leaves the role state and the membership list agreeing on the joiner (ADR-031 §6).",
+        "`ContextRoleState::check_signer_ceiling` is the one statement of the rule that a non-empty signer set holds a ceiling containing `GovernanceVote`; `from_genesis`, `from_record`, `set_ceiling`, `add_signer`, `restore_signers`, creation's `validate_params` and `GovernanceAction::check_model` call it, so the role-state check of a record with signers under a ceiling without `GovernanceVote` fails with `RoleStateError::SignerCeilingLacksVote`, and a `set_ceiling` without `GovernanceVote` on a state with signers fails with `ContextError::CeilingExcludesSignerCapability` and leaves the state unchanged (ADR-031 §6; tests `set_ceiling_without_governance_vote_refused_while_signers_exist` and the `signers under a ceiling without governance:vote` case of `import_refuses_inconsistent_role_state`).",
+        "Every path that calls `ContextRoleState::admit` (`AddMember`, self-service join, Welcome join and the testing-only member insert) writes the membership-list entry in the same fail-closed step as the admission, so a self-service join whose persist fails leaves the role state and the membership list agreeing on the joiner (ADR-031 §6; test `join_persist_failure_keeps_role_state_and_membership_together`).",
         "`ContextError::CeilingExcludesSignerCapability` maps to `SCP-CTX-2143`, `ContextError::GovernanceModelForbidsAction` to `SCP-CTX-2144` and `ContextError::RoleStateRejected` to `SCP-CTX-2145` in `classify_context_error`, and `scripts/check-error-codes.sh` passes",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
@@ -15384,7 +15395,7 @@
         "Move the runtime role views onto `ContextRoleClassCParts` methods.",
         "Apply ADR-031 §6's signer rules in `execute_add_signer`, `execute_remove_signer`, `execute_reconfigure_governance`, `execute_change_role`, `execute_transfer_admin`, context creation and member admission, and check every action against the model table.",
         "Delete `ceiling_mut`, `capabilities_mut` and every test helper that widens a right, and route the test grant seam through the ceiling-checked fixture writer.",
-        "Make `parse_governance` refuse an empty signer or voter list."
+        "Make the bridge governance input refuse a `threshold` request with an empty signer list."
       ],
       "blockedBy": [],
       "sources": [

@@ -27,6 +27,7 @@ GITHUB_REPOSITORY and GH_TOKEN, which needs `actions: read` and `pull-requests: 
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import re
@@ -82,10 +83,15 @@ def tested_commit(ref: str, now: datetime) -> tuple[str | None, str]:
     commit = recorded_commit(get(f"/actions/runs/{run['id']}/jobs?per_page=100")["jobs"])
     if commit is None:
         return None, f"run {run['id']} records no commit"
-    if head["sha"] not in [parent["sha"] for parent in get(f"/git/commits/{commit}")["parents"]]:
-        return None, f"{commit} is no merge of {head['sha']}"
+    # Every job waits for this script, so the fetch runs beside the check of the parents.
     # GitHub keeps a commit no branch holds, but promises no time for which it does.
-    subprocess.run(["git", "fetch", "--quiet", "--no-tags", "--depth=1", "origin", commit], check=True, timeout=30)
+    fetch = ["git", "fetch", "--quiet", "--no-tags", "--depth=1", "origin", commit]
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        fetched = pool.submit(subprocess.run, fetch, check=True, timeout=30)
+        parents = [parent["sha"] for parent in get(f"/git/commits/{commit}")["parents"]]
+    if head["sha"] not in parents:
+        return None, f"{commit} is no merge of {head['sha']}"
+    fetched.result()
     return commit, f"run {run['id']} passed on {commit}"
 
 

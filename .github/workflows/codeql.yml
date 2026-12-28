@@ -5,6 +5,13 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    # The prose ci.yml's `code` filter leaves out. None of it is in a language CodeQL
+    # reads, and an analysis of an unchanged tree finds what the last one found.
+    paths-ignore:
+      - ".docs/**"
+      - ".claude/**"
+      - "*.md"
+      - "docs/guides/**/*.md"
   schedule:
     - cron: "0 0 * * 0"
 

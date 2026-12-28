@@ -222,7 +222,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 {"id": 5, "head_sha": "def", "conclusion": "cancelled"},
                 {"id": 4, "head_sha": "abc", "conclusion": None},
                 {"id": 3, "head_sha": "abc", "conclusion": "success", "event": "merge_group"},
-                {"id": 2, "head_sha": "old", "conclusion": "success"},
+                *({"id": older, "head_sha": "abc", "conclusion": "success"} for older in (2, *range(100, 110))),
             ]
             self.answer(200, json.dumps({"workflow_runs": runs}).encode())
         elif self.path.startswith("/repos/o/r/compare/abc...refs/heads/main?"):
@@ -231,6 +231,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.answer(200, json.dumps({"artifacts": []}).encode())
         elif self.path.startswith("/repos/o/r/actions/runs/4/artifacts?"):
             uploaded = {"name": "crate-snapshot-test-app", "id": 5, "expired": False}
+            self.answer(200, json.dumps({"artifacts": [uploaded]}).encode())
+        elif self.path.startswith("/repos/o/r/actions/runs/2/artifacts?"):
+            uploaded = {"name": "crate-snapshot-retired", "id": 2, "expired": False}
             self.answer(200, json.dumps({"artifacts": [uploaded]}).encode())
         elif self.path.startswith("/repos/o/r/actions/runs/3/artifacts?"):
             artifacts = [
@@ -252,7 +255,7 @@ def run_script(server: GitHub, root: pathlib.Path, *arguments: str, ref: str = "
 
 
 # What `restore --background` tells ./.github/actions/rust-toolchain.
-STARTED = "TOOLCHAIN_RESTORE_STARTED=true\n"
+STARTED = "TOOLCHAIN_RESTORE_STARTED=rust-toolchain.toml\n"
 EMPTY_MAP = {"main": {}, "pull request": {}}
 
 
@@ -297,7 +300,9 @@ class Locate(unittest.TestCase):
         server = GitHub(None)
         answer = run_script(server, ROOT, "locate")
         self.assertEqual(json.loads(answer.stdout), {"main": {"test-app": 5, "slow": 9}, "pull request": {}})
-        self.assertFalse([path for path in server.requests if "/runs/2/" in path])
+        # Run 3 uploaded every leg, so run 2 beside it gives nothing and no later batch is read.
+        self.assertIn("/repos/o/r/actions/runs/2/artifacts?per_page=100", server.requests)
+        self.assertFalse([path for path in server.requests if "/runs/109/" in path])
         self.assertIn("event=merge_group", server.requests[0])
 
     def test_a_run_of_a_commit_outside_main_is_refused(self):
@@ -319,7 +324,7 @@ class Locate(unittest.TestCase):
         server = GitHub(None)
         server.unreadable = "/repos/o/r/actions/runs/3/artifacts?"
         answer = run_script(server, ROOT, "locate")
-        self.assertEqual(json.loads(answer.stdout), EMPTY_MAP | {"main": {"test-app": 5}})
+        self.assertEqual(json.loads(answer.stdout), EMPTY_MAP | {"main": {"test-app": 5, "retired": 2}})
 
     def test_a_pull_request_and_its_queue_run_find_its_own_runs_archives(self):
         for ref in ("refs/pull/12/merge", "refs/heads/gh-readonly-queue/main/pr-12-0123abcd"):
@@ -417,6 +422,18 @@ class SaveAndRestore(unittest.TestCase):
         workflow.write_text(workflow.read_text().replace("echo ready", "echo changed"))
         self.assertIn("the archive of main stays packed, because its build had another job", self.restore(server=self.tree_server))
         self.assertEqual(self.rebuilt() - ALWAYS_BUILT, {"base", "middle"})
+
+    def test_a_comment_or_a_time_limit_in_the_job_leaves_a_whole_target_directory_usable(self):
+        workflow = self.checkout / "ci.yml"
+        workflow.write_text(workflow.read_text().replace("    steps:", "    # Why.\n    timeout-minutes: 7\n    steps:"))
+        self.assertIn("package(s) differ", self.restore(server=self.tree_server))
+
+    def test_only_an_action_that_can_change_a_c_build_counts(self):
+        steps = "".join(f"      - uses: ./.github/actions/{name}\n" for name in ("rust-toolchain", "cargo-fetch", "pinned-tool"))
+        workflow = self.checkout / "job.yml"
+        workflow.write_text(f"jobs:\n  test:\n    steps:\n{steps}")
+        blobs = {f".github/actions/{name}/action.yml": name for name in ("rust-toolchain", "cargo-fetch", "pinned-tool", "unused")}
+        self.assertEqual(set(snapshot.surroundings(workflow, "test", blobs)["actions"].values()), {"pinned-tool"})
 
     def test_an_edit_to_another_job_leaves_a_whole_target_directory_usable(self):
         with (self.checkout / "ci.yml").open("a") as workflow:
@@ -641,7 +658,7 @@ class CompleteArchive(unittest.TestCase):
 
     def edited_library(self) -> list[bool]:
         """Whether each compiled library of `app` holds the text only the edit has."""
-        return [b"edited text" in path.read_bytes() for path in (self.checkout / "target").rglob("libapp-*.rlib")]
+        return [b"edited text" in path.read_bytes() for path in (self.checkout / "target").rglob("libapp-*.rmeta")]
 
     def test_an_absent_snapshot_is_not_complete(self):
         self.script("restore", "--background", "--name", "test-app", "--artifacts", "{}")
@@ -772,6 +789,18 @@ class Toolchain(unittest.TestCase):
                 self.assertIn("no archive named toolchain-1.2.3-Linux-X64", self.restore(artifacts))
                 self.assertFalse(self.home.exists())
 
+    def test_a_job_on_another_toolchain_waits_for_that_ones_archive(self):
+        (self.base / "nightly.toml").write_text('[toolchain]\nchannel = "nightly-2000-01-01"\n')
+        artifacts = '{"main": {"toolchain-1.2.3-Linux-X64": 5}}'
+        run_script(
+            self.server,
+            self.base,
+            *("restore", "--background", "--name", "leg", "--artifacts", artifacts, "--toolchain-file", "nightly.toml"),
+        )
+        finished = run_script(self.server, self.base, "finish-toolchain").stdout
+        self.assertIn("no archive named toolchain-nightly-2000-01-01-Linux-X64", finished)
+        self.assertIn("TOOLCHAIN_RESTORE_STARTED=nightly.toml\n", self.variables.read_text())
+
     def test_a_cut_archive_leaves_no_toolchain(self):
         whole = self.archive.read_bytes()
         self.archive.write_bytes(whole[: len(whole) // 2])
@@ -825,7 +854,26 @@ class Workflows(unittest.TestCase):
                 found["-".join([job_id, *map(str, leg.values())])] = (job["runs-on"], groups)
         for row in self.rows:
             with self.subTest(name=row["name"]):
-                self.assertEqual(found[row["name"]], (row["os"], [row["group"]] if row["group"] else []))
+                # No cache entry holds what a compiler other than the pinned one built.
+                groups = [row["group"]] if row["group"] and "toolchain-file" not in row else []
+                self.assertEqual(found[row["name"]], (row["os"], groups))
+
+    def test_every_leg_compiles_on_the_toolchain_its_snapshot_does(self):
+        def pinned_by(steps, action="./.github/actions/rust-toolchain"):
+            return next(step for step in steps if step.get("uses") == action).get("with", {}).get("toolchain-file")
+
+        found = {}
+        for job_id, job in self.ci["jobs"].items():
+            if any(step.get("uses") == snapshot.ACTION for step in job.get("steps", ())):
+                found[job_id] = pinned_by(job["steps"])
+                with self.subTest(job=job_id):
+                    self.assertEqual(found[job_id], pinned_by(job["steps"], snapshot.ACTION))
+        expression = pinned_by(self.writer["jobs"]["snapshot"]["steps"])
+        self.assertEqual(expression, "${{ matrix.toolchain-file || 'rust-toolchain.toml' }}")
+        for row in self.writer["jobs"]["snapshot"]["strategy"]["matrix"]["include"]:
+            with self.subTest(name=row["name"]):
+                job_id = snapshot.leg_commands(CI, row["name"]).job
+                self.assertEqual(row.get("toolchain-file"), found[job_id])
 
     def test_a_background_restore_comes_before_the_fetch_and_any_other_after(self):
         for job_id, job in self.ci["jobs"].items():
