@@ -69,12 +69,15 @@ mod welcome_delivery;
 #[test]
 #[allow(clippy::expect_used)]
 fn every_test_file_is_compiled() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("read the manifest");
+    let manifest = include_str!("../../Cargo.toml");
     let suite = include_str!("suite.rs");
+    let tests = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let mut missing = Vec::new();
-    for directory in ["tests", "tests/integration"] {
-        for entry in std::fs::read_dir(root.join(directory)).expect("read the test directory") {
+    for (prefix, directory) in [
+        ("tests/integration", tests.join("integration")),
+        ("tests", tests),
+    ] {
+        for entry in std::fs::read_dir(directory).expect("read the test directory") {
             let path = entry.expect("read a directory entry").path();
             if path.extension().is_none_or(|extension| extension != "rs") {
                 continue;
@@ -84,12 +87,7 @@ fn every_test_file_is_compiled() {
                 .and_then(|stem| stem.to_str())
                 .expect("a UTF-8 file name");
             let module = format!("mod {stem};");
-            let target = format!(
-                "path = \"{}\"",
-                path.strip_prefix(root)
-                    .expect("a path under the crate")
-                    .display()
-            );
+            let target = format!("path = \"{prefix}/{stem}.rs\"");
             if stem != "suite"
                 && !suite.lines().any(|line| line == module)
                 && !manifest.lines().any(|line| line == target)
