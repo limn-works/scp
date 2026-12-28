@@ -369,22 +369,18 @@ pub enum RetryPolicy {
 
 /// One entry in an [`OutletError`]'s `source_chain` (§5.4.4 tag 8).
 ///
-/// Records a cross-context boundary the error traversed. The outermost
-/// caller sees the trail in innermost→outermost order via repeated
-/// `wrap_cross_context_error` (SCP-OUT-029) prepends.
+/// Records a cross-context boundary the error traversed. Each
+/// [`wrap_cross_context_error`] prepends one hop, so the chain reads from the
+/// outermost caller inward (spec 05 §5.4.4 "Cross-context wrapping").
 ///
 /// # Fields
 ///
-/// - `context_id` — pseudonymized at wrap time for hops the receiving
-///   caller is not a member of: `HMAC-SHA-256(hop_salt, raw_context_id)`.
-///   Members of the hop see the raw id; non-members see a 32-byte opaque
-///   value. The outermost caller's own context (`hop_index == 0`) is never
-///   pseudonymized — the caller is always a member of their own context.
-/// - `hop_index` — slot index in the trail. For real hops, `0 = origin`,
-///   incrementing per cross-context boundary. For pad entries (§5.4.4
-///   trail-length padding), `hop_index = slot_index` so pad entries are
-///   byte-indistinguishable from real entries at the same slot index. The
-///   `u16` width matches §9.18.B (`MAX_TRAIL_PAD_DEPTH = 16`) with headroom.
+/// - `context_id` — the hex id of the context whose caller wrapped the error
+///   at this hop. Slot `0` is the outermost caller's own context.
+/// - `hop_index` — the entry's slot in the chain: `0` for the outermost
+///   caller, one more per slot inward. A wrap moves every existing entry one
+///   slot outward. The `u16` width matches §9.18.B
+///   (`MAX_TRAIL_PAD_DEPTH = 16`) with headroom.
 /// - `wrapped_code` — the [`OutletError::code`] as it was at this hop, BEFORE
 ///   the next outer hop wrapped it. Preserved across wrapping (the §5.4.4
 ///   "Cross-context wrapping preserves the original code" rule).
@@ -588,7 +584,8 @@ pub const OUTLET_MESSAGE_KEY_LEN: usize = 32;
 /// emitter that pads beyond `MAX_TRAIL_PAD_DEPTH` produces an envelope that
 /// receivers structurally reject.
 ///
-/// See SCP-OUT-029 for the wrap-time application of this cap.
+/// Trail padding to this depth needs the per-interface `hop_salt` that
+/// SCP-OUT-042b derives; no emitter pads yet.
 pub const MAX_TRAIL_PAD_DEPTH: u8 = 16;
 
 /// Domain separator for [`MAX_TRAIL_PAD_DEPTH`] pad-entry HMAC pseudonyms
@@ -669,8 +666,8 @@ pub struct OutletError {
     #[serde(rename = "6", default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<DetailBody>,
     /// Cross-context hop trail (tag 8). Empty for non-cross-context errors;
-    /// pseudonymization and trail-padding are applied by `wrap_cross_context_error`
-    /// (SCP-OUT-029) at hop time, not at construction.
+    /// each cross-context hop prepends one entry (spec 05 §5.4.4
+    /// "Cross-context wrapping").
     #[serde(rename = "8", default)]
     pub source_chain: Vec<ContextHop>,
     /// `[u8; 16]` — fresh-per-envelope CSPRNG nonce keying §5.4.4 trail-pad
@@ -736,7 +733,7 @@ pub struct OutletError {
 ///   variant does not match `class.expected_detail()`.
 /// - `source_chain` — initial trail of [`ContextHop`] entries. Almost
 ///   always empty at construction (cross-context wrapping populates it
-///   later via SCP-OUT-029).
+///   later via [`wrap_cross_context_error`]).
 /// - `pad_nonce` — fresh-per-envelope CSPRNG nonce keying §5.4.4 trail-
 ///   pad pseudonyms; emitted unconditionally.
 ///
@@ -776,8 +773,8 @@ pub struct OutletErrorNewOpts<'a> {
     pub retry: RetryPolicy,
     /// Typed per-class detail (§5.4.4 tag 6).
     pub detail: Option<DetailBody>,
-    /// Initial cross-context trail. Almost always empty; SCP-OUT-029
-    /// `wrap_cross_context_error` populates it at hop time.
+    /// Initial cross-context trail. Almost always empty; each cross-context
+    /// hop prepends one entry (spec 05 §5.4.4 "Cross-context wrapping").
     pub source_chain: Vec<ContextHop>,
     /// Fresh-per-envelope CSPRNG nonce (§5.4.4 round-5 tag 11).
     pub pad_nonce: [u8; PAD_NONCE_LEN],
@@ -958,9 +955,8 @@ impl OutletError {
     /// - `outlet_message_key` is treated as the **all-zero key** (length-32),
     ///   so `message = HMAC-SHA-256([0; 32], slug)[..32]`. The HMAC value is
     ///   deterministic-but-non-secret — receivers MUST NOT rely on it for
-    ///   reverse-lookup on this path. Wire emission re-derives a real HMAC
-    ///   at the SCP-OUT-029 cross-context wrap seam (where the real key is
-    ///   in scope).
+    ///   reverse-lookup on this path. A wire emission needs the real
+    ///   per-outlet key that SCP-OUT-041a derives.
     /// - `registration_event_id` is `[0; 32]` — sentinel for "no registration
     ///   event was joined to this error".
     /// - `pad_nonce` is fresh-per-call from a CSPRNG (`rand::random()`),
@@ -1243,6 +1239,72 @@ impl OutletErrorSurface {
             source_chain: env.source_chain.clone(),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-context wrapping (spec 05 §5.4.4 "Cross-context wrapping")
+// ---------------------------------------------------------------------------
+
+/// Which of the two outlet stems, `outlet_query:{id}` and `outlet_call:{id}`,
+/// a wrapping caller holds on the outlet it invoked (the hop target).
+///
+/// [`wrap_cross_context_error`] reads it for the query-oracle collapse of
+/// spec 05 §5.4.4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OutletStemHolding {
+    /// The caller holds neither stem: every error collapses to
+    /// `authorization.denied`.
+    Neither,
+    /// The caller holds exactly one stem: an `amplification-violation`
+    /// collapses to `authorization.denied`.
+    One,
+    /// The caller holds both stems and sees every error as raised.
+    Both,
+}
+
+/// Wraps an outlet error that returned to `caller_context_id` across a
+/// cross-context invocation (spec 05 §5.4.4 "Cross-context wrapping").
+///
+/// The wrapped error keeps `prev_error`'s code, slug, class, retry policy and
+/// detail, and prepends one [`ContextHop`] naming `caller_context_id` at slot
+/// `0` with `wrapped_code` set to the code the caller received; every hop
+/// already on the chain moves one slot outward. Before it prepends, the
+/// query-oracle collapse runs on `holding`, the caller's stems on the outlet
+/// it invoked: [`OutletStemHolding::Neither`] turns every error into
+/// `SCP-OUTLET-6110` `authorization.denied` with no detail and drops the
+/// returned chain, whose `wrapped_code` entries would name the original code;
+/// [`OutletStemHolding::One`] does the same to an `amplification-violation`.
+#[must_use]
+pub fn wrap_cross_context_error(
+    caller_context_id: &str,
+    prev_error: OutletErrorSurface,
+    holding: OutletStemHolding,
+) -> OutletErrorSurface {
+    use super::error_codes::{SLUG_AMPLIFICATION_VIOLATION, SLUG_AUTHORIZATION_DENIED};
+
+    let collapse = match holding {
+        OutletStemHolding::Neither => true,
+        OutletStemHolding::One => prev_error.slug == SLUG_AMPLIFICATION_VIOLATION,
+        OutletStemHolding::Both => false,
+    };
+    let mut wrapped = if collapse {
+        OutletErrorSurface::from_class(SLUG_AUTHORIZATION_DENIED, None)
+    } else {
+        prev_error
+    };
+    let inner = std::mem::take(&mut wrapped.source_chain);
+    let mut chain = Vec::with_capacity(inner.len().saturating_add(1));
+    chain.push(ContextHop {
+        context_id: caller_context_id.to_owned(),
+        hop_index: 0,
+        wrapped_code: wrapped.code.clone(),
+    });
+    chain.extend(inner.into_iter().map(|hop| ContextHop {
+        hop_index: hop.hop_index.saturating_add(1),
+        ..hop
+    }));
+    wrapped.source_chain = chain;
+    wrapped
 }
 
 /// Internal helper — computes the §5.4.4 round-5 HMAC over a catalog key.
@@ -2798,5 +2860,161 @@ mod tests {
         let bytes = serde_json::to_vec(&s).unwrap();
         let back: OutletErrorSurface = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(s, back);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod wrap_tests {
+    //! Spec 05 §5.4.4 "Cross-context wrapping" (SCP-OUT-029).
+    use super::*;
+    use crate::context::outlets::error_codes::{
+        CODE_AUTHORIZATION_DENIED, CODE_EXECUTION_FAULT, CODE_GOVERNANCE_FAULT,
+        CODE_PROTOCOL_VIOLATION, SLUG_AMPLIFICATION_VIOLATION, SLUG_AUTHORIZATION_DENIED,
+        SLUG_EXECUTION_TIMEOUT, SLUG_GOVERNANCE_OUTLET_DEREGISTERED, SLUG_KIND_MISMATCH,
+    };
+
+    const CTX_A: &str = "aa";
+    const CTX_B: &str = "bb";
+    const CTX_C: &str = "cc";
+
+    fn timeout_error() -> OutletErrorSurface {
+        OutletErrorSurface::from_code(
+            CODE_EXECUTION_FAULT,
+            SLUG_EXECUTION_TIMEOUT,
+            Some(DetailBody::ExecutionTimeout { elapsed_ms: 250 }),
+        )
+    }
+
+    /// One wrap keeps code, slug, class, retry and detail, and prepends the
+    /// caller's hop at slot 0 naming the code it received.
+    #[test]
+    fn one_hop_wrap_keeps_the_error_and_prepends_the_caller() {
+        let prev = timeout_error();
+        let wrapped = wrap_cross_context_error(CTX_A, prev.clone(), OutletStemHolding::Both);
+        assert_eq!(wrapped.code, prev.code);
+        assert_eq!(wrapped.slug, prev.slug);
+        assert_eq!(wrapped.class, prev.class);
+        assert_eq!(wrapped.retry, prev.retry);
+        assert_eq!(wrapped.detail, prev.detail);
+        assert_eq!(
+            wrapped.source_chain,
+            vec![ContextHop {
+                context_id: CTX_A.to_owned(),
+                hop_index: 0,
+                wrapped_code: prev.code,
+            }]
+        );
+    }
+
+    /// Three wraps read outermost first, each entry's `hop_index` its slot,
+    /// and every entry names the original code.
+    #[test]
+    fn three_hop_wrap_orders_the_chain_outermost_first_by_slot() {
+        let prev = timeout_error();
+        let once = wrap_cross_context_error(CTX_C, prev.clone(), OutletStemHolding::Both);
+        let twice = wrap_cross_context_error(CTX_B, once, OutletStemHolding::Both);
+        let thrice = wrap_cross_context_error(CTX_A, twice.clone(), OutletStemHolding::Both);
+        assert_eq!(thrice.code, prev.code);
+        let ids: Vec<&str> = thrice
+            .source_chain
+            .iter()
+            .map(|h| h.context_id.as_str())
+            .collect();
+        assert_eq!(ids, [CTX_A, CTX_B, CTX_C]);
+        for (slot, hop) in thrice.source_chain.iter().enumerate() {
+            assert_eq!(usize::from(hop.hop_index), slot);
+            assert_eq!(hop.wrapped_code, prev.code);
+        }
+        // Each wrap moves every earlier entry one slot outward.
+        for (i, hop) in twice.source_chain.iter().enumerate() {
+            assert_eq!(thrice.source_chain[i + 1].context_id, hop.context_id);
+            assert_eq!(thrice.source_chain[i + 1].hop_index, hop.hop_index + 1);
+        }
+    }
+
+    /// The three outcomes a stemless caller could use to enumerate outlets.
+    fn existence_revealing_errors() -> [OutletErrorSurface; 3] {
+        [
+            // A missing outlet: the invocation path already reports it so.
+            OutletErrorSurface::from_class(SLUG_AUTHORIZATION_DENIED, None),
+            OutletErrorSurface::from_code(
+                CODE_GOVERNANCE_FAULT,
+                SLUG_GOVERNANCE_OUTLET_DEREGISTERED,
+                Some(DetailBody::Governance {
+                    action: "outlet-deregistered".to_owned(),
+                }),
+            ),
+            OutletErrorSurface::from_code(CODE_PROTOCOL_VIOLATION, SLUG_KIND_MISMATCH, None),
+        ]
+    }
+
+    /// A caller holding no stem sees one code and one slug for a missing, a
+    /// deregistered and a kind-mismatched outlet, with no detail and no
+    /// returned chain.
+    #[test]
+    fn a_stemless_caller_sees_authorization_denied_for_every_cause() {
+        let inner = wrap_cross_context_error(CTX_B, timeout_error(), OutletStemHolding::Both);
+        let mut seen = Vec::new();
+        for err in existence_revealing_errors().into_iter().chain([inner]) {
+            let wrapped = wrap_cross_context_error(CTX_A, err, OutletStemHolding::Neither);
+            assert_eq!(wrapped.code, CODE_AUTHORIZATION_DENIED);
+            assert_eq!(wrapped.slug, SLUG_AUTHORIZATION_DENIED);
+            assert_eq!(wrapped.class, OutletErrorClass::Authorization);
+            assert_eq!(wrapped.detail, None);
+            assert_eq!(wrapped.source_chain.len(), 1);
+            assert_eq!(
+                wrapped.source_chain[0].wrapped_code,
+                CODE_AUTHORIZATION_DENIED
+            );
+            seen.push(wrapped);
+        }
+        assert!(seen.windows(2).all(|w| w[0] == w[1]));
+    }
+
+    /// A caller holding a stem sees the deregistered and kind-mismatch
+    /// outcomes as raised.
+    #[test]
+    fn a_stem_holder_sees_the_specific_error() {
+        let [_, deregistered, kind_mismatch] = existence_revealing_errors();
+        for err in [deregistered, kind_mismatch] {
+            let wrapped = wrap_cross_context_error(CTX_A, err.clone(), OutletStemHolding::One);
+            assert_eq!(wrapped.code, err.code);
+            assert_eq!(wrapped.slug, err.slug);
+            assert_eq!(wrapped.detail, err.detail);
+        }
+    }
+
+    /// An amplification violation collapses for a caller holding one stem
+    /// and stays as raised for a caller holding both.
+    #[test]
+    fn amplification_violation_needs_both_stems() {
+        let amplification = OutletErrorSurface::from_code(
+            CODE_PROTOCOL_VIOLATION,
+            SLUG_AMPLIFICATION_VIOLATION,
+            None,
+        );
+        let one = wrap_cross_context_error(CTX_A, amplification.clone(), OutletStemHolding::One);
+        assert_eq!(one.code, CODE_AUTHORIZATION_DENIED);
+        assert_eq!(one.slug, SLUG_AUTHORIZATION_DENIED);
+        let both = wrap_cross_context_error(CTX_A, amplification.clone(), OutletStemHolding::Both);
+        assert_eq!(both.code, amplification.code);
+        assert_eq!(both.slug, SLUG_AMPLIFICATION_VIOLATION);
+    }
+
+    /// Two envelopes built for the same failure carry different `pad_nonce`
+    /// values (§5.4.4: fresh per envelope).
+    #[test]
+    fn each_envelope_draws_a_fresh_pad_nonce() {
+        let build = || {
+            OutletError::from_invocation_error_template(
+                OutletErrorClass::Execution,
+                CODE_EXECUTION_FAULT,
+                SLUG_EXECUTION_TIMEOUT,
+                RetryPolicy::Never,
+            )
+            .unwrap()
+        };
+        assert_ne!(build().pad_nonce, build().pad_nonce);
     }
 }

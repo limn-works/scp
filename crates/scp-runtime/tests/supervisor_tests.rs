@@ -18414,13 +18414,15 @@ fn xctx_caller_state(caller_did: &str, creator_did: &str) -> PerContextState {
 /// passing the specificity floor), `caller_did` granted `OutletInterface` +
 /// `OutletCallAll`, `creator_did` the role-state creator / UCAN root issuer.
 fn xctx_target_state(caller_did: &str, creator_did: &str) -> PerContextState {
+    xctx_target_state_at(XCTX_TARGET, caller_did, creator_did)
+}
+
+/// [`xctx_target_state`] for the context `own`.
+fn xctx_target_state_at(own: [u8; 32], caller_did: &str, creator_did: &str) -> PerContextState {
     use scp_protocol::context::outlets::{OutletRegistrationTerms, OutletSchema};
     use scp_protocol::context::roles::Capability;
-    let mut st = PerContextState::new_for_test_encrypted(
-        XCTX_TARGET,
-        1_700_000_000,
-        DID(creator_did.to_owned()),
-    );
+    let mut st =
+        PerContextState::new_for_test_encrypted(own, 1_700_000_000, DID(creator_did.to_owned()));
     st.handle
         .transition_to(&scp_protocol::context::ContextState::Active)
         .expect("active");
@@ -19393,6 +19395,150 @@ async fn xctx_saga_refused_response_aborts_without_recording() {
     assert!(
         matches!(err2, SagaError::Aborted { code: 13071, .. }),
         "the abort released the reservation (no SagaBusy), got {err2:?}"
+    );
+}
+
+/// A participant of the two-hop wrapping test: `own` hosts `XCTX_OUTLET`
+/// (registered as in [`xctx_target_state_at`]), and when `calls` is `Some` it
+/// also holds the established interface to that context's `XCTX_OUTLET`.
+fn xctx_hop_state(
+    own: [u8; 32],
+    calls: Option<[u8; 32]>,
+    caller_did: &str,
+    creator_did: &str,
+) -> PerContextState {
+    let mut st = xctx_target_state_at(own, caller_did, creator_did);
+    if let Some(target) = calls {
+        st.governance_mut().outlet_interfaces.push(
+            scp_protocol::context::outlets::interface::OutletInterface {
+                source_context: hex::encode(own),
+                target_context: hex::encode(target),
+                outlet_id: XCTX_OUTLET.to_owned(),
+                rate_limit: None,
+                inbound_rate_limit: None,
+                per_caller_rate_limit: None,
+                approved_by_source: true,
+                approved_by_target: true,
+                outbound_policy: None,
+                inbound_policy: None,
+            },
+        );
+    }
+    st
+}
+
+/// Spec 05 §5.4.4 "Cross-context wrapping" (SCP-OUT-029): Context C's outlet
+/// fails, the saga from B aborts with the error wrapped by B, B's outlet
+/// returns that error to A, and A receives the innermost code, slug, class
+/// and detail with A at slot 0 and B at slot 1 of the source chain. The two
+/// sagas run one after the other: spec 05 §5.15.4 refuses a saga from B while
+/// a saga holding B is in flight.
+#[tokio::test]
+async fn xctx_saga_outlet_error_keeps_its_code_across_two_hops() {
+    use scp_protocol::context::outlets::error_codes::{
+        CODE_EXECUTION_FAULT, SLUG_EXECUTION_TIMEOUT,
+    };
+    use scp_protocol::context::outlets::errors::{ContextHop, DetailBody, OutletErrorSurface};
+
+    const HOP_A: [u8; 32] = [0x31u8; 32];
+    const HOP_B: [u8; 32] = [0x32u8; 32];
+    const HOP_C: [u8; 32] = [0x33u8; 32];
+    let creator_did = "did:dht:z6MkXctxHopCreator".to_owned();
+    let creator_key = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]).verifying_key();
+    let supervisor = xctx_supervisor(creator_did.clone(), creator_key);
+    let caller_did = "did:dht:z6MkXctxHopCaller";
+    for (own, calls, owner) in [
+        (HOP_A, Some(HOP_B), "did:example:hop-a-owner"),
+        (HOP_B, Some(HOP_C), "did:example:hop-b-owner"),
+        (HOP_C, None, "did:example:hop-c-owner"),
+    ] {
+        let deps = supervisor
+            .build_actor_deps_loaded(&DID(owner.to_owned()))
+            .await
+            .expect("participant deps");
+        supervisor
+            .spawn_actor_with_state_for_test(
+                xctx_hop_state(own, calls, caller_did, &creator_did),
+                deps,
+                None,
+            )
+            .await
+            .expect("spawn participant actor");
+    }
+
+    let target_signing = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+    let caller_signing = ed25519_dalek::SigningKey::from_bytes(&[8u8; 32]);
+    let start = |caller: [u8; 32], target: [u8; 32], nonce: [u8; 16], fails: OutletErrorSurface| {
+        let now_ms = supervisor.clock_ref_for_test().expect("clock").now_millis();
+        supervisor.start_cross_context_outlet_invocation_saga(
+            CrossContextOutletInvocationRequest {
+                caller_context_id: caller,
+                target_context_id: target,
+                caller_did: DID(caller_did.to_owned()),
+                outlet_registration_id: XCTX_OUTLET.to_owned(),
+                ucan_proof_id: None,
+                input: serde_json::json!({ "a": 1, "b": 2 }),
+                asserted_chain_depth: 1,
+                asserted_nonce: nonce,
+                asserted_timestamp_ms: now_ms,
+            },
+            SagaSigners {
+                target: CommandSigner::local_ed25519(target_signing.clone()),
+                caller: CommandSigner::local_ed25519(caller_signing.clone()),
+            },
+            move |_v: serde_json::Value| async move { Err(Box::new(fails)) },
+        )
+    };
+
+    let innermost = OutletErrorSurface::from_code(
+        CODE_EXECUTION_FAULT,
+        SLUG_EXECUTION_TIMEOUT,
+        Some(DetailBody::ExecutionTimeout { elapsed_ms: 250 }),
+    );
+    let at_b = match Box::pin(start(HOP_B, HOP_C, [0x61u8; 16], innermost.clone())).await {
+        Err(SagaError::OutletFailed { error }) => *error,
+        other => panic!("C's outlet failure must reach B as an outlet error, got {other:?}"),
+    };
+    assert_eq!(at_b.code, innermost.code);
+    assert_eq!(
+        at_b.source_chain,
+        vec![ContextHop {
+            context_id: hex::encode(HOP_B),
+            hop_index: 0,
+            wrapped_code: innermost.code.clone(),
+        }]
+    );
+
+    let at_a = match Box::pin(start(HOP_A, HOP_B, [0x62u8; 16], at_b)).await {
+        Err(SagaError::OutletFailed { error }) => *error,
+        other => panic!("B's outlet failure must reach A as an outlet error, got {other:?}"),
+    };
+    assert_eq!(at_a.code, innermost.code, "A sees the innermost code");
+    assert_eq!(at_a.slug, innermost.slug);
+    assert_eq!(at_a.class, innermost.class);
+    assert_eq!(at_a.detail, innermost.detail);
+    assert_eq!(
+        at_a.source_chain,
+        vec![
+            ContextHop {
+                context_id: hex::encode(HOP_A),
+                hop_index: 0,
+                wrapped_code: innermost.code.clone(),
+            },
+            ContextHop {
+                context_id: hex::encode(HOP_B),
+                hop_index: 1,
+                wrapped_code: innermost.code.clone(),
+            },
+        ]
+    );
+
+    // The outlet failure aborted the saga and released its participants: a
+    // second call into B is refused by B's outlet again, not as SagaBusy.
+    let again = Box::pin(start(HOP_A, HOP_B, [0x63u8; 16], innermost.clone())).await;
+    assert!(
+        matches!(again, Err(SagaError::OutletFailed { .. })),
+        "the abort released the reservation, got {again:?}"
     );
 }
 
@@ -20577,6 +20723,7 @@ fn divergence_ctx<'a>(
                 recorded_chain_depth: 3,
                 inbound_policy: None,
                 caveat_binding: None,
+                stem_holding: scp_protocol::context::outlets::errors::OutletStemHolding::One,
             },
         ),
         committed: None,

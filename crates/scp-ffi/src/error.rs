@@ -102,6 +102,10 @@ pyo3::create_exception!(
 //
 // `code` is ALSO embedded in the exception message (`"[<code>] …"`) so a
 // flattened log line still disambiguates by `grep`.
+//
+// A target outlet that fails at Commit-B is none of the three: the caller
+// receives that outlet's `SCP-OUTLET-*` error, wrapped by the caller's context
+// (spec 05 §5.4.4 "Cross-context wrapping"), as every outlet error is raised.
 pyo3::create_exception!(
     scp_sdk,
     SagaAbortedError,

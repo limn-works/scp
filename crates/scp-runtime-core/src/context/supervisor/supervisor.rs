@@ -56,6 +56,9 @@ use crate::context::persistence::ContextPersistence;
 use crate::context::supervisor::key_package_actor::KeyPackageStoreHandle;
 use crate::crypto::wrapping::{IdentityWrappingKey, WrappingCustodySource};
 use scp_protocol::context::outlets::cross_context_saga::CrossContextOutletReceipt;
+use scp_protocol::context::outlets::errors::{
+    OutletErrorSurface, OutletStemHolding, wrap_cross_context_error,
+};
 use scp_runtime_types::context::outlets::stream::{OriginAdmissionTracker, StreamAdmissionTracker};
 use scp_runtime_types::context::supervisor::saga_journal::{
     JournalEntry, SagaId, SagaJournal, SagaState, SagaTerminalState,
@@ -409,6 +412,8 @@ pub struct SagaOutput {
 ///   retry with back-off. `contended_context` names the shared context id.
 /// - [`SagaError::SupervisorShutDown`] — the streaming saga was refused because
 ///   Supervisor shutdown had begun (`SCP-CTX-2138`); nothing was staged.
+/// - [`SagaError::OutletFailed`] — the target's outlet failed at Commit-B;
+///   the saga aborted and the caller receives the wrapped outlet error.
 ///
 /// The variants carry the canonical `SCP-SAGA-13xxx` code (`SCP-CTX-2138` for
 /// `SupervisorShutDown`) in their `Display`
@@ -464,7 +469,25 @@ pub enum SagaError {
         /// Human-readable detail naming the refused operation.
         message: String,
     },
+    /// The target's outlet failed at Commit-B, so the saga aborted with
+    /// nothing recorded on either side, and the caller receives the outlet
+    /// error its context wrapped (spec 05 §5.4.4 "Cross-context wrapping"):
+    /// the innermost outlet's code, slug, class, retry and detail, with the
+    /// caller's context prepended to `source_chain`. Renders as
+    /// `[<code>] <class>: <slug>`, the [`ContextError::Outlet`] form.
+    #[error("[{code}] {class}: {slug}",
+        code = .error.code, class = .error.class.as_wire(), slug = .error.slug)]
+    OutletFailed {
+        /// The wrapped outlet error.
+        error: Box<OutletErrorSurface>,
+    },
 }
+
+/// The registered `SCP-SAGA-13057` discriminant of a cross-context saga whose
+/// target outlet failed at Commit-B; [`Supervisor::lift_run_saga_error`]
+/// lifts a reject carrying it and an outlet error to
+/// [`SagaError::OutletFailed`].
+const EXECUTOR_FAILED_SAGA_CODE: u16 = 13057;
 
 scp_runtime_types::pub_under_testing! {
     /// The step of a cross-context streaming saga's B-side open that returned an
@@ -691,7 +714,11 @@ type SagaOutletExecutor<'a> = Box<
     dyn FnOnce(
             serde_json::Value,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'a>,
+            Box<
+                dyn std::future::Future<Output = Result<serde_json::Value, Box<OutletErrorSurface>>>
+                    + Send
+                    + 'a,
+            >,
         > + Send
         + 'a,
 >;
@@ -8300,6 +8327,9 @@ impl Supervisor {
     ///   repair).
     /// - [`SagaError::Busy`] on a participant-context-set overlap with an
     ///   in-flight saga (spec §5.15.4).
+    /// - [`SagaError::OutletFailed`] when `executor` returns an outlet error:
+    ///   the saga aborts and the caller receives that error wrapped by
+    ///   `caller_context_id` (spec 05 §5.4.4 "Cross-context wrapping").
     pub async fn start_cross_context_outlet_invocation_saga<F, Fut>(
         &self,
         request: CrossContextOutletInvocationRequest,
@@ -8308,7 +8338,9 @@ impl Supervisor {
     ) -> Result<SagaOutput, SagaError>
     where
         F: FnOnce(serde_json::Value) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'static,
+        Fut: std::future::Future<Output = Result<serde_json::Value, Box<OutletErrorSurface>>>
+            + Send
+            + 'static,
     {
         // Boxed: the saga's state machine is above the `large_futures`
         // bound, so every caller would otherwise carry it inline.
@@ -8324,7 +8356,9 @@ impl Supervisor {
     ) -> Result<SagaOutput, SagaError>
     where
         F: FnOnce(serde_json::Value) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'static,
+        Fut: std::future::Future<Output = Result<serde_json::Value, Box<OutletErrorSurface>>>
+            + Send
+            + 'static,
     {
         let CrossContextOutletInvocationRequest {
             caller_context_id,
@@ -9297,6 +9331,13 @@ impl Supervisor {
         let message = error.to_string();
         if needs_repair {
             return SagaError::NeedsRepair { saga_id, message };
+        }
+        // The target's outlet failed at Commit-B: the caller receives the
+        // outlet error its context wrapped (spec 05 §5.4.4).
+        if saga_code == Some(EXECUTOR_FAILED_SAGA_CODE)
+            && let ContextError::Outlet(error) = error
+        {
+            return SagaError::OutletFailed { error };
         }
         // Ordering note: `ActorBusy` resolves to `ParticipantUnavailable` /
         // code `13068` BEFORE the generic `unwrap_or(13067)` fallback below.
@@ -11443,7 +11484,7 @@ impl Supervisor {
                         .to_owned(),
                 )
             })?;
-            let output_value =
+            let executed =
                 tokio::time::timeout(COMMIT_EXECUTOR_TIMEOUT, executor(ctx.input.clone()))
                     .await
                     .map_err(|_elapsed| {
@@ -11452,14 +11493,29 @@ impl Supervisor {
                              budget for saga '{}'",
                             saga_id.0
                         ))
-                    })?
-                    .map_err(|e| {
-                        ContextError::CryptoFailed(format!(
-                            "SCP-SAGA-13057: cross-context outlet executor failed for saga '{}': \
-                             {e}",
-                            saga_id.0
-                        ))
                     })?;
+            let output_value = match executed {
+                Ok(value) => value,
+                // The outlet failed: nothing was captured on either side, so
+                // the saga aborts and the caller receives the outlet error,
+                // wrapped by the caller's context (spec 05 §5.4.4
+                // "Cross-context wrapping").
+                Err(outlet_error) => {
+                    let holding = ctx
+                        .prepared_b
+                        .as_ref()
+                        .map_or(OutletStemHolding::Neither, |b| b.stem_holding);
+                    let wrapped = wrap_cross_context_error(
+                        &hex::encode(ctx.caller_context_id),
+                        *outlet_error,
+                        holding,
+                    );
+                    return Err(CommitPhaseError::Refused(SagaReject {
+                        code: Some(EXECUTOR_FAILED_SAGA_CODE),
+                        error: ContextError::Outlet(Box::new(wrapped)),
+                    }));
+                }
+            };
             let bytes = serde_json::to_vec(&output_value).map_err(|e| {
                 ContextError::CryptoFailed(format!(
                     "SCP-SAGA-13058: cross-context outlet output is not serializable for saga \

@@ -627,3 +627,38 @@ fn supplementary_hazard_fixtures_round_trip_with_exact_field_fidelity() {
     );
     assert!(saw_large_u64, "missing the >2^53 u64 hazard fixture");
 }
+
+/// Each valid and supplementary fixture, handed to a bridge as the
+/// `ContextError::Outlet` surface the runtime produces, classifies through
+/// `scp_ffi_common::context_error_class::classify_context_error` (the one
+/// classification the `PyO3`, napi-rs and `UniFFI` `ContextError` conversions
+/// call) as an outlet error with the fixture's code, and renders the
+/// `[<code>] <class>: <slug>` message each SDK reads its class and slug from.
+#[test]
+fn every_fixture_reaches_each_bridge_with_its_class_and_code() {
+    use scp_ffi_common::context_error_class::{ContextErrorClass, classify_context_error};
+    use scp_protocol::context::ContextError;
+    use scp_protocol::context::outlets::errors::OutletErrorSurface;
+
+    let file = load();
+    for f in file.fixtures.iter().chain(file.supplementary.iter()) {
+        let envelope =
+            construct(f).unwrap_or_else(|e| panic!("fixture {} must construct: {e:?}", f.name));
+        let surface = OutletErrorSurface::from_envelope(&envelope);
+        assert_eq!(surface.class, f.class, "fixture {}", f.name);
+        let err = ContextError::Outlet(Box::new(surface));
+        match classify_context_error(&err) {
+            ContextErrorClass::Outlet(code) => assert_eq!(code, f.code, "fixture {}", f.name),
+            other => panic!(
+                "fixture {} classified as {other:?}, not an outlet error",
+                f.name
+            ),
+        }
+        assert_eq!(
+            err.to_string(),
+            format!("[{}] {}: {}", f.code, f.class.as_wire(), f.slug),
+            "fixture {}",
+            f.name
+        );
+    }
+}

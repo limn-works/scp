@@ -112,7 +112,7 @@ holds `13050-13099`, so the two layers never contend for the same number.
 | `SCP-SAGA-13054` | supervisor | Commit — `CrossContextOutletInvocation` reached `start_saga` without an executor context |
 | `SCP-SAGA-13055` | supervisor | Commit-B — target context is not a co-resident actor |
 | `SCP-SAGA-13056` | supervisor | Commit-B — executor already consumed but no output stashed (coordinator bug) |
-| `SCP-SAGA-13057` | supervisor | Commit-B — cross-context tool executor failed |
+| `SCP-SAGA-13057` | supervisor | Commit-B — the target's outlet failed; the saga aborts and the caller receives the outlet's `SCP-OUTLET-*` error, wrapped by the caller's context (spec 05 §5.4.4), not this code |
 | `SCP-SAGA-13058` | supervisor | Commit-B — tool output is not serializable |
 | `SCP-SAGA-13059` | supervisor | Commit-A — no held reservation and witness absent (Commit-A did not durably land) |
 | `SCP-SAGA-13060` | supervisor | Commit-B settle — target context is not a co-resident actor |
