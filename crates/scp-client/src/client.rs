@@ -28,7 +28,6 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use openmls::prelude::KeyPackageBundle;
@@ -69,7 +68,7 @@ use crate::node_list::{
 use crate::relay_sink::RelaySink;
 use crate::signer::Signer;
 use crate::snapshot::ContextSnapshot;
-use crate::storage::{Claim, PutIf, Storage, revision};
+use crate::storage::{PutIf, Storage, StoreHold, revision};
 use scp_relay_client::relay_error_text;
 
 /// Pending join material a prospective member retains between generating its
@@ -235,65 +234,6 @@ pub enum ContextStatus {
     /// No context with this id is held by this client — it was never created or
     /// joined, or it was closed.
     Absent,
-}
-
-/// A client's hold of its store (`17-persistence-and-storage.md` §17.6,
-/// "Browser Clients Run Storage In-Process"): taken with [`Storage::claim`]
-/// when the client is built, and given back when the client closes or
-/// drops. Every storage access of the client goes through [`Self::held`],
-/// so a closed client reads and writes nothing.
-struct StoreHold {
-    storage: Arc<dyn Storage>,
-    /// Whether this client still holds the store.
-    held: AtomicBool,
-}
-
-impl StoreHold {
-    /// Takes `storage` for one client.
-    ///
-    /// # Errors
-    ///
-    /// [`ClientError::StoreHeld`] when another holder holds it, and
-    /// [`ClientError::StorageBackend`] when the store cannot be reached.
-    fn take(storage: Arc<dyn Storage>) -> Result<Self, ClientError> {
-        match storage
-            .claim()
-            .map_err(|e| ClientError::StorageBackend(format!("claiming the store: {e}")))?
-        {
-            Claim::Taken => Ok(Self {
-                storage,
-                held: AtomicBool::new(true),
-            }),
-            Claim::Held => Err(ClientError::StoreHeld),
-        }
-    }
-
-    /// The store, while this client holds it.
-    ///
-    /// # Errors
-    ///
-    /// [`ClientError::ClientClosed`] once the client gave the store back.
-    fn held(&self) -> Result<&dyn Storage, ClientError> {
-        if self.held.load(Ordering::Acquire) {
-            Ok(self.storage.as_ref())
-        } else {
-            Err(ClientError::ClientClosed)
-        }
-    }
-
-    /// Gives the store back; the first call releases it, later ones change
-    /// nothing.
-    fn release(&self) {
-        if self.held.swap(false, Ordering::AcqRel) {
-            self.storage.release();
-        }
-    }
-}
-
-impl Drop for StoreHold {
-    fn drop(&mut self) {
-        self.release();
-    }
 }
 
 /// Hands `query` to `sink`, and returns whether the sink took it.
@@ -464,7 +404,7 @@ impl ScpClient {
         let storage = StoreHold::take(config.storage)?;
         let node_inbox = NodeInbox::new();
         let node_list = reading(NodeListReaderConfig {
-            storage: Arc::clone(&storage.storage),
+            storage: storage.view(),
             clock: Arc::clone(&config.clock),
             source: NodeSocketSource::new(NodeSocketSourceConfig {
                 inbox: node_inbox.clone(),

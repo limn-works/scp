@@ -141,6 +141,24 @@
   "impl_macros": [],
   "impls": [
     {
+      "classification": "real-backend",
+      "file": "crates/scp-client/src/storage.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "methods": [
+        "claim",
+        "delete",
+        "get",
+        "list_keys",
+        "put",
+        "put_if",
+        "release"
+      ],
+      "reason": "forwards each read and write to the store its client holds, only while that client holds it, so it is as real as that store; it claims and releases nothing",
+      "trait": "Storage",
+      "type": "HeldView"
+    },
+    {
       "classification": "durability-only",
       "file": "crates/scp-client/src/storage.rs",
       "gating": "production",

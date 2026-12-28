@@ -52,6 +52,18 @@
 //!   `JsSocket` over the tab's WebSocket ([`MemoryStorage`] has no transport
 //!   analogue — a no-persistence client still needs a real socket to reach peers).
 //!
+//! # The member client (`05-contexts.md` §5.16.7, ADR-071 decision 7)
+//!
+//! [`MemberClient`] is a member's SDK side of one context: a client of its
+//! context's running context that keeps its own leaf's group state, a
+//! verified copy of its chain, its operator set and host assignments, its
+//! sender keys, its join-time key and its unfinalized submissions
+//! ([`Kept`]). [`MemberClient::new`] takes a flat [`MemberClientConfig`]
+//! (ADR-052) whose ports are required fields: a [`MemberSigner`], a
+//! [`MemberStore`] over the [`Storage`] port, a [`ContextLink`], a
+//! [`SigningAnchorSource`], a [`ResolvedStateSource`] and a
+//! [`scp_clock::Clock`].
+//!
 //! # Node-list refresh (§9.6.3, "The fetch")
 //!
 //! [`NodeListReader`] reads the node list over the browser's node sockets:
@@ -93,7 +105,9 @@ mod client;
 mod context;
 mod crypto_state;
 mod error;
+mod member;
 mod node_list;
+mod ports;
 mod relay_sink;
 mod signer;
 mod snapshot;
@@ -107,12 +121,19 @@ pub use crypto_state::{
     ContextCryptoState, INITIAL_SENDER_KEY_EPOCH, Inbound, RecvChannel, SenderKeyDistribution,
 };
 pub use error::ClientError;
+pub use member::{
+    AnchoredSignature, ChainCopy, Kept, MemberClient, MemberClientConfig, MemberError, MemberStore,
+};
 #[cfg(any(test, feature = "testing"))]
 pub use node_list::NodeListReaderTestConfig;
 pub use node_list::{
     AbsentNodeList, NodeInbox, NodeListReadError, NodeListReader, NodeListReaderConfig,
     NodeListReading, NodeListTimer, NodePageError, NodeSocketId, NodeSocketPort, NodeSocketSource,
     NodeSocketSourceConfig, TimerBounds, TimerFuture,
+};
+pub use ports::{
+    ContextLink, MemberSigner, PortFuture, ResolvedStateError, ResolvedStateSource, SigningAnchor,
+    SigningAnchorError, SigningAnchorSource,
 };
 pub use relay_sink::RelaySink;
 pub use signer::{LocalSigner, Signer};

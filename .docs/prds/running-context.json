@@ -2092,21 +2092,21 @@
       "gate": "gate-rctx-8",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-client/src/lib.rs",
         "crates/scp-client/src/member.rs",
         "crates/scp-client/src/ports.rs"
       ],
-      "description": "`05-contexts.md` §5.16.7 \"What it keeps\" and ADR-071 decision 7: a member's SDK reaches its context through a member client that keeps its own leaf's MLS group state, a verified copy of its context's chain from its join onward, the operator set, its sender keys, its join-time key and its unfinalized submissions, and nothing of other members' state. `MemberClient::new` takes a flat config (ADR-052) whose ports are required fields. `scp-client` depends on no `scp-runtime*` crate and no `scp-node`. This is the root of every member path (AGENTS.md checklist item 1). Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.7 \"What it keeps\" and ADR-071 decision 7: a member's SDK reaches its context through a member client that keeps its own leaf's MLS group state, a verified copy of its context's chain from its join onward, the operator set, its sender keys, its join-time key and its unfinalized submissions, and nothing of other members' state. `MemberClient::new` takes a flat config (ADR-052) whose ports are required fields. `MemberStore` is the member client's hold of a store under the existing `Storage` port (`17-persistence-and-storage.md` §17.6, \"Browser Clients Run Storage In-Process\"), so the member client claims its store as `ScpClient` does and adds no second storage trait, and `Clock` is the existing `scp_clock::Clock`; the four new port traits are `MemberSigner`, `ContextLink`, `SigningAnchorSource` and `ResolvedStateSource`. `scp-client` depends on no `scp-runtime*` crate and no `scp-node`. This is the root of every member path (AGENTS.md checklist item 1). Module and file locations named here are indicators.",
       "acceptanceCriteria": [
-        "`MemberClient::new(MemberClientConfig { … })` takes `MemberSigner`, `MemberStore`, `ContextLink`, `SigningAnchorSource`, `ResolvedStateSource` and `Clock` as required fields (ADR-052 flat config); `SigningAnchorSource` returns the identifier, the `key_state_head` and the signing key that `09-security-model.md` §9.7.4.2 R10's signing-anchor sentence names; `ResolvedStateSource` returns the `ResolvedState` (`03-identity.md` §3.10.10) of an identifier, which the member client reads for each operator, for a member whose head record it checks and for a subscriber whose item it checks, and the bridge layer implements it over the identity registry's `resolve` (RCTX-040).",
+        "`MemberClient::new(MemberClientConfig { … })` takes `MemberSigner`, `MemberStore`, `ContextLink`, `SigningAnchorSource`, `ResolvedStateSource` and `Clock` as required fields (ADR-052 flat config); `MemberStore` claims its store through `Storage::claim` and refuses a held store with `SCP-STORAGE-8018`; `SigningAnchorSource` returns the identifier, the `key_state_head` and the `#active` signing key that `09-security-model.md` §9.7.4.2 R10's signing-anchor sentence names; `ResolvedStateSource` returns the `ResolvedState` (`03-identity.md` §3.10.10) of an identifier, which the member client reads for each operator, for a member whose head record it checks and for a subscriber whose item it checks, and the bridge layer implements it over the identity registry's `resolve` (RCTX-040).",
         "The member client keeps its own leaf state, its verified chain copy, the operator set, its sender keys, its join-time key and its unfinalized submissions, and nothing of other members' state.",
         "`scp-client` depends on no `scp-runtime*` crate and no `scp-node`, asserted by a `cargo tree` test.",
         "No constructor builds a port from a test-only type outside `testing`."
       ],
       "actionItems": [
-        "Add `MemberClient`, `MemberClientConfig` and the five port traits.",
+        "Add `MemberClient`, `MemberClientConfig`, `MemberStore` and the four port traits.",
         "Add the dependency test and the tests the criteria name."
       ],
       "blockedBy": [
