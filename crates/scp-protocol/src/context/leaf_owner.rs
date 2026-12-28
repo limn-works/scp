@@ -270,7 +270,6 @@ pub const fn classify_leaf(leaf: &Event) -> LeafOwner<'_> {
         | EventType::GovernanceProposalResolved
         | EventType::ProvenanceAttached
         | EventType::ProvenanceReceived
-        | EventType::GovernanceFreezeExpired
         | EventType::CommitBroadcasted
         | EventType::CommitBroadcastPending
         | EventType::ContextTombstoned

@@ -2894,7 +2894,6 @@ fn payload_signature_digests(
         | EventType::MemberUnblocked
         | EventType::AccessRestored
         | EventType::GovernanceReconfigured
-        | EventType::GovernanceFreezeExpired
         | EventType::HardRateLimitModified
         | EventType::EconomicPolicyLocked
         | EventType::ContextMigrationStarted

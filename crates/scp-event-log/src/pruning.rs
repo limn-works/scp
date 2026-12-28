@@ -449,7 +449,6 @@ pub const fn is_structural_event(event_type: &EventType) -> bool {
         | EventType::AccessRestored
         | EventType::AccessRevoked
         | EventType::GovernanceReconfigured
-        | EventType::GovernanceFreezeExpired
         | EventType::HardRateLimitModified
         | EventType::EconomicPolicyLocked
         | EventType::ContextMigrationStarted
@@ -1160,14 +1159,14 @@ mod tests {
 
     #[test]
     fn structural_events_classified_correctly() {
-        // The full closed `EventType` taxonomy (77 variants) paired with its
+        // The full closed `EventType` taxonomy (76 variants) paired with its
         // EXPECTED structural/operational classification. `true` = structural
         // (retained longer per ADR-030 §2c); `false` = operational. This pins
         // the CORRECT decision for every variant — not merely that a decision
         // exists — so a future re-classification of any variant must update this
         // table deliberately. The expected values mirror the cryptographer-
         // confirmed classification in `is_structural_event`.
-        const EXPECTED: [(EventType, bool); 77] = [
+        const EXPECTED: [(EventType, bool); 76] = [
             // --- Base variants ---
             (EventType::ContextCreated, true),
             (EventType::ContextClosing, true),
@@ -1218,7 +1217,6 @@ mod tests {
             (EventType::MemberUnblocked, true),
             (EventType::AccessRestored, true),
             (EventType::GovernanceReconfigured, true),
-            (EventType::GovernanceFreezeExpired, true),
             (EventType::HardRateLimitModified, true),
             (EventType::EconomicPolicyLocked, true),
             (EventType::ContextMigrationStarted, true),
@@ -1253,12 +1251,12 @@ mod tests {
         ];
 
         // Exhaustiveness guard: the table must cover the full closed taxonomy
-        // (exactly 77 variants). Adding a variant to `EventType` without adding
+        // (exactly 76 variants). Adding a variant to `EventType` without adding
         // it here leaves it unclassified-by-test, so this count is pinned.
         assert_eq!(
             EXPECTED.len(),
-            77,
-            "classification table must cover all 77 EventType variants"
+            76,
+            "classification table must cover all 76 EventType variants"
         );
 
         for (event_type, expected_structural) in &EXPECTED {

@@ -25,7 +25,7 @@
 //!   running context appends, and [`leaf::ReceivedLeaf`], which
 //!   [`leaf::ReceivedLeaf::decode`] reads from received bytes and a
 //!   verification turns into a [`leaf::Event`].
-//! - [`EventType`] -- The 77 event type variants.
+//! - [`EventType`] -- The 76 event type variants.
 //! - [`EventPayload`] -- Type-specific event data.
 //! - [`EventLogError`] -- Error type for event log operations.
 //! - [`EventLogSigner`] -- Trait abstracting signing for checkpoint generation.
@@ -92,7 +92,7 @@ pub trait EventLogSigner: Send + Sync {
 // EventType
 // ---------------------------------------------------------------------------
 
-/// The 77 event type variants for SCP context event logs.
+/// The 76 event type variants for SCP context event logs.
 ///
 /// Every protocol action that mutates context state is represented as one of
 /// these variants. See ADR-011 for the base enumeration and ADR-031 for
@@ -271,10 +271,6 @@ pub enum EventType {
     AccessRestored,
     /// Governance configuration was changed (`ReconfigureGovernance` §10).
     GovernanceReconfigured,
-    /// A §7 conflict-freeze period expired. The tag stays assigned (spec 25
-    /// Vector 32); no code appends it since the ADR-031 §7 amendment withdrew
-    /// the governance freeze.
-    GovernanceFreezeExpired,
     /// A hard rate limit was modified (`ModifyHardRateLimit` §19.7 D4).
     HardRateLimitModified,
     /// The economic policy was locked (`LockEconomicPolicy` §19.3).
@@ -899,7 +895,7 @@ mod tests {
     #[test]
     fn event_type_serialization_roundtrip_all_variants() {
         // Round-trips every variant of the closed taxonomy through serde JSON.
-        // The 77-variant count and wire-distinctness are pinned separately in
+        // The 76-variant count and wire-distinctness are pinned separately in
         // `event_type_taxonomy_is_closed_at_77_distinct_variants`.
         for event_type in all_event_types() {
             let json = serde_json::to_string(&event_type).expect("serialize");
@@ -971,7 +967,6 @@ mod tests {
             MemberUnblocked,
             AccessRestored,
             GovernanceReconfigured,
-            GovernanceFreezeExpired,
             HardRateLimitModified,
             EconomicPolicyLocked,
             ContextMigrationStarted,
@@ -1104,8 +1099,8 @@ mod tests {
         let event_types = all_event_types();
         assert_eq!(
             event_types.len(),
-            77,
-            "closed EventType taxonomy must enumerate exactly 77 variants"
+            76,
+            "closed EventType taxonomy must enumerate exactly 76 variants"
         );
 
         let mut serialized: Vec<String> = event_types
@@ -1116,8 +1111,8 @@ mod tests {
         serialized.dedup();
         assert_eq!(
             serialized.len(),
-            77,
-            "all 77 EventType variants must serialize to distinct values"
+            76,
+            "all 76 EventType variants must serialize to distinct values"
         );
     }
 
