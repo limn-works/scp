@@ -67,6 +67,13 @@ env:
   CI_RUSTC_THREADS: "4"
   # bindings/typescript-wasm/scripts/build-wasm.ts reads it and states what it saves.
   SCP_WASM_OPT_LEVEL: "-O1"
+  # The JVMs of Gradle and the Kotlin compiler live for a minute or two here, which is too
+  # short to earn back what the JVM's second compiler (C2) spends on them. Without it, and
+  # with the parallel collector, building the Android test APKs after a Kotlin edit took 45
+  # to 55 s in place of 60 to 68 s (run 52222783559, two warm builds on two machines). Test JVMs keep their
+  # defaults. This value replaces `org.gradle.jvmargs` of bindings/kotlin/gradle.properties,
+  # so it repeats the arguments there. The android-sdk action adds to it.
+  GRADLE_OPTS: '"-Dorg.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8 -XX:+UseParallelGC -XX:TieredStopAtLevel=1"'
   # rustup installs nothing on first use, so a cargo or rustc call that no
   # `./.github/actions/rust-toolchain` step covers fails with "toolchain '1.98.0' is not
   # installed" in place of a one-attempt download of every target and component
