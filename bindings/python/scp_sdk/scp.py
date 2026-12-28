@@ -91,6 +91,7 @@ from scp_sdk.types import ContextNodeList, ContextNodeLists, CustodyType, Custom
 
 if TYPE_CHECKING:
     from scp_sdk._scp_core import OutletVerificationResult
+    from scp_sdk.event_log import AbsenceClaim, InclusionClaim
     from scp_sdk.outlets import OutletDefinition, SagaResult
 
     # Imported under TYPE_CHECKING only to annotate ``ucan_evaluate`` /
@@ -3137,10 +3138,26 @@ class SCP:
             for e in raw_events
         ]
 
-    async def event_log_verify(self, context_id: str, claim: dict[str, Any]) -> Any:
+    async def event_log_verify(self, context_id: str, claim: InclusionClaim | AbsenceClaim) -> Any:
         """Delegate to ``_scp_core.SCP.event_log_verify``.
 
+        ``claim`` carries the head the caller trusts (``tree_size`` and
+        ``root``), every key required: an
+        :class:`~scp_sdk.event_log.InclusionClaim` or an
+        :class:`~scp_sdk.event_log.AbsenceClaim`. The bridge proves from its
+        log at ``tree_size`` and verifies against ``root``
+        (``07-trust-validation-and-capabilities.md`` §7.3.1; ADR-011 criteria
+        3 to 5).
+
         Returns a :class:`~scp_sdk.event_log.Proof` dataclass.
+
+        Raises:
+            ValidationError: ``SCP-VALID-7022`` when a key is missing or
+                malformed, ``tree_size`` exceeds the log, ``leaf_index`` is
+                ``tree_size`` or more, or the event bytes are not canonical.
+            ContextError: ``SCP-CTX-2150`` when an absence claim names an
+                event the log holds at its ``sequence``; ``SCP-CTX-2151``
+                when an inclusion claim meets an empty log.
         """
         from scp_sdk.event_log import Proof
 
