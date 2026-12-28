@@ -1412,7 +1412,7 @@ mod tests {
         assert_eq!(decoded.version, CURRENT_EXPORT_VERSION);
         assert_eq!(decoded.exporter_did.as_ref(), TEST_CREATOR_DID);
         assert_eq!(decoded.snapshot.event_log_merkle_root, [0u8; 32]);
-        assert!(decoded.event_log_data.is_empty());
+        assert_eq!(decoded.event_log_data, [] as [u8; 0]);
         // MLS group state, when present, rides inside the signed snapshot
         // (`mls_crypto_state`), not on the envelope. The portable export path
         // currently leaves it empty (populated only on persistence/restore).
@@ -1455,7 +1455,7 @@ mod tests {
         );
         assert_eq!(*decoded.snapshot.mls_crypto_state, vec![0xDE, 0xAD]);
         assert_eq!(decoded.version, CURRENT_EXPORT_VERSION);
-        assert!(!decoded.event_log_data.is_empty());
+        assert_ne!(decoded.event_log_data, [] as [u8; 0]);
     }
 
     #[tokio::test]
@@ -2091,7 +2091,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(export.scope, ExportScope::Public);
-        assert!(export.event_log_data.is_empty());
+        assert_eq!(export.event_log_data, [] as [u8; 0]);
         // Public scope strips the signed MLS group blob.
         assert!(export.snapshot.mls_crypto_state.is_empty());
         assert_eq!(export.snapshot.event_log_merkle_root, [0u8; 32]);
@@ -2120,7 +2120,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(export.scope, ExportScope::Full);
-        assert!(!export.event_log_data.is_empty());
+        assert_ne!(export.event_log_data, [] as [u8; 0]);
         assert_eq!(*export.snapshot.mls_crypto_state, vec![0xFF]);
         assert_ne!(export.snapshot.event_log_merkle_root, [0u8; 32]);
     }
@@ -2157,7 +2157,7 @@ mod tests {
 
         // Serialize to bytes.
         let bytes = serialize_export(&export).unwrap();
-        assert!(!bytes.is_empty());
+        assert_ne!(bytes, [] as [u8; 0]);
 
         // Deserialize back.
         let decoded = deserialize_export(&bytes).unwrap();
@@ -2803,7 +2803,7 @@ mod tests {
 
         // Touch each binding so none is dead and the intent is explicit.
         assert_eq!(snapshot.context_id, "ctx-envelope-pin");
-        assert!(event_log_data.is_empty());
+        assert_eq!(event_log_data.as_slice(), [] as [u8; 0]);
         assert_eq!(*version, CURRENT_EXPORT_VERSION);
         let _ = exported_at;
         assert_eq!(exporter_did.as_ref(), TEST_CREATOR_DID);

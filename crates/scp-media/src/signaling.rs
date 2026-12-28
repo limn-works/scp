@@ -457,7 +457,7 @@ mod tests {
         let (payload, mt) = send_signaling(&msg).unwrap();
 
         assert_eq!(mt, MessageType::Signaling);
-        assert!(!payload.is_empty());
+        assert_ne!(payload, [] as [u8; 0]);
 
         let restored: SignalingMessage = serde_json::from_slice(&payload).unwrap();
         match restored {

@@ -540,7 +540,7 @@ mod tests {
 
         // After 30 seconds: 4 out of 4 >= ceil(4/2) = 2.
         let warnings = tracker.check_suppressions(31_000, 4);
-        assert!(warnings.is_empty());
+        assert_eq!(warnings, [] as [SuppressionWarning; 0]);
     }
 
     #[test]
@@ -553,7 +553,7 @@ mod tests {
 
         // Check before window elapses (at 20 seconds).
         let warnings = tracker.check_suppressions(21_000, 4);
-        assert!(warnings.is_empty());
+        assert_eq!(warnings, [] as [SuppressionWarning; 0]);
     }
 
     #[test]
@@ -569,7 +569,7 @@ mod tests {
 
         // Subsequent check should be empty since entries were cleaned up.
         let warnings = tracker.check_suppressions(62_000, 4);
-        assert!(warnings.is_empty());
+        assert_eq!(warnings, [] as [SuppressionWarning; 0]);
     }
 
     #[test]
@@ -582,7 +582,7 @@ mod tests {
         tracker.record_delivery(blob, 1, 1500);
 
         let warnings = tracker.check_suppressions(31_000, 4);
-        assert!(warnings.is_empty());
+        assert_eq!(warnings, [] as [SuppressionWarning; 0]);
     }
 
     #[test]
@@ -607,7 +607,7 @@ mod tests {
         tracker.record_delivery(blob, 2, 1500);
 
         let warnings = tracker.check_suppressions(31_000, 3);
-        assert!(warnings.is_empty());
+        assert_eq!(warnings, [] as [SuppressionWarning; 0]);
     }
 
     #[test]
@@ -672,7 +672,7 @@ mod tests {
         let warnings = tracker.check_suppressions(35_000, 2);
         // blob_a has adapter 1, blob_c has adapter 0, blob_d has adapter 0.
         // All have 1 adapter out of 2. ceil(2/2) = 1. 1 >= 1 => no warning.
-        assert!(warnings.is_empty());
+        assert_eq!(warnings, [] as [SuppressionWarning; 0]);
     }
 
     #[test]

@@ -8785,7 +8785,10 @@ mod tests {
             .await
             .expect("the same params with no consequence rule create a context");
         let stored = test_dispatch_context_params(&bi, &handle.context_id).await;
-        assert!(stored.consequence_rules.is_empty());
+        assert_eq!(
+            stored.consequence_rules,
+            [] as [scp_core::trust::ConsequenceRule; 0]
+        );
         assert!(stored.allow_automatic_access_revocation);
     }
 

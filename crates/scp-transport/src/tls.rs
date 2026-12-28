@@ -919,7 +919,7 @@ mod tests {
         for len in [SERVER_SHARE_LEN - 1, SERVER_SHARE_LEN + 1] {
             let active = X25519MLKEM768.start()?;
             let server = X25519MLKEM768.start_and_complete(active.pub_key())?;
-            let mut wrong = server.pub_key.clone();
+            let mut wrong = server.pub_key;
             wrong.resize(len, 7);
             assert_eq!(
                 active.complete(&wrong).err(),
@@ -997,7 +997,7 @@ mod tests {
                 NamedGroup::secp384r1
             ]
         );
-        assert!(website.alpn_protocols().is_empty());
+        assert_eq!(website.alpn_protocols(), [] as [Vec<u8>; 0]);
         Ok(())
     }
 

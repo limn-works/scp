@@ -2545,7 +2545,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(result.entries.is_empty());
+        assert_eq!(result.entries, [] as [crate::store::queue::QueueEntry; 0]);
         assert_eq!(result.expired_pruned, 0);
     }
 

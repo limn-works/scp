@@ -544,14 +544,14 @@ mod tests {
     #[test]
     fn default_config_has_empty_context_lists() {
         let config = BootstrapConfig::default();
-        assert!(config.default_contexts.is_empty());
-        assert!(config.custom_contexts.is_empty());
+        assert_eq!(config.default_contexts, [] as [BootstrapContextEntry; 0]);
+        assert_eq!(config.custom_contexts, [] as [BootstrapContextEntry; 0]);
     }
 
     #[test]
     fn default_config_all_contexts_returns_empty() {
         let config = BootstrapConfig::default();
-        assert!(config.all_contexts().is_empty());
+        assert_eq!(config.all_contexts(), [] as [&BootstrapContextEntry; 0]);
     }
 
     // -- BootstrapConfig construction -------------------------------------
@@ -565,7 +565,7 @@ mod tests {
         let config = BootstrapConfig::with_defaults(entries.clone()).unwrap();
 
         assert_eq!(config.default_contexts, entries);
-        assert!(config.custom_contexts.is_empty());
+        assert_eq!(config.custom_contexts, [] as [BootstrapContextEntry; 0]);
         assert!(config.should_auto_query());
         assert!(config.should_fallback());
     }
@@ -799,7 +799,7 @@ mod tests {
     fn resolver_empty_config_returns_empty() {
         let resolver = BootstrapResolver::new(BootstrapConfig::default());
         let contexts = resolver.resolve_contexts();
-        assert!(contexts.is_empty());
+        assert_eq!(contexts, [] as [String; 0]);
     }
 
     #[test]
@@ -838,7 +838,7 @@ mod tests {
         let result = resolver.resolve_with_fallback("did:dht:zTestDid").unwrap();
 
         // Empty list signals caller should try direct DID resolution.
-        assert!(result.is_empty());
+        assert_eq!(result, [] as [String; 0]);
     }
 
     #[test]

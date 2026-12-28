@@ -705,8 +705,7 @@ impl Rows {
     fn routing_ids(&self, blob_id: &[u8; 32]) -> Vec<[u8; 32]> {
         self.by_blob
             .get(blob_id)
-            .map(|rows| rows.keys().copied().collect())
-            .unwrap_or_default()
+            .map_or_default(|rows| rows.keys().copied().collect())
     }
 
     /// Whether storing a row at the pair needs room for one more row.
@@ -971,8 +970,7 @@ impl BlobStorage for InMemoryBlobStorage {
         Ok(rows
             .row(routing_id, blob_id)
             .filter(|entry| !entry.expired(now))
-            .map(|entry| entry.claims.clone())
-            .unwrap_or_default())
+            .map_or_default(|entry| entry.claims.clone()))
     }
 
     async fn purge_expired(&self) -> Result<usize, StorageError> {

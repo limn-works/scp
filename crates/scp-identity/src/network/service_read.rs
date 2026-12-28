@@ -267,12 +267,10 @@ where
         let held_nodes = record
             .mark
             .as_ref()
-            .map(|held| held.nodes.clone())
-            .unwrap_or_default();
+            .map_or_default(|held| held.nodes.clone());
         let fallback = self
             .adopted_list()
-            .map(|list| fallback_excluding(&list, &held_nodes))
-            .unwrap_or_default();
+            .map_or_default(|list| fallback_excluding(&list, &held_nodes));
         let read = ServiceRecordRead {
             identifier: *identifier,
             listed: self.listed(),
@@ -356,8 +354,7 @@ where
     /// The URLs of the held list, empty where none is held.
     fn listed(&self) -> HashSet<NodeUrl> {
         self.adopted_list()
-            .map(|list| list.urls().iter().cloned().collect())
-            .unwrap_or_default()
+            .map_or_default(|list| list.urls().iter().cloned().collect())
     }
 }
 
@@ -385,9 +382,7 @@ fn next_mark(
         ServiceRecordVerdict::Adopted { record } => record.node_urls(),
         ServiceRecordVerdict::Rejected { .. }
         | ServiceRecordVerdict::Absent
-        | ServiceRecordVerdict::Inconclusive { .. } => {
-            before.map(|held| held.nodes).unwrap_or_default()
-        }
+        | ServiceRecordVerdict::Inconclusive { .. } => before.map_or_default(|held| held.nodes),
     };
     Some(HeldMark { mark, nodes })
 }

@@ -2118,7 +2118,7 @@ mod tests {
         doc.add_relay_service(&relay("wss://relay.example.com/scp/v1"));
 
         doc.set_relay_services(&[]);
-        assert!(doc.relay_service_urls().is_empty());
+        assert_eq!(doc.relay_service_urls(), [] as [String; 0]);
         // Only PreRotationCommitment remains.
         assert_eq!(doc.service.len(), 1);
         assert!(doc.pre_rotation_service().is_some());
@@ -2444,7 +2444,10 @@ mod tests {
     #[test]
     fn identity_link_empty_document_returns_empty_list() {
         let doc = DidDocument::new("did:dht:zIdLink1", &[1u8; 32], &[2u8; 32], &[3u8; 32]);
-        assert!(doc.identity_link_attestations().is_empty());
+        assert_eq!(
+            doc.identity_link_attestations(),
+            [] as [IdentityLinkServiceEntry; 0]
+        );
         assert_eq!(doc.identity_link_attestation_count(), 0);
     }
 
@@ -2738,7 +2741,7 @@ mod tests {
     #[test]
     fn base58btc_decode_empty_input() {
         let decoded = base58btc_decode("").unwrap();
-        assert!(decoded.is_empty());
+        assert_eq!(decoded, [] as [u8; 0]);
     }
 
     #[test]

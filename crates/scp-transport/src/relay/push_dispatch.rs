@@ -2047,7 +2047,10 @@ mod enabled {
             )
             .await?;
             webpush_count_reaches(store, &token, None).await?;
-            assert!(store.tokens_for_routing_id(&RID).await?.is_empty());
+            assert_eq!(
+                store.tokens_for_routing_id(&RID).await?,
+                [] as [crate::relay::push_store::PushRegistrationRecord; 0]
+            );
             assert_eq!(server.requests().await.len(), 3);
             Ok(())
         }
@@ -2819,7 +2822,7 @@ mod enabled {
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 assert_eq!(lock(&queued).len(), HELD, "the drain did not hold the jobs");
-                assert!(sender.sent().await.is_empty());
+                assert_eq!(sender.sent().await, [] as [Vec<u8>; 0]);
                 pool.free(1);
                 wait_for_sends(&sender, HELD).await?;
                 let mut sent = sender.sent().await;
@@ -2887,7 +2890,10 @@ mod enabled {
                     run_outcomes(&[InvalidToken, InvalidToken, InvalidToken]).await?;
                 let store = &service.config().store;
                 assert_eq!(failures_once_not(store, b"t1", Some(2)).await?, None);
-                assert!(store.tokens_for_routing_id(&RID).await?.is_empty());
+                assert_eq!(
+                    store.tokens_for_routing_id(&RID).await?,
+                    [] as [crate::relay::push_store::PushRegistrationRecord; 0]
+                );
                 Ok(())
             }
 
@@ -3120,8 +3126,8 @@ mod enabled {
                 })?;
                 notify(&PushRole::Enabled(service.clone()), &RID);
                 wait_for_log(&service.inner.logs.no_sender, 1).await?;
-                assert!(apns.sent().await.is_empty());
-                assert!(fcm.sent().await.is_empty());
+                assert_eq!(apns.sent().await, [] as [Vec<u8>; 0]);
+                assert_eq!(fcm.sent().await, [] as [Vec<u8>; 0]);
                 assert_eq!(
                     service
                         .config()

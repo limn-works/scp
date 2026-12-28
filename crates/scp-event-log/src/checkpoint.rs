@@ -1284,7 +1284,7 @@ mod tests {
         assert_eq!(checkpoint.event_count, 10);
         assert_eq!(checkpoint.merkle_root, tree::root(&log));
         assert_eq!(checkpoint.epoch, Some(5));
-        assert!(!checkpoint.signature.is_empty());
+        assert_ne!(checkpoint.signature, [] as [u8; 0]);
         assert_eq!(checkpoint.signature.len(), 64);
 
         // Verify the signature manually.
@@ -1893,7 +1893,7 @@ mod tests {
             .unwrap();
 
         assert!(result.is_none());
-        assert!(mgr.checkpoints().is_empty());
+        assert_eq!(mgr.checkpoints(), []);
     }
 
     // -------------------------------------------------------------------

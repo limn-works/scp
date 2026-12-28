@@ -163,8 +163,7 @@ fn ucan_es256_high_s_refused() -> TestResult {
     let signing_input = signed
         .encoded
         .rsplit_once('.')
-        .map(|(input, _)| input.to_owned())
-        .unwrap_or_default();
+        .map_or_default(|(input, _)| input.to_owned());
     let twin = UcanToken {
         encoded: format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(&high)),
         ..signed

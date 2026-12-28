@@ -1245,7 +1245,7 @@ async fn install_without_context_params_is_refused() -> TestResult {
         matches!(&refused, Err(LeafMapError::NoContextParams)),
         "{refused:?}"
     );
-    assert!(epochs(&group)?.is_empty());
+    assert_eq!(epochs(&group)?, [] as [u64; 0]);
     Ok(())
 }
 

@@ -376,8 +376,8 @@ fn block_list_event_variants() {
     assert!(!state.is_blocked_in_context(&did("did:dht:z6MkB"), "ctx-1"));
 
     // Empty state.
-    assert!(state.global_block_list().is_empty());
-    assert!(state.context_block_list("ctx-1").is_empty());
+    assert_eq!(state.global_block_list(), [] as [DID; 0]);
+    assert_eq!(state.context_block_list("ctx-1"), [] as [DID; 0]);
 }
 
 // ===========================================================================

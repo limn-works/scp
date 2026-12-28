@@ -6,7 +6,6 @@ description = "Core protocol implementation for SCP (Shared Context Protocol)"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
-homepage.workspace = true
 readme = "README.md"
 keywords = ["protocol", "context", "governance", "encryption"]
 categories = ["cryptography", "network-programming"]

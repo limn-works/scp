@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn new_is_empty() {
         let map: TransportSubscriptionMap<u32> = TransportSubscriptionMap::new();
-        assert!(map.snapshot().is_empty());
+        assert_eq!(map.snapshot(), [] as [(RoutingId, u32); 0]);
     }
 
     #[test]
@@ -350,7 +350,7 @@ mod tests {
         map.insert(rid(1), 42).unwrap();
         assert_eq!(map.remove(&rid(1)), Some(42));
         assert_eq!(map.remove(&rid(1)), None);
-        assert!(map.snapshot().is_empty());
+        assert_eq!(map.snapshot(), [] as [(RoutingId, u32); 0]);
     }
 
     #[test]
@@ -457,7 +457,7 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-        assert!(map.snapshot().is_empty());
+        assert_eq!(map.snapshot(), [] as [(RoutingId, u64); 0]);
     }
 
     #[test]

@@ -511,7 +511,7 @@ mod tests {
     #[test]
     fn deduplicate_entries_empty_input() {
         let deduped = deduplicate_entries(Vec::new());
-        assert!(deduped.is_empty());
+        assert_eq!(deduped, [] as [DiscoveryResultEntry; 0]);
     }
 
     #[test]
@@ -670,7 +670,7 @@ mod tests {
     #[test]
     fn rank_entries_empty_input() {
         let ranked = rank_entries(Vec::new(), &DiscoveryQuery::default());
-        assert!(ranked.is_empty());
+        assert_eq!(ranked, [] as [DiscoveryResultEntry; 0]);
     }
 
     // -- unified_search (integration) ---------------------------------------
@@ -693,7 +693,7 @@ mod tests {
 
         assert_eq!(result.entries.len(), 1);
         assert_eq!(result.entries[0].did, "did:dht:zAlice");
-        assert!(result.sources.is_empty());
+        assert_eq!(result.sources, [] as [String; 0]);
     }
 
     #[tokio::test]
@@ -871,8 +871,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(result.entries.is_empty());
-        assert!(result.sources.is_empty());
+        assert_eq!(result.entries, [] as [DiscoveryResultEntry; 0]);
+        assert_eq!(result.sources, [] as [String; 0]);
     }
 
     #[tokio::test]

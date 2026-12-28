@@ -323,8 +323,7 @@ impl CaveatCounterLedger {
         let ancestors = self
             .records
             .get(ucan_cid)
-            .map(|record| record.chain_ancestors.clone())
-            .unwrap_or_default();
+            .map_or_default(|record| record.chain_ancestors.clone());
         self.records
             .entry(ucan_cid.to_owned())
             .or_default()
@@ -530,7 +529,7 @@ mod tests {
     fn prune_handles_empty_buffer() {
         let mut buf: Vec<u64> = Vec::new();
         prune_expired_window_entries(&mut buf, 1000, 60);
-        assert!(buf.is_empty());
+        assert_eq!(buf, [] as [u64; 0]);
     }
 
     #[test]

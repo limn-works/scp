@@ -1109,7 +1109,7 @@ fn retained_log_reads_every_chain_it_holds() -> TestResult {
     let v55_digest: [u8; 32] = fixtures::array(V55_DIGEST)?;
 
     let mut log = RetainedLog::new(v54.identifier);
-    assert!(log.retained().is_empty());
+    assert_eq!(log.retained(), [] as [RetainedChain; 0]);
     assert_eq!(log.admit(&units_from(&v54, 0)[..1])?, first_held());
     assert!(matches!(
         log.admit(&units_from(&v55, 1))?,

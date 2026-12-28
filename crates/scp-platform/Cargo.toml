@@ -5,7 +5,6 @@ description = "Platform abstraction traits for SCP (Shared Context Protocol)"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
-homepage.workspace = true
 readme = "README.md"
 keywords = ["protocol", "platform", "abstraction", "storage"]
 categories = ["os", "cryptography"]

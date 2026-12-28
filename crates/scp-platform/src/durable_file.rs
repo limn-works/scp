@@ -768,7 +768,7 @@ mod tests {
             error.kind,
             DurableWriteErrorKind::ExclusivePublishUnsupported
         );
-        assert!(names(dir.path())?.is_empty());
+        assert_eq!(names(dir.path())?, [] as [String; 0]);
 
         std::fs::write(&path, [6; 32])?;
         let Err(error) = create_with(&path, &[5; 32], &[refused]) else {

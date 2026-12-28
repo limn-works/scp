@@ -1193,7 +1193,7 @@ mod tests {
         let key = generate_broadcast_key("did:dht:alice");
         let envelope = test_seal(&key, b"");
         let decrypted = test_open(&key, &envelope).unwrap();
-        assert!(decrypted.is_empty());
+        assert_eq!(decrypted, [] as [u8; 0]);
     }
 
     #[test]

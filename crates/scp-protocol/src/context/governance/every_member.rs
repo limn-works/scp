@@ -1045,7 +1045,10 @@ mod tests {
             missing_approvers(&members, &[vote(alice()), vote(dave())]),
             vec![&bob()]
         );
-        assert!(missing_approvers(&members, &[vote(bob()), vote(alice())]).is_empty());
+        assert_eq!(
+            missing_approvers(&members, &[vote(bob()), vote(alice())]),
+            [] as [&DID; 0]
+        );
         let refused = extend().check_every_member_approved(&members, &[vote(alice())]);
         assert!(
             matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("1 of 2 members")),
@@ -1168,8 +1171,7 @@ mod tests {
         let approvals = |engine: &GovernanceEngines| {
             engine
                 .get_proposal(&id)
-                .map(|p| p.approvals.clone())
-                .unwrap_or_default()
+                .map_or_default(|p| p.approvals.clone())
         };
         assert!(
             extend()

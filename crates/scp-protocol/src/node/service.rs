@@ -1496,8 +1496,8 @@ mod tests {
         let none = record(1, Vec::new());
         assert_eq!(encode_service_record(&none)?.fields(), header(0).as_slice());
         let read = verified(&none)?;
-        assert!(read.entries().is_empty());
-        assert!(read.node_urls().is_empty());
+        assert_eq!(read.entries(), []);
+        assert_eq!(read.node_urls(), [] as [NodeUrl; 0]);
         Ok(())
     }
 

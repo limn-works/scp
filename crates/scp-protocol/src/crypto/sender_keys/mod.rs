@@ -428,15 +428,12 @@ impl SenderKeyStore {
     /// restart. Returns an empty vector when the context has no entries.
     #[must_use]
     pub fn epochs_for_context(&self, context_id: &str) -> Vec<(String, u64)> {
-        self.epochs
-            .get(context_id)
-            .map(|inner| {
-                inner
-                    .iter()
-                    .map(|(did, &epoch)| (did.clone(), epoch))
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.epochs.get(context_id).map_or_default(|inner| {
+            inner
+                .iter()
+                .map(|(did, &epoch)| (did.clone(), epoch))
+                .collect()
+        })
     }
 
     /// Restores a previously-observed epoch high-water mark for a
@@ -585,15 +582,12 @@ impl SenderKeyStore {
     /// Used for key bundles when a new member joins the context.
     #[must_use]
     pub fn get_all(&self, context_id: &str) -> HashMap<String, SenderKey> {
-        self.keys
-            .get(context_id)
-            .map(|inner| {
-                inner
-                    .iter()
-                    .map(|(did, key)| (did.clone(), key.clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.keys.get(context_id).map_or_default(|inner| {
+            inner
+                .iter()
+                .map(|(did, key)| (did.clone(), key.clone()))
+                .collect()
+        })
     }
 }
 

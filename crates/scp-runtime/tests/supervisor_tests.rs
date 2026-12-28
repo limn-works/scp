@@ -1230,7 +1230,10 @@ async fn push_routing_ids_fail_when_a_context_actor_is_down() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wake_targets_list_active_contexts_and_fail_when_an_actor_is_down() {
     let sup = supervisor_with_providers();
-    assert!(sup.wake_targets().await.unwrap().is_empty());
+    assert_eq!(
+        sup.wake_targets().await.unwrap(),
+        [] as [scp_runtime_core::context::ContextWakeTarget; 0]
+    );
     assert!(!sup.has_known_contexts());
     let a = hex::encode([0xC0u8; 32]);
     let b = hex::encode([0xC1u8; 32]);
@@ -10447,7 +10450,10 @@ async fn cold_restart_restores_floors_into_fresh_registry_and_rejects_replay() {
         fresh.export_sender_key_epochs_for_test(&ctx).is_empty(),
         "fresh registry must start EMPTY (the cold-restart precondition)"
     );
-    assert!(fresh.export_recv_sequence_floors_for_test(&ctx).is_empty());
+    assert_eq!(
+        fresh.export_recv_sequence_floors_for_test(&ctx),
+        [] as [(String, ReceiveFloor); 0]
+    );
 
     scp_runtime_core::context::restored_crypto::restore_crypto_state_with_floor_guard(
         &fresh_deps,

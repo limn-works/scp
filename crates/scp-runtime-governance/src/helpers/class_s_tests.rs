@@ -1408,7 +1408,10 @@ async fn register_outlet_execution_refuses_and_installs_nothing() {
         matches!(err, ContextError::OutletRegistrationUnavailable),
         "{err:?}"
     );
-    assert!(cell.governance().registered_outlets.is_empty());
+    assert_eq!(
+        cell.governance().registered_outlets,
+        [] as [scp_protocol::OutletRegistrationTerms; 0]
+    );
 }
 
 // ------------------------------------------------------------------
@@ -1594,7 +1597,10 @@ fn check_child_refuses_child_that_does_not_list_it() {
     );
     let root = scp_protocol::context::ChildParams::for_test_of(&ContextParams::for_test())
         .expect("root params");
-    assert!(root.c_child().params().parents.is_empty());
+    assert_eq!(
+        root.c_child().params().parents,
+        [] as [scp_protocol::context::params::GenesisParent; 0]
+    );
     for (child, case) in [(other, "another parent"), (root, "no parent")] {
         let refused = check_child(&cell, 0xD5, child);
         assert!(

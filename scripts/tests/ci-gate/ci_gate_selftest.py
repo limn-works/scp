@@ -6008,6 +6008,8 @@ def check_rust_cache_fallback(action: dict) -> None:
 
 
 PYO3_CONFIG_FILE = "pyo3-build-config.txt"
+# The directory cargo gives a package's units under `<profile>/build/`, one per hash.
+PYO3_UNITS = "build/pyo3-build-config"
 PYO3_PURGE_STEP_NAME = "Drop pyo3 build configuration recorded for another interpreter"
 MANIFEST_TARGETS = "${{ steps.manifest.outputs.targets }}"
 WORKSPACES_INPUT = "${{ inputs.workspaces }}"
@@ -6122,16 +6124,16 @@ def run_pyo3_purge_step(
 
 
 def plant_pyo3_run(profile_dir: Path, unit: str, *lib_dirs: str) -> Path:
-    """Plant one build-script run of pyo3-build-config and its fingerprint; return the run.
+    """Plant one build-script run of pyo3-build-config; return its directory.
 
     Each of `lib_dirs` becomes one `lib_dir=` line, in order.
     """
-    run_dir = profile_dir / "build" / unit
+    run_dir = profile_dir / PYO3_UNITS / unit
     (run_dir / "out").mkdir(parents=True)
     lines = ["implementation=CPython", "version=3.12", "shared=true"]
     lines += [f"lib_dir={lib_dir}" for lib_dir in lib_dirs]
     (run_dir / "out" / PYO3_CONFIG_FILE).write_text("\n".join(lines) + "\n")
-    (profile_dir / ".fingerprint" / unit).mkdir(parents=True, exist_ok=True)
+    (run_dir / "fingerprint").mkdir()
     return run_dir
 
 
@@ -6151,14 +6153,14 @@ def pyo3_purge_behavior_gaps(manifest_step: dict, purge_step: dict) -> list[str]
     `env:`, prints a `targets` output holding `<root>/<target>` for each non-blank
     line, trimmed, with `target` when the line has no `->`. The purge step, given that
     output through its own `env:` and PYO3_PYTHON naming this interpreter:
-    - exits 0, and removes each `<profile>/build/pyo3-build-config-<hex>` run whose
-      first `lib_dir=` line differs from this interpreter's LIBDIR, with
-      `<profile>/.fingerprint/<unit>`, under every target and target triple;
+    - exits 0, and removes each `<profile>/build/pyo3-build-config/<hex>` run whose
+      first `lib_dir=` line differs from this interpreter's LIBDIR, under every target
+      and target triple;
     - keeps a run whose first `lib_dir` matches, one that records none, the build
-      script's compile unit, a unit name that is not `pyo3-build-config-<hex>`, and a
+      script's compile unit, a unit name that is not hexadecimal, and a
       `lib_dir` holding a control character;
     - deletes nothing outside the target directory's physical path, through a
-      symlinked `.fingerprint`, profile or target directory;
+      symlinked package, profile or target directory;
     - percent-encodes `%`, CR and LF in what it prints, and prints no line the runner
       reads as another workflow command, for a profile directory or unit name holding
       CR or LF followed by a command, and for a `lib_dir` holding one;
@@ -6193,69 +6195,59 @@ def pyo3_purge_behavior_gaps(manifest_step: dict, purge_step: dict) -> list[str]
         debug = root / "target" / "debug"
         current_profile = root / "target" / "ci-bridge"
         cross_profile = root / "fuzz" / "target" / "x86_64-unknown-linux-gnu" / "debug"
-        evil = root / "target" / "evil"
-        (victim / "pyo3-build-config-2a").mkdir()
-        (victim / "pyo3-build-config-2a" / "secret").write_text("kept\n")
-        plant_pyo3_run(evil, "pyo3-build-config-2a", STALE_LIB)
-        shutil.rmtree(evil / ".fingerprint")
-        (evil / ".fingerprint").symlink_to(victim)
+        linked_package = plant_pyo3_run(victim / "package", "2a", STALE_LIB)
+        evil_units = root / "target" / "evil" / PYO3_UNITS
+        evil_units.parent.mkdir(parents=True)
+        evil_units.symlink_to(linked_package.parent)
         linked_target = victim / "linked"
-        linked_run = plant_pyo3_run(linked_target, "pyo3-build-config-2b", STALE_LIB)
-        # No fingerprint, so only the run directory's own path check keeps it.
-        shutil.rmtree(linked_target / ".fingerprint")
+        linked_run = plant_pyo3_run(linked_target, "2b", STALE_LIB)
         (root / "target" / "linked").parent.mkdir(parents=True, exist_ok=True)
         (root / "target" / "linked").symlink_to(linked_target)
         removed = {
             "a run recording another lib_dir": plant_pyo3_run(
-                debug, "pyo3-build-config-0a", STALE_LIB
+                debug, "0a", STALE_LIB
             ),
-            "its fingerprint": debug / ".fingerprint" / "pyo3-build-config-0a",
             "a stale run in a second workspace and target triple": plant_pyo3_run(
-                cross_profile, "pyo3-build-config-0c", STALE_LIB
+                cross_profile, "0c", STALE_LIB
             ),
-            "that run's fingerprint": cross_profile / ".fingerprint" / "pyo3-build-config-0c",
             "a stale run under a workspace whose target directory is not `target`": plant_pyo3_run(
-                root / "x" / "out" / "t" / "debug", "pyo3-build-config-0d", STALE_LIB
+                root / "x" / "out" / "t" / "debug", "0d", STALE_LIB
             ),
             "a run whose lib_dir holds `%`": plant_pyo3_run(
-                debug, "pyo3-build-config-1a", "/planted/100%/lib"
+                debug, "1a", "/planted/100%/lib"
             ),
             "a stale run whose second lib_dir line is a workflow command": plant_pyo3_run(
-                debug, "pyo3-build-config-1c", STALE_LIB, "::warning::INJECTED"
+                debug, "1c", STALE_LIB, "::warning::INJECTED"
             ),
         }
         kept = {
             "a run recording the current LIBDIR": plant_pyo3_run(
-                current_profile, "pyo3-build-config-0b", libdir
+                current_profile, "0b", libdir
             ),
-            "that run's fingerprint": current_profile / ".fingerprint" / "pyo3-build-config-0b",
-            "a run recording no lib_dir": plant_pyo3_run(debug, "pyo3-build-config-0d"),
-            "the build script's compile unit": debug / "build" / "pyo3-build-config-0e",
+            "a run recording no lib_dir": plant_pyo3_run(debug, "0d"),
+            "the build script's compile unit": debug / PYO3_UNITS / "0e",
             "a run whose first lib_dir matches and a later one does not": plant_pyo3_run(
-                debug, "pyo3-build-config-0f", libdir, STALE_LIB
+                debug, "0f", libdir, STALE_LIB
             ),
             "a run whose lib_dir holds a carriage return": plant_pyo3_run(
-                debug, "pyo3-build-config-1b", "/planted\r::warning::INJECTED"
+                debug, "1b", "/planted\r::warning::INJECTED"
             ),
-            "a unit name that is not pyo3-build-config-<hex>": plant_pyo3_run(
-                debug, "pyo3-build-config-zz", STALE_LIB
+            "a unit name that is not hexadecimal": plant_pyo3_run(
+                debug, "zz", STALE_LIB
             ),
-            "a directory outside target/ behind a symlinked .fingerprint": victim
-            / "pyo3-build-config-2a"
-            / "secret",
-            "a stale run behind a symlinked .fingerprint": evil / "build" / "pyo3-build-config-2a",
+            "a stale run outside target/ behind a symlinked package directory": linked_package,
             "a stale run outside target/ behind a symlinked profile": linked_run,
             "a profile directory whose name holds LF and a workflow command": plant_pyo3_run(
-                root / "target" / "de\n::warning::FORGED", "pyo3-build-config-4a", STALE_LIB
+                root / "target" / "de\n::warning::FORGED", "4a", STALE_LIB
             ),
             "a profile directory whose name holds CR and a workflow command": plant_pyo3_run(
-                root / "target" / "de\r::warning::FORGED", "pyo3-build-config-4b", STALE_LIB
+                root / "target" / "de\r::warning::FORGED", "4b", STALE_LIB
             ),
             "a unit name holding LF and a workflow command": plant_pyo3_run(
-                debug, "pyo3-build-config-4c\n::warning::FORGED", STALE_LIB
+                debug, "4c\n::warning::FORGED", STALE_LIB
             ),
             "a unit name holding CR and a workflow command": plant_pyo3_run(
-                debug, "pyo3-build-config-4d\r::warning::FORGED", STALE_LIB
+                debug, "4d\r::warning::FORGED", STALE_LIB
             ),
         }
         kept["the build script's compile unit"].mkdir(parents=True)
@@ -6270,14 +6262,14 @@ def pyo3_purge_behavior_gaps(manifest_step: dict, purge_step: dict) -> list[str]
             gaps.append(f"prints lines the runner reads as workflow commands: {forged}")
     with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as outside:
         root = Path(scratch)
-        linked = plant_pyo3_run(Path(outside) / "debug", "pyo3-build-config-3a", STALE_LIB)
+        linked = plant_pyo3_run(Path(outside) / "debug", "3a", STALE_LIB)
         (root / "target").symlink_to(outside)
         code, out = run_pyo3_purge_step(purge_step, root, "./target", sys.executable)
         if code != 0 or not linked.exists():
             gaps.append(f"with target/ a symlink, exits {code} or removes a run outside: {out}")
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
-        stale = plant_pyo3_run(root / "target" / "debug", "pyo3-build-config-0a", STALE_LIB)
+        stale = plant_pyo3_run(root / "target" / "debug", "0a", STALE_LIB)
         code, out = run_pyo3_purge_step(
             purge_step, root, "./target", "planted-no-such-python3.12"
         )
@@ -6376,7 +6368,6 @@ def check_pyo3_build_config_purge() -> None:
         ("with continue-on-error on the purge step", lambda s: by_name(s).update({"continue-on-error": True})),
         ("mapping CACHE_TARGETS to a misspelt output", lambda s: by_name(s)["env"].update({"CACHE_TARGETS": "${{ steps.manifest.outputs.target }}"})),
         ("mapping CACHE_WORKSPACES to a misspelt input", manifest_env),
-        ("keeping the fingerprint", edit_run('rm -rf -- "$fingerprint"', ":")),
         ("comparing no lib_dir", edit_run('if [[ -z $recorded || $recorded == "$libdir" ]]; then', "if true; then")),
         ("dropping every run", edit_run('if [[ -z $recorded || $recorded == "$libdir" ]]; then', "if false; then")),
         ("reading the last lib_dir line", edit_run("break", ":")),
@@ -6384,10 +6375,6 @@ def check_pyo3_build_config_purge() -> None:
         ("not encoding `%`", edit_run('s="${s//"%"/%25}"', ":")),
         ("not encoding CR", edit_run("s=\"${s//$'\\r'/%0D}\"", ":")),
         ("not encoding LF", edit_run("s=\"${s//$'\\n'/%0A}\"", ":")),
-        (
-            "following a symlinked fingerprint",
-            edit_run('notice "keeping $config: its fingerprint is a symlink or not a directory"\n      continue', ":"),
-        ),
         ("following a symlinked profile", edit_run('notice "keeping $config: a component is a symlink or not a regular file"\n    continue', ":")),
         ("deleting when the interpreter cannot run", edit_run('every restored pyo3 build configuration"\n  exit 0', '"; libdir=none')),
         ("running on Windows", edit_run("== Windows ]]", "== Planted ]]")),
@@ -6472,7 +6459,7 @@ def pyo3_layout_gaps(doc: dict) -> list[str]:
     - runs `cargo` with the job's `cargo build -p scp-ffi` arguments plus
       `--message-format=json`, so cargo reports the units that build used;
     - exits 0 when the one `build-script-executed` message for pyo3-build-config names
-      an `out_dir` of `target/<profile>/build/pyo3-build-config-<hex>/out`, or one
+      an `out_dir` of `target/<profile>/build/pyo3-build-config/<hex>/out`, or one
       under a target triple, whose PYO3_CONFIG_FILE has a first `lib_dir=` line equal
       to this interpreter's LIBDIR;
     - exits non-zero otherwise: when that run sits in another layout or outside
@@ -6496,38 +6483,38 @@ def pyo3_layout_gaps(doc: dict) -> list[str]:
     )
 
     def stale(root: Path) -> None:
-        plant_pyo3_run(root / "target" / "debug", "pyo3-build-config-00", libdir)
+        plant_pyo3_run(root / "target" / "debug", "00", libdir)
 
     def used(root: Path, profile: str, unit: str, *lib_dirs: str) -> list[str]:
         run = plant_pyo3_run(root / profile, unit, *lib_dirs)
         return [other, build_script_message(PYO3_BUILD_CONFIG_ID, run / "out")]
 
     def renamed_key(root: Path) -> list[str]:
-        messages = used(root, "target/debug", "pyo3-build-config-1b")
-        config = root / "target/debug/build/pyo3-build-config-1b/out" / PYO3_CONFIG_FILE
+        messages = used(root, "target/debug", "1b")
+        config = root / "target/debug" / PYO3_UNITS / "1b/out" / PYO3_CONFIG_FILE
         config.write_text(config.read_text() + f"python_lib_dir={libdir}\n")
         return messages
 
     def two_runs(root: Path) -> list[str]:
-        return used(root, "target/debug", "pyo3-build-config-1b", libdir) + used(
-            root, "target/release", "pyo3-build-config-1c", libdir
+        return used(root, "target/debug", "1b", libdir) + used(
+            root, "target/release", "1c", libdir
         )
 
     cases: tuple[tuple[str, Callable[[Path], list[str]], int, bool], ...] = (
-        ("a run recording the current LIBDIR", lambda r: used(r, "target/debug", "pyo3-build-config-1b", libdir), 0, False),
+        ("a run recording the current LIBDIR", lambda r: used(r, "target/debug", "1b", libdir), 0, False),
         (
             "a run under a target triple recording the current LIBDIR",
-            lambda r: used(r, "target/x86_64-unknown-linux-gnu/debug", "pyo3-build-config-1b", libdir),
+            lambda r: used(r, "target/x86_64-unknown-linux-gnu/debug", "1b", libdir),
             0,
             False,
         ),
-        ("the build's run in another layout", lambda r: used(r, "target/debug", "pyo3-config-1b", libdir), 1, True),
-        ("the build's run outside target/", lambda r: used(r, "elsewhere/debug", "pyo3-build-config-1b", libdir), 1, True),
-        ("the build's run recording another lib_dir", lambda r: used(r, "target/debug", "pyo3-build-config-1b", STALE_LIB), 1, True),
+        ("the build's run in another layout", lambda r: used(r, "target/a/b/debug", "1b", libdir), 1, True),
+        ("the build's run outside target/", lambda r: used(r, "elsewhere/debug", "1b", libdir), 1, True),
+        ("the build's run recording another lib_dir", lambda r: used(r, "target/debug", "1b", STALE_LIB), 1, True),
         ("the build's run recording the LIBDIR under a renamed key", renamed_key, 1, True),
         ("no pyo3-build-config run reported", lambda r: [other], 1, True),
         ("two pyo3-build-config runs reported", two_runs, 1, True),
-        ("cargo failing", lambda r: used(r, "target/debug", "pyo3-build-config-1b", libdir), 101, True),
+        ("cargo failing", lambda r: used(r, "target/debug", "1b", libdir), 101, True),
     )
     gaps = []
     for label, plant, want, plant_stale in cases:
@@ -6573,8 +6560,8 @@ def pyo3_layout_gaps(doc: dict) -> list[str]:
 PYO3_LAYOUT_GLOB_STEP = """set -euo pipefail
 shopt -s nullglob
 libdir="$("${PYO3_PYTHON:-python3}" -I -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
-for config in target/*/build/pyo3-build-config-*/out/pyo3-build-config.txt \\
-  target/*/*/build/pyo3-build-config-*/out/pyo3-build-config.txt; do
+for config in target/*/build/pyo3-build-config/*/out/pyo3-build-config.txt \\
+  target/*/*/build/pyo3-build-config/*/out/pyo3-build-config.txt; do
   recorded=""
   while IFS= read -r line || [[ -n $line ]]; do
     if [[ $line == lib_dir=* ]]; then
@@ -6601,7 +6588,7 @@ def check_pyo3_layout_step() -> None:
     would make the purge find nothing and bring the stale-link failure back silently,
     and the planted trees above encode the same assumption, so only a read of a real
     build's output detects the drift. The job restores a cache entry first, and
-    rust-cache keeps a `pyo3-build-config-<hash>` directory across a pyo3 bump, so the
+    rust-cache keeps a `pyo3-build-config/<hash>` directory across a pyo3 bump, so the
     step must read the run cargo reports the build used, not any run under target/.
     """
     doc = load_yaml((REPO / ".github/workflows/ci.yml").read_text())

@@ -81,7 +81,10 @@ async fn newer_timestamp_replaces_registration_and_index(store: PushRegistration
 
     let stored = record("did:dht:alice", b"tok-1", &[B, C], 2);
     assert_eq!(store.get(&first.key()).await?, Some(stored.clone()));
-    assert!(store.tokens_for_routing_id(&A).await?.is_empty());
+    assert_eq!(
+        store.tokens_for_routing_id(&A).await?,
+        [] as [PushRegistrationRecord; 0]
+    );
     assert_eq!(store.tokens_for_routing_id(&B).await?, vec![stored.clone()]);
     assert_eq!(store.tokens_for_routing_id(&C).await?, vec![stored]);
     Ok(())
@@ -105,7 +108,10 @@ async fn identical_routing_set_leaves_index_unchanged(store: PushRegistrationSto
 
     assert_eq!(keys(&store.tokens_for_routing_id(&A).await?), before_a);
     assert_eq!(keys(&store.tokens_for_routing_id(&B).await?), before_b);
-    assert!(store.tokens_for_routing_id(&C).await?.is_empty());
+    assert_eq!(
+        store.tokens_for_routing_id(&C).await?,
+        [] as [PushRegistrationRecord; 0]
+    );
     assert_eq!(
         store.get(&first.key()).await?,
         Some(record("did:dht:alice", b"tok-1", &[A, B], 9))
@@ -138,7 +144,10 @@ async fn equal_or_older_timestamp_is_stale(store: PushRegistrationStore) -> Outc
         })
     );
     assert_eq!(store.get(&first.key()).await?, Some(first));
-    assert!(store.tokens_for_routing_id(&B).await?.is_empty());
+    assert_eq!(
+        store.tokens_for_routing_id(&B).await?,
+        [] as [PushRegistrationRecord; 0]
+    );
     Ok(())
 }
 
@@ -212,7 +221,10 @@ async fn remove_deletes_registration_and_index(store: PushRegistrationStore) -> 
 
     assert!(store.remove(&gone.key()).await?);
     assert_eq!(store.get(&gone.key()).await?, None);
-    assert!(store.tokens_for_routing_id(&A).await?.is_empty());
+    assert_eq!(
+        store.tokens_for_routing_id(&A).await?,
+        [] as [PushRegistrationRecord; 0]
+    );
     assert_eq!(store.tokens_for_routing_id(&B).await?, vec![kept]);
     assert_eq!(store.invalid_token_failures(APNS, b"tok-1").await?, None);
     assert!(!store.remove(&gone.key()).await?);
@@ -260,7 +272,10 @@ async fn tokens_for_routing_id_returns_each_registration_once(
         keys(&store.tokens_for_routing_id(&B).await?),
         vec![one.key()]
     );
-    assert!(store.tokens_for_routing_id(&[0; 32]).await?.is_empty());
+    assert_eq!(
+        store.tokens_for_routing_id(&[0; 32]).await?,
+        [] as [PushRegistrationRecord; 0]
+    );
     Ok(())
 }
 
@@ -470,7 +485,10 @@ async fn third_invalid_token_removes_every_registration_for_the_token(
         keys(&store.tokens_for_routing_id(&A).await?),
         vec![other.key()]
     );
-    assert!(store.tokens_for_routing_id(&B).await?.is_empty());
+    assert_eq!(
+        store.tokens_for_routing_id(&B).await?,
+        [] as [PushRegistrationRecord; 0]
+    );
     assert_eq!(
         keys(&store.tokens_for_routing_id(&C).await?),
         vec![same_bytes_fcm.key()],
@@ -611,7 +629,10 @@ async fn deregister_removes_only_its_own_key(store: PushRegistrationStore) -> Ou
 
     assert!(store.deregister(&phone.key(), 2).await?);
     assert_eq!(store.get(&phone.key()).await?, None);
-    assert!(store.tokens_for_routing_id(&B).await?.is_empty());
+    assert_eq!(
+        store.tokens_for_routing_id(&B).await?,
+        [] as [PushRegistrationRecord; 0]
+    );
     assert_eq!(
         keys(&store.tokens_for_routing_id(&A).await?),
         vec![tablet.key(), fcm.key(), bob.key()]
@@ -660,7 +681,10 @@ async fn registration_replayed_after_deregistration_is_stale(
         );
     }
     assert_eq!(store.get(&key).await?, None);
-    assert!(store.tokens_for_routing_id(&A).await?.is_empty());
+    assert_eq!(
+        store.tokens_for_routing_id(&A).await?,
+        [] as [PushRegistrationRecord; 0]
+    );
 
     // A replayed deregistration is stale too; a newer one raises the floor.
     assert_eq!(

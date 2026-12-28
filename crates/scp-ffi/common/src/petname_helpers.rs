@@ -244,14 +244,11 @@ pub fn parse_handle_target(json: &str) -> Result<HandleTarget, HandleTargetError
                 .ok_or_else(|| HandleTargetError {
                     message: "context target must have a 'context_id' field".to_owned(),
                 })?;
-            let relay_urls = val["relay_urls"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let relay_urls = val["relay_urls"].as_array().map_or_default(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            });
             Ok(HandleTarget::Context {
                 context_id: context_id.to_owned(),
                 relay_urls,
@@ -820,7 +817,7 @@ mod tests {
                 relay_urls,
             } => {
                 assert_eq!(context_id, "ctx-2");
-                assert!(relay_urls.is_empty());
+                assert_eq!(relay_urls, [] as [String; 0]);
             }
             HandleTarget::Identity { .. } => panic!("expected Context variant"),
         }
@@ -958,7 +955,7 @@ mod tests {
             let guard = core.petname_maps().lock().expect("lock");
             let pm = guard.get(owner).expect("should exist");
             let resolved = pm.resolve_petname("bob", &scp_clock::SystemClock);
-            assert!(!resolved.is_empty());
+            assert_ne!(resolved, [] as [AddressResolution; 0]);
         }
 
         // Reset and verify it's gone.
@@ -1106,7 +1103,7 @@ mod tests {
             .lookup_handle(&ctx.to_owned(), "eve", Some(AddressType::Context))
             .await
             .expect("registry exists for this context");
-        assert!(context_results.is_empty());
+        assert_eq!(context_results, [] as [AddressResolution; 0]);
     }
 
     /// §22.11.7 names `attestation_lookup` as a normative outlet, and this

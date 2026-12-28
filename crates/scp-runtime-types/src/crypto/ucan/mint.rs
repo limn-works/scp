@@ -1032,7 +1032,7 @@ mod tests {
         );
         assert_eq!(token.payload.att[0].can, "write");
         assert!(token.payload.nbf.is_none());
-        assert!(token.payload.prf.is_empty());
+        assert_eq!(token.payload.prf, [] as [String; 0]);
 
         // Verify signature length (Ed25519 = 64 bytes).
         assert_eq!(token.signature.len(), 64);
@@ -1948,7 +1948,7 @@ mod tests {
         )
         .await;
         let root_cid = compute_cid(&root_token);
-        assert!(root_token.payload.prf.is_empty());
+        assert_eq!(root_token.payload.prf, [] as [String; 0]);
 
         // Bob delegates to Carol.
         let bob_attenuated = vec![
@@ -2335,7 +2335,7 @@ mod tests {
         let delegated = delegate_ucan(&delegate_params, &bob_custody, &scp_clock::SystemClock)
             .await
             .unwrap();
-        assert!(delegated.payload.att.is_empty());
+        assert_eq!(delegated.payload.att, [] as [Attenuation; 0]);
     }
 
     #[tokio::test]

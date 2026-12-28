@@ -10072,8 +10072,7 @@ mod syn_scan {
                 owner: self
                     .owners
                     .last()
-                    .map(|(owner, _)| owner.clone())
-                    .unwrap_or_default(),
+                    .map_or_default(|(owner, _)| owner.clone()),
                 domain_impl: self.owners.last().is_some_and(|(_, domain)| *domain),
                 name,
                 file: self.file.clone(),
@@ -10134,8 +10133,7 @@ mod syn_scan {
             let spawner = self
                 .stack
                 .last()
-                .map(|&at| self.fns[at].name.clone())
-                .unwrap_or_default();
+                .map_or_default(|&at| self.fns[at].name.clone());
             self.enter(format!("<spawned in {spawner}>"), true);
             for arg in args {
                 self.visit_expr(arg);
@@ -10150,8 +10148,7 @@ mod syn_scan {
                 .path
                 .segments
                 .last()
-                .map(|s| s.ident.to_string())
-                .unwrap_or_default(),
+                .map_or_default(|s| s.ident.to_string()),
             _ => String::new(),
         }
     }
@@ -10241,8 +10238,7 @@ mod syn_scan {
                 .path
                 .segments
                 .last()
-                .map(|s| s.ident.to_string())
-                .unwrap_or_default();
+                .map_or_default(|s| s.ident.to_string());
             self.record(true, name.clone());
             // A bare or module path names a free function; `Type::name` and
             // `Self::name` may name a method.
@@ -10854,7 +10850,7 @@ fn the_store_free_event_log_scan_reports_shipped_calls_only() {
          mod restore_tests { fn r() { MerkleEventLogProvider::new(); } }\n\
          #[cfg(feature = \"testing\")]\npub mod fixtures { fn f() { MerkleEventLogProvider::new(); } }\n",
     );
-    assert!(store_free_event_log_calls(&gated).is_empty());
+    assert_eq!(store_free_event_log_calls(&gated), [] as [&str; 0]);
     let any_cfg = strip_non_code_keeping_cfg(
         "#[cfg(any(test, feature = \"server\"))]\nmod shipped { fn s() { MerkleEventLogProvider::new(); } }\n",
     );

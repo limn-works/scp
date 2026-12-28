@@ -887,7 +887,7 @@ impl crate::scp::PyScp {
 /// exposed as methods on `SCP`. Only the opaque result classes require
 /// registration here.
 ///
-/// Called from [`crate::_scp_core`] during module initialization.
+/// Called from [`crate::scp_core_module`] during module initialization.
 ///
 /// # Errors
 ///

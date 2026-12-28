@@ -445,15 +445,12 @@ impl AccessKeyStore {
     /// Returns all access keys for a given context, keyed by member DID.
     #[must_use]
     pub fn get_all(&self, context_id: &str) -> HashMap<String, AccessKey> {
-        self.keys
-            .get(context_id)
-            .map(|inner| {
-                inner
-                    .iter()
-                    .map(|(did, key)| (did.clone(), key.clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.keys.get(context_id).map_or_default(|inner| {
+            inner
+                .iter()
+                .map(|(did, key)| (did.clone(), key.clone()))
+                .collect()
+        })
     }
 
     /// Returns `true` if the store contains a key for the given pair.

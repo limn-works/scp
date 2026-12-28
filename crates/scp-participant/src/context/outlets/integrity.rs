@@ -536,7 +536,7 @@ mod tests {
         assert_eq!(schedule.next_verification_at, now + 600);
 
         let due = scheduler.outlets_due_at(now);
-        assert!(due.is_empty());
+        assert_eq!(due, [] as [String; 0]);
 
         let due_later = scheduler.outlets_due_at(now + 600);
         assert!(due_later.contains(&"outlet-b".to_owned()));

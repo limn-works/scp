@@ -1089,7 +1089,7 @@ mod tests {
         store.append_event("ctx-1", 0, &test_hash(1)).await.unwrap();
 
         let range = store.load_event_range("ctx-1", 5, 10).await.unwrap();
-        assert!(range.is_empty());
+        assert_eq!(range, [] as [Vec<u8>; 0]);
     }
 
     #[tokio::test]
@@ -1244,7 +1244,7 @@ mod tests {
         store.store_event_data("ctx-1", 0, &bytes).await.unwrap();
 
         let range = store.load_event_data_range("ctx-1", 5, 10).await.unwrap();
-        assert!(range.is_empty());
+        assert_eq!(range, [] as [(u64, Vec<u8>); 0]);
     }
 
     #[tokio::test]
@@ -1425,7 +1425,7 @@ mod tests {
         // query_events should return empty for hash-only contexts.
         let filter = EventQueryFilter::default();
         let results = store.query_events("ctx-1", &filter).await.unwrap();
-        assert!(results.is_empty());
+        assert_eq!(results, [] as [Vec<u8>; 0]);
     }
 
     // -------------------------------------------------------------------
@@ -1752,13 +1752,13 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(
+        assert_eq!(
             store
                 .storage
                 .list_keys("context/ctx-del/merkle_event_log/")
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            [] as [String; 0]
         );
     }
 

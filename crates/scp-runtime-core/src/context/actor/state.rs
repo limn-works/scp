@@ -4498,7 +4498,7 @@ mod tests {
         assert!(members.is_empty());
         // The role state holds the fixture admin alone, as genesis does.
         assert_eq!(role_state.members().len(), 1);
-        assert!(!role_state.admin().is_empty());
+        assert_ne!(role_state.admin(), "");
 
         // Event buffers + logs.
         assert!(event_log.is_none());
@@ -4523,7 +4523,7 @@ mod tests {
         assert!(routing.local_pseudonym().is_some());
         assert!(routing.peer_registry().is_some_and(HashMap::is_empty));
         // A test constructor's context has no relay host (PUSH-025).
-        assert!(relay_urls.is_empty());
+        assert_eq!(relay_urls, [] as [String; 0]);
 
         // Anti-replay + reorder buffers.
         let _ = &sequence_tracker;
@@ -4534,7 +4534,7 @@ mod tests {
         assert!(commit_fault.is_none());
         assert_eq!(checkpoint_events_since, 0);
         assert_eq!(checkpoint_last_time_secs, 0);
-        assert!(checkpoints.is_empty());
+        assert_eq!(checkpoints, [] as [ConsistencyCheckpoint; 0]);
         assert!(last_seen_remote_checkpoint.is_empty());
 
         // New actor-shape fields.
@@ -4629,7 +4629,7 @@ mod tests {
         assert!(routing.local_pseudonym().is_none());
         assert!(routing.peer_registry().is_none());
         // A test constructor's context has no relay host (PUSH-025).
-        assert!(relay_urls.is_empty());
+        assert_eq!(relay_urls, [] as [String; 0]);
 
         match mode {
             ContextModeState::Broadcast(b) => {
@@ -5079,7 +5079,7 @@ mod tests {
         let mut bob_receives = |commit: &[u8]| {
             let staged =
                 scp_mls::governance_leaf_block::receive_commit(&mut bob, TEXT_ID, commit).unwrap();
-            assert!(staged.body().is_empty());
+            assert_eq!(staged.body(), [] as [u8; 0]);
             staged.merge(&mut bob).unwrap();
         };
 

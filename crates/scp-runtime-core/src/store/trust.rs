@@ -972,7 +972,7 @@ mod tests {
             .load_trust_challenge_results("ctx-empty", "did:key:nobody")
             .await
             .unwrap();
-        assert!(loaded.is_empty());
+        assert_eq!(loaded, [] as [ChallengeVerification; 0]);
     }
 
     // -------------------------------------------------------------------

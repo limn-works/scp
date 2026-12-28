@@ -741,7 +741,7 @@ async fn xctx_streaming_saga_paid_drive_ac1_ac3_ac5_ac6() {
     {
         let is_end = matches!(frame.payload, ChunkPayload::End { .. });
         let is_terminal = is_end || matches!(frame.payload, ChunkPayload::Error { .. });
-        chunks.push(frame.clone());
+        chunks.push(frame);
         if is_end {
             saw_end = true;
         }
@@ -1441,7 +1441,7 @@ async fn xctx_streaming_saga_truncated_close_ac7() {
             matches!(frame.payload, ChunkPayload::Data { .. }),
             "the wedged executor emits only Data chunks (no terminal)"
         );
-        received.push(frame.clone());
+        received.push(frame);
     }
     assert_eq!(
         received.len(),
@@ -1700,7 +1700,7 @@ async fn xctx_streaming_crash_after_witness_before_settle_recovers_exactly_once(
     while let Ok(Some(frame)) =
         tokio::time::timeout(Duration::from_secs(1), handle.receiver.recv()).await
     {
-        received.push(frame.clone());
+        received.push(frame);
     }
     assert_eq!(received.len(), 5, "the 5-chunk prefix forwarded");
 
@@ -1955,7 +1955,7 @@ async fn xctx_streaming_concurrent_double_settle_moves_money_exactly_once() {
     while let Ok(Some(frame)) =
         tokio::time::timeout(Duration::from_secs(1), handle.receiver.recv()).await
     {
-        received.push(frame.clone());
+        received.push(frame);
     }
     assert_eq!(received.len(), 5, "the 5-chunk prefix forwarded");
 

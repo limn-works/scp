@@ -5,7 +5,6 @@ description = "Decentralized identity (DID) management for SCP (Shared Context P
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
-homepage.workspace = true
 readme = "README.md"
 keywords = ["did", "identity", "decentralized", "dht"]
 categories = ["authentication", "cryptography"]

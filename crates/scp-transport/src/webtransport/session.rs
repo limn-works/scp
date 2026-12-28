@@ -1220,7 +1220,7 @@ mod tests {
         match result.unwrap() {
             DispatchResult::Subscription { messages, rx: _ } => {
                 // First message should be OK.
-                assert!(!messages.is_empty());
+                assert_ne!(messages, [] as [scp_relay_client::RelayMessage; 0]);
                 match &messages[0] {
                     RelayMessage::Ok { ref_id, blob_id } => {
                         assert_eq!(*ref_id, Some("sub-1".to_owned()));

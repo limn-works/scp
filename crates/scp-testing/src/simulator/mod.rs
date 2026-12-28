@@ -191,8 +191,8 @@ mod tests {
     #[test]
     fn new_simulator_is_empty() {
         let sim = NetworkSimulator::new(make_clock());
-        assert!(sim.relay_names().is_empty());
-        assert!(sim.identity_labels().is_empty());
+        assert_eq!(sim.relay_names(), [] as [&str; 0]);
+        assert_eq!(sim.identity_labels(), [] as [&str; 0]);
         assert_eq!(sim.total_blobs(), 0);
     }
 

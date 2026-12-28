@@ -122,7 +122,7 @@ pub enum SelfHostError {
     /// deployer's `DurableProviders` wrap: a task may still write through it.
     #[error(
         "supervisor drain did not finish within {deadline:?}{}",
-        cause.as_deref().map(|c| format!(" (draining after: {c})")).unwrap_or_default()
+        cause.as_deref().map_or_default(|c| format!(" (draining after: {c})"))
     )]
     DrainTimedOut {
         /// The drain deadline that expired.
@@ -135,7 +135,7 @@ pub enum SelfHostError {
     /// `DurableProviders` wrap: a task may still write through it.
     #[error(
         "supervisor drain failed: {failure}{}",
-        cause.as_deref().map(|c| format!(" (draining after: {c})")).unwrap_or_default()
+        cause.as_deref().map_or_default(|c| format!(" (draining after: {c})"))
     )]
     DrainFailed {
         /// How the drain task ended.
@@ -311,8 +311,7 @@ pub fn content_type_for(path: &str) -> &'static str {
     let ext = std::path::Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
+        .map_or_default(str::to_ascii_lowercase);
     match ext.as_str() {
         "html" | "htm" => "text/html",
         "css" => "text/css",
@@ -3404,7 +3403,7 @@ mod tests {
                 ),
                 "a {failure:?} drain must be DrainFailed: {failed:?}"
             );
-            let text = failed.err().map(|e| e.to_string()).unwrap_or_default();
+            let text = failed.err().map_or_default(|e| e.to_string());
             assert_eq!(
                 text,
                 format!("supervisor drain failed: {failure} (draining after: c)")

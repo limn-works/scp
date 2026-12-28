@@ -8473,12 +8473,10 @@ async fn trust_create_challenge_impl(
             test_cases_json,
             window_secs,
             context_id,
-            policy: policy
-                .map(|p| scp_core::trust::PolicyPick {
-                    max_retries: p.max_retries,
-                    cooldown_secs: p.cooldown_secs,
-                })
-                .unwrap_or_default(),
+            policy: policy.map_or_default(|p| scp_core::trust::PolicyPick {
+                max_retries: p.max_retries,
+                cooldown_secs: p.cooldown_secs,
+            }),
             evaluator_context_id,
         },
         &invoker,
@@ -10951,8 +10949,7 @@ impl Scp {
         // `UniffiBridgeInstance` directly — the process-wide default is gone.
         let attestations = identity_link_attestation_registry(&self.inner)
             .get(&did)
-            .map(|v| v.value().clone())
-            .unwrap_or_default();
+            .map_or_default(|v| v.value().clone());
         serde_json::to_string(&attestations).map_err(|e| ScpError::Identity {
             msg: format!("failed to serialize attestations: {e}"),
             code: codes::IDENT_1043.to_owned(),
@@ -18528,15 +18525,12 @@ impl Scp {
                 msg: format!("petname lock poisoned: {e}"),
                 code: codes::VALID_7112.to_owned(),
             })?;
-        let dids: Vec<String> = guard
-            .get(&owner_did)
-            .map(|map| {
-                map.resolve_did(&name)
-                    .into_iter()
-                    .map(|d| d.to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let dids: Vec<String> = guard.get(&owner_did).map_or_default(|map| {
+            map.resolve_did(&name)
+                .into_iter()
+                .map(|d| d.to_string())
+                .collect()
+        });
         serde_json::to_string(&dids).map_err(|e| ScpError::Validation {
             msg: format!("failed to serialize petname resolve result: {e}"),
             code: codes::VALID_7114.to_owned(),
@@ -18561,8 +18555,7 @@ impl Scp {
             })?;
         let ids: Vec<String> = guard
             .get(&owner_did)
-            .map(|map| map.resolve_context(&name))
-            .unwrap_or_default();
+            .map_or_default(|map| map.resolve_context(&name));
         serde_json::to_string(&ids).map_err(|e| ScpError::Validation {
             msg: format!("failed to serialize petname resolve result: {e}"),
             code: codes::VALID_7114.to_owned(),
@@ -27152,7 +27145,7 @@ mod tests {
 
         let ffi = DataProvenance::from_core(&core_prov);
         assert!(matches!(ffi.source_type, SourceType::Ephemeral));
-        assert!(ffi.counterparties.is_empty());
+        assert_eq!(ffi.counterparties, [] as [String; 0]);
         assert!(ffi.purpose.is_none());
         assert!(matches!(ffi.discovery_method, DiscoveryMethod::OutOfBand));
         assert!(matches!(ffi.memory_scope, MemoryScope::Ephemeral));
@@ -34184,10 +34177,10 @@ mod tests {
         let handle = rt
             .block_on(scp.context_create(Arc::clone(&identity), closable_test_params()))
             .expect("context_create should succeed");
-        assert!(
+        assert_eq!(
             rt.block_on(scp.outlet_list(Arc::clone(&handle)))
-                .expect("an Active context answers its registry read")
-                .is_empty()
+                .expect("an Active context answers its registry read"),
+            [] as [String; 0]
         );
 
         rt.block_on(scp.context_close(Arc::clone(&handle), Arc::clone(&identity)))

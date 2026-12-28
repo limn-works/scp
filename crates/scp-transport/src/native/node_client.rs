@@ -1303,10 +1303,7 @@ mod tests {
 
     impl RecordingConnector {
         fn seen(&self) -> Vec<SocketAddr> {
-            self.seen
-                .lock()
-                .map(|seen| seen.clone())
-                .unwrap_or_default()
+            self.seen.lock().map_or_default(|seen| seen.clone())
         }
     }
 
@@ -1390,7 +1387,7 @@ mod tests {
             refused,
             DialError::Refused(AddressRefusal::NotGloballyReachable)
         );
-        assert!(connector.seen().is_empty());
+        assert_eq!(connector.seen(), [] as [SocketAddr; 0]);
         Ok(())
     }
 
@@ -1402,7 +1399,7 @@ mod tests {
             refused,
             DialError::Refused(AddressRefusal::NotGloballyReachable)
         );
-        assert!(connector.seen().is_empty());
+        assert_eq!(connector.seen(), [] as [SocketAddr; 0]);
         Ok(())
     }
 
@@ -1426,7 +1423,7 @@ mod tests {
             refused,
             DialError::Refused(AddressRefusal::NotGloballyReachable)
         );
-        assert!(connector.seen().is_empty());
+        assert_eq!(connector.seen(), [] as [SocketAddr; 0]);
         Ok(())
     }
 
@@ -1438,7 +1435,7 @@ mod tests {
             refused,
             DialError::Refused(AddressRefusal::NotGloballyReachable)
         );
-        assert!(connector.seen().is_empty());
+        assert_eq!(connector.seen(), [] as [SocketAddr; 0]);
         Ok(())
     }
 
@@ -1453,7 +1450,7 @@ mod tests {
             DialError::Refused(AddressRefusal::NotGloballyReachable)
         );
         assert_eq!(resolver.calls(), 1);
-        assert!(connector.seen().is_empty());
+        assert_eq!(connector.seen(), [] as [SocketAddr; 0]);
         Ok(())
     }
 
@@ -1467,7 +1464,7 @@ mod tests {
             refused,
             DialError::Refused(AddressRefusal::NotGloballyReachable)
         );
-        assert!(connector.seen().is_empty());
+        assert_eq!(connector.seen(), [] as [SocketAddr; 0]);
         Ok(())
     }
 
@@ -1503,14 +1500,14 @@ mod tests {
                 DialError::Refused(AddressRefusal::NotGloballyReachable),
                 "{refused}"
             );
-            assert!(connector.seen().is_empty());
+            assert_eq!(connector.seen(), [] as [SocketAddr; 0]);
         }
         let (client, connector) = unconfigured();
         assert_eq!(
             refusal(&client, "ws://[64:ff9b:1::a00:5]/scp/v1").await?,
             DialError::Refused(AddressRefusal::NotGloballyReachable)
         );
-        assert!(connector.seen().is_empty());
+        assert_eq!(connector.seen(), [] as [SocketAddr; 0]);
 
         let (client, connector) = recording(
             Vec::new(),

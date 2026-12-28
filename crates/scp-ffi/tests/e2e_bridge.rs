@@ -952,10 +952,10 @@ fn outlet_reads_refuse_a_closed_context_with_ctx_2001() {
         );
         let handle = Bound::new(py, handle).unwrap();
         let ctx_id = context_id_of(&handle);
-        assert!(
+        assert_eq!(
             scp.outlet_list(py, &ctx_id)
-                .expect("an Active context answers its registry read")
-                .is_empty()
+                .expect("an Active context answers its registry read"),
+            [] as [String; 0]
         );
 
         scp.context_close(py, &handle.borrow(), &owner)
@@ -1583,7 +1583,7 @@ fn discovery_create_query_with_capabilities() {
 fn discovery_create_query_empty() {
     setup();
     let json = _scp_core::discovery::py_discovery_create_query(None, None, None).unwrap();
-    assert!(!json.is_empty());
+    assert_ne!(json, "");
 }
 
 #[test]
@@ -1894,7 +1894,7 @@ fn cross_domain_identity_context_outlet_eventlog_provenance() {
             &reg.as_borrowed(),
         )
         .unwrap();
-        assert!(!outlet_id.is_empty());
+        assert_ne!(outlet_id, "");
 
         // Verification refuses until an executor runs the outlet's vectors
         // (SCP-026).

@@ -5284,7 +5284,7 @@ mod tests {
     fn set_also_known_as_sets_field() {
         let did = "did:dht:zTestAKA";
         let mut doc = DidDocument::new(did, &[1u8; 32], &[2u8; 32], &[3u8; 32]);
-        assert!(doc.also_known_as.is_empty());
+        assert_eq!(doc.also_known_as, [] as [String; 0]);
 
         doc.set_also_known_as("did:dht:zNewDid");
         assert_eq!(doc.also_known_as, vec!["did:dht:zNewDid"]);
@@ -5392,12 +5392,12 @@ mod tests {
             .unwrap();
 
         // No SCPRelay entries.
-        assert!(published_doc.relay_service_urls().is_empty());
+        assert_eq!(published_doc.relay_service_urls(), [] as [String; 0]);
 
         // Resolve from DHT and verify no relay entries.
         dht.cache().remove(&identity.did).await;
         let resolved = dht.resolve_did(&identity.did).await.unwrap();
-        assert!(resolved.document.relay_service_urls().is_empty());
+        assert_eq!(resolved.document.relay_service_urls(), [] as [String; 0]);
     }
 
     #[tokio::test]
@@ -5531,12 +5531,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(updated_doc.relay_service_urls().is_empty());
+        assert_eq!(updated_doc.relay_service_urls(), [] as [String; 0]);
 
         // Resolve and verify.
         dht.cache().remove(&identity.did).await;
         let resolved = dht.resolve_did(&identity.did).await.unwrap();
-        assert!(resolved.document.relay_service_urls().is_empty());
+        assert_eq!(resolved.document.relay_service_urls(), [] as [String; 0]);
     }
 
     #[tokio::test]
@@ -6326,7 +6326,7 @@ mod tests {
 
         // Extract and tamper with the token.
         let mut token_bytes = updated_doc.device_attestation_token().unwrap().unwrap();
-        assert!(!token_bytes.is_empty());
+        assert_ne!(token_bytes, [] as [u8; 0]);
         // Bitflip the first byte (in the prefix) so the synthetic prefix check
         // fails. The InMemoryDeviceAttestation verifier checks the prefix, so
         // corrupting a prefix byte produces a verifiable false result.

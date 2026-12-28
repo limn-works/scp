@@ -639,7 +639,10 @@ fn create_context_subscribes_but_does_not_announce() {
         relay.drain_publish_log().is_empty(),
         "a lone-member send is a no-op (zero frames)"
     );
-    assert!(alice.client.drain_events(CTX).unwrap().is_empty());
+    assert_eq!(
+        alice.client.drain_events(CTX).unwrap(),
+        [] as [ContextEvent; 0]
+    );
 }
 
 #[test]

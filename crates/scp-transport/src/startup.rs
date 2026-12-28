@@ -2101,7 +2101,7 @@ mod tests {
                 "{raw:?} must be rejected as Unset; got {result:?}"
             );
             assert_eq!(BackendSelectionError::Unset.rule(), "SCP-CAPSEL-8000");
-            let message = result.err().map(|e| e.to_string()).unwrap_or_default();
+            let message = result.err().map_or_default(|e| e.to_string());
             assert!(message.contains("SCP_RELAY_STORAGE_BACKEND"), "{message}");
             assert!(message.contains("SCP-CAPSEL-8000"), "{message}");
             assert!(message.contains(&valid_backends()), "{message}");
@@ -2304,7 +2304,7 @@ mod tests {
                 matches!(&result, Err(StartupError::RelativePath { .. })),
                 "{raw} must be refused as relative; got {result:?}"
             );
-            let message = result.err().map(|e| e.to_string()).unwrap_or_default();
+            let message = result.err().map_or_default(|e| e.to_string());
             assert!(message.contains("SCP_RELAY_STORAGE_PATH"), "{message}");
             assert!(message.contains("relative"), "{message}");
         }

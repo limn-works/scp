@@ -435,8 +435,7 @@ mod tests {
             );
             let optional = fx["optional_arm_fields"][field][kind.as_str()]
                 .as_array()
-                .map(|_| strings(&fx["optional_arm_fields"][field][kind.as_str()]))
-                .unwrap_or_default();
+                .map_or_default(|_| strings(&fx["optional_arm_fields"][field][kind.as_str()]));
             assert_required_split::<T>(&format!("{field}.{kind}"), object, &keys, &optional);
         }
     }
@@ -544,7 +543,10 @@ mod tests {
             expected_names::<FfiTlsMode>(json!({ "kind": PROBE }), "variant"),
             ["self_signed", "acme", "plaintext", "terminated"]
         );
-        assert!(expected_names::<FfiNat>(json!({ "kind": "auto", PROBE: 0 }), "field").is_empty());
+        assert_eq!(
+            expected_names::<FfiNat>(json!({ "kind": "auto", PROBE: 0 }), "field"),
+            [] as [String; 0]
+        );
         assert_eq!(
             expected_names::<FfiTlsMode>(json!({ "kind": "acme", PROBE: 0 }), "field"),
             ["email"]

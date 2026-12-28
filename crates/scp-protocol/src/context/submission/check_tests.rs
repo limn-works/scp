@@ -170,10 +170,7 @@ fn context_commit() -> ContextCommitItem {
 }
 
 fn encoded(submission: &Submission) -> Vec<u8> {
-    submission
-        .encode()
-        .map(ItemBuf::into_vec)
-        .unwrap_or_default()
+    submission.encode().map_or_default(ItemBuf::into_vec)
 }
 
 /// The context's held `genesis_hash`, which every fixture names.
@@ -326,10 +323,7 @@ fn class_outside_its_kinds_range_refused_at_decode() {
             SubmitAd::decode(&ad),
             Err(SubmissionError::KindClass { kind: 0x01, class })
         );
-        let mut item = context_commit()
-            .encode()
-            .map(ItemBuf::into_vec)
-            .unwrap_or_default();
+        let mut item = context_commit().encode().map_or_default(ItemBuf::into_vec);
         item[0] = class;
         assert_eq!(
             decode_commit_item(&item),

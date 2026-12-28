@@ -409,7 +409,7 @@ mod tests {
             .load_key_packages("https://unknown.relay.com")
             .await
             .unwrap();
-        assert!(packages.is_empty());
+        assert_eq!(packages, [] as [Vec<u8>; 0]);
     }
 
     // -------------------------------------------------------------------

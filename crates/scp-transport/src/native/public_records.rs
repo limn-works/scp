@@ -729,7 +729,7 @@ pub(crate) mod delete_cases {
             vec![expected]
         );
         assert_eq!(deleted(wire, claim_a, t1).await, None);
-        assert!(queried(storage, ROUTING_ID).await.is_empty());
+        assert_eq!(queried(storage, ROUTING_ID).await, [] as [[u8; 32]; 0]);
 
         // Another token, a never-stored blob, and no claim at all: 4043.
         let claim_a = published(wire, b"claim-a", Some(t1)).await;
@@ -817,7 +817,7 @@ pub(crate) mod delete_cases {
                 assert!(queried(storage, routing_id).await.contains(&kp));
             } else {
                 assert_eq!(deleted(wire, kp, tk).await, None);
-                assert!(queried(storage, routing_id).await.is_empty());
+                assert_eq!(queried(storage, routing_id).await, [] as [[u8; 32]; 0]);
             }
         }
     }
@@ -1334,11 +1334,9 @@ mod tests {
         )
         .await?;
         assert!(stored.lifetime.is_retained());
-        assert!(
-            storage
-                .delete_claims(&routing_id, &blob_id)
-                .await?
-                .is_empty()
+        assert_eq!(
+            storage.delete_claims(&routing_id, &blob_id).await?,
+            [] as [[u8; 32]; 0]
         );
         let proof = DeleteProof::Token {
             blob_id,

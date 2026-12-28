@@ -155,7 +155,6 @@ default-members = [
 edition = "2024"
 repository = "https://github.com/limn/scp"
 license = "Apache-2.0"
-homepage = "https://github.com/limn/scp"
 
 [workspace.dependencies]
 # Internal crates the runtime crates inherit, so no runtime manifest hard-codes
@@ -280,7 +279,6 @@ percent-encoding = "2"
 base64 = "0.22"
 bs58 = "0.5"
 data-encoding = "2.10"
-jsonschema = { version = "0.28", default-features = false }
 zeroize = { version = "1", features = ["derive"] }
 tracing = "0.1"
 # The patch component is load-bearing: RUSTSEC-2026-0253 (unsoundness via
@@ -369,6 +367,17 @@ cargo_common_metadata = "allow"
 # proptest macro expansion creates large internal runner arrays on the stack;
 # clippy cannot point to the source location so a crate-level allow is needed.
 large_stack_arrays = "allow"
+# `clippy::empty_enums` reports an enum that declares no variant and suggests the
+# never type.
+#
+# THE CRITERION for allowing it: each enum it reports here must stay a type of its own.
+# `EvidenceKind` and the other `*Kind` markers in
+# crates/scp-protocol/src/context/record_carrier.rs are type parameters that keep one
+# record kind from standing in for another, and one shared type would remove that check.
+# `NoHealing` in crates/scp-identity/src/resolver.rs implements a trait of its own. The
+# reports in crates/scp-ffi/common/src/node_start_config.rs point at the enum that
+# serde's `Deserialize` derive writes for the field names of a variant without fields.
+empty_enums = "allow"
 # `clippy::unused_async_trait_impl` (added in clippy 1.98.0) reports an `async fn`
 # whose body contains no `.await`, inside an impl block.
 #

@@ -328,7 +328,7 @@ pub enum TrustError {
     /// its standard's minimum (spec 07 §7.3.4.3).
     #[error(
         "challenge for {uri} carries {supplied} test cases{}, below the standard's minimum of {minimum}",
-        category.as_deref().map(|c| format!(" in category '{c}'")).unwrap_or_default()
+        category.as_deref().map_or_default(|c| format!(" in category '{c}'"))
     )]
     ChallengeSuiteBelowMinimum {
         /// The protocol capability URI.

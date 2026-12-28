@@ -1948,8 +1948,7 @@ impl GovernanceProposal {
             target_did: self
                 .action()
                 .target_did()
-                .map(|d| d.as_ref().to_owned())
-                .unwrap_or_default(),
+                .map_or_default(|d| d.as_ref().to_owned()),
             action_type: self.action().variant_name().to_owned(),
             proposal_id: self.proposal_id,
             action_bytes: self.action_bytes()?,
@@ -4293,7 +4292,7 @@ mod tests {
             &test_signing_key(),
         );
         assert!(matches!(result.unwrap_err(), GovernanceError::NotAdmin));
-        assert!(engine.eligible_voters(&departed).is_empty());
+        assert_eq!(engine.eligible_voters(&departed), [] as [DID; 0]);
     }
 
     // -----------------------------------------------------------------------

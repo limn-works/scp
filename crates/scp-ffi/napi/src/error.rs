@@ -1660,10 +1660,8 @@ mod outlet_fixture_bridge_tests {
             }))
             .map_err(|e| format!("bridge message {name}: {e}"))?;
             assert_eq!(
-                napi::Error::from(ScpNapiError::from(ContextError::Outlet(Box::new(
-                    surface.clone()
-                ))))
-                .reason,
+                napi::Error::from(ScpNapiError::from(ContextError::Outlet(Box::new(surface))))
+                    .reason,
                 enveloped(&file, code, message)?,
                 "bridge message {name}"
             );

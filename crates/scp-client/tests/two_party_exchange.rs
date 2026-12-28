@@ -246,11 +246,9 @@ fn two_party_message_exchange_end_to_end() {
         other => panic!("expected MessageReceived, got {other:?}"),
     }
     // Draining again yields nothing (pull-based, FIFO, consumed).
-    assert!(
-        bob.client
-            .drain_events(CTX)
-            .expect("re-drain ok")
-            .is_empty()
+    assert_eq!(
+        bob.client.drain_events(CTX).expect("re-drain ok"),
+        [] as [ContextEvent; 0]
     );
 
     let sent_events = alice

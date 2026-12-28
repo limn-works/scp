@@ -5475,7 +5475,6 @@ dependencies = [
  "hpke-rs",
  "hpke-rs-rust-crypto",
  "jsonschema",
- "metrics",
  "percent-encoding",
  "proptest",
  "rand 0.8.8",

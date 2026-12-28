@@ -2070,7 +2070,7 @@ mod tests {
             matches!(c.blob_storage, BlobStorageBackend::InMemory(_)),
             "blob_storage holds the explicitly-selected in-memory arm"
         );
-        assert!(c.dht_gateways.is_empty());
+        assert_eq!(c.dht_gateways, [] as [String; 0]);
         #[cfg(feature = "http3")]
         assert!(c.http3.is_none());
         assert!(

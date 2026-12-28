@@ -253,11 +253,11 @@ async fn behavior_equivocating_diverges() {
     // Collect all messages from both subscribers.
     let mut msgs1 = Vec::new();
     while let Ok(msg) = rx1.try_recv() {
-        msgs1.push(msg.data.clone());
+        msgs1.push(msg.data);
     }
     let mut msgs2 = Vec::new();
     while let Ok(msg) = rx2.try_recv() {
-        msgs2.push(msg.data.clone());
+        msgs2.push(msg.data);
     }
 
     // Both should have received 4 messages.

@@ -231,7 +231,7 @@ fn media_session_lifecycle_with_ceiling_check_and_signaling() {
     let payload_bytes = metadata
         .to_payload_bytes()
         .expect("metadata serialization should succeed");
-    assert!(!payload_bytes.is_empty());
+    assert_ne!(payload_bytes, [] as [u8; 0]);
 
     let restored_metadata: SessionMetadata =
         serde_json::from_slice(&payload_bytes).expect("metadata deserialization");
@@ -373,7 +373,7 @@ async fn platform_device_attestation() {
         .attest()
         .await
         .expect("attestation should succeed");
-    assert!(!token.as_bytes().is_empty());
+    assert_ne!(token.as_bytes(), [] as [u8; 0]);
 
     // -- Verify attestation token --
     let valid = attestation
@@ -389,7 +389,7 @@ async fn platform_push_notifications() {
 
     // -- Register for push --
     let token = push.register().await.expect("push registration");
-    assert!(!token.as_bytes().is_empty());
+    assert_ne!(token.as_bytes(), [] as [u8; 0]);
 
     // -- Handle notification --
     // The FCM wake body of the §10.7.1 step 5 table yields the fixed signal.

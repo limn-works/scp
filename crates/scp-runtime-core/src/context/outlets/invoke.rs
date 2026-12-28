@@ -5721,7 +5721,7 @@ mod tests {
             // zero (never underflows).
             let has_budget = self
                 .remaining
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |r| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |r| {
                     (r > 0).then(|| r - 1)
                 })
                 .is_ok();

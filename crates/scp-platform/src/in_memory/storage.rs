@@ -193,7 +193,7 @@ mod tests {
         storage.store("foo", b"").await.unwrap();
 
         let keys = storage.list_keys("bar").await.unwrap();
-        assert!(keys.is_empty());
+        assert_eq!(keys, [] as [String; 0]);
     }
 
     #[tokio::test]

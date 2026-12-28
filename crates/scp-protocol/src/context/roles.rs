@@ -3013,7 +3013,6 @@ impl ContextRoleState {
     }
 
     /// The signer set, in sorted order.
-    #[must_use]
     pub fn signers(&self) -> impl ExactSizeIterator<Item = &String> {
         self.signers.iter()
     }
@@ -3997,7 +3996,7 @@ mod tests {
                 Capability::new("ledger:refund").expect("a capability name"),
             ]
         );
-        assert!(ceiling.uncovered(&[]).is_empty());
+        assert_eq!(ceiling.uncovered(&[]), [] as [Capability; 0]);
     }
 
     /// An entry outside the §5.3.1.1 grammar covers only an equal capability,
@@ -4031,7 +4030,10 @@ mod tests {
             );
         }
         let payments = CapabilityCeiling::new([custom("payments:*")]);
-        assert!(payments.uncovered(&[custom("payments:refund")]).is_empty());
+        assert_eq!(
+            payments.uncovered(&[custom("payments:refund")]),
+            [] as [Capability; 0]
+        );
     }
 
     #[test]
@@ -5163,7 +5165,7 @@ mod tests {
         assert_eq!(token.att.len(), 1);
         assert_eq!(token.att[0].with, "scp:ctx:ctx-1/messages:read");
         assert_eq!(token.att[0].can, "read");
-        assert!(!token.nnc.is_empty());
+        assert_ne!(token.nnc, "");
         // Verify nonce format: {millis}-{hex}.
         assert!(token.nnc.contains('-'));
     }
@@ -6711,7 +6713,7 @@ mod tests {
         // Serialize to MessagePack.
         let bytes =
             rmp_serde::to_vec(&state.to_record()).expect("RoleStateRecord serialization failed");
-        assert!(!bytes.is_empty());
+        assert_ne!(bytes, [] as [u8; 0]);
 
         // Deserialize back; the custom role is a genesis role of these params.
         let record: RoleStateRecord =

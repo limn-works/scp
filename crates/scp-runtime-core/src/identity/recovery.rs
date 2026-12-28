@@ -1659,9 +1659,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(result.completed_contexts.is_empty());
-        assert!(result.failed_contexts.is_empty());
-        assert!(result.pending_rejoin.is_empty());
+        assert_eq!(result.completed_contexts, [] as [String; 0]);
+        assert_eq!(
+            result.failed_contexts,
+            [] as [(String, RecoveryStepError); 0]
+        );
+        assert_eq!(result.pending_rejoin, [] as [String; 0]);
         // Zero contexts + a performed rotation is a valid no-context recovery,
         // and the field reflects the performed rotation.
         assert!(result.key_rotation_completed);
@@ -1704,7 +1707,7 @@ mod tests {
         assert_eq!(result.completed_contexts, vec!["ctx-ok"]);
         assert_eq!(result.failed_contexts.len(), 1);
         assert_eq!(result.failed_contexts[0].0, "ctx-fail");
-        assert!(result.pending_rejoin.is_empty());
+        assert_eq!(result.pending_rejoin, [] as [String; 0]);
         assert!(result.key_rotation_completed);
     }
 

@@ -473,7 +473,7 @@ fn decode_refuses_a_url_count_past_the_end() -> TestResult {
 fn decode_accepts_no_url() -> TestResult {
     let frame = vector_49_with_urls(&[])?;
     let record = decode(&frame)?;
-    assert!(record.urls().is_empty());
+    assert_eq!(record.urls(), []);
     assert_eq!(record.encode_frame(), frame);
     Ok(())
 }

@@ -214,7 +214,7 @@ fn the_scan_flags_nine_buffers_and_passes_eight() {
     ";
     let scanned = scan_source(source);
     assert!(scanned.is_ok(), "{scanned:?}");
-    let found = scanned.map(|r| r.found).unwrap_or_default();
+    let found = scanned.map_or_default(|r| r.found);
     let mut names: Vec<_> = found.iter().map(|(n, c)| format!("{n}={c}")).collect();
     names.sort();
     assert_eq!(

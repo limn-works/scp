@@ -110,7 +110,7 @@ pub fn assert_all_passed(test_fn: &str, runs: &[Run]) {
         "{} of {} child runs of {test_fn} did not exit 0 after passing; the first:\n{}",
         failed.len(),
         runs.len(),
-        failed.first().map(|r| r.describe()).unwrap_or_default()
+        failed.first().map_or_default(|r| r.describe())
     );
 }
 

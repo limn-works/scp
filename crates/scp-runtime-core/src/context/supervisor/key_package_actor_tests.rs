@@ -802,7 +802,7 @@ async fn reserve_persist_failure_returns_kp_to_pool_and_errs() {
         })
         .await
         .expect("KP was returned to the pool and is reservable after the fault heals");
-    assert!(!public_bytes.is_empty());
+    assert_ne!(public_bytes, [] as [u8; 0]);
 
     handle.send_shutdown().await.unwrap();
 }
@@ -878,7 +878,7 @@ async fn reserve_id_set_persist_failure_returns_kp_and_cleans_record() {
         })
         .await
         .expect("KP returned to the pool and is reservable after the id-set fault heals");
-    assert!(!public_bytes.is_empty());
+    assert_ne!(public_bytes, [] as [u8; 0]);
 
     handle.send_shutdown().await.unwrap();
 }
@@ -3862,7 +3862,7 @@ async fn a_store_without_a_signer_mints_lists_and_publishes_nothing() {
         "got {err:?}"
     );
     assert_eq!(transport.count(), 0);
-    assert!(live_index(&storage, &alice()).await.is_empty());
+    assert_eq!(live_index(&storage, &alice()).await, [] as [KpRef; 0]);
 
     handle.send_shutdown().await.unwrap();
 }
@@ -3906,7 +3906,7 @@ async fn reserve_any_rejects_a_signer_for_another_identity() {
         matches!(err, ContextError::NotInitialized(_)),
         "got {err:?}"
     );
-    assert!(live_index(&storage, &alice()).await.is_empty());
+    assert_eq!(live_index(&storage, &alice()).await, [] as [KpRef; 0]);
 
     handle.send_shutdown().await.unwrap();
 }

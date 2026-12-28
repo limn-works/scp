@@ -669,7 +669,7 @@ mod tests {
 
         Storage::store(&storage, "foo", b"").await.unwrap();
         let keys = Storage::list_keys(&storage, "bar").await.unwrap();
-        assert!(keys.is_empty());
+        assert_eq!(keys, [] as [String; 0]);
     }
 
     #[tokio::test]

@@ -111,7 +111,7 @@ fn every_kind_byte_decodes_or_is_rejected() {
             let decoded = decode_submission(&wire(kind, class, 0, 0, &[], &[]));
             assert_eq!(
                 decoded.clone().map(|s| s.kind),
-                expected.clone(),
+                expected,
                 "kind {kind:#04x}, class {class}"
             );
             if let Ok(submission) = decoded {

@@ -810,7 +810,7 @@ async fn mls_application_message_roundtrip() {
 
     // Serialize the MLS ciphertext (as it would be on the wire).
     let serialized = serialize_ciphertext(&mls_message).unwrap();
-    assert!(!serialized.is_empty());
+    assert_ne!(serialized, [] as [u8; 0]);
 
     // Joiner decrypts.
     let decrypted = decrypt(&mut joiner_group, &serialized).unwrap();

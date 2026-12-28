@@ -381,7 +381,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ContextError::PersistenceFailed(_)), "{err:?}");
-        assert!(storage.inner().list_keys("").await.unwrap().is_empty());
+        assert_eq!(
+            storage.inner().list_keys("").await.unwrap(),
+            [] as [String; 0]
+        );
     }
 
     #[tokio::test]

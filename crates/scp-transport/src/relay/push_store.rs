@@ -1646,8 +1646,7 @@ mod in_memory {
             let mut keys: Vec<&PushRegistrationKey> = state
                 .by_routing_id
                 .get(routing_id)
-                .map(|keys| keys.iter().collect())
-                .unwrap_or_default();
+                .map_or_default(|keys| keys.iter().collect());
             keys.sort_by(|a, b| {
                 (&a.registrant, a.platform.tag_byte(), &a.token).cmp(&(
                     &b.registrant,
@@ -1670,18 +1669,15 @@ mod in_memory {
             limit: usize,
         ) -> Vec<WakeToken> {
             let state = self.state.lock().await;
-            let mut tokens: Vec<WakeToken> = state
-                .by_routing_id
-                .get(routing_id)
-                .map(|keys| {
+            let mut tokens: Vec<WakeToken> =
+                state.by_routing_id.get(routing_id).map_or_default(|keys| {
                     keys.iter()
                         .map(|key| WakeToken {
                             platform: key.platform,
                             token: Zeroizing::new(key.token.clone()),
                         })
                         .collect()
-                })
-                .unwrap_or_default();
+                });
             drop(state);
             tokens.sort_unstable_by(|a, b| {
                 (a.platform.tag_byte(), a.token.as_slice())

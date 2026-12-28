@@ -747,7 +747,7 @@ mod tests {
 
         let decrypted =
             unwrap_content(&wrapped, did, &access_key, context_id, sender_did, 0, seq).unwrap();
-        assert!(decrypted.is_empty());
+        assert_eq!(decrypted, [] as [u8; 0]);
     }
 
     #[test]

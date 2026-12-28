@@ -1021,8 +1021,7 @@ pub async fn send_message(
                 let peer_pseudonyms: Vec<[u8; 32]> = view
                     .routing_mut()
                     .peer_registry()
-                    .map(|reg| reg.values().map(|r| r.routing_id).collect())
-                    .unwrap_or_default();
+                    .map_or_default(|reg| reg.values().map(|r| r.routing_id).collect());
                 if member_count > 1 && peer_pseudonyms.is_empty() {
                     // App-data send into an encrypted multi-member context with an
                     // empty pseudonym registry would produce zero sends and silently
@@ -1739,8 +1738,7 @@ pub(crate) async fn send_checkpoint(
         let peer_pseudonyms: Vec<[u8; 32]> = cell
             .routing
             .peer_registry()
-            .map(|reg| reg.values().map(|r| r.routing_id).collect())
-            .unwrap_or_default();
+            .map_or_default(|reg| reg.values().map(|r| r.routing_id).collect());
         (
             cell.access().access_key_store.get_all(context_id),
             peer_pseudonyms,
@@ -1879,8 +1877,7 @@ pub(crate) async fn send_heartbeat(
         let peer_pseudonyms: Vec<[u8; 32]> = cell
             .routing
             .peer_registry()
-            .map(|reg| reg.values().map(|r| r.routing_id).collect())
-            .unwrap_or_default();
+            .map_or_default(|reg| reg.values().map(|r| r.routing_id).collect());
         (
             cell.access().access_key_store.get_all(context_id),
             peer_pseudonyms,

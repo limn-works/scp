@@ -731,7 +731,7 @@ fn child_params_roles_defined_by_mode_or_c_child() -> TestResult {
         "undefined role",
     )?;
     let builtin = Raw::two()?;
-    assert!(ContextParams::for_test().roles.is_empty());
+    assert_eq!(ContextParams::for_test().roles, [] as [RoleDefinition; 0]);
     both_accept(&builtin, "built-in member role")?;
     let c = c_with(|p| {
         p.roles = vec![RoleDefinition {

@@ -78,8 +78,7 @@ impl TestStore {
     fn keys(&self) -> Vec<String> {
         self.map
             .lock()
-            .map(|map| map.keys().cloned().collect())
-            .unwrap_or_default()
+            .map_or_default(|map| map.keys().cloned().collect())
     }
 
     fn locked(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, Vec<u8>>>, PlatformError> {
@@ -395,7 +394,7 @@ async fn encrypted_refused_when_server_reachable() -> TestResult {
             CopyableRefusal::ServerReachablePassphrase
         ))
     );
-    assert!(store.keys().is_empty());
+    assert_eq!(store.keys(), [] as [String; 0]);
     Ok(())
 }
 
@@ -917,7 +916,7 @@ async fn open_create_refuses_an_existing_record() -> TestResult {
     let outcome =
         HeadlessBackupCustody::open(config(&store, SHAMIR, HeadlessRecord::Create)?).await;
     assert_eq!(outcome.err(), Some(HeadlessBackupError::RecordExists));
-    assert!(store.keys().is_empty());
+    assert_eq!(store.keys(), [] as [String; 0]);
     Ok(())
 }
 
@@ -1120,7 +1119,7 @@ async fn cancelled_seal_whose_write_then_fails_leaves_the_key_generated() -> Tes
         custody.sign_change(&handle, &change()?).await,
         Err(KeyEventSignError::NotRestored)
     ));
-    assert!(recorded(&store, &custody.custody_id())?.is_empty());
+    assert_eq!(recorded(&store, &custody.custody_id())?, [] as [u64; 0]);
     store.fail_writes.store(false, Ordering::SeqCst);
     custody.seal_backup(&handle, BackupRequest::Shamir).await?;
     custody.reveal_public_key(&handle).await?;
@@ -1148,7 +1147,7 @@ async fn cancelled_seal_after_the_write_commits_seals_memory_and_record() -> Tes
     let point = custody.reveal_public_key(&handle).await?;
     assert_eq!(recorded(&store, &custody_id)?, vec![handle.id()]);
     custody.destroy(&handle).await?;
-    assert!(recorded(&store, &custody_id)?.is_empty());
+    assert_eq!(recorded(&store, &custody_id)?, [] as [u64; 0]);
     drop(custody);
     let reopened = reopen(&store, SHAMIR, custody_id).await?;
     assert!(matches!(
@@ -1181,7 +1180,7 @@ async fn cancelled_destroy_after_the_write_commits_removes_memory_and_record() -
         custody.reveal_public_key(&handle).await,
         Err(NextSetCustodyError::HandleNotFound)
     ));
-    assert!(recorded(&store, &custody_id)?.is_empty());
+    assert_eq!(recorded(&store, &custody_id)?, [] as [u64; 0]);
     drop(custody);
     let reopened = reopen(&store, PAPER, custody_id).await?;
     assert!(matches!(

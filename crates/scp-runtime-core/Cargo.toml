@@ -5,7 +5,6 @@ description = "Per-context actor, supervisor, stores and transports of the SCP r
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
-homepage.workspace = true
 keywords = ["protocol", "context", "governance", "encryption"]
 categories = ["cryptography", "network-programming"]
 

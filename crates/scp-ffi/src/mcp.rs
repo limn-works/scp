@@ -2762,7 +2762,7 @@ impl crate::scp::PyScp {
 
 /// Registers MCP bridge functions on the `_scp_core` module.
 ///
-/// Called from [`crate::_scp_core`] during module initialization.
+/// Called from [`crate::scp_core_module`] during module initialization.
 ///
 /// # Errors
 ///
@@ -6340,7 +6340,7 @@ mod tests {
         setup_registered_context(&bi, &granted, agent);
 
         let provider = pyo3_mcp_provider(&bi, &revoked, agent);
-        assert!(provider.active_context_ids().unwrap().is_empty());
+        assert_eq!(provider.active_context_ids().unwrap(), [] as [String; 0]);
         for (kind, requirement) in [
             (ResourceKind::Events, "lacks messages:read"),
             (ResourceKind::Members, "lacks messages:read"),

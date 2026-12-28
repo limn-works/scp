@@ -44,8 +44,7 @@ impl MemoryDeleteTokenStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&(node.to_owned(), *blob_id))
-            .map(|tokens| tokens.iter().map(|(_, token)| token.clone()).collect())
-            .unwrap_or_default()
+            .map_or_default(|tokens| tokens.iter().map(|(_, token)| token.clone()).collect())
     }
 
     fn with_held<T>(&self, f: impl FnOnce(&mut HeldTokens) -> T) -> T {

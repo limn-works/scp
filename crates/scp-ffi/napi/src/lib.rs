@@ -250,7 +250,7 @@ pub(crate) fn increment_handle_count() {
 #[inline]
 pub(crate) fn decrement_handle_count() {
     HANDLE_COUNT
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |val| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |val| {
             Some(if val > 0 { val - 1 } else { 0 })
         })
         .ok();

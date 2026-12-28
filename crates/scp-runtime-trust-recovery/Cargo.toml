@@ -5,7 +5,6 @@ description = "The trust recovery domain of the SCP runtime: trust evaluation an
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
-homepage.workspace = true
 keywords = ["protocol", "context", "governance", "encryption"]
 categories = ["cryptography", "network-programming"]
 

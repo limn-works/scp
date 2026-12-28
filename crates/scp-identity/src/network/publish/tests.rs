@@ -52,7 +52,7 @@ fn a_refusal_expires_after_the_retention() {
     assert!(refusal.live(at + NON_CONFORMING_RETENTION_SECS - 1));
     assert!(!refusal.live(at + NON_CONFORMING_RETENTION_SECS));
     let kept = merge_refusals(vec![refusal], &[], at + NON_CONFORMING_RETENTION_SECS);
-    assert!(kept.is_empty());
+    assert_eq!(kept, [] as [crate::network::publish::Refusal; 0]);
 }
 
 /// One entry recording more than `MAX_REFUSALS_PER_ENTRY` refusals drops
@@ -151,7 +151,7 @@ async fn the_fold_keeps_no_served_blob() -> TestResult {
     )
     .await;
     assert_eq!(walk.exhaustion, SourceExhaustion::StoppedAtFetchBound);
-    assert!(walk.blobs.is_empty());
+    assert_eq!(walk.blobs, [] as [Vec<u8>; 0]);
     assert_eq!(held, own);
     // The walk also charges each blob a cursor cost under 64 bytes, so a
     // page costs at most `page_bytes + 128` of the bound.

@@ -1507,7 +1507,7 @@ mod tests {
 
         let result = evaluate_consequence_rules(&rules, &events, "did:key:alice", 1000, 1000);
 
-        assert!(result.is_empty());
+        assert_eq!(result, [] as [TriggeredConsequence; 0]);
     }
 
     // -----------------------------------------------------------------------
@@ -1531,7 +1531,7 @@ mod tests {
         ];
 
         let result = evaluate_consequence_rules(&rules, &events, "did:key:alice", 1000, 1000);
-        assert!(result.is_empty());
+        assert_eq!(result, [] as [TriggeredConsequence; 0]);
     }
 
     // -----------------------------------------------------------------------
@@ -1555,7 +1555,7 @@ mod tests {
         ];
 
         let result = evaluate_consequence_rules(&rules, &events, "did:key:alice", 1000, 1000);
-        assert!(result.is_empty());
+        assert_eq!(result, [] as [TriggeredConsequence; 0]);
     }
 
     // -----------------------------------------------------------------------
@@ -1612,7 +1612,7 @@ mod tests {
         }];
 
         let result = evaluate_consequence_rules(&rules, &[], "did:key:alice", 1000, 1000);
-        assert!(result.is_empty());
+        assert_eq!(result, [] as [TriggeredConsequence; 0]);
     }
 
     #[test]
@@ -1626,7 +1626,7 @@ mod tests {
         )];
 
         let result = evaluate_consequence_rules(&[], &events, "did:key:alice", 1000, 1000);
-        assert!(result.is_empty());
+        assert_eq!(result, [] as [TriggeredConsequence; 0]);
     }
 
     // -----------------------------------------------------------------------

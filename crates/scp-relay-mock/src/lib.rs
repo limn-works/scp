@@ -491,20 +491,16 @@ impl RelayState {
         cursor: (u64, Option<[u8; 32]>),
         limit: u32,
     ) -> Vec<StoredBlob> {
-        let mut blobs: Vec<StoredBlob> = self
-            .stored
-            .get(routing_id)
-            .map(|blobs| {
-                blobs
-                    .iter()
-                    .filter(|b| match cursor {
-                        (since, None) => b.stored_at > since,
-                        (since, Some(after)) => (b.stored_at, b.blob_id) > (since, after),
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut blobs: Vec<StoredBlob> = self.stored.get(routing_id).map_or_default(|blobs| {
+            blobs
+                .iter()
+                .filter(|b| match cursor {
+                    (since, None) => b.stored_at > since,
+                    (since, Some(after)) => (b.stored_at, b.blob_id) > (since, after),
+                })
+                .cloned()
+                .collect()
+        });
         blobs.sort_by_key(|b| (b.stored_at, b.blob_id));
         blobs.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
         blobs

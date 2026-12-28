@@ -210,14 +210,13 @@ pub fn own_digests_in<H: BuildHasher>(
     decode_key_event_frame(blob)
         .ok()
         .filter(|frame| frame.identifier() == *identifier)
-        .map(|frame| {
+        .map_or_default(|frame| {
             frame
                 .events()
                 .map(super::key_events::FrameEvent::digest)
                 .filter(|digest| chain.contains(digest))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// The position of the first event of the chain whose digest `held` lacks.

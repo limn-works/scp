@@ -425,7 +425,7 @@ async fn update_mint_draws_a_new_signature_key() -> TestResult {
         );
     }
     assert_eq!(signer_key_of(&b.group)?, new);
-    assert!(pending_keys(&b.group).is_empty());
+    assert_eq!(pending_keys(&b.group), [] as [Vec<u8>; 0]);
     Ok(())
 }
 
@@ -446,7 +446,7 @@ async fn path_mint_draws_a_new_signature_key() -> TestResult {
     merge_attested_commit(&mut a.group)?;
     assert_eq!(signer_key_of(&a.group)?, new);
     assert_eq!(own_signature_key(&a.group)?, new);
-    assert!(pending_keys(&a.group).is_empty());
+    assert_eq!(pending_keys(&a.group), [] as [Vec<u8>; 0]);
     process_and_merge_commit(&mut b.group, &commit.commit)?;
     let next =
         commit_with_attested_path(&mut a.group, &BLOCK, mint_of(&a.port), stage_nothing).await?;
@@ -518,7 +518,7 @@ async fn snapshot_between_path_commit_and_merge_keeps_the_pending_signer() -> Te
     a.group = restored(&a.group)?;
     merge_attested_commit(&mut a.group)?;
     assert_eq!(signer_key_of(&a.group)?, new);
-    assert!(pending_keys(&a.group).is_empty());
+    assert_eq!(pending_keys(&a.group), [] as [Vec<u8>; 0]);
     process_and_merge_commit(&mut b.group, &commit.commit)?;
     Ok(())
 }
@@ -547,7 +547,7 @@ async fn two_queued_updates_keep_only_the_committed_signer() -> TestResult {
             || kept == attested_signature_key(&second.attestation)
     );
     assert_eq!(signer_key_of(&b.group)?, kept);
-    assert!(pending_keys(&b.group).is_empty());
+    assert_eq!(pending_keys(&b.group), [] as [Vec<u8>; 0]);
     Ok(())
 }
 
@@ -614,7 +614,7 @@ async fn cleared_commit_keeps_the_old_signer() -> TestResult {
     assert_eq!(pending_keys(&a.group).len(), 1);
     crate::leaf_signer::clear_own_pending(&mut a.group)?;
     assert_eq!(signer_key_of(&a.group)?, old);
-    assert!(pending_keys(&a.group).is_empty());
+    assert_eq!(pending_keys(&a.group), [] as [Vec<u8>; 0]);
     assert!(matches!(
         merge_attested_commit(&mut a.group),
         Err(MlsError::CommitProcessingFailed(_))

@@ -775,7 +775,7 @@ mod tests {
             .unwrap();
         state.note_membership_change(Some(&policy));
         state.discard_rotation_state();
-        assert!(state.query_only.is_empty());
+        assert_eq!(state.query_only, [] as [QueryOnlyRoutingId; 0]);
         assert!(!state.announce_pending());
         assert!(!state.membership_change_pending);
         assert_eq!(state.epoch(), Some(0));
@@ -835,7 +835,7 @@ mod tests {
             .unwrap();
         note_member_removed(&mut state, LOCAL, LOCAL);
         let rotation = &state.class_s.pseudonym_rotation;
-        assert!(rotation.query_only.is_empty());
+        assert_eq!(rotation.query_only, [] as [QueryOnlyRoutingId; 0]);
         assert!(!rotation.announce_pending());
         assert!(!rotation.membership_change_pending);
     }
@@ -892,7 +892,10 @@ mod tests {
             .unwrap();
         assert_eq!(state.class_s.pseudonym_rotation.query_only.len(), 1);
         note_member_removed(&mut state, LOCAL, LOCAL);
-        assert!(state.class_s.pseudonym_rotation.query_only.is_empty());
+        assert_eq!(
+            state.class_s.pseudonym_rotation.query_only,
+            [] as [QueryOnlyRoutingId; 0]
+        );
     }
 
     /// The arm's decision: a pending announcement outranks a due rotation,

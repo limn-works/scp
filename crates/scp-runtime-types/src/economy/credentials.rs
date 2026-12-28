@@ -934,7 +934,7 @@ mod tests {
         let identity = test_did();
 
         let ids = store.list_adapter_credentials(&identity).await.unwrap();
-        assert!(ids.is_empty());
+        assert_eq!(ids, [] as [String; 0]);
     }
 
     #[tokio::test]

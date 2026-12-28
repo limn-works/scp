@@ -1542,8 +1542,7 @@ impl BlobStorage for S3BlobStore {
             .read_claims_object(routing_id, blob_id)
             .await?
             .filter(|held| held.is_live(now) && held.accepts_claims())
-            .map(|held| held.claims)
-            .unwrap_or_default())
+            .map_or_default(|held| held.claims))
     }
 
     async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
@@ -2305,12 +2304,11 @@ mod tests {
             .store(routing_id, blob_id, None, retained, data)
             .await
             .unwrap();
-        assert!(
-            keys_under(&store, &store.routing_class_prefix(&routing_id, "t"))
-                .await
-                .is_empty()
+        assert_eq!(
+            keys_under(&store, &store.routing_class_prefix(&routing_id, "t")).await,
+            [] as [String; 0]
         );
-        assert!(keys_under(&store, &expiry).await.is_empty());
+        assert_eq!(keys_under(&store, &expiry).await, [] as [String; 0]);
         assert_eq!(
             keys_under(&store, &store.routing_class_prefix(&routing_id, "r")).await,
             vec![store.routing_key(&routing_id, retained, &blob_id)],
@@ -2692,7 +2690,7 @@ mod tests {
                 .is_empty()
         );
         let dir = store.blob_dir(&blob_id);
-        assert!(keys_under(&store, &dir).await.is_empty());
+        assert_eq!(keys_under(&store, &dir).await, [] as [String; 0]);
         let open = store
             .client
             .list_multipart_uploads()

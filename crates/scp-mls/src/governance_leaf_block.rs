@@ -1049,7 +1049,7 @@ mod tests {
         );
         assert_eq!(config(&f.alice), before);
         let message = serialize_ciphertext(&encrypt(&mut f.alice, b"after").unwrap()).unwrap();
-        assert!(parse_private(&message).authenticated_data.is_empty());
+        assert_eq!(parse_private(&message).authenticated_data, [] as [u8; 0]);
         assert_unpadded_application(&mut f.alice);
     }
 
@@ -1526,7 +1526,7 @@ mod tests {
         )
         .unwrap();
         let staged = receive_and_check(&mut f, &update.commit_bytes, &b);
-        assert!(staged.added().is_empty());
+        assert_eq!(staged.added(), []);
         let tree = staged.pre_commit_tree().to_vec();
         staged.merge(&mut f.bob).unwrap();
         assert_view_was_pre_commit(&f, &tree);
@@ -1622,14 +1622,14 @@ mod tests {
         let (dave_kp, _, _) = kp("dave");
         let add = add_member(&mut f.alice, dave_kp.into(), &empty(), &SystemClock).unwrap();
         let staged = receive_commit(&mut f.bob, CTX, &add.commit_bytes).unwrap();
-        assert!(staged.key_history_advances().is_empty());
+        assert_eq!(staged.key_history_advances(), [] as [&[u8]; 0]);
         assert_eq!(counts(&staged, None), (1, 0, 0));
 
         let mut f = fixture();
         let carol = LeafNodeIndex::new(own_index(&f.carol));
         let remove = remove_member(&mut f.alice, carol, &empty(), &SystemClock).unwrap();
         let staged = receive_commit(&mut f.bob, CTX, &remove.commit_bytes).unwrap();
-        assert!(staged.key_history_advances().is_empty());
+        assert_eq!(staged.key_history_advances(), [] as [&[u8]; 0]);
         assert_eq!(counts(&staged, Some(&decoded)), (0, 1, 0));
 
         let mut f = fixture();

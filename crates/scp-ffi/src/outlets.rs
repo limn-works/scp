@@ -2406,7 +2406,7 @@ impl crate::scp::PyScp {
 /// Post-migration (Phase 4 PR 4 sub-slice E), outlet operations are exposed as
 /// methods on `SCP`. Only opaque result classes require registration here.
 ///
-/// Called from [`crate::_scp_core`] during module initialization.
+/// Called from [`crate::scp_core_module`] during module initialization.
 ///
 /// # Errors
 ///
@@ -2727,7 +2727,10 @@ mod tests {
             // Will fail later on context lookup, but the extraction succeeds.
             let result = extract_test_vectors(&dict.as_borrowed());
             assert!(result.is_ok(), "missing test_vectors should be accepted");
-            assert!(result.unwrap().is_empty());
+            assert_eq!(
+                result.unwrap(),
+                [] as [scp_core::context::outlets::OutletTestVector; 0]
+            );
         });
     }
 
@@ -2742,7 +2745,10 @@ mod tests {
 
             let result = extract_test_vectors(&dict.as_borrowed());
             assert!(result.is_ok(), "empty list should be accepted");
-            assert!(result.unwrap().is_empty());
+            assert_eq!(
+                result.unwrap(),
+                [] as [scp_core::context::outlets::OutletTestVector; 0]
+            );
         });
     }
 

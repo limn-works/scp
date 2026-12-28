@@ -1333,11 +1333,11 @@ mod tests {
     fn context_params_default_has_expected_values() {
         let params = ContextParams::for_test();
         assert_eq!(params.mode, ContextMode::Encrypted);
-        assert!(params.ceiling.is_empty());
+        assert_eq!(params.ceiling, [] as [Capability; 0]);
         assert_eq!(params.ceiling_policy, CeilingPolicy::Immutable);
         assert_eq!(params.promotion_policy, PromotionPolicy::NoPromotion);
-        assert!(params.roles.is_empty());
-        assert!(params.outlets.is_empty());
+        assert_eq!(params.roles, [] as [RoleDefinition; 0]);
+        assert_eq!(params.outlets, [] as [OutletRegistrationHeader; 0]);
         assert!(params.ttl.is_none());
         assert_eq!(params.memory_scope, MemoryScope::Ephemeral);
         assert_eq!(
@@ -1353,7 +1353,10 @@ mod tests {
             MetadataVisibilityPolicy::default()
         );
         assert!(params.projection_policy.is_none());
-        assert!(params.participation_requirements.is_empty());
+        assert_eq!(
+            params.participation_requirements,
+            [] as [RequireParticipation; 0]
+        );
         assert!(params.capability_requirements.is_empty());
         // §9.18.B streaming defaults (SCP-OUT-034 AC1).
         assert_eq!(params.stream_window_default, 32);
@@ -1777,7 +1780,10 @@ mod tests {
             MetadataVisibilityPolicy::default()
         );
         assert!(params.projection_policy.is_none());
-        assert!(params.participation_requirements.is_empty());
+        assert_eq!(
+            params.participation_requirements,
+            [] as [RequireParticipation; 0]
+        );
         assert!(params.capability_requirements.is_empty());
     }
 
@@ -1942,7 +1948,7 @@ mod tests {
         assert_eq!(meta.governance, PublicGovernanceModel::SingleAdmin);
         assert!(meta.template_id.is_none());
         assert!(meta.ttl.is_none());
-        assert!(meta.roles.is_empty());
+        assert_eq!(meta.roles, [] as [RoleDefinition; 0]);
         assert_eq!(
             meta.metadata_visibility,
             MetadataVisibilityPolicy::default()
@@ -2205,7 +2211,7 @@ mod tests {
         // Name is PreJoin.
         assert!(meta.name.is_some(), "name should be visible");
         // Structural fields always present.
-        assert!(!meta.ceiling.is_empty());
+        assert_ne!(meta.ceiling, [] as [Capability; 0]);
     }
 
     #[test]
@@ -2278,7 +2284,10 @@ mod tests {
             "template_id": null
         }"#;
         let params: ContextParams = serde_json::from_str(json).unwrap();
-        assert!(params.participation_requirements.is_empty());
+        assert_eq!(
+            params.participation_requirements,
+            [] as [RequireParticipation; 0]
+        );
         assert!(params.capability_requirements.is_empty());
     }
 

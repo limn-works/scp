@@ -5,7 +5,6 @@ description = "wasm-bindgen browser surface over scp-client — keys on-device, 
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
-homepage.workspace = true
 publish = false
 
 [lib]

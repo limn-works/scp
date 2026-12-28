@@ -1432,7 +1432,7 @@ mod tests {
             payload: vec![1],
         });
         let alerts = buffer.drain_equivocation_alerts();
-        assert!(alerts.is_empty());
+        assert_eq!(alerts, [] as [ContextEvent; 0]);
         // The message is untouched.
         assert_eq!(buffer.len(), 1);
         assert!(matches!(
@@ -1633,7 +1633,7 @@ mod tests {
 
         // Serialize to MessagePack.
         let bytes = rmp_serde::to_vec(&state).expect("MembershipState serialization failed");
-        assert!(!bytes.is_empty());
+        assert_ne!(bytes, [] as [u8; 0]);
 
         // Deserialize back.
         let decoded: MembershipState =

@@ -205,7 +205,8 @@ fn version() -> &'static str {
 /// 1. Creates the tokio runtime (multi-threaded, default thread count).
 /// 2. Registers bridge functions and classes.
 #[pymodule]
-pub fn _scp_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+#[pyo3(name = "_scp_core")]
+pub fn scp_core_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Step 1: Initialize the tokio runtime.
     init_runtime()?;
 
@@ -269,10 +270,10 @@ pub fn _scp_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 // doctests, so this gate has no effect on real test builds.
 #[cfg(not(doctest))]
 #[doc(hidden)]
-pub use _scp_core::__PYO3_NAME;
+pub use scp_core_module::__PYO3_NAME;
 #[cfg(not(doctest))]
 #[doc(hidden)]
-pub use _scp_core::__pyo3_init;
+pub use scp_core_module::__pyo3_init;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

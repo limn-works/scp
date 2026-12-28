@@ -126,7 +126,7 @@ fn relation_absent() -> TestResult {
     assert_eq!(reading.candidate(), None);
     assert!(!reading.served_outranks_own());
     assert!(!empty.served_any_unit(), "an empty entry served no unit");
-    assert!(empty.discarded().is_empty());
+    assert_eq!(empty.discarded(), []);
     assert_eq!(*empty.adoption(), EntryAdoption::Keep);
 
     // Frames that chain to nothing: the relation reads the valid prefix,
@@ -151,7 +151,7 @@ fn relation_identical() -> TestResult {
     assert_eq!(reading.candidate(), None);
     assert!(!reading.served_outranks_own());
     assert!(relations.served_any_unit());
-    assert!(relations.discarded().is_empty());
+    assert_eq!(relations.discarded(), []);
     assert_eq!(*relations.adoption(), EntryAdoption::Keep);
     Ok(())
 }
@@ -223,9 +223,9 @@ fn relation_extending_authored_event_is_not_unauthored() -> TestResult {
         reading.relation(),
         ChainRelation::Extending(ExtendingAct::Adopted)
     );
-    assert!(reading.unauthored().is_empty());
+    assert_eq!(reading.unauthored(), [] as [[u8; 32]; 0]);
     let identical = relate(&own, &v41()?.refs(), &[])?;
-    assert!(single(&identical)?.unauthored().is_empty());
+    assert_eq!(single(&identical)?.unauthored(), [] as [[u8; 32]; 0]);
     Ok(())
 }
 
@@ -407,7 +407,7 @@ fn relation_reads_every_served_chain() -> TestResult {
             (ChainRelation::Diverged, Some(array(V54_DIGEST)?)),
         ]
     );
-    assert!(relations.discarded().is_empty());
+    assert_eq!(relations.discarded(), []);
     Ok(())
 }
 

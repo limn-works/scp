@@ -1073,7 +1073,7 @@ mod tests {
     fn default_params_produce_valid_context_params() {
         let ctx = build_ok(&base());
         assert!(matches!(ctx.mode, ContextMode::Encrypted));
-        assert!(ctx.ceiling.is_empty());
+        assert_eq!(ctx.ceiling, [] as [Capability; 0]);
         assert!(matches!(ctx.ceiling_policy, CeilingPolicy::Immutable));
         assert!(matches!(ctx.promotion_policy, PromotionPolicy::NoPromotion));
         assert!(matches!(ctx.memory_scope, MemoryScope::Ephemeral));
@@ -1085,7 +1085,7 @@ mod tests {
         );
         assert!(ctx.ttl.is_none());
         assert!(ctx.economic_policy.is_none());
-        assert!(ctx.consequence_rules.is_empty());
+        assert_eq!(ctx.consequence_rules, [] as [ConsequenceRule; 0]);
     }
 
     /// One `ChallengeVerified` requirement naming `verifiers`, as JSON.
@@ -1543,7 +1543,7 @@ mod tests {
             outlets: Vec::new(),
             ..base()
         });
-        assert!(ctx.outlets.is_empty());
+        assert_eq!(ctx.outlets, [] as [OutletRegistrationHeader; 0]);
     }
 
     /// An absent `outlet_registration_policy` is refused with SCP-VALID-7000,

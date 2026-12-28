@@ -1048,7 +1048,7 @@ mod tests {
             .keys()
             .cloned()
             .collect();
-        assert!(!group_keys.is_empty());
+        assert_ne!(group_keys, [] as [Vec<u8>; 0]);
         assert!(!group_keys.iter().any(|k| is_signer_storage_key(k)));
     }
 

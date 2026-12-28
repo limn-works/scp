@@ -956,8 +956,14 @@ fn route_check_requires_a_call_of_the_entry_point() -> syn::Result<()> {
     let registries = Registries::of(&parsed.values().collect::<Vec<_>>());
     let faults =
         |function: &str, route: &Route| route_faults(&parsed, &registries, "f.rs", function, route);
-    assert!(faults("guarded", &Route::Calls(SAME_CONTEXT_RESERVE)).is_empty());
-    assert!(faults("by_path", &Route::Calls(SAME_CONTEXT_STREAM_OPEN)).is_empty());
+    assert_eq!(
+        faults("guarded", &Route::Calls(SAME_CONTEXT_RESERVE)),
+        [] as [String; 0]
+    );
+    assert_eq!(
+        faults("by_path", &Route::Calls(SAME_CONTEXT_STREAM_OPEN)),
+        [] as [String; 0]
+    );
     assert_eq!(
         faults("named_only", &Route::Calls(SAME_CONTEXT_RESERVE)).len(),
         1
@@ -975,7 +981,7 @@ fn route_check_requires_a_call_of_the_entry_point() -> syn::Result<()> {
         consumer,
         calls: SAME_CONTEXT_RESERVE,
     };
-    assert!(faults("Host::handler", &to("consumer")).is_empty());
+    assert_eq!(faults("Host::handler", &to("consumer")), [] as [String; 0]);
     assert_eq!(faults("Liar::handler", &to("consumer")).len(), 1);
     assert_eq!(faults("Host::handler", &to("bad_consumer")).len(), 1);
     Ok(())

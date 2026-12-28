@@ -920,7 +920,7 @@ mod tests {
         let blob = snapshot.to_bytes().unwrap();
 
         let plain: Plain = rmp_serde::from_slice(&blob).unwrap();
-        assert!(!plain.mls_state.is_empty());
+        assert_ne!(plain.mls_state, [] as [u8; 0]);
         assert_eq!(plain.buffered_events.len(), 1);
         assert_eq!(plain.wrapping_secret, *state.crypto.wrapping_secret);
         assert_eq!(

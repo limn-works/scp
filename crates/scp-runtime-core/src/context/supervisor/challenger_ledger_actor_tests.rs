@@ -497,8 +497,7 @@ impl Harness {
             .storage
             .kv
             .get(&format!("scp-challenger-ids/{}", self.verifier.0))
-            .map(|v| v.value().clone())
-            .unwrap_or_default();
+            .map_or_default(|v| v.value().clone());
         if bytes.is_empty() {
             return Vec::new();
         }
@@ -901,7 +900,7 @@ async fn ledger_signed_attempt_and_closure_one_write() {
     assert_eq!(with_attempt[0].closed, Some(ChallengeClosure::Passed));
     // The entry stores the signed request.
     assert_eq!(versions[0].request, issued.request);
-    assert!(!versions[0].request.verifier_signature.is_empty());
+    assert_ne!(versions[0].request.verifier_signature, [] as [u8; 0]);
 }
 
 /// T9: Create signs before it writes, so a sign failure writes nothing, and
@@ -916,7 +915,7 @@ async fn create_sign_failure_persists_nothing() {
         "{refused:?}"
     );
     assert_eq!(h.storage.writes(), writes, "a sign failure writes nothing");
-    assert!(h.index_ids().is_empty());
+    assert_eq!(h.index_ids(), [] as [String; 0]);
     h.create_as(&h.handle, h.signer(), &h.subject, URI)
         .await
         .unwrap();

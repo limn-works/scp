@@ -5,7 +5,6 @@ description = "MCP (Model Context Protocol) adapter for SCP — JSON-RPC 2.0 typ
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
-homepage.workspace = true
 readme = "README.md"
 keywords = ["mcp", "model", "context", "protocol", "json-rpc"]
 categories = ["network-programming", "web-programming"]

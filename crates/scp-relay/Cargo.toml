@@ -5,7 +5,6 @@ description = "Standalone SCP native relay server binary"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
-homepage.workspace = true
 readme = "README.md"
 keywords = ["relay", "server", "websocket"]
 categories = ["network-programming", "command-line-utilities"]

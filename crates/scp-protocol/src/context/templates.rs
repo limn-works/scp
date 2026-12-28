@@ -1235,8 +1235,14 @@ mod tests {
         assert!(params.ceiling.iter().any(|c| c.name() == CAP_MEMBER_BAN));
         assert_eq!(params.ceiling_policy, CeilingPolicy::Immutable);
         assert_eq!(params.promotion_policy, PromotionPolicy::NoPromotion);
-        assert!(params.roles.is_empty());
-        assert!(params.outlets.is_empty());
+        assert_eq!(
+            params.roles,
+            [] as [crate::context::roles::RoleDefinition; 0]
+        );
+        assert_eq!(
+            params.outlets,
+            [] as [crate::context::outlets::header::OutletRegistrationHeader; 0]
+        );
         assert!(params.ttl.is_none());
         assert_eq!(params.memory_scope, MemoryScope::Ephemeral);
         assert_eq!(
@@ -1270,8 +1276,14 @@ mod tests {
         assert!(params.ceiling.iter().any(|c| c.name() == CAP_MEMBER_BAN));
         assert_eq!(params.ceiling_policy, CeilingPolicy::Immutable);
         assert_eq!(params.promotion_policy, PromotionPolicy::NoPromotion);
-        assert!(params.roles.is_empty());
-        assert!(params.outlets.is_empty());
+        assert_eq!(
+            params.roles,
+            [] as [crate::context::roles::RoleDefinition; 0]
+        );
+        assert_eq!(
+            params.outlets,
+            [] as [crate::context::outlets::header::OutletRegistrationHeader; 0]
+        );
         assert!(params.ttl.is_none());
         assert_eq!(params.memory_scope, MemoryScope::Full);
         assert_eq!(
@@ -1317,8 +1329,14 @@ mod tests {
         assert!(params.ceiling.iter().any(|c| c.name() == CAP_MEMBER_BAN));
         assert_eq!(params.ceiling_policy, CeilingPolicy::Immutable);
         assert_eq!(params.promotion_policy, PromotionPolicy::NoPromotion);
-        assert!(params.roles.is_empty());
-        assert!(params.outlets.is_empty());
+        assert_eq!(
+            params.roles,
+            [] as [crate::context::roles::RoleDefinition; 0]
+        );
+        assert_eq!(
+            params.outlets,
+            [] as [crate::context::outlets::header::OutletRegistrationHeader; 0]
+        );
         assert!(params.ttl.is_none());
         assert_eq!(params.memory_scope, MemoryScope::Summary);
         assert_eq!(
@@ -1353,8 +1371,14 @@ mod tests {
         assert!(params.ceiling.iter().any(|c| c.name() == CAP_MEMBER_BAN));
         assert_eq!(params.ceiling_policy, CeilingPolicy::Immutable);
         assert_eq!(params.promotion_policy, PromotionPolicy::Promotable);
-        assert!(params.roles.is_empty());
-        assert!(params.outlets.is_empty());
+        assert_eq!(
+            params.roles,
+            [] as [crate::context::roles::RoleDefinition; 0]
+        );
+        assert_eq!(
+            params.outlets,
+            [] as [crate::context::outlets::header::OutletRegistrationHeader; 0]
+        );
         assert!(params.ttl.is_none());
         assert_eq!(params.memory_scope, MemoryScope::Full);
         assert_eq!(
@@ -1406,8 +1430,14 @@ mod tests {
         assert!(!params.ceiling.iter().any(|c| c.name() == CAP_MEMBER_BAN));
         assert_eq!(params.ceiling_policy, CeilingPolicy::Immutable);
         assert_eq!(params.promotion_policy, PromotionPolicy::NoPromotion);
-        assert!(params.roles.is_empty());
-        assert!(params.outlets.is_empty());
+        assert_eq!(
+            params.roles,
+            [] as [crate::context::roles::RoleDefinition; 0]
+        );
+        assert_eq!(
+            params.outlets,
+            [] as [crate::context::outlets::header::OutletRegistrationHeader; 0]
+        );
         assert!(params.ttl.is_none());
         assert_eq!(params.memory_scope, MemoryScope::Full);
         assert_eq!(
@@ -1468,8 +1498,14 @@ mod tests {
         assert!(!params.ceiling.iter().any(|c| c.name() == CAP_MEMBER_BAN));
         assert_eq!(params.ceiling_policy, CeilingPolicy::Immutable);
         assert_eq!(params.promotion_policy, PromotionPolicy::NoPromotion);
-        assert!(params.roles.is_empty());
-        assert!(params.outlets.is_empty());
+        assert_eq!(
+            params.roles,
+            [] as [crate::context::roles::RoleDefinition; 0]
+        );
+        assert_eq!(
+            params.outlets,
+            [] as [crate::context::outlets::header::OutletRegistrationHeader; 0]
+        );
         assert!(params.ttl.is_none());
         assert_eq!(params.memory_scope, MemoryScope::Full);
         assert_eq!(
@@ -2360,8 +2396,14 @@ mod tests {
         assert!(params.ceiling.iter().any(|c| c.name() == CAP_MEMBER_BAN));
         assert_eq!(params.ceiling_policy, CeilingPolicy::Immutable);
         assert_eq!(params.promotion_policy, PromotionPolicy::NoPromotion);
-        assert!(params.roles.is_empty());
-        assert!(params.outlets.is_empty());
+        assert_eq!(
+            params.roles,
+            [] as [crate::context::roles::RoleDefinition; 0]
+        );
+        assert_eq!(
+            params.outlets,
+            [] as [crate::context::outlets::header::OutletRegistrationHeader; 0]
+        );
         assert!(params.ttl.is_none());
         assert_eq!(params.memory_scope, MemoryScope::Full);
         assert_eq!(
@@ -2401,8 +2443,14 @@ mod tests {
         assert!(!params.ceiling.iter().any(|c| c.name() == CAP_MEMBER_BAN));
         assert_eq!(params.ceiling_policy, CeilingPolicy::Immutable);
         assert_eq!(params.promotion_policy, PromotionPolicy::NoPromotion);
-        assert!(params.roles.is_empty());
-        assert!(params.outlets.is_empty());
+        assert_eq!(
+            params.roles,
+            [] as [crate::context::roles::RoleDefinition; 0]
+        );
+        assert_eq!(
+            params.outlets,
+            [] as [crate::context::outlets::header::OutletRegistrationHeader; 0]
+        );
         assert!(params.ttl.is_none());
         assert_eq!(params.memory_scope, MemoryScope::Full);
         assert_eq!(
@@ -3006,7 +3054,10 @@ mod tests {
         );
         let policy = params.projection_policy.unwrap();
         assert_eq!(policy.default_rule, ProjectionRule::Public);
-        assert!(policy.overrides.is_empty());
+        assert_eq!(
+            policy.overrides,
+            [] as [crate::context::params::ProjectionOverride; 0]
+        );
     }
 
     #[test]
@@ -3019,7 +3070,10 @@ mod tests {
         );
         let policy = params.projection_policy.unwrap();
         assert_eq!(policy.default_rule, ProjectionRule::Gated);
-        assert!(policy.overrides.is_empty());
+        assert_eq!(
+            policy.overrides,
+            [] as [crate::context::params::ProjectionOverride; 0]
+        );
     }
 
     #[test]
@@ -3032,7 +3086,10 @@ mod tests {
         );
         let policy = params.projection_policy.unwrap();
         assert_eq!(policy.default_rule, ProjectionRule::Gated);
-        assert!(policy.overrides.is_empty());
+        assert_eq!(
+            policy.overrides,
+            [] as [crate::context::params::ProjectionOverride; 0]
+        );
     }
 
     // -----------------------------------------------------------------------

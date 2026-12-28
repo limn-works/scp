@@ -920,7 +920,7 @@ mod tests {
         let json = serde_json::to_string(&attestation).unwrap();
         let parsed: PlatformAttestation = serde_json::from_str(&json).unwrap();
         assert_eq!(attestation, parsed);
-        assert!(parsed.proof.is_empty());
+        assert_eq!(parsed.proof, [] as [u8; 0]);
     }
 
     // --- Platform enum tests ---

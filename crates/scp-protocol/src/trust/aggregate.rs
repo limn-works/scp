@@ -874,8 +874,7 @@ mod tests {
                 })?;
             Ok(store
                 .get(context_id)
-                .map(|records| records.keys().map(|k| (k.clone(), true)).collect())
-                .unwrap_or_default())
+                .map_or_default(|records| records.keys().map(|k| (k.clone(), true)).collect()))
         }
 
         fn add_revocations(
@@ -1751,7 +1750,7 @@ mod tests {
         // Control: a resolver that knows no key cannot authenticate the
         // record's signature, so the record is dropped.
         let input = aggregate_one_challenge(&fx, &cv, &TestResolver::new()).unwrap();
-        assert!(input.challenge_results.is_empty());
+        assert_eq!(input.challenge_results, [] as [ChallengeVerification; 0]);
     }
 
     /// A resolver whose backend is down.
@@ -1931,8 +1930,8 @@ mod tests {
         let input = aggregate_trust_input(&ctx).unwrap();
 
         assert!(input.verified_attestations.is_empty());
-        assert!(input.challenge_results.is_empty());
-        assert!(input.consequence_structure.is_empty());
+        assert_eq!(input.challenge_results, [] as [ChallengeVerification; 0]);
+        assert_eq!(input.consequence_structure, [] as [ConsequenceRule; 0]);
         assert!(input.threshold_counts.is_empty());
         assert_eq!(input.participation_record.participation_count, 1);
     }

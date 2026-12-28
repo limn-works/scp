@@ -341,7 +341,7 @@ mod tests {
         persistence.persist_subscription(&routing_id).await.unwrap();
         persistence.remove_subscription(&routing_id).await.unwrap();
         let loaded = persistence.load_subscribed_routing_ids().await.unwrap();
-        assert!(loaded.is_empty());
+        assert_eq!(loaded, [] as [[u8; 32]; 0]);
     }
 
     #[tokio::test]
@@ -384,12 +384,9 @@ mod tests {
 
         persistence.clear_all().await.unwrap();
 
-        assert!(
-            persistence
-                .load_subscribed_routing_ids()
-                .await
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            persistence.load_subscribed_routing_ids().await.unwrap(),
+            [] as [[u8; 32]; 0]
         );
         assert!(
             persistence

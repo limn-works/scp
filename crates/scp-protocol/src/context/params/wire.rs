@@ -822,7 +822,7 @@ fn decode_roles(members: &Members) -> WireResult<Vec<RoleDefinition>> {
     let mut roles = Vec::with_capacity(entries.len());
     let mut previous: Option<&str> = None;
     for entry in entries {
-        let [name, capabilities] = entry.as_array().map(Vec::as_slice).unwrap_or_default() else {
+        let [name, capabilities] = entry.as_array().map_or_default(Vec::as_slice) else {
             return Err(invalid("roles", "a role is a two-element array"));
         };
         let name = name

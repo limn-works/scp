@@ -333,7 +333,7 @@ fn re_presentation_grows_presented_and_re_attaches_when_it_holds_every_head() ->
 
     receivers.commit(&Commit::at(7, &[], vec![tail(&b, 6)?]))?;
     let position = receivers.position(&a.identifier)?;
-    assert!(position.presented().is_empty());
+    assert_eq!(position.presented(), []);
     assert_eq!(position.heads().pairs(), [head_of(&r)?]);
     assert_eq!(position.contested_since(), None);
 
@@ -380,7 +380,7 @@ fn a_re_presentation_that_holds_every_head_re_attaches_at_once() -> TestResult {
     assert!(!receivers.keeps_bytes(&x.identifier)?);
     receivers.commit(&Commit::at(2, &[], vec![tail(&x, 0)?]))?;
     let position = receivers.position(&x.identifier)?;
-    assert!(position.presented().is_empty());
+    assert_eq!(position.presented(), []);
     assert_eq!(position.heads().pairs(), [head_of(&x)?]);
     assert!(receivers.keeps_bytes(&x.identifier)?);
     Ok(())
@@ -694,7 +694,7 @@ fn seating_takes_the_presented_tips_as_heads() -> TestResult {
     receivers.seat(&a.identifier)?;
     let seated = receivers.position(&a.identifier)?;
     assert_eq!(seated.heads().pairs(), [head_of(&b)?]);
-    assert!(seated.presented().is_empty());
+    assert_eq!(seated.presented(), []);
     assert_eq!(seated.staging(), None);
     assert!(receivers.keeps_bytes(&a.identifier)?);
 

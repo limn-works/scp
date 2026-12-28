@@ -5,7 +5,6 @@ description = "One SCP participant's own judgments and private records, pure and
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
-homepage.workspace = true
 
 [dependencies]
 scp-clock = { path = "../scp-clock", version = "=0.1.0-beta.2" }

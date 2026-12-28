@@ -431,7 +431,7 @@ fn baseline_signature_by_uncarried_signer_rejected() -> TestResult {
         frame.push_signature(unlisted),
         Err(BaselineError::SignerNotCarried)
     );
-    assert!(frame.signatures().is_empty());
+    assert_eq!(frame.signatures(), []);
     frame.push_signature(RecordSig::sign_for_testing(
         &frame,
         member.operator,

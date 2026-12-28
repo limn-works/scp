@@ -349,7 +349,7 @@ mod tests {
     #[test]
     fn resolve_nonexistent_petname_returns_empty() {
         let map = PetnameMap::new();
-        assert!(map.resolve_did("nonexistent").is_empty());
+        assert_eq!(map.resolve_did("nonexistent"), [] as [DID; 0]);
     }
 
     #[test]
@@ -370,7 +370,7 @@ mod tests {
         map.set_petname(alice.clone(), "old-name".to_owned());
         map.set_petname(alice, "new-name".to_owned());
 
-        assert!(map.resolve_did("old-name").is_empty());
+        assert_eq!(map.resolve_did("old-name"), [] as [DID; 0]);
         assert_eq!(map.resolve_did("new-name").len(), 1);
     }
 
@@ -384,7 +384,7 @@ mod tests {
 
         map.remove_petname(&alice);
 
-        assert!(map.resolve_did("alice").is_empty());
+        assert_eq!(map.resolve_did("alice"), [] as [DID; 0]);
         assert!(map.petname_for_did(&alice).is_none());
     }
 
@@ -415,7 +415,7 @@ mod tests {
         map.set_context_petname(context_id.clone(), "recipes".to_owned());
         map.remove_context_petname(&context_id);
 
-        assert!(map.resolve_context("recipes").is_empty());
+        assert_eq!(map.resolve_context("recipes"), [] as [String; 0]);
         assert!(map.petname_for_context(&context_id).is_none());
     }
 
@@ -486,7 +486,7 @@ mod tests {
 
         map.apply_event(&PetnameEvent::RemovePetname { did: alice });
 
-        assert!(map.resolve_did("alice").is_empty());
+        assert_eq!(map.resolve_did("alice"), [] as [DID; 0]);
     }
 
     // -- PetnameStore trait implementation -----------------------------------
@@ -539,6 +539,6 @@ mod tests {
     fn petname_store_resolve_empty_returns_empty() {
         let map = PetnameMap::new();
         let results = map.resolve_petname("nonexistent", &scp_clock::SystemClock);
-        assert!(results.is_empty());
+        assert_eq!(results, [] as [AddressResolution; 0]);
     }
 }

@@ -740,9 +740,7 @@ fn corroborate_results(
                 let now = clock.now_secs();
                 output.push(AddressResolution::Identity {
                     did,
-                    trust_level: TrustLevel::MultiLayerCorroborated {
-                        sources: sources.clone(),
-                    },
+                    trust_level: TrustLevel::MultiLayerCorroborated { sources },
                     resolution_path: ResolutionPath {
                         layer: ResolutionLayer::MultiLayerCorroborated,
                         source: "corroborated".to_owned(),
@@ -1635,7 +1633,7 @@ mod tests {
 
         assert_eq!(outcome.resolutions.len(), 1);
         assert!(outcome.every_layer_answered());
-        assert!(outcome.unavailable_layers.is_empty());
+        assert_eq!(outcome.unavailable_layers, [] as [LayerUnavailable; 0]);
     }
 
     #[tokio::test]

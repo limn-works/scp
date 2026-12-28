@@ -1233,7 +1233,7 @@ mod tests {
                 name: "nonexistent".to_owned(),
             })
             .unwrap();
-        assert!(lookup.results.is_empty());
+        assert_eq!(lookup.results, [] as [ScopeEntry; 0]);
     }
 
     // -- ScopeRegistry: deregister --------------------------------------------

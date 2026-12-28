@@ -635,7 +635,7 @@ mod tests {
 
         let prov = attach_provenance(&source, &target, None, None, None);
 
-        assert!(prov.counterparties.is_empty());
+        assert_eq!(prov.counterparties, [] as [DID; 0]);
     }
 
     #[test]
@@ -1027,11 +1027,11 @@ mod tests {
     #[test]
     fn redact_counterparties_clears_list() {
         let mut prov = make_provenance_with_chain("ctx-src", 0, None);
-        assert!(!prov.counterparties.is_empty());
+        assert_ne!(prov.counterparties, [] as [DID; 0]);
 
         redact_counterparties(&mut prov);
 
-        assert!(prov.counterparties.is_empty());
+        assert_eq!(prov.counterparties, [] as [DID; 0]);
     }
 
     #[test]

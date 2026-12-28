@@ -702,7 +702,7 @@ mod tests {
         assert!(entry.is_some());
         let e = entry.unwrap();
         assert_eq!(e.category, "safety-security");
-        assert!(!e.description.is_empty());
+        assert_ne!(e.description, "");
     }
 
     #[test]
@@ -1237,8 +1237,8 @@ mod tests {
     fn registry_entry_has_required_fields() {
         let entry =
             lookup_protocol_capability("scp:capability:prompt-injection-resistance/v1").unwrap();
-        assert!(!entry.category.is_empty());
-        assert!(!entry.description.is_empty());
+        assert_ne!(entry.category, "");
+        assert_ne!(entry.description, "");
         assert_eq!(
             entry.challenge,
             Some(ChallengeStandard {

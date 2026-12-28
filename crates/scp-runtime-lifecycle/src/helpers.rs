@@ -335,8 +335,7 @@ pub async fn leave_context(
             let left_role_name = state
                 .membership
                 .get(member_did.as_ref())
-                .map(|info| info.role_name.clone())
-                .unwrap_or_default();
+                .map_or_default(|info| info.role_name.clone());
 
             // Clean teardown of every per-DID record (spec §5.6.1): membership,
             // role state, access key (§9.17.2, ADR-038), read exclusion and
@@ -1749,8 +1748,7 @@ pub async fn create_context(
         )?;
     let creator_tokens = role_state
         .assignment(creator_did.as_ref())
-        .map(|a| a.tokens.clone())
-        .unwrap_or_default();
+        .map_or_default(|a| a.tokens.clone());
     let mut membership = MembershipState::new();
     membership.add_member(creator_did.clone(), "admin".into(), creator_tokens);
     let broadcast_context =
@@ -4773,7 +4771,10 @@ mod restore_reconcile_tests {
             matches!(err, ContextError::OutletRegistrationUnavailable),
             "expected OutletRegistrationUnavailable, got {err:?}"
         );
-        assert!(empty_snapshot.registered_outlets.is_empty());
+        assert_eq!(
+            empty_snapshot.registered_outlets,
+            [] as [scp_protocol::OutletRegistrationTerms; 0]
+        );
         restore_with(empty_snapshot, routing, None, ctx_id)
             .await
             .expect("the same snapshot with no outlets restores Ok");

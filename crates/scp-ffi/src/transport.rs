@@ -675,7 +675,7 @@ fn spawn_suppression_scoring_task(
 /// automatically with the class. Only the opaque [`PyTransportStatus`] class
 /// still requires manual registration here.
 ///
-/// Called from [`crate::_scp_core`] during module initialization.
+/// Called from [`crate::scp_core_module`] during module initialization.
 ///
 /// # Errors
 ///

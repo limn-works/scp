@@ -734,7 +734,7 @@ mod tests {
         let store = make_store();
         let did = test_did();
         let events = store.load_block_list_events(&did).await.unwrap();
-        assert!(events.is_empty());
+        assert_eq!(events, [] as [BlockListEvent; 0]);
     }
 
     #[tokio::test]
@@ -823,7 +823,10 @@ mod tests {
             .await
             .unwrap();
         assert!(!store.is_globally_blocked(&did, &dave).await.unwrap());
-        assert!(store.get_global_block_list(&did).await.unwrap().is_empty());
+        assert_eq!(
+            store.get_global_block_list(&did).await.unwrap(),
+            [] as [DID; 0]
+        );
     }
 
     #[tokio::test]
@@ -849,7 +852,7 @@ mod tests {
 
         // Different context returns empty.
         let blocked = store.get_context_block_list(&did, "ctx-2").await.unwrap();
-        assert!(blocked.is_empty());
+        assert_eq!(blocked, [] as [DID; 0]);
     }
 
     #[tokio::test]
@@ -946,7 +949,7 @@ mod tests {
         store.delete_identity(&did).await.unwrap();
 
         let events = store.load_block_list_events(&did).await.unwrap();
-        assert!(events.is_empty());
+        assert_eq!(events, [] as [BlockListEvent; 0]);
     }
 
     #[tokio::test]
