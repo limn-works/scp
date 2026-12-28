@@ -213,7 +213,7 @@ The decoder refuses, and never substitutes a default for, a value with an unknow
 
 **Merkle event log entries.** The `MerkleEventLogProvider` stores each context's event log under `merkle_event_log/` in three kinds of key, and each value is a MessagePack `StoredValue`:
 
-- `merkle_event_log/head` holds the current generation number `gen` and the log's length `len`, the number of leaves in the log, counting the leaves a prune removed.
+- `merkle_event_log/head` holds the current generation number `gen` and the log's length `len`, the number of leaves in the log, counting the leaves a prune removed. Until story SCP-337 lands, it also holds `numbering`: `RenumberedByPrune` once a prune has renumbered the retained entries, and `Original` otherwise. The replace a prune writes sets it in the `head` put that commits the pruned log, an append keeps it, and an init or import writes `Original`, because a renumbered log is never exported (`07-trust-validation-and-capabilities.md` §7.3.1, "A log a renumbering prune produced").
 - `merkle_event_log/g{gen:020d}/prefix` holds the prefix record of a log that a prune shortened ("Pruning keeps the root" below). A log that no prune has shortened has no prefix record, and its prefix count p is 0.
 - `merkle_event_log/g{gen:020d}/{base_seq:020d}` holds one unit: a `Vec<EventLogEntry>` of one or more entries, whose first entry has sequence `base_seq`.
 
