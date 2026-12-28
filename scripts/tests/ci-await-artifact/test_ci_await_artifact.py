@@ -159,6 +159,7 @@ class AwaitArtifact(unittest.TestCase):
             "GITHUB_RUN_ATTEMPT": "1",
             "GH_TOKEN": "secret",
             "CI_AWAIT_POLL_SECONDS": "0.02",
+            "CI_AWAIT_RETRY_SECONDS": "0.02",
         }
         command = [sys.executable, str(SCRIPT), "--name", "lib", "--producer", PRODUCER, "--into", str(self.into), *extra]
         return subprocess.run(command, env=environment, capture_output=True, text=True, timeout=30, check=False)

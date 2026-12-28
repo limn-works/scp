@@ -61,7 +61,10 @@ JOB_POLL_SECONDS = 5 * ARTIFACT_POLL_SECONDS
 JOBS_PER_PAGE = 30
 TRANSIENT_STATUSES = frozenset((429, 500, 502, 503, 504))
 CONNECTION_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException)
-LONGEST_PAUSE_SECONDS = 20 * ARTIFACT_POLL_SECONDS
+# Between retries of a failed request. Apart from the poll, so that a job that polls more
+# often still outlasts an outage of the same length.
+RETRY_SECONDS = float(os.environ.get("CI_AWAIT_RETRY_SECONDS", "3"))
+LONGEST_PAUSE_SECONDS = 20 * RETRY_SECONDS
 
 
 def is_rate_limit(error: urllib.error.HTTPError) -> bool:
@@ -121,7 +124,7 @@ class Api:
         """The artifact archive, checked against the digest GitHub recorded at upload."""
         problem = ""
         for attempt in range(4):
-            time.sleep(attempt * ARTIFACT_POLL_SECONDS)
+            time.sleep(attempt * RETRY_SECONDS)
             try:
                 with self._open(url) as response:
                     data = response.read()
