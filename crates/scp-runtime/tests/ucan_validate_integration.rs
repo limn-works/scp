@@ -2863,6 +2863,38 @@ async fn hand_built_delegated_outlet_token_with_nb_none_is_still_rejected() {
 // Nested `prf` (spec 07 §7.3.8): each token names its direct parent only
 // ---------------------------------------------------------------------------
 
+/// Delegates `ctx-nested/messages:write` from `parent` with the real delegate.
+async fn delegate_write(
+    parent: &UcanToken,
+    delegator_did: &str,
+    delegator_key: &scp_platform::traits::KeyHandle,
+    delegatee_did: &str,
+    custody: &InMemoryKeyCustody,
+) -> UcanToken {
+    scp_runtime_types::crypto::ucan::mint::delegate_ucan(
+        &DelegateParams {
+            parent_token: parent,
+            delegator_did,
+            delegator_key,
+            delegatee_did,
+            attenuated_capabilities: &[Attenuation {
+                with: "scp:ctx:ctx-nested/messages:write".to_owned(),
+                can: "write".to_owned(),
+            }],
+            lifetime_secs: 1800,
+            facts: None,
+            key_scope: None,
+            signing_key_id: None,
+            ceiling: None,
+            caveats: None,
+        },
+        custody,
+        &scp_clock::SystemClock,
+    )
+    .await
+    .unwrap()
+}
+
 /// A three-token chain from the real mint and delegate validates, and each
 /// delegated token's `prf` holds its direct parent alone. The same leaf
 /// re-issued with the flattened form (`prf = [root, interior]`) refuses with
@@ -2870,16 +2902,11 @@ async fn hand_built_delegated_outlet_token_with_nb_none_is_still_rejected() {
 /// the validator never accepts a listed ancestor that is not the parent.
 #[tokio::test]
 async fn a_three_token_chain_names_each_direct_parent_and_refuses_the_flattened_form() {
-    use scp_runtime_types::crypto::ucan::mint::delegate_ucan;
     let (custody_creator, key_creator, creator_did, pk_creator) = setup_identity().await;
     let (custody_a, key_a, did_a, pk_a) = setup_identity().await;
     let (custody_b, key_b, did_b, pk_b) = setup_identity().await;
     let (_custody_agent, _key_agent, agent_did, _pk_agent) = setup_identity().await;
     let caps = vec!["messages:write".to_owned()];
-    let write = [Attenuation {
-        with: "scp:ctx:ctx-nested/messages:write".to_owned(),
-        can: "write".to_owned(),
-    }];
 
     let root = mint_ucan(
         &MintParams {
@@ -2902,31 +2929,8 @@ async fn a_three_token_chain_names_each_direct_parent_and_refuses_the_flattened_
     )
     .await
     .unwrap();
-    let delegate = |parent, delegator_did, delegator_key, delegatee_did, custody| {
-        delegate_ucan(
-            &DelegateParams {
-                parent_token: parent,
-                delegator_did,
-                delegator_key,
-                delegatee_did,
-                attenuated_capabilities: &write,
-                lifetime_secs: 1800,
-                facts: None,
-                key_scope: None,
-                signing_key_id: None,
-                ceiling: None,
-                caveats: None,
-            },
-            custody,
-            &scp_clock::SystemClock,
-        )
-    };
-    let interior = delegate(&root, &did_a, &key_a, &did_b, &custody_a)
-        .await
-        .unwrap();
-    let leaf = delegate(&interior, &did_b, &key_b, &agent_did, &custody_b)
-        .await
-        .unwrap();
+    let interior = delegate_write(&root, &did_a, &key_a, &did_b, &custody_a).await;
+    let leaf = delegate_write(&interior, &did_b, &key_b, &agent_did, &custody_b).await;
     let root_cid = compute_cid(&root);
     let interior_cid = compute_cid(&interior);
     assert_eq!(interior.payload.prf, vec![root_cid.clone()]);

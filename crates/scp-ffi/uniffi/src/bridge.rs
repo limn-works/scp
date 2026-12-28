@@ -22809,9 +22809,10 @@ mod tests {
     /// this bridge.
     ///
     /// The creator mints `outlet_call:*` with `max_calls: 2` to `mid`; `mid`
-    /// delegates to `agent`, and `agent` delegates one leaf per call to
-    /// `caller`, each leaf a fresh token with its own counter (the nonce makes
-    /// a token single-use). Every token is produced by `ucan_mint` and
+    /// delegates to `agent`, and `agent` delegates one leaf per call back to
+    /// the creator, the member whose role holds `outlet_call:*` (the invoke's
+    /// role check), each leaf a fresh token with its own counter (the nonce
+    /// makes a token single-use). Every token is produced by `ucan_mint` and
     /// `ucan_delegate`, and every call is `outlet_invoke` with a leaf and its
     /// two proofs, so the ancestors come from the bridge's own chain walk.
     ///
@@ -22833,7 +22834,6 @@ mod tests {
         let creator = identity();
         let mid = identity();
         let agent = identity();
-        let caller = identity();
         let mut params = closable_test_params();
         params
             .ceiling
@@ -22895,7 +22895,7 @@ mod tests {
                 .block_on(scp.ucan_delegate(
                     Arc::clone(&handle),
                     agent.did(),
-                    caller.did(),
+                    creator.did(),
                     interior.encoded.clone(),
                     interior.data.capabilities.clone(),
                     None,
@@ -22910,7 +22910,7 @@ mod tests {
                 Arc::clone(&handle),
                 outlet_id.clone(),
                 "{}".to_owned(),
-                Arc::clone(&caller),
+                Arc::clone(&creator),
                 Some(leaf.encoded.clone()),
                 Some(vec![root.encoded.clone(), interior.encoded.clone()]),
                 None,
