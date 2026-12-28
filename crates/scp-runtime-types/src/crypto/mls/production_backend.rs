@@ -313,17 +313,19 @@ impl ProductionMlsBackend {
 /// decryption-key material, so both are `Zeroizing`: a transient
 /// `SerializedSigner` (the wrapper built to serialize a signer-state in
 /// `serialize_signer_state`, or parsed back out of one via `parse_signer_state`
-/// during a join) wipes them on every drop. `Zeroizing`'s serde impls delegate
-/// to the inner value, so the encoding is that of plain `Vec<u8>` / tuple-vec
-/// fields. `key_package_public_bytes` is the publishable KP and is not zeroed.
+/// during a join) wipes them on every drop. Every buffer encodes as one `bin`
+/// ([`scp_mls::snapshot::stored_bytes`]). `key_package_public_bytes` is the
+/// publishable KP and is not zeroed.
 #[derive(Serialize, Deserialize)]
 struct SerializedSigner {
     /// MessagePack-serialized [`LeafSigner`] bytes. Zeroed on drop.
+    #[serde(with = "scp_mls::snapshot::stored_bytes::secret")]
     signer_bytes: zeroize::Zeroizing<Vec<u8>>,
     /// Raw MLS storage entries from the `InMemoryMlsProvider` generated
     /// alongside the `KeyPackage`. Needed to process a Welcome addressed to
     /// the KP (`OpenMLS` reads the private HPKE decryption key out of
     /// storage when decrypting the Welcome). Zeroed on drop.
+    #[serde(with = "scp_mls::snapshot::stored_bytes::entries")]
     mls_storage_entries: scp_mls::snapshot::ProviderStorageEntries,
     /// TLS-serialized PUBLIC `KeyPackage` bytes this signer-state was
     /// generated for. Carried so [`MlsBackend::join_from_welcome`] can derive
@@ -331,6 +333,7 @@ struct SerializedSigner {
     /// to the `key_package_public_bytes` argument — defeating a mismatched
     /// `(public_bytes, signer_state)` pair at the bare API boundary. Publishable
     /// (not zeroed).
+    #[serde(with = "serde_bytes")]
     key_package_public_bytes: Vec<u8>,
 }
 
@@ -868,11 +871,10 @@ mod tests {
         ScpCredential::new(format!("did:dht:z6Mk{name}"), None, SigningKeyId::Active).unwrap()
     }
 
-    /// `SerializedSigner`'s `Zeroizing` fields encode exactly as the plain
-    /// `Vec` fields they replaced, so a signer-state written before the change
-    /// still parses and one written after it reads as the plain layout.
+    /// A signer-state written with its buffers as arrays of integers still
+    /// parses, and one written now is shorter and parses to the same value.
     #[test]
-    fn serialized_signer_encodes_like_plain_fields() {
+    fn signer_state_reads_both_byte_forms() {
         #[derive(Serialize, Deserialize)]
         struct Plain {
             signer_bytes: Vec<u8>,
@@ -895,13 +897,20 @@ mod tests {
             key_package_public_bytes: wrapper.key_package_public_bytes.clone(),
         };
         let plain_bytes = rmp_serde::to_vec_named(&plain).unwrap();
-        assert_eq!(rmp_serde::to_vec_named(&wrapper).unwrap(), plain_bytes);
-        let parsed = parse_signer_state(&SignerState {
-            bytes: zeroize::Zeroizing::new(plain_bytes),
-        })
-        .unwrap();
-        assert_eq!(*parsed.signer_bytes, plain.signer_bytes);
-        assert_eq!(*parsed.mls_storage_entries, plain.mls_storage_entries);
+        let written = rmp_serde::to_vec_named(&wrapper).unwrap();
+        assert!(written.len() < plain_bytes.len());
+        for bytes in [plain_bytes, written] {
+            let parsed = parse_signer_state(&SignerState {
+                bytes: zeroize::Zeroizing::new(bytes),
+            })
+            .unwrap();
+            assert_eq!(*parsed.signer_bytes, plain.signer_bytes);
+            assert_eq!(*parsed.mls_storage_entries, plain.mls_storage_entries);
+            assert_eq!(
+                parsed.key_package_public_bytes,
+                plain.key_package_public_bytes
+            );
+        }
     }
 
     /// The provider's `signature_key_gen` refuses every scheme, so no leaf

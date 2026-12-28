@@ -852,12 +852,11 @@ fn golden_export_restore_equivalent() {
     );
 }
 
-/// `MlsCryptoSnapshot`'s `Zeroizing` fields encode exactly as the plain
-/// fields they replaced: the exported blob decodes into the plain-field
-/// layout and re-encodes to the same bytes, and those bytes decode back
-/// into the wiping type.
+/// The exported blob decodes into the plain-field layout. That layout writes
+/// its buffers as arrays of integers, the older stored form, and those bytes
+/// decode into the wiping type and re-encode to the exported blob.
 #[test]
-fn crypto_snapshot_encodes_like_plain_fields() {
+fn crypto_snapshot_reads_both_byte_forms() {
     #[derive(serde::Serialize, serde::Deserialize)]
     struct Plain {
         mls_storage_entries: Vec<(Vec<u8>, Vec<u8>)>,
@@ -910,9 +909,10 @@ fn crypto_snapshot_encodes_like_plain_fields() {
     assert_eq!(plain.pending_distributions[0].recipient_key, [0x02; 33]);
     assert_eq!(plain.pending_distributions[0].epoch, 1);
     let plain_bytes = rmp_serde::to_vec_named(&plain).unwrap();
-    assert_eq!(*blob, plain_bytes);
+    assert!(plain_bytes.len() > blob.len());
 
     let wiping: MlsCryptoSnapshot = rmp_serde::from_slice(&plain_bytes).unwrap();
+    assert_eq!(rmp_serde::to_vec_named(&wiping).unwrap(), *blob);
     assert_eq!(**wiping.signer_bytes_for_test(), plain.signer_bytes);
     assert_eq!(
         **wiping.pending_signer_bytes_for_test(),
