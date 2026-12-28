@@ -53,6 +53,13 @@ Such an archive also records the leg's job in ci.yml, the local actions and the 
 image, and `restore` leaves it packed when any of them differs. Cargo does not notice a
 change to the shell, assembler or C compiler a third-party build script starts, and the
 native-c jobs exist to run those build scripts.
+
+The container image compiles inside `docker build`, where neither command reaches cargo. For
+it, `save --compiled` archives a target directory one clean build of the image left, with
+cargo's home inside it, and `restore` puts both back under the checkout's `target/`, which
+ci.yml's docker-image job passes to the build as the context `build-seed`. The archive
+records the files that decide the image a leg compiles in, and `restore` leaves it packed
+when one differs.
 """
 
 from __future__ import annotations
@@ -111,6 +118,8 @@ ROOT_INPUTS = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config
 CLIPPY_CONFIGURATIONS = {"clippy.toml", ".clippy.toml"}
 # The cargo subcommands that compile and take `--message-format`.
 COMPILING = {"build", "b", "check", "c", "clippy", "doc", "run", "r", "rustc", "test", "t"}
+# What decides which compiler, C compiler and system libraries the container image builds with.
+IMAGE_INPUTS = ("Dockerfile", "rust-toolchain.toml")
 UNIT_PARENTS = {".fingerprint", "build"}
 # Cargo 1.98 and 1.100 name the directory of a unit's fingerprint so.
 UNIT_FINGERPRINTS = {".fingerprint", "fingerprint"}
@@ -438,6 +447,51 @@ def record_cargo(arguments: list[str]) -> int:
     return built.returncode
 
 
+def workspace_packages(root: Path) -> tuple[list[str], set[str]]:
+    """The names of the workspace's packages without a build script, and of those with one."""
+    metadata = json.loads(run("cargo", "metadata", "--no-deps", "--format-version", "1", cwd=root))
+    scripted = {
+        package["name"]
+        for package in metadata["packages"]
+        if any("custom-build" in built["kind"] for built in package["targets"])
+    }
+    return sorted({package["name"] for package in metadata["packages"]} - scripted), scripted
+
+
+def save_compiled(root: Path, name: str, archive: Path, *, ours_only: bool) -> int:
+    """Archive what one clean build of the container image left under `target/`, cargo's home included.
+
+    The build started from nothing, so every unit there is one the leg uses. With `ours_only`
+    the archive holds our crates alone, and `restore` takes the rest from main's.
+    """
+    root = root.resolve()
+    target, home = root / "target", cargo_home()
+    if not home.is_relative_to(target):
+        raise SystemExit(f"::error::CARGO_HOME is {home}, and the image keeps it under {target}")
+    members, scripted = workspace_packages(root)
+    blobs = tracked_blobs(root)
+    ours = [path for member in members for path in unit_files(target, member)]
+    # A file directly in a profile directory is a program cargo links again, or a list of its sources.
+    theirs = [
+        path
+        for path in tree_files(target, scripted)
+        if not path.is_relative_to(home) and len(path.relative_to(target).parts) > 2
+    ]
+    if not ours:
+        print(f"::error::the build of {name} left no library of ours under {target}")
+        return 1
+    recorded = {
+        "files": blobs,
+        "complete": not ours_only,
+        "image": {path: blobs[path] for path in IMAGE_INPUTS},
+        "ours": [member_name(root, path) for path in ours],
+    }
+    files = ours if ours_only else [*ours, *sorted(set(theirs) - set(ours)), *registry_files(home)]
+    write_archive(archive, json.dumps(recorded).encode(), root, files)
+    print(f"{name}: {len(files)} files, {archive.stat().st_size / 1e6:.0f} MB")
+    return 0
+
+
 def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None, *, ours_only: bool = False) -> int:
     """Run a leg's compiles and archive what they use.
 
@@ -448,13 +502,7 @@ def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None
     job, background, commands = leg_commands(workflow, name)
     root = root.resolve()
     target = root / "target"
-    metadata = json.loads(run("cargo", "metadata", "--no-deps", "--format-version", "1", cwd=root))
-    scripted = {
-        package["name"]
-        for package in metadata["packages"]
-        if any("custom-build" in built["kind"] for built in package["targets"])
-    }
-    members = sorted({package["name"] for package in metadata["packages"]} - scripted)
+    members, scripted = workspace_packages(root)
     blobs = tracked_blobs(root)
     recorded = {"files": blobs}
     if tree:
@@ -671,6 +719,9 @@ def opened(archive: Path, *, whole: bool) -> Iterator[tuple[dict, tarfile.TarFil
 
 def built_elsewhere(root: Path, manifest: dict) -> list[str]:
     """What an archive records of the surroundings its third-party C code compiled in that differs here."""
+    if "image" in manifest:
+        blobs = tracked_blobs(root)
+        return [path for path, blob in manifest["image"].items() if blobs.get(path) != blob]
     if "surroundings" not in manifest:
         return []
     here = surroundings(root / manifest["workflow"], os.environ["GITHUB_JOB"], tracked_blobs(root))
@@ -895,6 +946,9 @@ def main() -> int:
     saver.add_argument(
         "--ours-only", action="store_true", help="after the leg itself ran: archive only our crates' units it used"
     )
+    saver.add_argument(
+        "--compiled", action="store_true", help="run nothing: archive the container image's build under target/"
+    )
     saver.add_argument("--workflow", type=Path, default=Path(".github/workflows/ci.yml"))
     commands.add_parser("locate")
     restorer = commands.add_parser("restore")
@@ -904,6 +958,8 @@ def main() -> int:
     finisher = commands.add_parser("finish")
     finisher.add_argument("--limit", type=float, default=90, help="seconds to wait for a background restore")
     args = parser.parse_args()
+    if args.command == "save" and args.compiled:
+        return save_compiled(args.root, args.name, args.archive, ours_only=args.ours_only)
     if args.command == "save":
         return save(args.root, args.workflow, args.name, args.archive, args.tree, ours_only=args.ours_only)
     if args.command == "restore":
