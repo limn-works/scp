@@ -82,6 +82,18 @@ internal class KeyRecords(private val prefs: SharedPreferences) {
         return decode(text) ?: throw ScpException("The record of key $id is malformed", CUSTODY_ERROR)
     }
 
+    /**
+     * The record of [id], or `null` for a key without one.
+     *
+     * @throws ScpException with code `SCP-CRYPTO-4006` when the record is still pending: the key
+     *   is not usable until its mint settles, and `AndroidKeyCustody.destroyKeyById` removes it.
+     */
+    fun settled(id: String): KeyRecord? {
+        val record = get(id) ?: return null
+        if (record.custody == null) throw ScpException("Key $id is not usable: its mint is pending", KEY_NOT_FOUND)
+        return record
+    }
+
     /** Whether a record exists for [id], readable or not. */
     fun contains(id: String): Boolean = prefs.getString(key(id), null) != null
 

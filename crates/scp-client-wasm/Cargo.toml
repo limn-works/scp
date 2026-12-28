@@ -72,6 +72,12 @@ ed25519-dalek = { workspace = true }
 # Pure Rust, wasm-safe, inside the fence.
 zeroize = { workspace = true }
 
+# The browser custody's MLKEM1024-P384 KEM (ADR-073 decision 7): no browser key
+# store runs ML-KEM, so the custody holds the 32-byte seed under WebCrypto and
+# runs the KEM through this crate's `mlkem1024p384` module. A leaf already in
+# the wasm tree (via scp-protocol), inside the fence, and wasm-safe.
+scp-crypto = { path = "../scp-crypto", version = "=0.1.0-beta.2" }
+
 # wasm-bindgen is needed on BOTH targets: on wasm32 it generates the real JS
 # glue; on native it provides an inert `JsValue` / `#[wasm_bindgen]` so the
 # exposed surface still compiles and the host test can link it. The JS-extern

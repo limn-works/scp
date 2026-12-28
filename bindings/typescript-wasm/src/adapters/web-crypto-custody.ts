@@ -21,19 +21,25 @@
  * participant DID (created by the identity flow and bound here). That is all the
  * driver needs today, so this custody binds the DID and nothing else.
  *
- * On-device **key custody and signing land with the MLS-signing-key →
- * WebCrypto move). Until then the MLS signing key lives in `scp-mls`, so
- * `sign` / `getPublicKey` / `generateKeypair` / `dhAgree` are typed custody SEAMS
- * with NO driver call site — and WebCrypto's `SubtleCrypto` is asynchronous, so it
- * cannot satisfy the driver's synchronous seam signature anyway. They FAIL CLOSED
- * with a clear unwired-SEAM message rather than fabricate a signature/secret: an honest
- * "not yet wired" absence, never a stand-in that masks a missing backend.
+ * On-device **signing lands with the MLS-signing-key → WebCrypto move**. Until
+ * then the MLS signing key lives in `scp-mls`, so `sign` / `dhAgree`, and
+ * `generateKeypair` for every signing or P-256 type, are typed custody SEAMS with
+ * NO driver call site. They FAIL CLOSED with a clear unwired-SEAM message rather
+ * than fabricate a signature/secret: an honest "not yet wired" absence, never a
+ * stand-in that masks a missing backend.
  *
- * This slice deliberately generates NO key: an eager `crypto.subtle.generateKey`
- * would (a) produce a key no code path consumes (the MLS key is in `scp-mls`),
- * (b) not be bound to the DID or persisted, and (c) throw on platforms without
- * WebCrypto Ed25519 (Safari <17-class) — breaking the `create({ did })` quickstart
- * for a key nobody uses. Key generation and binding belong to that move.
+ * ## The MLKEM1024-P384 HPKE key (ADR-073 decision 7)
+ *
+ * The one key this custody generates and holds is an `"hpke-mlkem1024-p384"`
+ * key. No browser key store runs ML-KEM, so the key is its 32-byte seed under
+ * the store `17-persistence-and-storage.md` §17.8 names for the browser: a
+ * non-extractable WebCrypto AES-256-GCM key in IndexedDB encrypts each seed, and
+ * the encrypted seed sits beside it in the same database. `decapsulate` decrypts
+ * the seed, runs the KEM in the wasm32 build of `scp-crypto`'s suite
+ * ({@link mlkem1024p384Decapsulate}) and wipes the seed. A script running in the
+ * page's origin can ask the AES key to decrypt a seed, so it can copy the seed
+ * (§17.8); storage is ephemeral in a private window. The key store opens on the
+ * first call that needs it, so {@link WebCryptoCustody.create} stays synchronous.
  *
  * ## The `crypto.subtle` precondition is this type's OWN identity, not the move's
  *
@@ -46,6 +52,7 @@
  * a later slice can wire it."
  */
 
+import { mlkem1024p384Decapsulate, mlkem1024p384PublicKey } from "../client";
 import { CryptoError } from "../errors";
 import type { CustodyKeyType, JsKeyCustody } from "./types";
 
@@ -59,10 +66,19 @@ export interface WebCryptoCustodyOptions {
   readonly did: string;
   /**
    * The `Crypto` implementation. Defaults to `globalThis.crypto`. Used for the
-   * `crypto.subtle` presence check and as the injection point for tests /
-   * non-standard hosts that supply their own `Crypto`.
+   * `crypto.subtle` presence check, the key store's AES-256-GCM key and seed
+   * randomness, and as the injection point for tests / non-standard hosts that
+   * supply their own `Crypto`.
    */
   readonly crypto?: Crypto;
+  /**
+   * The `IDBFactory` the HPKE key store opens. Defaults to
+   * `globalThis.indexedDB`. Supply one for a non-standard host or to inject a
+   * test double (e.g. `fake-indexeddb`).
+   */
+  readonly indexedDB?: IDBFactory;
+  /** The key store's database name. Default `"scp-custody"`. */
+  readonly databaseName?: string;
 }
 
 /** The message thrown by every custody SEAM that has no driver call site yet. */
@@ -80,11 +96,40 @@ function unwiredSeam(method: string): Error {
 /** The key type the native SDKs mint only through `generate_key_event_keypair` (SCP-345). */
 const KEY_EVENT_KEY_TYPE = "p256-key-event";
 
+/** The one key type this custody generates and holds (ADR-073 decision 7). */
+const KEM_KEY_TYPE = "hpke-mlkem1024-p384";
+
 /**
  * The code the native SDKs report for `PlatformError::WrongKeyType`
  * (`crates/scp-ffi/common/src/error_codes.rs` `CRYPTO_4060`).
  */
 const WRONG_KEY_TYPE_CODE = "SCP-CRYPTO-4060";
+
+/** The code the native SDKs report for `PlatformError::KeyNotFound`. */
+const KEY_NOT_FOUND_CODE = "SCP-CRYPTO-4006";
+
+/** The length of an MLKEM1024-P384 seed (§9.5). */
+const SEED_LEN = 32;
+
+/** The AES-GCM nonce length. */
+const IV_LEN = 12;
+
+/** The object store holding the AES-256-GCM key, under {@link WRAPPING_KEY_ID}. */
+const WRAPPING_STORE = "wrapping-key";
+const WRAPPING_KEY_ID = "aes-256-gcm";
+
+/** The object store holding each HPKE key's record, by key id. */
+const KEY_STORE = "hpke-keys";
+
+/** An HPKE key as the key store holds it. */
+interface StoredKemKey {
+  /** The AES-GCM nonce of `sealedSeed`. */
+  readonly iv: Uint8Array<ArrayBuffer>;
+  /** The 32-byte seed under the store's AES-256-GCM key, with its tag. */
+  readonly sealedSeed: Uint8Array<ArrayBuffer>;
+  /** The 1,665-byte public key, which is not secret. */
+  readonly publicKey: Uint8Array;
+}
 
 /**
  * Thrown by {@link WebCryptoCustody.generateKeypair} for `"p256-key-event"`: the
@@ -108,11 +153,122 @@ export class KeyEventKeyRefusedError extends CryptoError {
   }
 }
 
+function promisifyRequest<T>(request: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+function transactionDone(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+/**
+ * The AES-GCM additional data of `keyId`'s sealed seed, so an envelope moved
+ * to another key id or another key type fails its tag.
+ */
+function sealAad(keyId: string): Uint8Array<ArrayBuffer> {
+  return new TextEncoder().encode(`scp-browser-custody/${KEM_KEY_TYPE}/${keyId}`);
+}
+
+/** The key-not-found error the native SDKs report for an unknown key id. */
+function keyNotFound(keyId: string): CryptoError {
+  return new CryptoError(
+    `[${KEY_NOT_FOUND_CODE}] WebCryptoCustody holds no key ${keyId}`,
+    KEY_NOT_FOUND_CODE,
+  );
+}
+
+/**
+ * The IndexedDB store of the custody's HPKE keys: the non-extractable
+ * AES-256-GCM key, and each key's sealed seed and public key.
+ */
+class KemKeyStore {
+  private constructor(
+    readonly db: IDBDatabase,
+    readonly wrappingKey: CryptoKey,
+  ) {}
+
+  /** Opens `databaseName`, minting its AES-256-GCM key on first open. */
+  static async open(
+    factory: IDBFactory,
+    databaseName: string,
+    crypto: Crypto,
+  ): Promise<KemKeyStore> {
+    const request = factory.open(databaseName, 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore(WRAPPING_STORE);
+      request.result.createObjectStore(KEY_STORE);
+    };
+    const db = await promisifyRequest(request);
+    const held = (await promisifyRequest(
+      db.transaction(WRAPPING_STORE, "readonly").objectStore(WRAPPING_STORE).get(WRAPPING_KEY_ID),
+    )) as CryptoKey | undefined;
+    if (held !== undefined) return new KemKeyStore(db, held);
+    const minted = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, [
+      "encrypt",
+      "decrypt",
+    ]);
+    // `add`, not `put`: when another tab minted the key first, this write
+    // fails and the other tab's key is read back, so one key seals every seed.
+    const tx = db.transaction(WRAPPING_STORE, "readwrite");
+    tx.objectStore(WRAPPING_STORE).add(minted, WRAPPING_KEY_ID);
+    try {
+      await transactionDone(tx);
+      return new KemKeyStore(db, minted);
+    } catch {
+      const raced = (await promisifyRequest(
+        db.transaction(WRAPPING_STORE, "readonly").objectStore(WRAPPING_STORE).get(WRAPPING_KEY_ID),
+      )) as CryptoKey | undefined;
+      if (raced === undefined) {
+        throw new Error("WebCryptoCustody could not store its AES-256-GCM key (fails closed).");
+      }
+      return new KemKeyStore(db, raced);
+    }
+  }
+
+  async get(keyId: string): Promise<StoredKemKey | undefined> {
+    return (await promisifyRequest(
+      this.db.transaction(KEY_STORE, "readonly").objectStore(KEY_STORE).get(keyId),
+    )) as StoredKemKey | undefined;
+  }
+
+  /** Stores `record` under `keyId`; fails when `keyId` already names a key. */
+  async add(keyId: string, record: StoredKemKey): Promise<void> {
+    const tx = this.db.transaction(KEY_STORE, "readwrite");
+    tx.objectStore(KEY_STORE).add(record, keyId);
+    await transactionDone(tx);
+  }
+
+  async delete(keyId: string): Promise<void> {
+    const tx = this.db.transaction(KEY_STORE, "readwrite");
+    tx.objectStore(KEY_STORE).delete(keyId);
+    await transactionDone(tx);
+  }
+}
+
 export class WebCryptoCustody implements JsKeyCustody {
   readonly #did: string;
+  readonly #crypto: Crypto;
+  readonly #indexedDB: IDBFactory | undefined;
+  readonly #databaseName: string;
+  #store: Promise<KemKeyStore> | undefined;
 
-  private constructor(did: string) {
+  private constructor(
+    did: string,
+    crypto: Crypto,
+    indexedDB: IDBFactory | undefined,
+    databaseName: string,
+  ) {
     this.#did = did;
+    this.#crypto = crypto;
+    this.#indexedDB = indexedDB;
+    this.#databaseName = databaseName;
   }
 
   /**
@@ -122,9 +278,8 @@ export class WebCryptoCustody implements JsKeyCustody {
    * WebCrypto environment (`crypto.subtle`) must exist — a `WebCryptoCustody` is
    * WebCrypto-backed by definition, so its absence is a type-identity
    * contradiction, NOT a concern of the MLS-signing-key → WebCrypto move — and a
-   * non-empty DID must be provided. This slice generates NO key (key generation
-   * belongs to that move's custody-model redesign;
-   * see the module note); `did()` is the one live custody call.
+   * non-empty DID must be provided. The HPKE key store opens on the first call
+   * that needs it; a host with no IndexedDB fails that call closed.
    */
   static create(options: WebCryptoCustodyOptions): WebCryptoCustody {
     const crypto = options.crypto ?? globalThis.crypto;
@@ -140,7 +295,12 @@ export class WebCryptoCustody implements JsKeyCustody {
         "WebCryptoCustody requires a bound participant DID — none was provided (fails closed).",
       );
     }
-    return new WebCryptoCustody(options.did);
+    return new WebCryptoCustody(
+      options.did,
+      crypto,
+      options.indexedDB ?? globalThis.indexedDB,
+      options.databaseName ?? "scp-custody",
+    );
   }
 
   /** The bound participant DID. Throws if unbound (fail-closed — no anonymous default). */
@@ -151,27 +311,85 @@ export class WebCryptoCustody implements JsKeyCustody {
     return this.#did;
   }
 
+  /** The key store, opened once; a failed open is retried on the next call. */
+  #keyStore(): Promise<KemKeyStore> {
+    if (this.#store === undefined) {
+      const factory = this.#indexedDB;
+      if (factory === undefined) {
+        return Promise.reject(
+          new Error(
+            "IndexedDB is unavailable in this environment — WebCryptoCustody holds its " +
+              "HPKE keys there (spec §17.8). Supply options.indexedDB (fails closed).",
+          ),
+        );
+      }
+      const opening = KemKeyStore.open(factory, this.#databaseName, this.#crypto);
+      this.#store = opening;
+      opening.catch(() => {
+        if (this.#store === opening) this.#store = undefined;
+      });
+    }
+    return this.#store;
+  }
+
   /** Unwired custody SEAM — no driver call site this slice; fails closed. */
   sign(_keyId: string, _data: Uint8Array): Uint8Array {
     throw unwiredSeam("sign");
   }
 
-  /** Unwired custody SEAM — no driver call site this slice; fails closed. */
-  getPublicKey(_keyId: string): Uint8Array {
-    throw unwiredSeam("getPublicKey");
+  /**
+   * The 1,665-byte public key of an `"hpke-mlkem1024-p384"` key. Rejects with
+   * key-not-found (`SCP-CRYPTO-4006`) for an id this custody holds no key
+   * under; every other key type is an unwired SEAM.
+   */
+  async getPublicKey(keyId: string): Promise<Uint8Array> {
+    const record = await (await this.#keyStore()).get(keyId);
+    if (record === undefined) throw keyNotFound(keyId);
+    return new Uint8Array(record.publicKey);
   }
 
   /**
-   * Refuses `"p256-key-event"` with {@link KeyEventKeyRefusedError} before any other
-   * branch; every other type reaches the unwired custody SEAM and fails closed.
-   * The check runs at runtime because a JS caller or the wasm seam passes any
-   * string, whatever the declared {@link CustodyKeyType}.
+   * Generates an `"hpke-mlkem1024-p384"` key: a fresh 32-byte seed sealed
+   * under the key store's AES-256-GCM key (spec §17.8), and resolves to its
+   * key id. Refuses `"p256-key-event"` with {@link KeyEventKeyRefusedError}
+   * before any other branch; every other type reaches the unwired custody SEAM
+   * and fails closed. The check runs at runtime because a JS caller or the wasm
+   * seam passes any string, whatever the declared {@link CustodyKeyType}.
    */
-  generateKeypair(keyType: CustodyKeyType): string {
+  async generateKeypair(keyType: CustodyKeyType): Promise<string> {
     if ((keyType as string) === KEY_EVENT_KEY_TYPE) {
       throw new KeyEventKeyRefusedError();
     }
-    throw unwiredSeam("generateKeypair");
+    if (keyType !== KEM_KEY_TYPE) {
+      throw unwiredSeam("generateKeypair");
+    }
+    const store = await this.#keyStore();
+    const seed = this.#crypto.getRandomValues(new Uint8Array(SEED_LEN));
+    try {
+      const publicKey = mlkem1024p384PublicKey(seed);
+      for (;;) {
+        const keyId = this.#freshKeyId();
+        const iv = this.#crypto.getRandomValues(new Uint8Array(IV_LEN));
+        const sealedSeed = new Uint8Array(
+          await this.#crypto.subtle.encrypt(
+            { name: "AES-GCM", iv, additionalData: sealAad(keyId) },
+            store.wrappingKey,
+            seed,
+          ),
+        );
+        if ((await store.get(keyId)) !== undefined) continue;
+        await store.add(keyId, { iv, sealedSeed, publicKey });
+        return keyId;
+      }
+    } finally {
+      seed.fill(0);
+    }
+  }
+
+  /** A random key id: the canonical decimal form of a `u64`, as the native ids are. */
+  #freshKeyId(): string {
+    const [id] = this.#crypto.getRandomValues(new BigUint64Array(1));
+    return String(id ?? 0n);
   }
 
   /** Unwired custody SEAM — no driver call site this slice; fails closed. */
@@ -180,11 +398,37 @@ export class WebCryptoCustody implements JsKeyCustody {
   }
 
   /**
-   * No-op in this slice: there is no held key material to destroy (key custody
-   * lands with the MLS-signing-key → WebCrypto move). Kept to satisfy the {@link JsKeyCustody} contract;
-   * idempotent and synchronous.
+   * Resolves to the 32-byte KEM shared secret of `enc` under the
+   * `"hpke-mlkem1024-p384"` key `keyId` (ADR-073 decision 7): decrypts the
+   * key's seed under the key store's AES-256-GCM key, runs the KEM in wasm and
+   * wipes the seed. Rejects with key-not-found (`SCP-CRYPTO-4006`) for an
+   * unknown or destroyed key, and with `SCP-VALID-7028` for an `enc` that is
+   * not 1,665 bytes or whose P-384 part is not a point. The caller owns the
+   * returned secret and wipes it.
    */
-  destroyKey(_keyId: string): void {
-    // Intentionally empty — no key is held this slice.
+  async decapsulate(keyId: string, enc: Uint8Array): Promise<Uint8Array> {
+    const store = await this.#keyStore();
+    const record = await store.get(keyId);
+    if (record === undefined) throw keyNotFound(keyId);
+    const seed = new Uint8Array(
+      await this.#crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: record.iv, additionalData: sealAad(keyId) },
+        store.wrappingKey,
+        record.sealedSeed,
+      ),
+    );
+    try {
+      return mlkem1024p384Decapsulate(seed, enc);
+    } finally {
+      seed.fill(0);
+    }
+  }
+
+  /**
+   * Destroys the key `keyId`: its sealed seed leaves the key store.
+   * Idempotent: an unknown id resolves.
+   */
+  async destroyKey(keyId: string): Promise<void> {
+    await (await this.#keyStore()).delete(keyId);
   }
 }

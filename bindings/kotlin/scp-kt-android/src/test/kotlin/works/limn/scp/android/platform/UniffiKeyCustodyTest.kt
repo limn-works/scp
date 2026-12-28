@@ -29,6 +29,7 @@ import uniffi.scp.CustodyKeyRole
 import uniffi.scp.CustodyKeyType
 import uniffi.scp.KeyCustodyProvider as BridgeProvider
 import uniffi.scp.ScpException as BridgeException
+import uniffi.scp.testingMlkem1024p384Encapsulate
 
 /** Decodes lowercase hex. */
 private fun unhex(text: String): ByteArray =
@@ -161,6 +162,55 @@ class UniffiKeyCustodyTest {
         }
     }
 
+    /**
+     * An MLKEM1024-P384 key decapsulates the bridge oracle's encapsulation to the oracle's
+     * secret, reports its type and role, keeps only its seed (under the encrypted preferences)
+     * across a new custody instance, and is gone after destroy. Fails if the adapter stores,
+     * reports or uses the key under another type, or keeps its seed after destroy.
+     */
+    @Test
+    fun `an MLKEM1024-P384 key decapsulates, survives a new instance and is destroyed`() {
+        runTest {
+            val id = provider.generateKeypair(CustodyKeyType.HPKE_MLKEM1024_P384, CustodyKeyRole.OPERATIONAL)
+            val reported = provider.getPublicKey(id)
+            assertEquals(CustodyKeyType.HPKE_MLKEM1024_P384, reported.keyType)
+            assertEquals(CustodyKeyRole.OPERATIONAL, reported.role)
+            assertEquals(1665, reported.publicKey.size)
+            assertEquals("software", provider.custodyType(id))
+            val stored = prefs.getString("scp.mlkem1024p384.$id", null)
+            assertEquals(32, java.util.Base64.getDecoder().decode(stored).size)
+
+            val sealed = testingMlkem1024p384Encapsulate(reported.publicKey)
+            assertArrayEquals(sealed.sharedSecret, provider.decapsulate(id, sealed.enc))
+
+            val reopened = UniffiKeyCustody(AndroidKeyCustody.create(prefs, JcaFakeKeystoreKeys()))
+            assertArrayEquals(reported.publicKey, reopened.getPublicKey(id).publicKey)
+            assertArrayEquals(sealed.sharedSecret, reopened.decapsulate(id, sealed.enc))
+
+            provider.destroyKey(id)
+            assertFalse(prefs.contains("scp.mlkem1024p384.$id"))
+            assertEquals("SCP-CRYPTO-4006", cryptoError { provider.decapsulate(id, sealed.enc) }.code)
+        }
+    }
+
+    @Test
+    fun `decapsulate refuses other key types with SCP-CRYPTO-4060 and a malformed enc with SCP-VALID-7005`() {
+        runTest {
+            for (type in listOf(CustodyKeyType.ED25519, CustodyKeyType.HPKE_P256, CustodyKeyType.P256)) {
+                val other = provider.generateKeypair(type, CustodyKeyRole.OPERATIONAL)
+                val error = cryptoError { provider.decapsulate(other, ByteArray(1665)) }
+                assertEquals("SCP-CRYPTO-4060", error.code, "$type")
+            }
+            val id = provider.generateKeypair(CustodyKeyType.HPKE_MLKEM1024_P384, CustodyKeyRole.OPERATIONAL)
+            for (size in listOf(0, 1664, 1666)) {
+                assertEquals("SCP-VALID-7005", cryptoError { provider.decapsulate(id, ByteArray(size)) }.code, "$size")
+            }
+            assertEquals("SCP-CRYPTO-4060", cryptoError { provider.sign(id, ByteArray(32)) }.code)
+            assertEquals("SCP-CRYPTO-4060", cryptoError { provider.dhAgree(id, ByteArray(65)) }.code)
+            assertEquals("SCP-CRYPTO-4060", cryptoError { provider.derivePseudonym(id, byteArrayOf(1)) }.code)
+        }
+    }
+
     @Test
     fun `dhAgree on an Ed25519 key is refused with SCP-CRYPTO-4060`() {
         runTest {
@@ -222,6 +272,7 @@ class UniffiKeyCustodyTest {
                 "getPublicKey" to { provider.getPublicKey(unknown) },
                 "destroyKey" to { provider.destroyKey(unknown) },
                 "dhAgree" to { provider.dhAgree(unknown, peer) },
+                "decapsulate" to { provider.decapsulate(unknown, ByteArray(1665)) },
                 "derivePseudonym" to { provider.derivePseudonym(unknown, byteArrayOf(1)) },
                 "deriveRotatablePseudonym" to { provider.deriveRotatablePseudonym(unknown, byteArrayOf(1), 1uL) },
             )

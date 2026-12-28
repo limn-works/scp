@@ -17,6 +17,7 @@ const KEY_TYPES: readonly unknown[] = [
   "p256",
   "hpke-p256",
   "p256-key-event",
+  "hpke-mlkem1024-p384",
 ] satisfies CustodyKeyType[];
 const KEY_ROLES: readonly unknown[] = ["identity", "operational"] satisfies CustodyKeyRole[];
 
@@ -141,7 +142,7 @@ function asPublicKey(method: string): (raw: unknown) => NativeCustodyPublicKey {
 }
 
 /**
- * `asBytes` for key material (`dhAgree`). napi-rs
+ * `asBytes` for key material (`dhAgree`, `decapsulate`). napi-rs
  * reads a Rust `Vec<u8>` only from a JS `Array<number>`, so the adapter must
  * hand the bridge a copy of the host's secret. napi-rs copies that array into
  * Rust synchronously, as soon as the callback returns; the microtask below
@@ -173,7 +174,7 @@ export function toNativeCustodyProvider(provider: KeyCustodyProvider) {
   // wrongly typed return each reach Rust as a structured failure. napi-rs delivers a multi-element Rust tuple
   // (`(String, Vec<u8>)`) to the JS callback as a SINGLE `[keyId, bytes]`
   // array argument, not as two positional args, so the tuple callbacks
-  // (`generateKeypair`, `sign`, `dhAgree`, `derivePseudonym`,
+  // (`generateKeypair`, `sign`, `dhAgree`, `decapsulate`, `derivePseudonym`,
   // `deriveRotatablePseudonym`) accept
   // one array and destructure it.
   return {
@@ -203,6 +204,12 @@ export function toNativeCustodyProvider(provider: KeyCustodyProvider) {
         "dhAgree",
         () => provider.dhAgree(keyId, Uint8Array.from(peerPublic)),
         asSecretBytes("dhAgree"),
+      ),
+    decapsulate: ([keyId, enc]: [string, number[]]): NativeHostResult<number[]> =>
+      hostCall(
+        "decapsulate",
+        () => provider.decapsulate(keyId, Uint8Array.from(enc)),
+        asSecretBytes("decapsulate"),
       ),
     derivePseudonym: ([keyId, contextId]: [string, number[]]): NativeHostResult<number[]> =>
       hostCall(
