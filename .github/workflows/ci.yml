@@ -7018,6 +7018,12 @@ jobs:
     steps:
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      # The pull takes 33 s, as long as the steps between here and the build.
+      - name: Start pulling the manylinux image
+        uses: ./.github/actions/pull-image
+        with:
+          image: quay.io/pypa/manylinux_2_28_aarch64:2026.10.31-1@sha256:724b504247662e1cf122590957c857211ec2d16b113ec134f92c570a2d01250f
+          background: "true"
       - uses: ./.github/actions/pinned-tool
         with:
           tool: maturin
@@ -7047,7 +7053,12 @@ jobs:
           IMAGE: quay.io/pypa/manylinux_2_28_aarch64:2026.10.31-1@sha256:724b504247662e1cf122590957c857211ec2d16b113ec134f92c570a2d01250f
           CARGO_HOME_ON_RUNNER: ${{ steps.cargo-fetch.outputs.cargo-home }}
           IN_CONTAINER: |
-            dnf install -y --setopt=gpgcheck=1 perl
+            # Only the OpenSSL build starts perl, and it runs only when nothing
+            # compiled was restored, and installing it takes 30 s, so the first call does it.
+            printf '%s\n' '#!/bin/bash' 'set -e' 'exec 9> /tmp/perl.lock' 'flock 9' \
+              'rpm -q perl > /dev/null || dnf install -y --setopt=gpgcheck=1 perl >&2' \
+              'exec 9>&- /usr/bin/perl "$@"' > /usr/local/bin/perl
+            chmod +x /usr/local/bin/perl
             export PATH="/opt/rust/bin:/opt/python/cp312-cp312/bin:$PATH"
             maturin build --release --out dist --compatibility manylinux_2_28 -i python3.12 \
               --config profile.release.opt-level=0 \

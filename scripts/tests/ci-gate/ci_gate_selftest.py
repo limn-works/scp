@@ -16414,7 +16414,9 @@ def image_pull_gaps(where: str, steps: object, job: dict | None = None) -> list[
                     f"{label} gives {PULL_IMAGE_ACTION} the image {image!r}, which is not "
                     "named by digest"
                 )
-            pulled += [(value, condition) for value in values]
+            # A background pull reports no failure, so only a later one that waits counts.
+            if str((step.get("with") or {}).get("background")).lower() != "true":
+                pulled += [(value, condition) for value in values]
             continue
         needed: list[tuple[str, str]] = []
         for arguments in docker_commands(str(step.get("run") or "")):
@@ -16636,6 +16638,11 @@ def check_image_pulls(documents: list[tuple[Path, dict]]) -> None:
         ),
         "a docker run of an image another pull-image step pulled": (
             [pull(s3), {"run": f"docker run -d {postgres}"}], None
+        ),
+        "a docker run after a pull that only started": (
+            [{"uses": PULL_IMAGE_ACTION, "with": {"image": postgres, "background": "true"}},
+             {"run": f"docker run -d {postgres}"}],
+            None,
         ),
         "a docker run before the pull-image step": (
             [{"run": f"docker run -d {postgres}"}, pull(postgres)], None
