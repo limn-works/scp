@@ -95,6 +95,21 @@ pub enum TransportError {
     /// `Display`; the detail stays on the typed `source()`.
     #[error("the relay delivered a malformed frame")]
     MalformedFrame(#[source] std::sync::Arc<scp_protocol::envelope::MalformedFrame>),
+
+    /// A page of the catch-up walk over one routing ID failed
+    /// (`09-security-model.md` §9.10.2, "The page walk"): the page's `QUERY`
+    /// failed, the node answered it with `ERR`, or the walk refused the page.
+    /// The walk returns none of the blobs it read, because a caller that took
+    /// part of a routing ID's blobs would report the rest as absent.
+    #[error("catch-up page {page} at routing id {routing_id} failed: {reason}")]
+    CatchUpPageFailed {
+        /// The routing ID the walk read, hex-encoded.
+        routing_id: String,
+        /// The failed page's index, from 0.
+        page: u32,
+        /// Why the page failed.
+        reason: String,
+    },
 }
 
 impl TransportError {
