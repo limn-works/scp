@@ -32,7 +32,7 @@ jobs:
       (github.event.workflow_run.event == 'pull_request' ||
       github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       checks: read # reads why GitHub ended each job
