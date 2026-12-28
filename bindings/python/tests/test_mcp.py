@@ -369,13 +369,15 @@ _SERVE_ARGS = [
     "/var/lib/scp-agent",
     "--node",
     "wss://node.test",
+    "--context",
+    "ctx-1",
 ]
 
 
 class TestCliMain:
     """Tests for the :func:`cli_main` entry point."""
 
-    @pytest.mark.parametrize("flag", ["--identity", "--storage", "--node"])
+    @pytest.mark.parametrize("flag", ["--identity", "--storage", "--node", "--context"])
     def test_serve_command_requires_each_flag(self, flag: str) -> None:
         position = _SERVE_ARGS.index(flag)
         argv = _SERVE_ARGS[:position] + _SERVE_ARGS[position + 2 :]
@@ -415,9 +417,41 @@ class TestCliMain:
                     with patch("sys.argv", _SERVE_ARGS):
                         cli_main()
         serve.assert_called_once_with(
-            "did:dht:z6MkTest", "/var/lib/scp-agent", "pw", "wss://node.test", "stdio"
+            "did:dht:z6MkTest",
+            "/var/lib/scp-agent",
+            "pw",
+            "wss://node.test",
+            ["ctx-1"],
+            "stdio",
         )
         run.assert_called_once_with(serve.return_value)
+
+    def test_serve_takes_every_named_context(self) -> None:
+        with patch.dict("os.environ", {STORAGE_PASSPHRASE_ENV: "pw"}):
+            with patch("scp_sdk.mcp._cli_serve", new=MagicMock()) as serve:
+                with patch("asyncio.run"):
+                    with patch("sys.argv", [*_SERVE_ARGS, "--context", "ctx-2"]):
+                        cli_main()
+        assert serve.call_args.args[4] == ["ctx-1", "ctx-2"]
+
+    def test_serve_removes_the_passphrase_from_the_environment_before_serving(
+        self,
+    ) -> None:
+        import os
+
+        seen: dict[str, bool] = {}
+
+        def serve(*_args: object) -> None:
+            seen["inherited"] = STORAGE_PASSPHRASE_ENV in os.environ
+
+        with patch.dict("os.environ", {STORAGE_PASSPHRASE_ENV: "pw"}):
+            with patch("scp_sdk.mcp._cli_serve", new=MagicMock(side_effect=serve)) as cli:
+                with patch("asyncio.run"):
+                    with patch("sys.argv", _SERVE_ARGS):
+                        cli_main()
+            assert STORAGE_PASSPHRASE_ENV not in os.environ
+        assert seen == {"inherited": False}
+        assert cli.call_args.args[2] == "pw"
 
 
 def _cli_scp(context_handles: list[dict[str, str]]) -> MagicMock:
@@ -447,9 +481,16 @@ class TestCliServe:
     async def test_serve_opens_the_durable_store_and_serves_its_contexts(self) -> None:
         from scp_sdk.mcp import _cli_serve
 
-        scp = _cli_scp([{"context_id": "ctx-1"}, {"context_id": "ctx-2"}])
+        scp = _cli_scp([{"context_id": "ctx-1"}, {"context_id": "ctx-2"}, {"context_id": "ctx-3"}])
         with patch("scp_sdk.scp.SCP", return_value=scp) as constructor:
-            await _cli_serve("did:dht:z6MkTest", "/var/lib/scp", "pw", "wss://node.test", "stdio")
+            await _cli_serve(
+                "did:dht:z6MkTest",
+                "/var/lib/scp",
+                "pw",
+                "wss://node.test",
+                ["ctx-1", "ctx-2"],
+                "stdio",
+            )
 
         constructor.assert_called_once_with(
             storage={"type": "sqlite", "path": "/var/lib/scp", "passphrase": "pw"}
@@ -461,16 +502,32 @@ class TestCliServe:
         scp.mcp_serve.assert_awaited_once_with("did:dht:z6MkTest", ["ctx-1", "ctx-2"], "stdio")
         scp.mcp_server_wait.assert_awaited_once_with(scp.mcp_serve.return_value)
 
-    async def test_serve_exits_when_the_identity_is_a_member_of_no_context(self) -> None:
+    async def test_serve_exits_when_a_named_context_is_not_a_member_context(self) -> None:
         from scp_sdk.mcp import _cli_serve
 
-        scp = _cli_scp([])
+        scp = _cli_scp([{"context_id": "ctx-1"}])
         with patch("scp_sdk.scp.SCP", return_value=scp):
-            with pytest.raises(SystemExit, match="member of no context"):
+            with pytest.raises(SystemExit, match="not a member of context ctx-9"):
                 await _cli_serve(
-                    "did:dht:z6MkTest", "/var/lib/scp", "pw", "wss://node.test", "stdio"
+                    "did:dht:z6MkTest",
+                    "/var/lib/scp",
+                    "pw",
+                    "wss://node.test",
+                    ["ctx-1", "ctx-9"],
+                    "stdio",
                 )
         scp.mcp_serve.assert_not_called()
+
+    async def test_serve_refuses_to_start_with_no_context(self) -> None:
+        from scp_sdk.mcp import _cli_serve
+
+        scp = _cli_scp([{"context_id": "ctx-1"}])
+        with patch("scp_sdk.scp.SCP", return_value=scp) as constructor:
+            with pytest.raises(SystemExit, match="at least one --context"):
+                await _cli_serve(
+                    "did:dht:z6MkTest", "/var/lib/scp", "pw", "wss://node.test", [], "stdio"
+                )
+        constructor.assert_not_called()
 
 
 # -----------------------------------------------------------------------

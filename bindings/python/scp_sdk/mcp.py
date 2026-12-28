@@ -286,6 +286,16 @@ def _serve_parser() -> Any:
         required=True,
         help="URL of the SCP node to connect to",
     )
+    # The context boundary is the security boundary, and a required choice is
+    # a required field: the operator names every context the model may act
+    # in, and the server reaches no other (ADR-015 criterion 8).
+    serve_parser.add_argument(
+        "--context",
+        dest="contexts",
+        action="append",
+        required=True,
+        help="ID of a context to serve; repeat for each context",
+    )
     # An SSE server a bridge starts returns neither its port nor its bearer
     # token, so no client could reach one this command started (SCP-049).
     serve_parser.add_argument(
@@ -307,7 +317,8 @@ def cli_main() -> None:
     Usage::
 
         SCP_STORAGE_PASSPHRASE=... scp-mcp serve --identity <did> \\
-            --storage <directory> --node <node_url> --transport stdio
+            --storage <directory> --node <node_url> \\
+            --context <context_id> [--context <context_id> ...] --transport stdio
     """
     import asyncio
     import os
@@ -316,28 +327,46 @@ def cli_main() -> None:
     args = parser.parse_args()
 
     if args.command == "serve":
-        passphrase = os.environ.get(STORAGE_PASSPHRASE_ENV)
+        # The variable leaves the environment before the store opens, so no
+        # process this one starts inherits the passphrase.
+        passphrase = os.environ.pop(STORAGE_PASSPHRASE_ENV, None)
         if not passphrase:
             parser.error(f"{STORAGE_PASSPHRASE_ENV} must hold the passphrase of --storage")
-        asyncio.run(_cli_serve(args.identity, args.storage, passphrase, args.node, args.transport))
+        asyncio.run(
+            _cli_serve(
+                args.identity,
+                args.storage,
+                passphrase,
+                args.node,
+                args.contexts,
+                args.transport,
+            )
+        )
 
 
 async def _cli_serve(
-    did: str, storage_path: str, passphrase: str, node_url: str, transport: str
+    did: str,
+    storage_path: str,
+    passphrase: str,
+    node_url: str,
+    context_ids: list[str],
+    transport: str,
 ) -> None:
     """Internal async implementation of the ``scp-mcp serve`` command.
 
     Opens the SQLCipher store at *storage_path*, loads the identity from
     it, restores the contexts it holds, connects to the node, and serves
-    every restored context in which the identity is a member. Owns its own
-    :class:`SCP` instance — CLI entry points always construct a fresh
-    instance (ADR-048).
+    exactly *context_ids*. Owns its own :class:`SCP` instance — CLI entry
+    points always construct a fresh instance (ADR-048).
 
     Raises:
-        SystemExit: when the identity is a member of no stored context, so
-            the server would serve nothing.
+        SystemExit: when *context_ids* is empty, or names a context in which
+            the identity is not a member.
     """
     from scp_sdk.scp import SCP
+
+    if not context_ids:
+        raise SystemExit("scp-mcp serve: name at least one --context")
 
     logger.info(
         "scp-mcp serve: identity=%s, node=%s, transport=%s",
@@ -356,13 +385,14 @@ async def _cli_serve(
         # Step 3: Connect to the node.
         await scp.transport_connect(node_url)
 
-        # Step 4: Read the contexts in which the identity is a member.
+        # Step 4: Every named context must be one the identity is a member of.
         context_handles = await scp.mcp_load_contexts(did, node_url)
-        context_ids = [h["context_id"] for h in context_handles]
-        if not context_ids:
-            raise SystemExit(
-                f"scp-mcp serve: identity {did} is a member of no context in {storage_path}"
-            )
+        member_of = {h["context_id"] for h in context_handles}
+        for context_id in context_ids:
+            if context_id not in member_of:
+                raise SystemExit(
+                    f"scp-mcp serve: identity {did} is not a member of context {context_id}"
+                )
 
         # Step 5: Start the MCP server.
         handle = await scp.mcp_serve(did, context_ids, transport)
