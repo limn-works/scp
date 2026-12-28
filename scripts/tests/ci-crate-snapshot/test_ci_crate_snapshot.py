@@ -1,10 +1,12 @@
 """Cases for scripts/ci-crate-snapshot.py, run on a small cargo workspace and a stand-in for GitHub's API."""
 
+import ast
 import datetime
 import hashlib
 import http.server
 import importlib.util
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -70,9 +72,43 @@ SOURCES = {
 ALWAYS_BUILT = {"scripted", "build-script-build", "app"}
 
 
-def git(root: pathlib.Path, *arguments: str) -> None:
-    identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false")
-    subprocess.run(["git", *identity, *arguments], cwd=root, check=True, capture_output=True)
+# After a commit, git starts its automatic maintenance as a detached process, which creates
+# and deletes `.git/objects/maintenance.lock` while a case copies or archives the repository;
+# the copy then fails on the vanished file. Every git command of this file goes through `git`.
+GIT_SETTINGS = (
+    *("-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"),
+    *("-c", "maintenance.auto=false", "-c", "gc.auto=0"),
+)
+
+
+def git(root: pathlib.Path, *arguments: str | os.PathLike) -> None:
+    subprocess.run(["git", *GIT_SETTINGS, *arguments], cwd=root, check=True, capture_output=True)
+
+
+class GitHelper(unittest.TestCase):
+    def test_the_helper_turns_off_background_maintenance(self):
+        with unittest.mock.patch.object(subprocess, "run") as run:
+            git(ROOT, "status")
+        command = run.call_args.args[0]
+        pairs = set(itertools.pairwise(command))
+        self.assertLessEqual({("-c", "maintenance.auto=false"), ("-c", "gc.auto=0")}, pairs)
+        self.assertEqual(command[-1], "status")
+
+    def test_no_git_command_bypasses_the_helper(self):
+        tree = ast.parse(pathlib.Path(__file__).read_text())
+        helper = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "git")
+        inside = {id(node) for node in ast.walk(helper)}
+        # A command list that starts with "git", wherever it is built or run.
+        bypasses = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.List)
+            and node.elts
+            and isinstance(node.elts[0], ast.Constant)
+            and node.elts[0].value == "git"
+            and id(node) not in inside
+        ]
+        self.assertEqual(bypasses, [])
 
 
 class CompileOnly(unittest.TestCase):
@@ -319,7 +355,7 @@ class Locate(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.root = pathlib.Path(scratch.name)
-        subprocess.run(["git", "init", "-q", self.root], check=True)
+        git(self.root, "init", "-q")
         self.commit("crates/a/src/lib.rs")
         self.commit("crates/a/src/lib.rs", ".docs/specs/a.md")
 
@@ -328,9 +364,8 @@ class Locate(unittest.TestCase):
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             with (self.root / path).open("a") as out:
                 out.write("line\n")
-        git = ["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@example.com"]
-        subprocess.run([*git, "add", "-A"], check=True)
-        subprocess.run([*git, "commit", "-q", "-m", "c"], check=True)
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "c")
 
     def test_a_change_to_prose_alone_leaves_the_lookup_to_the_job_that_needs_it(self):
         self.commit(".docs/specs/a.md", "AGENTS.md")
@@ -486,7 +521,7 @@ class SaveAndRestore(unittest.TestCase):
 
     def setUp(self):
         shutil.rmtree(self.checkout)
-        subprocess.run(["git", "clone", "-q", self.origin, self.checkout], check=True)
+        git(self.origin, "clone", "-q", self.origin, self.checkout)
 
     def restore(self, archives='{"main": {"id": 5}}', server=None):
         answer = run_script(server or self.server, self.checkout, "restore", "--name", "test-app", "--archives", archives)
@@ -775,7 +810,7 @@ class CompleteArchive(unittest.TestCase):
     def setUp(self):
         shutil.rmtree(self.checkout)
         shutil.rmtree(self.home, ignore_errors=True)
-        subprocess.run(["git", "clone", "-q", self.checkout.with_name("origin"), self.checkout], check=True)
+        git(self.checkout.parent, "clone", "-q", "origin", "checkout")
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.variables = pathlib.Path(temporary.name) / "variables"
