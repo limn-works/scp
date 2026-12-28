@@ -27709,7 +27709,27 @@ mod tests {
             .context_create(Arc::clone(&identity), encrypted_join_test_params())
             .await
             .expect("context_create attaches the supervisor");
-        let claim = r#"{"type":"inclusion","leaf_index":0}"#.to_owned();
+        // The head of record: the supervisor log's count and root (ADR-011
+        // criterion 5, a caller-supplied head).
+        let entries = scp
+            .inner
+            .context_manager_or_error()
+            .expect("supervisor attached")
+            .event_log_entries(&scp_core::context::state::context_id_to_bytes(
+                &handle.context_id,
+            ))
+            .expect("the supervisor log reads")
+            .expect("the supervisor log is loaded");
+        let mut head = scp_event_log::EventLog::new(handle.context_id.clone());
+        scp_ffi_common::event_log::sync_leaves_from_entries(&mut head, &entries)
+            .expect("the supervisor leaves hash");
+        let claim = serde_json::json!({
+            "type": "inclusion",
+            "leaf_index": 0,
+            "tree_size": scp_event_log::tree::event_count(&head),
+            "root": hex::encode(scp_event_log::tree::root(&head)),
+        })
+        .to_string();
         let running = scp
             .event_log_verify(Arc::clone(&handle), claim.clone())
             .await;

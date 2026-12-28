@@ -977,8 +977,22 @@ mod manager_read_tests {
         Python::with_gil(|py| {
             use pyo3::types::PyDictMethods as _;
             let claim = pyo3::types::PyDict::new(py);
+            // The head of record: the supervisor log's count and root
+            // (ADR-011 criterion 5, a caller-supplied head).
+            let entries = supervisor
+                .event_log_entries(&scp_core::context::state::context_id_to_bytes(&ctx_id))
+                .unwrap()
+                .unwrap();
+            let mut head = scp_event_log::EventLog::new(ctx_id.clone());
+            scp_ffi_common::event_log::sync_leaves_from_entries(&mut head, &entries).unwrap();
             claim.set_item("type", "inclusion").unwrap();
             claim.set_item("leaf_index", 0).unwrap();
+            claim
+                .set_item("tree_size", scp_event_log::tree::event_count(&head))
+                .unwrap();
+            claim
+                .set_item("root", hex::encode(scp_event_log::tree::root(&head)))
+                .unwrap();
             let running = event_log_verify_impl(&bi, py, &ctx_id, &claim);
             assert!(
                 running.as_ref().is_ok_and(|proof| proof.verified),
