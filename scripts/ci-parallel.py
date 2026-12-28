@@ -11,7 +11,8 @@ ends, in a log group named after it. Every command runs to its end whatever the 
 and each one that fails is named in an annotation. Exits 1 when any failed, 2 without one.
 
 A command may start with the prose files it reads, as `[FILE FILE] COMMAND`. It is then left
-out of a change that edits only prose and none of those files. Everything it reads is as the
+out of a change that edits only prose and none of those files. The entry `+` stands for the
+names of the tracked files: a change that adds, deletes or renames a file runs the command. Everything it reads is as the
 parent commit holds it, and the merge queue passed the same command there. Only a command
 whose reads a test pins may carry the list: `test_ci_parallel.py` runs each one ci.yml gives
 one and fails when it opens a prose file the list omits.
@@ -28,6 +29,7 @@ import time
 from pathlib import Path
 from types import ModuleType
 
+NAMES = "+"
 READS = re.compile(r"\[([^\]]*)\] (.+)", re.DOTALL)
 
 
@@ -39,6 +41,12 @@ def load_snapshot() -> ModuleType:
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def lists_differ() -> bool:
+    """Whether HEAD tracks other paths than its first parent, or git cannot tell."""
+    compared = ["git", "diff", "--quiet", "--no-renames", "--diff-filter=ADT", "HEAD^1", "HEAD"]
+    return subprocess.run(compared, check=False).returncode != 0
 
 
 def split_reads(argument: str) -> tuple[list[str] | None, str]:
@@ -53,12 +61,14 @@ def selected(arguments: list[str]) -> list[str]:
     snapshot = load_snapshot()
     changed = snapshot.changed_paths(Path("."))
     everything = changed is None or not all(map(snapshot.is_prose, changed))
+    edited = set(changed or ()) | ({NAMES} if not everything and lists_differ() else set())
     kept = []
     for reads, command in split:
-        if everything or reads is None or not set(reads).isdisjoint(changed):
+        if everything or reads is None or not edited.isdisjoint(reads):
             kept.append(command)
         else:
-            print(f"not run, because this change leaves {' and '.join(reads)} alone: {command}")
+            left = " and ".join("the list of files" if read == NAMES else read for read in reads)
+            print(f"not run, because this change leaves {left} alone: {command}")
     return kept
 
 

@@ -2477,8 +2477,9 @@ jobs:
         run: |
           grep -qF 'Integration checklist (MANDATORY' AGENTS.md || { echo "AGENTS.md lost 'Integration checklist (MANDATORY'"; exit 1; }
           grep -qF 'NEVER modify enforcement files' AGENTS.md || { echo "AGENTS.md lost 'NEVER modify enforcement files'"; exit 1; }
-      # `[FILE …]` names every prose file a check reads. A change that edits prose and none of
-      # them cannot turn that check red, and leaves it out: scripts/ci-parallel.py.
+      # `[FILE …]` names every prose file a check reads, and `+` the list of tracked files. A
+      # change that edits prose and none of them cannot turn that check red, and leaves it out:
+      # scripts/ci-parallel.py.
       # A self-test runs before the scan it guards: it plants what the scan has to report, so
       # a green scan means it read the tree and not that it can no longer fail. In order:
       #   check-doc-citations       every `§N.M` citation in the artifacts that tell an agent
@@ -2502,8 +2503,8 @@ jobs:
       #                             installs no Rust: the gate proves rustup would dispatch to
       #                             the pin and skips running `rustc`. An agent also runs it
       #                             before a push, where a RUSTUP_TOOLCHAIN can fail it.
-      #   ci-gate --group docs      the self-test checks that read tracked Markdown or list
-      #                             tracked paths; ci-workflow-selftest runs the rest.
+      #   ci-gate --group docs,     the self-test checks that read tracked Markdown, and those
+      #   ci-gate --group paths     that list tracked paths; ci-workflow-selftest runs the rest.
       #   ci-prose-tests            the Rust tests that read a spec, from the programs
       #                             crate-snapshot.yml compiled on `main`, when this change
       #                             edits no file outside prose. On any other it ends at once.
@@ -2521,6 +2522,7 @@ jobs:
             'bash scripts/check-noop-spelling.sh --self-test; bash scripts/check-noop-spelling.sh' \
             'bash scripts/check-toolchain-wiring.sh' \
             'bash scripts/tests/ci-gate/run-tests.sh --group docs' \
+            '[+] bash scripts/tests/ci-gate/run-tests.sh --group paths' \
             'python3 scripts/ci-prose-tests.py run --job rust-test-prose-testing --job rust-test-prose-protocol >> "$GITHUB_OUTPUT"'
 
   # ── Rust tests that read prose ──────────────────────────────────────────────
