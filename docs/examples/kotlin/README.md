@@ -5,9 +5,9 @@ context lifecycle, messaging, and tool invocation.
 
 ## Prerequisites
 
-1. **JDK 17** (via mise):
+1. **JDK 21** (via mise):
    ```bash
-   mise install java@zulu-17
+   mise install java@zulu-21
    ```
 
 2. **Gradle 8.x** (via mise):

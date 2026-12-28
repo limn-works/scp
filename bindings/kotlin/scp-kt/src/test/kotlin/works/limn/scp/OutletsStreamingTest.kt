@@ -298,9 +298,8 @@ private fun endAggregate(vector: JsonObject): JsonElement? =
         ?.jsonObject
         ?.get("aggregate")
 
-private fun expectedErrorCode(vector: JsonObject): String? {
-    return (vector["expected_error_code"] as? JsonPrimitive)?.contentOrNull
-}
+private fun expectedErrorCode(vector: JsonObject): String? =
+    (vector["expected_error_code"] as? JsonPrimitive)?.contentOrNull
 
 // ---------------------------------------------------------------------------
 // Credit value class.

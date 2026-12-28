@@ -72,9 +72,11 @@ env:
   # with the parallel collector, building the Android test APKs after a Kotlin edit took 45
   # to 55 s in place of 60 to 68 s (run 52222783559, two warm builds on each of two
   # machines). Test JVMs keep their defaults. This value replaces `org.gradle.jvmargs` of
-  # bindings/kotlin/gradle.properties, so it repeats the arguments there. The android-sdk
-  # action adds to it.
-  GRADLE_OPTS: '"-Dorg.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8 -XX:+UseParallelGC -XX:TieredStopAtLevel=1"'
+  # bindings/kotlin/gradle.properties, so it repeats the arguments there. Without C2 the
+  # JVM reserves 48 MB for compiled code, which Kotlin 2.5 fills and then dies with "Out of
+  # space in CodeCache", so the value restores the 240 MB a JVM with C2 reserves. The
+  # android-sdk action adds to it.
+  GRADLE_OPTS: '"-Dorg.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8 -XX:+UseParallelGC -XX:TieredStopAtLevel=1 -XX:ReservedCodeCacheSize=240m"'
   # rustup installs nothing on first use, so a cargo or rustc call that no
   # `./.github/actions/rust-toolchain` step covers fails with "toolchain '1.98.0' is not
   # installed" in place of a one-attempt download of every target and component
@@ -5645,13 +5647,13 @@ jobs:
       - uses: ./.github/actions/toolcache-setup
         with:
           tool: java
-          version: "17"
+          version: "21"
       # A package the runner image already holds at its pinned revision is kept from the
       # image; every other package is downloaded and checked against a pinned SHA-256
       # before it is unpacked. .github/actions/android-sdk/install.py states why.
       - uses: ./.github/actions/android-sdk
         with:
-          packages: platforms;android-36
+          packages: platforms;android-37.2
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
         with:
           cache-read-only: true
@@ -5667,7 +5669,7 @@ jobs:
       # `generateUniffiBindings` writes into `src/main/kotlin`, so Gradle fails
       # any task that reads that root and carries no ordering edge to it. Gradle
       # reports the failure only when both tasks land in one build and the
-      # reader executes, and no job ran `sourcesJar` or `dokkaHtml` beside the
+      # reader executes, and no job ran `sourcesJar` or `dokkaGeneratePublicationHtml` beside the
       # generator — so both shipped without an edge, and the release workflow's
       # publish-maven step would have aborted at `sourcesJar`.
       # `checkUniffiBindingsOrdering` reads the edges out of Gradle's task model, so
@@ -5737,13 +5739,13 @@ jobs:
       - uses: ./.github/actions/toolcache-setup
         with:
           tool: java
-          version: "17"
+          version: "21"
       # A package the runner image already holds at its pinned revision is kept from the
       # image; every other package is downloaded and checked against a pinned SHA-256
       # before it is unpacked. .github/actions/android-sdk/install.py states why.
       - uses: ./.github/actions/android-sdk
         with:
-          packages: platforms;android-36
+          packages: platforms;android-37.2
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
         with:
           cache-read-only: true
@@ -6104,13 +6106,13 @@ jobs:
       - uses: ./.github/actions/toolcache-setup
         with:
           tool: java
-          version: "17"
+          version: "21"
       # A package the runner image already holds at its pinned revision is kept from the
       # image; every other package is downloaded and checked against a pinned SHA-256
       # before it is unpacked. .github/actions/android-sdk/install.py states why.
       - uses: ./.github/actions/android-sdk
         with:
-          packages: platforms;android-36
+          packages: platforms;android-37.2
       # No entry has the key `none`, so this restores the newest entry job
       # uniffi-cdylib-linux saved on `main`, whatever its inputs were.
       - name: Restore the Kotlin bindings of the last run on main
@@ -6267,13 +6269,13 @@ jobs:
       - uses: ./.github/actions/toolcache-setup
         with:
           tool: java
-          version: "17"
+          version: "21"
       # A package the runner image already holds at its pinned revision is kept from the
       # image; every other package is downloaded and checked against a pinned SHA-256
       # before it is unpacked. .github/actions/android-sdk/install.py states why.
       - uses: ./.github/actions/android-sdk
         with:
-          packages: platforms;android-36
+          packages: platforms;android-37.2
       # No entry has the key `none`, so this restores the newest entry job
       # uniffi-cdylib-linux saved on `main`, whatever its inputs were.
       - name: Restore the Kotlin bindings of the last run on main
@@ -6297,7 +6299,7 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: >-
           ./gradlew --parallel --build-cache :scp-kt:javadocJar :scp-kt:sourcesJar
-          :scp-kt-android:javaDocReleaseJar :scp-kt-android:releaseSourcesJar
+          :scp-kt-android:javaDocReleaseJar :scp-kt-android:sourceReleaseJar
           -Pscp.uniffi.prebuiltBindings=true
           || echo "::notice::this change does not compile against the bindings main last built"
       - id: artifact-service
@@ -6339,7 +6341,7 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: >-
           ./gradlew --parallel :scp-kt:javadocJar :scp-kt:sourcesJar
-          :scp-kt-android:javaDocReleaseJar :scp-kt-android:releaseSourcesJar
+          :scp-kt-android:javaDocReleaseJar :scp-kt-android:sourceReleaseJar
           -Pscp.uniffi.prebuiltBindings=true
       # This step replaces the generator script with one that exits 0, so
       # `generateUniffiBindings` and `compileKotlin` run without a Rust toolchain
@@ -6401,7 +6403,7 @@ jobs:
       # before it is unpacked. .github/actions/android-sdk/install.py states why.
       - uses: ./.github/actions/android-sdk
         with:
-          packages: ndk;27.3.13750724
+          packages: ndk;30.0.16248370
       - name: Mark the start of the build
         run: touch "$RUNNER_TEMP/uniffi-kotlin-android-build-start"
       - name: Point cargo at the NDK linker
@@ -6409,9 +6411,9 @@ jobs:
           # The same linker build-matrix.yml's Android job names for this triple.
           # ring's build script and the vendored OpenSSL below compile C through cc-rs,
           # which otherwise looks for unversioned `x86_64-linux-android-clang` and
-          # `x86_64-linux-android-ranlib` tools that NDK 27 does not ship, so the C
+          # `x86_64-linux-android-ranlib` tools that NDK 30 does not ship, so the C
           # compiler, archiver and ranlib are named too.
-          ndk_bin="$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          ndk_bin="$ANDROID_HOME/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin"
           {
             echo "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$ndk_bin/x86_64-linux-android21-clang"
             echo "CC_x86_64_linux_android=$ndk_bin/x86_64-linux-android21-clang"
@@ -6536,7 +6538,7 @@ jobs:
       - uses: ./.github/actions/toolcache-setup
         with:
           tool: java
-          version: "17"
+          version: "21"
       # A package the runner image already holds at its pinned revision is kept from the
       # image; every other package is downloaded and checked against a pinned SHA-256
       # before it is unpacked. .github/actions/android-sdk/install.py states why.
@@ -6551,7 +6553,7 @@ jobs:
       - uses: ./.github/actions/android-sdk
         with:
           packages: >-
-            platforms;android-36
+            platforms;android-37.2
             platform-tools
       - uses: ./.github/actions/android-sdk
         with:
@@ -7409,7 +7411,7 @@ jobs:
       - uses: ./.github/actions/toolcache-setup
         with:
           tool: java
-          version: "17"
+          version: "21"
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
         with:
           cache-read-only: true

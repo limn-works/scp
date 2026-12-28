@@ -329,7 +329,7 @@ Not a replacement for `.docs/architecture.md` — a reading guide for it:
 ### 21.10.5 Kotlin (Dokka)
 
 1. Ensure all public classes and functions in `bindings/kotlin/` have KDoc comments.
-2. Generate with Dokka via `./gradlew dokkaHtml`.
+2. Generate with Dokka via `./gradlew dokkaGeneratePublicationHtml`.
 3. Requires Dokka plugin in `build.gradle.kts` — add if missing.
 4. The `docs.yml` CI workflow already has a Kotlin docs job.
 
@@ -374,7 +374,7 @@ cd bindings/python && sphinx-build -b html docs docs/_build/html
 cd bindings/typescript && bun run typedoc
 
 # Kotlin (requires Dokka gradle plugin)
-cd bindings/kotlin && ./gradlew dokkaHtml
+cd bindings/kotlin && ./gradlew dokkaGeneratePublicationHtml
 ```
 
 ## 21.11 P2: Implementation Guides

@@ -107,7 +107,7 @@ cd bindings/typescript && npx typedoc
 cd bindings/swift && swift package --allow-writing-to-directory docs generate-documentation --target SCP --output-path docs
 
 # Kotlin (requires Gradle project)
-cd bindings/kotlin && ./gradlew dokkaHtml
+cd bindings/kotlin && ./gradlew dokkaGeneratePublicationHtml
 ```
 
 For Swift, you must first build the XCFramework (see `bindings/swift/build-xcframework.sh`) or download it from a CI artifact.

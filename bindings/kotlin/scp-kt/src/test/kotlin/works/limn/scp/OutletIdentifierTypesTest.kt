@@ -28,9 +28,11 @@ import kotlin.test.assertTrue
 
 class OutletIdentifierTypesTest {
     /** The names of [type]'s own fields, without the synthetic ones a coverage agent adds. */
-    private fun fieldNames(type: Class<*>): Set<String> {
-        return type.declaredFields.filterNot { it.isSynthetic }.map { it.name }.toSet()
-    }
+    private fun fieldNames(type: Class<*>): Set<String> =
+        type.declaredFields
+            .filterNot { it.isSynthetic }
+            .map { it.name }
+            .toSet()
 
     @Test
     fun `each identifier round-trips an opaque value through raw`() {

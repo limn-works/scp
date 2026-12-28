@@ -68,7 +68,11 @@ class ValidationTest {
         for (field in FIELDS) {
             assertEquals(field.code, codes.getValue(field.key).jsonPrimitive.content)
             val verdicts =
-                TABLE.getValue(field.key).jsonArray.map { it.jsonObject.getValue("valid").jsonPrimitive.boolean }
+                TABLE.getValue(field.key).jsonArray.map {
+                    it.jsonObject
+                        .getValue("valid")
+                        .jsonPrimitive.boolean
+                }
             assertEquals(setOf(true, false), verdicts.toSet(), field.key)
         }
     }

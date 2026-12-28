@@ -87,17 +87,29 @@ internal fun decodeOutletErrorDescriptor(descriptor: JsonObject): OutletError {
 private fun decodeRetry(retry: JsonObject): OutletRetryPolicy {
     val policy = retry.string("policy", "retry.policy")
     return when (policy) {
-        "never" -> retry.exactly("retry", setOf("policy")).let { OutletRetryPolicy.Never }
-        "immediate" -> retry.exactly("retry", setOf("policy")).let { OutletRetryPolicy.Immediate }
-        "after" ->
+        "never" -> {
+            retry.exactly("retry", setOf("policy")).let { OutletRetryPolicy.Never }
+        }
+
+        "immediate" -> {
+            retry.exactly("retry", setOf("policy")).let { OutletRetryPolicy.Immediate }
+        }
+
+        "after" -> {
             retry.exactly("retry", setOf("policy", "delay")).let {
                 OutletRetryPolicy.After(decodeDelay(retry, "delay"))
             }
-        "with-backoff" ->
+        }
+
+        "with-backoff" -> {
             retry.exactly("retry", setOf("policy", "min", "max")).let {
                 OutletRetryPolicy.WithBackoff(min = decodeDelay(retry, "min"), max = decodeDelay(retry, "max"))
             }
-        else -> rejectOutletErrorField("retry.policy", "\"$policy\" is not never, immediate, after or with-backoff")
+        }
+
+        else -> {
+            rejectOutletErrorField("retry.policy", "\"$policy\" is not never, immediate, after or with-backoff")
+        }
     }
 }
 
@@ -119,40 +131,61 @@ private fun decodeDetail(detail: JsonObject): OutletErrorDetail {
         OutletErrorDetailShape.fromWire(wire)
             ?: rejectOutletErrorField("detail.shape", "\"$wire\" is not a §5.4.4 detail shape")
     return when (shape) {
-        OutletErrorDetailShape.PROTOCOL ->
+        OutletErrorDetailShape.PROTOCOL -> {
             OutletErrorDetail.Protocol(detail.only("rule").string("rule", "detail.rule"))
-        OutletErrorDetailShape.AUTHORIZATION ->
+        }
+
+        OutletErrorDetailShape.AUTHORIZATION -> {
             OutletErrorDetail.Authorization(detail.only("capability").string("capability", "detail.capability"))
-        OutletErrorDetailShape.FIELD_VIOLATION ->
+        }
+
+        OutletErrorDetailShape.FIELD_VIOLATION -> {
             detail.only("field_path", "violation").let {
                 OutletErrorDetail.FieldViolation(
                     fieldPath = it.string("field_path", "detail.field_path"),
                     violation = it.string("violation", "detail.violation"),
                 )
             }
-        OutletErrorDetailShape.EXECUTION_TIMEOUT ->
+        }
+
+        OutletErrorDetailShape.EXECUTION_TIMEOUT -> {
             OutletErrorDetail.ExecutionTimeout(
                 detail.only("elapsed_ms").unsigned("elapsed_ms", "detail.elapsed_ms", ULong.MAX_VALUE),
             )
-        OutletErrorDetailShape.EXECUTION_PANIC -> decodePanic(detail.only("panic_location_hash"))
-        OutletErrorDetailShape.ECONOMIC_INSUFFICIENT ->
+        }
+
+        OutletErrorDetailShape.EXECUTION_PANIC -> {
+            decodePanic(detail.only("panic_location_hash"))
+        }
+
+        OutletErrorDetailShape.ECONOMIC_INSUFFICIENT -> {
             detail.only("needed", "currency").let {
                 OutletErrorDetail.EconomicInsufficient(
                     needed = it.unsigned("needed", "detail.needed", ULong.MAX_VALUE),
                     currency = it.string("currency", "detail.currency"),
                 )
             }
-        OutletErrorDetailShape.ECONOMIC_ADAPTER ->
+        }
+
+        OutletErrorDetailShape.ECONOMIC_ADAPTER -> {
             OutletErrorDetail.EconomicAdapter(detail.only("adapter_id").string("adapter_id", "detail.adapter_id"))
-        OutletErrorDetailShape.TRANSPORT_RATE_LIMIT ->
+        }
+
+        OutletErrorDetailShape.TRANSPORT_RATE_LIMIT -> {
             detail.only("retry_after_secs").let {
                 OutletErrorDetail.TransportRateLimit(
                     it.unsigned("retry_after_secs", "detail.retry_after_secs", U32_MAX).toUInt(),
                 )
             }
-        OutletErrorDetailShape.TRANSPORT_RELAY -> decodeRelay(detail.only("relay_url_kind"))
-        OutletErrorDetailShape.GOVERNANCE ->
+        }
+
+        OutletErrorDetailShape.TRANSPORT_RELAY -> {
+            decodeRelay(detail.only("relay_url_kind"))
+        }
+
+        OutletErrorDetailShape.GOVERNANCE -> {
             OutletErrorDetail.Governance(detail.only("action").string("action", "detail.action"))
+        }
     }
 }
 
@@ -196,9 +229,8 @@ private fun decodeSourceChain(chain: JsonElement): List<OutletContextHop> {
     }
 }
 
-private fun JsonElement.asObject(path: String): JsonObject {
-    return this as? JsonObject ?: rejectOutletErrorField(path, "expected an object")
-}
+private fun JsonElement.asObject(path: String): JsonObject =
+    this as? JsonObject ?: rejectOutletErrorField(path, "expected an object")
 
 private fun JsonObject.required(
     key: String,
@@ -282,12 +314,19 @@ private fun encodeDelay(delay: OutletRetryDelay): JsonObject =
 private fun encodeRetry(retry: OutletRetryPolicy): JsonObject =
     buildJsonObject {
         when (retry) {
-            OutletRetryPolicy.Never -> put("policy", "never")
-            OutletRetryPolicy.Immediate -> put("policy", "immediate")
+            OutletRetryPolicy.Never -> {
+                put("policy", "never")
+            }
+
+            OutletRetryPolicy.Immediate -> {
+                put("policy", "immediate")
+            }
+
             is OutletRetryPolicy.After -> {
                 put("policy", "after")
                 put("delay", encodeDelay(retry.delay))
             }
+
             is OutletRetryPolicy.WithBackoff -> {
                 put("policy", "with-backoff")
                 put("min", encodeDelay(retry.min))
@@ -300,24 +339,47 @@ private fun encodeDetail(detail: OutletErrorDetail): JsonObject =
     buildJsonObject {
         put("shape", detail.shape.wire)
         when (detail) {
-            is OutletErrorDetail.Protocol -> put("rule", detail.rule)
-            is OutletErrorDetail.Authorization -> put("capability", detail.capability)
+            is OutletErrorDetail.Protocol -> {
+                put("rule", detail.rule)
+            }
+
+            is OutletErrorDetail.Authorization -> {
+                put("capability", detail.capability)
+            }
+
             is OutletErrorDetail.FieldViolation -> {
                 put("field_path", detail.fieldPath)
                 put("violation", detail.violation)
             }
-            is OutletErrorDetail.ExecutionTimeout -> put("elapsed_ms", unsignedJson(detail.elapsedMs))
-            is OutletErrorDetail.ExecutionPanic ->
+
+            is OutletErrorDetail.ExecutionTimeout -> {
+                put("elapsed_ms", unsignedJson(detail.elapsedMs))
+            }
+
+            is OutletErrorDetail.ExecutionPanic -> {
                 put("panic_location_hash", JsonArray(detail.panicLocationHash.map { unsignedJson(it.toULong()) }))
+            }
+
             is OutletErrorDetail.EconomicInsufficient -> {
                 put("needed", unsignedJson(detail.needed))
                 put("currency", detail.currency)
             }
-            is OutletErrorDetail.EconomicAdapter -> put("adapter_id", detail.adapterId)
-            is OutletErrorDetail.TransportRateLimit ->
+
+            is OutletErrorDetail.EconomicAdapter -> {
+                put("adapter_id", detail.adapterId)
+            }
+
+            is OutletErrorDetail.TransportRateLimit -> {
                 put("retry_after_secs", unsignedJson(detail.retryAfterSecs.toULong()))
-            is OutletErrorDetail.TransportRelay -> put("relay_url_kind", detail.relayUrlKind.wire)
-            is OutletErrorDetail.Governance -> put("action", detail.action)
+            }
+
+            is OutletErrorDetail.TransportRelay -> {
+                put("relay_url_kind", detail.relayUrlKind.wire)
+            }
+
+            is OutletErrorDetail.Governance -> {
+                put("action", detail.action)
+            }
         }
     }
 

@@ -302,7 +302,9 @@ class ServerTest {
         }
         // The name the compiler really emits for a lambda inside a stop method.
         val lambdaBodies =
-            LambdaInStopFixture::class.java.declaredMethods.map { it.name }.filter { "\$lambda" in it }
+            LambdaInStopFixture::class.java.declaredMethods
+                .map { it.name }
+                .filter { "\$lambda" in it }
         assertTrue(lambdaBodies.isNotEmpty(), "fixture must compile a lambda body method")
         for (name in lambdaBodies) assertFalse(isStopMethodName(name), "$name is a lambda body")
         assertTrue(
@@ -574,8 +576,16 @@ internal class StubServerBindings : ServerBindings {
     ) {
         lastEnableSiteProjectionArgs =
             EnableArgs(
-                contextId, broadcastKeyHex, authorDid, admission, hostname,
-                indexPath, maxAssetsPerDeploy, maxDeploySizeBytes, deployRetentionCount, cspOverride,
+                contextId,
+                broadcastKeyHex,
+                authorDid,
+                admission,
+                hostname,
+                indexPath,
+                maxAssetsPerDeploy,
+                maxDeploySizeBytes,
+                deployRetentionCount,
+                cspOverride,
             )
     }
 

@@ -170,8 +170,15 @@ class OutletRegistrationPolicyFfiTest {
                         null
                     } else {
                         OutletPriceFloor(
-                            currency = floor.jsonObject.getValue("currency").jsonPrimitive.content,
-                            amount = floor.jsonObject.getValue("amount").jsonPrimitive.content.toULong(),
+                            currency =
+                                floor.jsonObject
+                                    .getValue("currency")
+                                    .jsonPrimitive.content,
+                            amount =
+                                floor.jsonObject
+                                    .getValue("amount")
+                                    .jsonPrimitive.content
+                                    .toULong(),
                         )
                     },
                 payeeDiffers = rule.getValue("payee_differs").jsonPrimitive.boolean,

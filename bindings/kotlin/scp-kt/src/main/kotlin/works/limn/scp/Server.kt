@@ -870,7 +870,8 @@ class ServerBridge internal constructor(
 
     private fun parseRelayInfo(json: String): RelayInfo {
         val obj =
-            kotlinx.serialization.json.Json.parseToJsonElement(json)
+            kotlinx.serialization.json.Json
+                .parseToJsonElement(json)
                 .jsonObject
         return RelayInfo(
             relayUrl = obj.requireString("relayUrl", "SCP-VALID-7050"),
@@ -881,7 +882,8 @@ class ServerBridge internal constructor(
 
     private fun parseNodeInfo(json: String): NodeInfo {
         val obj =
-            kotlinx.serialization.json.Json.parseToJsonElement(json)
+            kotlinx.serialization.json.Json
+                .parseToJsonElement(json)
                 .jsonObject
         return NodeInfo(
             relayUrl = obj.requireString("relayUrl", "SCP-VALID-7052"),

@@ -14097,7 +14097,7 @@ VERIFIED_DOWNLOAD_LIB = REPO / ".github/actions/lib"
 #
 # NAMED EXCEPTION, fetching nothing: the runner image's own Android SDK packages.
 #   android-sdk keeps a package the runner image already holds at the revision its
-#             pin names (on ubuntu-24.04: platforms;android-36, platform-tools and the
+#             pin names (on ubuntu-24.04: platforms;android-37.2, platform-tools and the
 #             NDK) and downloads nothing for it, so no digest is checked for it. The
 #             runner image is already trusted, in the same way the toolchain on it is:
 #             the JDK toolcache-setup selects, the keys apt checks against, and the
@@ -15947,7 +15947,7 @@ def check_verified_downloads(documents: list[tuple[Path, dict]]) -> None:
         "cache restored into the NDK before android-sdk": [
             {"uses": f"actions/cache@{sha}",
              "with": {"path": "/usr/local/lib/android/sdk/ndk", "key": "ndk"}},
-            {"uses": ANDROID_SDK_ACTION, "with": {"packages": "ndk;27.3.13750724"}},
+            {"uses": ANDROID_SDK_ACTION, "with": {"packages": "ndk;30.0.16248370"}},
         ],
         "cache/restore into ANDROID_HOME before android-sdk": [
             {"uses": f"actions/cache/restore@{sha}",
@@ -15957,11 +15957,11 @@ def check_verified_downloads(documents: list[tuple[Path, dict]]) -> None:
         "download-artifact into the SDK root before android-sdk": [
             {"uses": f"actions/download-artifact@{sha}",
              "with": {"name": "sdk", "path": "/usr/local/lib/android/sdk"}},
-            {"uses": ANDROID_SDK_ACTION, "with": {"packages": "ndk;27.3.13750724"}},
+            {"uses": ANDROID_SDK_ACTION, "with": {"packages": "ndk;30.0.16248370"}},
         ],
         "a run that writes under ANDROID_NDK_HOME before android-sdk": [
             {"run": 'tar -xf ndk.tar -C "$ANDROID_NDK_HOME"'},
-            {"uses": ANDROID_SDK_ACTION, "with": {"packages": "ndk;27.3.13750724"}},
+            {"uses": ANDROID_SDK_ACTION, "with": {"packages": "ndk;30.0.16248370"}},
         ],
         "an env that moves ANDROID_HOME on android-sdk": [
             {"uses": ANDROID_SDK_ACTION, "with": {"packages": "emulator"},
@@ -15970,7 +15970,7 @@ def check_verified_downloads(documents: list[tuple[Path, dict]]) -> None:
     }
     real_local_action_steps = local_action_steps
     globals()["local_action_steps"] = lambda uses: (
-        [{"run": 'cp -r ndk "$ANDROID_HOME/ndk/27.3.13750724"'}]
+        [{"run": 'cp -r ndk "$ANDROID_HOME/ndk/30.0.16248370"'}]
         if uses == "./planted-action"
         else real_local_action_steps(uses)
     )
@@ -15979,7 +15979,7 @@ def check_verified_downloads(documents: list[tuple[Path, dict]]) -> None:
             "planted",
             [
                 {"uses": "./planted-action"},
-                {"uses": ANDROID_SDK_ACTION, "with": {"packages": "ndk;27.3.13750724"}},
+                {"uses": ANDROID_SDK_ACTION, "with": {"packages": "ndk;30.0.16248370"}},
             ],
         )
     finally:
@@ -16003,10 +16003,10 @@ def check_verified_downloads(documents: list[tuple[Path, dict]]) -> None:
     between = unverified_download_gaps(
         "planted",
         [
-            {"uses": ANDROID_SDK_ACTION, "with": {"packages": "platforms;android-36"}},
+            {"uses": ANDROID_SDK_ACTION, "with": {"packages": "platforms;android-37.2"}},
             {"uses": f"actions/cache/restore@{'0' * 40}",
              "with": {"path": "/usr/local/lib/android/sdk/ndk", "key": "ndk"}},
-            {"uses": ANDROID_SDK_ACTION, "with": {"packages": "ndk;27.3.13750724"}},
+            {"uses": ANDROID_SDK_ACTION, "with": {"packages": "ndk;30.0.16248370"}},
         ],
     )
     check(
@@ -16046,7 +16046,7 @@ def check_verified_downloads(documents: list[tuple[Path, dict]]) -> None:
         "planted",
         [
             {"env": {"DEST": "/usr/local/lib/android/sdk/ndk"}, "run": 'cp -r ndk "$DEST"'},
-            {"uses": ANDROID_SDK_ACTION, "with": {"packages": "ndk;27.3.13750724"}},
+            {"uses": ANDROID_SDK_ACTION, "with": {"packages": "ndk;30.0.16248370"}},
         ],
     )
     check(

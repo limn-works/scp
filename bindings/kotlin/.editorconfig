@@ -1,0 +1,5 @@
+# ktlint wraps at the length detekt.yml enforces (MaxLineLength).
+root = true
+
+[*.{kt,kts}]
+max_line_length = 120

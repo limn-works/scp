@@ -81,7 +81,11 @@ class UcanCaveatsFfiTest {
     /** The `nb` object of the token's signed JWT payload. */
     private fun signedNb(encoded: String): JsonObject {
         val payload = String(Base64.getUrlDecoder().decode(encoded.split('.')[1]))
-        return Json.parseToJsonElement(payload).jsonObject.getValue("nb").jsonObject
+        return Json
+            .parseToJsonElement(payload)
+            .jsonObject
+            .getValue("nb")
+            .jsonObject
     }
 
     @Test

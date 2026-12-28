@@ -65,9 +65,10 @@ private fun JsonObject.with(
 
 private fun fixtureNamed(name: String): JsonObject = section("fixtures").single { it.text("name") == name }
 
-private fun supplementaryEndingIn(suffix: String): JsonObject {
-    return section("supplementary").single { it.text("name").endsWith(suffix) }
-}
+private fun supplementaryEndingIn(suffix: String): JsonObject =
+    section("supplementary").single {
+        it.text("name").endsWith(suffix)
+    }
 
 private fun refusalOf(descriptor: JsonObject): MalformedOutletErrorDescriptor {
     val refusal =
@@ -393,7 +394,12 @@ class OutletBridgeErrorMappingTest {
             val generated = ScpException.Outlet(msg = entry.text("message"), code = code)
             // mapOutletBridgeErrors is the wrapper every outlet bridge call in the SDK runs through.
             val raised = assertFailsWith<Exception>(name) { mapOutletBridgeErrors { throw generated } }
-            val classWire = entry.getValue("class").takeUnless { it is JsonNull }?.jsonPrimitive?.content
+            val classWire =
+                entry
+                    .getValue("class")
+                    .takeUnless { it is JsonNull }
+                    ?.jsonPrimitive
+                    ?.content
             if (classWire == null) {
                 // The generic error: its type carries a code and a message and no class, slug, retry,
                 // detail, chain, pad nonce or registration event id.

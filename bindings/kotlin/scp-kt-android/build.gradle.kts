@@ -5,7 +5,6 @@ import java.net.URLClassLoader
 
 plugins {
     id("com.android.library")
-    kotlin("android")
     kotlin("plugin.compose")
     kotlin("plugin.serialization")
     id("io.gitlab.arturbosch.detekt") version "1.23.8"
@@ -64,7 +63,7 @@ class JnaLibraryPath(
 // runs with `robolectric.offline=true` and `robolectric.dependency.dir` set to it.
 // In offline mode a jar missing from that directory fails the test with
 // `IllegalArgumentException: Path is not a file: <dir>/<jar>`.
-val robolectricVersion = "4.14.1"
+val robolectricVersion = "4.18.1"
 
 // Every SDK level a Robolectric test runs against, read from the test sources.
 // Robolectric takes a test's SDK from its `@Config(sdk = ...)`, else from an
@@ -258,7 +257,9 @@ repositories {
 
 android {
     namespace = "works.limn.scp.android"
-    compileSdk = 36
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 }
+    }
 
     defaultConfig {
         minSdk = 26
@@ -268,10 +269,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-
-    kotlinOptions {
-        jvmTarget = "17"
     }
 
     buildFeatures {
@@ -309,6 +306,12 @@ android {
     }
 }
 
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+    }
+}
+
 dependencies {
     // SCP core Kotlin SDK. `:scp-kt` is a JVM module and depends on the JNA jar; on
     // Android the `jna@aar` below supplies the same classes plus the native stubs, so the
@@ -323,55 +326,55 @@ dependencies {
     implementation("org.bouncycastle:bcprov-jdk18on:1.87")
 
     // Play Integrity — device attestation (ADR-027)
-    implementation("com.google.android.play:integrity:1.4.0")
+    implementation("com.google.android.play:integrity:1.7.0")
 
     // Firebase Cloud Messaging — push notifications (ADR-027)
-    implementation("com.google.firebase:firebase-messaging:24.1.0")
+    implementation("com.google.firebase:firebase-messaging:26.0.3")
 
     // SQLCipher — encrypted database storage (ADR-027)
     implementation("net.zetetic:sqlcipher-android:4.22.0")
-    implementation("androidx.sqlite:sqlite:2.7.0")
+    implementation("androidx.sqlite:sqlite:2.7.1")
 
     // AndroidX Security — EncryptedSharedPreferences for key storage fallback (ADR-027)
-    implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    implementation("androidx.security:security-crypto:1.1.0")
 
     // AndroidX Core — Kotlin extensions
-    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.core:core-ktx:1.20.0")
 
     // AndroidX Lifecycle — lifecycle-aware resource management (ADR-028, SCP-117)
-    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.1")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.11.1")
 
     // Jetpack Compose — state holders and remember patterns (ADR-028, SCP-118)
-    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.compose.runtime:runtime")
     implementation("androidx.compose.ui:ui")
 
     // Coroutines
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
 
     // Serialization
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
 
     // UniFFI JNA dependency
-    implementation("net.java.dev.jna:jna:5.18.1@aar")
+    implementation("net.java.dev.jna:jna:5.19.1@aar")
 
     // Testing
     testImplementation("org.jetbrains.kotlin:kotlin-test-junit5")
-    testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine:5.11.4")
-    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+    testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine:6.1.3")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
     testImplementation("org.robolectric:robolectric:$robolectricVersion")
-    testImplementation("androidx.test:core:1.6.1")
-    testImplementation("androidx.lifecycle:lifecycle-runtime-testing:2.8.7")
+    testImplementation("androidx.test:core:1.7.0")
+    testImplementation("androidx.lifecycle:lifecycle-runtime-testing:2.11.1")
     testImplementation("junit:junit:4.13.2")
     // The JVM unit tests load the UniFFI cdylib through the jar build of JNA; the
     // `@aar` above carries only the Android native stubs.
-    testImplementation("net.java.dev.jna:jna:5.18.1")
-    testRuntimeOnly("org.junit.vintage:junit-vintage-engine:5.11.4")
+    testImplementation("net.java.dev.jna:jna:5.19.1")
+    testRuntimeOnly("org.junit.vintage:junit-vintage-engine:6.1.3")
 
     // SQLite JDBC — JVM-side SQLite for storage conformance tests (SCP-PERSIST-060)
-    testImplementation("org.xerial:sqlite-jdbc:3.47.2.0")
+    testImplementation("org.xerial:sqlite-jdbc:3.55.0.0")
 
     // Compose testing (SCP-118)
     testImplementation("androidx.compose.ui:ui-test-junit4")
@@ -381,15 +384,24 @@ dependencies {
 
     // Instrumented tests (src/androidTest), run on an emulator by CI's
     // kotlin-android-instrumented lane against the real Keystore (ADR-027, SCP-307).
-    androidTestImplementation("androidx.test:runner:1.6.2")
-    androidTestImplementation("androidx.test:core:1.6.1")
-    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.7.0")
+    androidTestImplementation("androidx.test:core:1.7.0")
+    androidTestImplementation("androidx.test.ext:junit:1.3.0")
     androidTestImplementation("junit:junit:4.13.2")
 }
 
 detekt {
     config.setFrom("../detekt.yml")
     buildUponDefaultConfig = true
+}
+
+// detekt reads the sources at the level `compilerOptions` compiles them for. Its default is
+// the version of the JDK that runs Gradle.
+tasks.withType<io.gitlab.arturbosch.detekt.Detekt>().configureEach {
+    jvmTarget = "17"
+}
+tasks.withType<io.gitlab.arturbosch.detekt.DetektCreateBaselineTask>().configureEach {
+    jvmTarget = "17"
 }
 
 afterEvaluate {

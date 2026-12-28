@@ -249,9 +249,8 @@ class DiscoveryBridge internal constructor(
      * @param address The address string to normalize.
      * @return Normalized address string.
      */
-    suspend fun normalizeAddress(address: String): String {
-        return bridge.ffiCall { bindings.discoveryNormalizeAddress(address) }
-    }
+    suspend fun normalizeAddress(address: String): String =
+        bridge.ffiCall { bindings.discoveryNormalizeAddress(address) }
 
     /**
      * Discovers contexts from a DID string or `scp://` URI.
@@ -609,6 +608,5 @@ data class UnavailableResolutionLayer(
 )
 
 /** Parses a JSON string containing an array of strings into a `List<String>`. */
-private fun parseJsonStringArray(json: String): List<String> {
-    return Json.parseToJsonElement(json).jsonArray.map { it.jsonPrimitive.content }
-}
+private fun parseJsonStringArray(json: String): List<String> =
+    Json.parseToJsonElement(json).jsonArray.map { it.jsonPrimitive.content }

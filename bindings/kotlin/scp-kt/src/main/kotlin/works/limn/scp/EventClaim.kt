@@ -51,6 +51,7 @@ internal fun EventClaim.toJson(): String {
                 put("type", "inclusion")
                 put("leaf_index", claim.leafIndex.toString().toBigInteger())
             }
+
             is EventClaim.Absence -> {
                 put("type", "absence")
                 put("event", claim.event)

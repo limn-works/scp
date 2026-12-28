@@ -447,12 +447,12 @@ jobs:
       # before it is unpacked. .github/actions/android-sdk/install.py states why.
       - uses: ./.github/actions/android-sdk
         with:
-          packages: ndk;27.3.13750724
+          packages: ndk;30.0.16248370
       # The same linker and C toolchain variables uniffi-cdylib-android writes, before
       # rust-cache, which hashes every CARGO* variable into the key.
       - name: Point cargo at the NDK linker
         run: |
-          ndk_bin="$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          ndk_bin="$ANDROID_HOME/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin"
           {
             echo "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$ndk_bin/x86_64-linux-android21-clang"
             echo "CC_x86_64_linux_android=$ndk_bin/x86_64-linux-android21-clang"
@@ -530,13 +530,13 @@ jobs:
       - uses: ./.github/actions/toolcache-setup
         with:
           tool: java
-          version: "17"
+          version: "21"
       # A package the runner image already holds at its pinned revision is kept from the
       # image; every other package is downloaded and checked against a pinned SHA-256
       # before it is unpacked. .github/actions/android-sdk/install.py states why.
       - uses: ./.github/actions/android-sdk
         with:
-          packages: platforms;android-36
+          packages: platforms;android-37.2
       # The action's default for cache-read-only reads `github.ref_name`, which a tag
       # named `main` also matches, so the step states the main-only form that
       # ci_gate_selftest.py's main-only-writers check accepts.
@@ -574,7 +574,7 @@ jobs:
             warmDependencyCache :scp-kt:testClasses :scp-kt:jar \
             :scp-kt-android:compileDebugUnitTestSources :scp-kt-android:assembleDebugAndroidTest \
             :scp-kt:javadocJar :scp-kt:sourcesJar \
-            :scp-kt-android:javaDocReleaseJar :scp-kt-android:releaseSourcesJar \
+            :scp-kt-android:javaDocReleaseJar :scp-kt-android:sourceReleaseJar \
             -Pscp.uniffi.prebuiltBindings=true
       # bridge-parity-kotlin.
       - name: Build the Kotlin parity runner

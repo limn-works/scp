@@ -339,7 +339,9 @@ class StreamingSagaRecoverTest {
             } finally {
                 val shutdownBridge =
                     works.limn.scp.bridge.CoroutineBridge(
-                        nativeBindings = works.limn.scp.conformance.ConformanceStubBindings(),
+                        nativeBindings =
+                            works.limn.scp.conformance
+                                .ConformanceStubBindings(),
                         ioDispatcher = Dispatchers.IO,
                         cpuDispatcher = Dispatchers.Default,
                     )

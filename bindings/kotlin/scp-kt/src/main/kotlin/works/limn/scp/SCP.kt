@@ -332,9 +332,8 @@ class SCP internal constructor(
      * Runs [block] against the native instance on this instance's I/O
      * dispatcher, through [runUniffiAsync].
      */
-    internal suspend fun <T> callNative(block: suspend (NativeScp) -> T): T {
-        return runUniffiAsync(ioDispatcher) { block(nativeScp) }
-    }
+    internal suspend fun <T> callNative(block: suspend (NativeScp) -> T): T =
+        runUniffiAsync(ioDispatcher) { block(nativeScp) }
 
     /**
      * [callNative] for an outlet operation: an [ScpException] the bridge raises
@@ -342,9 +341,8 @@ class SCP internal constructor(
      * child of an outlet error or the redacted generic error and saga
      * terminals (`.docs/standards/sdk-common.md`, outlet error contract).
      */
-    internal suspend fun <T> callOutletNative(block: suspend (NativeScp) -> T): T {
-        return mapOutletBridgeErrors { callNative(block) }
-    }
+    internal suspend fun <T> callOutletNative(block: suspend (NativeScp) -> T): T =
+        mapOutletBridgeErrors { callNative(block) }
 
     /**
      * Runs a lifecycle transition (`suspend`, `resume`, `shutdown`) against the
@@ -1168,9 +1166,8 @@ class SCP internal constructor(
      * *responded* — NOT that the payment is valid; scan `valid`/`all_valid`
      * for payment validity.
      */
-    suspend fun economyVerifyPaymentReceipts(receiptsJson: String): String {
-        return callNative { it.economyVerifyPaymentReceipts(receiptsJson = receiptsJson) }
-    }
+    suspend fun economyVerifyPaymentReceipts(receiptsJson: String): String =
+        callNative { it.economyVerifyPaymentReceipts(receiptsJson = receiptsJson) }
 
     /**
      * Forwards to [NativeScp.evaluateInvitation].
@@ -1566,9 +1563,8 @@ class SCP internal constructor(
      * seed with `SCP-VALID-7009` for every [CustodyType] entry, because only the
      * test-harness `in_memory` string, which this type does not carry, takes one.
      */
-    suspend fun identityCreate(custody: CustodyType): Identity {
-        return callNative { it.identityCreate(custody = custody.rawValue, testingSeed = null) }
-    }
+    suspend fun identityCreate(custody: CustodyType): Identity =
+        callNative { it.identityCreate(custody = custody.rawValue, testingSeed = null) }
 
     /** Forwards to [NativeScp.identityCreateLinkAttestation]. */
     @Suppress("LongParameterList")
@@ -2268,14 +2264,12 @@ class SCP internal constructor(
         }
 
     /** Forwards to [NativeScp.outletList]: one terms JSON object per registered outlet. */
-    internal suspend fun outletList(handle: ContextHandle): List<String> {
-        return callOutletNative { it.outletList(handle = handle) }
-    }
+    internal suspend fun outletList(handle: ContextHandle): List<String> =
+        callOutletNative { it.outletList(handle = handle) }
 
     /** Forwards to [NativeScp.outletInterfaceList]: one `OutletInterface` JSON object per interface. */
-    internal suspend fun outletInterfaceList(handle: ContextHandle): List<String> {
-        return callOutletNative { it.outletInterfaceList(handle = handle) }
-    }
+    internal suspend fun outletInterfaceList(handle: ContextHandle): List<String> =
+        callOutletNative { it.outletInterfaceList(handle = handle) }
 
     /**
      * Forwards to [NativeScp.outletUpdate], which validates

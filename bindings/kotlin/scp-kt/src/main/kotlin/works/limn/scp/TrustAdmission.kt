@@ -251,19 +251,29 @@ sealed class ParticipationThreshold {
     abstract val value: ULong
 
     /** Fact value must be strictly greater than [value]. */
-    data class GreaterThan(override val value: ULong) : ParticipationThreshold()
+    data class GreaterThan(
+        override val value: ULong,
+    ) : ParticipationThreshold()
 
     /** Fact value must be strictly less than [value]. */
-    data class LessThan(override val value: ULong) : ParticipationThreshold()
+    data class LessThan(
+        override val value: ULong,
+    ) : ParticipationThreshold()
 
     /** Fact value must be greater than or equal to [value]. */
-    data class AtLeast(override val value: ULong) : ParticipationThreshold()
+    data class AtLeast(
+        override val value: ULong,
+    ) : ParticipationThreshold()
 
     /** Fact value must be less than or equal to [value]. */
-    data class AtMost(override val value: ULong) : ParticipationThreshold()
+    data class AtMost(
+        override val value: ULong,
+    ) : ParticipationThreshold()
 
     /** Fact value must equal [value] exactly. */
-    data class Equals(override val value: ULong) : ParticipationThreshold()
+    data class Equals(
+        override val value: ULong,
+    ) : ParticipationThreshold()
 }
 
 /**
@@ -307,10 +317,15 @@ object ParticipationThresholdSerializer : KSerializer<ParticipationThreshold> {
         val amount = jsonDecoder.json.decodeFromJsonElement(ULong.serializer(), element)
         return when (tag) {
             "GreaterThan" -> ParticipationThreshold.GreaterThan(amount)
+
             "LessThan" -> ParticipationThreshold.LessThan(amount)
+
             "AtLeast" -> ParticipationThreshold.AtLeast(amount)
+
             "AtMost" -> ParticipationThreshold.AtMost(amount)
+
             "Equals" -> ParticipationThreshold.Equals(amount)
+
             else -> throw SerializationException(
                 "no known ParticipationThreshold operator key: $tag",
             )
@@ -427,6 +442,7 @@ private fun encodeCapabilityRequirementElement(requirement: CapabilityRequiremen
                 put("trusted_verifiers", JsonArray(emptyList()))
                 put("retry_cap", JsonNull)
             }
+
             is CapabilityRequirement.ChallengeVerified -> {
                 put("verification_level", "ChallengeVerified")
                 put("trusted_verifiers", buildJsonArray { requirement.trustedVerifiers.forEach { add(it) } })

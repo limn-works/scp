@@ -45,7 +45,9 @@ class McpAllowlistTest {
         runBlocking {
             val bridge =
                 works.limn.scp.bridge.CoroutineBridge(
-                    nativeBindings = works.limn.scp.conformance.ConformanceStubBindings(),
+                    nativeBindings =
+                        works.limn.scp.conformance
+                            .ConformanceStubBindings(),
                     ioDispatcher = kotlinx.coroutines.Dispatchers.IO,
                     cpuDispatcher = kotlinx.coroutines.Dispatchers.Default,
                 )

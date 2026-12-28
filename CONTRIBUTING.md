@@ -78,7 +78,7 @@ Each commit should be independently revertible. Never bundle unrelated changes.
 
 ### Kotlin
 
-- Kotlin 2.x, JDK 17 via mise (`eval "$(mise env)"` before Gradle commands)
+- Kotlin 2.x, JDK 21 via mise (`eval "$(mise env)"` before Gradle commands)
 - Coroutine-first, JUnit 5 for tests
 
 ### Swift

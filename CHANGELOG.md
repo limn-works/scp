@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - 2026-10-10
 
+### SDK toolchains
+
+**The Kotlin SDKs raise what an app needs to build against them.** Both libraries
+compile with Kotlin 2.5.0, whose class metadata an app's compiler reads from
+Kotlin 2.4 on. `scp-kt-android` compiles against Android 17 (`compileSdk` 37.2),
+so an app that depends on it sets the same `compileSdk` and builds with Android
+Gradle Plugin 9.1 or later. `minSdk` stays at 26 and the class files stay at
+Java 17.
+
 ### SDK member roles
 
 **Two protocol-defined roles stopped reading as governance-defined ones.**

@@ -2,7 +2,7 @@
 """Install pinned Android SDK packages from archives checked before they are unpacked.
 
 `action.yml` beside this file is the one caller in CI. Each argument is an SDK package
-path as sdkmanager spells it (`ndk;27.3.13750724`); PINS below must name it.
+path as sdkmanager spells it (`ndk;30.0.16248370`); PINS below must name it.
 
 WHY NOT `sdkmanager --install`. sdkmanager unpacks what it downloaded without a check
 that reaches the job: on 2026-10-20 job 118835960956 died on `Error on ZipFile unknown
@@ -36,11 +36,10 @@ requested package appears at its pinned revision; a later `sdkmanager --install`
 same package downloads nothing.
 
 WHY A PACKAGE ALREADY AT ITS PINNED REVISION IS KEPT. The ubuntu-24.04 runner image
-preinstalls `platforms;android-36`, `platform-tools` 37.0.1 and `ndk;27.3.13750724` (its
-default NDK, which is why the repository pins that NDK). A directory whose
-`source.properties` already names the pinned revision came with the image, not from a
-download in this job, so it stays and nothing is fetched for it. The image is trusted as
-its JDK and its command-line tools are. Rule `verified-download` of
+preinstalls `platforms;android-37.2`, `platform-tools` 37.0.3 and
+`ndk;30.0.16248370`. A directory whose `source.properties` already names the pinned
+revision came with the image, not from a download in this job, so it stays and nothing is
+fetched for it. The image is trusted as its JDK and its command-line tools are. Rule `verified-download` of
 scripts/tests/ci-gate/ci_gate_selftest.py fails any job in which a step before this one
 writes under the SDK root, so nothing but the image can put a directory there. When an
 image update drops one of these packages, or ships it at another revision or at one
@@ -90,37 +89,37 @@ class Pin(NamedTuple):
 
 
 PINS: dict[str, Pin] = {
-    # Computed on 2026-12-27. manifest SHA-1 2c1a80dd4d9f7d0e6dd336ec603d9b5c55a6f576
-    "platforms;android-36": Pin(
+    # Computed on 2026-12-28. manifest SHA-1 d52b3062af96f7c4dfdca5a479cd1db33ae83762
+    "platforms;android-37.2": Pin(
         "2",
-        "platform-36_r02.zip",
-        65878410,
-        "37607369a28c5b640b3a7998868d45898ebcb777565a0e85f9acf36f29631d2e",
+        "platform-37.2_r02.zip",
+        68094624,
+        "17af98ec1427a1fed9ea278184aba71e53b87eca103655602f9fc64ef11ea4d3",
     ),
-    # NDK r27d. manifest SHA-1 22105e410cf29afcf163760cc95522b9fb981121
-    "ndk;27.3.13750724": Pin(
-        "27.3.13750724",
-        "android-ndk-r27d-linux.zip",
-        663956036,
-        "601246087a682d1944e1e16dd85bc6e49560fe8b6d61255be2829178c8ed15d9",
-        "NDK (Side by side) 27.3.13750724",
+    # NDK r30. Computed on 2026-12-28.
+    # manifest SHA-1 5107f898313790e449e87eee2183d9a20602dee9
+    "ndk;30.0.16248370": Pin(
+        "30.0.16248370",
+        "android-ndk-r30-linux.zip",
+        738633529,
+        "753611f410d002cfcd3f3dc2ef49aad532089d3180b436c060a90bf0fcb64df2",
+        "NDK (Side by side) 30.0.16248370",
     ),
-    # manifest SHA-1 477254aa5f903c15cf51001717bdf347fb6b53e0
+    # Computed on 2026-12-28. manifest SHA-1 e1579b288a7ae4e9bc28dedec6a154d78b3c04ed
     "platform-tools": Pin(
-        "37.0.1",
-        "platform-tools_r37.0.1-linux.zip",
-        9054187,
-        "d230f13842f60f782a8645f9c813f8f845bf36089ea7289f28c48f17979313f1",
+        "37.0.3",
+        "platform-tools_r37.0.3-linux.zip",
+        9571024,
+        "214548146cadb2ca3508143d8a1d4be4c59de5bb837253e3ede89ed74cf450d1",
         "Android SDK Platform-Tools",
     ),
-    # The stable channel's emulator on 2026-11-02, the one the emulator runner action
-    # installed as "latest" until this pin replaced it.
-    # manifest SHA-1 f41f9e31eb5ca64926603c03265c50bbc0ff4172
+    # The stable channel's emulator on 2026-12-28, the date its SHA-256 was computed.
+    # manifest SHA-1 5f7314368fc6c05c937f6991bb4106214dc389e7
     "emulator": Pin(
-        "37.2.13",
-        "emulator-linux_x64-16740729.zip",
-        349658551,
-        "cbc7c3cfb83220b8a0f9c513fdab557712e74d339ec19ddffa43f23350ae9bdd",
+        "37.3.10",
+        "emulator-linux_x64-16970787.zip",
+        350068887,
+        "a4405349d8a9c52136ab7861e5331dc40e85574bd91cb8889a298a2ff4c52e26",
         "Android Emulator",
     ),
     # The manifest lists this archive as revision 11; its source.properties records 10.

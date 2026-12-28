@@ -162,11 +162,21 @@ private fun StringBuilder.appendJsonStrings(values: List<String>) {
         append('"')
         for (unit in value) {
             when {
-                unit == '"' -> append("\\\"")
-                unit == '\\' -> append("\\\\")
-                unit < ' ' || Character.isSurrogate(unit) ->
+                unit == '"' -> {
+                    append("\\\"")
+                }
+
+                unit == '\\' -> {
+                    append("\\\\")
+                }
+
+                unit < ' ' || Character.isSurrogate(unit) -> {
                     append("\\u").append(unit.code.toString(HEX).padStart(4, '0'))
-                else -> append(unit)
+                }
+
+                else -> {
+                    append(unit)
+                }
             }
         }
         append('"')

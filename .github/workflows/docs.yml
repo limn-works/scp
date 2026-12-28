@@ -31,7 +31,7 @@
 #   Python     — sphinx (autodoc + napoleon)
 #   TypeScript — typedoc
 #   Swift      — DocC (runs in build-matrix.yml; requires XCFramework binary)
-#   Kotlin     — Dokka (./gradlew dokkaHtml)
+#   Kotlin     — Dokka (./gradlew dokkaGeneratePublicationHtml)
 
 name: SDK Docs
 
@@ -339,10 +339,10 @@ jobs:
       - uses: ./.github/actions/toolcache-setup
         with:
           tool: java
-          version: "17"
+          version: "21"
       - name: Generate Dokka
         working-directory: bindings/kotlin
-        run: ./gradlew :scp-kt:dokkaHtml
+        run: ./gradlew :scp-kt:dokkaGeneratePublicationHtml
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: docs-kotlin

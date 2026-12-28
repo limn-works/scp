@@ -147,7 +147,7 @@ Omit `ttlSeconds` and the session persists for the lifetime of the context; set 
 Generated from source via KDoc / Dokka. Build locally:
 
 ```bash
-./gradlew dokkaHtml
+./gradlew dokkaGeneratePublicationHtml
 ```
 
 Published API docs are generated on every release by CI.

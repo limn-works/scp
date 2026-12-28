@@ -146,9 +146,8 @@ public data class OutletStreamChunk(
             )
         }
 
-        private fun malformed(): OutletProtocolError {
-            return sdkProtocolViolation("malformed outlet stream chunk from bridge: invalid frame")
-        }
+        private fun malformed(): OutletProtocolError =
+            sdkProtocolViolation("malformed outlet stream chunk from bridge: invalid frame")
 
         /**
          * Renders a `serde_bytes` field — a JSON array of `u8` under
@@ -157,15 +156,22 @@ public data class OutletStreamChunk(
          */
         private fun jsonBytesToHex(el: JsonElement?): String =
             when (el) {
-                is JsonPrimitive -> if (el.isString) el.content else ""
-                is JsonArray ->
+                is JsonPrimitive -> {
+                    if (el.isString) el.content else ""
+                }
+
+                is JsonArray -> {
                     buildString {
                         for (item in el) {
                             append(HEX[(item.jsonPrimitive.int ushr 4) and 0xF])
                             append(HEX[item.jsonPrimitive.int and 0xF])
                         }
                     }
-                else -> ""
+                }
+
+                else -> {
+                    ""
+                }
             }
 
         private const val HEX = "0123456789abcdef"
@@ -427,13 +433,17 @@ public class InvocationHandle internal constructor(
                 // still return the terminal chunk so a collector observes it.
                 closed = true
                 when (chunk.kind) {
-                    "end" -> aggregateResult = Aggregate.fromEndPayload(chunk.payload)
-                    "error" ->
+                    "end" -> {
+                        aggregateResult = Aggregate.fromEndPayload(chunk.payload)
+                    }
+
+                    "error" -> {
                         terminalError =
                             outletBridgeError(
                                 code = chunk.payload["code"]?.jsonPrimitive?.contentOrNull ?: "SCP-OUTLET-6000",
                                 msg = chunk.payload["message"]?.jsonPrimitive?.contentOrNull ?: "outlet stream error",
                             )
+                    }
                 }
             }
             return chunk
@@ -640,9 +650,10 @@ internal class ScpStreamingSagaNative(
             )
         }
 
-    override suspend fun outletStreamingSagaPollNext(sagaId: String): ByteArray? {
-        return scp.callNative { it.outletStreamingSagaPollNext(sagaId = sagaId) }
-    }
+    override suspend fun outletStreamingSagaPollNext(sagaId: String): ByteArray? =
+        scp.callNative {
+            it.outletStreamingSagaPollNext(sagaId = sagaId)
+        }
 }
 
 /**
@@ -818,13 +829,17 @@ public class StreamingSagaHandle internal constructor(
                 // still return the terminal chunk so a collector observes it.
                 closed = true
                 when (chunk.kind) {
-                    "end" -> aggregateResult = Aggregate.fromEndPayload(chunk.payload)
-                    "error" ->
+                    "end" -> {
+                        aggregateResult = Aggregate.fromEndPayload(chunk.payload)
+                    }
+
+                    "error" -> {
                         terminalError =
                             outletBridgeError(
                                 code = chunk.payload["code"]?.jsonPrimitive?.contentOrNull ?: "SCP-OUTLET-6000",
                                 msg = chunk.payload["message"]?.jsonPrimitive?.contentOrNull ?: "outlet stream error",
                             )
+                    }
                 }
             }
             return chunk

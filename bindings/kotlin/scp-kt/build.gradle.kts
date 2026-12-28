@@ -1,7 +1,7 @@
 plugins {
     kotlin("jvm")
     kotlin("plugin.serialization")
-    id("org.jlleitschuh.gradle.ktlint") version "12.2.0"
+    id("org.jlleitschuh.gradle.ktlint") version "15.0.1"
     id("io.gitlab.arturbosch.detekt") version "1.23.8"
     id("org.jetbrains.dokka")
     id("maven-publish")
@@ -16,22 +16,29 @@ repositories {
 }
 
 kotlin {
-    jvmToolchain(17)
+    // The newest LTS release detekt 1.23.8, the newest stable detekt, runs on.
+    jvmToolchain(21)
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+    }
 }
 
 java {
+    // Consumers run the published classes on Java 17 or newer.
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
     withJavadocJar()
     withSourcesJar()
 }
 
 dependencies {
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.0")
-    implementation("net.java.dev.jna:jna:5.18.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
+    implementation("net.java.dev.jna:jna:5.19.1")
 
     testImplementation("org.jetbrains.kotlin:kotlin-test-junit5")
-    testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine:5.11.4")
-    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+    testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine:6.1.3")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
 }
 
 // Directory `generateUniffiBindings` writes the generated Kotlin bindings into.
@@ -158,6 +165,15 @@ detekt {
     buildUponDefaultConfig = true
 }
 
+// detekt reads the sources at the level `compilerOptions` compiles them for. Its default is
+// the version of the JDK that runs Gradle.
+tasks.withType<io.gitlab.arturbosch.detekt.Detekt>().configureEach {
+    jvmTarget = "17"
+}
+tasks.withType<io.gitlab.arturbosch.detekt.DetektCreateBaselineTask>().configureEach {
+    jvmTarget = "17"
+}
+
 // Exclude UniFFI-generated bindings from detekt analysis. The generated
 // `src/main/kotlin/works/limn/scp/internal/uniffi/scp/scp.kt` file is
 // produced by `./scripts/generate-uniffi-kotlin.sh` and necessarily
@@ -189,6 +205,7 @@ tasks.withType<io.gitlab.arturbosch.detekt.DetektCreateBaselineTask>().configure
 // declarations etc.). Same CI / local divergence as detekt: CI doesn't
 // generate before lint, so we only hit this locally.
 ktlint {
+    version.set("1.8.0")
     filter {
         exclude { element -> element.file.path.contains("/internal/uniffi/") }
     }
@@ -208,15 +225,17 @@ tasks.matching { it.name.startsWith("runKtlint") }.configureEach {
 // Dokka reads the main source tree to build the published Kotlin API reference,
 // so the ordering rule covers every Dokka task. `suppressedFiles` drops the
 // generated tree from the reference, because UniFFI emits public declarations
-// in package `uniffi.scp`: a `./gradlew build dokkaHtml` renders that package
-// into the reference, while `./gradlew dokkaHtml` alone leaves it out, and the
+// in package `uniffi.scp`: a `./gradlew build dokkaGeneratePublicationHtml` renders that package
+// into the reference, while `./gradlew dokkaGeneratePublicationHtml` alone leaves it out, and the
 // suppression makes both runs render the same API. The suppression is also what
 // leaves Dokka reading none of what the generator writes, which is what makes
-// `mustRunAfter` the right edge here.
-tasks.withType<org.jetbrains.dokka.gradle.AbstractDokkaTask>().configureEach {
+// `mustRunAfter` the right edge here. The plugin still registers its disabled 1.x
+// tasks, such as `dokkaHtml`, whose type is not the 2.x `DokkaBaseTask`, so the
+// name selects them all.
+tasks.matching { it.name.startsWith("dokka") }.configureEach {
     mustRunAfter("generateUniffiBindings")
 }
-tasks.withType<org.jetbrains.dokka.gradle.AbstractDokkaLeafTask>().configureEach {
+dokka {
     dokkaSourceSets.configureEach {
         suppressedFiles.from(uniffiBindingsDir)
     }
@@ -269,7 +288,8 @@ listOf("sourcesJar", "kotlinSourcesJar").forEach { sourcesJarTask ->
 // property or a gradle.properties file sets it and the command line does not.
 // ---------------------------------------------------------------------------
 val uniffiCargoFeatures: String =
-    generateSequence(gradle) { it.parent }.last()
+    generateSequence(gradle) { it.parent }
+        .last()
         .startParameter.projectProperties["scp.uniffi.cargoFeatures"] ?: ""
 val resolvedUniffiCargoFeatures: String = providers.gradleProperty("scp.uniffi.cargoFeatures").getOrElse("")
 if (resolvedUniffiCargoFeatures != uniffiCargoFeatures) {
@@ -301,7 +321,8 @@ tasks.register<Exec>("generateUniffiBindings") {
     // directory. Any value but `true` or `false` fails too.
     val prebuiltBindings = uniffiPrebuiltBindings
     when (prebuiltBindings) {
-        "false" -> Unit
+        "false" -> {}
+
         "true" -> {
             val generatedBindings = uniffiBindingsDir.resolve("uniffi/scp/scp.kt")
             if (!generatedBindings.isFile) {
@@ -310,13 +331,26 @@ tasks.register<Exec>("generateUniffiBindings") {
                 )
             }
         }
-        else -> throw GradleException(
-            "scp.uniffi.prebuiltBindings is '$prebuiltBindings'; it takes true or false",
-        )
+
+        else -> {
+            throw GradleException(
+                "scp.uniffi.prebuiltBindings is '$prebuiltBindings'; it takes true or false",
+            )
+        }
     }
     onlyIf("scp.uniffi.prebuiltBindings is not true") { prebuiltBindings != "true" }
-    inputs.files(fileTree(rootProject.projectDir.parentFile.parentFile.resolve("crates/scp-ffi/uniffi/src")))
-    inputs.files(fileTree(rootProject.projectDir.parentFile.parentFile.resolve("crates/scp-ffi/common/src")))
+    inputs.files(
+        fileTree(
+            rootProject.projectDir.parentFile.parentFile
+                .resolve("crates/scp-ffi/uniffi/src"),
+        ),
+    )
+    inputs.files(
+        fileTree(
+            rootProject.projectDir.parentFile.parentFile
+                .resolve("crates/scp-ffi/common/src"),
+        ),
+    )
     outputs.dir(uniffiBindingsDir)
 }
 
@@ -349,7 +383,10 @@ val uniffiPublishGuard: (TaskExecutionGraph, Project, String) -> Unit = { graph,
     val pending = ArrayDeque(publishTasks)
     while (pending.isNotEmpty()) {
         val current = pending.removeFirst()
-        current.taskDependencies.getDependencies(current).filter(publishDependencies::add).forEach(pending::addLast)
+        current.taskDependencies
+            .getDependencies(current)
+            .filter(publishDependencies::add)
+            .forEach(pending::addLast)
     }
     val missingTasks =
         (setOf(generateUniffiBindingsPath, compileKotlinPath, ownerCompilePath) + publishDependencies.map { it.path })
@@ -458,9 +495,9 @@ tasks.register("checkUniffiBindingsOrdering") {
             projectTasks
                 .filter { it.name != generator.name && it.name != gateName }
                 .filter { candidate ->
-                    candidate.inputs.files.files.any { it.toPath().startsWith(kotlinSourceRoot) }
-                }
-                .filterNot { isOrderedAfter(it, generator) }
+                    candidate.inputs.files.files
+                        .any { it.toPath().startsWith(kotlinSourceRoot) }
+                }.filterNot { isOrderedAfter(it, generator) }
                 .map { it.path }
                 .sorted()
         require(unordered.isEmpty()) {

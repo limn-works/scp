@@ -111,7 +111,9 @@ object Capability {
  *
  * @property rawValue Wire-format string passed to the FFI bridge.
  */
-enum class CustodyType(val rawValue: String) {
+enum class CustodyType(
+    val rawValue: String,
+) {
     /**
      * The encrypted key file at `$HOME/.scp/keys.bin`, sealed with Argon2id and
      * AES-256-GCM under the passphrase in the `SCP_KEY_PASSPHRASE` environment
@@ -604,11 +606,19 @@ private fun contentPathCharError(path: String): String? {
 /** Checks structural rules (prefix, length, trailing slash, segments). */
 private fun contentPathStructureError(path: String): String? =
     when {
-        !path.startsWith("/") -> "ContentPath must start with '/'"
-        path.toByteArray(Charsets.UTF_8).size > MAX_CONTENT_PATH_BYTES ->
+        !path.startsWith("/") -> {
+            "ContentPath must start with '/'"
+        }
+
+        path.toByteArray(Charsets.UTF_8).size > MAX_CONTENT_PATH_BYTES -> {
             "ContentPath exceeds $MAX_CONTENT_PATH_BYTES bytes"
-        path.length > 1 && path.endsWith("/") -> "ContentPath must not have trailing slash (except root '/')"
-        else ->
+        }
+
+        path.length > 1 && path.endsWith("/") -> {
+            "ContentPath must not have trailing slash (except root '/')"
+        }
+
+        else -> {
             path.split("/").drop(1).firstNotNullOfOrNull { segment ->
                 when (segment) {
                     "." -> "ContentPath must not contain '.' segments"
@@ -616,6 +626,7 @@ private fun contentPathStructureError(path: String): String? =
                     else -> null
                 }
             }
+        }
     }
 
 /**
@@ -652,9 +663,18 @@ private fun mimeTypeControlCharError(contentType: String): String? {
  */
 private fun mimeTypeStructureError(contentType: String): String? =
     when {
-        contentType.isEmpty() -> "MimeType must not be empty"
-        contentType.contains(";") -> "MimeType must not contain parameters (';' not allowed)"
-        contentType.count { it == '/' } != 1 -> "MimeType must be 'type/subtype' (exactly one '/')"
+        contentType.isEmpty() -> {
+            "MimeType must not be empty"
+        }
+
+        contentType.contains(";") -> {
+            "MimeType must not contain parameters (';' not allowed)"
+        }
+
+        contentType.count { it == '/' } != 1 -> {
+            "MimeType must be 'type/subtype' (exactly one '/')"
+        }
+
         else -> {
             val parts = contentType.split("/", limit = 2)
             if (parts.size != 2 || parts[0].isEmpty() || parts[1].isEmpty()) {
@@ -694,12 +714,21 @@ internal fun mimeTypeRefusal(contentType: String): String? =
 /** Returns an error message if the deploy ID is invalid, null otherwise. */
 private fun deployIdError(deployId: String): String? =
     when {
-        deployId.isEmpty() -> "deploy_id must not be empty"
-        deployId.toByteArray(Charsets.UTF_8).size > MAX_DEPLOY_ID_BYTES ->
+        deployId.isEmpty() -> {
+            "deploy_id must not be empty"
+        }
+
+        deployId.toByteArray(Charsets.UTF_8).size > MAX_DEPLOY_ID_BYTES -> {
             "deploy_id exceeds $MAX_DEPLOY_ID_BYTES bytes"
-        !DEPLOY_ID_REGEX.matches(deployId) ->
+        }
+
+        !DEPLOY_ID_REGEX.matches(deployId) -> {
             "deploy_id must be ASCII alphanumeric, '-', or '_'"
-        else -> null
+        }
+
+        else -> {
+            null
+        }
     }
 
 /**
@@ -759,7 +788,9 @@ private fun unknownGovernanceName(
  * Each [rawValue] is the name `governance_action_result_name` gives one
  * variant of `scp_core::context::state::GovernanceActionResult`.
  */
-enum class GovernanceActionResult(val rawValue: String) {
+enum class GovernanceActionResult(
+    val rawValue: String,
+) {
     MEMBER_ADDED("MemberAdded"),
     MEMBER_REMOVED("MemberRemoved"),
     ROLE_CHANGED("RoleChanged"),
@@ -811,7 +842,9 @@ enum class GovernanceActionResult(val rawValue: String) {
  * Each [rawValue] is the name `proposal_status_name` gives one variant of
  * `scp_core::context::governance::ProposalStatus`.
  */
-enum class ProposalStatus(val rawValue: String) {
+enum class ProposalStatus(
+    val rawValue: String,
+) {
     PENDING("Pending"),
     APPROVED("Approved"),
     REJECTED("Rejected"),
@@ -839,7 +872,9 @@ enum class ProposalStatus(val rawValue: String) {
  * Each [rawValue] is the name `rejection_reason_name` gives one variant of
  * `scp_core::context::governance::RejectionReason`.
  */
-enum class RejectionReason(val rawValue: String) {
+enum class RejectionReason(
+    val rawValue: String,
+) {
     ADMIN_REJECTED("AdminRejected"),
     MAJORITY_REJECTED("MajorityRejected"),
     UNANIMITY_BROKEN("UnanimityBroken"),
