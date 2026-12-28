@@ -101,13 +101,9 @@ fn now_secs() -> u64 {
     scp_clock::Clock::now_secs(&scp_clock::SystemClock)
 }
 
-/// A URL nothing listens on.
-fn dead_url() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    format!("ws://{addr}/scp/v1")
-}
+/// A URL nothing listens on. No ephemeral bind returns port 1, so no relay that a
+/// test in another process starts can take it.
+const DEAD_URL: &str = "ws://127.0.0.1:1/scp/v1";
 
 fn new_contacts() -> Contacts {
     Arc::new(StorageRelayContactStore::new(Arc::new(
@@ -351,7 +347,7 @@ async fn nothing_buffered_gives_no_data() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreachable_relay_fails_the_wake() {
-    let url = dead_url();
+    let url = DEAD_URL.to_owned();
     let m = members("push-wake-unreachable", vec![url.clone()]).await;
     let (core, contacts) = bob_core(&m.bob.manager);
     let old = backdate(&contacts, &m.ctx_id).await;
@@ -1470,7 +1466,7 @@ async fn a_dead_relay_fails_only_the_context_it_serves() {
     let (relay, url) = start_relay().await;
     let m = members("push-wake-dead-only-b-a", vec![url.clone()]).await;
     let ctx_b = "push-wake-dead-only-b-b";
-    m.add_context(ctx_b, vec![dead_url()]).await;
+    m.add_context(ctx_b, vec![DEAD_URL.to_owned()]).await;
     m.publish_from_alice(&url).await;
     let (core, contacts) = bob_core(&m.bob.manager);
     let old_a = backdate(&contacts, &m.ctx_id).await;
