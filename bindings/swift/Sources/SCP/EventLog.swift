@@ -8,11 +8,45 @@ import Foundation
 //   epoch (optional), timestamp, signature (hex)
 //
 // The event-log query and proof are `SCP` methods (``SCP/eventLogQuery(handle:filterJson:)``
-// and ``SCP/eventLogVerify(handle:claimJson:)`` in Scp.swift): ADR-048 section 7
+// and ``SCP/eventLogVerify(handle:claim:)`` in Scp.swift): ADR-048 section 7
 // collapses the `EventLog` namespace class to no methods. This file keeps the
-// checkpoint helpers, each of which forwards to one `SCP` method.
+// ``EventClaim`` the proof takes and the checkpoint helpers, each of which
+// forwards to one `SCP` method.
 //
 // See ADR-011 acceptance criterion 8 in `.docs/adrs/phase-2.md`.
+
+// MARK: - EventClaim
+
+/// A claim about a context's event log, with the head the caller trusts.
+///
+/// Every field is required: the head (`treeSize` leaves, Merkle root `root`
+/// as 32 bytes of lowercase hex) comes from a checkpoint or a member the
+/// caller trusts, never from the prover (`07-trust-validation-and-capabilities.md`
+/// §7.3.1; ADR-011 criteria 3 to 5). The same shape is Python's
+/// `InclusionClaim | AbsenceClaim`, TypeScript's `EventClaim` and Kotlin's
+/// `EventClaim`.
+public enum EventClaim: Sendable, Equatable {
+    /// The leaf at `leafIndex` is in the log at the head.
+    case inclusion(leafIndex: UInt64, treeSize: UInt64, root: String)
+    /// The event whose exact bytes `rmp_serde(Event)`, in the log's leaf form,
+    /// are `event` (lowercase hex) is not a leaf of the log at the head.
+    case absence(event: String, treeSize: UInt64, root: String)
+
+    /// The claim's JSON, in the bridge's snake-case keys.
+    func json() throws -> String {
+        let object: [String: Any] = switch self {
+        case let .inclusion(leafIndex, treeSize, root):
+            ["type": "inclusion", "leaf_index": leafIndex, "tree_size": treeSize, "root": root]
+        case let .absence(event, treeSize, root):
+            ["type": "absence", "event": event, "tree_size": treeSize, "root": root]
+        }
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        guard let json = String(bytes: data, encoding: .utf8) else {
+            throw ScpError.Validation(msg: "event claim is not UTF-8 JSON", code: "SCP-VALID-7022")
+        }
+        return json
+    }
+}
 
 // MARK: - Event Log Checkpoint (free function)
 
