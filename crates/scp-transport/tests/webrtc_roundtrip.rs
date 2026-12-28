@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use futures::StreamExt;
-use scp_core::envelope::OuterEnvelope;
+use scp_protocol::envelope::OuterEnvelope;
 use scp_transport::TransportAdapter;
 use scp_transport::error::TransportError;
 use scp_transport::traits::{BlobId, RoutingId, TransportEvent};
@@ -176,7 +176,7 @@ impl DataChannelProvider for MockDataChannelProvider {
 
 fn test_envelope() -> OuterEnvelope {
     OuterEnvelope {
-        version: scp_core::envelope::outer::SCP_OUTER_ENVELOPE_VERSION,
+        version: scp_protocol::envelope::outer::SCP_OUTER_ENVELOPE_VERSION,
         routing_id: vec![0xBB; 32],
         recipient_hint: None,
         blob_ttl: 7200,
@@ -271,7 +271,7 @@ async fn webrtc_payload_too_large_rejected() {
     let (adapter, _) = make_adapter();
 
     let large_envelope = OuterEnvelope {
-        version: scp_core::envelope::outer::SCP_OUTER_ENVELOPE_VERSION,
+        version: scp_protocol::envelope::outer::SCP_OUTER_ENVELOPE_VERSION,
         routing_id: vec![0xDD; 32],
         recipient_hint: None,
         blob_ttl: 3600,

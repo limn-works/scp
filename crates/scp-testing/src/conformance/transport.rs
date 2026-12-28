@@ -44,7 +44,7 @@ macro_rules! transport_conformance {
             use super::*;
 
             use futures::StreamExt;
-            use scp_core::envelope::outer::create_outer_envelope;
+            use scp_protocol::envelope::outer::create_outer_envelope;
             use scp_transport::traits::{BlobId, RoutingId, TransportAdapter, TransportEvent};
 
             /// Helper to build a minimal valid [`OuterEnvelope`] with the given
@@ -52,7 +52,7 @@ macro_rules! transport_conformance {
             fn make_envelope(
                 routing_id: &[u8; 32],
                 payload: &[u8],
-            ) -> scp_core::envelope::OuterEnvelope {
+            ) -> scp_protocol::envelope::OuterEnvelope {
                 create_outer_envelope(routing_id, None, 3600, payload.to_vec())
                     .expect("test envelope construction should succeed")
             }
@@ -64,7 +64,7 @@ macro_rules! transport_conformance {
             /// adapter's `send` returns and the one a queried/streamed envelope
             /// must reproduce. Hashing only `encrypted_blob` would be wrong: the
             /// relay keys on the whole envelope, not the inner ciphertext.
-            fn envelope_blob_id(env: &scp_core::envelope::OuterEnvelope) -> BlobId {
+            fn envelope_blob_id(env: &scp_protocol::envelope::OuterEnvelope) -> BlobId {
                 let bytes = env
                     .to_bytes()
                     .expect("envelope re-serialization should succeed");

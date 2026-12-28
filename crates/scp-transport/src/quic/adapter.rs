@@ -21,7 +21,7 @@
 use std::pin::Pin;
 
 use futures::Stream;
-use scp_core::envelope::OuterEnvelope;
+use scp_protocol::envelope::OuterEnvelope;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
@@ -993,7 +993,7 @@ mod tests {
     use std::time::Duration;
 
     use futures::StreamExt;
-    use scp_core::envelope::create_outer_envelope;
+    use scp_protocol::envelope::create_outer_envelope;
 
     use super::*;
     use crate::profile::TransportProfile;

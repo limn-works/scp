@@ -33,11 +33,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use scp_core::context::builder::{ContextCreationError, ContextTransportProvider};
-use scp_core::context::{ContextError, ContextParams};
-use scp_core::crypto::envelope_seal::derive_key_package_routing_id;
-use scp_core::envelope::OuterEnvelope;
+use scp_protocol::context::builder::ContextCreationError;
+use scp_protocol::context::{ContextError, ContextParams};
+use scp_protocol::crypto::envelope_seal::derive_key_package_routing_id;
+use scp_protocol::envelope::OuterEnvelope;
 use scp_protocol::envelope::outer::BlobTtl;
+use scp_runtime_types::context::transport_provider::ContextTransportProvider;
 
 use crate::traits::{BlobId, TransportAdapter};
 
@@ -123,7 +124,7 @@ impl<A: TransportAdapter + Send + Sync + 'static> RelayTransportProvider<A> {
     /// recipient-hint / version-compatibility).
     fn build_envelope(routing_id: Vec<u8>, blob: Vec<u8>) -> OuterEnvelope {
         OuterEnvelope {
-            version: scp_core::envelope::SCP_PROTOCOL_VERSION,
+            version: scp_protocol::envelope::SCP_PROTOCOL_VERSION,
             routing_id,
             recipient_hint: None,
             blob_ttl: DEFAULT_BLOB_TTL,
@@ -190,7 +191,7 @@ impl<A: TransportAdapter + Send + Sync + 'static> ContextTransportProvider
         // one around it. The `blob_ttl` is the one the runtime chose from the
         // message's type (`09-security-model.md` §9.10.2 "Blob TTL by message
         // type"); the provider never picks its own.
-        let envelope = scp_core::envelope::OuterEnvelope::frame_mls_message(
+        let envelope = scp_protocol::envelope::OuterEnvelope::frame_mls_message(
             context_id,
             None,
             ttl,

@@ -15,7 +15,7 @@
 use std::pin::Pin;
 
 use futures::Stream;
-use scp_core::envelope::OuterEnvelope;
+use scp_protocol::envelope::OuterEnvelope;
 
 use crate::error::TransportError;
 use crate::scoring::SuppressionWarning;

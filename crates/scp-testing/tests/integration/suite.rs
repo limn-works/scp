@@ -53,6 +53,7 @@ mod outlet_streaming_saga_conformance;
 mod phase5_integration;
 mod protocol_repository;
 mod pseudonym_membership_rotation;
+mod push_publisher;
 mod push_wake;
 mod reconnect_sync;
 mod saga_bridge_bootstrap;
