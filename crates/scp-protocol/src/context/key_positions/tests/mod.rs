@@ -115,6 +115,7 @@ fn every_event_type() -> Vec<EventType> {
         MemberUnblocked,
         AccessRestored,
         GovernanceReconfigured,
+        GovernanceFreezeExpired,
         HardRateLimitModified,
         EconomicPolicyLocked,
         ContextMigrationStarted,

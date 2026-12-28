@@ -2510,6 +2510,7 @@ leaf_outcomes! {
     MemberUnblocked => NotDerived,
     AccessRestored => NotDerived,
     GovernanceReconfigured => NotDerived,
+    GovernanceFreezeExpired => Unchanged,
     HardRateLimitModified => NotDerived,
     EconomicPolicyLocked => NotDerived,
     ContextMigrationStarted => NotDerived,
@@ -2550,7 +2551,7 @@ leaf_outcomes! {
 /// it.
 #[test]
 fn every_event_type_takes_the_outcome_the_table_gives() -> TestResult {
-    assert_eq!(LEAF_OUTCOMES.len(), 76);
+    assert_eq!(LEAF_OUTCOMES.len(), 77);
     for &(event_type, outcome) in LEAF_OUTCOMES {
         assert_eq!(expected_outcome(event_type), outcome);
         let mut state = threshold_roster()?;

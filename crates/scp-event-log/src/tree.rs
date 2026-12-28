@@ -488,7 +488,7 @@ pub const fn event_type_tag(event_type: &EventType) -> u16 {
         EventType::GovernanceProposalResolved => 28,
         // 29 and 30 retired: the governance conflict-detected and
         // conflict-resolved events, withdrawn with the governance freeze
-        // (ADR-066, Consequences).
+        // (ADR-031 §7 amendment 2026-10-17).
         EventType::GovernanceDeadlockRecovery => 31,
         EventType::GovernanceActionExecuted => 32,
         // Provenance event types (issue #586)
@@ -514,8 +514,7 @@ pub const fn event_type_tag(event_type: &EventType) -> u16 {
         EventType::MemberUnblocked => 48,
         EventType::AccessRestored => 49,
         EventType::GovernanceReconfigured => 50,
-        // 51 retired: GovernanceFreezeExpired, withdrawn with the governance
-        // freeze (ADR-066, Consequences).
+        EventType::GovernanceFreezeExpired => 51,
         EventType::HardRateLimitModified => 52,
         EventType::EconomicPolicyLocked => 53,
         EventType::ContextMigrationStarted => 54,
@@ -1331,14 +1330,14 @@ mod tests {
     //   - `Checkpoint` and `KeyPositionRecorded` (ADR-066) occupy 79 and 80;
     //   - tag 16 is retired (`AbsenceProofRequested`, ADR-011 amendment
     //     2026-12-27);
-    //   - tags 29, 30 and 51 are retired (the governance conflict-detected,
-    //     conflict-resolved and freeze-expired events, ADR-066 Consequences);
-    //   - all 76 tags are distinct.
+    //   - tags 29 and 30 are retired (the governance conflict-detected and
+    //     conflict-resolved events, ADR-031 §7 amendment 2026-10-17);
+    //   - all 77 tags are distinct.
     // -----------------------------------------------------------------------
 
     /// The complete `EventType` taxonomy in ADR declaration order, used to
     /// cross-check against `event_type_tag`.
-    const ALL_EVENT_TYPES: [EventType; 76] = [
+    const ALL_EVENT_TYPES: [EventType; 77] = [
         EventType::ContextCreated,
         EventType::ContextClosing,
         EventType::ContextClosed,
@@ -1387,6 +1386,7 @@ mod tests {
         EventType::MemberUnblocked,
         EventType::AccessRestored,
         EventType::GovernanceReconfigured,
+        EventType::GovernanceFreezeExpired,
         EventType::HardRateLimitModified,
         EventType::EconomicPolicyLocked,
         EventType::ContextMigrationStarted,
@@ -1420,19 +1420,18 @@ mod tests {
     #[test]
     fn all_event_type_tags_are_distinct() {
         let mut tags: Vec<u16> = ALL_EVENT_TYPES.iter().map(event_type_tag).collect();
-        assert_eq!(tags.len(), 76, "taxonomy must enumerate all 76 variants");
+        assert_eq!(tags.len(), 77, "taxonomy must enumerate all 77 variants");
         tags.sort_unstable();
         tags.dedup();
         assert_eq!(
             tags.len(),
-            76,
-            "all 76 EventType tags must be distinct (no two variants share a tag)"
+            77,
+            "all 77 EventType tags must be distinct (no two variants share a tag)"
         );
-        // Tags 16 (AbsenceProofRequested removed), 29, 30 and 51 (the
-        // governance conflict-detected, conflict-resolved and freeze-expired
-        // events removed) and 59 (PseudonymAnnounced removed) are retired; the
-        // tag space is therefore 0..=80 minus {16, 29, 30, 51, 59}. These are
-        // the only gaps.
+        // Tags 16 (AbsenceProofRequested removed), 29 and 30
+        // (the governance conflict-detected and conflict-resolved events removed)
+        // and 59 (PseudonymAnnounced removed) are retired; the tag space is
+        // therefore 0..=80 minus {16, 29, 30, 59}. These are the only gaps.
         assert!(
             !tags.contains(&59),
             "tag 59 is retired and must not be reused (PseudonymAnnounced removal)"
@@ -1442,8 +1441,8 @@ mod tests {
             "tag 16 is retired and must not be reused (AbsenceProofRequested removal)"
         );
         assert!(
-            !tags.contains(&29) && !tags.contains(&30) && !tags.contains(&51),
-            "tags 29, 30 and 51 are retired and must not be reused (governance freeze events removal)"
+            !tags.contains(&29) && !tags.contains(&30),
+            "tags 29 and 30 are retired and must not be reused (governance conflict events removal)"
         );
     }
 
@@ -1509,6 +1508,7 @@ mod tests {
         assert_eq!(event_type_tag(&EventType::MemberUnblocked), 48);
         assert_eq!(event_type_tag(&EventType::AccessRestored), 49);
         assert_eq!(event_type_tag(&EventType::GovernanceReconfigured), 50);
+        assert_eq!(event_type_tag(&EventType::GovernanceFreezeExpired), 51);
         assert_eq!(event_type_tag(&EventType::HardRateLimitModified), 52);
         assert_eq!(event_type_tag(&EventType::EconomicPolicyLocked), 53);
         assert_eq!(event_type_tag(&EventType::ContextMigrationStarted), 54);
