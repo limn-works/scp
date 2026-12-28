@@ -5310,30 +5310,44 @@ jobs:
   typescript-check:
     # Job napi-addon builds the native addon this job loads. This job runs no cargo
     # command, so it installs no Rust toolchain and reads no cargo cache.
-    needs: [changes, napi-addon]
+    # It names only `changes` in `needs`, so it is set up by the time the addon is built.
+    needs: changes
     if: >-
       github.event_name != 'push' &&
       (needs.changes.outputs.typescript == 'true' ||
       needs.changes.outputs.rust == 'true')
     name: TypeScript / check + lint + test
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 6 }}
+    permissions:
+      contents: read
+      # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
+      actions: read
     steps:
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/pinned-tool
         with:
           tool: bun
-      - name: Download NAPI native addon
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          # Into the directory the wiring step below reads, so that step keeps its
-          # one source of truth for the cdylib's path.
-          name: napi-addon-linux
-          path: target/ci-bridge
       - name: Install TypeScript dependencies
         working-directory: bindings/typescript
         run: bun install --frozen-lockfile
+      # Neither reads the addon.
+      - name: Check types and lint
+        working-directory: bindings/typescript
+        run: |
+          bun run check
+          bun run lint
+      - id: artifact-service
+        uses: ./.github/actions/artifact-service
+      - name: Wait for this run's NAPI native addon
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
+        run: >-
+          python3 scripts/ci-await-artifact.py --name napi-addon-linux
+          --producer "Bridge artifact / NAPI addon (linux)" --into target/ci-bridge
       - name: Wire NAPI addon into node_modules
         run: |
           # Determine the platform-specific package name and library filename
@@ -5416,11 +5430,9 @@ jobs:
             console.log("NAPI addon loaded, constructed through the SDK, and carries the gated methods");
             process.exit(0);
           '
-      - name: Run checks
+      - name: Run tests
         working-directory: bindings/typescript
         run: |
-          bun run check
-          bun run lint
           bun test
 
   # ── TypeScript (wasm tier) ──────────────────────────────────────────
@@ -7113,7 +7125,8 @@ jobs:
     # Jobs pyo3-module and napi-addon build the two bridges this harness drives. This
     # job runs no cargo command, so it installs no Rust toolchain and reads no cargo
     # cache.
-    needs: [changes, pyo3-module, napi-addon]
+    # It names only `changes` in `needs`, so it is set up by the time both are built.
+    needs: changes
     if: >-
       github.event_name != 'push' &&
       (needs.changes.outputs.python == 'true' ||
@@ -7121,7 +7134,11 @@ jobs:
       needs.changes.outputs.rust == 'true')
     name: Cross-bridge runtime parity
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 6 }}
+    permissions:
+      contents: read
+      # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
+      actions: read
     steps:
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -7158,21 +7175,32 @@ jobs:
       - uses: ./.github/actions/pinned-tool
         with:
           tool: bun
-      - name: Download PyO3 native module
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: pyo3-module-linux
-          path: bindings/python/scp_sdk
-      - name: Download NAPI native addon
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: napi-addon-linux
-          path: target/ci-bridge
       - name: Python deps
         run: |
           python -m venv .venv
           source .venv/bin/activate
           pip install --require-hashes -r .github/requirements/python-test.txt
+      - name: Install TypeScript workspace deps
+        working-directory: bindings/typescript
+        run: bun install --frozen-lockfile
+      - id: artifact-service
+        uses: ./.github/actions/artifact-service
+      - name: Wait for this run's PyO3 native module
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
+        run: >-
+          python3 scripts/ci-await-artifact.py --name pyo3-module-linux
+          --producer "Bridge artifact / PyO3 module (linux)" --into bindings/python/scp_sdk
+      - name: Wait for this run's NAPI native addon
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
+        run: >-
+          python3 scripts/ci-await-artifact.py --name napi-addon-linux
+          --producer "Bridge artifact / NAPI addon (linux)" --into target/ci-bridge
       # See the step of this name in job python-test for the skip-on-absence defect it
       # closes.
       - name: Assert the downloaded extension imports, constructs, and carries the gated methods
@@ -7193,9 +7221,6 @@ jobs:
               raise SystemExit('the native SCP class is missing ' + ', '.join(missing) + ', so this extension was built without the feature that method needs')
           print('PyO3 extension carries the gated methods')
           "
-      - name: Install TypeScript workspace deps
-        working-directory: bindings/typescript
-        run: bun install --frozen-lockfile
       - name: Wire NAPI addon into node_modules
         run: |
           ARCH=$(uname -m)
