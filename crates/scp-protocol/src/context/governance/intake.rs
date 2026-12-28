@@ -208,6 +208,18 @@ pub enum NotExecutable {
     /// The action conflicts under spec 07 §7.3.1.1 "Conflicts".
     #[error("the action conflicts: {0:?}")]
     Conflict(GovernanceConflict),
+    /// A `LockEconomicPolicy`: no governance action sets the lock (spec 07
+    /// §7.3.1.1 step 1.3).
+    #[error("no governance action sets the economic policy lock")]
+    LockNotGovernable,
+    /// A `SetEconomicPolicy` in a context whose economic policy is locked
+    /// (`19-economic-governance.md` §19.3).
+    #[error("the context's economic policy is locked")]
+    EconomicPolicyLocked,
+    /// A `SetEconomicPolicy` whose policy sets `locked`, which only the
+    /// creator sets, at creation.
+    #[error("the action's economic policy sets locked")]
+    ActionSetsLock,
     /// The action breaks a limit or cannot apply to the state.
     #[error(transparent)]
     Limit(#[from] LimitError),
@@ -610,7 +622,18 @@ impl GovernanceIntake {
                 status: pending.status,
             });
         }
-        check_executable(pending, proposal_id, view)?;
+        let proposer = pending.record.proposer_did.to_string();
+        check_execution(
+            view.state,
+            &Execution {
+                proposal_id,
+                proposer: &proposer,
+                anchor_seq: pending.record.anchor_seq,
+                expires_epoch: pending.record.expires_epoch,
+                action: &pending.action,
+            },
+            view.governance_epoch,
+        )?;
         let requirement = required_approvals(view.state, &pending.action);
         let approvals: Vec<ApprovalRecord> = pending
             .votes
@@ -668,28 +691,46 @@ fn check_proposal(
     Ok(action)
 }
 
-/// The executability rules other than the approval count.
-fn check_executable(
-    pending: &Pending,
-    proposal_id: &ProposalId,
-    view: &ExecutabilityView<'_>,
+/// The executability rules other than the approval count, for the proposal
+/// `proposal_id` that `proposer` made of `action` at `anchor_seq`, which
+/// expires at `expires_epoch`, against `state` in a Commit sent at
+/// `governance_epoch` (spec 07 §7.3.1.1 steps 1.3, 1.5 and 2). The intake runs
+/// them when it decides a proposal is executable, and the Commit check when a
+/// Commit executes one.
+pub(crate) fn check_execution(
+    state: &GovernanceState,
+    execution: &Execution<'_>,
+    governance_epoch: u64,
 ) -> Result<(), NotExecutable> {
-    let state = view.state;
+    let Execution {
+        proposal_id,
+        proposer,
+        anchor_seq,
+        expires_epoch,
+        action,
+    } = *execution;
     if state.executed().contains(proposal_id) {
         return Err(NotExecutable::AlreadyExecuted);
     }
-    let record = &pending.record;
-    if record.expires_epoch < view.governance_epoch {
-        return Err(NotExecutable::ProposalExpired {
-            expires_epoch: record.expires_epoch,
-        });
+    if expires_epoch < governance_epoch {
+        return Err(NotExecutable::ProposalExpired { expires_epoch });
     }
-    let proposer = record.proposer_did.to_string();
-    if !state.holds(&proposer, &Capability::GovernancePropose) {
+    if !state.holds(proposer, &Capability::GovernancePropose) {
         return Err(NotExecutable::ProposerLacksPropose);
     }
-    let action = &pending.action;
     action.check_model(state.model())?;
+    match action {
+        GovernanceAction::LockEconomicPolicy => return Err(NotExecutable::LockNotGovernable),
+        GovernanceAction::SetEconomicPolicy { policy } => {
+            if state.economic_policy().is_some_and(|held| held.locked) {
+                return Err(NotExecutable::EconomicPolicyLocked);
+            }
+            if policy.locked {
+                return Err(NotExecutable::ActionSetsLock);
+            }
+        }
+        _ => {}
+    }
     let recorded = matches!(
         action,
         GovernanceAction::ModifyCeiling { .. } | GovernanceAction::SetEconomicPolicy { .. }
@@ -697,21 +738,36 @@ fn check_executable(
     if recorded && !state.is_recorded(proposal_id) {
         return Err(NotExecutable::NotRecorded);
     }
-    if let Some(conflict) = state.conflicts(action, record.anchor_seq) {
+    if let Some(conflict) = state.conflicts(action, anchor_seq) {
         return Err(NotExecutable::Conflict(conflict));
     }
     let after = check_action_limits(state, action)?;
-    check_single_admin(state, &after, &proposer)?;
+    check_single_admin(state, &after, proposer)?;
     if matches!(state.model(), GovernanceModelConfig::SingleAdmin { .. })
         && let Some(capability) = act_capabilities(action)
             .iter()
-            .find(|capability| !state.holds(&proposer, capability))
+            .find(|capability| !state.holds(proposer, capability))
     {
         return Err(NotExecutable::ProposerLacksCapability {
             capability: capability.clone(),
         });
     }
     Ok(())
+}
+
+/// One proposal as [`check_execution`] reads it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Execution<'a> {
+    /// The proposal ID recomputed from the record.
+    pub(crate) proposal_id: &'a ProposalId,
+    /// The proposer's identifier, in text form.
+    pub(crate) proposer: &'a str,
+    /// The record's `anchor_seq`.
+    pub(crate) anchor_seq: u64,
+    /// The record's `expires_epoch`.
+    pub(crate) expires_epoch: u64,
+    /// The decoded action.
+    pub(crate) action: &'a GovernanceAction,
 }
 
 /// Whether `vote`, from `voter`, counts toward a requirement whose

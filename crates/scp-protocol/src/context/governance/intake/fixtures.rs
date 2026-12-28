@@ -24,8 +24,8 @@ use zeroize::Zeroizing;
 use super::{GovernanceIntake, GovernanceIntakeConfig, MessageContext};
 use crate::context::governance::state::{GenesisGovernance, GovernanceState};
 use crate::context::governance::wire::{
-    LeafSignature, ProposalRecord, VoteChoice, VoteMessage, VoteRecord, encode_action,
-    leaf_key_hash,
+    ApprovalRecord, LeafSignature, ProposalRecord, VoteChoice, VoteMessage, VoteRecord,
+    encode_action, leaf_key_hash,
 };
 use crate::context::governance::{GovernanceAction, GovernanceModelConfig, ProposalId};
 use crate::context::outlets::OutletRegistrationPolicy;
@@ -300,6 +300,54 @@ impl World {
         self.apply(EventType::GovernanceActionExecuted, payload)
     }
 
+    /// Applies the `GovernanceProposalRecorded` leaf of `record`, as a
+    /// recording Commit appends it.
+    pub(in crate::context::governance) fn record(&mut self, record: &ProposalRecord) -> TestResult {
+        let payload = encode_payload(&(
+            record.proposer_did.to_string(),
+            record.anchor_seq,
+            serde_bytes::Bytes::new(&proposal_id(record)?),
+            serde_bytes::Bytes::new(record.action.as_bytes()),
+        ))?;
+        self.apply(EventType::GovernanceProposalRecorded, payload)
+    }
+
+    /// Appends `leaves`, which a checked Commit verified, and rebuilds the
+    /// state from genesis and the whole log.
+    pub(in crate::context::governance) fn append(&mut self, leaves: &[Event]) -> TestResult {
+        self.log.extend_from_slice(leaves);
+        self.next_seq += u64::try_from(leaves.len())?;
+        self.refold()
+    }
+
+    /// Member `n`, whose `MemberJoined` leaf a checked Commit appended,
+    /// gains its leaf in the maps.
+    pub(in crate::context::governance) fn admit_leaf(&mut self, n: u16) -> TestResult {
+        self.leaves.push(n);
+        self.rebuild_maps(&[])
+    }
+
+    /// Gives member `n`'s leaf `status` in the epoch-[`EPOCH`] map.
+    pub(in crate::context::governance) fn set_status(
+        &mut self,
+        n: u16,
+        status: LeafStatus,
+    ) -> TestResult {
+        let at = self.at(n)?;
+        let mut entries = BTreeMap::new();
+        for (index, entry) in self.maps.iter().flat_map(|(_, map)| map.iter()) {
+            let mut entry = entry.clone();
+            if index == at.leaf_index {
+                entry.status = status;
+            }
+            entries.insert(index, entry);
+        }
+        let mut maps = LeafMaps::default();
+        maps.install(EPOCH, LeafMap::new(entries))?;
+        self.maps = maps;
+        Ok(())
+    }
+
     /// Rebuilds the epoch-[`EPOCH`] leaf map: leaf `i` is the `i`th member
     /// still joined, keyed by its own leaf key, except that each
     /// `(member, key)` of `rekeyed` holds leaf key `key`.
@@ -448,6 +496,34 @@ pub(in crate::context::governance) fn proposal_id(
     record: &ProposalRecord,
 ) -> TestResult<ProposalId> {
     Ok(record.preimage(CTX).proposal_id()?)
+}
+
+/// `voter`'s signed approval of `proposal_id`, naming and signed by its own
+/// leaf key, expiring at [`EXPIRES`], as an executing Commit carries it.
+pub(in crate::context::governance) fn approval(
+    voter: u16,
+    proposal_id: &ProposalId,
+) -> TestResult<ApprovalRecord> {
+    approval_with(voter, proposal_id, EXPIRES, voter)
+}
+
+/// `voter`'s approval, expiring at `expires`, naming and signed by leaf key
+/// `key`.
+pub(in crate::context::governance) fn approval_with(
+    voter: u16,
+    proposal_id: &ProposalId,
+    expires: u64,
+    key: u16,
+) -> TestResult<ApprovalRecord> {
+    let message = VoteMessage::decode(&vote_with(
+        voter,
+        proposal_id,
+        VoteChoice::Approve,
+        expires,
+        key,
+        key,
+    )?)?;
+    Ok(ApprovalRecord::try_from(message.vote)?)
 }
 
 /// A vote message payload by `voter` on `proposal_id`, naming and signed by

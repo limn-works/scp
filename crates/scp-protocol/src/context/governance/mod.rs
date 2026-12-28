@@ -45,6 +45,7 @@
 //! See ADR-031 in `.docs/adrs/phase-6.md` for the full specification.
 
 pub mod child_params;
+pub mod commit_check;
 pub use child_params::{ProposalInput, ProposalInputError};
 pub mod event_leaf;
 pub mod every_member;
