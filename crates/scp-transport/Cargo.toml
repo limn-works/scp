@@ -172,8 +172,9 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 # node client's one connect site opened to the judged address
 # (`native::node_client`, spec §9.13), so no second HTTP stack resolves a
 # name or reads a proxy variable. All three are already in the graph through
-# reqwest.
-hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+# reqwest. `server` serves the `--self-host` website surface over HTTP/1.1
+# with no connection upgrade (`tls::WebsiteTls::serve`, spec §10.12.11).
+hyper = { version = "1", default-features = false, features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 http-body-util = "0.1"
 # Async HTTPS client for two jobs. (1) Connect-time `.well-known/scp`

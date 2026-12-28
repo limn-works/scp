@@ -2,7 +2,9 @@
 //!
 //! Provides automatic TLS certificate provisioning via the ACME protocol
 //! (RFC 8555), with support for HTTP-01 challenges. Certificates are stored
-//! in the platform [`Storage`] trait and auto-renewed 30 days before expiry.
+//! in the platform [`Storage`](scp_platform::traits::Storage) trait and
+//! auto-renewed 30 days before expiry. The ACME client, `AcmeProvider`,
+//! compiles only under the `acme` feature (a default feature).
 //!
 //! See spec section 18.6.3 for the full design:
 //! - **ACME HTTP-01 challenge**: served at `/.well-known/acme-challenge/<token>`
@@ -18,7 +20,9 @@
 //!   listener's config and [`WebsiteTls`] the `--self-host` website
 //!   surface's (§10.12.11). Both are types of `scp_transport::tls` that keep
 //!   their rustls configs there; this module builds them from a certificate,
-//!   and each surface serves only its own type.
+//!   and each surface serves only its own type. A `WebsiteTls` serves only
+//!   through `WebsiteTls::serve`, which upgrades no connection, so no
+//!   `/scp/v1` WebSocket runs over it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,7 +30,9 @@ use std::time::Duration;
 use rustls::server::ResolvesServerCert;
 use rustls::sign::CertifiedKey;
 use scp_clock::Clock;
+#[cfg(feature = "acme")]
 use scp_core::store::ProtocolRepository;
+#[cfg(feature = "acme")]
 use scp_platform::traits::Storage;
 use scp_transport::tls::{NodeTls, WebsiteTls};
 use tokio::sync::RwLock;
@@ -40,6 +46,7 @@ use zeroize::Zeroizing;
 const RENEWAL_THRESHOLD_DAYS: i64 = 30;
 
 /// How often the background renewal loop checks certificate expiry.
+#[cfg(feature = "acme")]
 const RENEWAL_CHECK_INTERVAL: Duration = Duration::from_hours(12); // 12 hours
 
 // ---------------------------------------------------------------------------
@@ -308,6 +315,9 @@ impl ResolvesServerCert for CertResolver {
 /// DNS-01 challenges can be used instead. The operator configures DNS TXT
 /// records manually or via DNS API. This is not implemented in this module
 /// but is documented here per spec section 18.6.3.
+///
+/// Compiled only under the `acme` feature.
+#[cfg(feature = "acme")]
 pub struct AcmeProvider<S: Storage> {
     /// The domain to provision a certificate for.
     domain: String,
@@ -328,6 +338,7 @@ pub struct AcmeProvider<S: Storage> {
     challenges: Arc<RwLock<std::collections::HashMap<String, String>>>,
 }
 
+#[cfg(feature = "acme")]
 impl<S: Storage> std::fmt::Debug for AcmeProvider<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AcmeProvider")
@@ -338,6 +349,7 @@ impl<S: Storage> std::fmt::Debug for AcmeProvider<S> {
     }
 }
 
+#[cfg(feature = "acme")]
 impl<S: Storage + 'static> AcmeProvider<S> {
     /// Create a new ACME provider for the given domain.
     ///
@@ -691,6 +703,34 @@ pub fn acme_challenge_router(
 // TLS accept loop for ApplicationNode::serve()
 // ---------------------------------------------------------------------------
 
+/// Serves the `--self-host` website router `app` over `WebsiteTls` (spec
+/// section 10.12.11) until `shutdown_token` is cancelled.
+///
+/// `WebsiteTls::serve` runs the handshake and HTTP/1.1 and upgrades no
+/// connection, so the `/scp/v1` WebSocket cannot run over the surface's
+/// classical groups. Each request carries its peer's
+/// `axum::extract::ConnectInfo`, which the projection rate limit reads.
+pub(crate) async fn serve_website_tls(
+    listener: tokio::net::TcpListener,
+    tls: WebsiteTls,
+    app: axum::Router,
+    shutdown_token: tokio_util::sync::CancellationToken,
+) {
+    use tower_service::Service;
+    let service = move |peer: std::net::SocketAddr| {
+        let router = app.clone();
+        hyper::service::service_fn(
+            move |mut request: axum::extract::Request<hyper::body::Incoming>| {
+                request
+                    .extensions_mut()
+                    .insert(axum::extract::ConnectInfo(peer));
+                router.clone().call(request)
+            },
+        )
+    };
+    tls.serve(listener, service, shutdown_token).await;
+}
+
 /// Serves the node's axum router over the node listener's TLS,
 /// `scp_transport::tls::NodeTls`: TLS 1.3 with X25519MLKEM768 only (spec
 /// section 9.13's listener half). It takes no other config:
@@ -726,53 +766,7 @@ pub fn acme_challenge_router(
 /// accept errors.
 pub async fn serve_tls(
     listener: tokio::net::TcpListener,
-    tls: NodeTls,
-    app: axum::Router,
-    shutdown_token: tokio_util::sync::CancellationToken,
-) -> Result<(), crate::NodeError> {
-    serve_over(listener, ListenerTls::Node(tls), app, shutdown_token).await
-}
-
-/// Serves the `--self-host` website router over `WebsiteTls` (spec
-/// section 10.12.11), with the accept loop of [`serve_tls`].
-///
-/// # Errors
-///
-/// As for [`serve_tls`].
-pub(crate) async fn serve_website_tls(
-    listener: tokio::net::TcpListener,
-    tls: WebsiteTls,
-    app: axum::Router,
-    shutdown_token: tokio_util::sync::CancellationToken,
-) -> Result<(), crate::NodeError> {
-    serve_over(listener, ListenerTls::Website(tls), app, shutdown_token).await
-}
-
-/// The TLS a listener serves with: the node listener's or the website
-/// surface's. Each wrapper runs its own handshake, so this loop never holds
-/// a rustls config.
-#[derive(Clone)]
-enum ListenerTls {
-    Node(NodeTls),
-    Website(WebsiteTls),
-}
-
-impl ListenerTls {
-    fn accept<IO>(&self, io: IO) -> tokio_rustls::Accept<IO>
-    where
-        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-    {
-        match self {
-            Self::Node(tls) => tls.accept(io),
-            Self::Website(tls) => tls.accept(io),
-        }
-    }
-}
-
-/// The TLS accept loop behind [`serve_tls`] and [`serve_website_tls`].
-async fn serve_over(
-    listener: tokio::net::TcpListener,
-    tls_acceptor: ListenerTls,
+    tls_acceptor: NodeTls,
     app: axum::Router,
     shutdown_token: tokio_util::sync::CancellationToken,
 ) -> Result<(), crate::NodeError> {
@@ -1004,6 +998,7 @@ pub fn generate_self_signed_multi(
 mod tests {
     use super::*;
     use scp_clock::Clock;
+    use scp_core::store::ProtocolRepository;
     use scp_platform::in_memory::InMemoryStorage;
 
     // -- Self-signed generation --
@@ -1240,7 +1235,7 @@ mod tests {
     /// One handshake between `server` and `client` over an in-memory duplex
     /// stream, then a one-byte write so a refusal on either side reaches the
     /// other.
-    async fn handshake(acceptor: ListenerTls, client: rustls::ClientConfig) -> Outcome {
+    async fn handshake(acceptor: NodeTls, client: rustls::ClientConfig) -> Outcome {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (client_io, server_io) = tokio::io::duplex(1 << 16);
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
@@ -1284,7 +1279,7 @@ mod tests {
             .unwrap(),
             &cert,
         );
-        let outcome = handshake(ListenerTls::Node(node), client).await;
+        let outcome = handshake(node, client).await;
         let server_error = outcome.server.expect_err("the node accepted TLS 1.2");
         assert!(
             matches!(
@@ -1316,7 +1311,7 @@ mod tests {
             .unwrap(),
             &cert,
         );
-        let outcome = handshake(ListenerTls::Node(node), client).await;
+        let outcome = handshake(node, client).await;
         let server_error = outcome
             .server
             .expect_err("the node accepted a classical group");
@@ -1352,7 +1347,7 @@ mod tests {
             .unwrap(),
             &cert,
         );
-        let outcome = handshake(ListenerTls::Node(node), client).await;
+        let outcome = handshake(node, client).await;
         let expected = (
             rustls::NamedGroup::X25519MLKEM768,
             rustls::ProtocolVersion::TLSv1_3,
@@ -1361,57 +1356,64 @@ mod tests {
         assert_eq!(outcome.client.unwrap(), expected);
     }
 
-    /// Spec section 10.12.11: the website surface gives X25519MLKEM768 to a
-    /// client that lists it and a classical group to one that does not, in
-    /// TLS 1.3 only.
+    /// Spec section 10.12.11: `serve_website_tls` serves the website router
+    /// over the website surface's TLS, negotiating X25519MLKEM768 with a
+    /// node client, and hands each request its peer's `ConnectInfo`, which
+    /// the projection rate limit reads.
     #[tokio::test]
-    async fn website_serves_x25519mlkem768_and_classical_groups_in_tls13_only() {
+    async fn serve_website_tls_serves_the_router_with_each_peer_address() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let cert = generate_self_signed("test.example.com").unwrap();
         let website = build_website_tls_config(&cert).unwrap();
-        let hybrid = handshake(
-            ListenerTls::Website(website.clone()),
-            trusting(scp_transport::tls::node_client_builder().unwrap(), &cert),
-        )
-        .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/peer",
+            axum::routing::get(
+                |axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<
+                    std::net::SocketAddr,
+                >| async move { peer.ip().to_string() },
+            ),
+        );
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let served = tokio::spawn(serve_website_tls(listener, website, app, shutdown.clone()));
+
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(trusting(
+            scp_transport::tls::node_client_builder().unwrap(),
+            &cert,
+        )));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from("test.example.com").unwrap();
+        let mut stream = connector.connect(name, tcp).await.unwrap();
         assert_eq!(
-            hybrid.server.unwrap(),
+            negotiated(stream.get_ref().1).unwrap(),
             (
                 rustls::NamedGroup::X25519MLKEM768,
                 rustls::ProtocolVersion::TLSv1_3
             )
         );
-        let classical = handshake(
-            ListenerTls::Website(website.clone()),
-            trusting(
-                scp_transport::tls::testing::client_builder(
-                    scp_transport::tls::testing::classical_groups(),
-                    &[&rustls::version::TLS13],
-                )
-                .unwrap(),
-                &cert,
-            ),
-        )
-        .await;
-        assert_eq!(
-            classical.server.unwrap(),
-            (rustls::NamedGroup::X25519, rustls::ProtocolVersion::TLSv1_3)
-        );
-        let tls12 = handshake(
-            ListenerTls::Website(website.clone()),
-            trusting(
-                scp_transport::tls::testing::client_builder(
-                    scp_transport::tls::testing::classical_groups(),
-                    &[&rustls::version::TLS12],
-                )
-                .unwrap(),
-                &cert,
-            ),
-        )
-        .await;
+        stream
+            .write_all(b"GET /peer HTTP/1.1\r\nHost: test.example.com\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        let mut chunk = [0u8; 512];
+        while !response.ends_with(b"127.0.0.1") {
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert_ne!(read, 0, "{}", String::from_utf8_lossy(&response));
+            response.extend_from_slice(&chunk[..read]);
+        }
         assert!(
-            tls12.server.is_err(),
-            "the website surface accepted TLS 1.2"
+            response.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&response)
         );
+
+        shutdown.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), served)
+            .await
+            .expect("the website listener did not stop on shutdown")
+            .unwrap();
     }
 
     #[test]
@@ -1544,205 +1546,213 @@ mod tests {
         assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
     }
 
-    // -- AcmeProvider construction --
+    /// The ACME client's tests, compiled with the `acme` feature.
+    #[cfg(feature = "acme")]
+    mod acme_provider {
+        use super::*;
 
-    #[test]
-    fn acme_provider_new_sets_defaults() {
-        let storage = Arc::new(ProtocolRepository::new_for_testing(InMemoryStorage::new()));
-        let provider = AcmeProvider::new("example.com", storage);
+        // -- AcmeProvider construction --
 
-        assert_eq!(provider.domain, "example.com");
-        assert!(provider.email.is_none());
-        assert!(provider.directory_url.contains("letsencrypt"));
-    }
+        #[test]
+        fn acme_provider_new_sets_defaults() {
+            let storage = Arc::new(ProtocolRepository::new_for_testing(InMemoryStorage::new()));
+            let provider = AcmeProvider::new("example.com", storage);
 
-    #[test]
-    fn acme_provider_with_email() {
-        let storage = Arc::new(ProtocolRepository::new_for_testing(InMemoryStorage::new()));
-        let provider = AcmeProvider::new("example.com", storage).with_email("admin@example.com");
-
-        assert_eq!(provider.email.as_deref(), Some("admin@example.com"));
-    }
-
-    #[test]
-    fn acme_provider_with_directory_url() {
-        let storage = Arc::new(ProtocolRepository::new_for_testing(InMemoryStorage::new()));
-        let provider = AcmeProvider::new("example.com", storage)
-            .with_directory_url("https://acme-staging-v02.api.letsencrypt.org/directory");
-
-        assert!(provider.directory_url.contains("staging"));
-    }
-
-    #[test]
-    fn acme_provider_with_cert_resolver() {
-        let storage = Arc::new(ProtocolRepository::new_for_testing(InMemoryStorage::new()));
-        let cert = generate_self_signed("example.com").unwrap();
-        let certs = cert.certificate_chain_der().unwrap();
-        let key = cert.private_key_der().unwrap();
-        let signing = rustls::crypto::ring::sign::any_supported_type(&key).unwrap();
-        let ck = CertifiedKey::new(certs, signing);
-        let resolver = Arc::new(CertResolver::new(ck));
-
-        let provider =
-            AcmeProvider::new("example.com", storage).with_cert_resolver(Arc::clone(&resolver));
-
-        assert!(provider.cert_resolver.is_some());
-    }
-
-    // -- ACME challenge map integration (issue #305) --
-
-    #[test]
-    fn acme_provider_challenges_returns_shared_map() {
-        let storage = Arc::new(ProtocolRepository::new_for_testing(InMemoryStorage::new()));
-        let provider = AcmeProvider::new("example.com", storage);
-
-        let challenges_a = provider.challenges();
-        let challenges_b = provider.challenges();
-
-        // Both handles point to the same underlying map.
-        assert!(Arc::ptr_eq(&challenges_a, &challenges_b));
-    }
-
-    #[tokio::test]
-    async fn acme_challenge_router_serves_from_shared_map() {
-        use axum::body::Body;
-        use http_body_util::BodyExt;
-        use tower::ServiceExt;
-
-        // Simulate the provision() flow: write to the shared challenge map,
-        // then verify the router serves the key authorization (AC6/AC7).
-        let storage = Arc::new(ProtocolRepository::new_for_testing(InMemoryStorage::new()));
-        let provider = AcmeProvider::new("example.com", storage);
-        let challenges = provider.challenges();
-
-        // Populate the challenge map as provision() would.
-        {
-            let mut map = challenges.write().await;
-            map.insert("acme-token-abc".to_owned(), "key-auth-xyz".to_owned());
+            assert_eq!(provider.domain, "example.com");
+            assert!(provider.email.is_none());
+            assert!(provider.directory_url.contains("letsencrypt"));
         }
 
-        // Build the router from the same shared map.
-        let router = acme_challenge_router(Arc::clone(&challenges));
+        #[test]
+        fn acme_provider_with_email() {
+            let storage = Arc::new(ProtocolRepository::new_for_testing(InMemoryStorage::new()));
+            let provider =
+                AcmeProvider::new("example.com", storage).with_email("admin@example.com");
 
-        let request = axum::http::Request::builder()
-            .uri("/.well-known/acme-challenge/acme-token-abc")
-            .body(Body::empty())
-            .unwrap();
+            assert_eq!(provider.email.as_deref(), Some("admin@example.com"));
+        }
 
-        let response = router.oneshot(request).await.unwrap();
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        #[test]
+        fn acme_provider_with_directory_url() {
+            let storage = Arc::new(ProtocolRepository::new_for_testing(InMemoryStorage::new()));
+            let provider = AcmeProvider::new("example.com", storage)
+                .with_directory_url("https://acme-staging-v02.api.letsencrypt.org/directory");
 
-        let content_type = response
-            .headers()
-            .get("content-type")
-            .expect("should have Content-Type header")
-            .to_str()
-            .unwrap();
-        assert_eq!(content_type, "text/plain");
+            assert!(provider.directory_url.contains("staging"));
+        }
 
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(&body[..], b"key-auth-xyz");
-    }
+        #[test]
+        fn acme_provider_with_cert_resolver() {
+            let storage = Arc::new(ProtocolRepository::new_for_testing(InMemoryStorage::new()));
+            let cert = generate_self_signed("example.com").unwrap();
+            let certs = cert.certificate_chain_der().unwrap();
+            let key = cert.private_key_der().unwrap();
+            let signing = rustls::crypto::ring::sign::any_supported_type(&key).unwrap();
+            let ck = CertifiedKey::new(certs, signing);
+            let resolver = Arc::new(CertResolver::new(ck));
 
-    /// AC8: `provision()` against a non-existent ACME server returns an error
-    /// (does not hang or panic).
-    #[tokio::test]
-    async fn provision_without_acme_server_returns_error() {
-        // instant_acme's rustls client takes the process-default provider,
-        // which rustls installs from its one compiled-in backend, ring.
-        let storage = Arc::new(ProtocolRepository::new_for_testing(InMemoryStorage::new()));
-        let provider = AcmeProvider::new("test.example.com", storage)
-            // Point to a non-existent ACME directory so it fails fast.
-            .with_directory_url("http://127.0.0.1:1/nonexistent");
+            let provider =
+                AcmeProvider::new("example.com", storage).with_cert_resolver(Arc::clone(&resolver));
 
-        let result =
-            tokio::time::timeout(std::time::Duration::from_secs(10), provider.provision()).await;
+            assert!(provider.cert_resolver.is_some());
+        }
 
-        // Must complete within timeout (no hang).
-        let provision_result = result.expect("provision() should not hang");
+        // -- ACME challenge map integration (issue #305) --
 
-        // Must return an error (no panic).
-        assert!(
-            provision_result.is_err(),
-            "provision() without ACME server should return TlsError"
-        );
-    }
+        #[test]
+        fn acme_provider_challenges_returns_shared_map() {
+            let storage = Arc::new(ProtocolRepository::new_for_testing(InMemoryStorage::new()));
+            let provider = AcmeProvider::new("example.com", storage);
 
-    /// AC6: Integration test verifying the full pipeline: `AcmeProvider`
-    /// populates the shared challenge map, and the router serves the
-    /// key authorization string correctly. Tests the fix for the three
-    /// compounding defects in issue #305.
-    #[tokio::test]
-    async fn acme_challenge_pipeline_end_to_end() {
-        use axum::body::Body;
-        use http_body_util::BodyExt;
-        use tower::ServiceExt;
+            let challenges_a = provider.challenges();
+            let challenges_b = provider.challenges();
 
-        // Create an AcmeProvider and get its shared challenge map.
-        let storage = Arc::new(ProtocolRepository::new_for_testing(InMemoryStorage::new()));
-        let provider = AcmeProvider::new("test.example.com", storage);
-        let challenges = provider.challenges();
+            // Both handles point to the same underlying map.
+            assert!(Arc::ptr_eq(&challenges_a, &challenges_b));
+        }
 
-        // Simulate what provision() does: populate the challenge map with a
-        // token → key-authorization mapping.
-        {
-            let mut map = challenges.write().await;
-            map.insert(
-                "simulated-token".to_owned(),
-                "simulated-key-auth".to_owned(),
+        #[tokio::test]
+        async fn acme_challenge_router_serves_from_shared_map() {
+            use axum::body::Body;
+            use http_body_util::BodyExt;
+            use tower::ServiceExt;
+
+            // Simulate the provision() flow: write to the shared challenge map,
+            // then verify the router serves the key authorization (AC6/AC7).
+            let storage = Arc::new(ProtocolRepository::new_for_testing(InMemoryStorage::new()));
+            let provider = AcmeProvider::new("example.com", storage);
+            let challenges = provider.challenges();
+
+            // Populate the challenge map as provision() would.
+            {
+                let mut map = challenges.write().await;
+                map.insert("acme-token-abc".to_owned(), "key-auth-xyz".to_owned());
+            }
+
+            // Build the router from the same shared map.
+            let router = acme_challenge_router(Arc::clone(&challenges));
+
+            let request = axum::http::Request::builder()
+                .uri("/.well-known/acme-challenge/acme-token-abc")
+                .body(Body::empty())
+                .unwrap();
+
+            let response = router.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .expect("should have Content-Type header")
+                .to_str()
+                .unwrap();
+            assert_eq!(content_type, "text/plain");
+
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&body[..], b"key-auth-xyz");
+        }
+
+        /// AC8: `provision()` against a non-existent ACME server returns an error
+        /// (does not hang or panic).
+        #[tokio::test]
+        async fn provision_without_acme_server_returns_error() {
+            // instant_acme's rustls client takes the process-default provider,
+            // which rustls installs from its one compiled-in backend, ring.
+            let storage = Arc::new(ProtocolRepository::new_for_testing(InMemoryStorage::new()));
+            let provider = AcmeProvider::new("test.example.com", storage)
+                // Point to a non-existent ACME directory so it fails fast.
+                .with_directory_url("http://127.0.0.1:1/nonexistent");
+
+            let result =
+                tokio::time::timeout(std::time::Duration::from_secs(10), provider.provision())
+                    .await;
+
+            // Must complete within timeout (no hang).
+            let provision_result = result.expect("provision() should not hang");
+
+            // Must return an error (no panic).
+            assert!(
+                provision_result.is_err(),
+                "provision() without ACME server should return TlsError"
             );
         }
 
-        // Build a router from the same challenge map (as build_merged_router
-        // does in serve()).
-        let router = acme_challenge_router(provider.challenges());
+        /// AC6: Integration test verifying the full pipeline: `AcmeProvider`
+        /// populates the shared challenge map, and the router serves the
+        /// key authorization string correctly. Tests the fix for the three
+        /// compounding defects in issue #305.
+        #[tokio::test]
+        async fn acme_challenge_pipeline_end_to_end() {
+            use axum::body::Body;
+            use http_body_util::BodyExt;
+            use tower::ServiceExt;
 
-        // Verify the router serves the challenge correctly.
-        let request = axum::http::Request::builder()
-            .uri("/.well-known/acme-challenge/simulated-token")
-            .body(Body::empty())
-            .unwrap();
+            // Create an AcmeProvider and get its shared challenge map.
+            let storage = Arc::new(ProtocolRepository::new_for_testing(InMemoryStorage::new()));
+            let provider = AcmeProvider::new("test.example.com", storage);
+            let challenges = provider.challenges();
 
-        let response = router.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
+            // Simulate what provision() does: populate the challenge map with a
+            // token → key-authorization mapping.
+            {
+                let mut map = challenges.write().await;
+                map.insert(
+                    "simulated-token".to_owned(),
+                    "simulated-key-auth".to_owned(),
+                );
+            }
 
-        let content_type = response
-            .headers()
-            .get("content-type")
-            .expect("should have Content-Type header")
-            .to_str()
-            .unwrap();
-        assert_eq!(content_type, "text/plain");
+            // Build a router from the same challenge map (as build_merged_router
+            // does in serve()).
+            let router = acme_challenge_router(provider.challenges());
 
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(&body[..], b"simulated-key-auth");
+            // Verify the router serves the challenge correctly.
+            let request = axum::http::Request::builder()
+                .uri("/.well-known/acme-challenge/simulated-token")
+                .body(Body::empty())
+                .unwrap();
 
-        // Verify unknown tokens return 404.
-        let request_404 = axum::http::Request::builder()
-            .uri("/.well-known/acme-challenge/unknown-token")
-            .body(Body::empty())
-            .unwrap();
-        let response_404 = router.oneshot(request_404).await.unwrap();
-        assert_eq!(response_404.status(), axum::http::StatusCode::NOT_FOUND);
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
 
-        // Verify challenge map cleanup: clear the map (as provision()
-        // does after successful issuance) and confirm router returns 404
-        // for the previously valid token.
-        {
-            let mut map = challenges.write().await;
-            map.clear();
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .expect("should have Content-Type header")
+                .to_str()
+                .unwrap();
+            assert_eq!(content_type, "text/plain");
+
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&body[..], b"simulated-key-auth");
+
+            // Verify unknown tokens return 404.
+            let request_404 = axum::http::Request::builder()
+                .uri("/.well-known/acme-challenge/unknown-token")
+                .body(Body::empty())
+                .unwrap();
+            let response_404 = router.oneshot(request_404).await.unwrap();
+            assert_eq!(response_404.status(), axum::http::StatusCode::NOT_FOUND);
+
+            // Verify challenge map cleanup: clear the map (as provision()
+            // does after successful issuance) and confirm router returns 404
+            // for the previously valid token.
+            {
+                let mut map = challenges.write().await;
+                map.clear();
+            }
+
+            let router_after_clear = acme_challenge_router(provider.challenges());
+            let request_cleared = axum::http::Request::builder()
+                .uri("/.well-known/acme-challenge/simulated-token")
+                .body(Body::empty())
+                .unwrap();
+            let response_cleared = router_after_clear.oneshot(request_cleared).await.unwrap();
+            assert_eq!(
+                response_cleared.status(),
+                axum::http::StatusCode::NOT_FOUND,
+                "cleared challenge map should no longer serve token"
+            );
         }
-
-        let router_after_clear = acme_challenge_router(provider.challenges());
-        let request_cleared = axum::http::Request::builder()
-            .uri("/.well-known/acme-challenge/simulated-token")
-            .body(Body::empty())
-            .unwrap();
-        let response_cleared = router_after_clear.oneshot(request_cleared).await.unwrap();
-        assert_eq!(
-            response_cleared.status(),
-            axum::http::StatusCode::NOT_FOUND,
-            "cleared challenge map should no longer serve token"
-        );
     }
 }

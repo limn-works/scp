@@ -1008,6 +1008,13 @@ jobs:
         # invocation selects zero tests overall: kept apart, either test
         # disappearing turns its own step red.
         run: cargo nextest run --no-tests=fail -p scp-node --test run_mode_selection -E 'test(shipped_build_refuses_ephemeral_before_the_health_probe)'
+      - name: scp-node without the acme feature refuses TlsMode::Acme
+        if: matrix.leg == 'node'
+        # The test carries `#[cfg(not(feature = "acme"))]`, and `acme` is a
+        # default feature that every other test lane keeps on, so only this
+        # `--no-default-features` build runs it. `--no-tests=fail` turns the
+        # step red if the test is renamed or compiled out.
+        run: cargo nextest run --no-tests=fail -p scp-node --no-default-features --lib -E 'test(=config::tests::a_build_without_acme_refuses_tls_mode_acme_on_a_domain)'
       - name: scp-identity create paths fail closed
         if: matrix.leg == 'identity'
         # Three manifests turn `scp-identity/testing` on, each in its own
