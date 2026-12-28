@@ -59,7 +59,8 @@ group, whose entry would not fit under the 10 GB GitHub allows the repository's 
 Such an archive also records the leg's job in ci.yml, the local actions and the runner's
 image, and `restore` leaves it packed when any of them differs. Cargo does not notice a
 change to the shell, assembler or C compiler a third-party build script starts, and the
-native-c jobs exist to run those build scripts.
+native-c jobs exist to run those build scripts. One of them compiles inside a container,
+so `save --compiled --tree` archives what that container left.
 
 The container image compiles inside `docker build`, where neither command reaches cargo. For
 it, `save --compiled` archives a target directory one clean build of the image left, with
@@ -293,6 +294,15 @@ def leg_commands(workflow: Path, name: str) -> Leg:
     return found[0]
 
 
+def deciding_lines(job: list[str]) -> list[str]:
+    """The lines of a job in ci.yml that can change what its C compilers do.
+
+    A step's `if:` can, and the job's own says only whether the job runs.
+    """
+    ignored = r"\s*(#|timeout-minutes:|- name:|artifacts:|$)|    (needs|if|name|permissions):|      (actions|contents): "
+    return [line for line in job if not re.match(ignored, line)]
+
+
 def surroundings(workflow: Path, job: str, blobs: dict[str, str]) -> dict[str, object]:
     """What decides how a job's third-party C code compiles, beyond what cargo compares."""
     text = workflow.read_text(encoding="utf-8")
@@ -300,9 +310,8 @@ def surroundings(workflow: Path, job: str, blobs: dict[str, str]) -> dict[str, o
     if not block:
         raise ValueError(f"{workflow} defines no job {job}")
     used = set(re.findall(r"uses: \./(\.github/actions/[^/\s]+)", block[0])) - NO_PART_IN_C
-    decides = [line for line in block[0].splitlines() if not re.match(r"\s*(#|timeout-minutes:|$)", line)]
     return {
-        "job": decides,
+        "job": deciding_lines(block[0].splitlines()),
         "actions": {
             path: blob
             for path, blob in blobs.items()
@@ -532,14 +541,25 @@ def save_compiled(root: Path, name: str, archive: Path, *, ours_only: bool) -> i
     return 0
 
 
-def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None, *, ours_only: bool = False) -> int:
+def save(
+    root: Path,
+    workflow: Path,
+    name: str,
+    archive: Path,
+    tree: Path | None,
+    *,
+    ours_only: bool = False,
+    compiled: bool = False,
+) -> int:
     """Run a leg's compiles and archive what they use.
+
+    With `compiled` an earlier step ran them, in a container, and the leg is the job `name`.
 
     With `ours_only` the job has just run the leg itself, so cargo compiles nothing and
     names the units the leg used. The target directory can also hold a unit of `main` that this
     change made cargo stop using, built from other sources, and only the names tell.
     """
-    job, background, commands = leg_commands(workflow, name)
+    job, background, commands = Leg(name, False, []) if compiled else leg_commands(workflow, name)
     root = root.resolve()
     target = root / "target"
     members, scripted = workspace_packages(root)
@@ -944,7 +964,9 @@ def built_elsewhere(root: Path, manifest: dict) -> list[str]:
     if "surroundings" not in manifest:
         return []
     here = surroundings(root / manifest["workflow"], os.environ["GITHUB_JOB"], tracked_blobs(root))
-    return [key for key, value in here.items() if manifest["surroundings"].get(key) != value]
+    # An archive written before `deciding_lines` last changed can hold lines it now leaves out.
+    there = manifest["surroundings"] | {"job": deciding_lines(manifest["surroundings"].get("job", []))}
+    return [key for key, value in here.items() if there.get(key) != value]
 
 
 def unpack(archive: Path, root: Path, *, without: frozenset[str] = frozenset()) -> None:
@@ -1280,7 +1302,7 @@ def main() -> int:
         "--ours-only", action="store_true", help="after the leg itself ran: archive only our crates' units it used"
     )
     saver.add_argument(
-        "--compiled", action="store_true", help="run nothing: archive the container image's build under target/"
+        "--compiled", action="store_true", help="run nothing: archive the build a container left, the image's under target/ unless `--tree` names one"
     )
     saver.add_argument("--workflow", type=Path, default=Path(".github/workflows/ci.yml"))
     locator = commands.add_parser("locate")
@@ -1306,7 +1328,7 @@ def main() -> int:
     toolchain_finisher = commands.add_parser("finish-toolchain")
     toolchain_finisher.add_argument("--limit", type=float, default=15)
     args = parser.parse_args()
-    if args.command == "save" and args.compiled:
+    if args.command == "save" and args.compiled and not args.tree:
         return save_compiled(args.root, args.name, args.archive, ours_only=args.ours_only)
     if args.command == "save-toolchain":
         return save_toolchain(args.root, args.archive)
@@ -1320,7 +1342,15 @@ def main() -> int:
     if args.command == "finish-toolchain":
         return finish_toolchain(args.limit)
     if args.command == "save":
-        return save(args.root, args.workflow, args.name, args.archive, args.tree, ours_only=args.ours_only)
+        return save(
+            args.root,
+            args.workflow,
+            args.name,
+            args.archive,
+            args.tree,
+            ours_only=args.ours_only,
+            compiled=args.compiled,
+        )
     if args.command == "restore":
         if args.background:
             return start(args.root, args.archives, args.toolchains, args.name, args.toolchain_file)

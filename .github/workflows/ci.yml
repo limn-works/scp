@@ -6996,6 +6996,10 @@ jobs:
     name: Native C / Python wheel (manylinux_2_28 aarch64)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 90 || 14 }}
+    permissions:
+      contents: read
+      # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
+      actions: read
     env:
       RUSTFLAGS: "-D warnings"
     steps:
@@ -7011,6 +7015,11 @@ jobs:
         with:
           # The build below mounts the cargo home read-only, so it cannot unpack a package.
           unpack: all
+      # With nothing restored the build below took 141 to 225 s, and this job ended last in
+      # most pull requests that changed Rust. crate-snapshot.yml runs the same command.
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          artifacts: ${{ needs.changes.outputs.found }}
       - name: Pull the manylinux image
         uses: ./.github/actions/pull-image
         with:
