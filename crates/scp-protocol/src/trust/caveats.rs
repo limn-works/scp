@@ -3897,8 +3897,8 @@ mod tests {
     /// which trips proptest's global-reject limit.
     ///
     /// The triple covers six narrowing directions: `<=` numeric (amount,
-    /// max_calls, valid_until, rate_window.max, rate_window.window_secs),
-    /// `>=` numeric (valid_from), bitmask subset (hours_of_day,
+    /// max_calls, valid_until, rate_window.max), `>=` numeric (valid_from,
+    /// rate_window.window_secs), bitmask subset (hours_of_day,
     /// days_of_week), list subset (allowed_adapters, allowed_target_dids),
     /// and `Option<None>→Option<Some>` introduction. Per the spec,
     /// `origin_kind` is equality-with-explicit-non-root and is held
@@ -3979,13 +3979,15 @@ mod tests {
                     let c = b & z;
                     (a, b, c)
                 }),
-            // (a_rw_max, b_rw_max, c_rw_max) and window_secs — both `<=`.
+            // (a_rw_max, b_rw_max, c_rw_max) — `<=`; window_secs — `>=`,
+            // because a shorter window admits more calls.
             (
                 (1u32..=10_000, 1u32..=10_000, 1u32..=10_000),
                 (1u32..=86_400, 1u32..=86_400, 1u32..=86_400),
             )
                 .prop_map(|((x, y, z), (xw, yw, zw))| {
-                    (sort_desc_u32(x, y, z), sort_desc_u32(xw, yw, zw))
+                    let (wc, wb, wa) = sort_desc_u32(xw, yw, zw);
+                    (sort_desc_u32(x, y, z), (wa, wb, wc))
                 }),
         )
             .prop_map(|(amt, until, from, max_calls, hours, (rw_max, rw_secs))| {
