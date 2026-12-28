@@ -472,6 +472,88 @@ async fn unsubscribe_with_key_rotation_emits_key_epoch_advance_leaf() {
 }
 
 // ===========================================================================
+// Author removal: RevokeAccess { Write } of an author writes MemberLeft
+// ===========================================================================
+
+/// A governance `RevokeAccess { access: Write }` of a broadcast author
+/// removes the author from the authors group: the author leaves the member
+/// list, and the log holds `MemberLeft [did, the role before]` before the
+/// action's `GovernanceActionExecuted` leaf (spec 05 §5.14.8 "Author
+/// removal", §5.14.13 "Authors join and leave by governance").
+#[tokio::test]
+async fn author_removal_writes_member_left_before_the_executed_leaf() {
+    let manager = new_manager();
+    let ctx_id = "author-removal-member-left";
+    manager
+        .create_context(
+            ctx_id.into(),
+            broadcast_params_with_ban(),
+            alice(),
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("create broadcast context with MemberBan");
+    manager
+        .test_insert_member(ctx_id, bob(), "author")
+        .await
+        .expect("bob joins with the author role");
+    manager
+        .seed_broadcast_author(ctx_id, bob())
+        .await
+        .expect("bob holds a broadcast key");
+
+    let sk_alice = signing_key_for_did(&alice());
+    let (proposal, _events, _) = manager
+        .propose_governance_action(
+            ctx_id,
+            &alice(),
+            GovernanceAction::RevokeAccess {
+                did: bob(),
+                access: AccessScope::Write,
+            }
+            .try_into()
+            .expect("a plain action"),
+            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice),
+        )
+        .await
+        .expect("propose RevokeAccess");
+    assert_eq!(
+        proposal.status,
+        scp_protocol::context::governance::ProposalStatus::Approved,
+        "SingleAdmin RevokeAccess must auto-execute"
+    );
+    assert!(!manager.is_member(ctx_id, bob().as_ref()).await);
+
+    let ctx_bytes = scp_protocol::context::context_id_bytes(ctx_id);
+    let entries = manager
+        .event_log_entries(&ctx_bytes)
+        .expect("event_log_entries Ok")
+        .expect("event log exists for active context");
+    let left: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.event_type == EventType::MemberLeft)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(left.len(), 1, "one MemberLeft leaf");
+    let payload = scp_event_log::payload::decode_payload::<
+        scp_event_log::payload::MembershipChangePayload,
+    >(&entries[left[0]].payload)
+    .expect("MembershipChangePayload decodes");
+    assert_eq!(payload.subject_did, bob().0);
+    assert_eq!(payload.role_name, "author");
+    let executed = entries
+        .iter()
+        .rposition(|e| e.event_type == EventType::GovernanceActionExecuted)
+        .expect("the executed leaf");
+    assert!(
+        left[0] < executed,
+        "MemberLeft precedes GovernanceActionExecuted"
+    );
+}
+
+// ===========================================================================
 // Test 3: execute_revoke (governance ban) emits KeyEpochAdvance per author
 // ===========================================================================
 

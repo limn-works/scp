@@ -17146,6 +17146,82 @@ async fn broadcast_per_author_block_survives_crash_before_coalesce() {
     );
 }
 
+/// A self-leave that names a DID only the broadcast subscriber registry holds
+/// is refused before any mutation (spec 05 §5.6.1, §5.14.3): `leave_context`
+/// returns `MemberNotFound`, the subscriber stays registered, and no author
+/// key rotates, neither in memory nor in the snapshot a respawn after a crash
+/// reloads.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_self_leave_of_a_registry_only_subscriber_rotates_no_author_key() {
+    let clock_dyn: Arc<dyn Clock> = Arc::new(TestClock::new(1_700_000_000));
+    let persistence = MapPersistence::default();
+    let sup = supervisor_with_clock_and_persistence(clock_dyn, Box::new(persistence.clone()));
+
+    let ctx_id_bytes = [0xB7u8; 32];
+    let ctx_key = hex::encode(ctx_id_bytes);
+    let author = DID("did:example:bcast-leave-author".to_owned());
+    let subscriber = DID("did:example:bcast-leave-subscriber".to_owned());
+
+    let mut state = broadcast_state_with_author(ctx_id_bytes, &author);
+    seed_broadcast_subscriber(&mut state, &subscriber);
+    assert!(!state.membership.contains(subscriber.as_ref()));
+    let epochs = |bc: &scp_protocol::context::broadcast::BroadcastContextSnapshot| {
+        bc.authors
+            .iter()
+            .map(|(did, a)| (did.clone(), a.epoch))
+            .collect::<Vec<_>>()
+    };
+    let epochs_before = epochs(&state.broadcast_context.as_ref().unwrap().to_snapshot());
+    assert!(!epochs_before.is_empty(), "the fixture holds an author");
+    let deps = test_actor_deps(&sup).await;
+    let pre = scp_runtime_core::context::manager_methods::snapshot_context(&state);
+    persistence.persist_context(&ctx_key, &pre).await.unwrap();
+
+    let handle = state.handle.clone();
+    let mut cell = ClassSCell::new_for_test(state);
+    let left = scp_runtime_lifecycle::testing_access::leave_context(
+        &mut cell,
+        &deps,
+        &handle,
+        &subscriber,
+        &subscriber,
+    )
+    .await;
+    assert!(
+        matches!(&left, Err(ContextError::MemberNotFound(_))),
+        "{left:?}"
+    );
+    let state = cell.into_inner_for_test();
+    let bc = state.broadcast_context.as_ref().unwrap();
+    assert!(bc.is_subscriber(subscriber.as_ref()));
+    assert_eq!(epochs(&bc.to_snapshot()), epochs_before, "in memory");
+
+    let actor = sup
+        .spawn_actor_with_state_for_test(state, deps, None)
+        .await
+        .expect("spawn registers");
+    induce_panic(&actor, "SECRET_SENTINEL_bcast_leave").await;
+    let respawned = wait_until_async(std::time::Duration::from_secs(5), || async {
+        sup.read_context_state(&ctx_key).await == Some(scp_protocol::context::ContextState::Active)
+            && !sup.is_context_poisoned_for_test(&ctx_key)
+    })
+    .await;
+    assert!(
+        respawned,
+        "the context must respawn to a responsive Active actor"
+    );
+    let after = persistence
+        .load_context(&ctx_key)
+        .await
+        .unwrap()
+        .expect("respawned context must have a snapshot")
+        .broadcast
+        .expect("broadcast state round-trips the snapshot");
+    assert_eq!(epochs(&after), epochs_before, "after a restart");
+    assert!(after.subscribers.contains_key(subscriber.as_ref()));
+}
+
 /// Test 2 — §5.14.8 governance-ban durability. A context-wide governance ban
 /// driven through the fail-closed `execute_revoke` survives a crash before
 /// coalesce: the respawned snapshot shows the banned DID in the

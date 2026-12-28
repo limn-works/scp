@@ -812,34 +812,32 @@ impl BroadcastContextClassCParts<'_> {
                 "subscriber not found: {subscriber_did}"
             )));
         }
+        // Every refusal runs before the first mutation, so a refused
+        // unsubscribe leaves the registry and every author key untouched.
+        if rotate_keys && self.authors.values().any(|a| a.epoch == u64::MAX) {
+            return Err(ContextError::CryptoFailed(
+                "broadcast key epoch overflow".to_owned(),
+            ));
+        }
 
         self.subscribers.remove(subscriber_did);
 
         let mut key_rotations = Vec::new();
 
         if rotate_keys {
-            // Collect author DIDs first to avoid borrowing conflict.
-            let author_dids: Vec<String> = self.authors.keys().cloned().collect();
+            // `authors` is a `BTreeMap`, so the rotations arrive in DID order.
+            for (author_did, author) in self.authors.iter_mut() {
+                let new_epoch = author.epoch + 1;
+                let new_key = generate_sender_key();
+                author.epoch = new_epoch;
+                author.broadcast_key = new_key.clone();
 
-            for author_did in &author_dids {
-                // Safety: `author_did` was just collected from `self.authors.keys()`,
-                // so the entry is guaranteed to exist.
-                if let Some(author) = self.authors.get_mut(author_did.as_str()) {
-                    let new_epoch = author.epoch.checked_add(1).ok_or_else(|| {
-                        ContextError::CryptoFailed("broadcast key epoch overflow".to_owned())
-                    })?;
-
-                    let new_key = generate_sender_key();
-                    author.epoch = new_epoch;
-                    author.broadcast_key = new_key.clone();
-
-                    key_rotations.push(BlockResult {
-                        new_key,
-                        new_epoch,
-                        author_did: author_did.clone(),
-                        block_list: author.block_list.clone(),
-                    });
-                }
+                key_rotations.push(BlockResult {
+                    new_key,
+                    new_epoch,
+                    author_did: author_did.clone(),
+                    block_list: author.block_list.clone(),
+                });
             }
         }
 
@@ -6417,6 +6415,34 @@ mod tests {
             ctx.authors.get("did:example:alice").unwrap().epoch,
             0,
             "alice's epoch must be unchanged after a failed rotate_all_author_keys"
+        );
+    }
+
+    /// An unsubscribe with rotation that would overflow an author's epoch is
+    /// refused before any mutation: the subscriber stays registered and no
+    /// author's epoch or key changes.
+    #[test]
+    fn unsubscribe_epoch_overflow_refuses_before_any_mutation() {
+        let mut ctx = make_open_ctx();
+        ctx.add_author("did:example:alice").unwrap();
+        ctx.add_author("did:example:overflow-author").unwrap();
+        subscribe_open(&mut ctx, "did:example:sub", None, 1_000).unwrap();
+        ctx.authors
+            .get_mut("did:example:overflow-author")
+            .unwrap()
+            .epoch = u64::MAX;
+        let alice_key_before = *ctx.authors["did:example:alice"].broadcast_key.as_bytes();
+
+        let result = ctx.unsubscribe("did:example:sub", true);
+        assert!(
+            matches!(&result, Err(ContextError::CryptoFailed(m)) if m.contains("epoch overflow")),
+            "{result:?}"
+        );
+        assert!(ctx.is_subscriber("did:example:sub"));
+        assert_eq!(ctx.authors["did:example:alice"].epoch, 0);
+        assert_eq!(
+            ctx.authors["did:example:alice"].broadcast_key.as_bytes(),
+            &alice_key_before
         );
     }
 
