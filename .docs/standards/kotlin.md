@@ -26,6 +26,8 @@ Each `.so` file an Android AAR carries (`scp-ffi-uniffi`) embeds an OpenSSL comp
 
 All I/O operations are `suspend` functions. Streaming uses `Flow<T>`. Blocking FFI calls are wrapped in `withContext(Dispatchers.IO)` to keep callers off the main thread.
 
+A call to a UniFFI-generated `suspend fun` also runs on an injected I/O dispatcher that dispatches, never on the caller's dispatcher. UniFFI resumes the Kotlin continuation from the Rust thread that woke the future while that thread holds the future's scheduler mutex, so a continuation that resumes inline there (a caller on `Dispatchers.Unconfined`) polls the future again, relocks the mutex, and never returns. The SDK routes every such call through one function that switches to the I/O dispatcher and refuses one that runs its tasks inline with `IllegalStateException` before the call starts.
+
 ### Naming
 
 - Types/classes: `PascalCase`
