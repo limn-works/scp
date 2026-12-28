@@ -1202,6 +1202,106 @@ class TestUcan:
         assert bool(empty.signatures_valid) == bool(omitted.signatures_valid)
         assert bool(empty.tokens_valid) == bool(omitted.tokens_valid)
 
+    async def test_caveats_reach_the_signed_nb_and_a_delegation_narrows_them(self, scp: SCP):
+        """Spec 07 §7.3.8 "Caller-supplied caveats at mint" through real FFI."""
+        import base64
+
+        from scp_sdk import InvocationCaveats, OutletKind, RateWindow
+
+        def signed_nb(encoded: str) -> dict[str, Any]:
+            payload = encoded.split(".")[1]
+            payload += "=" * (-len(payload) % 4)
+            return cast("dict[str, Any]", json.loads(base64.urlsafe_b64decode(payload))["nb"])
+
+        alice = await create_in_memory_identity(scp)
+        bob = await create_in_memory_identity(scp)
+        carol = await create_in_memory_identity(scp)
+        handle = scp._native.context_create(
+            alice.did,
+            {
+                "ceiling": ["messages:write", "outlet_call:*"],
+                "memory_scope": "ephemeral",
+                "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
+            },
+        )
+        root = await scp.ucan_mint(
+            handle.context_id,
+            bob.did,
+            ["outlet_call:*"],
+            caveats=InvocationCaveats(
+                amount_max_per_call=100,
+                amount_max_cumulative=2**64 - 1,
+                hours_of_day=0x00FFFFFF,
+                days_of_week=0x7F,
+                max_calls=50,
+                rate_window=RateWindow(max=10, window_secs=60),
+                allowed_target_dids=[bob.did],
+                origin_kind=OutletKind.Action,
+            ),
+        )
+        assert signed_nb(root.encoded) == {
+            "amountMaxPerCall": "100",
+            "amountMaxCumulative": str(2**64 - 1),
+            "hoursOfDay": 0x00FFFFFF,
+            "daysOfWeek": 0x7F,
+            "maxCalls": 50,
+            "rateWindow": {"max": 10, "windowSecs": 60},
+            "allowedTargetDids": [bob.did],
+            "originKind": "Action",
+        }
+
+        parent = await scp.ucan_mint(
+            handle.context_id,
+            bob.did,
+            ["outlet_call:*"],
+            caveats=InvocationCaveats(max_calls=10),
+        )
+        child = await scp.ucan_delegate(
+            handle.context_id,
+            bob.did,
+            carol.did,
+            parent.encoded,
+            list(parent.capabilities),
+            caveats=InvocationCaveats(max_calls=4),
+        )
+        assert signed_nb(child.encoded) == {"maxCalls": 4, "originKind": "Action"}
+        with pytest.raises(ScpError, match="caveat narrow violation"):
+            await scp.ucan_delegate(
+                handle.context_id,
+                bob.did,
+                carol.did,
+                parent.encoded,
+                list(parent.capabilities),
+                caveats=InvocationCaveats(max_calls=11),
+            )
+
+        with pytest.raises(ScpError) as mask:
+            await scp.ucan_mint(
+                handle.context_id,
+                bob.did,
+                ["outlet_call:*"],
+                caveats=InvocationCaveats(days_of_week=0x80),
+            )
+        assert mask.value.code == "SCP-OUTLET-6114"
+        with pytest.raises(ScpError) as non_outlet:
+            await scp.ucan_mint(
+                handle.context_id,
+                bob.did,
+                ["messages:write"],
+                caveats=InvocationCaveats(max_calls=1),
+            )
+        assert non_outlet.value.code == "SCP-PERM-3001"
+        with pytest.raises(ValidationError) as boolean:
+            await scp.ucan_mint(
+                handle.context_id,
+                bob.did,
+                ["outlet_call:*"],
+                caveats=InvocationCaveats(max_calls=True),
+            )
+        assert boolean.value.code == "SCP-VALID-7005"
+
 
 # ---------------------------------------------------------------------------
 # Event Log

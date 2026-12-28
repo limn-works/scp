@@ -38,8 +38,64 @@
 //! See `.docs/specs/07-trust-validation-and-capabilities.md` §7.3.8 and
 //! `.docs/adrs/ADR-049-outlet-redesign.md` §9.
 
+use std::collections::HashMap;
+
 use crate::trust::CaveatKind;
+use crate::trust::caveats::InvocationCaveats;
 use serde::{Deserialize, Serialize};
+
+// ---------------------------------------------------------------------------
+// Chain counters (§7.3.8 "Caveat counters": a cap bounds its token's subtree)
+// ---------------------------------------------------------------------------
+
+/// The most distinct tokens one invocation's chain walk visits.
+///
+/// The validator's `MAX_CHAIN_DEPTH` (32) plus the presenting token. A chain
+/// that reaches more refuses fail-closed, so one invocation touches at most
+/// this many counter records (spec 07 §7.3.8 "Caveat counters").
+pub const MAX_CHAIN_COUNTER_TOKENS: usize = 33;
+
+/// An ancestor whose signed `nb` carries a counter-bearing cap.
+///
+/// The ancestor sits in the presenting token's validated delegation chain;
+/// the record holds its counter key and its own signed caveats, against which
+/// the invocation is also counted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainCounterCap {
+    /// The ancestor's revocation CID, the key of its counter record.
+    pub ucan_cid: String,
+    /// The ancestor's own signed caveats.
+    pub caveats: InvocationCaveats,
+}
+
+/// Returns `amount` of `kind` to a token's counter and its ancestors'.
+///
+/// The counters are the presenting token's and those of every ancestor its
+/// record names in
+/// [`CaveatCounters::chain_ancestors`], the set
+/// [`CounterVerdict::consume_on`](crate::context::outlets::guard::CounterVerdict::consume_on)
+/// charged (spec 07 §7.3.8 "Caveat counters": settlement and release follow
+/// the same set). Saturates at `0`, like [`CaveatCounters::release`].
+pub fn release_chain<S: std::hash::BuildHasher>(
+    records: &mut HashMap<String, CaveatCounters, S>,
+    ucan_cid: &str,
+    kind: CaveatKind,
+    amount: u64,
+) {
+    let ancestors = records
+        .get(ucan_cid)
+        .map(|record| record.chain_ancestors.clone())
+        .unwrap_or_default();
+    records
+        .entry(ucan_cid.to_owned())
+        .or_default()
+        .release(kind, amount);
+    for ancestor in ancestors {
+        if let Some(record) = records.get_mut(&ancestor) {
+            record.release(kind, amount);
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // CounterExhausted
@@ -52,7 +108,7 @@ use serde::{Deserialize, Serialize};
 /// call site can surface a precise diagnostic. The owning `ucan_cid` is NOT
 /// carried here — the pure record does not know its own map key; the call
 /// site (which holds the key) folds it into the surfaced error message.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CounterExhausted {
     /// `max_calls` cap reached — the next invocation would push
     /// `max_calls_used` past `cap`.
@@ -128,6 +184,13 @@ pub struct CaveatCounters {
     /// sorted ascending. Pruned to entries within the active window on every
     /// [`Self::try_consume`] for the [`CaveatKind::RateWindow`] kind.
     pub rate_window_timestamps: Vec<u64>,
+    /// The revocation CIDs of the ancestors whose counters this token's
+    /// invocations also charge (spec 07 §7.3.8 "Caveat counters"), set by
+    /// [`CounterVerdict::consume_on`](crate::context::outlets::guard::CounterVerdict::consume_on)
+    /// and read by [`release_chain`]. A token's
+    /// ancestors are fixed by its signed `prf`, so the set never changes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain_ancestors: Vec<String>,
 }
 
 impl CaveatCounters {
@@ -404,6 +467,7 @@ mod tests {
             max_calls_used: 2,
             amount_cumulative_used: 50,
             rate_window_timestamps: vec![1000],
+            chain_ancestors: Vec::new(),
         };
         c.release(CaveatKind::AmountCumulative, 30);
         assert_eq!(c.amount_cumulative_used, 20);
@@ -413,5 +477,112 @@ mod tests {
         assert_eq!(c.max_calls_used, 1);
         c.release(CaveatKind::RateWindow, 5); // no-op.
         assert_eq!(c.rate_window_timestamps, vec![1000]);
+    }
+
+    // ----- chain counters (§7.3.8 "Caveat counters") ------------------------
+
+    use crate::context::outlets::guard::CounterVerdict;
+    use crate::economy::types::Amount;
+
+    fn root_cap(caveats: InvocationCaveats) -> ChainCounterCap {
+        ChainCounterCap {
+            ucan_cid: "root".to_owned(),
+            caveats,
+        }
+    }
+
+    /// Two children delegated from one root each present their own token;
+    /// the root's cap bounds both, so the second child's call refuses and
+    /// stages nothing.
+    fn second_child_refuses(caveats: &InvocationCaveats, amount: u64) -> CounterExhausted {
+        let mut records: HashMap<String, CaveatCounters> = HashMap::new();
+        let root = [root_cap(caveats.clone())];
+        let (verdict, staged) = CounterVerdict::consume_on(
+            &records,
+            "child-a",
+            caveats,
+            &root,
+            Amount::new(amount),
+            1_000,
+        );
+        assert_eq!(verdict.exhaustion(), None, "the first child's call fits");
+        records.extend(staged);
+        let (verdict, staged) = CounterVerdict::consume_on(
+            &records,
+            "child-b",
+            caveats,
+            &root,
+            Amount::new(amount),
+            1_001,
+        );
+        assert!(staged.is_empty(), "a refusal stages no level");
+        verdict
+            .exhaustion()
+            .expect("the second child's call exceeds the root's cap")
+    }
+
+    #[test]
+    fn a_root_max_calls_bounds_every_child() {
+        let caveats = InvocationCaveats {
+            max_calls: Some(1),
+            ..InvocationCaveats::empty()
+        };
+        assert!(matches!(
+            second_child_refuses(&caveats, 0),
+            CounterExhausted::MaxCalls { cap: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn a_root_amount_max_cumulative_bounds_every_child() {
+        let caveats = InvocationCaveats {
+            amount_max_cumulative: Some(Amount::new(10)),
+            ..InvocationCaveats::empty()
+        };
+        assert!(matches!(
+            second_child_refuses(&caveats, 6),
+            CounterExhausted::AmountCumulative { cap: 10, .. }
+        ));
+    }
+
+    #[test]
+    fn a_root_rate_window_bounds_every_child() {
+        let caveats = InvocationCaveats {
+            rate_window: Some(crate::trust::caveats::RateWindow {
+                max: 1,
+                window_secs: 60,
+            }),
+            ..InvocationCaveats::empty()
+        };
+        assert!(matches!(
+            second_child_refuses(&caveats, 0),
+            CounterExhausted::RateWindow { cap: 1, .. }
+        ));
+    }
+
+    /// The presenting token's staged record names its ancestors, and a
+    /// release returns the unspent amount to the token and every ancestor.
+    #[test]
+    fn release_chain_returns_the_amount_to_every_counter_the_consume_charged() {
+        let caveats = InvocationCaveats {
+            amount_max_cumulative: Some(Amount::new(100)),
+            ..InvocationCaveats::empty()
+        };
+        let mut records: HashMap<String, CaveatCounters> = HashMap::new();
+        let (verdict, staged) = CounterVerdict::consume_on(
+            &records,
+            "leaf",
+            &caveats,
+            &[root_cap(caveats.clone())],
+            Amount::new(40),
+            1_000,
+        );
+        assert_eq!(verdict.exhaustion(), None, "40 of 100");
+        records.extend(staged);
+        assert_eq!(records["leaf"].chain_ancestors, vec!["root".to_owned()]);
+        assert_eq!(records["root"].amount_cumulative_used, 40);
+        release_chain(&mut records, "leaf", CaveatKind::AmountCumulative, 30);
+        assert_eq!(records["leaf"].amount_cumulative_used, 10);
+        assert_eq!(records["root"].amount_cumulative_used, 10);
     }
 }

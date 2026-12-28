@@ -307,6 +307,7 @@ async fn live_poll_next_drains_to_terminal() {
         invoker.clone(),
         vec!["outlet_call:*".to_owned()],
         None,
+        None,
     )
     .await
     .expect("ucan_mint should succeed");
@@ -401,6 +402,7 @@ async fn live_poll_next_drains_to_terminal() {
         &handle,
         invoker.clone(),
         vec!["outlet_call:*".to_owned()],
+        None,
         None,
     )
     .await
@@ -989,6 +991,7 @@ mod streaming_vectors_live {
             &handle,
             invoker.clone(),
             vec!["outlet_call:*".to_owned()],
+            None,
             None,
         )
         .await
@@ -1628,6 +1631,7 @@ mod xctx_streaming_saga_tests {
             &target,
             invoker.clone(),
             vec!["outlet_call:*".to_owned()],
+            None,
             None,
         )
         .await

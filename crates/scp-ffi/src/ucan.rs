@@ -562,6 +562,9 @@ impl crate::scp::PyScp {
     /// * `context_id` -- The ID of the context to mint the token for.
     /// * `member_did` -- The DID of the member receiving the token.
     /// * `capabilities` -- List of capability strings (e.g., `"messages:write"`).
+    /// * `caveats` -- Optional dict of invocation caveats the root token signs
+    ///   into its `nb` (§7.3.8, "Caller-supplied caveats at mint"); its keys are
+    ///   the twelve field names of `scp_ffi_common::caveats::CAVEAT_FIELD_NAMES`.
     ///
     /// # Returns
     ///
@@ -575,7 +578,12 @@ impl crate::scp::PyScp {
     /// proof token fails `validate_ucan_token`.
     ///
     /// Raises `UcanError` if minting fails: capabilities outside the context
-    /// ceiling, issuer not authorized, signing fails, etc.
+    /// ceiling, issuer not authorized, signing fails, etc. A caveat set that
+    /// fails a mint limit raises `UcanError` with `SCP-OUTLET-6114`; one on a
+    /// token with no outlet stem raises `UcanError` with `SCP-PERM-3001`.
+    ///
+    /// Raises `ValidationError` if `caveats` carries a key outside the twelve
+    /// or a value of the wrong type.
     ///
     /// Raises `ContextError` with `SCP-CTX-2023` when the context's supervisor
     /// actor reports any state other than `Active` or when no actor serves the
@@ -585,7 +593,7 @@ impl crate::scp::PyScp {
     /// context but this bridge holds no state for it.
     ///
     /// See ADR-013 §6 and SCP-214 criterion 7.
-    #[pyo3(signature = (context_id, member_did, capabilities, proofs=None))]
+    #[pyo3(signature = (context_id, member_did, capabilities, proofs=None, caveats=None))]
     #[allow(clippy::needless_pass_by_value)] // PyO3 requires owned Vec/Option<Vec> for method arguments.
     pub fn ucan_mint(
         &self,
@@ -594,6 +602,7 @@ impl crate::scp::PyScp {
         member_did: &str,
         capabilities: Vec<String>,
         proofs: Option<Vec<String>>,
+        caveats: Option<&Bound<'_, pyo3::types::PyDict>>,
     ) -> PyResult<PyUcanToken> {
         let bi = &*self.inner;
         validate::validate_context_id(context_id)?;
@@ -606,6 +615,7 @@ impl crate::scp::PyScp {
                 validate::validate_ucan_token(t)?;
             }
         }
+        let caveats = caveats.map(invocation_caveats_from_py).transpose()?;
         // The issuer is the context creator, and the ceiling bounds what may be
         // minted. Both come from the supervisor actor: a `ModifyCeiling`
         // narrows what a mint may grant, and a context no actor serves refuses.
@@ -637,6 +647,7 @@ impl crate::scp::PyScp {
             key_scope: None,
             signing_key_id: None,
             ceiling: Some(live_ceiling_strings),
+            caveats,
         };
         let token = crate::actor_wait::block_on_released(py, async {
             mint_ucan(&params, custody.as_ref(), &scp_clock::SystemClock).await
@@ -678,6 +689,10 @@ impl crate::scp::PyScp {
     /// * `parent_token` -- The encoded parent UCAN token (JWT format).
     /// * `capabilities` -- List of capability URI strings to delegate (must be
     ///   subset of parent's capabilities).
+    /// * `caveats` -- Optional dict of the child's invocation caveats overlay
+    ///   (§7.3.8, "Caller-supplied caveats at mint" rule 2): each key it
+    ///   carries replaces the parent's value and must narrow it, each key it
+    ///   omits inherits the parent's value.
     ///
     /// # Returns
     ///
@@ -691,7 +706,12 @@ impl crate::scp::PyScp {
     /// or if any capability URI fails `validate_capability_uri`.
     ///
     /// Raises `UcanError` if delegation fails: delegator not matching parent
-    /// audience, capabilities wider than parent, signing failure, etc.
+    /// audience, capabilities wider than parent, a caveat that widens the
+    /// parent's, signing failure, etc. A caveat set that fails a mint limit
+    /// raises `UcanError` with `SCP-OUTLET-6114`.
+    ///
+    /// Raises `ValidationError` if `caveats` carries a key outside the twelve
+    /// or a value of the wrong type.
     ///
     /// Raises `ContextError` with `SCP-CTX-2023` when the context's supervisor
     /// actor reports any state other than `Active` or when no actor serves the
@@ -702,7 +722,8 @@ impl crate::scp::PyScp {
     ///
     /// See ADR-016 criterion 4 and SCP-214 criterion 8.
     // PyO3 requires owned types for method arguments.
-    #[allow(clippy::needless_pass_by_value)]
+    #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+    #[pyo3(signature = (context_id, delegator_did, delegatee_did, parent_token, capabilities, caveats=None))]
     pub fn ucan_delegate(
         &self,
         py: Python<'_>,
@@ -711,6 +732,7 @@ impl crate::scp::PyScp {
         delegatee_did: &str,
         parent_token: &str,
         capabilities: Vec<String>,
+        caveats: Option<&Bound<'_, pyo3::types::PyDict>>,
     ) -> PyResult<PyUcanToken> {
         let bi = &*self.inner;
         validate::validate_context_id(context_id)?;
@@ -720,6 +742,7 @@ impl crate::scp::PyScp {
         for cap in &capabilities {
             validate::validate_capability_uri(cap)?;
         }
+        let caveats = caveats.map(invocation_caveats_from_py).transpose()?;
         // The ceiling bounds what a delegation may carry. Read BEFORE the
         // parent parse: an unknown or actor-less context refuses on its
         // own account rather than on the shape of a caller-supplied token.
@@ -771,6 +794,7 @@ impl crate::scp::PyScp {
             key_scope: None,
             signing_key_id: None,
             ceiling: Some(ceiling_strings),
+            caveats,
         };
         let token = crate::actor_wait::block_on_released(py, async {
             delegate_ucan(&params, custody.as_ref(), &scp_clock::SystemClock).await
@@ -877,6 +901,151 @@ impl crate::scp::PyScp {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/// Converts the caveats dict a Python caller passes to `ucan_mint` or
+/// `ucan_delegate` into the core `InvocationCaveats`, through the shared
+/// `scp_ffi_common::caveats::invocation_caveats` conversion.
+///
+/// Every key must be one of the twelve §7.3.8 field names and every value of
+/// its field's type; a `None` value leaves the field absent. A `bool` is
+/// refused where an integer is expected, since Python's `bool` is an `int`.
+///
+/// # Errors
+///
+/// `ValidationError` (`SCP-VALID-7005`) for an unknown key or a value of the
+/// wrong type, and the shared conversion's refusals: `UcanError` with
+/// `SCP-OUTLET-6114` for a mask with a bit outside its width,
+/// `ValidationError` for schema text that is not JSON or a target that is not
+/// a DID.
+fn invocation_caveats_from_py(
+    dict: &Bound<'_, pyo3::types::PyDict>,
+) -> PyResult<scp_core::trust::caveats::InvocationCaveats> {
+    use scp_ffi_common::caveats::{
+        CAVEAT_FIELD_NAMES, CaveatsInput, invalid_caveat_field, invocation_caveats,
+        unknown_caveat_field,
+    };
+
+    let mut input = CaveatsInput::default();
+    for (key, value) in dict.iter() {
+        let key: String = key
+            .extract()
+            .map_err(|_| caveat_refusal(unknown_caveat_field(&key.to_string())))?;
+        if !CAVEAT_FIELD_NAMES.contains(&key.as_str()) {
+            return Err(caveat_refusal(unknown_caveat_field(&key)));
+        }
+        if value.is_none() {
+            continue;
+        }
+        let u64_text = "a non-negative integer below 2**64";
+        match key.as_str() {
+            "amount_max_per_call" => {
+                input.amount_max_per_call = Some(caveat_int(&value, &key, u64_text)?);
+            }
+            "amount_max_cumulative" => {
+                input.amount_max_cumulative = Some(caveat_int(&value, &key, u64_text)?);
+            }
+            "valid_from" => input.valid_from = Some(caveat_int(&value, &key, u64_text)?),
+            "valid_until" => input.valid_until = Some(caveat_int(&value, &key, u64_text)?),
+            "max_calls" => input.max_calls = Some(caveat_int(&value, &key, u64_text)?),
+            "hours_of_day" => {
+                input.hours_of_day = Some(caveat_int(&value, &key, "a non-negative integer mask")?);
+            }
+            "days_of_week" => {
+                input.days_of_week = Some(caveat_int(&value, &key, "a non-negative integer mask")?);
+            }
+            "rate_window" => input.rate_window = Some(caveat_rate_window(&value)?),
+            "input_schema" => {
+                input.input_schema = Some(value.extract::<String>().map_err(|_| {
+                    caveat_refusal(invalid_caveat_field(&key, "the JSON text of a JSON Schema"))
+                })?);
+            }
+            "allowed_adapters" => input.allowed_adapters = Some(caveat_strings(&value, &key)?),
+            "allowed_target_dids" => {
+                input.allowed_target_dids = Some(caveat_strings(&value, &key)?);
+            }
+            "origin_kind" => input.origin_kind = Some(caveat_origin_kind(&value)?),
+            _ => return Err(caveat_refusal(unknown_caveat_field(&key))),
+        }
+    }
+    invocation_caveats(input).map_err(caveat_refusal)
+}
+
+/// Maps a shared caveat-conversion refusal to the Python error it raises.
+fn caveat_refusal(err: scp_ffi_common::caveats::CaveatsInputError) -> PyErr {
+    match err {
+        scp_ffi_common::caveats::CaveatsInputError::MintLimit(mint) => {
+            ScpPyError::from(CoreUcanError::CaveatMintLimit(mint)).into()
+        }
+        scp_ffi_common::caveats::CaveatsInputError::Invalid { message, code } => {
+            ScpPyError::ValidationError {
+                message,
+                code: code.to_owned(),
+            }
+            .into()
+        }
+    }
+}
+
+/// Extracts an integer caveat value, refusing a `bool` (a Python `int`).
+fn caveat_int<'py, T: FromPyObject<'py>>(
+    value: &Bound<'py, PyAny>,
+    field: &str,
+    expected: &str,
+) -> PyResult<T> {
+    use scp_ffi_common::caveats::invalid_caveat_field;
+    if value.is_instance_of::<pyo3::types::PyBool>() {
+        return Err(caveat_refusal(invalid_caveat_field(field, expected)));
+    }
+    value
+        .extract::<T>()
+        .map_err(|_| caveat_refusal(invalid_caveat_field(field, expected)))
+}
+
+/// Extracts a list-of-strings caveat value, refusing a bare `str`.
+fn caveat_strings(value: &Bound<'_, PyAny>, field: &str) -> PyResult<Vec<String>> {
+    use scp_ffi_common::caveats::invalid_caveat_field;
+    if value.is_instance_of::<pyo3::types::PyString>() {
+        return Err(caveat_refusal(invalid_caveat_field(
+            field,
+            "a list of strings",
+        )));
+    }
+    value
+        .extract::<Vec<String>>()
+        .map_err(|_| caveat_refusal(invalid_caveat_field(field, "a list of strings")))
+}
+
+/// Extracts `rate_window`: a dict with exactly the keys `max` and
+/// `window_secs`.
+fn caveat_rate_window(value: &Bound<'_, PyAny>) -> PyResult<(u32, u32)> {
+    use scp_ffi_common::caveats::invalid_caveat_field;
+    let expected = "a dict with exactly the keys 'max' and 'window_secs'";
+    let bad = || caveat_refusal(invalid_caveat_field("rate_window", expected));
+    let window = value.downcast::<pyo3::types::PyDict>().map_err(|_| bad())?;
+    if window.len() != 2 {
+        return Err(bad());
+    }
+    let max = window.get_item("max")?.ok_or_else(bad)?;
+    let secs = window.get_item("window_secs")?.ok_or_else(bad)?;
+    let u32_text = "a non-negative 32-bit integer";
+    Ok((
+        caveat_int(&max, "rate_window.max", u32_text)?,
+        caveat_int(&secs, "rate_window.window_secs", u32_text)?,
+    ))
+}
+
+/// Extracts `origin_kind`: the variant name `"Query"` or `"Action"`.
+fn caveat_origin_kind(
+    value: &Bound<'_, PyAny>,
+) -> PyResult<scp_core::context::outlets::OutletKind> {
+    use scp_ffi_common::caveats::invalid_caveat_field;
+    let bad = || caveat_refusal(invalid_caveat_field("origin_kind", "'Query' or 'Action'"));
+    match value.extract::<String>().map_err(|_| bad())?.as_str() {
+        "Query" => Ok(scp_core::context::outlets::OutletKind::Query),
+        "Action" => Ok(scp_core::context::outlets::OutletKind::Action),
+        _ => Err(bad()),
+    }
+}
 
 /// Builds a [`BridgeProofResolver`] from optional encoded proof token strings.
 ///
@@ -1208,6 +1377,7 @@ mod tests {
                     member,
                     vec!["messages:read".to_owned()],
                     None,
+                    None,
                 )
                 .expect("the creator may mint a token in its own context")
                 .encoded;
@@ -1430,6 +1600,7 @@ mod tests {
                         "did:dht:z6MkUcanNoBridgeStateAudience",
                         vec!["messages:write".to_owned()],
                         None,
+                        None,
                     )
                     .map(drop),
                 ),
@@ -1442,6 +1613,7 @@ mod tests {
                         "did:dht:z6MkUcanNoBridgeStateAudience",
                         "aaa.bbb.ccc",
                         vec!["messages:write".to_owned()],
+                        None,
                     )
                     .map(drop),
                 ),
@@ -1572,6 +1744,7 @@ mod tests {
                             "did:dht:z6MkUcanGateAudience",
                             vec!["messages:write".to_owned()],
                             None,
+                            None,
                         )
                         .map(drop),
                     ),
@@ -1584,6 +1757,7 @@ mod tests {
                             "did:dht:z6MkUcanGateAudience",
                             "aaa.bbb.ccc",
                             vec!["messages:write".to_owned()],
+                            None,
                         )
                         .map(drop),
                     ),
@@ -1645,6 +1819,7 @@ mod tests {
                         "did:dht:z6MkUcanGateFaultedAudience",
                         vec!["messages:write".to_owned()],
                         None,
+                        None,
                     )
                     .map(drop),
                 ),
@@ -1657,6 +1832,7 @@ mod tests {
                         "did:dht:z6MkUcanGateFaultedAudience",
                         "aaa.bbb.ccc",
                         vec!["messages:write".to_owned()],
+                        None,
                     )
                     .map(drop),
                 ),
@@ -1784,6 +1960,7 @@ mod tests {
                                 "did:dht:z6MkUcanGateSuspendedAudience",
                                 vec!["messages:write".to_owned()],
                                 None,
+                                None,
                             )
                             .map(drop),
                         ),
@@ -1796,6 +1973,7 @@ mod tests {
                                 "did:dht:z6MkUcanGateSuspendedAudience",
                                 "aaa.bbb.ccc",
                                 vec!["messages:write".to_owned()],
+                                None,
                             )
                             .map(drop),
                         ),
@@ -1831,10 +2009,9 @@ mod tests {
                 ("unattached", &unattached, "ContextManager not yet attached"),
             ] {
                 for (entry_point, result) in calls(scp, &ctx_id) {
-                    let message = format!(
-                        "{}",
-                        result.expect_err("a bridge that cannot reach its supervisor must refuse")
-                    );
+                    let message = result
+                        .expect_err("a bridge that cannot reach its supervisor must refuse")
+                        .to_string();
                     assert!(
                         message.contains(expected),
                         "{entry_point} ({bridge}) must return the bridge's own error: {message}"
@@ -1907,6 +2084,7 @@ mod tests {
                     "did:dht:z6MkUcanMintAudience",
                     vec!["messages:write".to_owned()],
                     None,
+                    None,
                 )
                 .expect_err("an uncustodied issuer DID must refuse");
             let message = format!("{err}");
@@ -1935,6 +2113,7 @@ mod tests {
                     "did:dht:z6MkUcanDelegateAudience",
                     "aaa.bbb.ccc",
                     vec!["messages:write".to_owned()],
+                    None,
                 )
                 .expect_err("no supervisor role state must refuse the delegation");
             let message = format!("{err}");
@@ -2057,6 +2236,7 @@ mod tests {
                         &context_id,
                         member,
                         vec!["messages:read".to_owned()],
+                        None,
                         None,
                     )
                     .expect("the creator may mint a token in its own context")

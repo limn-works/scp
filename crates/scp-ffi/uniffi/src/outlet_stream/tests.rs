@@ -424,6 +424,7 @@ async fn live_poll_next_drains_to_terminal() {
             invoker.clone(),
             vec!["outlet_call:*".to_owned()],
             None,
+            None,
         )
         .await
         .expect("ucan_mint should succeed");
@@ -518,6 +519,7 @@ async fn live_poll_next_drains_to_terminal() {
             Arc::clone(&handle),
             invoker.clone(),
             vec!["outlet_call:*".to_owned()],
+            None,
             None,
         )
         .await
@@ -673,6 +675,7 @@ mod streaming_vectors_live {
                 Arc::clone(&handle),
                 invoker.clone(),
                 vec!["outlet_call:*".to_owned()],
+                None,
                 None,
             )
             .await

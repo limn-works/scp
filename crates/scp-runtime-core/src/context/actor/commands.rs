@@ -2385,33 +2385,31 @@ pub enum OutletsCommand {
 
     /// Off-mailbox streaming §7.3.8 value-caveat counter reservation on
     /// actor-owned Class-S state — the streaming-pump counterpart of the
-    /// unary `consume_caveat_counters` gate. The stream pump runs
-    /// supervisor-side (it holds no `&mut` to actor-owned state) and routes
-    /// its open-time per-kind `check_and_increment` back through this command
+    /// unary reserve's counter verdict. The stream pump runs supervisor-side
+    /// (it holds no `&mut` to actor-owned state) and routes its open-time
+    /// `reserve_chain` back through this command
     /// via `crate::context::outlets::stream_counter_adapter::ActorClassSCaveatCounterAdapter`.
     ///
-    /// The handler runs [`scp_protocol::trust::caveat_counters::CaveatCounters::try_consume`] against
-    /// the owned `ClassSState.caveat_counters` record keyed by `ucan_cid`. An
-    /// ADMITTED consume rides a fail-closed `commit_class_s_keep` (durable via
-    /// the ADR-049 §9 snapshot); an EXHAUSTED consume mutates nothing and does
-    /// NOT persist. The reply's outer `Result` carries the persist / transport
+    /// The handler runs [`scp_protocol::context::outlets::guard::CounterVerdict::consume_on`] against
+    /// the owned `ClassSState.caveat_counters` records of the token and of
+    /// every capped ancestor (spec 07 §7.3.8 "Caveat counters"). An ADMITTED
+    /// reservation rides a fail-closed `commit_class_s_keep` (durable via the
+    /// ADR-049 §9 snapshot); an EXHAUSTED one at any level mutates nothing at
+    /// any level and does NOT persist. The reply's outer `Result` carries the persist / transport
     /// infrastructure outcome; the inner `Result` carries the structured
     /// [`scp_protocol::trust::caveat_counters::CounterExhausted`] so the pump maps the precise §7.3.8
     /// slug (`maxCalls` / `amountMaxCumulative` / `rateWindow`).
     ReserveStreamCaveatCounter {
         /// Context identifier string.
         context_id: String,
-        /// The delegation CID keying the per-UCAN counter record.
+        /// The invocation token's CID keying its counter record.
         ucan_cid: String,
-        /// Which §7.3.8 counter kind to consume.
-        kind: scp_protocol::trust::CaveatKind,
-        /// Amount to consume (per-kind semantics — ignored for `MaxCalls` /
-        /// `RateWindow`, added to the cumulative used for `AmountCumulative`).
+        /// The invocation token's caveats.
+        caveats: scp_protocol::trust::caveats::InvocationCaveats,
+        /// The ancestors in its chain that carry a counter-bearing cap.
+        ancestors: Vec<scp_protocol::trust::caveat_counters::ChainCounterCap>,
+        /// The cumulative reserve charged against each `amount_max_cumulative`.
         amount: u64,
-        /// The counter's cap.
-        cap: u64,
-        /// Sliding-window length in seconds (`RateWindow` only; `0` otherwise).
-        window_secs: u32,
         /// Current Unix time in seconds — the supervisor-side adapter sources
         /// this from the injected clock, keeping the handler deterministic.
         now_secs: u64,
@@ -2427,12 +2425,13 @@ pub enum OutletsCommand {
 
     /// Off-mailbox streaming §7.3.8 value-caveat counter RELEASE on actor-owned
     /// Class-S state — returns the unspent portion of a stream's open-time
-    /// reservation to the counter at close-time settlement (SCP R4 HIGH-1), or
-    /// rolls back an earlier-kind increment when a later kind rejects the open.
+    /// reservation to the counters it charged at close-time settlement (SCP R4
+    /// HIGH-1).
     ///
-    /// The handler runs [`scp_protocol::trust::caveat_counters::CaveatCounters::release`] (infallible /
-    /// saturating at `0`) against the owned record keyed by `ucan_cid` under a
-    /// fail-closed `commit_class_s_keep`. The reply carries only the persist /
+    /// The handler runs [`scp_protocol::trust::caveat_counters::release_chain`] (infallible /
+    /// saturating at `0`) against the owned record keyed by `ucan_cid` and the
+    /// record of every ancestor its reservation charged, under a fail-closed
+    /// `commit_class_s_keep`. The reply carries only the persist /
     /// transport infrastructure outcome — release itself never rejects.
     ReleaseStreamCaveatCounter {
         /// Context identifier string.
@@ -3090,7 +3089,7 @@ pub enum PrepareAOutcome {
 #[derive(Debug)]
 pub enum PrepareBOutcome {
     /// Prepare-B passed: B's captured provenance the FSM drives Commit with.
-    Prepared(PreparedBFields),
+    Prepared(Box<PreparedBFields>),
     /// Prepare-B rejected by a §6.2.4 policy gate (confused-deputy, inbound
     /// policy, schema, freshness, chain-depth, inbound rate, target binding).
     /// Carries the structural `SCP-SAGA-13xxx` code.

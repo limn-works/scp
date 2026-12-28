@@ -3016,6 +3016,7 @@ mod tests {
                 max_calls_used: 3,
                 amount_cumulative_used: 42,
                 rate_window_timestamps: vec![1, 2, 3],
+                chain_ancestors: Vec::new(),
             },
         );
 
@@ -3054,6 +3055,7 @@ mod tests {
                 max_calls_used: 7,
                 amount_cumulative_used: 100,
                 rate_window_timestamps: vec![10, 20],
+                chain_ancestors: Vec::new(),
             },
         );
 

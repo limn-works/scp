@@ -1398,13 +1398,48 @@ public extension SCP {
     }
 
     /// Forwards to ``Scp/ucanDelegate`` on ``inner``.
-    func ucanDelegate(handle: ContextHandle, delegatorDid: String, delegateeDid: String, parentToken: String, capabilities: [String]) async throws -> UcanToken {
-        try await inner.ucanDelegate(handle: handle, delegatorDid: delegatorDid, delegateeDid: delegateeDid, parentToken: parentToken, capabilities: capabilities)
+    ///
+    /// `caveats` is the child's invocation-caveats overlay (spec 07 §7.3.8,
+    /// "Caller-supplied caveats at mint"): each field it sets replaces the
+    /// parent's value and must narrow it, and each field it leaves `nil`
+    /// inherits the parent's value.
+    func ucanDelegate(
+        handle: ContextHandle,
+        delegatorDid: String,
+        delegateeDid: String,
+        parentToken: String,
+        capabilities: [String],
+        caveats: InvocationCaveats? = nil
+    ) async throws -> UcanToken {
+        try await inner.ucanDelegate(
+            handle: handle,
+            delegatorDid: delegatorDid,
+            delegateeDid: delegateeDid,
+            parentToken: parentToken,
+            capabilities: capabilities,
+            caveats: caveats
+        )
     }
 
     /// Forwards to ``Scp/ucanMint`` on ``inner``.
-    func ucanMint(handle: ContextHandle, memberDid: String, capabilities: [String], proofs: [String]?) async throws -> UcanToken {
-        try await inner.ucanMint(handle: handle, memberDid: memberDid, capabilities: capabilities, proofs: proofs)
+    ///
+    /// `caveats` is the invocation-caveat set the root token signs into its
+    /// `nb` (spec 07 §7.3.8, "Caller-supplied caveats at mint"); a set that
+    /// breaks a mint limit throws `SCP-OUTLET-6114`.
+    func ucanMint(
+        handle: ContextHandle,
+        memberDid: String,
+        capabilities: [String],
+        proofs: [String]?,
+        caveats: InvocationCaveats? = nil
+    ) async throws -> UcanToken {
+        try await inner.ucanMint(
+            handle: handle,
+            memberDid: memberDid,
+            capabilities: capabilities,
+            proofs: proofs,
+            caveats: caveats
+        )
     }
 
     /// Forwards to ``Scp/ucanRevoke`` on ``inner``, which refuses every

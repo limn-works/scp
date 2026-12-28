@@ -543,6 +543,7 @@ fn ss_stream_params_for(
     let binding = InvocationCaveatBinding {
         caveats,
         ucan_cid: SS_UCAN_CID.to_owned(),
+        ancestors: Vec::new(),
     };
     (params, binding)
 }

@@ -580,7 +580,7 @@ fn outlet_stream_open_impl(
         stream_credit_stall_secs: 0,
         stream_cancel_ack_secs: 0,
         stream_ucan_recheck_secs: 0,
-        ucan_cid: ucan_cid.clone(),
+        ucan_cid,
         request_id,
         revocation_checker,
         economic_policy_snapshot: None,
@@ -590,7 +590,16 @@ fn outlet_stream_open_impl(
     // reservation. `None` when the token narrows to nothing (parity with the
     // non-streaming free path).
     let value_caveat_binding = if has_caveats {
-        Some(scp_core::context::outlets::InvocationCaveatBinding { caveats, ucan_cid })
+        Some(
+            scp_ffi_common::invocation_caveat_binding(
+                &invocation_ucan,
+                caveats,
+                proof_tokens.as_deref(),
+            )
+            .map_err(|e| {
+                ScpPyError::ucan(format!("invocation UCAN chain for '{outlet_id}': {e}"))
+            })?,
+        )
     } else {
         None
     };

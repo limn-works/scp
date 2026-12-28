@@ -4674,6 +4674,11 @@ pub(crate) async fn record_streaming_saga_a_event(
 /// `caveats` come from that token's `nb` (via `TokenNbCaveatResolver`), the
 /// `ucan_cid` from `compute_revocation_cid` over the same token — the two are
 /// derived together, from the same token, or the whole binding is `None`.
+///
+/// `ancestors` carries every ancestor in the token's validated chain whose
+/// signed `nb` holds a counter-bearing cap: spec 07 §7.3.8 "Caveat counters"
+/// counts each invocation against the counter of every such token, so a cap
+/// bounds its token's whole subtree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvocationCaveatBinding {
     /// The validated-narrowed effective invocation caveats (the leaf `nb`).
@@ -4681,6 +4686,47 @@ pub struct InvocationCaveatBinding {
     /// Revocation CID of the invocation UCAN — the per-delegation key for the
     /// owned Class-S caveat counters.
     pub ucan_cid: String,
+    /// The chain's ancestors that carry a counter-bearing cap, from
+    /// [`scp_protocol::crypto::ucan::validate::ancestor_counter_caps`].
+    pub ancestors: Vec<scp_protocol::trust::caveat_counters::ChainCounterCap>,
+}
+
+impl InvocationCaveatBinding {
+    /// The binding of a validated invocation token: `caveats` (its own `nb`,
+    /// resolved by `TokenNbCaveatResolver`), its revocation CID, and the
+    /// ancestors
+    /// [`scp_protocol::crypto::ucan::validate::ancestor_counter_caps`] finds
+    /// through `proof_resolver`, the resolver its validation used. Every
+    /// binding site (each bridge's invoke and stream open, and Prepare-B)
+    /// builds the binding here, so none can omit the ancestors.
+    ///
+    /// # Errors
+    ///
+    /// The chain walk's [`scp_protocol::crypto::ucan::UcanError`].
+    pub fn new(
+        token: &scp_protocol::crypto::ucan::UcanToken,
+        caveats: InvocationCaveats,
+        proof_resolver: &impl scp_protocol::crypto::ucan::validate::ProofResolver,
+    ) -> Result<Self, scp_protocol::crypto::ucan::UcanError> {
+        Ok(Self {
+            caveats,
+            ucan_cid: scp_protocol::crypto::ucan::revoke::compute_revocation_cid(&token.encoded),
+            ancestors: scp_protocol::crypto::ucan::validate::ancestor_counter_caps(
+                token,
+                proof_resolver,
+            )?,
+        })
+    }
+
+    /// Every counter holder: the presenting token, then each ancestor, as
+    /// `(ucan_cid, caveats)`.
+    pub fn counter_holders(&self) -> impl Iterator<Item = (&str, &InvocationCaveats)> {
+        std::iter::once((self.ucan_cid.as_str(), &self.caveats)).chain(
+            self.ancestors
+                .iter()
+                .map(|cap| (cap.ucan_cid.as_str(), &cap.caveats)),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -5155,6 +5201,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
             .await
@@ -5249,6 +5296,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
         let call_token = mint_ucan(&call_params, &custody, &scp_clock::SystemClock)
             .await
@@ -5268,6 +5316,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
         let query_token = mint_ucan(&query_params, &custody, &scp_clock::SystemClock)
             .await
