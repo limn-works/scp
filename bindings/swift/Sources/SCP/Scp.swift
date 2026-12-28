@@ -1332,6 +1332,14 @@ public extension SCP {
         try await inner.transportStatus(manager: manager)
     }
 
+    /// Forwards to ``Scp/transportManagerStatus`` on ``inner``: the status
+    /// with no ``TransportManager`` handle, which reports `connected` as
+    /// whether this instance has a transport attached and leaves `relayUrl`
+    /// and `latencyMs` nil (ADR-048 section 7a).
+    func transportManagerStatus() async throws -> TransportStatus {
+        try await inner.transportManagerStatus()
+    }
+
     // `trustQueryScore` moved to a UniFFI-generated free top-level function
     // under ADR-048 §1 + §7 Swift bullet. Call it directly:
     //   `try trustQueryScore(did:contextId:)`
