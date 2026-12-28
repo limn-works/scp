@@ -11534,9 +11534,9 @@ fn package_dirs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 }
 
 /// The production source of every shipped crate: each package under
-/// `crates/`, `scaffolds/`, `templates/` and `tools/` but the test-only ones
-/// ([`TEST_ONLY_CRATES`]); `fuzz/` holds the fuzz harness, which no build
-/// ships. Each crate is walked from its roots through its module tree with
+/// `crates/`, `scaffolds/` and `templates/` but the test-only ones
+/// ([`TEST_ONLY_CRATES`]). `fuzz/` holds the fuzz harness and `tools/` the
+/// binding generator, and no build ships the code of either. Each crate is walked from its roots through its module tree with
 /// test-gated modules skipped ([`syn_scan::crate_production_files`]). Paths
 /// are relative to the repository root.
 fn shipped_crate_files() -> Vec<(String, syn::File)> {
@@ -11545,7 +11545,6 @@ fn shipped_crate_files() -> Vec<(String, syn::File)> {
         workspace_root().join("crates"),
         workspace_root().join("scaffolds"),
         workspace_root().join("templates"),
-        workspace_root().join("tools"),
     ] {
         package_dirs(&tree, &mut packages);
     }
@@ -11595,11 +11594,7 @@ fn shipped_crate_files() -> Vec<(String, syn::File)> {
             "the walk missed workspace member {member}"
         );
     }
-    for outside in [
-        "scaffolds/relay",
-        "templates/personal-relay",
-        "tools/uniffi-bindgen",
-    ] {
+    for outside in ["scaffolds/relay", "templates/personal-relay"] {
         assert!(scanned.contains(outside), "the walk missed {outside}");
     }
     files
