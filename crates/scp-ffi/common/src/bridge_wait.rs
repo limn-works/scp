@@ -45,6 +45,7 @@
 //! `?Sync` backend) in regimes 1 and 2.
 
 use std::future::Future;
+use std::pin::Pin;
 
 /// Why [`bridge_block_on`] or [`bridge_block_on_off_thread`] could not drive
 /// a future to completion.
@@ -129,6 +130,9 @@ where
     F: Future,
     S: FnOnce() -> Result<&'r tokio::runtime::Runtime, String>,
 {
+    // Through a trait object, so tokio's `block_on` compiles once for each output
+    // type instead of once for each future.
+    let fut: Pin<&mut dyn Future<Output = F::Output>> = std::pin::pin!(fut);
     drive(regime(), shared, fut)?.map_err(|_| BridgeBlockOnError::CurrentThreadRuntime)
 }
 
@@ -149,6 +153,8 @@ where
     F::Output: Send,
     S: FnOnce() -> Result<&'r tokio::runtime::Runtime, String>,
 {
+    // A trait object for the reason `bridge_block_on` gives.
+    let fut: Pin<&mut (dyn Future<Output = F::Output> + Send)> = std::pin::pin!(fut);
     let fut = match drive(regime(), shared, fut)? {
         Ok(output) => return Ok(output),
         Err(fut) => fut,
@@ -186,6 +192,8 @@ where
     F::Output: Send,
     S: FnOnce() -> Result<&'r tokio::runtime::Runtime, String> + Send,
 {
+    // A trait object for the reason `bridge_block_on` gives.
+    let fut: Pin<&mut (dyn Future<Output = F::Output> + Send)> = std::pin::pin!(fut);
     on_scoped_thread(|| {
         drive(Regime::NoRuntime, shared, fut)?.map_err(|_| BridgeBlockOnError::CurrentThreadRuntime)
     })

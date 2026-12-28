@@ -3080,6 +3080,23 @@ mod tests {
                 "billed_count diverged from batch reference"
             );
 
+            // The running root also matches the oracle at every prefix. The prefix
+            // oracle folds leaf hashes computed once per case; the full-length
+            // assertion above checks `compute_chunk_manifest_root` itself.
+            let leaves: Vec<[u8; 32]> = chunks
+                .iter()
+                .map(|c| compute_chunk_leaf_hash(c).unwrap())
+                .collect();
+            let mut f = MerkleFrontier::with_ceiling(ceiling);
+            for (i, c) in chunks.iter().enumerate() {
+                f.push(c).unwrap();
+                proptest::prop_assert_eq!(
+                    f.root(),
+                    fold_chunk_leaf_hashes(leaves[..=i].to_vec()),
+                    "prefix root diverged at len {}",
+                    i + 1
+                );
+            }
         }
     }
 

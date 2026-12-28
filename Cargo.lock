@@ -4893,6 +4893,7 @@ dependencies = [
  "scp-relay-client",
  "scp-relay-mock",
  "serde",
+ "serde_bytes",
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tls_codec",

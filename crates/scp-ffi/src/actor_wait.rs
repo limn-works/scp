@@ -43,9 +43,11 @@ where
     F: Future + Send,
     F::Output: Send,
 {
+    // One function type for every `F`, so the wait compiles once per output type.
+    const SHARED: fn() -> Result<&'static tokio::runtime::Runtime, String> =
+        || crate::runtime().map_err(|e| e.to_string());
     py.allow_threads(|| {
-        bridge_block_on_off_thread(|| crate::runtime().map_err(|e| e.to_string()), fut)
-            .map_err(|e| ScpPyError::context(e.to_string()))
+        bridge_block_on_off_thread(SHARED, fut).map_err(|e| ScpPyError::context(e.to_string()))
     })
 }
 

@@ -143,6 +143,7 @@ enum BufferedEvent {
         /// The per-sender sequence number stamped on the send.
         sequence_number: u64,
         /// The (plaintext) payload that was sent.
+        #[serde(with = "serde_bytes")]
         payload: Vec<u8>,
     },
     /// A message this participant received and decrypted (`MessageReceived`).
@@ -150,6 +151,7 @@ enum BufferedEvent {
         /// The sender's DID (a peer).
         sender_did: String,
         /// The decrypted plaintext payload.
+        #[serde(with = "serde_bytes")]
         payload: Vec<u8>,
     },
     /// A peer's pseudonym announcement this participant ingested
@@ -218,8 +220,9 @@ pub struct ContextSnapshot {
     owner_did: String,
     /// The MLS crypto state, serialized by
     /// [`ScpMlsGroup::serialize_state`](scp_mls::ScpMlsGroup::serialize_state),
-    /// in the wiping buffer that call returns. `Zeroizing`'s serde impls
-    /// delegate to the inner value, so it encodes as a plain byte vector.
+    /// in the wiping buffer that call returns. It encodes as one `bin`, and an
+    /// array of integers, which earlier builds wrote, still decodes.
+    #[serde(with = "scp_mls::snapshot::stored_bytes::secret")]
     mls_state: Zeroizing<Vec<u8>>,
     /// This participant's own §9.16 sender key.
     local_sender_key: SenderKey,
@@ -855,17 +858,25 @@ mod tests {
         }
     }
 
-    /// `ContextSnapshot`'s `Zeroizing` fields encode exactly as the plain
-    /// fields they replaced: the blob decodes into the plain-field layout and
-    /// re-encodes to the same bytes, and those bytes decode back into the
-    /// wiping type and restore.
+    /// A snapshot decodes from its byte buffers written whole and from the arrays
+    /// of integers earlier builds wrote: the blob decodes into the earlier layout
+    /// with the same values, and that layout's bytes decode back into the wiping
+    /// type and restore.
     #[test]
-    fn context_snapshot_encodes_like_plain_fields() {
+    fn context_snapshot_reads_both_byte_forms() {
+        #[derive(Serialize, Deserialize)]
+        enum IntegerArrayEvent {
+            Received {
+                sender_did: String,
+                payload: Vec<u8>,
+            },
+        }
         #[derive(Serialize, Deserialize)]
         struct Plain {
             format_version: u16,
             context_id: String,
             owner_did: String,
+            #[serde(deserialize_with = "serde_bytes::deserialize")]
             mls_state: Vec<u8>,
             local_sender_key: SenderKey,
             sender_key_epoch: u64,
@@ -873,13 +884,32 @@ mod tests {
             sender_key_epochs: Vec<(String, u64)>,
             recv_sequence_tracker: Vec<(String, u64, u64)>,
             events: Vec<Event>,
-            buffered_events: Vec<BufferedEvent>,
+            #[serde(deserialize_with = "events_as_arrays")]
+            buffered_events: Vec<IntegerArrayEvent>,
             wrapping_public: scp_protocol::crypto::hpke::p256::P256Point,
             wrapping_secret: [u8; 32],
             member_wrapping_keys: Vec<(String, scp_protocol::crypto::hpke::p256::P256Point)>,
             member_sequence_numbers: Vec<(String, u64)>,
             peer_pseudonyms: Vec<(String, scp_protocol::context::pseudonym::PseudonymRecord)>,
             event_log_root: [u8; 32],
+        }
+        fn events_as_arrays<'de, D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Vec<IntegerArrayEvent>, D::Error> {
+            let events = Vec::<BufferedEvent>::deserialize(deserializer)?;
+            events
+                .into_iter()
+                .map(|event| match event {
+                    BufferedEvent::Received {
+                        sender_did,
+                        payload,
+                    } => Ok(IntegerArrayEvent::Received {
+                        sender_did,
+                        payload,
+                    }),
+                    _ => Err(serde::de::Error::custom("not a received message")),
+                })
+                .collect()
         }
         let mut state = fresh_state();
         state.event_buffer.push_back(ContextEvent::MessageReceived {
@@ -898,7 +928,7 @@ mod tests {
             state.crypto.local_sender_key.as_bytes()
         );
         let plain_bytes = rmp_serde::to_vec_named(&plain).unwrap();
-        assert_eq!(*blob, plain_bytes);
+        assert!(plain_bytes.len() > blob.len(), "the arrays are longer");
 
         let restored = ContextSnapshot::from_bytes(&plain_bytes)
             .unwrap()
@@ -912,6 +942,10 @@ mod tests {
             restored.crypto.local_sender_key.as_bytes(),
             state.crypto.local_sender_key.as_bytes()
         );
+        assert!(matches!(
+            restored.event_buffer.front(),
+            Some(ContextEvent::MessageReceived { payload, .. }) if payload.as_slice() == [0x42; 24]
+        ));
         assert_eq!(restored.event_buffer.len(), 1);
     }
 

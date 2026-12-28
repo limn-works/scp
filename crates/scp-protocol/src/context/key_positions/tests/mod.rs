@@ -444,17 +444,6 @@ fn key_position_contents(body: &GovernanceBody) -> CommitContents<'_> {
     }
 }
 
-/// A copy of `merged` for the leaf checks a test runs after the epoch installs. The type is
-/// not `Clone`, so that production code installs one set of positions once. Applying the
-/// Commit a second time instead verified every signature of its advances again.
-fn copy_of(merged: &MergedPositions) -> MergedPositions {
-    MergedPositions {
-        positions: merged.positions.clone(),
-        reattached: merged.reattached.clone(),
-        reseat_before: merged.reseat_before.clone(),
-    }
-}
-
 /// Two receivers, and the epoch and tree the last merged Commit created.
 struct Receivers {
     first: KeyPositions,
@@ -582,7 +571,19 @@ impl Receivers {
             let identifier = payload.identifier();
             assert_eq!(first.position(identifier), second.position(identifier));
         }
-        self.merged = (copy_of(&first), copy_of(&second));
+        // The merged positions are not `Clone`: the leaf checks of a test
+        // read a second merge of the same Commit.
+        let again = |positions: &KeyPositions| -> TestResult<MergedPositions> {
+            let applied = positions
+                .apply_commit(input)
+                .map_err(|error| format!("{error:?}"))?;
+            Ok(applied.merge(merge).map_err(|error| format!("{error:?}"))?)
+        };
+        self.merged = (again(&self.first)?, again(&self.second)?);
+        assert_eq!(
+            self.merged.0, first,
+            "a second merge differs from the first"
+        );
         self.first = first.install_epoch();
         self.second = second.install_epoch();
         self.created_epoch = commit.epoch.saturating_add(1);
