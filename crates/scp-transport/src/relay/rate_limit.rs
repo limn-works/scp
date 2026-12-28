@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
+use super::source_prefix::{Ipv6SourcePrefix, SourcePrefix};
+
 // ---------------------------------------------------------------------------
 // Token bucket (shared algorithm)
 // ---------------------------------------------------------------------------
@@ -69,38 +71,89 @@ impl TokenBucket {
 // Publish rate limiter (shared across transports)
 // ---------------------------------------------------------------------------
 
-/// Shared rate limiter state mapping IP addresses to their token buckets.
+/// The source a per-source limit counts one request against (ADR-004
+/// `rate_limit_publish` and `ipv6_source_prefix`,
+/// `10-infrastructure-and-self-hosting.md` §10.12.4 **Caps**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateSource {
+    /// A connection to one of the node's listeners from this address. The
+    /// limiter keys it on the address's source prefix, so the connections of
+    /// one IPv4 address, or of one IPv6 `/64` under the default, share one
+    /// allowance.
+    Address(IpAddr),
+    /// A session a bridge node opened to this node. The limiter keys it on
+    /// the `source_tag` of the session's `BRIDGE_SESSION_OPEN` on the bridge
+    /// connection whose owner ID is `bridge`, so the sessions of one source
+    /// prefix on that connection share one allowance, as that prefix's
+    /// connections share one at a directly reachable node.
+    BridgeSession {
+        /// The owner ID of the bridge connection that carries the session.
+        bridge: u64,
+        /// The session's `source_tag`.
+        source_tag: [u8; 16],
+    },
+}
+
+impl From<IpAddr> for RateSource {
+    fn from(ip: IpAddr) -> Self {
+        Self::Address(ip)
+    }
+}
+
+/// The key one token bucket is held under: a source prefix, or a source
+/// tag on one bridge connection. A tag names a prefix only on the connection
+/// that carried it (§10.12.4 **Source tag**), so the key holds both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RateKey {
+    Prefix(SourcePrefix),
+    Tag { bridge: u64, source_tag: [u8; 16] },
+}
+
+/// Shared rate limiter state mapping each source to its token bucket.
 ///
-/// Shared across WebSocket, QUIC, and UDP/DTLS handlers so that one IP
-/// cannot exceed its publish rate by distributing requests across transports.
+/// Shared across WebSocket, QUIC, and UDP/DTLS handlers so that one source
+/// prefix cannot exceed its publish rate by distributing requests across
+/// connections or transports.
 ///
-/// The rate is fixed at construction time to ensure consistent behavior
-/// regardless of which transport checks first.
+/// The rate and the IPv6 prefix length are fixed at construction time to
+/// ensure consistent behavior regardless of which transport checks first.
 #[derive(Clone)]
 pub struct PublishRateLimiter {
-    inner: Arc<tokio::sync::Mutex<HashMap<IpAddr, TokenBucket>>>,
+    inner: Arc<tokio::sync::Mutex<HashMap<RateKey, TokenBucket>>>,
     /// Fixed rate per second (set once, used by all transports).
     rate: u32,
+    /// The leading bits of an IPv6 source address that key its bucket.
+    ipv6_source_prefix: Ipv6SourcePrefix,
 }
 
 impl PublishRateLimiter {
-    /// Creates a new empty publish rate limiter with the given per-IP rate.
+    /// Creates a new empty publish rate limiter with the given rate per
+    /// source prefix, keying an IPv6 address on its leading
+    /// `ipv6_source_prefix` bits (ADR-004).
     #[must_use]
-    pub fn new(rate_per_second: u32) -> Self {
+    pub fn new(rate_per_second: u32, ipv6_source_prefix: Ipv6SourcePrefix) -> Self {
         Self {
             inner: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             rate: rate_per_second,
+            ipv6_source_prefix,
         }
     }
 
-    /// Checks whether a publish is allowed under the per-IP token-bucket rate
-    /// limit. Returns `true` if the publish should proceed, `false` if rate-limited.
+    /// Checks whether a publish from `source` is allowed under the token
+    /// bucket of its source prefix, or of its session's source tag. Returns
+    /// `true` if the publish should proceed, `false` if rate-limited.
     #[allow(clippy::significant_drop_tightening)]
-    pub async fn check(&self, ip: IpAddr) -> bool {
+    pub async fn check(&self, source: impl Into<RateSource>) -> bool {
+        let key = match source.into() {
+            RateSource::Address(ip) => {
+                RateKey::Prefix(SourcePrefix::of(ip, self.ipv6_source_prefix))
+            }
+            RateSource::BridgeSession { bridge, source_tag } => RateKey::Tag { bridge, source_tag },
+        };
         let mut limiter = self.inner.lock().await;
         let rate = f64::from(self.rate);
         let bucket = limiter
-            .entry(ip)
+            .entry(key)
             .or_insert_with(|| TokenBucket::new(rate, rate));
         bucket.check()
     }
@@ -128,7 +181,7 @@ impl PublishRateLimiter {
             let now = Instant::now();
             let mut limiter = self.inner.lock().await;
             let before = limiter.len();
-            limiter.retain(|_ip, bucket| now.duration_since(bucket.last_refill) < cutoff);
+            limiter.retain(|_key, bucket| now.duration_since(bucket.last_refill) < cutoff);
             let evicted = before - limiter.len();
             if evicted > 0 {
                 tracing::debug!(
@@ -284,7 +337,7 @@ mod tests {
 
     #[tokio::test]
     async fn shared_publish_rate_limiter_limits_across_callers() {
-        let limiter = PublishRateLimiter::new(2);
+        let limiter = PublishRateLimiter::new(2, Ipv6SourcePrefix::DEFAULT);
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
 
         // Rate of 2 per second — start with 2 tokens.
@@ -292,6 +345,50 @@ mod tests {
         assert!(limiter.check(ip).await);
         // Budget exhausted — third call should fail.
         assert!(!limiter.check(ip).await);
+    }
+
+    /// Two IPv6 addresses in one /64 share one publish allowance, an address
+    /// of another /64 gets its own, and a narrower configured prefix splits
+    /// them (ADR-004 `ipv6_source_prefix`).
+    #[tokio::test]
+    async fn publish_allowance_is_keyed_on_the_ipv6_source_prefix() {
+        let limiter = PublishRateLimiter::new(1, Ipv6SourcePrefix::DEFAULT);
+        let a: IpAddr = "2001:db8:1:2::a".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:ffff::b".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::a".parse().unwrap();
+        assert!(limiter.check(a).await);
+        assert!(!limiter.check(b).await, "one /64 shares one allowance");
+        assert!(limiter.check(other).await, "another /64 gets its own");
+
+        let narrow = PublishRateLimiter::new(1, Ipv6SourcePrefix::new(128).unwrap());
+        assert!(narrow.check(a).await);
+        assert!(narrow.check(b).await, "a /128 key splits the /64");
+    }
+
+    /// Sessions of one `source_tag` on one bridge connection share one
+    /// allowance; another tag, another bridge connection, and an address
+    /// each get their own (§10.12.4 **Caps**).
+    #[tokio::test]
+    async fn publish_allowance_of_a_bridge_session_is_keyed_on_its_tag_and_connection() {
+        let limiter = PublishRateLimiter::new(1, Ipv6SourcePrefix::DEFAULT);
+        let tagged = |bridge, tag| RateSource::BridgeSession {
+            bridge,
+            source_tag: [tag; 16],
+        };
+        assert!(limiter.check(tagged(1, 0xA)).await);
+        assert!(
+            !limiter.check(tagged(1, 0xA)).await,
+            "one tag shares one allowance"
+        );
+        assert!(
+            limiter.check(tagged(1, 0xB)).await,
+            "another tag gets its own"
+        );
+        assert!(
+            limiter.check(tagged(2, 0xA)).await,
+            "another connection's tag is its own"
+        );
+        assert!(limiter.check("10.0.0.1".parse::<IpAddr>().unwrap()).await);
     }
 
     #[tokio::test]

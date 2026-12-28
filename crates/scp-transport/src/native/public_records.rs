@@ -27,7 +27,6 @@
 //! [`RelayConfig::defaults`]: super::server::RelayConfig::defaults
 
 use std::fmt;
-use std::net::IpAddr;
 use std::sync::Arc;
 
 use scp_protocol::node::{NodeRecordKind, classify_node_record};
@@ -40,7 +39,7 @@ use super::storage::{
     StoredBlob,
 };
 use crate::relay::push_gate::LiveRelayUrl;
-use crate::relay::rate_limit::PublishRateLimiter;
+use crate::relay::rate_limit::{PublishRateLimiter, RateSource};
 use scp_protocol::node::delete_claim::delete_token_hash;
 
 /// Why a node refused a PUBLISH, QUERY or DELETE: the ADR-004 code the
@@ -478,9 +477,11 @@ pub async fn query_blobs<S: BlobStorage + ?Sized>(
         .await
 }
 
-/// Serves one DELETE under its [`DeleteProof`] (ADR-004 operation 5): the
-/// per-IP publish budget first, then the proof. Every transport's DELETE
-/// handler calls it, and no handler deletes a blob otherwise.
+/// Serves one DELETE under its [`DeleteProof`] (ADR-004 operation 5).
+///
+/// It checks the publish budget of `source`'s source prefix, or of its
+/// bridge session's source tag, first, then the proof. Every transport's
+/// DELETE handler calls it, and no handler deletes a blob otherwise.
 ///
 /// A token DELETE computes `SHA-256("scp-relay-delete-v1:" || blob_id ||
 /// delete_token)` and removes the matching delete claim, and the blob goes
@@ -499,9 +500,9 @@ pub async fn delete_blob<S: BlobStorage>(
     storage: &S,
     proof: &DeleteProof,
     rate_limiter: &PublishRateLimiter,
-    ip: IpAddr,
+    source: impl Into<RateSource>,
 ) -> Result<(), PublicRecordRefusal> {
-    if !rate_limiter.check(ip).await {
+    if !rate_limiter.check(source).await {
         return Err(PublicRecordRefusal::new(
             code::RATE_LIMITED,
             "delete rate limit exceeded",
@@ -843,6 +844,8 @@ pub(crate) fn publish_frame_with_ttl(
 mod tests {
     use scp_did::Identifier;
 
+    use std::net::IpAddr;
+
     use super::super::storage::InMemoryBlobStorage;
     use super::*;
     use crate::native::storage::StoredLifetime;
@@ -1128,7 +1131,8 @@ mod tests {
     #[tokio::test]
     async fn delete_refuses_every_proof_and_deletes_nothing() -> TestResult {
         let storage = InMemoryBlobStorage::new();
-        let limiter = PublishRateLimiter::new(100);
+        let limiter =
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT);
         let ip = IpAddr::from([127, 0, 0, 1]);
         storage
             .store(
@@ -1246,7 +1250,10 @@ mod tests {
         let storage = InMemoryBlobStorage::new();
         let mut wire = Direct {
             storage: storage.clone(),
-            limiter: PublishRateLimiter::new(100),
+            limiter: PublishRateLimiter::new(
+                100,
+                crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT,
+            ),
         };
         delete_cases::run(&storage, &mut wire).await;
     }
@@ -1328,7 +1335,8 @@ mod tests {
             blob_id,
             delete_token: token,
         };
-        let limiter = PublishRateLimiter::new(100);
+        let limiter =
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT);
         let refusal = delete_blob(&storage, &proof, &limiter, IpAddr::from([127, 0, 0, 1])).await;
         assert_eq!(refusal.err().map(|r| r.code()), Some(code::RETAINED_RECORD));
         Ok(())
@@ -1356,7 +1364,8 @@ mod tests {
             &blob,
         )
         .await?;
-        let limiter = PublishRateLimiter::new(1);
+        let limiter =
+            PublishRateLimiter::new(1, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT);
         let ip = IpAddr::from([127, 0, 0, 1]);
         let wrong = DeleteProof::Token {
             blob_id,

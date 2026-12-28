@@ -59,7 +59,9 @@ use crate::relay::bridge_sessions::{
 };
 use crate::relay::push_dispatch;
 use crate::relay::push_gate::{self, LiveRelayUrl, PushRole};
-use crate::relay::rate_limit::{self, ConnectionTracker, PublishRateLimiter, SubscribeRateLimiter};
+use crate::relay::rate_limit::{
+    self, ConnectionTracker, PublishRateLimiter, RateSource, SubscribeRateLimiter,
+};
 use crate::relay::source_prefix::Ipv6SourcePrefix;
 use crate::relay::subscription::{self, SubscriptionRegistry};
 use scp_relay_client::code;
@@ -67,6 +69,10 @@ use scp_relay_client::{
     BlobLifetime, ClientMessage, DEFAULT_QUERY_LIMIT, MAX_BLOB_SIZE, MAX_QUERY_LIMIT, RelayMessage,
 };
 use scp_relay_client::{DeleteProof, NodeEvent};
+
+mod bridge_link;
+
+pub use bridge_link::{BridgeLink, BridgeLinkConfig, BridgeLinkError};
 
 /// Whether a relay brokers BRIDGE traffic for symmetric-NAT fallback
 /// (spec §10.12.4).
@@ -186,10 +192,20 @@ pub struct RelayConfig {
     /// value below `max_blob_size` plus 1,024 leaves no credit for the
     /// largest frame.
     pub bridge_session_buffer_bytes: usize,
-    /// The leading bits of an IPv6 source address that key the bridge's
-    /// per-source-prefix caps and `source_tag` (ADR-004
+    /// The leading bits of an IPv6 source address that key every
+    /// per-source limit: the publish rate of each listener connection, and
+    /// the bridge's per-source-prefix caps and `source_tag` (ADR-004
     /// `ipv6_source_prefix`, default 64).
     pub ipv6_source_prefix: Ipv6SourcePrefix,
+    /// Sessions this node serves on one bridge connection it registered on
+    /// (§10.12.4 **Caps**, default 256). The node answers a
+    /// `BRIDGE_SESSION_OPEN` beyond it with `BRIDGE_SESSION_CLOSE` `4012`.
+    pub bridged_sessions: usize,
+    /// Bytes of frames this node holds for one bridged session while the
+    /// bridge grants it no credit (§10.12.4 **Backpressure**, default
+    /// 1 MiB). The node closes a session whose held frames would exceed it
+    /// with `BRIDGE_SESSION_CLOSE` `4012`.
+    pub bridged_session_held_bytes: usize,
     /// Whether the server stores public records, and through which store
     /// (§9.10.12). Defaults to [`PublicRecords::Refused`], which answers
     /// every `retain` PUBLISH with `4040`; a node sets
@@ -235,6 +251,8 @@ impl RelayConfig {
             bridge_source_prefix_bytes_per_second: 2_097_152,
             bridge_session_buffer_bytes: MAX_BLOB_SIZE + PAYLOAD_OVERHEAD,
             ipv6_source_prefix: Ipv6SourcePrefix::DEFAULT,
+            bridged_sessions: 256,
+            bridged_session_held_bytes: 1_048_576,
             // Fail-closed like `bridge` and `push`: a server stores no
             // retained record until a node hands it its store.
             public_records: PublicRecords::Refused,
@@ -362,7 +380,10 @@ impl RelayServer {
     /// and connection trackers.
     #[must_use]
     pub fn new(config: RelayConfig, storage: impl Into<Arc<BlobStorageBackend>>) -> Self {
-        let publish_rate_limiter = PublishRateLimiter::new(config.rate_limit_publishes_per_second);
+        let publish_rate_limiter = PublishRateLimiter::new(
+            config.rate_limit_publishes_per_second,
+            config.ipv6_source_prefix,
+        );
         let bridge_registry = Arc::new(BridgeRegistry::new(config.relay_url.clone()));
         let bridge_hub = Arc::new(BridgeHub::new(config.session_caps()));
         Self {
@@ -390,7 +411,10 @@ impl RelayServer {
         storage: impl Into<Arc<BlobStorageBackend>>,
         persistence: Arc<dyn RelayPersistence>,
     ) -> Self {
-        let publish_rate_limiter = PublishRateLimiter::new(config.rate_limit_publishes_per_second);
+        let publish_rate_limiter = PublishRateLimiter::new(
+            config.rate_limit_publishes_per_second,
+            config.ipv6_source_prefix,
+        );
         let bridge_registry = Arc::new(BridgeRegistry::new(config.relay_url.clone()));
         let bridge_hub = Arc::new(BridgeHub::new(config.session_caps()));
         Self {
@@ -1042,7 +1066,7 @@ async fn handle_connection(
                 handle_client_message(
                     client_msg,
                     connection_id,
-                    ip,
+                    RateSource::Address(ip),
                     &tx,
                     &storage,
                     &subscriptions,
@@ -1141,12 +1165,36 @@ async fn cleanup_connection_subscriptions(
     }
 }
 
+/// The `ERR` `4000` a bridge frame (`BRIDGE_REGISTER` or a session frame)
+/// gets when a bridge session carries it, or `None` for every other frame
+/// (§10.12.4 **Sessions**).
+fn nested_bridge_frame(msg: &ClientMessage) -> Option<RelayMessage> {
+    match msg {
+        ClientMessage::BridgeRegister { ref_id, .. }
+        | ClientMessage::BridgeSessionOpen { ref_id, .. }
+        | ClientMessage::BridgeData { ref_id, .. }
+        | ClientMessage::BridgeSessionCredit { ref_id, .. }
+        | ClientMessage::BridgeSessionClose { ref_id, .. } => Some(RelayMessage::Err {
+            ref_id: ref_id.clone(),
+            code: code::INVALID_MESSAGE,
+            msg: "a bridge session carries no bridge frame".to_string(),
+        }),
+        _ => None,
+    }
+}
+
 /// Dispatches a client message to the appropriate handler.
+///
+/// `source` names the connection's source address, or the bridge session
+/// the frame arrived on; every per-source limit keys on it (ADR-004,
+/// §10.12.4 **Caps**). A bridge session carries the frames a client sends a
+/// listener, so a bridge frame arriving on one gets `ERR` `4000` and
+/// changes nothing (§10.12.4 **Sessions**).
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn handle_client_message(
     msg: ClientMessage,
     connection_id: u64,
-    ip: IpAddr,
+    source: RateSource,
     tx: &mpsc::Sender<RelayMessage>,
     storage: &Arc<BlobStorageBackend>,
     subscriptions: &SubscriptionRegistry,
@@ -1158,6 +1206,12 @@ async fn handle_client_message(
     bridge_registry: &Arc<BridgeRegistry>,
     bridge_hub: &Arc<BridgeHub>,
 ) {
+    if let RateSource::BridgeSession { .. } = source
+        && let Some(refusal) = nested_bridge_frame(&msg)
+    {
+        let _ = tx.send(refusal).await;
+        return;
+    }
     // A `BRIDGE_DATA` moves its payload into the session table unread
     // (§10.12.4 **Data**); every other frame is read in place.
     let msg = match msg {
@@ -1192,7 +1246,7 @@ async fn handle_client_message(
                     delete_token_hash: *delete_token_hash,
                 },
                 blob,
-                ip,
+                source,
                 tx,
                 storage,
                 subscriptions,
@@ -1253,7 +1307,7 @@ async fn handle_client_message(
             .await;
         }
         ClientMessage::Delete { ref_id, proof } => {
-            handle_delete(ref_id.clone(), *proof, ip, tx, storage, rate_limiter).await;
+            handle_delete(ref_id.clone(), *proof, source, tx, storage, rate_limiter).await;
         }
         // ACK is fire-and-forget, with no response; a BRIDGE_DATA went to the
         // session table above.
@@ -1295,10 +1349,14 @@ async fn handle_client_message(
                 let _ = tx.send(bridging_disabled(ref_id.clone())).await;
                 return;
             }
+            // A session's bridge frames got `4000` above.
+            let RateSource::Address(peer_ip) = source else {
+                return;
+            };
             let target_conn = bridge_registry.lookup(target_routing_id).await;
             let request = OpenRequest {
                 peer_conn: connection_id,
-                peer_ip: ip,
+                peer_ip,
                 session_id: *session_id,
                 target_routing_id: *target_routing_id,
                 target_conn,
@@ -1368,16 +1426,16 @@ async fn handle_publish(
     lifetime: BlobLifetime,
     keys: public_records::DeletionKeys,
     blob: &[u8],
-    ip: IpAddr,
+    source: RateSource,
     tx: &mpsc::Sender<RelayMessage>,
     storage: &Arc<BlobStorageBackend>,
     subscriptions: &SubscriptionRegistry,
     config: &RelayConfig,
     rate_limiter: &PublishRateLimiter,
 ) {
-    // Check rate limit.
-    if !rate_limiter.check(ip).await {
-        tracing::warn!(ip = %ip, "publish rate limit exceeded");
+    // Check the rate of the source's prefix, or of its session's tag.
+    if !rate_limiter.check(source).await {
+        tracing::warn!(?source, "publish rate limit exceeded");
         let err = RelayMessage::Err {
             ref_id,
             code: code::RATE_LIMITED,
@@ -1730,22 +1788,22 @@ async fn handle_query(
 async fn handle_delete(
     ref_id: Option<String>,
     proof: DeleteProof,
-    ip: IpAddr,
+    source: RateSource,
     tx: &mpsc::Sender<RelayMessage>,
     storage: &Arc<BlobStorageBackend>,
     rate_limiter: &PublishRateLimiter,
 ) {
-    let reply = match public_records::delete_blob(storage.as_ref(), &proof, rate_limiter, ip).await
-    {
-        Ok(()) => RelayMessage::Ok {
-            ref_id,
-            blob_id: None,
-        },
-        Err(refusal) => {
-            let (code, msg) = refusal.into_parts();
-            RelayMessage::Err { ref_id, code, msg }
-        }
-    };
+    let reply =
+        match public_records::delete_blob(storage.as_ref(), &proof, rate_limiter, source).await {
+            Ok(()) => RelayMessage::Ok {
+                ref_id,
+                blob_id: None,
+            },
+            Err(refusal) => {
+                let (code, msg) = refusal.into_parts();
+                RelayMessage::Err { ref_id, code, msg }
+            }
+        };
     let _ = tx.send(reply).await;
 }
 

@@ -32,6 +32,7 @@
 //! See ADR-004 in `.docs/adrs/phase-1.md` for the full specification.
 
 pub mod adapter;
+pub mod bridge_session;
 pub mod cert_pin;
 pub(crate) mod client;
 #[cfg(feature = "combined")]
