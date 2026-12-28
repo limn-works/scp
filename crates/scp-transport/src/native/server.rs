@@ -208,8 +208,8 @@ pub struct RelayConfig {
     pub bridged_session_held_bytes: usize,
     /// Bytes of frames this node has written for every session of one bridge
     /// connection and not yet sent (§10.12.4 **Backpressure**, default
-    /// 32 MiB). A delivery that would exceed it closes its session with
-    /// `BRIDGE_SESSION_CLOSE` `4012`; an answer waits for room.
+    /// 32 MiB). A delivery that would exceed it closes the connection and
+    /// frees every session on it; an answer waits for room.
     pub bridged_connection_held_bytes: usize,
     /// How long one write to a bridge connection may take before the node
     /// closes the connection and frees every session on it (§10.12.4

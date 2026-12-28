@@ -790,23 +790,25 @@ async fn a_frame_that_does_not_encode_closes_its_session_and_is_counted() {
 
 /// A bridge that grants every session unlimited credit and then stops
 /// reading cannot make the node hold more than the connection's unsent
-/// bound across all 256 sessions: deliveries past the bound close their
-/// sessions with `4012`, the writer's next write outlasts the write timeout
-/// the test sets short, and the node closes the connection and frees every
-/// session.
+/// bound across all 256 sessions: the first delivery past the bound closes
+/// the connection, which frees every session. The write timeout stays at
+/// its 30-second default, so only the bound can close the connection within
+/// the test's wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_bridge_that_stops_reading_is_closed_with_its_unsent_bytes_bounded() {
+async fn a_bridge_that_stops_reading_is_closed_at_the_connection_bound() {
     const BOUND: usize = 4 * 1024 * 1024;
     let defaults = base_config();
     assert_eq!(defaults.bridged_connection_held_bytes, 33_554_432);
-    assert_eq!(defaults.bridged_write_timeout, Duration::from_secs(30));
 
     let node = node_with(|c| {
         c.bridged_connection_held_bytes = BOUND;
-        c.bridged_write_timeout = Duration::from_millis(500);
         c.rate_limit_publishes_per_second = 10_000;
     })
     .await;
+    assert_eq!(
+        node.server.config.bridged_write_timeout,
+        Duration::from_secs(30)
+    );
     let sessions = node.server.config.bridged_sessions;
     assert_eq!(sessions, 256);
     let rid = [0x91; 32];
@@ -830,7 +832,7 @@ async fn a_bridge_that_stops_reading_is_closed_with_its_unsent_bytes_bounded() {
     let Scripted { mut link, ws, .. } = bridge;
     tokio::time::timeout(WAIT, link.closed())
         .await
-        .expect("the node closes the connection once a write outlasts its timeout");
+        .expect("the node closes the connection at its unsent bound");
     assert!(
         link.peak_held_bytes() <= BOUND,
         "the node held {} unsent bytes, over the bound of {BOUND}",
@@ -840,6 +842,71 @@ async fn a_bridge_that_stops_reading_is_closed_with_its_unsent_bytes_bounded() {
     assert_eq!(link.served_sessions(), 0);
     assert_eq!(link.held_bytes(), 0);
     drop(ws);
+}
+
+/// A write to the bridge connection that does not complete within the
+/// write timeout, a config value the test sets to 500 ms, closes the
+/// connection and frees every session. The bridge grants unlimited credit,
+/// sends queries whose answers are 200 KiB blobs, and reads nothing; the
+/// answers wait for room instead of closing anything, so the writer fills
+/// the socket and its next write outlasts the timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_outlasts_the_write_timeout_closes_the_connection() {
+    let defaults = base_config();
+    assert_eq!(defaults.bridged_write_timeout, Duration::from_secs(30));
+    let node = node_with(|c| c.bridged_write_timeout = Duration::from_millis(500)).await;
+    let rid = [0xA7; 32];
+    node.storage
+        .store(
+            rid,
+            [0xA8; 32],
+            None,
+            StoredLifetime::Ttl(3600),
+            vec![3; 200 * 1024],
+        )
+        .await
+        .unwrap();
+    let mut bridge = scripted(&node).await;
+    bridge.open(&node, 1, TAG_A, u32::MAX).await;
+    // 100 answers of 200 KiB, about 20 MiB, more than a socket holds; the
+    // bridge reads none of them.
+    for n in 0..100 {
+        bridge
+            .data(
+                1,
+                &ClientMessage::Query {
+                    ref_id: Some(format!("q{n}")),
+                    routing_id: rid,
+                    since: None,
+                    after_blob: None,
+                    limit: None,
+                },
+            )
+            .await;
+    }
+    let Scripted { mut link, ws, .. } = bridge;
+    tokio::time::timeout(WAIT, link.closed())
+        .await
+        .expect("the node closes the connection once a write outlasts its timeout");
+    assert!(link.peak_held_bytes() <= defaults.bridged_connection_held_bytes);
+    assert_eq!(link.served_sessions(), 0);
+    assert_eq!(link.held_bytes(), 0);
+    drop(ws);
+}
+
+/// The bridge's first session ID on a connection may be `0`, since every
+/// ID need only exceed the IDs used before it; the node serves it, and a
+/// later open of `0` changes nothing.
+#[tokio::test]
+async fn the_first_session_may_have_id_0() {
+    let node = node().await;
+    let mut bridge = scripted(&node).await;
+    bridge.open(&node, 0, TAG_A, CREDIT).await;
+    bridge.data(0, &ClientMessage::Ping { ts: 7 }).await;
+    assert_eq!(bridge.reply(0).await, RelayMessage::Pong { ts: 7 });
+    bridge.send_open(0, TAG_B).await;
+    assert!(bridge.quiet().await);
+    assert_eq!(bridge.link.served_sessions(), 1);
 }
 
 /// When the bridge connection closes, the node frees every session on it

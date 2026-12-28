@@ -22,10 +22,11 @@
 //!   beyond its payload.
 //! - **Outbound, per session.** A frame the session's handling writes is
 //!   encoded and counted when it is written. A delivery that would take the
-//!   session past [`RelayConfig::bridged_session_held_bytes`], or the
-//!   connection past [`RelayConfig::bridged_connection_held_bytes`], closes
-//!   the session with `4012`; an answer waits instead while the session holds
-//!   one grant's worth or the connection holds its bound.
+//!   session past [`RelayConfig::bridged_session_held_bytes`] closes the
+//!   session with `4012`, and one that would take the connection past
+//!   [`RelayConfig::bridged_connection_held_bytes`] closes the connection;
+//!   an answer waits instead while the session holds one grant's worth or
+//!   the connection holds its bound.
 //! - **Outbound, per connection.** One writer takes frames from the sessions
 //!   within the credit the bridge granted and writes them one at a time; a
 //!   frame stays counted until its write completes, and a write that does
@@ -318,8 +319,10 @@ struct Served {
 /// The sessions one bridge connection carries, and what the writer owes.
 #[derive(Default)]
 struct Table {
-    /// The highest session ID the bridge opened on the connection.
-    last_id: u64,
+    /// The highest session ID the bridge opened on the connection, `None`
+    /// before the first: the bridge's first ID may be `0` (§10.12.4
+    /// **Session identifiers**).
+    last_id: Option<u64>,
     sessions: BTreeMap<u64, Served>,
     /// Close frames for sessions the node holds no state for, at most
     /// [`control_bound`].
@@ -469,7 +472,20 @@ impl LinkState {
             }
             return Admitted::Wait;
         }
-        if over_session || over_connection {
+        if over_connection {
+            // A delivery past the connection's bound: the bridge is not
+            // taking what the node sends, so the node closes the connection
+            // and frees every session (§10.12.4 **Backpressure**).
+            drop(table);
+            tracing::warn!(
+                session_id = sid,
+                bound = connection_bound,
+                "a bridge connection holds its bound of unsent bytes; closing it"
+            );
+            self.stop.cancel();
+            return Admitted::Refused(FrameSinkError::Full);
+        }
+        if over_session {
             drop(table);
             self.free(sid, Some(code::LIMIT_EXCEEDED));
             return Admitted::Refused(FrameSinkError::Full);
@@ -658,6 +674,8 @@ impl CountedSink for SessionSink {
 
     async fn write(&self, msg: RelayMessage) -> Result<(), FrameSinkError> {
         let bytes = self.encode(&msg)?;
+        // A waiting answer holds its frame once, encoded.
+        drop(msg);
         loop {
             // Created before the check, so room made between the check and
             // the wait wakes it (`Notify::notify_waiters`).
@@ -777,10 +795,10 @@ fn open_session(link: &Arc<LinkState>, sid: u64, source_tag: [u8; 16]) {
     let arrived = Arc::new(Notify::new());
     let stop = CancellationToken::new();
     let mut table = link.table();
-    if sid <= table.last_id {
+    if table.last_id.is_some_and(|last| sid <= last) {
         return;
     }
-    table.last_id = sid;
+    table.last_id = Some(sid);
     if table.sessions.len() >= link.node.config.bridged_sessions {
         let overflow = link.queue_close(&mut table, sid, code::LIMIT_EXCEEDED);
         drop(table);
