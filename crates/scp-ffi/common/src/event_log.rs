@@ -65,6 +65,13 @@ pub fn sync_leaves_from_entries(
     for hash in hashes.iter().skip(keep) {
         log.push_leaf_raw(*hash);
     }
+    // The supervisor's log records a renumbering prune in its first entry;
+    // the bridge tree then refuses every proof, as the prover does
+    // (`07-trust-validation-and-capabilities.md` §7.3.1).
+    // Stub — see SCP-337
+    if scp_event_log::entries_show_renumbering_prune(entries) {
+        log.mark_renumbered_by_prune();
+    }
     Ok(())
 }
 
@@ -169,9 +176,12 @@ pub fn parse_verify_claim(claim: &serde_json::Value) -> Result<VerifyClaim, Stri
 ///
 /// # Errors
 ///
-/// Returns the [`EventLogError`] the prover returns: `TreeSizeBeyondLog`,
-/// `LeafIndexOutOfBounds`, `EmptyLog` (inclusion only),
-/// `ClaimEventNotCanonical`, or `AbsenceProofForPresentEvent`.
+/// Returns the [`EventLogError`] the prover returns: `LogRenumberedByPrune`,
+/// `TreeSizeBeyondLog`, `LeafIndexOutOfBounds`, `EmptyLog` (inclusion only),
+/// `ClaimEventNotCanonical`, `ClaimEventWrongLeafForm`, or
+/// `AbsenceProofForPresentEvent`. The absence claim decodes in the log's
+/// leaf form (`07-trust-validation-and-capabilities.md` §7.3.1, "The form of
+/// E").
 pub fn verify_claim(log: &EventLog, claim: &VerifyClaim) -> Result<VerifyOutcome, EventLogError> {
     let path_hex = |path: &[[u8; 32]]| path.iter().map(hex::encode).collect::<Vec<String>>();
     match claim {
@@ -182,7 +192,7 @@ pub fn verify_claim(log: &EventLog, claim: &VerifyClaim) -> Result<VerifyOutcome
         } => {
             let proof = scp_event_log::proof::prove_inclusion(log, *leaf_index, *tree_size)?;
             Ok(VerifyOutcome {
-                verified: scp_event_log::proof::verify_inclusion(&proof, root),
+                verified: scp_event_log::proof::verify_inclusion(&proof, *tree_size, root),
                 proof_type: "inclusion",
                 details: serde_json::json!({
                     "leaf_index": proof.leaf_index,
@@ -198,7 +208,7 @@ pub fn verify_claim(log: &EventLog, claim: &VerifyClaim) -> Result<VerifyOutcome
             root,
         } => {
             let proof = scp_event_log::proof::prove_absence(log, event, *tree_size)?;
-            let sequence = scp_event_log::proof::decode_canonical_event(event)?.sequence;
+            let sequence = scp_event_log::proof::claim_sequence(log.leaf_form(), event)?;
             let occupant = proof.occupant.as_ref().map(|o| {
                 serde_json::json!({
                     "leaf_index": o.leaf_index,
@@ -207,7 +217,13 @@ pub fn verify_claim(log: &EventLog, claim: &VerifyClaim) -> Result<VerifyOutcome
                 })
             });
             Ok(VerifyOutcome {
-                verified: scp_event_log::proof::verify_absence(event, &proof, *tree_size, root),
+                verified: scp_event_log::proof::verify_absence(
+                    log.leaf_form(),
+                    event,
+                    &proof,
+                    *tree_size,
+                    root,
+                ),
                 proof_type: "absence",
                 details: serde_json::json!({
                     "sequence": sequence,
@@ -653,6 +669,43 @@ mod tests {
         );
     }
 
+    /// Entries whose first event is not `ContextCreated` are a log a
+    /// renumbering prune produced: the synced bridge tree refuses every
+    /// claim with `LogRenumberedByPrune`, which every bridge reports as
+    /// `SCP-CTX-2160` (`07-trust-validation-and-capabilities.md` §7.3.1, "A
+    /// log a renumbering prune produced").
+    #[test]
+    fn a_renumbered_supervisor_log_refuses_every_claim() {
+        let (_, size, root) = corpus_log();
+        let retained: Vec<Event> = corpus().into_iter().skip(1).collect();
+        let mut log = EventLog::new("ctx".to_owned());
+        sync_leaves_from_entries(&mut log, &retained).expect("sync");
+        assert!(log.renumbered_by_prune());
+        let root_bytes = <[u8; 32]>::try_from(hex::decode(&root).expect("hex")).expect("32");
+        for claim in [
+            VerifyClaim::Inclusion {
+                leaf_index: 0,
+                tree_size: 1,
+                root: root_bytes,
+            },
+            VerifyClaim::Absence {
+                event: rmp_serde::to_vec(&corpus()[2]).expect("encode"),
+                tree_size: size - 1,
+                root: root_bytes,
+            },
+        ] {
+            let err = verify_claim(&log, &claim).expect_err("a renumbered log refuses");
+            assert!(
+                matches!(err, EventLogError::LogRenumberedByPrune),
+                "{err:?}"
+            );
+            assert_eq!(
+                scp_protocol::error_codes::classify_event_log_error(&err).code(),
+                crate::error_codes::CTX_2160
+            );
+        }
+    }
+
     /// Every `EventType` with the label bridges surface as `event_type` and
     /// SDKs compare against variant names.
     const EVENT_TYPE_LABELS: [(scp_event_log::EventType, &str); 79] = {
@@ -976,7 +1029,25 @@ mod tests {
                 EventLogError::ClaimEventNotCanonical,
                 K::Validation(codes::VALID_7022),
             ),
+            (
+                EventLogError::ClaimEventWrongLeafForm {
+                    claim: scp_event_log::LeafForm::Retired,
+                    log: scp_event_log::LeafForm::Current,
+                },
+                K::Validation(codes::VALID_7022),
+            ),
+            (
+                EventLogError::LeafFormMismatch {
+                    offered: scp_event_log::LeafForm::Retired,
+                    log: scp_event_log::LeafForm::Current,
+                },
+                K::Validation(codes::VALID_7020),
+            ),
             (EventLogError::EmptyLog, K::Context(codes::CTX_2151)),
+            (
+                EventLogError::LogRenumberedByPrune,
+                K::Context(codes::CTX_2160),
+            ),
             (
                 EventLogError::AbsenceProofForPresentEvent,
                 K::Context(codes::CTX_2150),

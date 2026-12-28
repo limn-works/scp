@@ -826,6 +826,12 @@ pub const CTX_2156: &str = "SCP-CTX-2156";
 ///
 /// Maps from `ContextError::CommitRunningFieldsRefused`.
 pub const CTX_2157: &str = "SCP-CTX-2157";
+/// Event-log proof refused: a prune that renumbered the retained events
+/// produced the context's log.
+///
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const CTX_2160: &str = scp_protocol::error_codes::CTX_2160;
 /// Media context error.
 pub const CTX_2500: &str = "SCP-CTX-2500";
 /// Media context key export error.

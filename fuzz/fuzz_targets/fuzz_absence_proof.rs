@@ -21,7 +21,7 @@ use libfuzzer_sys::fuzz_target;
 use scp_did::DID;
 use scp_event_log::proof::{AbsenceProof, prove_absence, verify_absence};
 use scp_event_log::tree::{GENESIS_PREV_HASH, append_unsigned_event, root};
-use scp_event_log::{Event, EventLog, EventLogError, EventPayload, EventType};
+use scp_event_log::{Event, EventLog, EventLogError, EventPayload, EventType, LeafForm};
 use sha2::{Digest, Sha256};
 
 fn make_event(sequence: u64, timestamp: u64, prev_hash: [u8; 32], payload: &[u8]) -> Event {
@@ -49,7 +49,7 @@ fn leaf_hash(bytes: &[u8]) -> [u8; 32] {
 /// I3: an accepted absence claim names bytes that are no leaf of the head.
 fn assert_sound(head_leaves: &[[u8; 32]], event: &[u8], proof: &AbsenceProof, root: &[u8; 32]) {
     let tree_size = head_leaves.len() as u64;
-    if verify_absence(event, proof, tree_size, root) {
+    if verify_absence(LeafForm::Retired, event, proof, tree_size, root) {
         let hash = leaf_hash(event);
         assert!(
             !head_leaves.contains(&hash),
@@ -128,11 +128,11 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     assert!(
-        verify_absence(&absent_bytes, &proof, size, &head_root),
+        verify_absence(LeafForm::Retired, &absent_bytes, &proof, size, &head_root),
         "security invariant I2 violated: an honest absence proof did not verify"
     );
     assert!(
-        !verify_absence(present_bytes, &proof, size, &head_root),
+        !verify_absence(LeafForm::Retired, present_bytes, &proof, size, &head_root),
         "security invariant I3 violated: P verified with A's proof"
     );
 
@@ -142,7 +142,7 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(beyond_bytes) = rmp_serde::to_vec(&beyond) {
         if let Ok(empty) = prove_absence(&log, &beyond_bytes, size) {
             assert!(
-                verify_absence(&beyond_bytes, &empty, size, &head_root),
+                verify_absence(LeafForm::Retired, &beyond_bytes, &empty, size, &head_root),
                 "security invariant I2 violated: the empty proof past the head did not verify"
             );
         }

@@ -18,7 +18,7 @@
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use super::{Event, EventLog, EventLogError, EventType};
+use super::{Event, EventLog, EventLogError, EventType, LeafForm};
 use scp_crypto::verify_ed25519_signature;
 use scp_did::extract_public_key_from_did;
 
@@ -52,6 +52,7 @@ pub const GENESIS_PREV_HASH: [u8; 32] = [0u8; 32];
 ///
 /// See ADR-011 acceptance criterion 2.
 pub fn append(log: &mut EventLog, event: &Event) -> Result<u64, EventLogError> {
+    require_retired_form(log)?;
     let expected_sequence = event_count(log);
 
     // 1. Verify sequence.
@@ -158,6 +159,7 @@ pub fn append(log: &mut EventLog, event: &Event) -> Result<u64, EventLogError> {
 /// Returns [`EventLogError::PrevHashMismatch`] if the hash chain is broken.
 /// Returns [`EventLogError::SerializationFailed`] if serialization fails.
 pub fn append_unsigned_event(log: &mut EventLog, event: &Event) -> Result<u64, EventLogError> {
+    require_retired_form(log)?;
     let expected_sequence = event_count(log);
 
     // 1. Verify sequence.
@@ -192,6 +194,57 @@ pub fn append_unsigned_event(log: &mut EventLog, event: &Event) -> Result<u64, E
     // 5. Store the full event payload for retrieval (#303, #330).
     log.push_event(event.clone());
 
+    Ok(leaf_index)
+}
+
+/// Refuses a crate-root [`Event`] append to a log that holds another form.
+// Stub — see SCP-336
+const fn require_retired_form(log: &EventLog) -> Result<(), EventLogError> {
+    match log.leaf_form() {
+        LeafForm::Retired => Ok(()),
+        LeafForm::Current => Err(EventLogError::LeafFormMismatch {
+            offered: LeafForm::Retired,
+            log: LeafForm::Current,
+        }),
+    }
+}
+
+/// Appends a [`crate::leaf::Event`] to a log of the [`LeafForm::Current`]
+/// form.
+///
+/// It checks the leaf's `sequence` and `prev_hash` against the log as
+/// [`append`] does. A context leaf's and a member's leaf are accepted by derivation or
+/// signature before they reach the log (`09-security-model.md` §9.5.2), so
+/// this append checks the chain only.
+///
+/// # Errors
+///
+/// Returns [`EventLogError::LeafFormMismatch`] if the log holds the retired
+/// form, [`EventLogError::SequenceMismatch`] if the sequence is wrong, and
+/// [`EventLogError::PrevHashMismatch`] if the hash chain is broken.
+pub fn append_leaf(log: &mut EventLog, leaf: &crate::leaf::Event) -> Result<u64, EventLogError> {
+    if log.leaf_form() != LeafForm::Current {
+        return Err(EventLogError::LeafFormMismatch {
+            offered: LeafForm::Current,
+            log: log.leaf_form(),
+        });
+    }
+    let expected_sequence = event_count(log);
+    if leaf.sequence() != expected_sequence {
+        return Err(EventLogError::SequenceMismatch {
+            expected: expected_sequence,
+            actual: leaf.sequence(),
+        });
+    }
+    let expected_prev_hash = log.leaves.last().copied().unwrap_or(GENESIS_PREV_HASH);
+    if !bool::from(leaf.prev_hash().ct_eq(&expected_prev_hash)) {
+        return Err(EventLogError::PrevHashMismatch {
+            sequence: leaf.sequence(),
+        });
+    }
+    let leaf_index = log.leaves.len() as u64;
+    log.leaves.push(leaf.leaf_hash());
+    incremental_update(log);
     Ok(leaf_index)
 }
 

@@ -592,6 +592,33 @@ pub enum EventLogError {
     #[error("absence claim event bytes are not canonical rmp_serde(Event)")]
     ClaimEventNotCanonical,
 
+    /// An absence claim's event bytes are canonical in the other leaf form
+    /// than the one the log holds (`07-trust-validation-and-capabilities.md`
+    /// §7.3.1, "The form of E").
+    #[error("absence claim event is in the {claim:?} leaf form; the log holds the {log:?} form")]
+    ClaimEventWrongLeafForm {
+        /// The form the claim's bytes are canonical in.
+        claim: LeafForm,
+        /// The form the log holds.
+        log: LeafForm,
+    },
+
+    /// An append offered an event of another leaf form than the log holds.
+    #[error("append of a {offered:?}-form leaf to a log of the {log:?} form")]
+    LeafFormMismatch {
+        /// The form of the offered event.
+        offered: LeafForm,
+        /// The form the log holds.
+        log: LeafForm,
+    },
+
+    /// A proof was requested on a log that a prune renumbering the retained
+    /// events produced (`07-trust-validation-and-capabilities.md` §7.3.1, "A
+    /// log a renumbering prune produced").
+    // Stub — see SCP-337
+    #[error("the event log was renumbered by a prune, so no proof holds against its heads")]
+    LogRenumberedByPrune,
+
     /// The key custody call that signs a checkpoint failed. The bridges report
     /// the code `scp_protocol::error_codes::custody_failure_code` assigns to the
     /// failure's kind.
@@ -617,6 +644,37 @@ pub enum EventLogError {
 }
 
 // ---------------------------------------------------------------------------
+// LeafForm
+// ---------------------------------------------------------------------------
+
+/// The form of a log's leaves (`07-trust-validation-and-capabilities.md`
+/// §7.3.1, "The form of E"). A log holds one form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeafForm {
+    /// The `"SCP-EVENT-V2:"` leaf [`leaf::Event`], the 9-element array of
+    /// §7.3.1.1 "The leaf bound".
+    Current,
+    /// The retired `"SCP-EVENT-V1:"` crate-root [`Event`], a 7-element array.
+    // Stub — see SCP-336
+    Retired,
+}
+
+/// Returns whether `entries`, a running context's loaded log, is a log that a
+/// renumbering prune produced.
+///
+/// A running context's log starts with `ContextCreated` at
+/// sequence 0 (`05-contexts.md` §5.16.6), and only a prune removes that entry
+/// (`07-trust-validation-and-capabilities.md` §7.3.1, "A log a renumbering
+/// prune produced").
+// Stub — see SCP-337
+#[must_use]
+pub fn entries_show_renumbering_prune(entries: &[Event]) -> bool {
+    entries
+        .first()
+        .is_some_and(|first| first.event_type != EventType::ContextCreated)
+}
+
+// ---------------------------------------------------------------------------
 // EventLog
 // ---------------------------------------------------------------------------
 
@@ -633,6 +691,11 @@ pub enum EventLogError {
 ///
 /// See ADR-011 acceptance criterion 1.
 pub struct EventLog {
+    /// The leaf form every leaf of the log takes.
+    leaf_form: LeafForm,
+    /// Set on a log that a prune renumbering the retained events produced.
+    // Stub — see SCP-337
+    renumbered_by_prune: bool,
     /// SHA-256 hashes of serialized events, in append order.
     leaves: Vec<[u8; 32]>,
     /// Interior node layers. `tree[0]` is the first interior layer above
@@ -646,15 +709,79 @@ pub struct EventLog {
 }
 
 impl EventLog {
-    /// Creates a new empty event log for the given context.
+    /// Creates a new empty event log of the retired [`LeafForm::Retired`]
+    /// form, whose leaves are the crate-root [`Event`].
+    // Stub — see SCP-336
     #[must_use]
     pub const fn new(context_id: ContextId) -> Self {
         Self {
+            leaf_form: LeafForm::Retired,
+            renumbered_by_prune: false,
             leaves: Vec::new(),
             tree: Vec::new(),
             context_id,
             events: Vec::new(),
         }
+    }
+
+    /// Creates a new empty event log of the [`LeafForm::Current`] form, whose
+    /// leaves are [`leaf::Event`] and which [`tree::append_leaf`] extends.
+    #[must_use]
+    pub const fn new_current_form(context_id: ContextId) -> Self {
+        Self {
+            leaf_form: LeafForm::Current,
+            renumbered_by_prune: false,
+            leaves: Vec::new(),
+            tree: Vec::new(),
+            context_id,
+            events: Vec::new(),
+        }
+    }
+
+    /// Rebuilds a running context's loaded log from its entries, appending
+    /// each through [`tree::append_unsigned_event`], and marks it renumbered
+    /// when [`entries_show_renumbering_prune`] holds, so the refusal of
+    /// proofs survives a restart (`07-trust-validation-and-capabilities.md`
+    /// §7.3.1, "A log a renumbering prune produced").
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error [`tree::append_unsigned_event`] returns: an
+    /// entry whose `sequence` or `prev_hash` breaks the chain.
+    pub fn from_running_context_entries(
+        context_id: ContextId,
+        entries: &[Event],
+    ) -> Result<Self, EventLogError> {
+        let mut log = Self::new(context_id);
+        for event in entries {
+            tree::append_unsigned_event(&mut log, event)?;
+        }
+        if entries_show_renumbering_prune(entries) {
+            log.mark_renumbered_by_prune();
+        }
+        Ok(log)
+    }
+
+    /// Returns the leaf form every leaf of the log takes.
+    #[must_use]
+    pub const fn leaf_form(&self) -> LeafForm {
+        self.leaf_form
+    }
+
+    /// Returns whether a prune that renumbered the retained events produced
+    /// this log.
+    // Stub — see SCP-337
+    #[must_use]
+    pub const fn renumbered_by_prune(&self) -> bool {
+        self.renumbered_by_prune
+    }
+
+    /// Records that a prune renumbering the retained events produced this log,
+    /// so every proof on it is refused with
+    /// [`EventLogError::LogRenumberedByPrune`].
+    // Stub — see SCP-337
+    pub const fn mark_renumbered_by_prune(&mut self) {
+        self.renumbered_by_prune = true;
     }
 
     /// Returns the context ID this event log belongs to.

@@ -15,7 +15,7 @@
 
 use subtle::ConstantTimeEq;
 
-use super::{Event, EventLog, EventLogError};
+use super::{Event, EventLog, EventLogError, LeafForm};
 use crate::tree;
 
 // ---------------------------------------------------------------------------
@@ -98,7 +98,8 @@ pub struct AbsenceProof {
 ///
 /// # Errors
 ///
-/// Returns [`EventLogError::EmptyLog`] if the log has no leaf,
+/// Returns [`EventLogError::LogRenumberedByPrune`] if a renumbering prune
+/// produced the log, [`EventLogError::EmptyLog`] if the log has no leaf,
 /// [`EventLogError::TreeSizeBeyondLog`] if `tree_size` exceeds the log, and
 /// [`EventLogError::LeafIndexOutOfBounds`] if `leaf_index` is `tree_size` or
 /// more.
@@ -109,6 +110,7 @@ pub fn prove_inclusion(
     leaf_index: u64,
     tree_size: u64,
 ) -> Result<InclusionProof, EventLogError> {
+    refuse_renumbered(log)?;
     let len = tree::event_count(log);
     if len == 0 {
         return Err(EventLogError::EmptyLog);
@@ -135,19 +137,20 @@ pub fn prove_inclusion(
     })
 }
 
-/// Verifies an inclusion proof against `root`, which the caller supplies,
-/// under RFC 9162 §2.1.3.2.
+/// Verifies an inclusion proof against the caller's head, `tree_size` leaves
+/// and Merkle root `root`, under RFC 9162 §2.1.3.2.
 ///
-/// Each step's side comes from `proof.leaf_index` and `proof.tree_size`, so a
-/// path presented as another index or another tree size fails. Returns false
-/// when the index is the tree size or more, when the path is longer or
-/// shorter than the index and size fix, or when the computed root differs
-/// from `root`, compared in constant time.
+/// RFC 6962 roots do not commit the tree size, so the size comes from the
+/// caller and a proof carrying another size is refused. Each step's side
+/// comes from `proof.leaf_index` and `tree_size`, so a path presented as
+/// another index fails. Returns false when the index is the tree size or
+/// more, when the path is longer or shorter than the index and size fix, or
+/// when the computed root differs from `root`, compared in constant time.
 ///
 /// See ADR-011 criterion 5.
 #[must_use]
-pub fn verify_inclusion(proof: &InclusionProof, root: &[u8; 32]) -> bool {
-    if proof.leaf_index >= proof.tree_size {
+pub fn verify_inclusion(proof: &InclusionProof, tree_size: u64, root: &[u8; 32]) -> bool {
+    if proof.tree_size != tree_size || proof.leaf_index >= tree_size {
         return false;
     }
     let mut fn_ = proof.leaf_index;
@@ -176,17 +179,17 @@ pub fn verify_inclusion(proof: &InclusionProof, root: &[u8; 32]) -> bool {
 /// `tree_size` leaves (`07-trust-validation-and-capabilities.md` §7.3.1,
 /// "Proof of absence").
 ///
-/// `event` is the exact bytes `rmp_serde(Event)`. The proof is the inclusion
-/// proof of the leaf at the event's `sequence`, or empty when that `sequence`
-/// is `tree_size` or more.
+/// `event` is the exact bytes `rmp_serde` of an event in the log's leaf form
+/// ("The form of E"). The proof is the inclusion proof of the leaf at the
+/// event's `sequence`, or empty when that `sequence` is `tree_size` or more.
 ///
 /// # Errors
 ///
-/// Returns [`EventLogError::TreeSizeBeyondLog`] if `tree_size` exceeds the
-/// log, [`EventLogError::ClaimEventNotCanonical`] if `event` is not
-/// `rmp_serde` of the `Event` it decodes to, and
-/// [`EventLogError::AbsenceProofForPresentEvent`] if the leaf at the event's
-/// `sequence` is the event.
+/// Returns [`EventLogError::LogRenumberedByPrune`] if a renumbering prune
+/// produced the log, [`EventLogError::TreeSizeBeyondLog`] if `tree_size`
+/// exceeds the log, the errors of [`claim_sequence`] for the event's bytes,
+/// and [`EventLogError::AbsenceProofForPresentEvent`] if the leaf at the
+/// event's `sequence` is the event.
 ///
 /// See ADR-011 criterion 4.
 pub fn prove_absence(
@@ -194,11 +197,12 @@ pub fn prove_absence(
     event: &[u8],
     tree_size: u64,
 ) -> Result<AbsenceProof, EventLogError> {
+    refuse_renumbered(log)?;
     let len = tree::event_count(log);
     if tree_size > len {
         return Err(EventLogError::TreeSizeBeyondLog { tree_size, len });
     }
-    let sequence = decode_canonical_event(event)?.sequence;
+    let sequence = claim_sequence(log.leaf_form(), event)?;
     if sequence >= tree_size {
         return Ok(AbsenceProof { occupant: None });
     }
@@ -213,35 +217,80 @@ pub fn prove_absence(
 
 /// Verifies that `event` is not a leaf of the log at the caller's head.
 ///
-/// The head is `tree_size` leaves and Merkle root `root`, both of which the
-/// caller supplies from a head it trusts
+/// The head is `tree_size` leaves and Merkle root `root` of a log of leaf
+/// form `form`, all of which the caller supplies from a head it trusts
 /// (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of absence").
 ///
-/// Accepts only when `event` is `rmp_serde` of the `Event` it decodes to, and
-/// then either that event's `sequence` is `tree_size` or more and the proof is
-/// empty, or the occupant's leaf index is that `sequence`, its tree size is
-/// `tree_size`, it verifies against `root`, and its leaf hash differs from
-/// `SHA-256(0x00 ‖ event)`.
+/// Accepts only when `event` is canonical in `form` ([`claim_sequence`]),
+/// and then either that event's `sequence` is `tree_size` or more and the
+/// proof is empty, or the occupant's leaf index is that `sequence`, it
+/// verifies at the head ([`verify_inclusion`]), and its leaf hash differs
+/// from `SHA-256(0x00 ‖ event)`.
 ///
 /// See ADR-011 criterion 4.
 #[must_use]
-pub fn verify_absence(event: &[u8], proof: &AbsenceProof, tree_size: u64, root: &[u8; 32]) -> bool {
-    let Ok(decoded) = decode_canonical_event(event) else {
+pub fn verify_absence(
+    form: LeafForm,
+    event: &[u8],
+    proof: &AbsenceProof,
+    tree_size: u64,
+    root: &[u8; 32],
+) -> bool {
+    let Ok(sequence) = claim_sequence(form, event) else {
         return false;
     };
-    match &proof.occupant {
-        None => decoded.sequence >= tree_size,
-        Some(occupant) => {
-            decoded.sequence < tree_size
-                && occupant.leaf_index == decoded.sequence
-                && occupant.tree_size == tree_size
-                && verify_inclusion(occupant, root)
+    proof
+        .occupant
+        .as_ref()
+        .map_or(sequence >= tree_size, |occupant| {
+            sequence < tree_size
+                && occupant.leaf_index == sequence
+                && verify_inclusion(occupant, tree_size, root)
                 && !bool::from(occupant.leaf_hash.ct_eq(&tree::rfc6962_leaf_hash(event)))
-        }
+        })
+}
+
+/// Returns the `sequence` of an absence claim's event bytes, decoded in the
+/// leaf form `form` of the log the claim's head belongs to
+/// (`07-trust-validation-and-capabilities.md` §7.3.1, "The form of E").
+///
+/// # Errors
+///
+/// Returns [`EventLogError::ClaimEventWrongLeafForm`] if the bytes are
+/// canonical in the other form, and [`EventLogError::ClaimEventNotCanonical`]
+/// if they are canonical in neither.
+pub fn claim_sequence(form: LeafForm, event: &[u8]) -> Result<u64, EventLogError> {
+    let current = crate::leaf::ReceivedLeaf::decode(event).map(|leaf| leaf.sequence());
+    // Stub — see SCP-336
+    let retired = decode_canonical_event(event).map(|decoded| decoded.sequence);
+    let (wanted, other, other_form) = match form {
+        LeafForm::Current => (current.ok(), retired.is_ok(), LeafForm::Retired),
+        LeafForm::Retired => (retired.ok(), current.is_ok(), LeafForm::Current),
+    };
+    match (wanted, other) {
+        (Some(sequence), _) => Ok(sequence),
+        (None, true) => Err(EventLogError::ClaimEventWrongLeafForm {
+            claim: other_form,
+            log: form,
+        }),
+        (None, false) => Err(EventLogError::ClaimEventNotCanonical),
     }
 }
 
-/// Decodes `event`, refusing bytes that are not canonical `rmp_serde(Event)`.
+/// Refuses a proof on a log that a renumbering prune produced
+/// (`07-trust-validation-and-capabilities.md` §7.3.1, "A log a renumbering
+/// prune produced").
+// Stub — see SCP-337
+const fn refuse_renumbered(log: &EventLog) -> Result<(), EventLogError> {
+    if log.renumbered_by_prune() {
+        Err(EventLogError::LogRenumberedByPrune)
+    } else {
+        Ok(())
+    }
+}
+
+/// Decodes `event`, refusing bytes that are not canonical `rmp_serde(Event)`
+/// of the retired crate-root `Event`.
 ///
 /// The bytes must be exactly `rmp_serde` of the `Event` they decode to, so a
 /// re-encoding of a present event never passes as absent
@@ -252,6 +301,7 @@ pub fn verify_absence(event: &[u8], proof: &AbsenceProof, tree_size: u64, root: 
 ///
 /// Returns [`EventLogError::ClaimEventNotCanonical`] if `event` does not
 /// decode to an `Event` or is not that event's `rmp_serde` encoding.
+// Stub — see SCP-336
 pub fn decode_canonical_event(event: &[u8]) -> Result<Event, EventLogError> {
     let decoded: Event =
         rmp_serde::from_slice(event).map_err(|_| EventLogError::ClaimEventNotCanonical)?;
@@ -717,7 +767,11 @@ mod tests {
         for (i, result) in results.iter().enumerate() {
             let expected_seq = 3 + i as u64;
             assert_eq!(result.event.sequence, expected_seq);
-            assert!(verify_inclusion(&result.inclusion_proof, &tree::root(&log)));
+            assert!(verify_inclusion(
+                &result.inclusion_proof,
+                result.inclusion_proof.tree_size,
+                &tree::root(&log)
+            ));
         }
     }
 
@@ -735,7 +789,11 @@ mod tests {
         assert_eq!(results.len(), 5);
         for (i, result) in results.iter().enumerate() {
             assert_eq!(result.event.sequence, i as u64);
-            assert!(verify_inclusion(&result.inclusion_proof, &tree::root(&log)));
+            assert!(verify_inclusion(
+                &result.inclusion_proof,
+                result.inclusion_proof.tree_size,
+                &tree::root(&log)
+            ));
         }
     }
 
@@ -865,7 +923,10 @@ mod absence_tests {
                 let proof = prove_inclusion(&log, i as u64, n as u64)?;
                 assert_eq!(proof.path, reference_path(i, &leaves[..n]), "n={n} i={i}");
                 assert_eq!(proof.leaf_hash, leaves[i]);
-                assert!(verify_inclusion(&proof, &root), "n={n} i={i}");
+                assert!(
+                    verify_inclusion(&proof, proof.tree_size, &root),
+                    "n={n} i={i}"
+                );
             }
         }
         // A log whose length is the tree size: the right edge comes from
@@ -876,7 +937,10 @@ mod absence_tests {
             assert_eq!(root, reference_root(&leaves));
             for i in 0..n {
                 let proof = prove_inclusion(&log, i, n)?;
-                assert!(verify_inclusion(&proof, &root), "n={n} i={i}");
+                assert!(
+                    verify_inclusion(&proof, proof.tree_size, &root),
+                    "n={n} i={i}"
+                );
             }
         }
         Ok(())
@@ -887,9 +951,9 @@ mod absence_tests {
         let (log, _) = build_test_log(7);
         let root = tree::root(&log);
         let mut proof = prove_inclusion(&log, 3, 7)?;
-        assert!(verify_inclusion(&proof, &root));
+        assert!(verify_inclusion(&proof, proof.tree_size, &root));
         proof.leaf_index = 2;
-        assert!(!verify_inclusion(&proof, &root));
+        assert!(!verify_inclusion(&proof, proof.tree_size, &root));
         Ok(())
     }
 
@@ -903,16 +967,16 @@ mod absence_tests {
         // still recomputes root(7): only the caller's (size, root) pair
         // separates the two heads.
         let mut proof = prove_inclusion(&log, 3, 7)?;
-        assert!(verify_inclusion(&proof, &root_7));
+        assert!(verify_inclusion(&proof, proof.tree_size, &root_7));
         proof.tree_size = 8;
-        assert!(!verify_inclusion(&proof, &root_8));
+        assert!(!verify_inclusion(&proof, proof.tree_size, &root_8));
         // For leaf 6 the shapes differ (two hashes at size 7, three at
         // size 8), so the relabelled proof fails against either root.
         let mut proof = prove_inclusion(&log, 6, 7)?;
-        assert!(verify_inclusion(&proof, &root_7));
+        assert!(verify_inclusion(&proof, proof.tree_size, &root_7));
         proof.tree_size = 8;
-        assert!(!verify_inclusion(&proof, &root_8));
-        assert!(!verify_inclusion(&proof, &root_7));
+        assert!(!verify_inclusion(&proof, proof.tree_size, &root_8));
+        assert!(!verify_inclusion(&proof, proof.tree_size, &root_7));
         Ok(())
     }
 
@@ -926,9 +990,9 @@ mod absence_tests {
         let root = tree::root(&log);
         let mut proof = prove_inclusion(&log, 6, 7)?;
         proof.leaf_index = 7;
-        assert!(!verify_inclusion(&proof, &root));
+        assert!(!verify_inclusion(&proof, proof.tree_size, &root));
         proof.leaf_index = 8;
-        assert!(!verify_inclusion(&proof, &root));
+        assert!(!verify_inclusion(&proof, proof.tree_size, &root));
         assert!(matches!(
             prove_inclusion(&log, 7, 7),
             Err(EventLogError::LeafIndexOutOfBounds { index: 7, count: 7 })
@@ -952,13 +1016,13 @@ mod absence_tests {
         let (log, _) = build_test_log(7);
         let root = tree::root(&log);
         let proof = prove_inclusion(&log, 2, 7)?;
-        assert!(verify_inclusion(&proof, &root));
+        assert!(verify_inclusion(&proof, proof.tree_size, &root));
         let mut longer = proof.clone();
         longer.path.push([0u8; 32]);
-        assert!(!verify_inclusion(&longer, &root));
+        assert!(!verify_inclusion(&longer, longer.tree_size, &root));
         let mut shorter = proof;
         shorter.path.pop();
-        assert!(!verify_inclusion(&shorter, &root));
+        assert!(!verify_inclusion(&shorter, shorter.tree_size, &root));
         Ok(())
     }
 
@@ -966,8 +1030,16 @@ mod absence_tests {
     fn inclusion_at_historical_size_verifies_against_that_root() -> TestResult {
         let (log, leaves) = build_test_log(13);
         let proof = prove_inclusion(&log, 4, 9)?;
-        assert!(verify_inclusion(&proof, &reference_root(&leaves[..9])));
-        assert!(!verify_inclusion(&proof, &tree::root(&log)));
+        assert!(verify_inclusion(
+            &proof,
+            proof.tree_size,
+            &reference_root(&leaves[..9])
+        ));
+        assert!(!verify_inclusion(
+            &proof,
+            proof.tree_size,
+            &tree::root(&log)
+        ));
         Ok(())
     }
 
@@ -983,7 +1055,7 @@ mod absence_tests {
             .ok_or("E1's proof has an occupant")?;
         assert_eq!(occupant.leaf_index, 3);
         assert_eq!(occupant.leaf_hash, leaves[3]);
-        assert!(verify_absence(&e1, &proof, 7, &root));
+        assert!(verify_absence(LeafForm::Retired, &e1, &proof, 7, &root));
         Ok(())
     }
 
@@ -994,16 +1066,16 @@ mod absence_tests {
         let e2 = event_bytes(&v163_event(9, 1_700_000_009, leaves[6]))?;
         let proof = prove_absence(&log, &e2, 7)?;
         assert_eq!(proof, AbsenceProof { occupant: None });
-        assert!(verify_absence(&e2, &proof, 7, &root));
+        assert!(verify_absence(LeafForm::Retired, &e2, &proof, 7, &root));
         // E.sequence equal to the tree size also has the empty proof.
         let at_n = event_bytes(&v163_event(7, 1_700_000_007, leaves[6]))?;
         assert_eq!(prove_absence(&log, &at_n, 7)?.occupant, None);
-        assert!(verify_absence(&at_n, &proof, 7, &root));
+        assert!(verify_absence(LeafForm::Retired, &at_n, &proof, 7, &root));
         // The same claim with an occupant attached fails.
         let attached = AbsenceProof {
             occupant: Some(prove_inclusion(&log, 6, 7)?),
         };
-        assert!(!verify_absence(&e2, &attached, 7, &root));
+        assert!(!verify_absence(LeafForm::Retired, &e2, &attached, 7, &root));
         Ok(())
     }
 
@@ -1014,7 +1086,13 @@ mod absence_tests {
         let proof = prove_absence(&log, &event, 0)?;
         assert_eq!(proof.occupant, None);
         let empty_root: [u8; 32] = Sha256::digest(b"").into();
-        assert!(verify_absence(&event, &proof, 0, &empty_root));
+        assert!(verify_absence(
+            LeafForm::Retired,
+            &event,
+            &proof,
+            0,
+            &empty_root
+        ));
         Ok(())
     }
 
@@ -1056,11 +1134,17 @@ mod absence_tests {
         assert!(lower.1 < target && target < upper.1);
         for (index, _) in [lower, upper] {
             let neighbour = prove_inclusion(&log, index as u64, 7)?;
-            assert!(verify_inclusion(&neighbour, &root));
+            assert!(verify_inclusion(&neighbour, neighbour.tree_size, &root));
             let forged = AbsenceProof {
                 occupant: Some(neighbour),
             };
-            assert!(!verify_absence(&events[3], &forged, 7, &root));
+            assert!(!verify_absence(
+                LeafForm::Retired,
+                &events[3],
+                &forged,
+                7,
+                &root
+            ));
         }
         Ok(())
     }
@@ -1074,7 +1158,13 @@ mod absence_tests {
         let forged = AbsenceProof {
             occupant: Some(relabelled),
         };
-        assert!(!verify_absence(&events[3], &forged, 7, &root));
+        assert!(!verify_absence(
+            LeafForm::Retired,
+            &events[3],
+            &forged,
+            7,
+            &root
+        ));
         Ok(())
     }
 
@@ -1105,18 +1195,180 @@ mod absence_tests {
         let occupant = AbsenceProof {
             occupant: Some(prove_inclusion(&log, 3, 7)?),
         };
-        assert!(!verify_absence(&e3, &occupant, 7, &root));
+        assert!(!verify_absence(LeafForm::Retired, &e3, &occupant, 7, &root));
         assert!(!verify_absence(
+            LeafForm::Retired,
             &e3,
             &AbsenceProof { occupant: None },
             3,
             &root
         ));
         assert!(!verify_absence(
+            LeafForm::Retired,
             b"\xc0",
             &AbsenceProof { occupant: None },
             0,
             &root
+        ));
+        Ok(())
+    }
+
+    /// A log of the current leaf form: five `"#ctx"` leaves chained from
+    /// genesis, and their leaves.
+    fn current_form_log() -> Result<(EventLog, Vec<crate::leaf::Event>), EventLogError> {
+        let mut log = EventLog::new_current_form("ctx-current-form".to_owned());
+        let mut leaves = Vec::new();
+        let mut prev = tree::GENESIS_PREV_HASH;
+        for sequence in 0..5 {
+            let leaf = crate::test_helpers::context_leaf_at(sequence, prev);
+            tree::append_leaf(&mut log, &leaf)?;
+            prev = leaf.leaf_hash();
+            leaves.push(leaf);
+        }
+        Ok((log, leaves))
+    }
+
+    /// The retired-form encoding of a current-form leaf's act: the same
+    /// type, actor, timestamp, sequence, payload and `prev_hash`.
+    fn retired_encoding(leaf: &crate::leaf::Event) -> Result<Vec<u8>, EventLogError> {
+        event_bytes(&Event {
+            event_type: leaf.event_type(),
+            actor_did: crate::DID(leaf.actor_did().to_string()),
+            timestamp: leaf.timestamp(),
+            sequence: leaf.sequence(),
+            payload: leaf.payload().clone(),
+            prev_hash: *leaf.prev_hash(),
+            signature: Vec::new(),
+        })
+    }
+
+    /// "The form of E" (§7.3.1): a present current-form leaf is refused as
+    /// present on a current-form log.
+    #[test]
+    fn current_form_present_event_is_refused_as_present() -> TestResult {
+        let (log, leaves) = current_form_log()?;
+        assert!(matches!(
+            prove_absence(&log, leaves[2].encode(), 5),
+            Err(EventLogError::AbsenceProofForPresentEvent)
+        ));
+        let honest = prove_inclusion(&log, 2, 5)?;
+        let as_absence = AbsenceProof {
+            occupant: Some(honest),
+        };
+        assert!(!verify_absence(
+            LeafForm::Current,
+            leaves[2].encode(),
+            &as_absence,
+            5,
+            &tree::root(&log),
+        ));
+        Ok(())
+    }
+
+    /// A current-form leaf the log does not hold, at a present sequence and
+    /// past the head, verifies absent at the head.
+    #[test]
+    fn current_form_absent_event_verifies() -> TestResult {
+        let (log, leaves) = current_form_log()?;
+        let root = tree::root(&log);
+        let other = crate::test_helpers::context_leaf_at(2, *leaves[2].prev_hash());
+        let shifted = crate::leaf::Event::context_leaf(crate::leaf::ContextLeafInputs {
+            event_type: other.event_type(),
+            actor_did: other.actor_did(),
+            timestamp: other.timestamp() + 1,
+            sequence: 2,
+            payload: other.payload().clone(),
+            prev_hash: *other.prev_hash(),
+        })?;
+        let proof = prove_absence(&log, shifted.encode(), 5)?;
+        assert!(verify_absence(
+            LeafForm::Current,
+            shifted.encode(),
+            &proof,
+            5,
+            &root
+        ));
+        let beyond = crate::test_helpers::context_leaf_at(9, [7; 32]);
+        let empty = prove_absence(&log, beyond.encode(), 5)?;
+        assert_eq!(empty.occupant, None);
+        assert!(verify_absence(
+            LeafForm::Current,
+            beyond.encode(),
+            &empty,
+            5,
+            &root
+        ));
+        Ok(())
+    }
+
+    /// The retired-form encoding of an act the log holds in the current form
+    /// is refused with a typed error, never answered absent, by the prover
+    /// and the verifier; the current-form bytes on a retired-form log are
+    /// refused the same way.
+    #[test]
+    fn retired_form_encoding_of_a_current_form_act_is_refused() -> TestResult {
+        let (log, leaves) = current_form_log()?;
+        let root = tree::root(&log);
+        let retired = retired_encoding(&leaves[2])?;
+        assert!(matches!(
+            prove_absence(&log, &retired, 5),
+            Err(EventLogError::ClaimEventWrongLeafForm {
+                claim: LeafForm::Retired,
+                log: LeafForm::Current,
+            })
+        ));
+        let occupant = prove_inclusion(&log, 2, 5)?;
+        let proof = AbsenceProof {
+            occupant: Some(occupant),
+        };
+        assert!(!verify_absence(
+            LeafForm::Current,
+            &retired,
+            &proof,
+            5,
+            &root
+        ));
+
+        let (retired_log, _, _) = v163_log()?;
+        assert!(matches!(
+            prove_absence(&retired_log, leaves[2].encode(), 7),
+            Err(EventLogError::ClaimEventWrongLeafForm {
+                claim: LeafForm::Current,
+                log: LeafForm::Retired,
+            })
+        ));
+        // A retired-form event cannot join a current-form log, nor the reverse.
+        let mut current = EventLog::new_current_form("ctx-mixed".to_owned());
+        assert!(matches!(
+            tree::append_unsigned_event(
+                &mut current,
+                &v163_event(0, 1_700_000_000, tree::GENESIS_PREV_HASH)
+            ),
+            Err(EventLogError::LeafFormMismatch { .. })
+        ));
+        let mut retired_only = EventLog::new("ctx-retired".to_owned());
+        assert!(matches!(
+            tree::append_leaf(&mut retired_only, &leaves[0]),
+            Err(EventLogError::LeafFormMismatch { .. })
+        ));
+        Ok(())
+    }
+
+    /// A log marked as produced by a renumbering prune refuses every proof
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1, "A log a
+    /// renumbering prune produced").
+    #[test]
+    fn renumbered_log_refuses_every_proof() -> TestResult {
+        let (mut log, events, _) = v163_log()?;
+        assert!(prove_inclusion(&log, 0, 7).is_ok(), "control");
+        log.mark_renumbered_by_prune();
+        assert!(matches!(
+            prove_inclusion(&log, 0, 7),
+            Err(EventLogError::LogRenumberedByPrune)
+        ));
+        assert!(matches!(
+            prove_absence(&log, &events[0], 7),
+            Err(EventLogError::LogRenumberedByPrune)
         ));
         Ok(())
     }
@@ -1126,16 +1378,30 @@ mod absence_tests {
         let (log, _, leaves) = v163_log()?;
         let e1 = v163_e1(&leaves)?;
         let proof = prove_absence(&log, &e1, 7)?;
-        assert!(verify_absence(&e1, &proof, 7, &tree::root(&log)));
+        assert!(verify_absence(
+            LeafForm::Retired,
+            &e1,
+            &proof,
+            7,
+            &tree::root(&log)
+        ));
         assert!(!verify_absence(
+            LeafForm::Retired,
             &e1,
             &proof,
             7,
             &reference_root(&leaves[..6])
         ));
-        assert!(!verify_absence(&e1, &proof, 7, &[0x42; 32]));
+        assert!(!verify_absence(
+            LeafForm::Retired,
+            &e1,
+            &proof,
+            7,
+            &[0x42; 32]
+        ));
         // The same proof checked against a head of another count fails.
         assert!(!verify_absence(
+            LeafForm::Retired,
             &e1,
             &proof,
             6,
@@ -1225,7 +1491,7 @@ mod absence_tests {
                     .map(|h| hash32(h))
                     .collect::<Result<Vec<_>, _>>()?;
                 assert_eq!(proof.path, expected, "n={n} i={i}");
-                assert!(verify_inclusion(&proof, &root));
+                assert!(verify_inclusion(&proof, proof.tree_size, &root));
             }
         }
         // Every path of every size verifies, and fails under any other index.
@@ -1233,13 +1499,16 @@ mod absence_tests {
             let root = reference_root(&leaves[..usize::try_from(n)?]);
             for i in 0..n {
                 let proof = prove_inclusion(&log, i, n)?;
-                assert!(verify_inclusion(&proof, &root));
+                assert!(verify_inclusion(&proof, proof.tree_size, &root));
                 for j in (0..n).filter(|j| *j != i) {
                     let relabelled = InclusionProof {
                         leaf_index: j,
                         ..proof.clone()
                     };
-                    assert!(!verify_inclusion(&relabelled, &root), "n={n} i={i} j={j}");
+                    assert!(
+                        !verify_inclusion(&relabelled, relabelled.tree_size, &root),
+                        "n={n} i={i} j={j}"
+                    );
                 }
             }
         }
@@ -1293,7 +1562,7 @@ mod absence_tests {
                 path,
             }
         );
-        assert!(verify_absence(&e1, &proof, 7, &root));
+        assert!(verify_absence(LeafForm::Retired, &e1, &proof, 7, &root));
 
         let e2 = event_bytes(&v163_event(9, 1_700_000_009, leaves[6]))?;
         assert_eq!(
@@ -1302,7 +1571,7 @@ mod absence_tests {
         );
         let proof = prove_absence(&log, &e2, 7)?;
         assert_eq!(proof.occupant, None);
-        assert!(verify_absence(&e2, &proof, 7, &root));
+        assert!(verify_absence(LeafForm::Retired, &e2, &proof, 7, &root));
         Ok(())
     }
 }

@@ -241,6 +241,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_cold_proof"
+path = "fuzz_targets/fuzz_cold_proof.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_canonical_hash_differential"
 path = "fuzz_targets/fuzz_canonical_hash_differential.rs"
 test = false

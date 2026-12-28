@@ -31,6 +31,7 @@ use super::checkpoint::{ConsistencyCheckpoint, TruncatedEventLog};
 use super::proof::{self, InclusionProof};
 use super::{Event, EventLog, EventLogError, EventType};
 use crate::tree;
+use subtle::ConstantTimeEq;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -335,26 +336,36 @@ pub fn compact_proof_for_pruned_event(
 // verify_compact_proof
 // ---------------------------------------------------------------------------
 
-/// Verifies a compact proof against a checkpoint's Merkle root.
+/// Verifies a compact proof against the caller's checkpoint head.
 ///
-/// Verifies the path under RFC 9162 §2.1.3.2 at leaf index `leaf_index` and
-/// tree size `checkpoint_seq` against `checkpoint_merkle_root`, so each step's
-/// side comes from the index and the size (ADR-011 criterion 5).
+/// The head is `checkpoint_seq` leaves and Merkle root
+/// `checkpoint_merkle_root`, which the caller takes from a checkpoint it
+/// trusts, never from the proof. Refuses a proof whose carried size or root differs from the head, then
+/// verifies the path under RFC 9162 §2.1.3.2 at the proof's leaf index and
+/// the caller's size, so each step's side comes from the index and that size
+/// (ADR-011 criterion 5; `07-trust-validation-and-capabilities.md` §7.3.1).
 ///
 /// This is a **pure function** -- no access to the event log is needed.
 ///
 /// See ADR-030 section 4b.
 #[must_use]
-pub fn verify_compact_proof(proof: &CompactProof) -> bool {
-    proof::verify_inclusion(
-        &InclusionProof {
-            leaf_index: proof.leaf_index,
-            tree_size: proof.checkpoint_seq,
-            leaf_hash: proof.leaf_hash,
-            path: proof.path.clone(),
-        },
-        &proof.checkpoint_merkle_root,
-    )
+pub fn verify_compact_proof(
+    proof: &CompactProof,
+    checkpoint_seq: u64,
+    checkpoint_merkle_root: &[u8; 32],
+) -> bool {
+    proof.checkpoint_seq == checkpoint_seq
+        && bool::from(proof.checkpoint_merkle_root.ct_eq(checkpoint_merkle_root))
+        && proof::verify_inclusion(
+            &InclusionProof {
+                leaf_index: proof.leaf_index,
+                tree_size: proof.checkpoint_seq,
+                leaf_hash: proof.leaf_hash,
+                path: proof.path.clone(),
+            },
+            checkpoint_seq,
+            checkpoint_merkle_root,
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -1023,7 +1034,7 @@ mod tests {
         for i in 0..10u64 {
             let proof = compact_proof_for_pruned_event(&truncated, i).unwrap();
             assert!(
-                verify_compact_proof(&proof),
+                verify_compact_proof(&proof, proof.checkpoint_seq, &proof.checkpoint_merkle_root),
                 "compact proof failed for pruned event {i}"
             );
         }
@@ -1046,7 +1057,11 @@ mod tests {
         let mut proof = compact_proof_for_pruned_event(&truncated, 3).unwrap();
         proof.leaf_hash = [0xFF; 32]; // Tamper.
 
-        assert!(!verify_compact_proof(&proof));
+        assert!(!verify_compact_proof(
+            &proof,
+            proof.checkpoint_seq,
+            &proof.checkpoint_merkle_root
+        ));
     }
 
     #[test]
@@ -1068,7 +1083,11 @@ mod tests {
             proof.path[0] = [0xAA; 32]; // Tamper.
         }
 
-        assert!(!verify_compact_proof(&proof));
+        assert!(!verify_compact_proof(
+            &proof,
+            proof.checkpoint_seq,
+            &proof.checkpoint_merkle_root
+        ));
     }
 
     #[test]
@@ -1088,7 +1107,11 @@ mod tests {
         let mut proof = compact_proof_for_pruned_event(&truncated, 2).unwrap();
         proof.checkpoint_merkle_root = [0xBB; 32]; // Tamper.
 
-        assert!(!verify_compact_proof(&proof));
+        assert!(!verify_compact_proof(
+            &proof,
+            proof.checkpoint_seq,
+            &proof.checkpoint_merkle_root
+        ));
     }
 
     // ===================================================================
@@ -1427,7 +1450,11 @@ mod tests {
         assert_eq!(result.events_pruned, 1);
 
         let proof = compact_proof_for_pruned_event(&truncated, 0).unwrap();
-        assert!(verify_compact_proof(&proof));
+        assert!(verify_compact_proof(
+            &proof,
+            proof.checkpoint_seq,
+            &proof.checkpoint_merkle_root
+        ));
     }
 
     #[test]
@@ -1448,7 +1475,7 @@ mod tests {
         for i in 0..40u64 {
             let proof = compact_proof_for_pruned_event(&truncated, i).unwrap();
             assert!(
-                verify_compact_proof(&proof),
+                verify_compact_proof(&proof, proof.checkpoint_seq, &proof.checkpoint_merkle_root),
                 "compact proof failed for event {i} in large pruned region"
             );
         }

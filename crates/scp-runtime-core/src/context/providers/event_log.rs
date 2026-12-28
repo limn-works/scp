@@ -906,16 +906,10 @@ fn rebuild_log_from_events(
     context_id: &[u8; 32],
     entries: &[Event],
 ) -> Result<EventLog, ContextCreationError> {
-    let mut log = EventLog::new(hex::encode(context_id));
-    for event in entries {
-        scp_event_log::tree::append_unsigned_event(&mut log, event).map_err(|e| {
-            ContextCreationError::EventLogFailed(format!(
-                "event log chain broken at sequence {}: {e}",
-                event.sequence
-            ))
-        })?;
-    }
-    Ok(log)
+    // A log whose first entry is not `ContextCreated` is one a renumbering
+    // prune produced, and the rebuilt log keeps refusing proofs on it.
+    EventLog::from_running_context_entries(hex::encode(context_id), entries)
+        .map_err(|e| ContextCreationError::EventLogFailed(format!("event log chain broken: {e}")))
 }
 
 /// Returns how many leading events a prune under `policy` removes from
@@ -1032,6 +1026,12 @@ fn truncate_log_keeping_tail(
             signature: event.signature.clone(),
         };
         scp_event_log::tree::append_unsigned_event(&mut tail, &rechained)?;
+    }
+    // The renumbered tail answers no proof until SCP-337 keeps the root
+    // across a prune (`07-trust-validation-and-capabilities.md` §7.3.1).
+    // Stub — see SCP-337
+    if prune_count > 0 {
+        tail.mark_renumbered_by_prune();
     }
     Ok(tail)
 }
@@ -2731,6 +2731,95 @@ mod tests {
             restored.restore_event_log(&ctx_id).await.unwrap(),
             EventLogRestore::Loaded { entries: 2 }
         );
+    }
+
+    /// The review's sequence (`07-trust-validation-and-capabilities.md`
+    /// §7.3.1, "A log a renumbering prune produced"): a 10-event log, a
+    /// checkpoint at 10 under a policy that keeps 5, and the original bytes of
+    /// event 7. The renumbering prune leaves event 7's content at sequence 2,
+    /// so the prover refuses its absence claim, and every inclusion proof,
+    /// with `LogRenumberedByPrune`, before a restart and after it.
+    #[tokio::test]
+    async fn renumbering_prune_refuses_proofs_before_and_after_restart() {
+        let ctx_id = [61u8; 32];
+        let persistence: std::sync::Arc<dyn EventLogPersistence> =
+            std::sync::Arc::new(MockEventLogPersistence::new());
+        let provider =
+            MerkleEventLogProvider::with_persistence(std::sync::Arc::clone(&persistence));
+        provider.init_event_log(&ctx_id).await.unwrap();
+        provider
+            .append_event(
+                &ctx_id,
+                EventType::ContextCreated,
+                "",
+                payload_bytes(&[0]),
+                1_600_000_000,
+            )
+            .await
+            .unwrap();
+        for i in 1..10u8 {
+            provider
+                .append_event(
+                    &ctx_id,
+                    EventType::MessageSent,
+                    "",
+                    payload_bytes(&[i]),
+                    1_600_000_000 + u64::from(i),
+                )
+                .await
+                .unwrap();
+        }
+        let event_7 = rmp_serde::to_vec(&provider.entries(&ctx_id).unwrap()[7]).unwrap();
+        provider
+            .with_log(&ctx_id, |log| {
+                assert!(!log.renumbered_by_prune(), "control: no prune yet");
+                assert!(matches!(
+                    scp_event_log::proof::prove_absence(log, &event_7, 10),
+                    Err(scp_event_log::EventLogError::AbsenceProofForPresentEvent)
+                ));
+            })
+            .unwrap();
+
+        let policy = scp_protocol::context::governance::PruningPolicy {
+            size_based: Some(scp_protocol::context::governance::SizeBasedPolicy {
+                max_event_count: 5,
+                max_storage_bytes: u64::MAX,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            provider
+                .prune_before_checkpoint(&ctx_id, 10, &policy)
+                .await
+                .unwrap(),
+            Some(5)
+        );
+        let refuses_every_proof = |provider: &MerkleEventLogProvider, case: &str| {
+            provider
+                .with_log(&ctx_id, |log| {
+                    assert_eq!(scp_event_log::tree::event_count(log), 5, "{case}");
+                    assert!(
+                        matches!(
+                            scp_event_log::proof::prove_absence(log, &event_7, 5),
+                            Err(scp_event_log::EventLogError::LogRenumberedByPrune)
+                        ),
+                        "{case}: the absence claim is refused"
+                    );
+                    assert!(
+                        matches!(
+                            scp_event_log::proof::prove_inclusion(log, 2, 5),
+                            Err(scp_event_log::EventLogError::LogRenumberedByPrune)
+                        ),
+                        "{case}: the inclusion proof is refused"
+                    );
+                })
+                .unwrap();
+        };
+        refuses_every_proof(&provider, "before the restart");
+
+        let restarted = MerkleEventLogProvider::with_persistence(persistence);
+        restarted.restore_event_log(&ctx_id).await.unwrap();
+        refuses_every_proof(&restarted, "after the restart");
     }
 
     async fn append_n(provider: &MerkleEventLogProvider, ctx_id: &[u8; 32], tag: u8, n: u8) {

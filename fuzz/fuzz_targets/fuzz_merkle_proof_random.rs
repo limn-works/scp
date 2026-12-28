@@ -19,5 +19,5 @@ use scp_fuzz::ArbInclusionProof;
 fuzz_target!(|arb: ArbInclusionProof| {
     // I1: no panic on any input — result is intentionally discarded.
     let (proof, root) = arb.into_proof();
-    let _ = verify_inclusion(&proof, &root);
+    let _ = verify_inclusion(&proof, proof.tree_size, &root);
 });

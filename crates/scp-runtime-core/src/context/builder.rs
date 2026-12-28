@@ -636,16 +636,8 @@ pub trait ContextEventLogProvider: Send + Sync {
                 hex::encode(context_id)
             ))
         })?;
-        let mut log = scp_event_log::EventLog::new(hex::encode(context_id));
-        for event in &entries {
-            scp_event_log::tree::append_unsigned_event(&mut log, event).map_err(|e| {
-                ContextError::EventLogFailed(format!(
-                    "event log chain broken at sequence {}: {e}",
-                    event.sequence
-                ))
-            })?;
-        }
-        Ok(log)
+        scp_event_log::EventLog::from_running_context_entries(hex::encode(context_id), &entries)
+            .map_err(|e| ContextError::EventLogFailed(format!("event log chain broken: {e}")))
     }
 }
 

@@ -430,7 +430,7 @@ pub fn bench_proof_verification(log: &super::EventLog, iterations: u64) -> Bench
         if let Ok(proof) = super::proof::prove_inclusion(log, leaf_index, log_size) {
             // Time only the verification.
             let start = Instant::now();
-            let _valid = super::proof::verify_inclusion(&proof, &root);
+            let _valid = super::proof::verify_inclusion(&proof, log_size, &root);
             let elapsed = start.elapsed();
             durations.push(elapsed);
         }

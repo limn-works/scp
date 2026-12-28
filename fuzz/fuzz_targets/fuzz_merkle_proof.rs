@@ -112,7 +112,7 @@ fuzz_target!(|data: &[u8]| {
         Err(_) => return,
     };
 
-    let verified = verify_inclusion(&proof, &root);
+    let verified = verify_inclusion(&proof, tree_size, &root);
     assert!(
         verified,
         "security invariant I2 violated: prove_inclusion produced a proof \
@@ -128,7 +128,7 @@ fuzz_target!(|data: &[u8]| {
 
         let mut mutated = proof.clone();
         mutated.path[step_idx][byte_idx] ^= bit_mask;
-        let mutated_result = verify_inclusion(&mutated, &root);
+        let mutated_result = verify_inclusion(&mutated, tree_size, &root);
         assert!(
             !mutated_result,
             "security invariant I4 violated: single-bit flip in sibling hash \
@@ -143,7 +143,7 @@ fuzz_target!(|data: &[u8]| {
             let mut relabelled = proof.clone();
             relabelled.leaf_index = other;
             assert!(
-                !verify_inclusion(&relabelled, &root),
+                !verify_inclusion(&relabelled, tree_size, &root),
                 "security invariant I5 violated: the path of leaf {leaf_index} \
                  verified as leaf {other} (tree_size={tree_size})"
             );
