@@ -938,6 +938,7 @@ jobs:
       # About one run in ten asks for the storage URLs, and the others take them from here.
       - if: steps.locate.outputs.asked == 'true'
         continue-on-error: true
+        timeout-minutes: 1
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: crate-archive-links

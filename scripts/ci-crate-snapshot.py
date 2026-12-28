@@ -120,6 +120,8 @@ SHARED_LINKS = "crate-archive-links"
 # How much of a URL's ten minutes must be left for a run to take it from another. The jobs
 # that use it start up to a few minutes later when runners are short.
 LINK_SECONDS = 240
+# GitHub signs a URL for ten minutes. One that claims much longer was not signed by GitHub.
+LONGEST_LINK_SECONDS = 900
 LINK_REQUESTS_AT_ONCE = 30
 TOOLCHAIN_PREFIX = "toolchain-"
 # Archive members under this name belong in cargo's home, and every other in the target directory.
@@ -705,7 +707,11 @@ def shared_links() -> dict[int, str]:
         return {}
     with tempfile.TemporaryDirectory() as scratch:
         links = json.loads(download(newest, Path(scratch)).read_text(encoding="utf-8"))
-    return {int(artifact): link for artifact, link in links.items() if seconds_left(link) >= LINK_SECONDS}
+    return {
+        int(artifact): link
+        for artifact, link in links.items()
+        if LINK_SECONDS <= seconds_left(link) <= LONGEST_LINK_SECONDS
+    }
 
 
 def links_of(archives: dict[str, Archive], known: dict[int, str]) -> dict[int, str]:
@@ -745,7 +751,9 @@ def locate() -> dict[str, dict]:
     def search(source: str, archives: Callable[[], dict]) -> dict:
         try:
             return archives()
-        except (OSError, ValueError, KeyError) as error:
+        # Another branch's run may have written what this reads, in any shape. An error here
+        # would leave every job of every run without an archive until that artifact expired.
+        except Exception as error:  # noqa: BLE001
             print(f"::warning::cannot list the {source}: {error}", file=sys.stderr)
             return {}
 
@@ -848,7 +856,8 @@ def download(artifact: int, into: Path, link: str | None = None, digest: str | N
                 served = f"sha256:{hashlib.file_digest(content, 'sha256').hexdigest()}"
             if served != digest:
                 raise OSError(f"its URL served a file with digest {served}, not {digest}")
-    except OSError as error:
+    # urllib raises ValueError for a link that is no URL.
+    except (OSError, ValueError) as error:
         if link is None:
             raise
         print(f"asking GitHub for the artifact again: {error}")

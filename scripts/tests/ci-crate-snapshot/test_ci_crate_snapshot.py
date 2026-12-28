@@ -364,7 +364,7 @@ class Locate(unittest.TestCase):
     def test_a_later_run_takes_the_storage_urls_an_earlier_one_asked_for(self):
         with tempfile.TemporaryDirectory() as scratch:
             left = pathlib.Path(scratch, "crate-archive-links.json")
-            for minutes, asked in ((9, {5: False, 9: True}), (3, {5: True, 9: True})):
+            for minutes, asked in ((9, {5: False, 9: True}), (3, {5: True, 9: True}), (60, {5: True, 9: True})):
                 with self.subTest(minutes=minutes), unittest.mock.patch.dict(os.environ, RUNNER_TEMP=scratch):
                     left.unlink(missing_ok=True)
                     server = GitHub(None)
@@ -382,6 +382,21 @@ class Locate(unittest.TestCase):
                         self.assertEqual(f"/repos/o/r/actions/artifacts/{artifact}/zip" in server.requests, wanted)
                     self.assertNotIn("/repos/o/r/actions/artifacts/51/zip", server.requests)
                     self.assertEqual(json.loads(left.read_text()).keys(), {"5", "9"})
+
+    def test_storage_urls_that_cannot_be_read_cost_only_themselves(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            for content in ('{"5": {"link": "u"}}', '{"5": 5}', "[]", '{"five": "u"}'):
+                with self.subTest(content=content):
+                    server = GitHub(None)
+                    shared = pathlib.Path(scratch, "shared.json")
+                    shared.write_text(content)
+                    server.hold(50, shared)
+                    server.shared = [
+                        {"id": 50, "expired": False, "workflow_run": {"repository_id": 1, "head_repository_id": 1}}
+                    ]
+                    answer = run_script(server, ROOT, "locate")
+                    self.assertEqual(ids(answer), {"test-app": 5, "slow": 9})
+                    self.assertIn("/repos/o/r/actions/artifacts/5/zip", server.requests)
 
     def test_a_run_that_asks_for_no_storage_url_leaves_none(self):
         with tempfile.TemporaryDirectory() as scratch, unittest.mock.patch.dict(os.environ, RUNNER_TEMP=scratch):
