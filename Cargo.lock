@@ -5525,7 +5525,6 @@ dependencies = [
  "metrics",
  "metrics-util",
  "openmls",
- "openmls_basic_credential",
  "rand 0.8.8",
  "rmp-serde",
  "rmpv",

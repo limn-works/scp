@@ -723,7 +723,10 @@ fn vector_104_proposal_id_and_votes() {
     let proposer = Identifier::from_str(ID_PROPOSER).unwrap();
     let action_bytes = wire::encode_action(&action).unwrap();
     let proposer_key = reference_key_at(2);
-    let proposer_leaf = wire::leaf_key_hash(&unhex(REFERENCE_KEYS[2].3).try_into().unwrap());
+    // Vector 104 prints the P-256 governance signature over a 65-byte leaf
+    // key's hash; PQ-008 moves it to the composite leaf key
+    // `wire::leaf_key_hash` takes.
+    let proposer_leaf = sha256(&unhex(REFERENCE_KEYS[2].3));
     let proposal = wire::ProposalPreimage {
         context_id: CONTEXT,
         proposer_did: &proposer,
@@ -765,7 +768,7 @@ fn vector_104_proposal_id_and_votes() {
     );
 
     let voter_key = reference_key_at(1);
-    let voter_leaf = wire::leaf_key_hash(&unhex(REFERENCE_KEYS[1].3).try_into().unwrap());
+    let voter_leaf = sha256(&unhex(REFERENCE_KEYS[1].3));
     assert_eq!(
         hex::encode(voter_leaf),
         "77a8336abdcffcbd495ba0237415cad1eaad710505e61b3691c0227e2c158d63"

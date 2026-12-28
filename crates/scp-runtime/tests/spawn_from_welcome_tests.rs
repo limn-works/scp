@@ -5586,7 +5586,7 @@ fn grafted_key_package_for_bob(bob_kp: &[u8], mallory_wrap: &[u8; 65]) -> Vec<u8
         BasicCredential, CredentialWithKey, Extensions, KeyPackage, OpenMlsProvider as _,
         ProtocolVersion,
     };
-    use openmls_basic_credential::SignatureKeyPair;
+    use scp_mls::LeafSigner;
     let provider = scp_mls::InMemoryMlsProvider::default();
     let genuine = scp_mls::wire::parse_key_package_in(bob_kp)
         .unwrap()
@@ -5597,7 +5597,7 @@ fn grafted_key_package_for_bob(bob_kp: &[u8], mallory_wrap: &[u8; 65]) -> Vec<u8
         .attestation
         .expect("bob's genuine KeyPackage carries 0xFF03");
 
-    let signer = SignatureKeyPair::new(scp_mls::SCP_CIPHERSUITE.signature_algorithm()).unwrap();
+    let signer = LeafSigner::new(scp_mls::SCP_CIPHERSUITE.signature_algorithm()).unwrap();
     let extensions = Extensions::from_vec(vec![
         scp_mls::wrapping_extension::make_wrapping_key_extension(mallory_wrap),
         bob_attestation.make_attestation_extension(),
@@ -5759,9 +5759,9 @@ async fn invite_member_rejects_another_identitys_valid_key_package_offered_as_th
 async fn invite_member_rejects_a_key_package_without_a_wrapping_key() {
     use openmls::prelude::tls_codec::Serialize as _;
     use openmls::prelude::{BasicCredential, CredentialWithKey, KeyPackage};
-    use openmls_basic_credential::SignatureKeyPair;
+    use scp_mls::LeafSigner;
     let provider = scp_mls::InMemoryMlsProvider::default();
-    let signer = SignatureKeyPair::new(scp_mls::SCP_CIPHERSUITE.signature_algorithm()).unwrap();
+    let signer = LeafSigner::new(scp_mls::SCP_CIPHERSUITE.signature_algorithm()).unwrap();
     let credential_with_key = CredentialWithKey {
         credential: BasicCredential::new(bob_credential().to_bytes().unwrap()).into(),
         signature_key: signer.to_public_vec().into(),
