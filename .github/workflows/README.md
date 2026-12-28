@@ -6,7 +6,7 @@ Overview of all GitHub Actions workflows in this repository.
 
 GitHub Actions runs a file under `.github/workflows/` whose extension is `.yml`
 or `.yaml`. Ten files here end in `.disabled` instead, so GitHub reads none of
-them. The first table lists the eleven workflows that run; the second lists the
+them. The first table lists thirteen workflows that run; the second lists the
 ten that do not, because a reader who meets one of those names in a comment or a
 runbook otherwise cannot tell that its triggers never fire.
 
@@ -23,6 +23,7 @@ runbook otherwise cannot tell that its triggers never fire.
 | [`build-matrix.yml`](build-matrix.yml) | Release tags (`scp-*@*`), called by `release.yml` | Build platform-specific release artifacts for all SDKs |
 | [`release.yml`](release.yml) | Manual dispatch | 7-step release pipeline: conformance, compiler parity, changelog, build, sign, publish |
 | [`toolchain-parity.yml`](toolchain-parity.yml) | Called by `release.yml`, PRs touching `rust-toolchain.toml`, `.github/ci-nightly/`, `.config/nextest.toml` or the comparison itself, manual dispatch | Run every `rust-test` shard on the shipping compiler and on the CI nightly, and fail unless each test has the same outcome on both |
+| [`daily-builds.yml`](daily-builds.yml) | Daily at 06:41 UTC, manual dispatch | Compile on `main` what no pull request compiles the way a release does, on a Mac the macOS and iOS libraries and the macOS Python wheel, and open an issue when one fails |
 | [`fuzz.yml`](fuzz.yml) | Daily at 03:00 UTC, Saturdays at 00:00 UTC, manual dispatch | Run the cargo-fuzz targets in `fuzz/` on the nightly `fuzz/rust-toolchain.toml` names |
 | [`compile-timings.yml`](compile-timings.yml) | Manual dispatch | Time `cargo build` of the workspace test target or of one shard and upload the timing reports |
 | [`issue-prd-validate.yml`](issue-prd-validate.yml) | Issues opened or edited | Validate a story issue against `.docs/standards/prd.md` |
