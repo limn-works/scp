@@ -18,13 +18,48 @@
 
 use std::sync::Arc;
 
-use scp_client::{LocalSigner, MemoryStorage, ScpClient, Storage};
+use scp_client::{
+    LocalSigner, MemoryStorage, NodeListReadError, NodeListTimer, NodeSocketId, NodeSocketPort,
+    RelaySink, ScpClient, ScpClientConfig, Storage,
+};
 use scp_clock::{Clock, SystemClock, TestClock};
+use scp_did::NodeUrl;
 use scp_protocol::context::membership::ContextEvent;
 
 pub use scp_relay_mock::{ConnId, PublishRecord, Relay, RelayParty};
 
 /// A client plus its relay connection id.
+/// The node-socket port of a client these tests never ask to read the
+/// node list: every `open` fails.
+pub struct NoNodeSockets;
+
+impl NodeSocketPort for NoNodeSockets {
+    fn open(&self, _url: &NodeUrl, _socket: NodeSocketId) -> Result<Arc<dyn RelaySink>, String> {
+        Err("the participant tests open no node socket".to_owned())
+    }
+
+    fn close(&self, _socket: NodeSocketId) {}
+}
+
+/// The timer of a client these tests never ask to read the node list: a
+/// cadence handed to it never runs, and a sleep never ends.
+pub struct NoCadence;
+
+impl NodeListTimer for NoCadence {
+    fn sleep(&self, _duration: std::time::Duration) -> scp_client::TimerFuture {
+        Box::pin(std::future::pending())
+    }
+
+    fn now(&self) -> std::time::Duration {
+        // No sleep ends, so the time never moves.
+        std::time::Duration::ZERO
+    }
+
+    fn spawn(&self, _task: scp_client::TimerFuture) {}
+
+    fn refresh_failed(&self, _error: &NodeListReadError) {}
+}
+
 pub struct Party {
     pub client: ScpClient,
     pub conn: ConnId,
@@ -67,7 +102,15 @@ impl RelayExt for Relay {
         let signer = Arc::new(LocalSigner::active(did));
         let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
         let clock: Arc<dyn Clock> = Arc::new(TestClock::new(SystemClock.now_secs() + offset));
-        let client = ScpClient::new(signer, storage, clock, sink).expect("construct client");
+        let client = ScpClient::new(ScpClientConfig {
+            signer,
+            storage,
+            clock,
+            relay_sink: sink,
+            node_sockets: Arc::new(NoNodeSockets),
+            timer: std::sync::Arc::new(NoCadence),
+        })
+        .expect("construct client");
         Party { client, conn }
     }
 
@@ -78,7 +121,15 @@ impl RelayExt for Relay {
         clock: Arc<dyn Clock>,
     ) -> Party {
         let (conn, sink) = self.connect();
-        let client = ScpClient::new(signer, storage, clock, sink).expect("construct client");
+        let client = ScpClient::new(ScpClientConfig {
+            signer,
+            storage,
+            clock,
+            relay_sink: sink,
+            node_sockets: Arc::new(NoNodeSockets),
+            timer: std::sync::Arc::new(NoCadence),
+        })
+        .expect("construct client");
         Party { client, conn }
     }
 }

@@ -7,7 +7,7 @@
  * unwired SEAMs). Storage/socket use the real production adapters.
  */
 
-import type { JsKeyCustody } from "../../src/index";
+import type { JsKeyCustody, JsNodeSocketPort } from "../../src/index";
 
 /**
  * A custody double whose `did()` returns the given DID (the only method with a
@@ -25,5 +25,18 @@ export function stubCustody(did: string): JsKeyCustody {
     generateKeypair: seam,
     destroyKey: () => {},
     dhAgree: seam,
+  };
+}
+
+/**
+ * A node-socket port for tests that never read the node list: it opens no
+ * socket, so a refresh over it reads no node.
+ */
+export function stubNodeSockets(): JsNodeSocketPort {
+  return {
+    open: () => {
+      throw new Error("this test opens no node socket");
+    },
+    close: () => {},
   };
 }

@@ -97,16 +97,21 @@ mod relay_sink;
 mod signer;
 mod snapshot;
 mod storage;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
-pub use client::{AddMemberOutput, ContextStatus, ReceiveOutput, ScpClient};
+pub use client::{AddMemberOutput, ContextStatus, ReceiveOutput, ScpClient, ScpClientConfig};
 pub use context::{EVENT_BUFFER_CAP, PerContextState};
 pub use crypto_state::{
     ContextCryptoState, INITIAL_SENDER_KEY_EPOCH, Inbound, RecvChannel, SenderKeyDistribution,
 };
 pub use error::ClientError;
+#[cfg(any(test, feature = "testing"))]
+pub use node_list::NodeListReaderTestConfig;
 pub use node_list::{
-    NodeInbox, NodeListReadError, NodeListReader, NodeListReaderConfig, NodePageError,
-    NodeSocketEnd, NodeSocketId, NodeSocketPort, NodeSocketSource, NodeSocketSourceConfig,
+    AbsentNodeList, NodeInbox, NodeListReadError, NodeListReader, NodeListReaderConfig,
+    NodeListReading, NodeListTimer, NodePageError, NodeSocketId, NodeSocketPort, NodeSocketSource,
+    NodeSocketSourceConfig, TimerBounds, TimerFuture,
 };
 pub use relay_sink::RelaySink;
 pub use signer::{LocalSigner, Signer};

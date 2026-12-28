@@ -17,6 +17,8 @@
 //!   walks of every node it queries (`03-identity.md` §3.10.13).
 //! - [`chain_fetch`]: the keep rule a tree installer applies to the
 //!   key-event frames nodes serve it (`09-security-model.md` §9.7.1).
+//! - [`pointer`](mod@pointer): the release pointer `NODE_LIST_POINTER` and the
+//!   bootstrap rules its constructor applies (§9.6.3, §9.6.4).
 //! - [`address`]: the ADR-004 **Endpoint refusal** judgement of one
 //!   address, which every node dial and the `WebPush` endpoint check run
 //!   (§9.13).
@@ -33,16 +35,18 @@ pub mod governed_list;
 pub mod key_events;
 pub mod kind;
 pub mod list;
+pub mod pointer;
 pub mod resolve;
 pub mod service;
 pub mod service_read;
 
 pub use accept::{
     AcceptedNodeList, AcceptedSigners, AdoptedStates, DecodedListState,
-    MAX_REPORTED_REFUSALS_PER_SOURCE, NoPendingPage, NodeListPointer, NodeListRejection,
-    NodeListSource, NodeListState, OperatorFloor, OperatorUnresolved, PageBlob, PageQuery,
-    PageRequest, PageWalk, PendingOperator, PersistedListError, Refresh, RefreshOutcome,
-    RefreshRun, ShortRead, SignerCheck, SourceWalk, StepTwo, accept_adopted, check_own_signatures,
+    MAX_REPORTED_REFUSALS_PER_SOURCE, NoPendingPage, NodeListRejection, NodeListSource,
+    NodeListState, OperatorFloor, OperatorUnresolved, PAGE_DEADLINE, PageBlob, PageQuery, PageRead,
+    PageRequest, PageWalk, PendingOperator, PersistedListError, ReadFailure, Refresh,
+    RefreshOutcome, RefreshRun, ShortRead, SignerCheck, SourceWalk, StepTwo, WALK_DEADLINE,
+    accept_adopted, check_own_signatures,
 };
 pub use frame::{
     FramePrefixError, MAX_RECORD_FRAME_VALUE_LEN, RECORD_FRAME_PREFIX_LEN, join_frame, split_frame,
@@ -57,6 +61,10 @@ pub use kind::{
 pub use list::{
     MAX_ADDRESS_BRANCHES_PER_OPERATOR, MAX_NODE_LIST_RECORDS_PER_SOURCE, NodeListConfig,
     NodeListError, NodeListField, NodeListRecord, ReceivedNodeListRecord,
+};
+pub use pointer::{
+    NODE_LIST_POINTER, NodeListPointer, NodeListPointerConfig, NodeListPointerError,
+    ReleasePointer, ReleaseRefusal, check_release, release_pointer, release_pointer_of,
 };
 pub use resolve::{
     HeadProvenance, ResolutionOutcome, ResolutionQuery, ResolutionSources, ResolveCoreError,

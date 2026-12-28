@@ -2505,6 +2505,81 @@
             "kotlin": "In-browser wasm participant DRIVER surface (ADR-057 Slice 3, @limn-works/scp-ts-wasm) — a capability subset exposed only via typescript-wasm. The node tiers run the full ContextManager over the NAPI bridge, not this in-tab single-threaded participant driver, so they do not expose this operation.",
             "swift": "In-browser wasm participant DRIVER surface (ADR-057 Slice 3, @limn-works/scp-ts-wasm) — a capability subset exposed only via typescript-wasm. The node tiers run the full ContextManager over the NAPI bridge, not this in-tab single-threaded participant driver, so they do not expose this operation."
           }
+        },
+        {
+          "name": "refresh_node_list",
+          "python": false,
+          "typescript": false,
+          "typescript-wasm": true,
+          "kotlin": false,
+          "swift": false,
+          "notes": "Run one node-list refresh now (09-security-model.md §9.6.3, \"The fetch\"); resolves to null in a build with no NODE_LIST_POINTER (§9.6.4). The client also refreshes at launch and once per SELF_OBSERVATION_INTERVAL.",
+          "exemptions": {
+            "python": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader.",
+            "typescript": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader.",
+            "kotlin": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader.",
+            "swift": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader."
+          }
+        },
+        {
+          "name": "node_list",
+          "python": false,
+          "typescript": false,
+          "typescript-wasm": true,
+          "kotlin": false,
+          "swift": false,
+          "notes": "The node list the browser client holds, or undefined (09-security-model.md §9.6.3, §9.6.4).",
+          "exemptions": {
+            "python": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader.",
+            "typescript": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader.",
+            "kotlin": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader.",
+            "swift": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader."
+          }
+        },
+        {
+          "name": "handle_node_frame",
+          "python": false,
+          "typescript": false,
+          "typescript-wasm": true,
+          "kotlin": false,
+          "swift": false,
+          "notes": "Feed one frame a node-list socket received into the driver; it never reaches the participant path (09-security-model.md §9.6.3).",
+          "exemptions": {
+            "python": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader.",
+            "typescript": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader.",
+            "kotlin": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader.",
+            "swift": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader."
+          }
+        },
+        {
+          "name": "node_socket_ended",
+          "python": false,
+          "typescript": false,
+          "typescript-wasm": true,
+          "kotlin": false,
+          "swift": false,
+          "notes": "Report that a node-list socket closed or failed (09-security-model.md §9.6.3); the client owns every page deadline (§9.18.17), so the embedder reports no timeout.",
+          "exemptions": {
+            "python": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader.",
+            "typescript": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader.",
+            "kotlin": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader.",
+            "swift": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader."
+          }
+        },
+        {
+          "name": "close",
+          "python": false,
+          "typescript": false,
+          "typescript-wasm": true,
+          "kotlin": false,
+          "swift": false,
+          "notes": "Close the browser client (09-security-model.md §9.6.3, \"The fetch\"): the node-list cadence ends, a refresh in flight and every later refresh reject with SCP-CTX-2159, and the node sockets close; also `[Symbol.dispose]` for `using`.",
+          "exemptions": {
+            "python": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader.",
+            "typescript": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader.",
+            "kotlin": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader.",
+            "swift": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader."
+          }
         }
       ]
     },
