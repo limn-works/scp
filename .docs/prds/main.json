@@ -2057,11 +2057,15 @@
       "severity": "critical",
       "status": "in-progress",
       "files": [
-        "crates/scp-core/context/outlets/mod.rs",
-        "crates/scp-core/context/outlets/registry.rs",
-        "crates/scp-core/context/outlets/schema.rs"
+        "crates/scp-protocol/src/context/outlets/mod.rs",
+        "crates/scp-protocol/src/context/outlets/registry.rs",
+        "crates/scp-protocol/src/context/outlets/registration.rs",
+        "crates/scp-protocol/src/context/outlets/schema.rs",
+        "crates/scp-ffi/src/outlets.rs",
+        "crates/scp-ffi/napi/src/outlets.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs"
       ],
-      "description": "Implement outlet registration and schema validation in scp-core/context/outlets/. Outlets are stateless functions scoped to a context (spec section 5.4). They have MCP-compatible JSON Schema interfaces (spec section 8.5), making them interoperable with existing MCP tooling. Every outlet registration includes schema, implementation hash, test vectors, and operator identifier — providing verifiable integrity (spec section 7.3.3).",
+      "description": "Implement outlet registration and schema validation in `crates/scp-protocol/src/context/outlets/` (the code moved there from the deleted `scp-core/context/outlets/`). Outlets are stateless functions scoped to a context (spec section 5.4). They have MCP-compatible JSON Schema interfaces (spec section 8.5), making them interoperable with existing MCP tooling. Every outlet registration includes schema, implementation hash, test vectors, and operator identifier — providing verifiable integrity (spec section 7.3.3).",
       "acceptanceCriteria": [
         "`OutletRegistration` struct with fields: outlet_id (OutletId), name (String), description (String), schema (OutletSchema — MCP-compatible JSON Schema), implementation_hash ([u8; 32] — SHA-256 of implementation), test_vectors (Vec<TestVector> — known input-output pairs), operator_did (DID — accountable identity)",
         "`OutletSchema` struct with fields: input_schema (serde_json::Value — JSON Schema for input), output_schema (serde_json::Value — JSON Schema for output)",
@@ -2078,16 +2082,18 @@
         "Until each bridge holds an executor that invokes the outlet with each test vector's input, the PyO3, napi, and UniFFI `outlet_verify` run their handle check and lifecycle gate (`SCP-OUTLET-6007`), refuse an `outlet_id` the context's registry does not hold with `SCP-OUTLET-6002`, and refuse a registered one with `SCP-OUTLET-6037` under `// Stub — see SCP-026`, reporting no pass and no fail; no bridge passes `verify_outlet` an executor that returns a vector's `expected_output`; this story gives each bridge that executor, removes the refusals, and removes the last use of `SCP-OUTLET-6037`, with a test per bridge that an outlet whose executor returns a wrong output fails its vector"
       ],
       "actionItems": [
-        "Create `crates/scp-core/context/outlets/mod.rs` with OutletId type, module re-exports",
-        "Create `crates/scp-core/context/outlets/registry.rs` with OutletRegistration, OutletSchema, TestVector structs, outlet storage per context, register_outlet, update_outlet, verify_outlet functions",
-        "Create `crates/scp-core/context/outlets/schema.rs` with JSON Schema validation helpers using jsonschema crate, MCP compatibility utilities",
+        "Create `crates/scp-protocol/src/context/outlets/mod.rs` with OutletId type, module re-exports",
+        "Create `crates/scp-protocol/src/context/outlets/registry.rs` with OutletRegistration, OutletSchema, TestVector structs, outlet storage per context, register_outlet, update_outlet, verify_outlet functions",
+        "Create `crates/scp-protocol/src/context/outlets/schema.rs` with JSON Schema validation helpers using jsonschema crate, MCP compatibility utilities",
         "Integrate with UCAN validation from ADR-009 for capability checks",
         "Write unit tests for registration, update, verification, and schema validation"
       ],
       "blockedBy": [
         "SCP-018",
         "SCP-023",
-        "SCP-024"
+        "SCP-024",
+        "SCP-342",
+        "SCP-OUT-022"
       ],
       "sources": [
         {
@@ -2101,7 +2107,8 @@
       ],
       "details": {
         "OutletRegistration struct": "```rust\npub struct OutletRegistration {\n    pub outlet_id: OutletId,\n    pub name: String,\n    pub description: String,\n    pub schema: OutletSchema,\n    pub implementation_hash: [u8; 32],\n    pub test_vectors: Vec<TestVector>,\n    pub operator_did: DID,\n}\n\npub struct OutletSchema {\n    pub input_schema: serde_json::Value,\n    pub output_schema: serde_json::Value,\n}\n\npub struct TestVector {\n    pub input: serde_json::Value,\n    pub expected_output: serde_json::Value,\n    pub description: String,\n}\n```",
-        "Implementation notes": "Language: Rust. Schema validation: jsonschema crate for JSON Schema validation. Hashing: SHA-256 via sha2 crate for implementation hashes. Crate: scp-core. Module: scp-core/context/outlets/."
+        "Implementation notes": "Language: Rust. Schema validation: jsonschema crate for JSON Schema validation. Hashing: SHA-256 via sha2 crate for implementation hashes. Crate: scp-protocol. Module: crates/scp-protocol/src/context/outlets/ (registry.rs holds register_outlet, update_outlet and verify_outlet; registration.rs holds OutletRegistrationTerms, the signed OutletRegistration wrapper's terms).",
+        "status_2026_12_27": "Criteria 2, 3 and 7 to 11 hold in crates/scp-protocol/src/context/outlets/ (registry.rs tests register_outlet_validates_schemas_are_valid_json_schema, register_outlet_rejects_registrant_without_outlet_register_capability, update_outlet_logs_old_and_new_hashes, verify_outlet_returns_correct_pass_fail_per_test_vector). Criteria 1, 4, 5, 6 and 12 hold in part: register_outlet compiles only under the testing feature, because only an operator-signed Commit registers an outlet in production, which SCP-342, the story that registers, changes and removes outlets by Commit, builds; and register_outlet, update_outlet and verify_outlet return their event for the caller to append. Criterion 13 is open: an executor that runs an outlet handler for each test vector must run through the one outlet invocation guard that SCP-OUT-022 builds, so this story waits on SCP-342 and SCP-OUT-022."
       },
       "result": "Outlet registration types, schema validation, registry with 48 tests"
     },
@@ -3022,29 +3029,32 @@
       "gate": "gate-3",
       "priority": "P0",
       "severity": "major",
-      "status": "in-progress",
+      "status": "done",
       "files": [
+        "bindings/python/scp_sdk/scp.py",
         "bindings/python/scp_sdk/event_log.py",
         "bindings/python/scp_sdk/transport.py",
-        "bindings/python/scp_sdk/trust.py"
+        "bindings/python/scp_sdk/trust.py",
+        "crates/scp-ffi/src/log_bridge.rs",
+        "crates/scp-ffi/src/lib.rs"
       ],
-      "description": "Implement the EventLog query API, TransportConfig relay connection helpers, and trust evaluation. Integrate Python's logging module with the SDK logger name `scp_sdk`. Bridge-level debug output (Rust `tracing`) is forwarded to Python logging via a pyo3 log bridge.",
+      "description": "Implement the event-log query API, the node connection helpers, and trust evaluation. Integrate Python's logging module with the SDK logger name `scp_sdk`. Bridge-level debug output (Rust `tracing`) is forwarded to Python logging by a log bridge the `_scp_core` module installs when it loads. ADR-048, SCP as first-class multi-instance SDK object, §7 collapsed the `EventLog` namespace class into methods on `SCP`, so the event-log criteria name `SCP.event_log_query`, `SCP.event_log_verify` and `SCP.event_log_checkpoint`; `bindings/python/scp_sdk/event_log.py` keeps the `Event`, `Proof` and `Checkpoint` data classes.",
       "acceptanceCriteria": [
-        "EventLog class with `async def query(self, filter=None, since=None, actor=None, event_type=None) -> list[Event]`.",
-        "EventLog class with `async def verify(self, claim: dict) -> Proof`.",
-        "EventLog class with `async def checkpoint(self) -> Checkpoint`.",
-        "TransportConfig and relay connection helpers implemented.",
+        "`SCP.event_log_query(context_id, filter=None) -> list[Event]`, where `filter` admits `event_type`, `actor_did`, `after_timestamp` (the `since` bound), `before_timestamp`, `after_sequence`, `before_sequence` and `limit` (ADR-048 §7).",
+        "`SCP.event_log_verify(context_id, claim: dict) -> Proof` (ADR-048 §7).",
+        "`SCP.event_log_checkpoint(context_id, identity_did, epoch) -> SignedCheckpoint` (ADR-048 §7).",
+        "TransportConfig and the node connection helpers `SCP.transport_connect`, `SCP.transport_status` and `SCP.transport_disconnect` implemented.",
         "SDK uses Python's `logging` module with the logger name `scp_sdk`.",
         "Users configure logging level via standard `logging.getLogger(\"scp_sdk\").setLevel(...)`.",
-        "Bridge-level debug output (Rust `tracing`) is forwarded to Python logging via a pyo3 log bridge.",
+        "Bridge-level debug output (Rust `tracing`) is forwarded to Python logging: the `_scp_core` module installs, when it loads, a `tracing` subscriber that logs each event through `logging.getLogger(\"scp_sdk.<target>\")` and admits only events at or above the `scp_sdk` logger's effective level.",
         "`evaluate_trust()` function and `TrustEvaluation` dataclass implemented."
       ],
       "actionItems": [
-        "Create `bindings/python/scp_sdk/event_log.py` with `EventLog`, `Event`, `Proof`, `Checkpoint` classes delegating to `_scp_core` bridge functions.",
-        "Create `bindings/python/scp_sdk/transport.py` with `TransportConfig` and relay connection helpers delegating to `_scp_core` bridge functions.",
+        "Keep `bindings/python/scp_sdk/event_log.py` with the `Event`, `Proof` and `Checkpoint` data classes; the operations are `SCP.event_log_query`, `SCP.event_log_verify` and `SCP.event_log_checkpoint` delegating to `_scp_core` bridge functions (ADR-048 §7).",
+        "Create `bindings/python/scp_sdk/transport.py` with `TransportConfig`; the node connection helpers are `SCP` methods delegating to `_scp_core` bridge functions.",
         "Create `bindings/python/scp_sdk/trust.py` with `evaluate_trust()` function and `TrustEvaluation` dataclass.",
         "Configure Python `logging` module with logger name `scp_sdk`.",
-        "Set up Rust `tracing` to Python `logging` forwarding via pyo3 log bridge."
+        "Set up Rust `tracing` to Python `logging` forwarding in `crates/scp-ffi/src/log_bridge.rs`, installed by the `_scp_core` module init."
       ],
       "blockedBy": [
         "SCP-040"
@@ -3056,7 +3066,7 @@
         }
       ],
       "details": {
-        "event_log_api": "class EventLog:\n    async def query(self, filter=None, since=None, actor=None, event_type=None) -> list[Event]: ...\n    async def verify(self, claim: dict) -> Proof: ...\n    async def checkpoint(self) -> Checkpoint: ..."
+        "event_log_api": "SCP.event_log_query(context_id, filter=None) -> list[Event]\nSCP.event_log_verify(context_id, claim) -> Proof\nSCP.event_log_checkpoint(context_id, identity_did, epoch) -> SignedCheckpoint"
       },
       "result": "Seven of eight acceptance criteria met in iteration 3. Unmet: Rust `tracing` output is not forwarded to Python logging, because no crate installs a pyo3 log bridge. The SDK formerly probed for an `init_pyo3_log` export that no crate defines, a no-op that has been removed."
     },
@@ -3161,7 +3171,11 @@
       "severity": "critical",
       "status": "in-progress",
       "files": [
-        "crates/scp-mcp/server.rs"
+        "crates/scp-mcp/src/server.rs",
+        "crates/scp-mcp/src/namespace.rs",
+        "crates/scp-ffi/src/mcp.rs",
+        "crates/scp-ffi/napi/src/mcp.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs"
       ],
       "description": "Implement the MCP server that exposes SCP context outlets to MCP-compatible models. The server handles tool listing with capability filtering (only tools the agent's role permits are listed), tool invocation routing through SCP context's outlet invocation path, resource listing for context events/members/tools, and MCP lifecycle handling. Capability filtering queries the agent's UCAN capabilities and exposes only permitted tools. An agent with `member` role does not see admin-only tools.",
       "acceptanceCriteria": [
@@ -3183,7 +3197,7 @@
         "Dynamic context updates: when the agent joins/leaves a context or a tool is registered/updated/removed, `notifications/tools/list_changed` is sent to MCP clients."
       ],
       "actionItems": [
-        "Create `crates/scp-mcp/server.rs` with MCP server struct holding agent identity, active contexts, and UCAN capabilities.",
+        "Create `crates/scp-mcp/src/server.rs` with MCP server struct holding agent identity, active contexts, and UCAN capabilities.",
         "Implement `tools/list` handler that iterates all active contexts, resolves agent capabilities, filters tools by role, and returns namespaced tool definitions.",
         "Implement `tools/call` handler that parses namespace prefix, validates UCAN capability, validates input schema, routes through SCP outlet invocation, validates output schema, attaches provenance, returns JSON-RPC response.",
         "Implement `resources/list` handler returning context event streams, member lists, and tool registries as MCP resources.",
@@ -3206,7 +3220,7 @@
       ],
       "details": {
         "tool_call_example": "{\n    \"jsonrpc\": \"2.0\",\n    \"method\": \"tools/call\",\n    \"params\": {\n        \"name\": \"context_a/guide_assistant\",\n        \"arguments\": { \"query\": \"butter substitute\" }\n    },\n    \"id\": 1\n}",
-        "audit_note": "Downgraded from done (audit): the NAPI MCP provider in crates/scp-ffi/napi/src/mcp.rs does not implement ContextProvider::invoke_outlet, so its validate_capability refuses every tool, tools/list is empty and tools/call is refused. The tool-invocation criterion is unmet on NAPI. The PyO3 provider runs an outlet from tools/call at most once per server: the server holds the one agent UCAN it was created with, the first tools/call whose Invoke check reaches ADR-016 Step 9 records that token's nonce, whether or not the check then passes and the outlet runs, and every later check of the token fails as a replay, so tools/list then omits every outlet and tools/call refuses it; the token's nonce also fails the freshness check five minutes after it was minted. The UniFFI provider runs no outlet from tools/call: no production code in the UniFFI crate registers an outlet handler. On both the PyO3 and UniFFI providers, tools/list lists an outlet only when the server holds an agent UCAN, the agent's role state grants the outlet's invocation capability, and the UCAN check passes; that check runs the nonce freshness check on every tools/list probe, so five minutes after the server's one agent token was minted tools/list omits every outlet on UniFFI as it does on PyO3. The one-token replay above applies to UniFFI as well once a caller can register a handler. The tool-invocation criterion is unmet on PyO3 until a server can present a fresh token per call, and on UniFFI until a caller can register an outlet handler and a server can present a fresh token per call. The dynamic-update criterion is unmet on every bridge: registering, updating or removing an outlet sends no `notifications/tools/list_changed`, because the event pump runs only on a ContextEvent, no ContextEvent variant reports an outlet change, and every bridge discards the registry event that register_outlet returns. The built-in-tools criterion is unmet on every bridge: `{context}/send_message`, `{context}/read_messages` and `{context}/list_members` are listed only when the provider grants the built-in's name, the PyO3 and UniFFI providers grant a name only for an outlet registered under it in the context's outlet registry, and no code registers an outlet under any of the three names, so tools/list omits them and tools/call refuses them from the first request; the NAPI provider refuses them as it refuses every tool. `resources/list` returns only the resources the agent may read: `events` and `members` require `messages:read` (contexts spec §5.5.1, Default Role Set) and `tools` requires membership, so a member without `messages:read` sees only `scp://{context}/tools` (ADR-015 criterion 3). A server created while the instance is suspended or has no supervisor has no event source for its whole life: it advertises `resources.subscribe`, `resources.listChanged` and `tools.listChanged` as false and answers `resources/subscribe` and `resources/unsubscribe` with METHOD_NOT_FOUND, so the subscription criterion holds only on a server created with a supervisor while the instance is not suspended."
+        "audit_note": "Downgraded from done (audit): the NAPI MCP provider in crates/scp-ffi/napi/src/mcp.rs does not implement ContextProvider::invoke_outlet, so its validate_capability refuses every tool, tools/list is empty and tools/call is refused. The tool-invocation criterion is unmet on NAPI. The PyO3 provider runs an outlet from tools/call at most once per server: the server holds the one agent UCAN it was created with, the first tools/call whose Invoke check reaches ADR-016 Step 9 records that token's nonce, whether or not the check then passes and the outlet runs, and every later check of the token fails as a replay, so tools/list then omits every outlet and tools/call refuses it; the token's nonce also fails the freshness check five minutes after it was minted. The UniFFI provider runs no outlet from tools/call: no production code in the UniFFI crate registers an outlet handler. On both the PyO3 and UniFFI providers, tools/list lists an outlet only when the server holds an agent UCAN, the agent's role state grants the outlet's invocation capability, and the UCAN check passes; that check runs the nonce freshness check on every tools/list probe, so five minutes after the server's one agent token was minted tools/list omits every outlet on UniFFI as it does on PyO3. The one-token replay above applies to UniFFI as well once a caller can register a handler. The tool-invocation criterion is unmet on PyO3 until a server can present a fresh token per call, and on UniFFI until a caller can register an outlet handler and a server can present a fresh token per call. The dynamic-update criterion is unmet on every bridge: registering, updating or removing an outlet sends no `notifications/tools/list_changed`, because the event pump runs only on a ContextEvent, no ContextEvent variant reports an outlet change, and every bridge discards the registry event that register_outlet returns. The built-in-tools criterion holds in part. A built-in tool is a context operation, not an outlet: the server checks it with `ContextProvider::validate_builtin_access`, which applies `BuiltinTool::check_call` to the context's role state (`send_message` requires `messages:write`; `list_members` and `read_messages` require `messages:read`), and runs it through `ContextProvider::send_message` or `ContextProvider::context_members`, never through `invoke_outlet`. A tool name selects a built-in only by an exact match before any kind prefix is read, and no outlet id may equal a built-in name (contexts spec §5.4.1, reserved outlet ids). The PyO3 provider sends; the NAPI and UniFFI providers list and run `list_members` and refuse `send_message` with CAPABILITY_UNSUPPORTED, because a send waits on the context's actor from the MCP transport task and a new synchronous wait in those bridges needs an entry in the caller list of `scripts/check-bridge-block-on.py`, which the human approves. No bridge lists `read_messages`, and the server answers its call with CAPABILITY_UNSUPPORTED, because no runtime path keeps a context's decrypted message history. `resources/list` returns only the resources the agent may read: `events` and `members` require `messages:read` (contexts spec §5.5.1, Default Role Set) and `tools` requires membership, so a member without `messages:read` sees only `scp://{context}/tools` (ADR-015 criterion 3). A server created while the instance is suspended or has no supervisor has no event source for its whole life: it advertises `resources.subscribe`, `resources.listChanged` and `tools.listChanged` as false and answers `resources/subscribe` and `resources/unsubscribe` with METHOD_NOT_FOUND, so the subscription criterion holds only on a server created with a supervisor while the instance is not suspended."
       },
       "result": "MCP server with ContextProvider trait, capability filtering, tool namespacing. 42 tests.",
       "blockedByIssues": [
@@ -3225,8 +3239,9 @@
       "severity": "critical",
       "status": "in-progress",
       "files": [
-        "crates/scp-mcp/stdio.rs",
-        "crates/scp-mcp/sse.rs"
+        "crates/scp-mcp/src/stdio.rs",
+        "crates/scp-mcp/src/sse.rs",
+        "crates/scp-mcp/src/sse_client.rs"
       ],
       "description": "Implement the two MCP transport modes: stdio (standard input/output, line-delimited JSON) for local integrations (Claude Code, Cursor) and SSE (Server-Sent Events over HTTP) for remote and web-based integrations. The MCP server runs as a long-lived process suitable for MCP hosts that launch servers as subprocesses.",
       "acceptanceCriteria": [
@@ -3244,8 +3259,8 @@
         "SSE transport: reconnection starts a new session. The server clears the ended session's handshake, client capabilities and subscriptions before it admits the next client, and it ignores the `Last-Event-ID` header."
       ],
       "actionItems": [
-        "Create `crates/scp-mcp/stdio.rs` with stdio transport: tokio stdin/stdout reader/writer, line-delimited JSON parsing, JSON-RPC request dispatch to server handler, response writing.",
-        "Create `crates/scp-mcp/sse.rs` with SSE transport using axum: HTTP server with configurable host:port, SSE endpoint for server-to-client messages, POST endpoint for client-to-server JSON-RPC requests.",
+        "Create `crates/scp-mcp/src/stdio.rs` with stdio transport: tokio stdin/stdout reader/writer, line-delimited JSON parsing, JSON-RPC request dispatch to server handler, response writing.",
+        "Create `crates/scp-mcp/src/sse.rs` with SSE transport using axum: HTTP server with configurable host:port, SSE endpoint for server-to-client messages, POST endpoint for client-to-server JSON-RPC requests.",
         "Implement connection lifecycle management for SSE: reconnection handling, keep-alive pings.",
         "Wire both transports to the MCP server handler for dispatch."
       ],
@@ -3320,25 +3335,27 @@
       "severity": "critical",
       "status": "in-progress",
       "files": [
-        "bindings/python/scp_sdk/mcp.py"
+        "bindings/python/scp_sdk/mcp.py",
+        "bindings/python/scp_sdk/scp.py",
+        "bindings/python/tests/test_mcp.py"
       ],
-      "description": "Implement the Python MCP wrapper module `scp_sdk/mcp.py` that wraps the Rust MCP server/client via the PyO3 bridge. Provides `serve_mcp()` for starting an MCP server and `McpClient` for consuming external tools. Implement CLI entry point `scp-mcp serve` for integration with MCP hosts that launch servers as subprocesses.",
+      "description": "Implement the Python MCP wrapper module `scp_sdk/mcp.py` and the `SCP` methods that wrap the Rust MCP server and client through the PyO3 bridge. ADR-048, SCP as first-class multi-instance SDK object, §7 collapsed the `McpServer` and `McpClient` namespace classes into handle types with no methods, so `SCP.mcp_serve` starts an MCP server and `SCP.mcp_client_connect_stdio`, `SCP.mcp_client_connect_sse`, `SCP.mcp_client_list_tools` and `SCP.mcp_client_invoke` consume external tools. Implement the CLI entry point `scp-mcp serve` for integration with MCP hosts that launch servers as subprocesses; it reads the identity and its contexts from a durable SQLCipher store and connects to a node.",
       "acceptanceCriteria": [
-        "`serve_mcp(identity, contexts, transport)` starts an MCP server that dynamically exposes outlets from the agent's active SCP contexts.",
+        "`SCP.mcp_serve(identity_did, context_ids, transport)` starts an MCP server that dynamically exposes outlets from the agent's active SCP contexts (ADR-048 §7).",
         "Transport parameter accepts `\"stdio\"` or `\"sse\"`.",
-        "`McpClient.connect(transport, command)` connects to external MCP servers.",
-        "`McpClient.list_tools()` lists available external tools.",
-        "`McpClient.invoke(tool, input, context, identity)` invokes external tools with SCP provenance wrapping.",
-        "CLI entry point: `scp-mcp serve --identity <did> --relay <relay_url> --transport stdio` starts an MCP server for a given SCP identity.",
-        "CLI connects to specified relays, loads active contexts, and serves tools.",
+        "`SCP.mcp_client_connect_stdio(command)` and `SCP.mcp_client_connect_sse(url, auth_token)` connect to external MCP servers and return an `McpClient` handle (ADR-048 §7).",
+        "`SCP.mcp_client_list_tools(client)` lists available external tools.",
+        "`SCP.mcp_client_invoke(client, outlet_name, input, context_id, identity_did)` invokes an external tool and returns an `McpToolResult` carrying SCP provenance (source tool, invoking agent, context, timestamp).",
+        "CLI entry point: `scp-mcp serve --identity <did> --storage <directory> --node <node_url> --context <context_id> [--context <context_id> ...] --transport stdio` starts an MCP server for a given SCP identity. It opens the SQLCipher store in `<directory>` with the passphrase in the `SCP_STORAGE_PASSPHRASE` environment variable, takes no passphrase on the command line, exits with an error before opening the store when the variable is unset or empty, and removes the variable from its environment before it opens the store.",
+        "The CLI loads the identity from that store, restores the contexts the store holds, connects to the named node, and serves exactly the contexts `--context` names; it refuses to start with no `--context`, and exits with an error naming the context when a named context is not one in which the identity is a member (ADR-015 criterion 8).",
         "Suitable for integration with MCP hosts that launch servers as subprocesses."
       ],
       "actionItems": [
-        "Create `bindings/python/scp_sdk/mcp.py` with `serve_mcp()` async function wrapping Rust MCP server via PyO3 bridge.",
-        "Implement `McpClient` class with `connect()`, `list_tools()`, and `invoke()` methods wrapping Rust MCP client.",
-        "Add `scp-mcp` CLI binary entry point in Cargo.toml.",
-        "Implement CLI argument parsing: `--identity`, `--relay`, `--transport`.",
-        "Wire CLI to MCP server startup: identity loading, relay connection, context discovery, tool serving."
+        "Keep `bindings/python/scp_sdk/mcp.py` with the `McpServer` and `McpClient` handle types; `SCP.mcp_serve` wraps the Rust MCP server through the PyO3 bridge (ADR-048 §7).",
+        "`SCP.mcp_client_connect_stdio`, `SCP.mcp_client_connect_sse`, `SCP.mcp_client_list_tools` and `SCP.mcp_client_invoke` wrap the Rust MCP client.",
+        "Register the `scp-mcp` console script in `bindings/python/pyproject.toml`, pointing at `scp_sdk.mcp:cli_main`.",
+        "Implement CLI argument parsing: `--identity`, `--storage`, `--node`, a required repeatable `--context`, and `--transport`, with the storage passphrase read from `SCP_STORAGE_PASSPHRASE` and removed from the environment.",
+        "Wire the CLI to MCP server startup: open the durable store, load the identity, restore the stored contexts, connect to the node, check that the identity is a member of every named context, and serve exactly those contexts."
       ],
       "blockedBy": [
         "SCP-046",
@@ -3353,9 +3370,9 @@
         }
       ],
       "details": {
-        "python_usage": "from scp_sdk.mcp import serve_mcp\n\nserver = await serve_mcp(\n    identity=my_identity,\n    contexts=[context_a, context_b],\n    transport=\"stdio\",\n)",
-        "cli_usage": "scp-mcp serve --identity <did> --relay <relay_url> --transport stdio",
-        "audit_note": "Downgraded from done (audit): five criteria are unmet. The criterion '`serve_mcp(identity, contexts, transport)` starts an MCP server that dynamically exposes outlets from the agent's active SCP contexts' is unmet. The Python SDK starts a server through `SCP.mcp_serve(did, context_ids, transport)`, and the PyO3 server it starts holds the one agent UCAN it was created with, so tools/list omits every outlet after the first tools/call whose Invoke check reaches ADR-016 Step 9, and five minutes after that token was minted (SCP-048 audit note). That server also sends no `notifications/tools/list_changed` when an outlet is registered, updated or removed, so a connected client sees a new outlet only when it calls tools/list again (SCP-048 audit note). The criterion 'Transport parameter accepts `\"stdio\"` or `\"sse\"`' is unmet for `\"sse\"`: the PyO3 bridge binds the SSE server to 127.0.0.1 port 0 and returns neither the port nor the bearer token, so no client can connect to a server started with `\"sse\"` (SCP-049 audit note). The criteria 'CLI entry point: `scp-mcp serve --identity <did> --relay <relay_url> --transport stdio` starts an MCP server for a given SCP identity' and 'CLI connects to specified relays, loads active contexts, and serves tools' are unmet. `_cli_serve` in `bindings/python/scp_sdk/mcp.py` opens `SCP(storage={\"type\": \"in_memory\"})` and then calls `identity_load` on that store, which the same process created empty, so every run fails with 'identity not found in storage' before any server starts. Past that step, `mcp_load_contexts` ignores its relay URL and reads contexts only from the same empty instance, so it would return none. The criterion 'Suitable for integration with MCP hosts that launch servers as subprocesses' is unmet for the same reason, because `scp-mcp serve` is the entry point such a host launches. `blockedByIssues` lists the issue that tracks the CLI."
+        "python_usage": "from scp_sdk import SCP\n\nwith SCP(storage={\"type\": \"sqlite\", \"path\": path, \"passphrase\": passphrase}) as scp:\n    server = await scp.mcp_serve(identity.did, [context_a.context_id, context_b.context_id], \"stdio\")",
+        "cli_usage": "SCP_STORAGE_PASSPHRASE=... scp-mcp serve --identity <did> --storage <directory> --node <node_url> --context <context_id> --transport stdio",
+        "audit_note": "Downgraded from done (audit). Two criteria are unmet as of 2026-12-27. The criterion '`serve_mcp(identity, contexts, transport)` starts an MCP server that dynamically exposes outlets from the agent's active SCP contexts' is unmet. The Python SDK starts a server through `SCP.mcp_serve(did, context_ids, transport)`, and the PyO3 server it starts holds the one agent UCAN it was created with, so tools/list omits every outlet after the first tools/call whose Invoke check reaches ADR-016 Step 9, and five minutes after that token was minted (SCP-048 audit note). That server also sends no `notifications/tools/list_changed` when an outlet is registered, updated or removed, so a connected client sees a new outlet only when it calls tools/list again (SCP-048 audit note). The criterion 'Transport parameter accepts `\"stdio\"` or `\"sse\"`' is unmet for `\"sse\"`: the PyO3 bridge binds the SSE server to 127.0.0.1 port 0 and returns neither the port nor the bearer token, so no client can connect to a server started with `\"sse\"` (SCP-049 audit note). The CLI criteria hold: `cli_main` in `bindings/python/scp_sdk/mcp.py` reads the passphrase from `SCP_STORAGE_PASSPHRASE`, removes it from the environment, and `_cli_serve` opens the SQLCipher store `--storage` names, loads the identity from it, restores its contexts, connects to `--node`, and serves exactly the member contexts `--context` names (tests `TestCliMain` and `TestCliServe` in `bindings/python/tests/test_mcp.py`). The CLI accepts only `--transport stdio`, because a bridge returns neither the port nor the bearer token of an SSE server it starts (SCP-049). The servers it starts carry the outlet limits of the SCP-048 audit note."
       },
       "result": "Created bindings/python/scp_sdk/mcp.py with serve_mcp(), McpClient, and CLI entry point. All Python SDK patterns followed.",
       "blockedByIssues": [
@@ -3523,7 +3540,7 @@
       "severity": "critical",
       "status": "in-progress",
       "files": [
-        "crates/scp-core/crypto/ucan/revoke.rs"
+        "crates/scp-protocol/src/crypto/ucan/revoke.rs"
       ],
       "description": "Implement per-context RevocationList and `revoke_ucan()` function. ADR-066 decision 28 retires the original distribution: in a context with an MLS group, a revocation travels as one Commit carrying a `TokenRevoked` leaf, the list changes only when a member applies that leaf, and no member merges another member's list (`07-trust-validation-and-capabilities.md` §7.3.1.1 \"With a revocation\"; ADR-016 as amended). Criteria 3 and 6 state that behavior; SCP-329 builds the Commit, SCP-335 checks it, and SCP-330 wires the receiver. Status: in-progress, because the merged code does not meet criteria 3 and 6: `RevocationList::merge` in `crates/scp-protocol/src/crypto/ucan/revoke.rs` still unions a remote list, and `revoke_ucan` there still hands the revocation to a `RevocationDistributor`, the application-message path. Revocations are append-only — a token cannot be un-revoked. Revocation verification: revoker must be the token's issuer or the context creator. Appends `TokenRevoked` event to context's event log.",
       "acceptanceCriteria": [
@@ -3538,7 +3555,7 @@
         "Until the revocation Commit of criterion 7 exists, the PyO3, napi, and UniFFI `ucan_revoke` run their handle check, token and DID validation, and lifecycle gate (`SCP-CTX-2023`) with their existing codes, in that order and with no other check, then refuse with `SCP-PERM-3031` under `// Stub — see SCP-055` and change no state (no revocation-list entry, no event-log leaf, no durable write); this story builds the Commit, removes each of those three refusals, and removes the last use of `SCP-PERM-3031`, with a test per bridge that a revocation by the token's issuer or the context creator denies the token (ADR-066 decision 28 (e))."
       ],
       "actionItems": [
-        "Create `crates/scp-core/crypto/ucan/revoke.rs` with `RevocationList` struct.",
+        "Create `crates/scp-protocol/src/crypto/ucan/revoke.rs` with `RevocationList` struct.",
         "Implement `is_revoked(&self, token_cid: &str) -> bool`.",
         "Implement `revoke(&mut self, token_cid: String)`.",
         "Implement `merge(&mut self, remote: &RevocationList)` as set union.",

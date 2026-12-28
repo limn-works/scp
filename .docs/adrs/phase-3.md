@@ -461,27 +461,19 @@ Implement the Python SDK as the `scp_sdk` package in `bindings/python/scp_sdk/`.
 8. **Event log query API:**
 
    ```python
-   class EventLog:
-       async def query(
-           self,
-           filter: str | None = None,
-           since: float | None = None,
-           actor: str | None = None,
-           event_type: str | None = None,
-       ) -> list[Event]:
-           ...
-
-       async def verify(self, claim: dict) -> Proof:
-           ...
-
-       async def checkpoint(self) -> Checkpoint:
-           ...
+   # ADR-048 §7 collapsed the EventLog namespace class into methods on SCP.
+   events = await scp.event_log_query(
+       context_id,
+       {"event_type": "outlet_invoked", "actor_did": did, "after_timestamp": since},
+   )
+   proof = await scp.event_log_verify(context_id, claim)
+   checkpoint = await scp.event_log_checkpoint(context_id, identity_did, epoch)
    ```
 
 9. **Logging integration:**
    - SDK uses Python's `logging` module with the logger name `scp_sdk`.
    - Users configure logging level via standard `logging.getLogger("scp_sdk").setLevel(...)`.
-   - Bridge-level debug output (Rust `tracing`) is forwarded to Python logging via a pyo3 log bridge.
+   - Bridge-level debug output (Rust `tracing`) is forwarded to Python logging via a pyo3 log bridge. The `_scp_core` module installs the bridge when it loads: a global `tracing` subscriber that logs each event through `logging.getLogger("scp_sdk.<target>")`, `<target>` being the event's target with `::` written as `.`, and admits only events at or above the `scp_sdk` logger's effective level. A thread that emits an event never takes the GIL; it queues the record, and a full queue drops it and counts it. When the host process installed a global `tracing` subscriber first, that subscriber keeps every event.
 
 ### Scope
 
@@ -494,7 +486,7 @@ Implement the Python SDK as the `scp_sdk` package in `bindings/python/scp_sdk/`.
 | `scp_sdk/context.py` | `Context` class, `Membership`, async context manager, message streaming |
 | `scp_sdk/outlets.py` | `OutletDefinition`, `TestVector`, `OutletVerification` dataclasses |
 | `scp_sdk/trust.py` | `evaluate_trust()`, `TrustEvaluation` dataclass |
-| `scp_sdk/event_log.py` | `EventLog` class, `Event`, `Proof`, `Checkpoint` dataclasses |
+| `scp_sdk/event_log.py` | `Event`, `Proof`, `Checkpoint` dataclasses; the operations are `SCP.event_log_*` methods (ADR-048 §7) |
 | `scp_sdk/errors.py` | Exception hierarchy, error code constants |
 | `scp_sdk/transport.py` | `TransportConfig`, relay connection helpers |
 | `scp_sdk/types.py` | Shared types: `Message`, `Provenance`, `Capability`, enums |
@@ -549,19 +541,20 @@ Implement the MCP adapter as the `scp-mcp` crate (Rust) with a Python interface 
 1. **MCP server — tool listing:**
 
    ```python
-   # Python usage
-   from scp_sdk.mcp import serve_mcp
-
-   server = await serve_mcp(
-       identity=my_identity,
-       contexts=[context_a, context_b],
-       transport="stdio",  # or "sse"
+   # Python usage (ADR-048 §7: stateful operations are methods on SCP)
+   server = await scp.mcp_serve(
+       my_identity.did,
+       [context_a.context_id, context_b.context_id],
+       "stdio",  # or "sse"
    )
    ```
 
    - `tools/list` JSON-RPC method returns all tools the agent can access across all active contexts.
    - Tools are namespaced: `{ "name": "context_a/guide_assistant", "inputSchema": {...} }`.
    - Built-in tools per context: `{context}/send_message`, `{context}/read_messages`, `{context}/list_members`.
+   - A tool name selects a built-in only when the part after `{context}/` equals a built-in name exactly, before any kind prefix is read, so `{context}/call.send_message` and `{context}/query.send_message` always name an outlet. No outlet id may equal a built-in name (contexts spec §5.4.1, reserved outlet ids), so a listed outlet's name never collides with a built-in's.
+   - A built-in tool is a context operation, not an outlet: the server checks it against the context's role state, never against an outlet registry or a UCAN token, and runs it through the provider's own operation, never through outlet invocation. `send_message` requires `messages:write` and sends through the context's send path; `list_members` and `read_messages` require `messages:read`, the grant `scp://{context}/members` requires (contexts spec §5.5.1, Default Role Set). `BuiltinTool::check_call` in `scp-mcp` states the rule once. The server lists a built-in tool only when its check passes, and answers a call the check refuses with CAPABILITY_DENIED (-32005).
+   - `read_messages` needs the context's decrypted message history, and no runtime path keeps one: a bridge delivers each received message once, to the SDK's receive stream. Until one does, the server never lists `read_messages` and answers a call with CAPABILITY_UNSUPPORTED (-32007).
    - Context-registered outlets: `{context}/{tool_name}` for each outlet in the context's outlet registry.
    - Capability filtering: only tools the agent's role permits are listed. An agent with `member` role does not see admin-only tools.
 
@@ -616,20 +609,20 @@ Implement the MCP adapter as the `scp-mcp` crate (Rust) with a Python interface 
 6. **MCP client — consuming external tools:**
 
    ```python
-   from scp_sdk.mcp import McpClient
-
+   # ADR-048 §7: McpClient is a handle; its operations are methods on SCP.
    # Connect to an external MCP server
-   client = await McpClient.connect("stdio", command=["uvx", "some-mcp-server"])
+   client = await scp.mcp_client_connect_stdio(["uvx", "some-mcp-server"])
 
    # List available tools
-   tools = await client.list_tools()
+   tools = await scp.mcp_client_list_tools(client)
 
    # Invoke a tool with SCP provenance wrapping
-   result = await client.invoke(
-       tool="external_tool",
-       input={"key": "value"},
-       context=my_context,      # SCP context for provenance
-       identity=my_identity,    # SCP identity for signing
+   result = await scp.mcp_client_invoke(
+       client,
+       "external_tool",
+       {"key": "value"},
+       my_context.context_id,   # SCP context for provenance
+       my_identity.did,         # SCP identity for provenance
    )
    # result.provenance = { source: "mcp:external_tool", invoked_by: my_did, context: ctx_id }
    ```
@@ -648,11 +641,14 @@ Implement the MCP adapter as the `scp-mcp` crate (Rust) with a Python interface 
 
    ```bash
    # Start SCP as an MCP server from the command line
-   scp-mcp serve --identity <identifier> --relay <relay_url> --transport stdio
+   SCP_STORAGE_PASSPHRASE=... scp-mcp serve --identity <identifier> --storage <directory> --node <node_url> --context <context_id> [--context <context_id> ...] --transport stdio
    ```
 
    - The `scp-mcp` CLI binary starts an MCP server for a given SCP identity.
-   - Connects to specified relays, loads active contexts, and serves tools.
+   - It opens the SQLCipher store in `<directory>` with the passphrase in the `SCP_STORAGE_PASSPHRASE` environment variable, because a command line is readable by every process on the host; it exits with an error before opening the store when the variable is unset, and removes the variable from its environment before it opens the store, so no child process inherits the passphrase.
+   - It serves exactly the contexts its `--context` arguments name, and refuses to start with none. The tool list, the built-in tools, outlet calls and resources all read that list, so the model reaches no other context of the identity. The context boundary is the security boundary, and a required choice is a required field, so the operator names each context the model may act in.
+   - It loads the identity from that store, restores the contexts the store holds, and connects to the named node. It exits with an error naming the context when a named context is not one in which the identity is a member.
+   - It accepts only `--transport stdio` while no bridge returns the port and bearer token of an SSE server it starts (criterion 5).
    - Suitable for integration with MCP hosts that launch servers as subprocesses.
 
 ### Scope

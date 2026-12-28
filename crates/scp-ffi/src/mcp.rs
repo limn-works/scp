@@ -837,6 +837,70 @@ impl ContextProvider for FfiBridgeProvider {
         access.map_err(AccessRefusal::Denied)
     }
 
+    fn validate_builtin_access(
+        &self,
+        context_id: &str,
+        tool: scp_mcp::namespace::BuiltinTool,
+    ) -> Result<(), scp_mcp::server::AccessRefusal> {
+        use scp_mcp::server::AccessRefusal;
+        // The same role-state read the resource gate makes: a dropped bridge
+        // or an unreadable role state is a failed read, and a context the
+        // actor does not hold is a denial.
+        let bi = self.upgrade_bi().map_err(AccessRefusal::Unreadable)?;
+        let role_state = Self::gate_role_state(&bi, context_id)?;
+        let access = tool.check_call(&role_state, &self.agent_did, context_id);
+        access.map_err(AccessRefusal::Denied)
+    }
+
+    fn send_message(&self, context_id: &str, content: &str) -> Result<(), String> {
+        // The send path of `context_send`: the persona source picks the
+        // persona, and one persona selects both the signing key and the
+        // persona stamped on the wire (ADR-039); the actor checks
+        // `messages:write`, encrypts and publishes.
+        let bi = self.upgrade_bi()?;
+        let sup = Arc::clone(bi.core.try_supervisor().ok_or_else(|| {
+            format!("cannot send to context '{context_id}': no supervisor is attached")
+        })?);
+        let persona = (bi.core.persona_source())();
+        let (custody, handle) =
+            crate::runtime::with_identity(&bi, &self.agent_did, |entry| {
+                let handle = match persona {
+                scp_did::SigningKeyId::Active => entry.identity.active_signing_key,
+                scp_did::SigningKeyId::Agent => entry.identity.agent_signing_key.ok_or_else(|| {
+                    ScpPyError::identity_with_code(
+                        format!(
+                            "identity '{}' has no agent signing key — cannot send under #agent",
+                            self.agent_did
+                        ),
+                        codes::IDENT_1023,
+                    )
+                })?,
+            };
+                Ok((entry.custody.clone(), handle))
+            })
+            .map_err(|e| e.to_string())?;
+        drop(bi);
+        let sender = scp_did::DID(self.agent_did.clone());
+        let id = context_id.to_owned();
+        let payload = content.as_bytes().to_vec();
+        block_on_provider_task(async move {
+            let signer = scp_ffi_common::signer::identity_command_signer(custody, handle)
+                .await
+                .map_err(|e| format!("cannot resolve the signing key: {e}"))?;
+            let resolved = scp_ffi_common::persona::ResolvedMessageSigner::new(signer, persona);
+            sup.send_message(
+                &id,
+                &sender,
+                &payload,
+                resolved.message_signer(),
+                None,
+                None,
+            )
+            .await
+            .map_err(|e| format!("cannot send to context '{id}': {e}"))
+        })?
+    }
+
     fn context_members(&self, context_id: &str) -> Result<Vec<MemberInfo>, String> {
         // A dropped bridge or an unreadable context is an error, never an
         // empty roster.
@@ -5777,6 +5841,68 @@ mod tests {
                 .validate_resource_access("ctx-does-not-exist", ResourceKind::Events)
                 .is_err(),
             "an unknown context must be denied"
+        );
+
+        crate::runtime::remove_context(&bi, &ctx_id);
+    }
+
+    /// A member whose role state lacks `messages:write` (the creator, an
+    /// admin over a `messages:read`-only ceiling) is not shown `send_message`,
+    /// its call is refused with `CAPABILITY_DENIED`, and the context's event
+    /// log is unchanged; `list_members`, which needs `messages:read`, is
+    /// shown.
+    #[test]
+    fn send_message_from_a_member_without_messages_write_is_unlisted_refused_and_sends_nothing() {
+        let creator = "did:dht:z6MkBuiltinNoWrite";
+        let bi = __bi();
+        let ctx_id = setup_supervised_context(&bi, creator, false, &["messages:read"]);
+        let observer = pyo3_mcp_provider(&bi, &ctx_id, creator);
+        let events_before = observer.context_events(&ctx_id).expect("events read");
+
+        let mut server = McpServer::new(pyo3_mcp_provider(&bi, &ctx_id, creator));
+        let _ = initialize_and_read_subscribe_flag(&mut server);
+        let listed = server
+            .handle_request(&mcp_request(
+                scp_mcp::protocol::METHOD_TOOLS_LIST,
+                serde_json::json!({}),
+            ))
+            .expect("tools/list must produce a response");
+        let tools = listed.result.expect("tools/list must succeed")["tools"].clone();
+        let names: Vec<&str> = tools
+            .as_array()
+            .expect("a tool array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(
+            !names.contains(&format!("{ctx_id}/send_message").as_str()),
+            "send_message was listed without messages:write: {names:?}"
+        );
+        assert!(
+            names.contains(&format!("{ctx_id}/list_members").as_str()),
+            "list_members must be listed under messages:read: {names:?}"
+        );
+
+        let called = server
+            .handle_request(&mcp_request(
+                scp_mcp::protocol::METHOD_TOOLS_CALL,
+                serde_json::json!({
+                    "name": format!("{ctx_id}/send_message"),
+                    "arguments": {"content": "hello"},
+                }),
+            ))
+            .expect("tools/call must produce a response");
+        let error = called.error.expect("the send must be refused");
+        assert_eq!(
+            error.code,
+            scp_mcp::protocol::CAPABILITY_DENIED,
+            "{error:?}"
+        );
+        assert!(error.message.contains("messages:write"), "{error:?}");
+        assert_eq!(
+            observer.context_events(&ctx_id).expect("events read"),
+            events_before,
+            "a refused send must leave the event log unchanged"
         );
 
         crate::runtime::remove_context(&bi, &ctx_id);

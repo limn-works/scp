@@ -6391,6 +6391,15 @@ impl McpUniFfiBridgeProvider {
     }
 }
 
+/// Why this bridge's MCP server neither lists nor runs the built-in
+/// `send_message` tool: the provider runs on the MCP transport task, a send
+/// waits on the context's actor, and a new synchronous wait in this bridge
+/// needs an entry in the caller list of `scripts/check-bridge-block-on.py`.
+/// The `PyO3` provider sends.
+// Stub — see SCP-048
+const BUILTIN_SEND_UNAVAILABLE: &str = "send_message through this bridge's MCP server is not \
+     implemented: no send can run on this bridge, whatever grant the agent holds";
+
 impl scp_mcp::server::ContextProvider for McpUniFfiBridgeProvider {
     fn active_context_ids(&self) -> Result<Vec<scp_mcp::namespace::ContextId>, String> {
         // Configured ∩ live: a context the agent has left is no longer served,
@@ -6421,6 +6430,30 @@ impl scp_mcp::server::ContextProvider for McpUniFfiBridgeProvider {
         Self::gate_active_lifecycle(&bi, context_id)?;
         let access = resource.check_access(&role_state, &self.agent_did, context_id);
         access.map_err(AccessRefusal::Denied)
+    }
+
+    fn validate_builtin_access(
+        &self,
+        context_id: &str,
+        tool: scp_mcp::namespace::BuiltinTool,
+    ) -> Result<(), scp_mcp::server::AccessRefusal> {
+        use scp_mcp::server::AccessRefusal;
+        if tool == scp_mcp::namespace::BuiltinTool::SendMessage {
+            // Stub — see SCP-048
+            return Err(AccessRefusal::Unsupported(
+                BUILTIN_SEND_UNAVAILABLE.to_owned(),
+            ));
+        }
+        let bi = self.upgrade_bi().map_err(AccessRefusal::Unreadable)?;
+        let role_state = Self::gate_role_state(&bi, context_id)?;
+        Self::gate_active_lifecycle(&bi, context_id)?;
+        let access = tool.check_call(&role_state, &self.agent_did, context_id);
+        access.map_err(AccessRefusal::Denied)
+    }
+
+    fn send_message(&self, _context_id: &str, _content: &str) -> Result<(), String> {
+        // Stub — see SCP-048
+        Err(BUILTIN_SEND_UNAVAILABLE.to_owned())
     }
 
     fn agent_role(&self, context_id: &str) -> Result<Option<String>, String> {
