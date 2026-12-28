@@ -154,7 +154,7 @@ class ProseTests(unittest.TestCase):
     def test_only_prose_means_every_changed_file_is_prose(self):
         for paths, expected in (
             ((".docs/spec.md",), True),
-            ((".docs/spec.md", "README.md"), True),
+            ((".docs/spec.md", "NOTES.md"), True),
             ((".docs/spec.md", "crates/a/src/lib.rs"), False),
             ((".docs/migration/a.md",), False),
         ):
