@@ -591,19 +591,12 @@ function encodeConsequenceCapability(capability: ConsequenceCapability): unknown
 // ---------------------------------------------------------------------------
 
 /**
- * The six protocol-defined roles (spec section 5.5), one per name
+ * The five protocol-defined roles (spec section 5.5), one per name
  * `RESERVED_ROLE_NAMES` in `crates/scp-protocol/src/context/roles.rs`
  * reserves. No custom role may take any of them, so a member holding one of
  * these names holds the protocol-defined role of that name.
  */
-export const BUILT_IN_ROLES = [
-  "Admin",
-  "Moderator",
-  "Member",
-  "Observer",
-  "Author",
-  "Subscriber",
-] as const;
+export const BUILT_IN_ROLES = ["Admin", "Moderator", "Member", "Observer", "Author"] as const;
 
 /** A protocol-defined role; see {@link BUILT_IN_ROLES}. */
 export type BuiltInRole = (typeof BUILT_IN_ROLES)[number];
