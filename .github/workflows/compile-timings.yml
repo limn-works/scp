@@ -103,7 +103,7 @@ jobs:
           H="bindings/swift/Headers bindings/swift/ScpFFI.xcframework/macos-arm64/Headers"
           R=bindings/swift/.build/bridge-headers.json
           build() {
-            (cd bindings/swift; SECONDS=0; swift build --build-tests > "$RUNNER_TEMP/log" 2>&1 || cat "$RUNNER_TEMP/log"; echo "== $1: $SECONDS s, $(grep -c 'Compiling SCP' "$RUNNER_TEMP/log") files compiled")
+            (cd bindings/swift; SECONDS=0; swift build --build-tests > "$RUNNER_TEMP/log" 2>&1 || { grep error: "$RUNNER_TEMP/log" | head; exit 1; }; echo "== $1: $SECONDS s, $(grep -c 'Compiling SCP' "$RUNNER_TEMP/log") files compiled")
           }
           python3 scripts/ci-date-by-content.py bindings/swift/Sources bindings/swift/Tests bindings/swift/Package.swift
           python3 scripts/ci-date-by-content.py --save $R $H
