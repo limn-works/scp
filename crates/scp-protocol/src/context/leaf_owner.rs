@@ -207,7 +207,7 @@ pub const fn classify_leaf(leaf: &Event) -> LeafOwner<'_> {
         EventType::OutletRemoved => GovernanceStep::Change(StateChange::OutletRemoved),
         // Stub — see SCP-335
         EventType::TokenRevoked
-        | EventType::CeilingModificationPending
+        | EventType::GovernanceProposalRecorded
         // Stub — see SCP-337
         | EventType::Checkpoint => GovernanceStep::Unapplied,
         // Each records one governance action's execution, which the

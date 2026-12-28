@@ -593,7 +593,7 @@ pub struct ContextSnapshot {
     /// The stored role state: ceiling, assignments, members, signer set,
     /// suspensions and blocks. Role definitions are not stored; import and
     /// restore derive them from `context_params` through
-    /// [`ContextRoleState::from_record`], which refuses a record that breaks a
+    /// [`ContextRoleState::from_record`](scp_protocol::context::roles::ContextRoleState::from_record), which refuses a record that breaks a
     /// rule of the genesis params or the governance model.
     pub role_state: scp_protocol::context::roles::RoleStateRecord,
     /// Merkle root of the exported event log, bound into the **signed**
@@ -2062,7 +2062,7 @@ pub fn install_registered_outlet_for_test(
 ///
 /// The quorum value is derived from `params.governance` here (zero for
 /// non-`Threshold` models); the signer set is the role state's, which
-/// [`ContextRoleState::from_genesis`] seeds.
+/// [`ContextRoleState::from_genesis`](scp_protocol::context::roles::ContextRoleState::from_genesis) seeds.
 pub fn fresh_governance_state(
     engine: GovernanceEngines,
     params: &ContextParams,

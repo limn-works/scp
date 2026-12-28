@@ -2497,7 +2497,7 @@ leaf_outcomes! {
     ProvenanceReceived => Unchanged,
     AdminTransferred => NotDerived,
     CeilingModified => NotDerived,
-    CeilingModificationPending => Unapplied,
+    GovernanceProposalRecorded => Unapplied,
     ThresholdModified => NotDerived,
     SignerAdded => NotDerived,
     SignerRemoved => NotDerived,

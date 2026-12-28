@@ -192,21 +192,30 @@ fn threshold_without_a_ttl_accepts_an_add_at_300_voters() -> TestResult {
     Ok(())
 }
 
-/// A context already above a limit is not frozen: an action that does not
-/// raise the count passes.
+/// A context already above a limit is not frozen: in a `Threshold` context
+/// with a TTL and 100 members, above the 96 the TTL limit allows, a
+/// `ChangeRole`, which adds no member, passes, and an `AddMember` is refused.
+/// (A `Majority` context above 191 voters needs more approvals than the cap
+/// allows, so every action there breaks the approval cap instead.)
 #[test]
 fn an_action_that_does_not_raise_the_count_passes_above_a_limit() -> TestResult {
     let mut members = vec![(1, "admin")];
-    members.extend(World::many(2, 200, "voter"));
-    let world = World::new(majority(), false, &members)?;
+    members.extend(World::many(2, 99, "member"));
+    let world = World::new(threshold(&[1], 1), true, &members)?;
     let after = check_action_limits(
         &world.state,
         &GovernanceAction::ChangeRole {
             did: did(2),
-            new_role: "member".to_owned(),
+            new_role: "voter".to_owned(),
         },
     )
     .map_err(|e| e.to_string())?;
-    assert_eq!(after.voters().len(), 200);
+    assert_eq!(after.members().len(), 100);
+    assert!(matches!(
+        check_action_limits(&world.state, &add(1000, "member")),
+        Err(LimitError::Governance(GovernanceError::LimitExceeded {
+            limit: GovernanceLimit::TtlMembers
+        }))
+    ));
     Ok(())
 }

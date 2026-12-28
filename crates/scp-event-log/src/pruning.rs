@@ -435,7 +435,7 @@ pub const fn is_structural_event(event_type: &EventType) -> bool {
         // structural-evolution (ADR-011 Amendment):
         | EventType::AdminTransferred
         | EventType::CeilingModified
-        | EventType::CeilingModificationPending
+        | EventType::GovernanceProposalRecorded
         | EventType::ThresholdModified
         | EventType::SignerAdded
         | EventType::SignerRemoved
@@ -1209,7 +1209,7 @@ mod tests {
             // --- Unification variants (ADR-011 Amendment) ---
             (EventType::AdminTransferred, true),
             (EventType::CeilingModified, true),
-            (EventType::CeilingModificationPending, true),
+            (EventType::GovernanceProposalRecorded, true),
             (EventType::ThresholdModified, true),
             (EventType::SignerAdded, true),
             (EventType::SignerRemoved, true),

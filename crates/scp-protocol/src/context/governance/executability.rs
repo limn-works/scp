@@ -57,7 +57,10 @@ pub struct Requirement {
 /// needs `floor(eligible / 2) + 1` and `Unanimity` `eligible`, where
 /// `eligible` counts the members holding `GovernanceVote`.
 #[must_use]
-pub fn required_approvals(state: &GovernanceState, action: &GovernanceAction) -> Requirement {
+pub(crate) fn required_approvals(
+    state: &GovernanceState,
+    action: &GovernanceAction,
+) -> Requirement {
     if action.requires_every_member() {
         return Requirement {
             count: state.members().len(),
@@ -140,7 +143,7 @@ const fn voter_limit(model: &GovernanceModelConfig) -> Option<GovernanceLimit> {
 /// [`LimitError::Governance`] carrying [`GovernanceError::LimitExceeded`]
 /// naming the limit, or [`LimitError::State`] when the action's state change
 /// refuses `state`.
-pub fn check_action_limits(
+pub(crate) fn check_action_limits(
     state: &GovernanceState,
     action: &GovernanceAction,
 ) -> Result<GovernanceState, LimitError> {
@@ -191,7 +194,7 @@ pub enum SingleAdminRefusal {
 /// # Errors
 ///
 /// The [`SingleAdminRefusal`] the proposal breaks.
-pub fn check_single_admin(
+pub(crate) fn check_single_admin(
     state: &GovernanceState,
     after: &GovernanceState,
     proposer: &str,
@@ -219,7 +222,7 @@ pub fn check_single_admin(
 /// `role:assign` to assign or change a role, and both of the first two for a
 /// `ResetMember`.
 #[must_use]
-pub const fn act_capabilities(action: &GovernanceAction) -> &'static [Capability] {
+pub(crate) const fn act_capabilities(action: &GovernanceAction) -> &'static [Capability] {
     match action {
         GovernanceAction::AddMember { .. } => &[Capability::MemberInvite],
         GovernanceAction::RemoveMember { .. } => &[Capability::MemberRemove],
@@ -238,7 +241,7 @@ pub const fn act_capabilities(action: &GovernanceAction) -> &'static [Capability
 /// vote's `leaf_key_hash` may name (spec 07 §7.3.1.1, "When a carried vote
 /// counts"). One member may hold several leaves.
 #[must_use]
-pub fn current_leaf_key_hashes(maps: &LeafMaps, epoch: u64, voter: &str) -> Vec<[u8; 32]> {
+pub(crate) fn current_leaf_key_hashes(maps: &LeafMaps, epoch: u64, voter: &str) -> Vec<[u8; 32]> {
     maps.iter()
         .filter(|(mapped, _)| *mapped == epoch)
         .flat_map(|(_, map)| map.iter())

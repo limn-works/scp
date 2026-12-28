@@ -2888,7 +2888,7 @@ fn payload_signature_digests(
         | EventType::ProvenanceReceived
         | EventType::AdminTransferred
         | EventType::CeilingModified
-        | EventType::CeilingModificationPending
+        | EventType::GovernanceProposalRecorded
         | EventType::ThresholdModified
         | EventType::SignerAdded
         | EventType::SignerRemoved

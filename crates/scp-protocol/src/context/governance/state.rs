@@ -586,7 +586,9 @@ pub fn economic_policy_hash(state: &GovernanceState) -> [u8; 32] {
 /// # Errors
 ///
 /// The [`EconomicPolicyFormError`] of the first rule `policy` breaks.
-pub fn check_economic_policy_form(policy: &EconomicPolicy) -> Result<(), EconomicPolicyFormError> {
+pub(crate) fn check_economic_policy_form(
+    policy: &EconomicPolicy,
+) -> Result<(), EconomicPolicyFormError> {
     economic_policy_form(policy).map(drop)
 }
 

@@ -500,7 +500,7 @@ pub const fn event_type_tag(event_type: &EventType) -> u16 {
         // protocol constants and MUST NOT change.
         EventType::AdminTransferred => 36,
         EventType::CeilingModified => 37,
-        EventType::CeilingModificationPending => 38,
+        EventType::GovernanceProposalRecorded => 38,
         EventType::ThresholdModified => 39,
         EventType::SignerAdded => 40,
         EventType::SignerRemoved => 41,
@@ -1372,7 +1372,7 @@ mod tests {
         EventType::ProvenanceReceived,
         EventType::AdminTransferred,
         EventType::CeilingModified,
-        EventType::CeilingModificationPending,
+        EventType::GovernanceProposalRecorded,
         EventType::ThresholdModified,
         EventType::SignerAdded,
         EventType::SignerRemoved,
@@ -1491,7 +1491,7 @@ mod tests {
         // 76..=77.
         assert_eq!(event_type_tag(&EventType::AdminTransferred), 36);
         assert_eq!(event_type_tag(&EventType::CeilingModified), 37);
-        assert_eq!(event_type_tag(&EventType::CeilingModificationPending), 38);
+        assert_eq!(event_type_tag(&EventType::GovernanceProposalRecorded), 38);
         assert_eq!(event_type_tag(&EventType::ThresholdModified), 39);
         assert_eq!(event_type_tag(&EventType::SignerAdded), 40);
         assert_eq!(event_type_tag(&EventType::SignerRemoved), 41);
