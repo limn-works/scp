@@ -2373,10 +2373,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 2 # ci-prose-tests.py compares the commit with its parent
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
+      - uses: ./.github/actions/docs-checks-setup
       # `crates/scp-testing/tests/integration/pipeline_wiring.rs` test
       # `agents_md_enforcement_sections_present` fails when AGENTS.md loses either
       # heading below, but it runs only in the Rust lane, which a pull request that edits
@@ -2387,12 +2384,6 @@ jobs:
         run: |
           grep -qF 'Integration checklist (MANDATORY' AGENTS.md || { echo "AGENTS.md lost 'Integration checklist (MANDATORY'"; exit 1; }
           grep -qF 'NEVER modify enforcement files' AGENTS.md || { echo "AGENTS.md lost 'NEVER modify enforcement files'"; exit 1; }
-      - name: Put libpython on the loader path
-        run: |
-          LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
-          echo "LD_LIBRARY_PATH=${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-      - run: pip install --require-hashes -r .github/requirements/docs-checks.txt
-      - uses: ./.github/actions/test-vector-output
       # A self-test runs before the scan it guards: it plants what the scan has to report, so
       # a green scan means it read the tree and not that it can no longer fail. In order:
       #   check-doc-citations       every `§N.M` citation in the artifacts that tell an agent

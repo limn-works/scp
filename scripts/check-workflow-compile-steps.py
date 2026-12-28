@@ -2129,7 +2129,7 @@ def check_group_coverage(workflows_dir: Path, repo_root: Path) -> list[str]:
 # Actions that set up a tool, fetch sources, restore or save a cache, upload a build output,
 # select jobs, or build an image.
 PUSH_ACTIONS = (
-    "./.github/actions/test-vector-output",
+    "./.github/actions/docs-checks-setup",
     "actions/checkout@",
     "actions/cache@",
     "actions/cache/restore@",

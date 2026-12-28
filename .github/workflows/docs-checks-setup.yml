@@ -1,17 +1,17 @@
-name: Test vectors
+name: Docs checks setup
 
-# Runs the test vector generator when a push to `main` changes it and saves what it printed,
-# so that ci.yml job docs-checks need not run it. ./.github/actions/test-vector-output says
-# how the two share it. Nothing waits for this workflow: without the saved output docs-checks
-# runs the generator itself.
+# Saves what ./.github/actions/docs-checks-setup restores for ci.yml job docs-checks, when a
+# push to `main` changes it: the packages that job imports and the generated test vectors.
+# Nothing waits for this workflow: without the saved copy docs-checks makes both itself.
 
 on:
   push:
     branches: [main]
     paths:
       - scripts/gen-test-vectors-p256.py
-      - .github/actions/test-vector-output/action.yml
-      - .github/workflows/test-vectors.yml
+      - .github/requirements/docs-checks.txt
+      - .github/actions/docs-checks-setup/action.yml
+      - .github/workflows/docs-checks-setup.yml
   workflow_dispatch:
 
 permissions:
@@ -23,8 +23,8 @@ env:
   GIT_HTTP_LOW_SPEED_TIME: "15"
 
 jobs:
-  generate:
-    name: Save the generated test vectors
+  save:
+    name: Save what docs-checks restores
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -64,21 +64,16 @@ jobs:
           printf '%s' "$BOUNDED_GIT" > "$RUNNER_TEMP/bounded-git/git"
           echo "$RUNNER_TEMP/bounded-git" >> "$GITHUB_PATH"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      - run: pip install --require-hashes -r .github/requirements/docs-checks.txt
-      - id: output
-        uses: ./.github/actions/test-vector-output
+      - id: setup
+        uses: ./.github/actions/docs-checks-setup
       # check-test-vectors-p256.py looks for the file under this name.
-      - if: steps.output.outputs.cache-hit != 'true'
+      - if: steps.setup.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$TEST_VECTORS_DIR"
           digest=$(shasum -a 256 < scripts/gen-test-vectors-p256.py | cut -d ' ' -f 1)
           python3.12 scripts/gen-test-vectors-p256.py > "$TEST_VECTORS_DIR/$digest.txt"
-      - if: steps.output.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      - if: steps.setup.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: ${{ runner.temp }}/test-vectors
-          key: ${{ steps.output.outputs.cache-key }}
+          path: ${{ runner.temp }}/docs-checks
+          key: ${{ steps.setup.outputs.cache-key }}
