@@ -10368,12 +10368,20 @@ fn no_shipped_source_builds_an_event_log_without_a_store() {
         files.len()
     );
 
+    // Cleaning a file is most of the scan's time, and only two kinds of file can
+    // change its result: one that spells the provider's name, and one that declares
+    // `mod name;` on a line, which can exempt another file. A declaration this
+    // filter missed would report a test file, never hide a shipped one.
     let sources: Vec<(std::path::PathBuf, String, String)> = files
         .into_iter()
-        .map(|file| {
+        .filter_map(|file| {
             let src = std::fs::read_to_string(&file).expect("a source file is readable");
+            let declares_file = |line: &str| line.contains("mod ") && line.contains(';');
+            if !src.contains("MerkleEventLogProvider") && !src.lines().any(declares_file) {
+                return None;
+            }
             let code = strip_non_code_keeping_cfg(&src);
-            (file, src, code)
+            Some((file, src, code))
         })
         .collect();
     let test_files: std::collections::HashSet<std::path::PathBuf> = sources
@@ -10383,7 +10391,7 @@ fn no_shipped_source_builds_an_event_log_without_a_store() {
 
     let mut offenders = Vec::new();
     for (file, _, code) in &sources {
-        if test_files.contains(file) {
+        if !code.contains("MerkleEventLogProvider") || test_files.contains(file) {
             continue;
         }
         offenders.extend(
