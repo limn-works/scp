@@ -2449,13 +2449,14 @@ jobs:
     permissions:
       contents: read
       actions: read # ci-prose-tests.py downloads an artifact of crate-snapshot.yml
+      # The next two are for ci-tested-commit.py.
+      checks: read
+      pull-requests: read
     outputs:
       # `true` when the Rust tests that read prose passed here, so no job has to compile them.
-      passed: ${{ steps.checks.outputs.passed }}
+      passed: ${{ steps.tested.outputs.passed || steps.checks.outputs.passed }}
     steps:
-      # The checkout then fetches what changed since the copy, in about a third of the time.
-      # .github/workflows/docs-checks-setup.yml saves it on `main`, and the checkout fetches
-      # everything when there is none.
+      # .github/workflows/docs-checks-setup.yml saves the copy on each push to `main`.
       - name: Restore a recent copy of the repository
         continue-on-error: true
         timeout-minutes: 1
@@ -2466,11 +2467,39 @@ jobs:
             ${{ runner.temp }}/docs-checks
           key: job-start-${{ github.run_id }}
           restore-keys: job-start-
+      # A prose-only change that nothing waits ahead of in the merge queue holds the files its
+      # pull request run passed on. When this finds that run, no step below has work left. The
+      # script comes from the copy, because nothing is checked out yet.
+      - name: Look for a pull request run that passed on the same files
+        id: tested
+        if: github.event_name == 'merge_group'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git show refs/cached/main:scripts/ci-tested-commit.py > "$RUNNER_TEMP/ci-tested-commit.py"
+          python3.12 "$RUNNER_TEMP/ci-tested-commit.py" --docs >> "$GITHUB_OUTPUT"
+      # Fetching what changed since the copy takes about 0.6 s here and 3 s in
+      # actions/checkout, which does the work when there is no copy or this fails.
+      # ci-prose-tests.py compares the commit with its parent, hence two commits.
+      - name: Check out from the copy
+        id: copy
+        if: steps.tested.outputs.passed != 'true'
+        continue-on-error: true
+        timeout-minutes: 1
+        run: |
+          git rev-parse --quiet --verify refs/cached/main
+          timeout 5 git fetch --quiet --no-tags --depth=2 origin "$GITHUB_SHA"
+          git checkout --quiet --force --detach FETCH_HEAD
+          echo "done=true" >> "$GITHUB_OUTPUT"
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        if: steps.tested.outputs.passed != 'true' && steps.copy.outputs.done != 'true'
         with:
-          fetch-depth: 2 # ci-prose-tests.py compares the commit with its parent
+          fetch-depth: 2
       - uses: ./.github/actions/docs-checks-setup
+        if: steps.tested.outputs.passed != 'true'
       # `crates/scp-testing/tests/integration/pipeline_wiring.rs` test
       # `agents_md_enforcement_sections_present` fails when AGENTS.md loses either
       # heading below, but it runs only in the Rust lane, which a pull request that edits
@@ -2478,6 +2507,7 @@ jobs:
       # pull request, so deleting an enforcement section cannot merge on a prose-only
       # change and then fail the next pull request that touches `crates/`.
       - name: AGENTS.md keeps its enforcement sections
+        if: steps.tested.outputs.passed != 'true'
         run: |
           grep -qF 'Integration checklist (MANDATORY' AGENTS.md || { echo "AGENTS.md lost 'Integration checklist (MANDATORY'"; exit 1; }
           grep -qF 'NEVER modify enforcement files' AGENTS.md || { echo "AGENTS.md lost 'NEVER modify enforcement files'"; exit 1; }
@@ -2513,6 +2543,7 @@ jobs:
       #                             crate-snapshot.yml compiled on `main`, when this change
       #                             edits no file outside prose. On any other it ends at once.
       - id: checks
+        if: steps.tested.outputs.passed != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -2522,7 +2553,8 @@ jobs:
             '[.docs/specs/25-test-vectors.md] python3.12 scripts/check-test-vectors-p256.py --self-test --scan' \
             '[.docs/standards/sdk-capability-matrix.json] python3.12 scripts/check-sdk-coverage.py' \
             '[.docs/standards/sdk-capability-matrix.json .docs/standards/call-invariants-baseline.json] python3.12 scripts/check-call-invariants.py' \
-            'bash scripts/check-agent-verdict-criterion.sh; bash scripts/tests/agent-verdict-criterion/run-tests.sh' \
+            'bash scripts/check-agent-verdict-criterion.sh' \
+            'bash scripts/tests/agent-verdict-criterion/run-tests.sh' \
             'bash scripts/check-noop-spelling.sh --self-test; bash scripts/check-noop-spelling.sh' \
             'bash scripts/check-toolchain-wiring.sh' \
             'bash scripts/tests/ci-gate/run-tests.sh --group docs' \

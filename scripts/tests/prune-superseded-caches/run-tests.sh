@@ -49,6 +49,9 @@ rows = [
     (16, f"swift-build-v1-package-macOS-ARM64-20261201.1-{LONG_A}", MAIN, "v", 1),
     (17, f"swift-build-v1-package-macOS-ARM64-20261208.1-{LONG_A}", MAIN, "v", 2),
     (18, f"swift-build-v1-parity-runner-macOS-ARM64-20261201.1-{LONG_A}", MAIN, "v", 1),
+    # Two copies of the repository, the older one with the longer number.
+    (19, "job-start-10000", MAIN, "v", 1),
+    (20, "job-start-9999", MAIN, "v", 2),
     # Keys the script leaves alone.
     (10, f"bridge-artifact-v1-xcframework-macOS-ARM64-{LONG_A}-{LONG_A}", MAIN, "v", 1),
     (11, f"bridge-artifact-v1-xcframework-macOS-ARM64-{LONG_B}-{LONG_A}", MAIN, "v", 2),
@@ -86,9 +89,9 @@ expect() { # expect <name> <want exit> <want deleted ids> <script arguments>...
   fi
 }
 
-expect "deletes each replaced entry and no other" 0 "1 3 16" --delete
+expect "deletes each replaced entry and no other" 0 "1 3 16 19" --delete
 expect "deletes nothing without --delete" 0 ""
-STUB_REFUSE=1 STUB_STATUS=404 expect "passes over an entry GitHub evicted" 0 "1 3 16" --delete
-STUB_REFUSE=1 STUB_STATUS=403 expect "fails on a refused delete, after the others" 1 "1 3 16" --delete
+STUB_REFUSE=1 STUB_STATUS=404 expect "passes over an entry GitHub evicted" 0 "1 3 16 19" --delete
+STUB_REFUSE=1 STUB_STATUS=403 expect "fails on a refused delete, after the others" 1 "1 3 16 19" --delete
 
 exit "$FAILED"

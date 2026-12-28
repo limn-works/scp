@@ -19,7 +19,7 @@ script = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(script)
 
 NOW = datetime(2026, 1, 2, 12, tzinfo=UTC)
-HEAD, BASE = "a" * 40, "b" * 40
+HEAD, BASE, QUEUED = "a" * 40, "b" * 40, "f" * 40
 REF = f"refs/heads/gh-readonly-queue/main/pr-7-{BASE}"
 
 
@@ -44,7 +44,7 @@ class TestedCommit(unittest.TestCase):
         self.clone = clone
         self.addCleanup(os.chdir, Path.cwd())
         os.chdir(clone)
-        self.enterContext(mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "o/r", "GH_TOKEN": "t", "GITHUB_REF": REF}))
+        self.enterContext(mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "o/r", "GH_TOKEN": "t", "GITHUB_REF": REF, "GITHUB_SHA": QUEUED}))
         run = {
             "id": 5,
             "event": "pull_request",
@@ -64,12 +64,26 @@ class TestedCommit(unittest.TestCase):
                 "workflow_runs": [run]
             },
             "/actions/runs/5/jobs?per_page=10&page=1": {"jobs": self.jobs},
-            f"/git/commits/{self.commit}": {"parents": [{"sha": BASE}, {"sha": HEAD}]},
+            f"/git/commits/{self.commit}": {
+                "sha": self.commit,
+                "tree": {"sha": "e" * 40},
+                "parents": [{"sha": BASE}, {"sha": HEAD}],
+            },
+            f"/git/commits/{QUEUED}": {"sha": QUEUED, "tree": {"sha": "e" * 40}, "parents": [{"sha": BASE}]},
+            f"/commits/{HEAD}/check-runs?check_name=ci": {
+                "check_runs": [
+                    {"conclusion": "skipped", "details_url": "https://github.com/o/r/actions/runs/5/job/1"},
+                    {"conclusion": "success", "details_url": "https://github.com/o/r/actions/runs/55/job/2"},
+                ]
+            },
         }
         self.enterContext(mock.patch.object(script, "get", self.answers.__getitem__))
 
     def found(self) -> str | None:
-        return script.tested_commit(os.environ["GITHUB_REF"], NOW)[0]
+        try:
+            return script.tested_commit(os.environ["GITHUB_REF"], NOW)
+        except script.Untested:
+            return None
 
     def test_the_commit_of_the_green_run_is_returned_and_fetched(self):
         self.assertEqual(self.found(), self.commit)
@@ -108,10 +122,10 @@ class TestedCommit(unittest.TestCase):
         os.environ["GITHUB_REF"] = "refs/heads/main"
         self.assertIsNone(self.found())
 
-    def printed(self) -> str:
+    def printed(self, *arguments: str) -> str:
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(script.main(), 0)
+            self.assertEqual(script.main(list(arguments)), 0)
         return out.getvalue()
 
     def test_a_failed_lookup_or_fetch_prints_no_commit_and_succeeds(self):
@@ -121,6 +135,24 @@ class TestedCommit(unittest.TestCase):
         self.assertEqual(self.printed(), "commit=\n")
         del self.answers["/pulls/7"]
         self.assertEqual(self.printed(), "commit=\n")
+
+    def test_docs_checks_that_passed_on_the_same_files_are_not_run_again(self):
+        self.run_["created_at"] = datetime.now(UTC).isoformat()
+        self.assertEqual(self.printed("--docs"), "passed=true\n")
+
+    def test_docs_checks_run_again_on_other_files_or_after_a_run_of_more_than_prose(self):
+        self.run_["created_at"] = datetime.now(UTC).isoformat()
+        aggregate = self.answers[f"/commits/{HEAD}/check-runs?check_name=ci"]["check_runs"]
+        for label, holder, key, value in (
+            ("other files", self.answers[f"/git/commits/{QUEUED}"], "tree", {"sha": "0" * 40}),
+            ("a run that needed `ci`", aggregate[0], "conclusion", "success"),
+            ("no `ci` of that run", aggregate[0], "details_url", "https://github.com/o/r/actions/runs/6/job/1"),
+            ("a red run", self.run_, "conclusion", "failure"),
+            ("a commit of another head", self.answers[f"/git/commits/{self.commit}"], "parents", [{"sha": BASE}]),
+        ):
+            with self.subTest(label), mock.patch.dict(holder, {key: value}):
+                self.assertEqual(self.printed("--docs"), "")
+        self.assertEqual(self.printed("--docs"), "passed=true\n")
 
 
 class Workflow(unittest.TestCase):
