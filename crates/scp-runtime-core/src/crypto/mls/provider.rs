@@ -101,9 +101,8 @@ scp_runtime_types::pub_under_testing! {
     /// export or restore path, early returns included. Buffers that serde
     /// allocates and frees while decoding the blob are wiped as they are freed by
     /// the wiping global allocator every shipped artifact installs (security model
-    /// spec §9.15, freed heap memory). `Zeroizing`'s
-    /// serde impls delegate to the inner value, so the encoding is that of the
-    /// plain fields.
+    /// spec §9.15, freed heap memory). The storage entries and signers encode as
+    /// [`scp_mls::snapshot::stored_bytes`] says.
     ///
     /// Core-internal; `pub` under `testing` for the runtime crates' tests (ADR-070 §5).
     // ADR-049 PR-7 (crypto-state move, prep A): visibility elevated from private to
@@ -119,6 +118,7 @@ scp_runtime_types::pub_under_testing! {
     pub(crate) struct MlsCryptoSnapshot {
         /// The raw key-value pairs from the `OpenMLS` `MemoryStorage`.
         /// Each pair is `(key_bytes, value_bytes)`.
+        #[serde(with = "scp_mls::snapshot::stored_bytes::entries")]
         pub(crate) mls_storage_entries: scp_mls::snapshot::ProviderStorageEntries,
         /// The local member's AES-256 sender key (32 bytes).
         pub(crate) local_sender_key: SenderKey,
@@ -163,6 +163,7 @@ scp_runtime_types::pub_under_testing! {
         pub(crate) member_wrapping_keys: Vec<(String, scp_protocol::crypto::hpke::p256::P256Point)>,
         /// The MLS leaf signer ([`scp_mls::LeafSigner`]) serialized via serde
         /// to bytes, its seed and its public key.
+        #[serde(with = "scp_mls::snapshot::stored_bytes::secret")]
         pub(crate) signer_bytes: Zeroizing<Vec<u8>>,
         /// The group's pending leaf signers (§17.9.1), each encoded as
         /// `signer_bytes` is, beside the signer and under the same protection:
@@ -170,6 +171,7 @@ scp_runtime_types::pub_under_testing! {
         /// the `Storage` backend encrypts at rest (§17.5). Required: a restore
         /// that dropped them would leave a pending own Commit or Update with no
         /// key to sign under after it merges.
+        #[serde(with = "scp_mls::snapshot::stored_bytes::secrets")]
         pub(crate) pending_signer_bytes: scp_mls::snapshot::PendingSignerBytes,
         /// The MLS group ID bytes. Required to call `MlsGroup::load` on restore.
         pub(crate) group_id: Vec<u8>,

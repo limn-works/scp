@@ -354,15 +354,16 @@ impl std::fmt::Display for KpRef {
 /// The `signer_state` field holds private signing/HPKE join material, so it
 /// is `Zeroizing`: a transient `PersistedKeyPackage` (built to serialize a
 /// record, or parsed back out during reconcile) wipes it on every drop.
-/// zeroize's `serde` impls delegate to the inner `Vec<u8>`, so the record
-/// encodes as it did with a plain `Vec<u8>` field. `public_bytes` is
-/// publishable and not zeroed.
+/// Both buffers encode as one `bin` ([`scp_mls::snapshot::stored_bytes`]).
+/// `public_bytes` is publishable and not zeroed.
 #[derive(Serialize, Deserialize)]
 struct PersistedKeyPackage {
     /// TLS-serialized public KeyPackage bytes (publishable).
+    #[serde(with = "serde_bytes")]
     public_bytes: Vec<u8>,
     /// Opaque private signer-state (the join material). At rest it lives in
     /// `mls_storage` and is deleted on consume/cancel.
+    #[serde(with = "scp_mls::snapshot::stored_bytes::secret")]
     signer_state: Zeroizing<Vec<u8>>,
     /// The Ed25519 key the `KeyPackage`'s `0xFF03` attestation verifies under
     /// (§9.7.1): the owner's `#active` key when it was minted. Reconcile reads
