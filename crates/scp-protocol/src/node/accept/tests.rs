@@ -16,7 +16,9 @@ use super::*;
 use crate::context::chain::{
     RecordSigRequest, RecordSigRequestConfig, SigningAssignment, signer_preimage,
 };
-use crate::context::genesis::{OperatorSet, ReaderGenesis, genesis_hash_from_commitment};
+use crate::context::genesis::{
+    MAX_OPERATORS, OperatorSet, ReaderGenesis, genesis_hash_from_commitment,
+};
 use crate::context::host_assignment::current_assignment;
 use crate::context::submission::HeldGenesis;
 use crate::crypto::forgeries::{self, Forgery, sign_active};
@@ -525,14 +527,16 @@ fn with_one_sig(
     Ok(ReceivedNodeListRecord::decode_frame(&frame)?)
 }
 
-/// The chains a node retains for `ops`, read now, by operator.
-fn retained_by(ops: &[&Op]) -> TestResult<BTreeMap<Identifier, Vec<ReadChain>>> {
+/// The chains a node retains for `ops`, read at `read_at`, by operator. A
+/// check at a `now` before `read_at` reads every chain as not fresh
+/// (§9.7.1), so a test reads at the `now` it checks at.
+fn retained_by(
+    ops: &[&Op],
+    read_at: SystemTime,
+) -> TestResult<BTreeMap<Identifier, Vec<ReadChain>>> {
     let mut chains = BTreeMap::new();
     for op in ops {
-        chains.insert(
-            op.id(),
-            vec![ReadChain::new(op.log.retained()?, SystemTime::now())],
-        );
+        chains.insert(op.id(), vec![ReadChain::new(op.log.retained()?, read_at)]);
     }
     Ok(chains)
 }
@@ -548,11 +552,11 @@ fn verify_own_signatures_reads_the_key_from_the_retained_chain() -> TestResult {
     let record = ctx.signed_by_all(1, "wss://n.example.com/scp/v1", &[&a])?;
     let now = SystemTime::now();
     assert_eq!(
-        verify_own_signatures(&record, &retained_by(&[&a])?, now),
+        verify_own_signatures(&record, &retained_by(&[&a], now)?, now),
         Ok(())
     );
     assert_eq!(
-        verify_own_signatures(&record, &retained_by(&[])?, now),
+        verify_own_signatures(&record, &retained_by(&[], now)?, now),
         Err(NodeListRejection::HostKeyUnlisted { operator: a.id() })
     );
     // A chain on which the host key was never installed lists no key.
@@ -561,7 +565,7 @@ fn verify_own_signatures_reads_the_key_from_the_retained_chain() -> TestResult {
         ..a
     };
     assert_eq!(
-        verify_own_signatures(&record, &retained_by(&[&bare])?, now),
+        verify_own_signatures(&record, &retained_by(&[&bare], now)?, now),
         Err(NodeListRejection::HostKeyUnlisted { operator: a.id() })
     );
     Ok(())
@@ -585,8 +589,8 @@ fn refuses_record_sig_forgery(forgery: Forgery) -> TestResult {
         &a.log.head,
     );
     let genuine = forgeries::sign(&key(a.host.0)?, &preimage, SignatureContext::Host)?;
-    let chains = retained_by(&[&a])?;
     let now = SystemTime::now();
+    let chains = retained_by(&[&a], now)?;
     assert_eq!(
         verify_own_signatures(&with_one_sig(&unsigned, &a, &genuine)?, &chains, now),
         Ok(())
@@ -885,7 +889,15 @@ fn refresh_adopts_a_passing_record() -> TestResult {
     assert_eq!(adopted.urls(), &[NodeUrl::new(OTHER_NODE)?]);
     let floor = state.operators().get(&a.id()).ok_or("no floor")?;
     assert_eq!(floor.head, a.log.head);
-    assert_eq!(floor.assignment, Some(ctx.assignment(&a)?));
+    // The record's own carried assignment: signing is hedged, so a second
+    // `ctx.assignment` would carry other signature bytes.
+    assert_eq!(
+        floor.assignment.as_ref(),
+        record
+            .assignments()
+            .iter()
+            .find(|carried| carried.operator == a.id())
+    );
     Ok(())
 }
 
@@ -1227,9 +1239,10 @@ fn node_list_state_refuses_each_malformed_field() -> TestResult {
     assert_eq!(decode(&[2]), Err(PersistedListError::Version(2)));
     assert_eq!(decode(&[1, 2]), Err(PersistedListError::Presence(2)));
     assert_eq!(decode(&[1, 0, 0, 0]), Err(PersistedListError::Truncated));
+    let over = u8::try_from(MAX_OPERATORS + 1)?;
     assert_eq!(
-        decode(&[1, 0, 0, 0, 0, 17]),
-        Err(PersistedListError::TooManyOperators(17))
+        decode(&[1, 0, 0, 0, 0, over]),
+        Err(PersistedListError::TooManyOperators(u32::from(over)))
     );
     let floor = |id: u8| {
         let mut out = vec![id; 32];
@@ -1462,9 +1475,11 @@ fn refresh_follows_a_recovery_ranked_above_the_persisted_head() -> TestResult {
 
 // --- fix round: undecided records, bounds, one pool, dead sources ---------
 
-/// Sixteen operators, each with its own seeds.
-fn sixteen() -> TestResult<Vec<Op>> {
-    (0u8..16).map(|at| op(0x10 + at * 8)).collect()
+/// `MAX_OPERATORS` operators, each with its own seeds.
+fn max_operators() -> TestResult<Vec<Op>> {
+    (0..MAX_OPERATORS)
+        .map(|at| op(0x10 + u8::try_from(at)? * 8))
+        .collect()
 }
 
 /// Step 3: a refresh in which every source fails resolves no operator, so
@@ -1595,11 +1610,11 @@ fn a_withheld_operator_does_not_keep_a_record_a_resolved_one_refuses() -> TestRe
     Ok(())
 }
 
-/// `MAX_NODE_LIST_RECORDS_PER_SOURCE` is the §9.18.17 figure: 16 operators,
+/// `MAX_NODE_LIST_RECORDS_PER_SOURCE` is the §9.18.17 figure: 8 operators,
 /// 9 chains each, 4 branches each.
 #[test]
-fn max_node_list_records_per_source_is_576() {
-    assert_eq!(MAX_NODE_LIST_RECORDS_PER_SOURCE, 576);
+fn max_node_list_records_per_source_is_288() {
+    assert_eq!(MAX_NODE_LIST_RECORDS_PER_SOURCE, 288);
 }
 
 /// Unsigned records at sequences `1..=count` that copy `ctx`'s commitment:
@@ -1912,15 +1927,16 @@ fn refresh_reports_no_exhausted_source_short() -> TestResult {
 }
 
 /// A source whose list walk failed before answering any page is not asked
-/// again in that refresh: with sixteen operators it costs one query, and
-/// each routing id it was not asked is reported short. A source that
-/// answered is still asked for every operator.
+/// again in that refresh: with `MAX_OPERATORS` operators it costs one
+/// query, and each routing id it was not asked (the list's and each
+/// operator's) is reported short. A source that answered is still asked for
+/// every operator.
 ///
 /// Mutant (run, then restored): no source marked dead, so the dead source
-/// costs seventeen queries.
+/// costs `MAX_OPERATORS` + 1 queries.
 #[test]
 fn refresh_asks_a_dead_source_once() -> TestResult {
-    let ops = sixteen()?;
+    let ops = max_operators()?;
     let refs: Vec<&Op> = ops.iter().collect();
     let ctx = Ctx::new(1, &refs)?;
     let first = &ops[0];
@@ -1944,12 +1960,12 @@ fn refresh_asks_a_dead_source_once() -> TestResult {
         .iter()
         .filter(|read| read.url.as_str() == NODE)
         .count();
-    assert_eq!(short, 17);
+    assert_eq!(short, MAX_OPERATORS + 1);
     assert_eq!(report.outcome, RefreshOutcome::Unchanged);
 
     let answered = Served::default();
     let report = refresh(&answered, &pointer, &mut state, SystemTime::now());
-    assert_eq!(answered.queries.load(Ordering::SeqCst), 17);
+    assert_eq!(answered.queries.load(Ordering::SeqCst), MAX_OPERATORS + 1);
     assert_eq!(report.unexhausted.len(), 0);
     Ok(())
 }

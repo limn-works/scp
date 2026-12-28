@@ -14,6 +14,7 @@ use scp_did::{DID, Identifier};
 use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::context::genesis::MAX_OPERATORS;
 use crate::context::governance::DeadlockJustification;
 use crate::context::governance::GovernanceModelConfig;
 use crate::context::governance::child_params::{ChildOperator, ChildParams, ChildParamsConfig};
@@ -986,12 +987,12 @@ fn proposal_record_rejects_child_params_mismatch() -> TestResult {
 }
 
 /// `MAX_CHILD_PARAMS_BYTES` is the literal of `05-contexts.md` §5.9.1: the
-/// decoder refuses an item 7 of 67,165 bytes before `ChildParams::decode`
-/// reads it, and hands one of 67,164 bytes to the decoder, which then
+/// decoder refuses an item 7 of 66,389 bytes before `ChildParams::decode`
+/// reads it, and hands one of 66,388 bytes to the decoder, which then
 /// refuses its content (a `c_child` length prefix of zero), not its size.
 #[test]
-fn child_params_limit_is_67164_bytes() -> TestResult {
-    assert_eq!(MAX_CHILD_PARAMS_BYTES, 67_164);
+fn child_params_limit_is_66388_bytes() -> TestResult {
+    assert_eq!(MAX_CHILD_PARAMS_BYTES, 66_388);
     let record = child_record(fx()?)?;
     let with_item_7 = |len: usize| -> BoxResult<Vec<u8>> {
         let mut items = proposal_items(&record);
@@ -1000,36 +1001,39 @@ fn child_params_limit_is_67164_bytes() -> TestResult {
         mp(&Value::Array(items))
     };
     assert_eq!(
-        ProposalRecord::decode(&with_item_7(67_165)?),
+        ProposalRecord::decode(&with_item_7(66_389)?),
         Err(GovernanceWireError::ChildParamsTooLarge {
-            size: 67_165,
-            max: 67_164,
+            size: 66_389,
+            max: 66_388,
         })
     );
     assert!(
         matches!(
-            ProposalRecord::decode(&with_item_7(67_164)?),
+            ProposalRecord::decode(&with_item_7(66_388)?),
             Err(GovernanceWireError::ChildParams(_))
         ),
-        "67,164 bytes pass the bound and reach ChildParams::decode"
+        "66,388 bytes pass the bound and reach ChildParams::decode"
     );
     Ok(())
 }
 
-/// `05-contexts.md` §5.9.1 c4: 16 operators with 64-byte roles and a
-/// 65,536-byte `c_child` make `child_params` of 67,105 bytes, and the record
-/// with `u64::MAX` integers and a 4,730-byte signature fits
-/// 4,847 + 104 + 5 + 67,105 = 72,061 bytes and decodes to itself.
+/// `05-contexts.md` §5.9.1 c4: `MAX_OPERATORS` (8) operators, seven with
+/// 64-byte roles and the admin with `admin`, and a 65,536-byte `c_child`
+/// make `child_params` of 66,329 bytes, and the record with `u64::MAX`
+/// integers and a 4,730-byte signature takes 4,847 - 1 + 104 + 5 + 66,329
+/// bytes, within the 71,344 bytes the spec gives for 64-byte roles
+/// throughout, and decodes to itself.
 #[test]
-fn child_record_16_operators_max_c_within_72061() -> TestResult {
-    let mut ids: Vec<Identifier> = (0..15)
+fn child_record_max_operators_max_c_within_71344() -> TestResult {
+    let custom_roles = MAX_OPERATORS - 1;
+    let mut ids: Vec<Identifier> = (0..custom_roles)
         .map(|i| fixture_identifier(&format!("child operator {i}")))
         .chain([child_admin()])
         .collect();
     ids.sort();
     let role_of = |i: usize| format!("{i:02}{}", "r".repeat(62));
     let mut params = ContextParams::for_test();
-    params.roles = (0..15)
+    params.roles = (0..custom_roles)
         .map(|i| RoleDefinition {
             name: role_of(i),
             capabilities: std::collections::HashSet::new(),
@@ -1042,7 +1046,7 @@ fn child_record_16_operators_max_c_within_72061() -> TestResult {
     params.extensions = vec![format!("{prefix}{}", "x".repeat(fill))];
     let c_child = GenesisParams::encode(&params)?;
     assert_eq!(c_child.c().len(), 65_536);
-    let mut custom = 0..15;
+    let mut custom = 0..custom_roles;
     let operators = ids
         .iter()
         .map(|id| ChildOperator {
@@ -1063,17 +1067,17 @@ fn child_record_16_operators_max_c_within_72061() -> TestResult {
     })?;
     assert_eq!(
         child_params.as_bytes().len(),
-        4 + 65_536 + 32 + 4 + 4 + 16 * 33 + 5 + 15 * 64 + 32
+        4 + 65_536 + 32 + 4 + 4 + MAX_OPERATORS * 33 + 5 + custom_roles * 64 + 32
     );
-    assert_eq!(child_params.as_bytes().len(), 67_105);
+    assert_eq!(child_params.as_bytes().len(), 66_329);
     let mut record = fx()?.proposal(child_action_for(&child_params)?, u64::MAX, u64::MAX);
     record.child_params = Some(child_params);
     let bytes = record.encode()?;
     // §5.9.1's 4,847 bytes allow a bin16 header for the action; the 104-byte
     // action takes a bin8 header, one byte less. Then the action, item 7's
-    // bin32 header and its 67,105 bytes.
-    assert_eq!(bytes.len(), 4_847 - 1 + 104 + 5 + 67_105);
-    assert!(bytes.len() <= 72_061, "{} bytes", bytes.len());
+    // bin32 header and its 66,329 bytes.
+    assert_eq!(bytes.len(), 4_847 - 1 + 104 + 5 + 66_329);
+    assert!(bytes.len() <= 71_344, "{} bytes", bytes.len());
     assert_eq!(bytes, mp(&Value::Array(proposal_items(&record)))?);
     assert_eq!(ProposalRecord::decode(&bytes)?, record);
     Ok(())

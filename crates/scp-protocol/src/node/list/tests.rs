@@ -20,7 +20,7 @@ use crate::context::chain::{
     ChainEntry, ChainEntryFields, RecordSigRequest, RecordSigRequestConfig, RecordSigRequestError,
     SigningAssignment,
 };
-use crate::context::genesis::{ReaderGenesis, genesis_hash_from_commitment};
+use crate::context::genesis::{MAX_OPERATORS, ReaderGenesis, genesis_hash_from_commitment};
 use crate::context::host_assignment::{AssignmentInForce, current_assignment};
 use crate::context::submission::HeldGenesis;
 use crate::crypto::forgeries::{self, sign_active};
@@ -77,8 +77,10 @@ fn operators() -> TestResult<Vec<Operator>> {
 /// The fixture's frame: [`vector_49_config`] with each operator's record
 /// signature by its host key pushed in ascending operator order, and those
 /// signatures.
-fn vector_49_signed() -> TestResult<(Vec<u8>, Vec<RecordSig>)> {
-    let config = vector_49_config()?;
+/// The fixture's frame and its record signatures, over `config`. Composite
+/// signing is hedged, so a test that compares the frame with its inputs
+/// signs one config and keeps it.
+fn vector_49_signed(config: NodeListConfig) -> TestResult<(Vec<u8>, Vec<RecordSig>)> {
     let assignments = config.assignments.clone();
     let mut record = NodeListRecord::new(config)?;
     let mut sigs = Vec::new();
@@ -96,7 +98,7 @@ fn vector_49_signed() -> TestResult<(Vec<u8>, Vec<RecordSig>)> {
 }
 
 fn vector_49_frame() -> TestResult<Vec<u8>> {
-    Ok(vector_49_signed()?.0)
+    Ok(vector_49_signed(vector_49_config()?)?.0)
 }
 
 fn decode(frame: &[u8]) -> Result<ReceivedNodeListRecord, NodeListError> {
@@ -223,8 +225,8 @@ fn vector_109_hosts() -> TestResult<[CompositeSigningKey; 2]> {
 /// `node_list_digest` preimage.
 #[test]
 fn vector_49_frame_decodes_and_re_encodes() -> TestResult {
-    let (frame, pushed) = vector_49_signed()?;
     let config = vector_49_config()?;
+    let (frame, pushed) = vector_49_signed(config.clone())?;
     assert_eq!(frame.len(), AT_RECORD_SIGS + 2 * RECORD_SIG_LEN);
     let record = decode(&frame)?;
     assert_eq!(
@@ -301,8 +303,8 @@ fn vector_49_record_sig_refuses_another_sequence() -> TestResult {
 /// covers the request path.
 #[test]
 fn vector_49_encodes_from_its_inputs() -> TestResult {
-    let (frame, sigs) = vector_49_signed()?;
     let config = vector_49_config()?;
+    let (frame, sigs) = vector_49_signed(config.clone())?;
     for (assignment, host) in config.assignments.iter().zip(vector_109_hosts()?) {
         assert_eq!(
             assignment.host_key_id,
@@ -349,13 +351,13 @@ fn decode_refuses_a_value_past_the_blob_bound() {
     );
 }
 
-/// X3: `n` of 0, 17 and `0xFFFFFFFF` in an 8-byte value, each refused
-/// before any later byte is read.
+/// X3: `n` of 0, `MAX_OPERATORS` + 1 (9) and `0xFFFFFFFF` in an 8-byte
+/// value, each refused before any later byte is read.
 ///
-/// Mutant (run, then restored): the operator bound raised to 17.
+/// Mutant (run, then restored): the operator bound raised by one.
 #[test]
-fn decode_refuses_an_operator_count_outside_one_to_sixteen() {
-    for n in [0, 17, u32::MAX] {
+fn decode_refuses_an_operator_count_outside_one_to_max_operators() -> TestResult {
+    for n in [0, u32::try_from(MAX_OPERATORS + 1)?, u32::MAX] {
         let mut value = be32(1).to_vec();
         value.extend_from_slice(&be32(n));
         let frame = join_frame(NODE_LIST_FRAME_VERSION, &[0x31; 32], &value);
@@ -367,6 +369,7 @@ fn decode_refuses_an_operator_count_outside_one_to_sixteen() {
             "n = {n}"
         );
     }
+    Ok(())
 }
 
 /// X4: each operator-set rule, through Vector 49's frame.
@@ -416,14 +419,14 @@ fn decode_refuses_each_operator_set_rule() -> TestResult {
     Ok(())
 }
 
-/// X5 and X14's upper end: one operator and sixteen, each with an
-/// assignment and a record signature per operator, decode and re-encode.
+/// X5 and X14's upper end: one operator and `MAX_OPERATORS` (8), each with
+/// an assignment and a record signature per operator, decode and re-encode.
 ///
-/// Mutant (run, then restored): `k` bounded by `MAX_OPERATORS + 1`, which
-/// the seventeen-signature row below refuses.
+/// Mutant (run, then restored): `k` bounded by `MAX_OPERATORS - 1`, which
+/// refuses the eight-signature row.
 #[test]
-fn decode_accepts_one_and_sixteen_operators() -> TestResult {
-    for count in [1, 16] {
+fn decode_accepts_one_and_max_operators() -> TestResult {
+    for count in [1, u8::try_from(MAX_OPERATORS)?] {
         let frame = wide_frame(count)?;
         let record = decode(&frame)?;
         assert_eq!(record.assignments().len(), usize::from(count));
@@ -569,12 +572,14 @@ fn decode_refuses_urls_out_of_order() -> TestResult {
     Ok(())
 }
 
-/// X14: `k` = 17 with no signature byte after it is refused on the count.
+/// X14: `k` = `MAX_OPERATORS` + 1 (9) with no signature byte after it is
+/// refused on the count.
 #[test]
 fn decode_refuses_more_signatures_than_max_operators() -> TestResult {
+    let over = u32::try_from(MAX_OPERATORS + 1)?;
     let mut frame = vector_49_frame()?[..AT_SIGNATURE_COUNT].to_vec();
-    frame.extend_from_slice(&be32(17));
-    assert_eq!(decode(&frame), Err(NodeListError::TooManySignatures(17)));
+    frame.extend_from_slice(&be32(over));
+    assert_eq!(decode(&frame), Err(NodeListError::TooManySignatures(over)));
     Ok(())
 }
 

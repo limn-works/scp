@@ -54,8 +54,20 @@ fn operators() -> TestResult<([(HostAssignment, CompositeSigningKey); 2], Operat
 }
 
 /// Fields whose six byte fields are distinct short strings.
+///
+/// Composite signing is randomized, so two calls would carry two different
+/// assignment signatures and two different bodies. The body codec and the
+/// frame writer read an assignment's operator and host key, never its
+/// signature, so each assignment here carries the fixed
+/// [`unchecked_signature`] and every call returns the same fields.
 fn fields() -> TestResult<BaselineFields> {
     let (signers, operator_set) = operators()?;
+    let fixed = |assignment: &HostAssignment| -> TestResult<HostAssignment> {
+        Ok(HostAssignment {
+            signature: unchecked_signature()?,
+            ..assignment.clone()
+        })
+    };
     Ok(BaselineFields {
         genesis_record: b"genesis record".to_vec(),
         governance_state: governance_state()?,
@@ -64,7 +76,7 @@ fn fields() -> TestResult<BaselineFields> {
         economic_policy: b"null".to_vec(),
         key_positions: b"{\"positions\":[]}".to_vec(),
         open_proposals: b"[]".to_vec(),
-        host_assignments: AssignmentList::new(vec![signers[0].0.clone(), signers[1].0.clone()])?,
+        host_assignments: AssignmentList::new(vec![fixed(&signers[0].0)?, fixed(&signers[1].0)?])?,
         operator_set,
     })
 }

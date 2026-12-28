@@ -834,13 +834,16 @@ fn branches() -> TestResult<ContestedBranches> {
 /// field is the empty bin.
 #[test]
 fn bundle_round_trips_with_contested_branches() -> TestResult {
+    // One `branches()` value: composite signing is randomized, so a second
+    // call carries other key-event signatures.
+    let branches = branches()?;
     let mut config = config()?;
-    config.contested_branches = branches()?;
+    config.contested_branches = branches.clone();
     assert_round_trips(config.clone())?;
     let bytes = InvitationBundle::new(config)?.to_wire_bytes()?;
     assert_eq!(
         InvitationBundle::from_wire_bytes(&bytes)?.contested_branches(),
-        &branches()?
+        &branches
     );
     let empty = InvitationBundle::new(self::config()?)?.to_wire_bytes()?;
     let slot = top_map(&empty)?

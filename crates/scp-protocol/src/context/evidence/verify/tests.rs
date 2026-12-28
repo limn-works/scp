@@ -568,7 +568,13 @@ fn proof_repeated_assignment_refused() -> TestResult {
 fn proof_assignments_out_of_order_refused() -> TestResult {
     let c = ctx()?;
     let evidence = c.drop_proof()?;
-    let mut tail = c.assignments()?;
+    // The proof's own tail: composite signing is randomized, so assignments
+    // signed again would carry other signatures.
+    let Evidence::Drop(drop) = &evidence else {
+        return Err("built another tag".into());
+    };
+    let mut tail = drop.assignments().as_slice().to_vec();
+    assert!(tail.len() >= 2, "the tail has an order to break");
     tail.reverse();
     assert_eq!(
         Evidence::decode(&retailed(&evidence, &tail)?),

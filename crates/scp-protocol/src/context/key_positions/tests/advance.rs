@@ -1,6 +1,7 @@
 //! `KeyHistoryAdvance` verification: the body codec, Inception, Attach,
 //! ranking, status and the Commit bounds (§9.7.1; SCP-401 AC1).
 
+use scp_crypto::signature_field::SCP_SIGNATURE_BYTES;
 use scp_kel::CheckStep;
 
 use super::super::{
@@ -274,9 +275,7 @@ fn an_event_that_fails_the_check_order_is_refused() -> TestResult {
     let h = branch_h(&x)?;
     let mut receivers = holding(&x)?;
 
-    let mut forged = t.units().get(6).ok_or("event 6")?.clone();
-    let last = forged.last_mut().ok_or("a signature")?;
-    *last ^= 0x01;
+    let forged = flip_last_signature(t.units().get(6).ok_or("event 6")?.clone())?;
     let frame = encode_key_event_frame(&x.identifier, 6, &[&forged])?;
     assert_eq!(
         receivers.refuse(&on_x(&x, 2, vec![raw_body(&frame)?]))?,
@@ -1077,12 +1076,28 @@ fn the_advance_byte_bound_is_two_full_frame_advances() -> TestResult {
 // SCP-403 criterion 1, "Recording": branches carried by value
 // ---------------------------------------------------------------------------
 
-/// `body` with its last byte changed: the frame's last event's signature
-/// field no longer verifies under the identity's keys at the fork point.
-fn fabricated(mut body: Vec<u8>) -> TestResult<Vec<u8>> {
-    let last = body.last_mut().ok_or("an empty body")?;
-    *last ^= 0x01;
-    Ok(body)
+/// `bytes` with one byte flipped inside the signature that ends them: the
+/// byte 64 bytes into the signature that follows the last composite
+/// signature field's `BE16(len)`. The last byte of a composite field is
+/// zero fill, which the reader refuses as a malformed field before any
+/// signature is checked, so a flip there tests the codec, not the
+/// signature check.
+fn flip_last_signature(mut bytes: Vec<u8>) -> TestResult<Vec<u8>> {
+    let at = bytes
+        .len()
+        .checked_sub(SCP_SIGNATURE_BYTES)
+        .ok_or("bytes shorter than a signature field")?
+        + 2
+        + 64;
+    *bytes.get_mut(at).ok_or("no signature byte")? ^= 0x01;
+    Ok(bytes)
+}
+
+/// `body` with a byte of its last signature changed: the frame's last
+/// event's signature no longer verifies under the identity's keys at the
+/// fork point.
+fn fabricated(body: Vec<u8>) -> TestResult<Vec<u8>> {
+    flip_last_signature(body)
 }
 
 /// The chain heads both receivers keep for `identifier`, asserting the two

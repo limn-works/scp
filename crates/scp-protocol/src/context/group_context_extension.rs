@@ -1450,7 +1450,7 @@ mod tests {
     fn the_vector_111_extension_members_decode_and_write_back() {
         use crate::context::test_fixtures::specs::SPEC_25;
 
-        const HEADER: &str = "in RFC 8785 form (1297 bytes):\n\n```\n";
+        const HEADER: &str = "in RFC 8785 form (1295 bytes):\n\n```\n";
         let start = SPEC_25
             .find(HEADER)
             .expect("Vector 111 prints the extension")
@@ -1464,7 +1464,7 @@ mod tests {
             .lines()
             .find_map(|line| line.strip_prefix("SHA-256: 0x"))
             .expect("the extension's SHA-256");
-        assert_eq!(printed.len(), 1297, "the block holds the whole extension");
+        assert_eq!(printed.len(), 1295, "the block holds the whole extension");
         assert_eq!(
             hex::encode(Sha256::digest(printed.as_bytes())),
             digest_line,

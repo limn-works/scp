@@ -114,9 +114,14 @@ pub trait KeyEventSigner {
 /// `testing` feature. A probe is neither `Clone` nor `Copy`, so each probe a
 /// ceremony signs comes from its own `fresh` call.
 ///
-/// ```compile_fail,E0599
-/// // Without the `testing` feature no caller picks the nonce.
+/// Without the `testing` feature no caller picks the nonce. A build that
+/// unifies `testing` in, as a test build whose dev-dependencies enable it
+/// does, compiles the same lines as the positive control.
+///
+#[cfg_attr(not(feature = "testing"), doc = "```compile_fail,E0599")]
+#[cfg_attr(feature = "testing", doc = "```")]
 /// let probe = scp_kel::CustodyProbe::new([0; 32]);
+/// assert_eq!(probe.message().len(), 53);
 /// ```
 ///
 /// ```compile_fail,E0599

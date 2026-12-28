@@ -1016,68 +1016,6 @@ impl KeyCustody for PyCallbackKeyCustody {
 }
 
 // ---------------------------------------------------------------------------
-// Composite signing helpers for a host with no composite signer
-// ---------------------------------------------------------------------------
-
-/// The 2,689-byte public key of the composite signing key whose 32-byte seed
-/// is `seed`.
-///
-/// A host that stores the seed answers `get_public_key` with it
-/// (`17-persistence-and-storage.md` §17.8). Wraps
-/// `scp_ffi_common::callback_custody::composite_public_key_for_host`, as the
-/// napi-rs and `UniFFI` exports of the same name do.
-///
-/// The seed accepts `bytes` or `bytearray`; the Rust copy is wiped.
-///
-/// # Errors
-///
-/// A custody error when `seed` is not 32 bytes or is all zero.
-#[pyfunction]
-#[pyo3(name = "composite_public_key")]
-pub fn py_composite_public_key(py: Python<'_>, seed: Vec<u8>) -> PyResult<Bound<'_, PyBytes>> {
-    let seed = zeroize::Zeroizing::new(seed);
-    let public = scp_ffi_common::callback_custody::composite_public_key_for_host(&seed)
-        .map_err(crate::error::ScpPyError::from)?;
-    Ok(PyBytes::new(py, &public))
-}
-
-/// The 4,732-byte signature field of the composite key whose seed is `seed`
-/// over the whole `message` under the §9.5 context string `context`.
-///
-/// A host with no composite signer answers `sign_composite` with it
-/// (`09-security-model.md` §9.5.1). Wraps
-/// `scp_ffi_common::callback_custody::composite_sign_for_host`.
-///
-/// # Errors
-///
-/// A custody error for a malformed seed, a context string §9.5 does not
-/// register, or the recovery context.
-#[pyfunction]
-#[pyo3(name = "sign_with_composite_seed")]
-pub fn py_sign_with_composite_seed<'py>(
-    py: Python<'py>,
-    seed: Vec<u8>,
-    message: Vec<u8>,
-    context: &str,
-) -> PyResult<Bound<'py, PyBytes>> {
-    let seed = zeroize::Zeroizing::new(seed);
-    let field = scp_ffi_common::callback_custody::composite_sign_for_host(&seed, &message, context)
-        .map_err(crate::error::ScpPyError::from)?;
-    Ok(PyBytes::new(py, &field))
-}
-
-/// Registers the composite signing host helpers on `m`.
-///
-/// # Errors
-///
-/// Returns a `PyErr` if a function cannot be added to the module.
-pub fn register_composite_host(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(py_composite_public_key, m)?)?;
-    m.add_function(wrap_pyfunction!(py_sign_with_composite_seed, m)?)?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // Key-event signing for SDK test harnesses (`testing` only)
 // ---------------------------------------------------------------------------
 
@@ -1505,7 +1443,8 @@ class WrongLengthCustody(P256Custody):
         crate::mlkem1024p384_host::register_mlkem1024p384_host(&helpers)
             .expect("register the MLKEM1024-P384 helpers");
         let composite = PyModule::new(py, "composite_host").expect("helper module");
-        register_composite_host(&composite).expect("register the composite helpers");
+        crate::composite_host::register_composite_host(&composite)
+            .expect("register the composite helpers");
         let modules = py
             .import("sys")
             .and_then(|sys| sys.getattr("modules"))
@@ -1774,6 +1713,7 @@ mod tests {
     /// all-zero seed and an unregistered context are refused.
     #[test]
     fn composite_host_exports_sign_with_the_seed_given() {
+        use crate::composite_host::{py_composite_public_key, py_sign_with_composite_seed};
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
             let seed = [0x31u8; 32];

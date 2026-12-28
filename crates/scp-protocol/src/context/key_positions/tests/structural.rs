@@ -36,7 +36,10 @@ const DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/context/key_po
 
 /// The external items the verifier may name, each a whole-segment prefix of
 /// a path that names the item or one of its associated items.
-const ITEMS: [&str; 56] = [
+const ITEMS: [&str; 57] = [
+    // The type of the `active_key` a replaced leaf's attestation names
+    // (PQ-014): a value the Commit carries, which nothing fetches.
+    "scp_crypto::composite::CompositePublicKey",
     // The governance state that decides the committer's grant, and the
     // decoded block the class check reads.
     "crate::context::governance::state::GovernanceState",

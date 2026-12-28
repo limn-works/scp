@@ -112,10 +112,16 @@ mod tests {
         let binary = Binary { signature };
         let encoded = rmp_serde::to_vec_named(&binary)?;
         assert_eq!(rmp_serde::from_slice::<Binary>(&encoded)?, binary);
-        let mut field = binary.signature.as_bytes().to_vec();
-        if let Some(last) = field.last_mut() {
-            *last = 1;
-        }
+        // A real signature can fill all 4,730 bytes and leave no fill, so
+        // the fill case uses a `len` of 0: the all-zero field reads, and the
+        // same field with its last fill byte set does not.
+        let mut field = vec![0; scp_crypto::signature_field::SCP_SIGNATURE_BYTES];
+        let raw = rmp_serde::to_vec_named(&Raw {
+            signature: field.clone(),
+        })?;
+        assert!(rmp_serde::from_slice::<Binary>(&raw).is_ok());
+        let last = field.last_mut().ok_or("an empty field")?;
+        *last = 1;
         let raw = rmp_serde::to_vec_named(&Raw { signature: field })?;
         assert!(rmp_serde::from_slice::<Binary>(&raw).is_err());
         Ok(())

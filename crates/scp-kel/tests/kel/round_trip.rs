@@ -74,7 +74,7 @@ where
 {
     let mut runner = TestRunner::new(ProptestConfig {
         cases: CASES,
-        source_file: Some(file!()),
+        failure_persistence: None,
         ..ProptestConfig::default()
     });
     runner

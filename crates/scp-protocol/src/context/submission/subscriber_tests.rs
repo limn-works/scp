@@ -164,7 +164,7 @@ fn subscriber_seen(
 fn subscriber_envelope_decodes_its_fields_and_encodes_back() -> Result {
     let expected = envelope(b"side")?;
     let bytes = envelope_wire(&expected);
-    assert_eq!(bytes.len(), 99 + 32 + 64 + 4 + 7);
+    assert_eq!(bytes.len(), 99 + 32 + SCP_SIGNATURE_BYTES + 4 + 7);
     assert_eq!(SubscriberEnvelope::decode(&bytes)?, expected);
     assert_eq!(expected.encode()?, bytes);
     Ok(())
@@ -173,12 +173,13 @@ fn subscriber_envelope_decodes_its_fields_and_encodes_back() -> Result {
 #[test]
 fn subscriber_envelope_truncated_in_each_field_names_it() -> Result {
     let bytes = envelope_wire(&envelope(b"side")?);
+    let signature_end = 131 + SCP_SIGNATURE_BYTES;
     let fields = [
         (99, SubmissionField::Ad),
         (131, SubmissionField::KeyStateHead),
-        (195, SubmissionField::Signature),
-        (199, SubmissionField::PayloadLength),
-        (206, SubmissionField::Payload),
+        (signature_end, SubmissionField::Signature),
+        (signature_end + 4, SubmissionField::PayloadLength),
+        (signature_end + 4 + 7, SubmissionField::Payload),
     ];
     let mut start = 0;
     for (end, field) in fields {

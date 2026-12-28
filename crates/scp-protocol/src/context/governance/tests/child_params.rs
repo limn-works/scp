@@ -13,6 +13,7 @@ use scp_did::{DID, Identifier};
 use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::context::genesis::MAX_OPERATORS;
 use crate::context::governance::GovernanceModelConfig;
 use crate::context::params::{Capability, ContextMode, ContextParams, MAX_CONTEXT_PARAMS_BYTES};
 use crate::context::roles::RoleDefinition;
@@ -533,9 +534,10 @@ pub(super) fn c_of_len_from(mut params: ContextParams, target: usize) -> BoxResu
 // §5.16.6 check 3 with c_child
 // ---------------------------------------------------------------------------
 
-/// Sixteen fixture identifiers, the admin among them, in ascending order.
-pub(super) fn sixteen() -> Vec<Identifier> {
-    let mut ids: Vec<Identifier> = (0..15)
+/// `MAX_OPERATORS` fixture identifiers, the admin among them, in ascending
+/// order.
+pub(super) fn max_operators() -> Vec<Identifier> {
+    let mut ids: Vec<Identifier> = (0..MAX_OPERATORS - 1)
         .map(|i| identifier(&format!("child operator {i}")))
         .chain([admin()])
         .collect();
@@ -543,13 +545,13 @@ pub(super) fn sixteen() -> Vec<Identifier> {
     ids
 }
 
-/// `n` of 1, 15 and 16 is accepted; 0 and 17 are refused, 17 before any
-/// operator is read.
+/// `n` of 1, `MAX_OPERATORS` - 1 and `MAX_OPERATORS` (8) is accepted; 0 and
+/// `MAX_OPERATORS` + 1 are refused, the latter before any operator is read.
 #[test]
 fn child_params_operator_count_bounds() -> TestResult {
     let c = c_child()?;
-    for count in [1_usize, 15, 16] {
-        let mut ids = sixteen();
+    for count in [1_usize, MAX_OPERATORS - 1, MAX_OPERATORS] {
+        let mut ids = max_operators();
         ids.retain(|id| *id != admin());
         ids.truncate(count - 1);
         ids.push(admin());
@@ -569,15 +571,21 @@ fn child_params_operator_count_bounds() -> TestResult {
         &ChildParamsError::OperatorSet(GenesisError::OperatorCount(0)),
         "0 operators",
     )?;
-    let mut seventeen: Vec<(Identifier, &str)> =
-        sixteen().into_iter().map(|id| (id, "member")).collect();
-    seventeen.push((identifier("child operator 15"), "member"));
-    seventeen.sort();
-    let raw = Raw::new(&c, admin(), 1, &seventeen, admin());
+    let mut over: Vec<(Identifier, &str)> = max_operators()
+        .into_iter()
+        .map(|id| (id, "member"))
+        .collect();
+    over.push((
+        identifier(&format!("child operator {MAX_OPERATORS}")),
+        "member",
+    ));
+    over.sort();
+    let raw = Raw::new(&c, admin(), 1, &over, admin());
+    let over_count = u64::try_from(MAX_OPERATORS + 1)?;
     both_refuse(
         &raw,
-        &ChildParamsError::OperatorSet(GenesisError::OperatorCount(17)),
-        "17 operators",
+        &ChildParamsError::OperatorSet(GenesisError::OperatorCount(over_count)),
+        "MAX_OPERATORS + 1 operators",
     )?;
     // Cut right after BE32(n): the count is refused, not the truncation.
     let bytes = raw.bytes();
@@ -585,7 +593,7 @@ fn child_params_operator_count_bounds() -> TestResult {
     assert_eq!(
         ChildParams::decode(&bytes[..cut]),
         Err(ChildParamsError::OperatorSet(GenesisError::OperatorCount(
-            17
+            over_count
         )))
     );
     Ok(())
@@ -1119,12 +1127,12 @@ fn match_hash_matches_vector_146() -> TestResult {
         leaf_operator: admin(),
     })?;
     let bytes = child.as_bytes();
-    assert_eq!(bytes.len(), 2_423);
-    assert_eq!(bytes.get(..4), Some(&2_270_u32.to_be_bytes()[..]));
-    assert_eq!(bytes.get(4..2_274), Some(VECTOR_111_C.as_bytes()));
+    assert_eq!(bytes.len(), 2_359);
+    assert_eq!(bytes.get(..4), Some(&2_206_u32.to_be_bytes()[..]));
+    assert_eq!(bytes.get(4..2_210), Some(VECTOR_111_C.as_bytes()));
     assert_eq!(
-        bytes.get(2_274..),
-        Some(&spec_bytes("child_params (2423 bytes), after BE32(2270) ‖ c:")?[..])
+        bytes.get(2_210..),
+        Some(&spec_bytes("child_params (2359 bytes), after BE32(2206) ‖ c:")?[..])
     );
     assert_eq!(
         Sha256::digest(bytes).to_vec(),

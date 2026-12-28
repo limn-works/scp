@@ -17,7 +17,7 @@ use crate::context::params::{
 };
 use crate::context::roles::RoleDefinition;
 use crate::context::test_fixtures::{fixture, sign_active, unchecked_signature};
-use scp_crypto::signature_field::ScpSignature;
+use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -53,7 +53,7 @@ const VECTOR_101_REST_DIGEST: &str =
 const VECTOR_101_GENESIS_HASH: &str =
     "b846d8f0ac7611fa67bd69717e95e5e944e9096d11f18a693001ea6f1d198ce9";
 const VECTOR_101_CONTEXT_ID: &str =
-    "ctx-2dd43cdeca7275f33b63f803002cf0b690c0afc37f34c088c4ec69fdced1d9bd";
+    "ctx-b33272f9d742fdf0932297caa2d91329a81a994e060b3add28b1f36773402ba8";
 
 /// Vector 111's `c`, which Vector 101's `params_hash` commits.
 pub(super) fn vector_111_params() -> Result<GenesisParams, Box<dyn std::error::Error>> {
@@ -570,7 +570,10 @@ fn decode_refuses_params_hash_mismatch() -> TestResult {
 fn decode_reports_each_truncation() -> TestResult {
     use GenesisField as F;
     let bytes = Raw::vector_101()?.bytes();
-    assert_eq!(bytes.len(), 446);
+    // The 104-byte operator set, the 214-byte rest, then two signature
+    // fields: the first from 318, the second from 318 + 4,732.
+    let second_signature = 104 + 214 + SCP_SIGNATURE_BYTES;
+    assert_eq!(bytes.len(), second_signature + SCP_SIGNATURE_BYTES);
     let cuts = [
         (104, F::ParamsHash),
         (135, F::ParamsHash),
@@ -586,7 +589,9 @@ fn decode_reports_each_truncation() -> TestResult {
         (280, F::CreatedAt),
         (290, F::Nonce),
         (320, F::Signature { index: 0 }),
-        (445, F::Signature { index: 1 }),
+        (second_signature - 1, F::Signature { index: 0 }),
+        (second_signature + 1, F::Signature { index: 1 }),
+        (bytes.len() - 1, F::Signature { index: 1 }),
     ];
     for (cut, field) in cuts {
         assert_eq!(

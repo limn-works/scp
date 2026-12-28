@@ -1610,16 +1610,6 @@ KEY_ALGORITHM_COMPOSITE_ATTESTATION = 0x01
 HPKE_PUBLIC_KEY_LEN = 1665
 
 
-def composite_public_from_seed(seed: bytes) -> bytes:
-    """The 2,689-byte composite public key Vector 158's derivation gives."""
-    mldsa_seed = hkdf_sha384(seed, b"SCP-COMPOSITE-MLDSA87-SEED-V1", 32)
-    p384_input = hkdf_sha384(seed, b"SCP-COMPOSITE-P384-SCALAR-V1", 56)
-    d = (int.from_bytes(p384_input, "big") % (P384_N - 1)) + 1
-    key = mldsa87_public_key(mldsa_seed) + p384_public(d)
-    assert len(key) == 2689
-    return key
-
-
 def fixture_expand(name: str, length: int) -> bytes:
     """`length` bytes of SHA-256(`SCP test vector <name>` ‖ BE32(i)), i = 0, 1, …"""
     label = b"SCP test vector " + name.encode()

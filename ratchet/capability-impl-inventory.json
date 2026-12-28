@@ -541,14 +541,14 @@
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
-        "dh_agree",
         "generate_ephemeral_ed25519_seed",
         "generate_identity_keypair",
         "generate_key_event_keypair",
         "generate_keypair",
         "import_ed25519_signing_key",
         "public_key",
-        "sign"
+        "sign",
+        "sign_composite"
       ],
       "reason": "delegates to the JavaScript custody host callbacks",
       "trait": "KeyCustody",
@@ -565,14 +565,14 @@
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
-        "dh_agree",
         "generate_ephemeral_ed25519_seed",
         "generate_identity_keypair",
         "generate_key_event_keypair",
         "generate_keypair",
         "import_ed25519_signing_key",
         "public_key",
-        "sign"
+        "sign",
+        "sign_composite"
       ],
       "reason": "enum dispatch over the napi bridge's custody backends",
       "trait": "KeyCustody",
@@ -654,14 +654,14 @@
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
-        "dh_agree",
         "generate_ephemeral_ed25519_seed",
         "generate_identity_keypair",
         "generate_key_event_keypair",
         "generate_keypair",
         "import_ed25519_signing_key",
         "public_key",
-        "sign"
+        "sign",
+        "sign_composite"
       ],
       "reason": "enum dispatch over the PyO3 bridge's custody backends",
       "trait": "KeyCustody",
@@ -678,14 +678,14 @@
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
-        "dh_agree",
         "generate_ephemeral_ed25519_seed",
         "generate_identity_keypair",
         "generate_key_event_keypair",
         "generate_keypair",
         "import_ed25519_signing_key",
         "public_key",
-        "sign"
+        "sign",
+        "sign_composite"
       ],
       "reason": "delegates to the Python custody provider callbacks",
       "trait": "KeyCustody",
@@ -772,14 +772,14 @@
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
-        "dh_agree",
         "generate_ephemeral_ed25519_seed",
         "generate_identity_keypair",
         "generate_key_event_keypair",
         "generate_keypair",
         "import_ed25519_signing_key",
         "public_key",
-        "sign"
+        "sign",
+        "sign_composite"
       ],
       "reason": "delegates to the foreign KeyCustodyProvider callback",
       "trait": "KeyCustody",
@@ -795,14 +795,14 @@
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
-        "dh_agree",
         "generate_ephemeral_ed25519_seed",
         "generate_identity_keypair",
         "generate_key_event_keypair",
         "generate_keypair",
         "import_ed25519_signing_key",
         "public_key",
-        "sign"
+        "sign",
+        "sign_composite"
       ],
       "trait": "KeyCustody",
       "type": "OpaqueInMemoryKeyCustody"
@@ -818,14 +818,14 @@
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
-        "dh_agree",
         "generate_ephemeral_ed25519_seed",
         "generate_identity_keypair",
         "generate_key_event_keypair",
         "generate_keypair",
         "import_ed25519_signing_key",
         "public_key",
-        "sign"
+        "sign",
+        "sign_composite"
       ],
       "reason": "enum dispatch over the uniffi bridge's custody backends; the in-memory arm compiles only under testing",
       "trait": "KeyCustody",
@@ -1273,14 +1273,14 @@
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
-        "dh_agree",
         "generate_ephemeral_ed25519_seed",
         "generate_identity_keypair",
         "generate_key_event_keypair",
         "generate_keypair",
         "import_ed25519_signing_key",
         "public_key",
-        "sign"
+        "sign",
+        "sign_composite"
       ],
       "reason": "keys encrypted at rest with AES-256-GCM under an Argon2id passphrase key",
       "trait": "KeyCustody",
@@ -1402,14 +1402,14 @@
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
-        "dh_agree",
         "generate_ephemeral_ed25519_seed",
         "generate_identity_keypair",
         "generate_key_event_keypair",
         "generate_keypair",
         "import_ed25519_signing_key",
         "public_key",
-        "sign"
+        "sign",
+        "sign_composite"
       ],
       "reason": "keys persisted through SQLCipher-encrypted SqliteStorage",
       "trait": "KeyCustody",
@@ -1483,14 +1483,14 @@
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
-        "dh_agree",
         "generate_ephemeral_ed25519_seed",
         "generate_identity_keypair",
         "generate_key_event_keypair",
         "generate_keypair",
         "import_ed25519_signing_key",
         "public_key",
-        "sign"
+        "sign",
+        "sign_composite"
       ],
       "trait": "KeyCustody",
       "type": "InMemoryKeyCustody"
@@ -1787,21 +1787,8 @@
       "gating": "production",
       "impl_count": 1,
       "methods": [
-        "dh_agree",
-        "public_key"
-      ],
-      "reason": "delegates to the wrapped KeyCustody",
-      "trait": "KeyAgreementCustody",
-      "type": "ErasedCustody<C>"
-    },
-    {
-      "classification": "real-backend",
-      "file": "crates/scp-runtime-core/src/crypto/wrapping.rs",
-      "gating": "production",
-      "impl_count": 1,
-      "methods": [
         "destroy_key",
-        "generate_hpke_p256"
+        "generate_hpke_mlkem1024p384"
       ],
       "reason": "delegates to the wrapped KeyCustody",
       "trait": "WrappingCustody",
@@ -1926,7 +1913,7 @@
       "type": "ProtocolRepositorySagaJournal<S>"
     },
     {
-      "file": "crates/scp-runtime-types/src/crypto/dh_counting_custody.rs",
+      "file": "crates/scp-runtime-types/src/crypto/kem_counting_custody.rs",
       "gating": "testing-gated",
       "impl_count": 1,
       "methods": [
@@ -1935,18 +1922,18 @@
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
-        "dh_agree",
         "generate_identity_keypair",
         "generate_key_event_keypair",
         "generate_keypair",
         "public_key",
-        "sign"
+        "sign",
+        "sign_composite"
       ],
       "trait": "KeyCustody",
-      "type": "DhCountingCustody"
+      "type": "KemCountingCustody"
     },
     {
-      "file": "crates/scp-runtime-types/src/crypto/dh_counting_custody.rs",
+      "file": "crates/scp-runtime-types/src/crypto/kem_counting_custody.rs",
       "gating": "testing-gated",
       "impl_count": 1,
       "methods": [
@@ -1954,7 +1941,7 @@
         "sign_probe"
       ],
       "trait": "KeyEventSigner",
-      "type": "DhCountingCustody"
+      "type": "KemCountingCustody"
     },
     {
       "file": "crates/scp-runtime-types/src/crypto/key_loss_custody.rs",
@@ -1966,12 +1953,12 @@
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
-        "dh_agree",
         "generate_identity_keypair",
         "generate_key_event_keypair",
         "generate_keypair",
         "public_key",
-        "sign"
+        "sign",
+        "sign_composite"
       ],
       "trait": "KeyCustody",
       "type": "KeyLossCustody"
@@ -2300,7 +2287,6 @@
     "EventLogPersistence",
     "HealingPublisher",
     "IdentityBackend",
-    "KeyAgreementCustody",
     "KeyCustody",
     "KeyCustodyProvider",
     "KeyEventSigner",

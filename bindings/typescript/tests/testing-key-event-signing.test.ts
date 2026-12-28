@@ -131,6 +131,8 @@ suite.describe("key-event signing through the testing export", () => {
     expect(p384Verifies(other, PREIMAGE, ROOT, signature)).toBe(false);
   });
 
+  // SLH-DSA-SHA2-192s signing runs for seconds in the debug addon CI tests,
+  // past bun's 5-second default.
   test("a recovery key signs under the recovery context alone", () => {
     const custody = new KeyEventHarnessCustody();
     const recovery = custody.generate("recovery");
@@ -141,7 +143,7 @@ suite.describe("key-event signing through the testing export", () => {
 
     const composite = custody.generate("composite");
     expectCustodyError(() => custody.signKeyEvent(composite, PREIMAGE, RECOVERY));
-  });
+  }, 60_000);
 
   test("an unknown kind or an unregistered context is SCP-CRYPTO-4060", () => {
     const custody = new KeyEventHarnessCustody();

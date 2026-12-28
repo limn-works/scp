@@ -14,32 +14,47 @@ use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::CompositeSigningKey;
+use scp_crypto::key_id::{SigningAlgorithm, SigningPublicKey};
+use scp_crypto::seed::CompositeSeed;
+use scp_crypto::signature_field::ScpSignature;
 use scp_kel::{
     CustodyProbe, IndexedSignature, KeyEventSignError, KeyEventSigner, MaybeSend, ProbeSignature,
     SigningChange,
 };
 use wasm_bindgen_test::wasm_bindgen_test;
+use zeroize::Zeroizing;
 
-/// A signer whose future holds an `Rc`, as a signer awaiting a `JsFuture`
-/// holds its `JsValue`s.
-struct RcSigner;
+/// A signer whose futures hold an `Rc` of its composite key, as a signer
+/// awaiting a `JsFuture` holds its `JsValue`s.
+struct RcSigner(Rc<CompositeSigningKey>);
 
-/// A future that is not `Send`, because it holds an `Rc`. It resolves to the
-/// 64 bytes whose first 32 are the digest it was handed, wrapped by `wrap`.
-struct RcFuture<T>(Rc<[u8; 32]>, fn([u8; 64]) -> T);
+/// A future that is not `Send`, because it holds an `Rc`. It signs `message`
+/// under `context` with the key it holds (§9.5) and wraps the signature
+/// field with `wrap`.
+struct RcFuture<T> {
+    key: Rc<CompositeSigningKey>,
+    message: Vec<u8>,
+    context: SignatureContext,
+    wrap: fn(ScpSignature) -> T,
+}
 
 impl<T> Future for RcFuture<T> {
     type Output = Result<T, KeyEventSignError>;
 
     fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut signature = [0u8; 64];
-        signature[..32].copy_from_slice(self.0.as_ref());
-        Poll::Ready(Ok((self.1)(signature)))
+        let signed = self
+            .key
+            .sign(&self.message, self.context)
+            .ok()
+            .and_then(|signature| ScpSignature::from_composite(&signature).ok())
+            .map(self.wrap)
+            .ok_or(KeyEventSignError::Unsupported(
+                "the composite key did not sign",
+            ));
+        Poll::Ready(signed)
     }
-}
-
-const fn raw_indexed(signature: [u8; 64]) -> IndexedSignature {
-    IndexedSignature::Raw { signature }
 }
 
 impl KeyEventSigner for RcSigner {
@@ -49,8 +64,14 @@ impl KeyEventSigner for RcSigner {
         &self,
         (): &(),
         change: &SigningChange,
+        context: SignatureContext,
     ) -> impl Future<Output = Result<IndexedSignature, KeyEventSignError>> + MaybeSend {
-        RcFuture(Rc::new(change.digest()), raw_indexed)
+        RcFuture {
+            key: Rc::clone(&self.0),
+            message: change.signed_preimage().to_vec(),
+            context,
+            wrap: IndexedSignature::Composite,
+        }
     }
 
     fn sign_probe(
@@ -58,19 +79,34 @@ impl KeyEventSigner for RcSigner {
         (): &(),
         probe: &CustodyProbe,
     ) -> impl Future<Output = Result<ProbeSignature, KeyEventSignError>> + MaybeSend {
-        RcFuture(Rc::new(probe.raw_digest()), ProbeSignature::raw)
+        RcFuture {
+            key: Rc::clone(&self.0),
+            message: probe.message().to_vec(),
+            context: CustodyProbe::context(SigningAlgorithm::MlDsa87EcdsaP384Sha512),
+            wrap: ProbeSignature::composite,
+        }
     }
 }
 
 #[wasm_bindgen_test]
-fn a_signer_holding_an_rc_signs_a_probe_on_wasm32() -> Result<(), scp_kel::ProbeNonceError> {
+fn a_signer_holding_an_rc_signs_a_probe_on_wasm32() -> Result<(), Box<dyn std::error::Error>> {
+    let key = CompositeSeed::from_bytes(&Zeroizing::new([0x5a; 32]))?.signing_key()?;
+    let public = SigningPublicKey::MlDsa87EcdsaP384Sha512(key.public_key());
+    let signer = RcSigner(Rc::new(key));
     let probe = CustodyProbe::fresh()?;
-    let mut future = pin!(RcSigner.sign_probe(&(), &probe));
-    let signed = future
+    let mut future = pin!(signer.sign_probe(&(), &probe));
+    let Poll::Ready(signed) = future
         .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()));
-    let mut expected = [0u8; 64];
-    expected[..32].copy_from_slice(&probe.raw_digest());
-    assert_eq!(signed, Poll::Ready(Ok(ProbeSignature::raw(expected))));
+        .poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        return Err("the Rc-holding future did not resolve on its first poll".into());
+    };
+    let signed = signed?;
+    assert_eq!(signed.algorithm(), SigningAlgorithm::MlDsa87EcdsaP384Sha512);
+    signed.verify(&probe, &public)?;
+    assert!(
+        signed.verify(&CustodyProbe::fresh()?, &public).is_err(),
+        "the probe signature verifies over its own probe alone"
+    );
     Ok(())
 }

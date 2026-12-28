@@ -809,7 +809,7 @@ fn verified_genesis_derives_its_ids_from_its_genesis_hash() -> TestResult {
     assert_eq!(verified.context_id(), context_id(&hash));
     assert_eq!(
         verified.context_id(),
-        "ctx-2dd43cdeca7275f33b63f803002cf0b690c0afc37f34c088c4ec69fdced1d9bd"
+        "ctx-b33272f9d742fdf0932297caa2d91329a81a994e060b3add28b1f36773402ba8"
     );
     assert_ne!(verified.context_id(), context_id(&rest));
     assert_eq!(verified.mls_group_id(), mls_group_id(&hash, &key));

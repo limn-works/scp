@@ -307,9 +307,20 @@ fn misconduct_attestation_rejects_nonzero_fill() -> TestResult {
     let mut bytes = c
         .signed(c.fields(c.ops[1].operator(), fixture("misconduct claim")))?
         .encode();
-    if let Some(last) = bytes.last_mut() {
-        *last = 1;
-    }
+    // The signature field ends the bytes. A real signature can fill all
+    // 4,730 bytes and leave no fill, so the field becomes a `len` of 0, which
+    // reads, and then that field with its last fill byte set.
+    let at = bytes
+        .len()
+        .checked_sub(scp_crypto::signature_field::SCP_SIGNATURE_BYTES)
+        .ok_or("no signature field")?;
+    bytes[at..].fill(0);
+    assert_ne!(
+        ContextMisconductAttestation::decode(&bytes),
+        Err(MisconductDecodeError::SignatureField)
+    );
+    let last = bytes.last_mut().ok_or("no bytes")?;
+    *last = 1;
     assert_eq!(
         ContextMisconductAttestation::decode(&bytes),
         Err(MisconductDecodeError::SignatureField)

@@ -1079,6 +1079,21 @@ def sign_with_composite_seed(
     seed: bytes | bytearray, message: bytes | bytearray, context: str
 ) -> bytes: ...
 
+# -- key-event signing for SDK test harnesses (`testing` builds only, §17.8) --
+
+class TestingKeyEventSeed:
+    """A key-event seed held in Rust memory; absent from a production build."""
+
+    @property
+    def public_key(self) -> bytes: ...
+    @property
+    def kind(self) -> str: ...
+
+def testing_key_event_seed_generate(kind: str) -> TestingKeyEventSeed: ...
+def testing_sign_key_event(
+    seed: TestingKeyEventSeed, preimage: bytes | bytearray, context: str
+) -> bytes: ...
+
 # -- SQLite page-cache configuration (§17.6) --
 
 def configure_sqlite_page_cache() -> None: ...

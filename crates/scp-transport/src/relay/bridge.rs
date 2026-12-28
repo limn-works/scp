@@ -1584,16 +1584,20 @@ mod composite_tests {
         let identity = registrant()?;
         let (state, now) = resolved(&identity)?;
         let rotated = registrant()?.rotate(4)?;
-        let (rotated_state, _) = resolved(&rotated)?;
+        // Resolved at the same `now`: a state resolved after the verifier's
+        // clock reads as stale (`FreshState::check`).
+        let rotated_state = rotated.resolved_at(now)?;
         for (who, state, seed) in [
             (&identity, &state, 9),
             (&identity, &state, 1),
             (&rotated, &rotated_state, ACTIVE),
         ] {
-            assert!(matches!(
-                verify_composite_bridge_registration(&signed_by(who, seed, now)?, state, now),
-                Err(BridgeAuthError::InvalidSignature(_))
-            ));
+            let verdict =
+                verify_composite_bridge_registration(&signed_by(who, seed, now)?, state, now);
+            assert!(
+                matches!(verdict, Err(BridgeAuthError::InvalidSignature(_))),
+                "seed {seed}: {verdict:?}"
+            );
             assert_eq!(
                 sign_composite_bridge_registration(&key(seed)?, state, now).await,
                 Err(CompositeBridgeSignError::NotCurrentActive)

@@ -79,6 +79,7 @@ use std::sync::OnceLock;
 use pyo3::prelude::*;
 
 pub mod bridge_adapters;
+pub mod composite_host;
 pub mod custody;
 pub mod discovery;
 pub mod error;
@@ -245,7 +246,7 @@ pub fn scp_core_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     mlkem1024p384_host::register_mlkem1024p384_host(m)?;
     // The composite signing helpers a host custody signs with (PQ-011
     // criterion 7, `09-security-model.md` §9.5 "Keys from seeds").
-    custody::register_composite_host(m)?;
+    composite_host::register_composite_host(m)?;
     // The testing-only key-event seed helpers (`17-persistence-and-storage.md`
     // §17.8); never in a release wheel, which builds without `testing`.
     #[cfg(feature = "testing")]

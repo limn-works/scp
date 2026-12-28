@@ -36,6 +36,7 @@ import {
   COMPOSITE_VECTOR_PUBLIC_SHA256,
   COMPOSITE_VECTOR_SEED,
   CompositeKeys,
+  MlKemKeys,
 } from "./host-seed-keys";
 import { napiSuite } from "./napi-guard";
 
@@ -74,8 +75,8 @@ async function rejectionCode(p: Promise<unknown>): Promise<string | undefined> {
 }
 
 // ---------------------------------------------------------------------------
-// Real-Ed25519 custody provider backed by node:crypto, with composite keys
-// held as seeds the SDK helpers run
+// Real-Ed25519 custody provider backed by node:crypto, with composite and
+// MLKEM1024-P384 keys held as seeds the SDK helpers run
 // ---------------------------------------------------------------------------
 
 /** A host fault the fixture can inject into its pseudonym results. */
@@ -86,6 +87,8 @@ class CryptoKeychain implements KeyCustodyProvider {
   #seeds = new Map<string, Uint8Array>();
   /** Composite signing keys, held as seeds (spec §17.8). */
   #composite = new CompositeKeys();
+  /** MLKEM1024-P384 HPKE keys, held as seeds (spec §17.8). */
+  #kem = new MlKemKeys();
   // Key id -> the role generateKeypair minted it in.
   #roles = new Map<string, CustodyKeyRole>();
   #next = 1;
@@ -96,13 +99,14 @@ class CryptoKeychain implements KeyCustodyProvider {
   }
 
   generateKeypair(keyType: CustodyKeyType, role: CustodyKeyRole): string {
-    if (keyType !== "ed25519" && keyType !== "composite-signing") {
-      throw new Error(`this keychain holds ed25519 and composite-signing keys, not ${keyType}`);
-    }
     const kid = String(this.#next++);
     this.#roles.set(kid, role);
     if (keyType === "composite-signing") {
       this.#composite.generate(kid);
+      return kid;
+    }
+    if (keyType === "hpke-mlkem1024-p384") {
+      this.#kem.generate(kid);
       return kid;
     }
     const { privateKey } = crypto.generateKeyPairSync("ed25519");
@@ -135,7 +139,9 @@ class CryptoKeychain implements KeyCustodyProvider {
 
   signComposite(keyId: string, message: Uint8Array, context: string): Uint8Array {
     if (this.#composite.has(keyId)) return this.#composite.sign(keyId, message, context);
-    if (this.#seeds.has(keyId)) throw new Error(`key ${keyId} is not a composite-signing key`);
+    if (this.#seeds.has(keyId) || this.#kem.has(keyId)) {
+      throw new Error(`key ${keyId} is not a composite-signing key`);
+    }
     throw new KeyNotFoundError(`unknown key id: ${keyId}`);
   }
 
@@ -145,6 +151,13 @@ class CryptoKeychain implements KeyCustodyProvider {
   }
 
   getPublicKey(keyId: string): CustodyPublicKey {
+    if (this.#kem.has(keyId)) {
+      return {
+        keyType: "hpke-mlkem1024-p384",
+        publicKey: this.#kem.publicKey(keyId),
+        role: this.#role(keyId),
+      };
+    }
     if (this.#composite.has(keyId)) {
       return {
         keyType: "composite-signing",
@@ -170,10 +183,12 @@ class CryptoKeychain implements KeyCustodyProvider {
   destroyKey(keyId: string): void {
     this.#seeds.delete(keyId);
     this.#composite.delete(keyId);
+    this.#kem.delete(keyId);
     this.#roles.delete(keyId);
   }
 
-  decapsulate(keyId: string): Uint8Array {
+  decapsulate(keyId: string, enc: Uint8Array): Uint8Array {
+    if (this.#kem.has(keyId)) return this.#kem.decapsulate(keyId, enc);
     if (this.#seeds.has(keyId) || this.#composite.has(keyId)) {
       throw new Error(`key ${keyId} is not an MLKEM1024-P384 key`);
     }

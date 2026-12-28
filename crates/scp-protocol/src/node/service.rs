@@ -1125,9 +1125,14 @@ mod tests {
         ))
     }
 
-    /// `identifier ‖ BE64(1) ‖ BE32(count)`.
+    /// `IDENTIFIER ‖ BE64(1) ‖ BE32(count)`.
     fn header(count: u32) -> Vec<u8> {
-        let mut fields = IDENTIFIER.as_bytes().to_vec();
+        header_of(IDENTIFIER, count)
+    }
+
+    /// `identifier ‖ BE64(1) ‖ BE32(count)`.
+    fn header_of(identifier: Identifier, count: u32) -> Vec<u8> {
+        let mut fields = identifier.as_bytes().to_vec();
         fields.extend_from_slice(&1u64.to_be_bytes());
         fields.extend_from_slice(&count.to_be_bytes());
         fields
@@ -1199,12 +1204,19 @@ mod tests {
     #[test]
     fn a_fresh_identity_signs_its_record_with_no_network_read() -> TestResult {
         let original = record(1, entries())?;
+        // One signature: composite signing is hedged, so a second signing
+        // gives other bytes.
+        let signature = signature(ACTIVE, &original)?;
         let written = encode_service_record_frame(
             encode_service_record(&original)?,
-            &signature(ACTIVE, &original)?,
+            &signature,
             &identity()?.retained()?,
         )?;
-        assert_eq!(written.frame(), served_frame(ACTIVE, &original)?.as_slice());
+        assert_eq!(
+            written.frame(),
+            served_with(&original, &signature)?.as_slice()
+        );
+        decode_service_record_frame(written.frame())?.verify(&resolved()?)?;
         Ok(())
     }
 
@@ -1400,7 +1412,7 @@ mod tests {
 
     #[test]
     fn a_value_with_bytes_before_the_signature_is_refused() -> TestResult {
-        let mut fields = encode_service_record(&record(1, entries())?)?
+        let mut fields = encode_service_record(&record_of(IDENTIFIER, 1, entries()))?
             .fields()
             .to_vec();
         fields.push(0);
@@ -1474,7 +1486,7 @@ mod tests {
         );
         let empty = record(1, vec![entry("", "", ""), entry("", "", "")])?;
         let encoded = encode_service_record(&empty)?;
-        let mut exact = header(2);
+        let mut exact = header_of(identity()?.identifier, 2);
         exact.extend_from_slice(&[0; 2 * MIN_ENTRY_LEN]);
         assert_eq!(encoded.fields(), exact.as_slice());
         let decoded = decode_service_record_frame(&served_frame(ACTIVE, &empty)?)?;
@@ -1488,7 +1500,10 @@ mod tests {
     #[test]
     fn a_record_with_no_entries_signs_decodes_and_verifies() -> TestResult {
         let none = record(1, Vec::new())?;
-        assert_eq!(encode_service_record(&none)?.fields(), header(0).as_slice());
+        assert_eq!(
+            encode_service_record(&none)?.fields(),
+            header_of(identity()?.identifier, 0).as_slice()
+        );
         let read = verified(&none)?;
         assert_eq!(read.entries(), []);
         assert_eq!(read.node_urls(), [] as [NodeUrl; 0]);
@@ -1530,7 +1545,7 @@ mod tests {
             .iter()
             .map(|text| 4 + text.len())
             .sum();
-        let mut fields = encode_service_record(&record(1, vec![only])?)?
+        let mut fields = encode_service_record(&record_of(IDENTIFIER, 1, vec![only]))?
             .fields()
             .to_vec();
         assert_eq!(fields.len(), RECORD_HEADER_LEN + strings);
@@ -1562,8 +1577,14 @@ mod tests {
     fn a_signature_field_with_nonzero_fill_is_refused() -> TestResult {
         let original = record(4, entries())?;
         let mut bytes = served_frame(ACTIVE, &original)?;
+        // A composite signature fills all 4,730 bytes, so the field becomes
+        // a `len` of 0, which reads, and then that field with its last fill
+        // byte set.
+        let at = bytes.len() - SIGNATURE_LEN;
+        bytes[at..].fill(0);
+        assert!(decode_service_record_frame(&bytes).is_ok());
         let last = bytes.len() - 1;
-        bytes[last] ^= 1;
+        bytes[last] = 1;
         assert!(matches!(
             decode_service_record_frame(&bytes),
             Err(ServiceRecordDecodeError::SignatureField(_))

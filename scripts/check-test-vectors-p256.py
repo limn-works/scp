@@ -738,11 +738,12 @@ def self_test(generated: str) -> int:
     # A file no list names: it cites spec 25 and asserts a drifted value.
     new_path = "crates/scp-new/tests/new_vectors.rs"
     new_file = f'// spec 25 Vector 1\nconst V: &str = "{planted_literal}";\n'
-    # The last `concat!` piece of Vector 20's preimage is shorter than 32
+    # The last `concat!` piece of Vector 153's `M'` is shorter than 32
     # characters, so only the joined literal can catch a change to it.
-    kc_path = "crates/scp-protocol/src/crypto/key_continuity.rs"
+    kc_path = "crates/scp-crypto/src/composite.rs"
     kc_source = rust_tests[kc_path]
-    assert kc_source.count('"800512",') == 1, "Vector 20's last concat! piece moved"
+    kc_piece = '"d481c7e586c39ac1ed",'
+    assert kc_source.count(kc_piece) == 1, "Vector 153's last concat! piece moved"
     uncited = f'const V: &str = "{literal}";\n'
     # An unclosed `concat!(` over many empty pieces: a regex whose pieces can
     # share whitespace two ways backtracks exponentially on it.
@@ -796,11 +797,14 @@ def self_test(generated: str) -> int:
             problems(generated, spec, {**rust_tests, new_path: new_file}),
             f"{new_path}:2 ",
         ),
-        "a changed digit in the last concat! piece of Vector 20's preimage": (
+        "a changed digit in the last concat! piece of Vector 153's M'": (
             problems(
                 generated,
                 spec,
-                {**rust_tests, kc_path: kc_source.replace('"800512",', '"800513",')},
+                {
+                    **rust_tests,
+                    kc_path: kc_source.replace(kc_piece, '"d481c7e586c39ac1ee",'),
+                },
             ),
             f"{kc_path}:",
         ),
@@ -910,9 +914,14 @@ def self_test(generated: str) -> int:
             "vector_152",
         ),
     }
-    fixture = read_signature_fixture() or b""
+    # One hex digit inside the first signature, past its two-byte length, so
+    # the planted file keeps the fixture's shape and only its digest differs.
+    fixture = (read_signature_fixture() or b"").decode()
+    first_value = fixture.index('": "', fixture.index('"signatures"')) + len('": "')
+    planted_fixture = flip_hex_digit(fixture, first_value + 8).encode()
+    assert planted_fixture != fixture.encode(), "the planted fixture is the fixture"
     cases["a composite signature fixture with one changed byte"] = (
-        signature_fixture_problems(generated, fixture.replace(b'"0', b'"1', 1)),
+        signature_fixture_problems(generated, planted_fixture),
         "composite_signatures.json",
     )
     missed = [

@@ -317,16 +317,21 @@ class JoinFromWelcomeTest {
                 // custody; a DID-only handle hard-fails at the derivation seam
                 // BEFORE the single-use KeyPackage is consumed — the bogus
                 // reservation id and the sealed bundle's bytes are never
-                // reached. contextId / creatorDid are valid so the join gets
-                // past boundary validation to the custody seam.
+                // reached. contextId / creatorDid are valid and `enc` is a
+                // well-formed 1,665-byte MLKEM1024-P384 encapsulation, so the
+                // join gets past boundary validation to the custody seam.
                 val custodied = scp.identityCreateInMemory()
                 val loaded = scp.identityLoad(custodied.did())
+                val wellFormedEnc =
+                    uniffi.scp.testingMlkem1024p384Encapsulate(
+                        uniffi.scp.mlkem1024p384PublicKey(ByteArray(32) { 0x5A }),
+                    ).enc
 
                 val sealed =
                     SealedInvitation(
                         contextId = HEX_CONTEXT_ID,
                         creatorDid = CREATOR_DID,
-                        enc = "not-a-real-enc".toByteArray(),
+                        enc = wellFormedEnc,
                         ciphertext = "not-a-real-welcome".toByteArray(),
                     )
 

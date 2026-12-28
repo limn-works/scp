@@ -1664,6 +1664,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let identity = incept(1, 2, 3)?;
         let state = identity.resolved()?;
+        // Read before `now`: a state read after it is not fresh at `now`.
+        let rotated = identity.clone().rotate(4)?.resolved()?;
         let now = SystemTime::now();
         let (reg, dereg) = signed_messages(&identity)?;
         let here = relay("wss://r.example");
@@ -1681,7 +1683,6 @@ mod tests {
             verify_push_deregistration(&dereg, &elsewhere, &state, now),
             refused
         );
-        let rotated = identity.rotate(4)?.resolved()?;
         assert_eq!(
             verify_push_registration(&reg, &here, &rotated, now),
             refused

@@ -39,7 +39,7 @@ fn with_member(name: &str, value: Value) -> Result<Vec<u8>, Box<dyn std::error::
 #[test]
 fn vector_111_c_parses_and_hashes() -> TestResult {
     let c = VECTOR_111_C.as_bytes();
-    assert_eq!(c.len(), 2270);
+    assert_eq!(c.len(), 2206);
     assert_eq!(hex::encode(Sha256::digest(c)), VECTOR_111_PARAMS_HASH);
     let params = ContextParams::from_wire(c)?;
     assert_eq!(params.outlets.len(), 1);

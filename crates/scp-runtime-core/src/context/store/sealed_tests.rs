@@ -148,6 +148,35 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// The length of one piece [`wrap_pieces_in`] looks for.
+const WRAP_PIECE: usize = 64;
+
+/// How many of `wrap`'s 64-byte pieces `haystack` holds, and how many there
+/// are. A 6,445-byte wrap passes one 4,096-byte page, so SQLite stores it on
+/// overflow pages, each beginning with a 4-byte pointer: the wrap is never
+/// one run of bytes in the file, and each page break splits at most one
+/// piece.
+fn wrap_pieces_in(haystack: &[u8], wrap: &StoredWrap) -> (usize, usize) {
+    let pieces: Vec<&[u8]> = wrap.as_bytes().chunks(WRAP_PIECE).collect();
+    let found = pieces
+        .iter()
+        .filter(|piece| contains(haystack, piece))
+        .count();
+    (found, pieces.len())
+}
+
+/// `haystack` holds `wrap`: every piece but those the at most three page
+/// breaks of a wrap's span split.
+fn holds_wrap(haystack: &[u8], wrap: &StoredWrap) -> bool {
+    let (found, total) = wrap_pieces_in(haystack, wrap);
+    found + 3 >= total
+}
+
+/// `haystack` holds no piece of `wrap`.
+fn holds_no_part_of(haystack: &[u8], wrap: &StoredWrap) -> bool {
+    wrap_pieces_in(haystack, wrap).0 == 0
+}
+
 /// A new storage key, a stand-in wrap of it, and the key's bytes.
 fn rotation() -> (StorageKey, StoredWrap, [u8; 32]) {
     let (new_key, bytes) = random_key();
@@ -606,20 +635,17 @@ fn rotation_leaves_no_old_wrap_bytes() -> TestResult {
         store.put(ObjectKind::Chain, &format!("entry/{i}"), &[0x11; 200])?;
     }
     assert!(
-        contains(&file_bytes(&fixture.path), fixture.wrap0.as_bytes()),
+        holds_wrap(&file_bytes(&fixture.path), &fixture.wrap0),
         "control"
     );
     let (new_key, wrap1, _) = rotation();
     store.rotate(new_key, &wrap1)?;
     let bytes = file_bytes(&fixture.path);
-    assert!(contains(&bytes, wrap1.as_bytes()), "the new wrap is stored");
-    assert!(
-        !contains(&bytes, fixture.wrap0.as_bytes()),
-        "old wrap found"
-    );
+    assert!(holds_wrap(&bytes, &wrap1), "the new wrap is stored");
+    assert!(holds_no_part_of(&bytes, &fixture.wrap0), "old wrap found");
     drop(store);
     assert!(
-        !contains(&file_bytes(&fixture.path), fixture.wrap0.as_bytes()),
+        holds_no_part_of(&file_bytes(&fixture.path), &fixture.wrap0),
         "old wrap found after close"
     );
     Ok(())
@@ -1317,14 +1343,11 @@ fn reopen_after_crash_leaves_no_old_wrap_bytes() -> TestResult {
     let crashed = fixture.path.with_file_name("crashed.db");
     copy_as_crashed(&fixture.path, &crashed)?;
     drop(store);
-    assert!(
-        contains(&file_bytes(&crashed), fixture.wrap0.as_bytes()),
-        "control"
-    );
+    assert!(holds_wrap(&file_bytes(&crashed), &fixture.wrap0), "control");
 
     let (asked, store) = reopen(&crashed, &[(wrap1, key1)])?;
     assert_eq!((asked, store.state_key_seq()), (1, 1));
-    assert!(!contains(&file_bytes(&crashed), fixture.wrap0.as_bytes()));
+    assert!(holds_no_part_of(&file_bytes(&crashed), &fixture.wrap0));
     Ok(())
 }
 
@@ -1347,14 +1370,11 @@ fn crash_between_delete_and_truncate_leaves_no_old_wrap_bytes() -> TestResult {
     let crashed = fixture.path.with_file_name("crashed.db");
     copy_as_crashed(&fixture.path, &crashed)?;
     drop(store);
-    assert!(
-        contains(&file_bytes(&crashed), fixture.wrap0.as_bytes()),
-        "control"
-    );
+    assert!(holds_wrap(&file_bytes(&crashed), &fixture.wrap0), "control");
 
     let (asked, store) = reopen(&crashed, &[(wrap1, key1)])?;
     assert_eq!((asked, store.state_key_seq()), (1, 1));
-    assert!(!contains(&file_bytes(&crashed), fixture.wrap0.as_bytes()));
+    assert!(holds_no_part_of(&file_bytes(&crashed), &fixture.wrap0));
     for i in 0..5 {
         assert!(
             store

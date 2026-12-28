@@ -25928,7 +25928,7 @@ mod tests {
                 scp_ffi_common::callback_custody::signature_context_name(SignatureContext::Leaf)
             )]
         );
-        let signs = host.calls("sign");
+        let signs = host.calls("sign_composite");
         assert!(matches!(
             custody
                 .sign_composite(&composite_key, b"m", SignatureContext::Recovery)
@@ -25936,7 +25936,7 @@ mod tests {
             Err(scp_platform::error::PlatformError::CustodyError(_))
         ));
         assert_eq!(
-            host.calls("sign"),
+            host.calls("sign_composite"),
             signs,
             "the recovery context never reaches the host"
         );
@@ -26029,7 +26029,7 @@ mod tests {
             sig.signature(),
         )
         .expect("verifies");
-        assert_eq!(host.calls("sign"), 1);
+        assert_eq!(host.calls("sign_composite"), 1);
 
         let lookups = host.calls("get_public_key");
         assert!(matches!(
@@ -26039,7 +26039,7 @@ mod tests {
             Err(scp_platform::error::PlatformError::KeyNotFound)
         ));
         assert_eq!(
-            (host.calls("sign"), host.calls("get_public_key")),
+            (host.calls("sign_composite"), host.calls("get_public_key")),
             (1, lookups),
             "no host call for an id with no record"
         );
@@ -26131,7 +26131,7 @@ mod tests {
                 .await,
             Err(PlatformError::KeyNotFound)
         ));
-        assert_eq!(host.calls("sign"), 1);
+        assert_eq!(host.calls("sign_composite"), 1);
 
         let transport = CallbackKeyCustody::new_for_test(Box::new(FakeHostProvider {
             host: Arc::clone(&host),
@@ -26152,7 +26152,7 @@ mod tests {
                 .await,
             Err(PlatformError::CustodyError(_))
         ));
-        assert_eq!(host.calls("sign"), 2);
+        assert_eq!(host.calls("sign_composite"), 2);
     }
 
     /// `generate_keypair` asks the host for an operational key and
@@ -26222,7 +26222,7 @@ mod tests {
             Err(KeyEventSignError::Unsupported(_))
         ));
         assert_eq!(host.calls("generate_keypair"), 0);
-        assert_eq!(host.calls("sign"), 0);
+        assert_eq!(host.calls("sign") + host.calls("sign_composite"), 0);
         // The bridge never names a key-event type to the host.
         assert!(matches!(
             crate::CustodyKeyType::try_from(KeyType::CompositeKeyEvent),
@@ -26259,7 +26259,11 @@ mod tests {
             ),
             "{refused:?}"
         );
-        assert_eq!(host.calls("sign"), 0, "the refusal makes no host call");
+        assert_eq!(
+            host.calls("sign") + host.calls("sign_composite"),
+            0,
+            "the refusal makes no host call"
+        );
     }
 
     /// Spec §17.3: every operation that changes a callback custody
@@ -32793,7 +32797,10 @@ mod tests {
     /// with a multi-key store, modelling a platform custody (e.g. Secure
     /// Enclave). A composite key is a stored seed signed through
     /// `sign_with_composite_seed`, as a host with no composite signer does
-    /// (`17-persistence-and-storage.md` §17.8). It
+    /// (`17-persistence-and-storage.md` §17.8). An MLKEM1024-P384 key is a
+    /// stored seed that `get_public_key` and `decapsulate` read through the
+    /// `mlkem1024p384_public_key` and `mlkem1024p384_decapsulate` exports, as
+    /// a host with no KEM of its own does. It
     /// supports every required protocol method so `identity_create_with_custody`
     /// (which runs `DidDht::create`) and `scpid_sign` (which signs + exposes the
     /// public key) both work. Signatures are real, so a signed SCPID response
@@ -32806,6 +32813,8 @@ mod tests {
         /// The composite signing keys' seeds, by key id.
         composite:
             std::sync::Mutex<std::collections::HashMap<String, zeroize::Zeroizing<[u8; 32]>>>,
+        /// The MLKEM1024-P384 keys' seeds, by key id.
+        kem: std::sync::Mutex<std::collections::HashMap<String, zeroize::Zeroizing<[u8; 32]>>>,
         next: std::sync::atomic::AtomicU64,
         fault: HostFault,
         /// Every (identity key id, context, epoch) a derivation call received;
@@ -32859,6 +32868,7 @@ mod tests {
             Self {
                 keys: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 composite: std::sync::Mutex::new(std::collections::HashMap::new()),
+                kem: std::sync::Mutex::new(std::collections::HashMap::new()),
                 next: std::sync::atomic::AtomicU64::new(1),
                 fault,
                 received: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -32888,10 +32898,29 @@ mod tests {
                 .cloned()
         }
 
+        /// The seed of MLKEM1024-P384 key `key_id`, or `None` when the host
+        /// holds no KEM key under that id.
+        fn kem_seed(&self, key_id: &str) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+            self.kem.lock().expect("kem mutex").get(key_id).cloned()
+        }
+
+        /// The role `key_id` was minted in.
+        fn role_of(&self, key_id: &str) -> Result<crate::CustodyKeyRole, ScpError> {
+            self.roles
+                .lock()
+                .expect("role mutex")
+                .get(key_id)
+                .copied()
+                .ok_or_else(|| ScpError::Crypto {
+                    msg: format!("host holds key {key_id} without a recorded role"),
+                    code: codes::CRYPTO_4001.to_owned(),
+                })
+        }
+
         /// Fails with the contract's key-not-found signal unless the host
-        /// holds a composite or Ed25519 key under `key_id`.
+        /// holds a composite, MLKEM1024-P384 or Ed25519 key under `key_id`.
         fn held(&self, key_id: &str) -> Result<(), ScpError> {
-            if self.composite_seed(key_id).is_some() {
+            if self.composite_seed(key_id).is_some() || self.kem_seed(key_id).is_some() {
                 return Ok(());
             }
             self.key_for(key_id).map(drop)
@@ -32981,34 +33010,25 @@ mod tests {
             &self,
             key_id: String,
         ) -> Result<crate::CustodyPublicKey, ScpError> {
+            if let Some(seed) = self.kem_seed(&key_id) {
+                return Ok(crate::CustodyPublicKey {
+                    key_type: crate::CustodyKeyType::HpkeMlKem1024P384,
+                    public_key: crate::mlkem1024p384_host::mlkem1024p384_public_key(seed.to_vec())?,
+                    role: self.role_of(&key_id)?,
+                });
+            }
             if let Some(seed) = self.composite_seed(&key_id) {
                 return Ok(crate::CustodyPublicKey {
                     key_type: crate::CustodyKeyType::CompositeSigning,
                     public_key: super::composite_public_key(seed.to_vec())?,
-                    role: self
-                        .roles
-                        .lock()
-                        .expect("role mutex")
-                        .get(&key_id)
-                        .copied()
-                        .expect("every composite key has a recorded role"),
+                    role: self.role_of(&key_id)?,
                 });
             }
             let sk = self.key_for(&key_id)?;
-            let role = self
-                .roles
-                .lock()
-                .expect("role mutex")
-                .get(&key_id)
-                .copied()
-                .ok_or_else(|| ScpError::Crypto {
-                    msg: format!("host holds key {key_id} without a recorded role"),
-                    code: codes::CRYPTO_4001.to_owned(),
-                })?;
             Ok(crate::CustodyPublicKey {
                 key_type: crate::CustodyKeyType::Ed25519,
                 public_key: sk.verifying_key().to_bytes().to_vec(),
-                role,
+                role: self.role_of(&key_id)?,
             })
         }
 
@@ -33021,6 +33041,7 @@ mod tests {
                 .lock()
                 .expect("composite mutex")
                 .remove(&key_id);
+            self.kem.lock().expect("kem mutex").remove(&key_id);
             self.roles.lock().expect("role mutex").remove(&key_id);
             Ok(())
         }
@@ -33035,24 +33056,27 @@ mod tests {
             // distinct (a fresh `#0`, `#active`, … per identity).
             let mut seed = [0u8; 32];
             rand::rngs::OsRng.fill_bytes(&mut seed);
-            if matches!(key_type, crate::CustodyKeyType::CompositeSigning) {
-                let id = self.next_key_id();
-                self.composite
-                    .lock()
-                    .expect("composite mutex")
-                    .insert(id.clone(), zeroize::Zeroizing::new(seed));
-                self.roles
-                    .lock()
-                    .expect("role mutex")
-                    .insert(id.clone(), role);
-                return Ok(id);
-            }
-            let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
             let id = self.next_key_id();
-            self.keys
-                .lock()
-                .expect("keystore mutex")
-                .insert(id.clone(), sk);
+            match key_type {
+                crate::CustodyKeyType::CompositeSigning => {
+                    self.composite
+                        .lock()
+                        .expect("composite mutex")
+                        .insert(id.clone(), zeroize::Zeroizing::new(seed));
+                }
+                crate::CustodyKeyType::HpkeMlKem1024P384 => {
+                    self.kem
+                        .lock()
+                        .expect("kem mutex")
+                        .insert(id.clone(), zeroize::Zeroizing::new(seed));
+                }
+                crate::CustodyKeyType::Ed25519 => {
+                    self.keys
+                        .lock()
+                        .expect("keystore mutex")
+                        .insert(id.clone(), ed25519_dalek::SigningKey::from_bytes(&seed));
+                }
+            }
             self.roles
                 .lock()
                 .expect("role mutex")
@@ -33060,13 +33084,16 @@ mod tests {
             Ok(id)
         }
 
-        async fn decapsulate(&self, key_id: String, _enc: Vec<u8>) -> Result<Vec<u8>, ScpError> {
-            // This host mints no MLKEM1024-P384 key; an unknown id is not found.
-            self.held(&key_id)?;
-            Err(ScpError::Crypto {
-                msg: format!("key {key_id} is not an MLKEM1024-P384 key"),
-                code: codes::CRYPTO_4001.to_owned(),
-            })
+        async fn decapsulate(&self, key_id: String, enc: Vec<u8>) -> Result<Vec<u8>, ScpError> {
+            let Some(seed) = self.kem_seed(&key_id) else {
+                // A signing key refuses to decapsulate; an unknown id is not found.
+                self.held(&key_id)?;
+                return Err(ScpError::Crypto {
+                    msg: format!("key {key_id} is not an MLKEM1024-P384 key"),
+                    code: codes::CRYPTO_4001.to_owned(),
+                });
+            };
+            crate::mlkem1024p384_host::mlkem1024p384_decapsulate(seed.to_vec(), enc)
         }
 
         async fn derive_pseudonym(

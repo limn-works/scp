@@ -25,8 +25,9 @@ use super::*;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// `MAX_EVENT_BYTES` (`09-security-model.md` §9.18.17).
-const MAX_EVENT: usize = 65_536;
+/// `MAX_EVENT_BYTES` (`09-security-model.md` §9.18.17), read from the
+/// constant the store's decoder checks.
+const MAX_EVENT: usize = scp_kel::constants::MAX_EVENT_BYTES as usize;
 
 /// SHA-256 of 64 bytes of `0xc1`, as lowercase hex.
 const C1_COMPONENT: &str = "4891e00a13c5813f53b9e832a034ece86ff4dd143dd876287c830949e0f31115";
@@ -394,8 +395,8 @@ fn synced_member_round_trips_entry_record_and_max_event() -> TestResult {
     Ok(())
 }
 
-/// A host that stores 65,535 bytes of a 65,536-byte event fails the set's
-/// read-back, so the platform write fails.
+/// A host that stores one byte less of a `MAX_EVENT_BYTES` event fails the
+/// set's read-back, so the platform write fails.
 #[test]
 fn synced_member_truncating_host_fails_read_back() -> TestResult {
     let device = Device::new(false);

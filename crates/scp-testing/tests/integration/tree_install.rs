@@ -21,7 +21,7 @@ use scp_crypto::SignError;
 use scp_crypto::SignatureContext;
 use scp_crypto::composite::{CompositePublicKey, CompositeSigningKey};
 use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
-use scp_crypto::signature_field::ScpSignature;
+use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature};
 use scp_did::{DID, Identifier, NodeUrl};
 use scp_event_log::leaf::{Actor, ContextLeafInputs, Event};
 use scp_event_log::payload::{KeyPositionRecordedPayload, MembershipChangePayload, encode_payload};
@@ -468,11 +468,26 @@ fn branch_frames(branches: &[&Identity], from: usize) -> TestResult<ContestedBra
     Ok(ContestedBranches::new(vec![(identifier, frames)])?)
 }
 
-/// `bytes` with its last byte changed: the last event's signature field no
-/// longer verifies.
+/// `bytes` with the first signature byte of the frame's last signature
+/// field changed: the frame still decodes, and the last event's signature
+/// no longer verifies. The field is the frame's last
+/// [`SCP_SIGNATURE_BYTES`]: a `BE16` length, the signature, then a zero fill
+/// the decoder requires, so a change in the fill would refuse the frame at
+/// decode instead.
 fn corrupted(mut bytes: Vec<u8>) -> TestResult<Vec<u8>> {
-    let last = bytes.last_mut().ok_or("an empty frame")?;
-    *last ^= 0x01;
+    let field = bytes
+        .len()
+        .checked_sub(SCP_SIGNATURE_BYTES)
+        .ok_or("a frame shorter than one signature field")?;
+    let length: [u8; 2] = bytes
+        .get(field..field + 2)
+        .ok_or("no signature length")?
+        .try_into()?;
+    if u16::from_be_bytes(length) == 0 {
+        return Err("the frame's last field is not a signature".into());
+    }
+    let first = bytes.get_mut(field + 2).ok_or("no signature byte")?;
+    *first ^= 0x01;
     Ok(bytes)
 }
 

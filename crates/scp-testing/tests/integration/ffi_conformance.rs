@@ -68,6 +68,10 @@ const PYO3_P256_HOST: &str = include_str!("../../../../crates/scp-ffi/src/p256_h
 // functions each bridge exports from its own `mlkem1024p384_host.rs`.
 const PYO3_MLKEM1024P384_HOST: &str =
     include_str!("../../../../crates/scp-ffi/src/mlkem1024p384_host.rs");
+// Composite signing custody-host helpers (§9.5, §17.8): module-level free
+// functions the PyO3 and napi-rs bridges export from their own
+// `composite_host.rs` (UniFFI exports them from `bridge.rs`).
+const PYO3_COMPOSITE_HOST: &str = include_str!("../../../../crates/scp-ffi/src/composite_host.rs");
 const PYO3_PUSH: &str = include_str!("../../../../crates/scp-ffi/src/push.rs");
 // SQLite page-cache configuration (§17.6): a module-level free function each
 // bridge exports from its own `sqlite_page_cache.rs`.
@@ -121,6 +125,8 @@ const NAPI_SERVER: &str = include_str!("../../../../crates/scp-ffi/napi/src/serv
 const NAPI_P256_HOST: &str = include_str!("../../../../crates/scp-ffi/napi/src/p256_host.rs");
 const NAPI_MLKEM1024P384_HOST: &str =
     include_str!("../../../../crates/scp-ffi/napi/src/mlkem1024p384_host.rs");
+const NAPI_COMPOSITE_HOST: &str =
+    include_str!("../../../../crates/scp-ffi/napi/src/composite_host.rs");
 const NAPI_PUSH: &str = include_str!("../../../../crates/scp-ffi/napi/src/push.rs");
 const NAPI_SQLITE_PAGE_CACHE: &str =
     include_str!("../../../../crates/scp-ffi/napi/src/sqlite_page_cache.rs");
@@ -713,6 +719,7 @@ fn pyo3_sources() -> Vec<&'static str> {
         PYO3_OUTLET_STREAM,
         PYO3_P256_HOST,
         PYO3_MLKEM1024P384_HOST,
+        PYO3_COMPOSITE_HOST,
         PYO3_PUSH,
         PYO3_SQLITE_PAGE_CACHE,
     ]
@@ -737,6 +744,7 @@ fn napi_sources() -> Vec<&'static str> {
         NAPI_SERVER,
         NAPI_P256_HOST,
         NAPI_MLKEM1024P384_HOST,
+        NAPI_COMPOSITE_HOST,
         NAPI_PUSH,
         NAPI_SQLITE_PAGE_CACHE,
     ]

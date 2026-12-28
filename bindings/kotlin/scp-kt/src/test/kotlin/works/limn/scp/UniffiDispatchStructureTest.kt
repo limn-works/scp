@@ -83,7 +83,7 @@ class UniffiDispatchStructureTest {
         assertEquals(emptyList(), outside, "call each UniFFI free function inside callNative or callNativeBlocking")
     }
 
-    // A UniFFI free function imported by name escapes the check above. The four imported today
+    // A UniFFI free function imported by name escapes the check above. The six imported today
     // are synchronous Rust functions (no `async fn`), so none of them suspends.
     @Test
     fun `no other UniFFI free function is imported by name`() {
@@ -94,10 +94,12 @@ class UniffiDispatchStructureTest {
                 }.toSet()
         assertEquals(
             setOf(
+                "import uniffi.scp.compositePublicKey",
                 "import uniffi.scp.mlkem1024p384Decapsulate",
                 "import uniffi.scp.mlkem1024p384PublicKey",
                 "import uniffi.scp.p256PseudonymPoint",
                 "import uniffi.scp.p256SoftwarePseudonymPoint",
+                "import uniffi.scp.signWithCompositeSeed",
             ),
             imported,
         )

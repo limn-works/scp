@@ -2877,32 +2877,28 @@ mod tests {
         .await
     }
 
-    /// A derive source must be a composite identity key (§9.10.4.A). An
-    /// operational composite key (minted by `generate_operational`, or
-    /// recorded as operational) is `NotIdentityKey`: its type alone would
-    /// pass it. An Ed25519 identity key is `WrongKeyType`. None reaches the
-    /// host's derive, and a derive caches nothing.
+    /// A derive source must be an Ed25519 identity key, as on main's
+    /// production identity path. An operational Ed25519 key (minted by
+    /// `generate_operational`, or recorded as operational) is
+    /// `NotIdentityKey`: its type alone would pass it. A composite identity
+    /// key is `WrongKeyType`. None reaches the host's derive, and a derive
+    /// caches nothing.
     #[tokio::test]
     async fn derivation_needs_an_identity_source() {
         let point = p256(0xC1).public_key().to_compressed().to_vec();
         let registry = CallbackKeyRegistry::unrecorded();
-        let (_, c) = composite(0xC2);
-        live(
-            &registry,
-            1,
-            RegisteredKey::CompositeSigning(c.clone()),
-            KeyRole::Identity,
-        );
+        let e = ed(0xC2).verifying_key();
+        live(&registry, 1, RegisteredKey::Ed25519(e), KeyRole::Identity);
         live(
             &registry,
             2,
-            RegisteredKey::CompositeSigning(c),
+            RegisteredKey::Ed25519(e),
             KeyRole::Operational,
         );
         live(
             &registry,
             4,
-            RegisteredKey::Ed25519(ed(0xC1).verifying_key()),
+            RegisteredKey::CompositeSigning(composite(0xC1).1),
             KeyRole::Identity,
         );
         let host_derives = AtomicUsize::new(0);
@@ -2911,21 +2907,22 @@ mod tests {
             matches!(operational, Err(PlatformError::NotIdentityKey)),
             "{operational:?}"
         );
-        let ed_identity = derive_from(&registry, 4, Some(0), point.clone(), &host_derives).await;
+        let composite_identity =
+            derive_from(&registry, 4, Some(0), point.clone(), &host_derives).await;
         assert!(
             matches!(
-                ed_identity,
+                composite_identity,
                 Err(PlatformError::WrongKeyType {
-                    expected: KeyType::CompositeSigning,
-                    actual: KeyType::Ed25519
+                    expected: KeyType::Ed25519,
+                    actual: KeyType::CompositeSigning
                 })
             ),
-            "{ed_identity:?}"
+            "{composite_identity:?}"
         );
         // A key recorded as operational never derives, and its record
         // refuses it before any host call; so does a key-event record.
         let (recorded, _store) = seeded(&[
-            (5, KeyType::CompositeSigning, KeyRole::Operational),
+            (5, KeyType::Ed25519, KeyRole::Operational),
             (6, KeyType::CompositeKeyEvent, KeyRole::Operational),
         ])
         .await;
@@ -2976,7 +2973,7 @@ mod tests {
         live(
             &registry,
             1,
-            RegisteredKey::CompositeSigning(composite(0xC3).1),
+            RegisteredKey::Ed25519(ed(0xC3).verifying_key()),
             KeyRole::Identity,
         );
         let key = p256(0xC4).public_key();

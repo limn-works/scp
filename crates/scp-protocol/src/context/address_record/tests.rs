@@ -1180,10 +1180,10 @@ fn no_record_selected_after_its_host_key_dropped() -> TestResult {
     let states = c.states()?;
     let first = c.accept(c.honest(1)?, &states, &[], &[])?;
     c.ops[0].id = c.ops[0].id.clone().install_hosts(&[(0x1e, 0x1f)])?;
-    let moved_op = TestOperator {
-        host: (0x1e, 0x1f),
-        ..c.ops[0].clone()
-    };
+    // The moved operator's pair becomes the fixture's, so the record's
+    // `host_wrap_key` is the one its new assignment names.
+    c.ops[0].host = (0x1e, 0x1f);
+    let moved_op = c.ops[0].clone();
     let states = c.states()?;
     let third_record = c.record(
         3,

@@ -130,6 +130,7 @@ macro_rules! napi_check_handle {
     }};
 }
 
+pub mod composite_host;
 pub mod context;
 pub mod custody;
 pub mod discovery;

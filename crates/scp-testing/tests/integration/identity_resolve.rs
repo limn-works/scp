@@ -1001,7 +1001,7 @@ async fn observe_keeps_marker_at_discarded_own_event() -> TestResult {
     let nodes = honest_nodes(1, &log).await?;
     let refs: Vec<&AdversarialNode> = nodes.iter().collect();
     let setup = setup(&urls(&refs), &[]).await?;
-    let (marker, own_digest) = store_marked_a26(&setup, &log).await?;
+    let (marker, _, own_digest) = store_marked_a26(&setup, &log).await?;
     let pass = setup.net.observe(&log.identifier, &[]).await?;
     assert_eq!(pass.discarded_own.len(), 1);
     let loaded = setup
@@ -1040,12 +1040,13 @@ fn retained_log_key(log: &Identity) -> String {
 
 /// Stores, as `log`'s retained log, the inception and an own A26 at
 /// sequence 1 with a mode-`Any` marker at the A26, which the raised check
-/// order discards on every load, and returns the marker and the A26's
-/// digest.
+/// order discards on every load, and returns the marker, the A26's unit as
+/// stored and the A26's digest. A composite signature is randomized, so a
+/// second [`a26`] call builds another unit with the same digest.
 async fn store_marked_a26(
     setup: &Setup,
     log: &Identity,
-) -> TestResult<(scp_kel::HeldHeadMarker, [u8; 32])> {
+) -> TestResult<(scp_kel::HeldHeadMarker, Vec<u8>, [u8; 32])> {
     let (own, own_digest) = a26(log)?;
     let mut marker_bytes = log.identifier.as_bytes().to_vec();
     marker_bytes.extend_from_slice(&1u64.to_be_bytes());
@@ -1063,7 +1064,7 @@ async fn store_marked_a26(
         value.extend_from_slice(unit);
     }
     scp_platform::Storage::store(&setup.store, &retained_log_key(log), &value).await?;
-    Ok((marker, own_digest))
+    Ok((marker, own, own_digest))
 }
 
 /// The units the stored retained-log value of `log` holds, read from its
@@ -1100,14 +1101,13 @@ async fn stored_log_units(setup: &Setup, log: &Identity) -> TestResult<Vec<Vec<u
 #[tokio::test]
 async fn observe_adoption_keeps_marker_absent_from_start_chain() -> TestResult {
     let log = subject()?;
-    let (own, _) = a26(&log)?;
     let rotated = log.clone().rotate(0x4b)?;
     let serving = node(NodePolicy::Preload {
         frames: vec![frame_from(&rotated, 0)?],
     })
     .await?;
     let setup = setup(&[serving.url()], &[]).await?;
-    let (marker, own_digest) = store_marked_a26(&setup, &log).await?;
+    let (marker, own, own_digest) = store_marked_a26(&setup, &log).await?;
     let pass = setup.net.observe(&log.identifier, &[]).await?;
     let EntryReach::Answered(chains) = &pass.entries[0].reach else {
         return Err("the entry was not read to exhaustion".into());

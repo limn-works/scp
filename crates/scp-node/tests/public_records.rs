@@ -41,7 +41,7 @@ use scp_node::public_records::{NodePublicRecords, PublicRecordTerms, QuotaLimit,
 use scp_node::{ApplicationNode, DhtMode, IdentitySource, Node, NodeConfig, Reach};
 use scp_platform::in_memory::InMemoryStorage;
 use scp_platform::testing::InMemoryKeyCustody;
-use scp_protocol::context::genesis::OperatorSet;
+use scp_protocol::context::genesis::{MAX_OPERATORS, OperatorSet};
 use scp_protocol::context::host_assignment::{HOST_ASSIGNMENT_LEN, HostAssignment};
 use scp_protocol::node::{
     NodeListConfig, NodeListRecord, NodeRecordKind, ReceivedNodeListRecord, SCP_NODE_TYPE,
@@ -1771,14 +1771,15 @@ fn raw_node_list(genesis_hash: [u8; 32], value: &[u8]) -> ([u8; 32], Vec<u8>) {
     )
 }
 
-/// N5: `n` of 0 and of 17.
+/// N5: `n` of 0 and of `MAX_OPERATORS` + 1 (9).
 #[tokio::test]
-async fn nls_refuses_an_operator_count_outside_one_to_sixteen_with_4040() {
+async fn nls_refuses_an_operator_count_outside_one_to_max_operators_with_4040() {
     let node = Direct::new(terms(QuotaLimits::UNBOUNDED));
-    for n in [0u32, 17] {
+    let over = u32::try_from(MAX_OPERATORS + 1).unwrap();
+    for n in [0u32, over] {
         let mut value = 1u32.to_be_bytes().to_vec();
         value.extend_from_slice(&n.to_be_bytes());
-        value.extend_from_slice(&vec![0x11; 32 * 18]);
+        value.extend_from_slice(&vec![0x11; 32 * (MAX_OPERATORS + 2)]);
         let (routing, frame) = raw_node_list([0x21; 32], &value);
         assert_eq!(
             node.retain(routing, frame).await,
@@ -2768,17 +2769,18 @@ async fn nls_a_record_kept_through_two_branches_loses_one_and_stays() {
     assert_eq!(node.mark(&a_only).await, 1);
 }
 
-/// G2: a frame carrying sixteen forged assignments, one per operator of a
-/// sixteen-operator context whose logs the node holds, is refused with
-/// `4040` after exactly one key-event log read: the node loads each
-/// assignment's operator log only as it checks that assignment, and the
+/// G2: a frame carrying `MAX_OPERATORS` (8) forged assignments, one per
+/// operator of an eight-operator context whose logs the node holds, is
+/// refused with `4040` after exactly one key-event log read: the node loads
+/// each assignment's operator log only as it checks that assignment, and the
 /// first check fails.
 ///
 /// Mutant (run, then restored): every operator's log loaded before any
-/// assignment is checked, so the store counts sixteen reads.
+/// assignment is checked, so the store counts eight reads.
 #[tokio::test]
-async fn nls_refuses_sixteen_forged_assignments_after_one_log_read() {
-    let operators: Vec<Operator> = (0u8..16)
+async fn nls_refuses_max_operators_forged_assignments_after_one_log_read() {
+    let count = u8::try_from(MAX_OPERATORS).unwrap();
+    let operators: Vec<Operator> = (0..count)
         .map(|at| Operator::new(0x08 + 5 * at, 1))
         .collect();
     let refs: Vec<&Operator> = operators.iter().collect();

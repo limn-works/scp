@@ -47,8 +47,10 @@ const DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/context/tree_k
 const FILES: [&str; 2] = ["mod.rs", "error.rs"];
 
 /// The items a verifier file may name, each a whole-segment prefix of a path.
-const ITEMS: [&str; 11] = [
+const ITEMS: [&str; 12] = [
     "std::collections::BTreeMap",
+    // The whole §9.5.2 preimage a tree-key verifier checks a signature over.
+    "crate::crypto::canonical::SignedPreimage",
     "scp_crypto::SignatureContext",
     "scp_crypto::composite::verify",
     "scp_crypto::composite::CompositePublicKey",
@@ -73,7 +75,7 @@ const IN_GROUP_FILES: [&str; 4] = [
 /// The items an in-group verifier file may name: the tree-key arm, the
 /// §9.5.1 digest type and canonical encoding, and each family's wire type
 /// and existing preimage function.
-const IN_GROUP_ITEMS: [&str; 47] = [
+const IN_GROUP_ITEMS: [&str; 53] = [
     "scp_did::SigningKeyId",
     "crate::context::tree_key::HeldRef",
     "crate::context::tree_key::LeafMaps",
@@ -121,6 +123,15 @@ const IN_GROUP_ITEMS: [&str; 47] = [
     "scp_event_log::leaf::LeafError",
     "scp_event_log::leaf::MemberLeafInputs",
     "crate::envelope::inner::inner_envelope_preimage",
+    // The composite inner envelope's own fields (PQ-014): its serde derive,
+    // its message type and provenance, and its forward-compatibility
+    // extensions map, all values the envelope carries.
+    "std::collections::HashMap",
+    "serde::Deserialize",
+    "serde::Serialize",
+    "crate::envelope::inner::MessageType",
+    "crate::envelope::inner::Provenance",
+    "rmpv::Value",
 ];
 
 /// Primitive and prelude names a path may start with.

@@ -83,11 +83,18 @@ pub const MAX_RESET_REASON_BYTES: usize = 256;
 
 /// The largest `child_params` (`05-contexts.md` §5.9.1, "Proposal record").
 ///
-/// It is `c_child` of 65,536 bytes, 16 operators with 64-byte roles, and the
-/// fixed fields: 67,164 bytes. [`ChildParams::new`] cannot exceed it, because
-/// it bounds `c_child`, the operator count and each role; the decoder
-/// compares a record's item 7 with it before [`ChildParams::decode`] runs.
-pub const MAX_CHILD_PARAMS_BYTES: usize = 67_164;
+/// It is `c_child` of `MAX_CONTEXT_PARAMS_BYTES` (65,536), `MAX_OPERATORS`
+/// (8) operators with 64-byte roles, and the fixed fields: 66,388 bytes.
+/// [`ChildParams::new`] cannot exceed it, because it bounds `c_child`, the
+/// operator count and each role; the decoder compares a record's item 7
+/// with it before [`ChildParams::decode`] runs.
+pub const MAX_CHILD_PARAMS_BYTES: usize = 4
+    + crate::context::params::MAX_CONTEXT_PARAMS_BYTES
+    + 32
+    + 4
+    + 4
+    + crate::context::genesis::MAX_OPERATORS * (32 + 1 + 64)
+    + 32;
 
 /// Domain separator of the proposal ID (`09-security-model.md` §9.5.2).
 pub const PROPOSAL_ID_SEPARATOR: &str = "SCP-PROPOSAL-V2:";
