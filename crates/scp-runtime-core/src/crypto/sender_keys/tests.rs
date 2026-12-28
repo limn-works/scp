@@ -56,7 +56,7 @@ async fn sender() -> TestResult<Sender> {
             LeafMapEntry {
                 identifier,
                 active_key: point.to_compressed(),
-                signature_key: point.to_uncompressed(),
+                signature_key: Box::new(*scp_mls::LeafSigner::generate()?.public()),
                 status: LeafStatus::Current,
                 closed: false,
             },

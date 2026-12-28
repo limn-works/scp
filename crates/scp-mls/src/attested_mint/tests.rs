@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
+use crate::crypto_provider::ScpMlsCrypto;
 use openmls::prelude::{ExtensionType, ProposalType, ProtocolVersion};
-use openmls_rust_crypto::RustCrypto;
 use scp_clock::{SystemClock, TestClock};
 use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
 use scp_crypto::{CustodyFailure, CustodyFailureKind, LocalEd25519Signer};
@@ -235,13 +235,13 @@ async fn key_package_mint_signs_through_custody() -> TestResult {
     );
     assert_eq!(
         minted.attestation.leaf_signature_key,
-        signer_key(&minted.leaf_signer)?
+        signer_key(&minted.leaf_signer)
     );
     let wire = key_package.tls_serialize_detached()?;
     let received = crate::wire::parse_key_package_in(&wire)?;
     // The decode read every byte: the received form re-encodes to the wire.
     assert_eq!(received.tls_serialize_detached()?, wire);
-    received.validate(&RustCrypto::default(), ProtocolVersion::Mls10)?;
+    received.validate(&ScpMlsCrypto, ProtocolVersion::Mls10)?;
     Ok(())
 }
 

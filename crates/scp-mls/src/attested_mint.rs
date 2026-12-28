@@ -28,7 +28,7 @@
 //!    compares the built leaf's keys and lifetime with the attestation and
 //!    refuses a difference with [`MlsError::KeyPackageMintNonDeterministic`].
 //!
-//! The leaf `SignatureKeyPair` is generated once, before pass 1, and signs
+//! The leaf `LeafSigner` is generated once, before pass 1, and signs
 //! both builds. The recorded draws live in zeroizing buffers for the length
 //! of one mint.
 //!
@@ -45,10 +45,10 @@
 use core::future::Future;
 use std::sync::Mutex;
 
+use crate::crypto_provider::ScpMlsCrypto;
+use crate::leaf_key::LeafSigner;
 use openmls::prelude::*;
 use openmls::treesync::LeafNodeSource;
-use openmls_basic_credential::SignatureKeyPair;
-use openmls_rust_crypto::RustCrypto;
 use openmls_traits::OpenMlsProvider;
 use openmls_traits::random::OpenMlsRand;
 use scp_clock::Clock;
@@ -69,7 +69,8 @@ use crate::group::{
     SCP_MAX_PAST_EPOCHS, ScpMlsGroup,
 };
 use crate::keypackage_attestation::{
-    MAX_KEYPACKAGE_ATTESTATION_LIFETIME, leaf_encryption_key, leaf_public_key,
+    HPKE_PUBLIC_KEY_SIZE, LEAF_SIGNATURE_KEY_SIZE, MAX_KEYPACKAGE_ATTESTATION_LIFETIME,
+    leaf_encryption_key, leaf_public_key,
 };
 use crate::leaf_attestation::LeafAttestation;
 use crate::lifetime::{KEY_PACKAGE_LIFETIME_MAX_RANGE_SECS, key_package_lifetime};
@@ -148,7 +149,7 @@ pub struct MintedKeyPackage {
     /// The `KeyPackage` and its private init and encryption keys.
     pub bundle: KeyPackageBundle,
     /// The leaf's signature key pair.
-    pub leaf_signer: SignatureKeyPair,
+    pub leaf_signer: LeafSigner,
     /// The provider whose storage holds what the build wrote.
     pub provider: InMemoryMlsProvider,
     /// The attestation the leaf carries in `0xFF03`.
@@ -275,7 +276,7 @@ async fn sign_draft<S: AttestationSigner>(
 struct LeafDraft {
     attestation: LeafAttestation,
     draws: RecordedDraws,
-    leaf_signer: SignatureKeyPair,
+    leaf_signer: LeafSigner,
     lifetime: Lifetime,
     credential: Vec<u8>,
     wrapping_key: [u8; 65],
@@ -284,9 +285,9 @@ struct LeafDraft {
 /// The keys and lifetime a built leaf holds, for the pass-2 comparison.
 #[derive(PartialEq, Eq)]
 struct BuiltLeaf {
-    signature_key: [u8; 65],
-    encryption_key: [u8; 65],
-    init_key: [u8; 65],
+    signature_key: [u8; LEAF_SIGNATURE_KEY_SIZE],
+    encryption_key: [u8; HPKE_PUBLIC_KEY_SIZE],
+    init_key: [u8; HPKE_PUBLIC_KEY_SIZE],
     not_before: u64,
     not_after: u64,
 }
@@ -309,7 +310,7 @@ fn leaf_inputs(
     role: LeafRole,
     wrapping_key: &[u8; 65],
     clock: &dyn Clock,
-) -> Result<(Vec<u8>, SignatureKeyPair, Lifetime), MlsError> {
+) -> Result<(Vec<u8>, LeafSigner, Lifetime), MlsError> {
     P256PublicKey::from_uncompressed(wrapping_key)
         .map_err(|e| MlsError::ExtensionError(format!("wrapping key: {e}")))?;
     let credential = LeafCredential {
@@ -317,7 +318,7 @@ fn leaf_inputs(
         role,
     }
     .to_bytes()?;
-    let leaf_signer = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm())
+    let leaf_signer = LeafSigner::new(SCP_CIPHERSUITE.signature_algorithm())
         .map_err(|e| MlsError::KeyPackageGenerationFailed(format!("leaf signer: {e}")))?;
     Ok((credential, leaf_signer, attestation_lifetime(clock)?))
 }
@@ -379,31 +380,27 @@ fn leaf_extensions(
 }
 
 /// The `CredentialWithKey` of the leaf.
-fn credential_with_key(credential: &[u8], signer: &SignatureKeyPair) -> CredentialWithKey {
+fn credential_with_key(credential: &[u8], signer: &LeafSigner) -> CredentialWithKey {
     CredentialWithKey {
         credential: BasicCredential::new(credential.to_vec()).into(),
         signature_key: signer.to_public_vec().into(),
     }
 }
 
-/// The 65-byte signature key of `signer`.
-fn signer_key(signer: &SignatureKeyPair) -> Result<[u8; 65], MlsError> {
-    leaf_public_key(&signer.to_public_vec()).map_err(|_| {
-        MlsError::InvalidSigner(crate::error::SignerDefect::PublicKeyLength(
-            signer.to_public_vec().len(),
-        ))
-    })
+/// The composite signature key of `signer`.
+fn signer_key(signer: &LeafSigner) -> [u8; LEAF_SIGNATURE_KEY_SIZE] {
+    *signer.public()
 }
 
 /// Builds the `KeyPackage` under `rand`, on `storage`.
 fn build_key_package(
     rand: &RecordedRand,
     storage: &InMemoryMlsStorage,
-    draft_inputs: (&[u8], &SignatureKeyPair, Lifetime, &[u8; 65]),
+    draft_inputs: (&[u8], &LeafSigner, Lifetime, &[u8; 65]),
     attestation: Option<&LeafAttestation>,
 ) -> Result<(KeyPackageBundle, BuiltLeaf), MlsError> {
     let (credential, signer, lifetime, wrapping_key) = draft_inputs;
-    let crypto = RustCrypto::default();
+    let crypto = ScpMlsCrypto;
     let provider = AttestedMintProvider {
         crypto: &crypto,
         rand,
@@ -452,7 +449,7 @@ fn draft_key_package(
         )?;
         built
     };
-    if built.signature_key != signer_key(&leaf_signer)? {
+    if built.signature_key != signer_key(&leaf_signer) {
         return Err(MlsError::KeyPackageMintNonDeterministic);
     }
     Ok(LeafDraft {
@@ -530,7 +527,7 @@ fn founding_group_context_extensions(
 fn build_context_group(
     rand: &RecordedRand,
     storage: &InMemoryMlsStorage,
-    leaf: (&[u8], &SignatureKeyPair, Lifetime, &[u8; 65]),
+    leaf: (&[u8], &LeafSigner, Lifetime, &[u8; 65]),
     group_context_extensions: Extensions<GroupContext>,
     attestation: Option<&LeafAttestation>,
 ) -> Result<(MlsGroup, BuiltLeaf), MlsError> {
@@ -547,7 +544,7 @@ fn build_context_group(
         .with_leaf_node_extensions(leaf_extensions(wrapping_key, attestation)?)
         .map_err(|e| MlsError::GroupCreationFailed(format!("leaf node extensions: {e}")))?
         .build();
-    let crypto = RustCrypto::default();
+    let crypto = ScpMlsCrypto;
     let provider = AttestedMintProvider {
         crypto: &crypto,
         rand,
@@ -606,7 +603,7 @@ fn draft_context_leaf<S>(
         )?;
         built
     };
-    if built.signature_key != signer_key(&leaf_signer)? {
+    if built.signature_key != signer_key(&leaf_signer) {
         return Err(MlsError::KeyPackageMintNonDeterministic);
     }
     Ok(ContextLeafDraft {
@@ -809,13 +806,13 @@ impl OpenMlsRand for RecordedRand {
 /// The provider of one attested build: default crypto, the
 /// [`RecordedRand`], and the storage the build writes to.
 pub(crate) struct AttestedMintProvider<'a> {
-    crypto: &'a RustCrypto,
+    crypto: &'a ScpMlsCrypto,
     rand: &'a RecordedRand,
     storage: &'a InMemoryMlsStorage,
 }
 
 impl OpenMlsProvider for AttestedMintProvider<'_> {
-    type CryptoProvider = RustCrypto;
+    type CryptoProvider = ScpMlsCrypto;
     type RandProvider = RecordedRand;
     type StorageProvider = InMemoryMlsStorage;
 

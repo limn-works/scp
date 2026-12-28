@@ -411,14 +411,16 @@ pub enum GovernanceWireError {
 // Leaf key hash and vote choice
 // ---------------------------------------------------------------------------
 
-/// The `leaf_key_hash` of a proposal or vote: SHA-256 of the 65-byte
-/// uncompressed SEC1 `signature_key` of the signer's MLS leaf
-/// (`05-contexts.md` §5.9.1).
+/// The `leaf_key_hash` of a proposal or vote: SHA-256 of the 2,689-byte
+/// composite `signature_key` of the signer's MLS leaf (`05-contexts.md`
+/// §5.9.1).
 ///
 /// It names an MLS leaf key. It is not a `signing_key_id`, which names an
 /// identity-key role such as `#active`.
 #[must_use]
-pub fn leaf_key_hash(signature_key: &[u8; 65]) -> [u8; 32] {
+pub fn leaf_key_hash(
+    signature_key: &[u8; crate::context::tree_key::LEAF_SIGNATURE_KEY_LEN],
+) -> [u8; 32] {
     Sha256::digest(signature_key).into()
 }
 

@@ -9,9 +9,9 @@
 //! magic (b"SCPG") ‖ version (1) ‖ nonce (12) ‖ BE32(ciphertext_len = 32,784) ‖ ciphertext
 //! ```
 //!
-//! `ciphertext` is AES-128-GCM over a 32,768-byte padded plaintext,
+//! `ciphertext` is AES-256-GCM over a 32,768-byte padded plaintext,
 //! `BE32(body_len) ‖ body ‖ zero padding`, under
-//! `MLS-Exporter("SCP-GOVERNANCE-LEAF-V1", UTF-8 context_id, 16)` from the
+//! `MLS-Exporter("SCP-GOVERNANCE-LEAF-V1", UTF-8 context_id, 32)` from the
 //! epoch the Commit is sent in. The additional data binds the block to its
 //! group, epoch, and committer leaf.
 //!
@@ -58,13 +58,13 @@ use crate::group::ScpMlsGroup;
 pub(crate) const GOVERNANCE_LEAF_BLOCK_MAGIC: [u8; 4] = *b"SCPG";
 /// The block format version this crate writes and accepts.
 pub(crate) const GOVERNANCE_LEAF_BLOCK_VERSION: u8 = 1;
-/// The length of the random AES-128-GCM nonce.
+/// The length of the random AES-256-GCM nonce.
 pub(crate) const GOVERNANCE_LEAF_NONCE_LEN: usize = 12;
 /// The header before the ciphertext: magic, version, nonce, `ciphertext_len`.
 pub(crate) const GOVERNANCE_LEAF_HEADER_LEN: usize = 4 + 1 + GOVERNANCE_LEAF_NONCE_LEN + 4;
 /// The padded plaintext length.
 pub(crate) const GOVERNANCE_LEAF_PLAINTEXT_LEN: usize = 32_768;
-/// The AES-128-GCM tag length.
+/// The AES-256-GCM tag length.
 pub(crate) const GOVERNANCE_LEAF_TAG_LEN: usize = 16;
 /// The one `ciphertext_len` a block carries: the padded plaintext plus the tag.
 pub(crate) const GOVERNANCE_LEAF_CIPHERTEXT_LEN: usize =
@@ -73,8 +73,8 @@ pub(crate) const GOVERNANCE_LEAF_CIPHERTEXT_LEN: usize =
 pub const MAX_GOVERNANCE_LEAF_BODY_LEN: usize = GOVERNANCE_LEAF_PLAINTEXT_LEN - 4;
 /// The MLS exporter label of the block key (§7.3.1.1 "Encryption").
 pub(crate) const GOVERNANCE_LEAF_EXPORTER_LABEL: &str = "SCP-GOVERNANCE-LEAF-V1";
-/// The block key length, AES-128.
-pub(crate) const GOVERNANCE_LEAF_KEY_LEN: usize = 16;
+/// The block key length, AES-256.
+pub(crate) const GOVERNANCE_LEAF_KEY_LEN: usize = 32;
 /// Every Commit's `PrivateMessage` `ciphertext` is a multiple of this
 /// (`09-security-model.md` §9.10.3 "Commits", §9.18.A; ADR-066 decision 32).
 pub(crate) const COMMIT_PADDING_MULTIPLE: usize = 4_096;
@@ -133,8 +133,8 @@ impl<'a> GovernanceLeafBlockInput<'a> {
     }
 }
 
-/// The AES-128-GCM key of one epoch's blocks,
-/// `MLS-Exporter("SCP-GOVERNANCE-LEAF-V1", UTF-8 context_id, 16)`
+/// The AES-256-GCM key of one epoch's blocks,
+/// `MLS-Exporter("SCP-GOVERNANCE-LEAF-V1", UTF-8 context_id, 32)`
 /// (§7.3.1.1 "Encryption"), held in a [`Zeroizing`] buffer.
 ///
 /// Its one constructor takes the secret `MlsGroup::export_secret` returns,
@@ -168,7 +168,7 @@ impl BlockKey {
     ///
     /// # Errors
     ///
-    /// [`GovernanceLeafBlockError::KeyExport`] when the secret is not 16 bytes.
+    /// [`GovernanceLeafBlockError::KeyExport`] when the secret is not 32 bytes.
     pub fn from_group_export(
         secret: &ExportedSecret<GroupExport>,
     ) -> Result<Self, GovernanceLeafBlockError> {
@@ -239,16 +239,16 @@ pub(crate) fn encode_block(
     let aad = additional_data(binding)?;
     let ciphertext = crypto
         .aead_encrypt(
-            AeadType::Aes128Gcm,
+            AeadType::Aes256Gcm,
             key.0.as_slice(),
             &plaintext,
             nonce,
             &aad,
         )
-        .map_err(|e| GovernanceLeafBlockError::Aead(format!("AES-128-GCM seal: {e:?}")))?;
+        .map_err(|e| GovernanceLeafBlockError::Aead(format!("AES-256-GCM seal: {e:?}")))?;
     if ciphertext.len() != GOVERNANCE_LEAF_CIPHERTEXT_LEN {
         return Err(GovernanceLeafBlockError::Aead(format!(
-            "AES-128-GCM seal returned {} bytes, expected {GOVERNANCE_LEAF_CIPHERTEXT_LEN}",
+            "AES-256-GCM seal returned {} bytes, expected {GOVERNANCE_LEAF_CIPHERTEXT_LEN}",
             ciphertext.len()
         )));
     }
@@ -303,7 +303,7 @@ pub(crate) fn decode_block(
     let plaintext = Zeroizing::new(
         crypto
             .aead_decrypt(
-                AeadType::Aes128Gcm,
+                AeadType::Aes256Gcm,
                 key.0.as_slice(),
                 ciphertext,
                 &nonce,
@@ -314,7 +314,7 @@ pub(crate) fn decode_block(
     let padded: &[u8; GOVERNANCE_LEAF_PLAINTEXT_LEN] =
         plaintext.as_slice().try_into().map_err(|_| {
             GovernanceLeafBlockError::Aead(format!(
-                "AES-128-GCM open returned {} bytes, expected {GOVERNANCE_LEAF_PLAINTEXT_LEN}",
+                "AES-256-GCM open returned {} bytes, expected {GOVERNANCE_LEAF_PLAINTEXT_LEN}",
                 plaintext.len()
             ))
         })?;
@@ -650,9 +650,9 @@ pub fn receive_commit(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use crate::leaf_key::LeafSigner;
     use openmls::prelude::tls_codec::Serialize as _;
     use openmls::prelude::{KeyPackage, LeafNodeIndex, LeafNodeParameters, MlsGroupJoinConfig};
-    use openmls_basic_credential::SignatureKeyPair;
     use scp_clock::SystemClock;
     use scp_crypto::p256::testing::uncompressed_point_for;
 
@@ -698,7 +698,7 @@ mod tests {
             .collect()
     }
 
-    fn kp(name: &str) -> (KeyPackage, SignatureKeyPair, InMemoryMlsProvider) {
+    fn kp(name: &str) -> (KeyPackage, LeafSigner, InMemoryMlsProvider) {
         let (bundle, signer, provider) =
             generate_key_package(&cred(name), &wrapping_key(name), &SystemClock).unwrap();
         (bundle.key_package().clone(), signer, provider)
@@ -853,7 +853,7 @@ mod tests {
         }
     }
 
-    const KEY: [u8; 16] = [0x11; 16];
+    const KEY: [u8; 32] = [0x11; 32];
     const NONCE: [u8; 12] = [0x22; 12];
 
     fn key() -> BlockKey {
@@ -1071,7 +1071,7 @@ mod tests {
         let provider = InMemoryMlsProvider::default();
         let ciphertext = provider
             .crypto()
-            .aead_encrypt(AeadType::Aes128Gcm, &KEY, plaintext, &NONCE, &aad)
+            .aead_encrypt(AeadType::Aes256Gcm, &KEY, plaintext, &NONCE, &aad)
             .unwrap();
         let mut block = Vec::new();
         block.extend_from_slice(b"SCPG");
@@ -1176,7 +1176,7 @@ mod tests {
     }
 
     /// `25-test-vectors.md` Vector 112 fixes the block of a `ContextExpired`
-    /// Commit sent in epoch 1 from leaf 0: the key is the first 16 bytes of
+    /// Commit sent in epoch 1 from leaf 0: the key is
     /// SHA-256(`SCP test vector governance leaf key`) in place of the
     /// exporter output, the nonce the first 12 bytes of SHA-256(`SCP test
     /// vector governance leaf nonce`), and the 265-byte body is
@@ -1186,9 +1186,7 @@ mod tests {
     /// order, widths, or byte order, or the AEAD turns this test red.
     #[test]
     fn the_block_of_vector_112_matches_spec_25() {
-        let key_bytes: [u8; 16] = sha256(b"SCP test vector governance leaf key")[..16]
-            .try_into()
-            .unwrap();
+        let key_bytes = sha256(b"SCP test vector governance leaf key");
         let nonce: [u8; 12] = sha256(b"SCP test vector governance leaf nonce")[..12]
             .try_into()
             .unwrap();
@@ -1225,7 +1223,7 @@ mod tests {
         assert_eq!(block.len(), 32_805);
         assert_eq!(
             hex::encode(sha256(&block)),
-            "748793585585a40c4d3c7bb3d2adab6f986a0a1746fb44cfd813e06ecdbb844c"
+            "e890c00a94c83a6a29a7dd1adabcbca1685fb6d3728a6e1258072fa03b75e76f"
         );
         assert_eq!(
             decode_block(provider.crypto(), &key, &binding, &block)
@@ -1345,7 +1343,7 @@ mod tests {
     }
 
     /// §7.3.1.1 "Encryption" fixes the key as
-    /// `MLS-Exporter("SCP-GOVERNANCE-LEAF-V1", UTF-8 context_id, 16)`: Bob
+    /// `MLS-Exporter("SCP-GOVERNANCE-LEAF-V1", UTF-8 context_id, 32)`: Bob
     /// exports it with the literal label and the literal text id and opens
     /// the block Alice sealed.
     #[test]
@@ -1359,7 +1357,7 @@ mod tests {
                 f.bob.provider.crypto(),
                 "SCP-GOVERNANCE-LEAF-V1",
                 b"ctx-4f1c0e9a5b7d3e2f",
-                16,
+                32,
             )
             .unwrap();
         let key = BlockKey::from_group_export(&secret).unwrap();
@@ -1423,7 +1421,7 @@ mod tests {
         let f = fixture();
         let key = exporter(inner(&f.alice), &f.alice.provider, CTX).unwrap();
         let held: &Zeroizing<[u8; GOVERNANCE_LEAF_KEY_LEN]> = &key.0;
-        assert_eq!(held.len(), 16);
+        assert_eq!(held.len(), 32);
         assert!(matches!(
             exporter(inner(&f.alice), &f.alice.provider, ""),
             Err(GovernanceLeafBlockError::EmptyContextId)
@@ -1782,14 +1780,14 @@ mod tests {
         use crate::group::SCP_CIPHERSUITE;
         use openmls::prelude::{BasicCredential, CredentialWithKey, NewSignerBundle};
 
-        let new_signer = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm()).unwrap();
+        let new_signer = LeafSigner::new(SCP_CIPHERSUITE.signature_algorithm()).unwrap();
         let new_key = new_signer.public().to_vec();
         let old_key = f.bob.signer.as_ref().unwrap().public().to_vec();
         let bundle = NewSignerBundle {
             signer: &new_signer,
             credential_with_key: CredentialWithKey {
                 credential: BasicCredential::new(cred("bob").to_bytes().unwrap()).into(),
-                signature_key: new_signer.public().into(),
+                signature_key: new_signer.signature_public_key(),
             },
         };
         let g = f.bob.group.as_mut().unwrap();

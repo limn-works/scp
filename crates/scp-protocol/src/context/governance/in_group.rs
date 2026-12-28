@@ -10,7 +10,6 @@
 //! record's preimage under that key. It reads no key-event log and takes no
 //! resolver.
 
-use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
 use scp_did::DID;
 
 use crate::context::governance::ProposalId;
@@ -109,16 +108,17 @@ fn verify_under_leaf(
     at: HeldRef,
     signer: &str,
     record_leaf_key_hash: &[u8; 32],
-    digest: &[u8; 32],
-    signature: &[u8; 64],
+    _digest: &[u8; 32],
+    _signature: &[u8; 64],
 ) -> Result<(), TreeKeyError> {
     let entry = current_leaf_in_group(maps, at, signer)?;
     if leaf_key_hash(&entry.signature_key) != *record_leaf_key_hash {
         return Err(TreeKeyError::LeafKeyHashMismatch);
     }
-    let key = P256PublicKey::from_uncompressed(&entry.signature_key)
-        .map_err(|_| TreeKeyError::ActiveKeyInvalid)?;
-    verify_prehash_strict(&key, digest, signature).map_err(|_| TreeKeyError::SignatureInvalid)
+    // Stub — see PQ-008: the record carries a composite signature over the
+    // full preimage under `SCP-LEAF-SIGNATURE-V1`, which the 2,689-byte leaf
+    // key verifies. No 64-byte signature verifies under a composite key.
+    Err(TreeKeyError::LeafSignaturePending)
 }
 
 /// Verifies `record`, a vote on `proposal_id` in `context_id`, from the MLS
@@ -135,9 +135,9 @@ fn verify_under_leaf(
 ///
 /// The [`current_leaf_in_group`] errors; then
 /// [`TreeKeyError::LeafKeyHashMismatch`],
-/// [`TreeKeyError::ActiveKeyInvalid`] when the leaf key is not a P-256
-/// point, [`TreeKeyError::PreimageUnencodable`] when `context_id` exceeds
-/// the length prefix, and [`TreeKeyError::SignatureInvalid`].
+/// [`TreeKeyError::PreimageUnencodable`] when `context_id` exceeds the
+/// length prefix, and [`TreeKeyError::LeafSignaturePending`] for every
+/// record that passes those checks.
 pub fn verify_vote_in_group(
     record: &VoteRecord,
     proposal_id: &ProposalId,

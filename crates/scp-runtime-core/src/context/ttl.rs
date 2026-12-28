@@ -589,8 +589,8 @@ pub(crate) fn apply_ttl_terminal_transition(
     //    this is a LIVE-actor seam — the `PerContextState` is NOT dropped on an
     //    Ephemeral/Summary close, so the secrets must be released explicitly.
     //    `dispose_secrets` runs OpenMLS `destroy_group` (eagerly dropping the
-    //    Ed25519 signer, whose private key zeroizes on drop because
-    //    `SignatureKeyPair` holds it in `SecretVLBytes`, and zeroizing the group's
+    //    leaf signer, whose seed zeroizes on drop because
+    //    `LeafSigner` holds it in `Zeroizing`, and zeroizing the group's
     //    in-memory provider storage) and zeroizes the sender key material. SYNC (no `.await`), so
     //    this whole phase runs outside any timeout.
     //

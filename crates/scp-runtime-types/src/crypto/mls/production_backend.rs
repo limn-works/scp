@@ -26,9 +26,9 @@ use async_trait::async_trait;
 use openmls::ciphersuite::hash_ref::make_key_package_ref;
 use openmls::prelude::*;
 use openmls::treesync::errors::LifetimeError;
-use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider;
 use openmls_traits::storage::StorageProvider as _;
+use scp_mls::LeafSigner;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tls_codec::Serialize as TlsSerializeTrait;
@@ -317,7 +317,7 @@ impl ProductionMlsBackend {
 /// fields. `key_package_public_bytes` is the publishable KP and is not zeroed.
 #[derive(Serialize, Deserialize)]
 struct SerializedSigner {
-    /// MessagePack-serialized [`SignatureKeyPair`] bytes. Zeroed on drop.
+    /// MessagePack-serialized [`LeafSigner`] bytes. Zeroed on drop.
     signer_bytes: zeroize::Zeroizing<Vec<u8>>,
     /// Raw MLS storage entries from the `InMemoryMlsProvider` generated
     /// alongside the `KeyPackage`. Needed to process a Welcome addressed to
@@ -334,7 +334,7 @@ struct SerializedSigner {
 }
 
 fn serialize_signer_state(
-    signer: &SignatureKeyPair,
+    signer: &LeafSigner,
     provider: &InMemoryMlsProvider,
     key_package_public_bytes: &[u8],
 ) -> Result<SignerState, MlsError> {
@@ -350,7 +350,7 @@ fn serialize_signer_state(
 /// encodes: the signer bytes, the provider's storage entries, and the public
 /// `KeyPackage` bytes.
 fn serialized_signer(
-    signer: &SignatureKeyPair,
+    signer: &LeafSigner,
     provider: &InMemoryMlsProvider,
     key_package_public_bytes: &[u8],
 ) -> Result<SerializedSigner, MlsError> {
@@ -377,12 +377,10 @@ fn parse_signer_state(state: &SignerState) -> Result<SerializedSigner, MlsError>
 /// `mls_storage_entries` move into the provider without a copy.
 fn signer_and_provider_from_wrapper(
     mut wrapper: SerializedSigner,
-) -> Result<(SignatureKeyPair, InMemoryMlsProvider), MlsError> {
-    let signer: SignatureKeyPair = rmp_serde::from_slice(&wrapper.signer_bytes)
-        .map_err(|e| MlsError::StorageError(format!("signer deserialization: {e}")))?;
-    // The restored signer must be a P-256 pair whose public key is scalar·G
-    // before OpenMLS signs anything with it (spec 09 §9.5).
-    group::check_p256_signer(&signer)?;
+) -> Result<(LeafSigner, InMemoryMlsProvider), MlsError> {
+    // The restored signer must be a composite leaf key whose public key its
+    // seed derives before OpenMLS signs anything with it (spec 09 §9.5).
+    let signer = LeafSigner::decode(&wrapper.signer_bytes)?;
 
     // The entries move into the provider without a copy, and the `Drop` of
     // the provider's storage wipes them. A signer-labelled entry is refused before any
@@ -392,7 +390,7 @@ fn signer_and_provider_from_wrapper(
 
     // The signer is not written into the provider's storage: every openmls
     // operation that signs takes it as an argument, and openmls never reads a
-    // stored `SignatureKeyPair` back.
+    // stored signer back.
     Ok((signer, provider))
 }
 
@@ -808,62 +806,60 @@ mod tests {
         scp_mls::GovernanceLeafBlockInput::empty("test-context");
 
     /// Runs the Welcome-join signer restore on a wrapper whose signer bytes
-    /// hold `signer` and whose storage is empty.
-    fn restore_signer(signer: &SignatureKeyPair) -> Result<(), MlsError> {
+    /// are `signer_bytes` and whose storage is empty.
+    fn restore_signer(signer_bytes: Vec<u8>) -> Result<(), MlsError> {
         let wrapper = SerializedSigner {
-            signer_bytes: zeroize::Zeroizing::new(rmp_serde::to_vec(signer).unwrap()),
+            signer_bytes: zeroize::Zeroizing::new(signer_bytes),
             mls_storage_entries: zeroize::Zeroizing::new(Vec::new()),
             key_package_public_bytes: Vec::new(),
         };
         signer_and_provider_from_wrapper(wrapper).map(|_| ())
     }
 
-    /// ADR-063: the `join_from_welcome` signer restore refuses a P-256
-    /// signer whose public key is a valid point that is not `scalar·G`, and an
-    /// Ed25519 signer, each with a typed `InvalidSigner`; a valid pair passes.
-    #[test]
-    fn signer_restore_rejects_mismatched_or_non_p256_signer() {
-        let key = scp_crypto::p256::P256SecretKey::from_seed(
-            scp_crypto::p256::SeedLabel::TestVectorKey,
-            &[3; 32],
-        );
-        let other = scp_crypto::p256::P256SecretKey::from_seed(
-            scp_crypto::p256::SeedLabel::TestVectorKey,
-            &[4; 32],
-        );
-        let scheme = group::SCP_CIPHERSUITE.signature_algorithm();
-        let tampered = SignatureKeyPair::from_raw(
-            scheme,
-            key.to_scalar_bytes().to_vec(),
-            other.public_key().to_uncompressed().to_vec(),
-        );
-        assert!(
-            matches!(
-                restore_signer(&tampered),
-                Err(MlsError::InvalidSigner(scp_mls::SignerDefect::KeyPair(
-                    scp_crypto::p256::P256Error::VerificationFailed
-                )))
-            ),
-            "mismatched P-256 signer must be refused"
-        );
+    /// The signer's stored form: its seed and its public key.
+    #[derive(Serialize)]
+    struct StoredSigner<'a> {
+        private: &'a [u8],
+        public: &'a [u8],
+    }
 
-        let ed25519 = SignatureKeyPair::new(SignatureScheme::ED25519).unwrap();
+    fn stored(private: &[u8], public: &[u8]) -> Vec<u8> {
+        rmp_serde::to_vec_named(&StoredSigner { private, public }).unwrap()
+    }
+
+    /// ADR-063: the `join_from_welcome` signer restore refuses a composite
+    /// signer whose public key its seed does not derive, and an Ed25519
+    /// pair's 32-byte public key, each with a typed `InvalidSigner`; a valid
+    /// pair passes.
+    #[test]
+    fn signer_restore_rejects_mismatched_or_non_composite_signer() {
+        let seed = zeroize::Zeroizing::new([3u8; 32]);
+        let key = LeafSigner::from_seed(&seed).unwrap();
+        let other = LeafSigner::generate().unwrap();
         assert!(
             matches!(
-                restore_signer(&ed25519),
+                restore_signer(stored(seed.as_slice(), other.public())),
                 Err(MlsError::InvalidSigner(
-                    scp_mls::SignerDefect::WrongScheme { .. }
+                    scp_mls::SignerDefect::PublicKeyMismatch
                 ))
             ),
-            "Ed25519 signer must be refused"
+            "mismatched composite signer must be refused"
         );
-
-        let valid = SignatureKeyPair::from_raw(
-            scheme,
-            key.to_scalar_bytes().to_vec(),
-            key.public_key().to_uncompressed().to_vec(),
+        let ed25519 = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        assert!(
+            matches!(
+                restore_signer(stored(
+                    &ed25519.to_bytes(),
+                    ed25519.verifying_key().as_bytes()
+                )),
+                Err(MlsError::InvalidSigner(
+                    scp_mls::SignerDefect::PublicKeyLength(32)
+                ))
+            ),
+            "an Ed25519 pair must be refused"
         );
-        restore_signer(&valid).expect("a valid P-256 pair restores");
+        restore_signer(rmp_serde::to_vec_named(&key).unwrap())
+            .expect("a valid composite pair restores");
     }
 
     fn test_credential(name: &str) -> ScpCredential {
@@ -881,7 +877,7 @@ mod tests {
             mls_storage_entries: Vec<(Vec<u8>, Vec<u8>)>,
             key_package_public_bytes: Vec<u8>,
         }
-        let signer = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm()).unwrap();
+        let signer = LeafSigner::generate().unwrap();
         let provider = InMemoryMlsProvider::default();
         provider
             .storage()
@@ -906,8 +902,8 @@ mod tests {
         assert_eq!(*parsed.mls_storage_entries, plain.mls_storage_entries);
     }
 
-    /// `RustCrypto::signature_key_gen` draws from the provider's long-lived
-    /// `ChaCha20Rng`, which `scp_mls::provider::OsRand` does not replace.
+    /// The provider's `signature_key_gen` refuses every scheme, so no leaf
+    /// key reaches a plain `Vec`.
     ///
     /// The `expect` is the control for the `signature_key_gen` entry in this
     /// crate's `clippy.toml`: it is unfulfilled, and the CI clippy run
@@ -919,18 +915,12 @@ mod tests {
         let provider = InMemoryMlsProvider::default();
         #[expect(
             clippy::disallowed_methods,
-            reason = "control for the lint: generates a signer from the long-lived seed on purpose"
+            reason = "control for the lint: calls the refused generator on purpose"
         )]
-        let (private, public) = provider
+        let generated = provider
             .crypto()
-            .signature_key_gen(SCP_CIPHERSUITE.signature_algorithm())
-            .unwrap();
-        assert_eq!(
-            public.len(),
-            65,
-            "a ciphersuite 2 key is an uncompressed P-256 point"
-        );
-        assert!(!private.is_empty());
+            .signature_key_gen(SCP_CIPHERSUITE.signature_algorithm());
+        assert!(generated.is_err(), "the provider generates no signer");
     }
 
     /// `SignatureKeyPair::store` and a direct `write_signature_key_pair` are
@@ -945,7 +935,8 @@ mod tests {
         use openmls_traits::storage::StorageProvider as _;
 
         let provider = InMemoryMlsProvider::default();
-        let signer = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm()).unwrap();
+        let signer =
+            openmls_basic_credential::SignatureKeyPair::new(SignatureScheme::ED25519).unwrap();
 
         #[expect(
             clippy::disallowed_methods,

@@ -47,7 +47,7 @@ use zeroize::Zeroizing;
 
 use super::{
     HPKE_TAG_LEN, HkdfSha384, HpkeError, HpkeMode, HpkeSuite, KeyScheduleOutput, aead_open,
-    aead_seal, hpke_suite_id_for, key_schedule,
+    aead_seal, hpke_suite_id_for, key_schedule, key_schedule_export,
 };
 
 /// KEM id of MLKEM1024-P384 (draft-ietf-hpke-pq-05).
@@ -140,6 +140,66 @@ pub fn open(
     let enc = MlKem1024P384Enc::from_bytes(enc)?;
     let shared = kem::decapsulate(recipient, &enc);
     custody::open_with_shared_secret(&shared, info, aad, ct)
+}
+
+/// Base-mode `SetupS` to `recipient`, then `Export(exporter_context, L)`.
+///
+/// RFC 9180 §5.3, `L = exporter_length`. Returns the `enc` to send and the
+/// exported secret. The MLS provider's `hpke_setup_sender_and_export` calls
+/// it.
+///
+/// # Errors
+///
+/// [`HpkeError::Kem`] when the random source fails, and
+/// [`HpkeError::SealFailed`] when `exporter_length` exceeds `255 · 48` bytes.
+pub fn setup_sender_and_export(
+    recipient: &MlKem1024P384PublicKey,
+    info: &[u8],
+    exporter_context: &[u8],
+    exporter_length: usize,
+) -> Result<(MlKem1024P384Enc, Zeroizing<Vec<u8>>), HpkeError> {
+    let (enc, shared) = kem::encapsulate(recipient)?;
+    let secret = export(&shared, info, exporter_context, exporter_length)?;
+    Ok((enc, secret))
+}
+
+/// Base-mode `SetupR` from `enc`, then `Export(exporter_context, L)`.
+///
+/// RFC 9180 §5.3. `enc` arrives from the wire, so its length and its P-384
+/// part are validated before the KEM runs.
+///
+/// # Errors
+///
+/// [`HpkeError::Kem`] when `enc` fails validation, and
+/// [`HpkeError::SealFailed`] when `exporter_length` exceeds `255 · 48` bytes.
+pub fn setup_receiver_and_export(
+    recipient: &MlKem1024P384PrivateKey,
+    enc: &[u8],
+    info: &[u8],
+    exporter_context: &[u8],
+    exporter_length: usize,
+) -> Result<Zeroizing<Vec<u8>>, HpkeError> {
+    let enc = MlKem1024P384Enc::from_bytes(enc)?;
+    let shared = kem::decapsulate(recipient, &enc);
+    export(&shared, info, exporter_context, exporter_length)
+}
+
+/// The Base-mode export of `shared` under this suite's ids.
+fn export(
+    shared: &KemSharedSecret,
+    info: &[u8],
+    exporter_context: &[u8],
+    exporter_length: usize,
+) -> Result<Zeroizing<Vec<u8>>, HpkeError> {
+    let mut out = Zeroizing::new(vec![0u8; exporter_length]);
+    key_schedule_export::<MlKem1024P384Suite>(
+        HpkeMode::Base,
+        shared.as_bytes(),
+        info,
+        exporter_context,
+        out.as_mut_slice(),
+    )?;
+    Ok(out)
 }
 
 /// HPKE open paths for recipient keys held inside a `KeyCustody` boundary.
@@ -469,6 +529,43 @@ mod tests {
             accept_public_key(&bytes, &matching),
             Err(HpkeError::Kem(KemError::P384(P384Error::PointNotOnCurve)))
         ));
+        Ok(())
+    }
+
+    /// RFC 9180 §5.3: the sender's and the receiver's `Export` agree for one
+    /// `enc`, `info` and exporter context; another exporter context, another
+    /// `info` or another recipient gives another secret; a length past
+    /// `255 · 48` is refused.
+    #[test]
+    fn sender_and_receiver_export_one_secret() -> TestResult {
+        let recipient = recipient()?;
+        let (enc, sent) = setup_sender_and_export(&recipient.public_key(), b"info", b"ctx", 32)?;
+        assert_eq!(sent.len(), 32);
+        let received = setup_receiver_and_export(&recipient, enc.as_bytes(), b"info", b"ctx", 32)?;
+        assert!(same(&sent, &received), "the two exports differ");
+        let other_context =
+            setup_receiver_and_export(&recipient, enc.as_bytes(), b"info", b"other", 32)?;
+        assert!(
+            !same(&sent, &other_context),
+            "the exporter context is not bound"
+        );
+        let other_info =
+            setup_receiver_and_export(&recipient, enc.as_bytes(), b"other", b"ctx", 32)?;
+        assert!(!same(&sent, &other_info), "info is not bound");
+        let stranger = MlKem1024P384PrivateKey::from_seed(&Zeroizing::new([0x5c; 32]))?;
+        let theirs = setup_receiver_and_export(&stranger, enc.as_bytes(), b"info", b"ctx", 32)?;
+        assert!(
+            !same(&sent, &theirs),
+            "another recipient exports the secret"
+        );
+        assert!(matches!(
+            setup_sender_and_export(&recipient.public_key(), b"info", b"ctx", 255 * 48 + 1),
+            Err(HpkeError::SealFailed(_))
+        ));
+        assert!(
+            setup_receiver_and_export(&recipient, &enc.as_bytes()[1..], b"info", b"ctx", 32)
+                .is_err()
+        );
         Ok(())
     }
 }

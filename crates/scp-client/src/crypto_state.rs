@@ -935,7 +935,7 @@ mod tests {
         add_member, add_member_with_convergent_timestamp, create_group, generate_key_package,
         join_group,
     };
-    use scp_mls::{ScpCredential, SignatureKeyPair};
+    use scp_mls::{LeafSigner, ScpCredential};
     use scp_protocol::context::pseudonym::{PSEUDONYM_ANNOUNCEMENT_TAG, PseudonymAnnouncement};
     use tls_codec::Serialize as TlsSerialize;
 
@@ -966,7 +966,7 @@ mod tests {
             .unwrap(),
         );
 
-        let (bundle, signer, provider): (_, SignatureKeyPair, _) = generate_key_package(
+        let (bundle, signer, provider): (_, LeafSigner, _) = generate_key_package(
             &credential(BOB),
             &scp_crypto::p256::testing::uncompressed_point_for(BOB),
             &SystemClock,
@@ -1024,7 +1024,7 @@ mod tests {
         );
 
         // Carol joins as an existing member.
-        let (carol_bundle, carol_signer, carol_provider): (_, SignatureKeyPair, _) =
+        let (carol_bundle, carol_signer, carol_provider): (_, LeafSigner, _) =
             generate_key_package(
                 &credential(CAROL),
                 &scp_crypto::p256::testing::uncompressed_point_for(CAROL),
@@ -1057,7 +1057,7 @@ mod tests {
         // KeyPackage must publish a wrapping key or the add is rejected pre-merge
         // (ADR-057 sender-key distribution INVARIANT 3).
         let (bob_wk, _bob_wsec) = generate_wrapping_keypair();
-        let (bob_bundle, _bob_signer, _bob_provider): (_, SignatureKeyPair, _) =
+        let (bob_bundle, _bob_signer, _bob_provider): (_, LeafSigner, _) =
             generate_key_package(&credential(BOB), bob_wk.as_bytes(), &SystemClock).unwrap();
         let bob_kp_in = scp_mls::wire::parse_key_package_in(
             &bob_bundle.key_package().tls_serialize_detached().unwrap(),
@@ -1248,7 +1248,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let (bundle, signer, provider): (_, SignatureKeyPair, _) = generate_key_package(
+        let (bundle, signer, provider): (_, LeafSigner, _) = generate_key_package(
             &credential(BOB),
             &scp_crypto::p256::testing::uncompressed_point_for(BOB),
             &SystemClock,
@@ -1337,7 +1337,7 @@ mod tests {
             ContextCryptoState::from_group_with_wrapping(CTX, alice_group, alice_wpub, alice_wsec);
 
         let (bob_wpub, bob_wsec) = generate_wrapping_keypair();
-        let (bundle, signer, provider): (_, SignatureKeyPair, _) =
+        let (bundle, signer, provider): (_, LeafSigner, _) =
             generate_key_package(&credential(BOB), bob_wpub.as_bytes(), &SystemClock).unwrap();
         let kp_in = scp_mls::wire::parse_key_package_in(
             &bundle.key_package().tls_serialize_detached().unwrap(),
@@ -1667,7 +1667,7 @@ mod tests {
         // Alice admits Mallory honestly; Mallory joins with raw openmls so she
         // can commit without scp-mls admission.
         let (mallory_key, _mallory_secret) = generate_wrapping_keypair();
-        let (bundle, mallory_signer, mallory_provider): (_, SignatureKeyPair, _) =
+        let (bundle, mallory_signer, mallory_provider): (_, LeafSigner, _) =
             generate_key_package(&credential(MALLORY), mallory_key.as_bytes(), &SystemClock)
                 .unwrap();
         let kp_in = scp_mls::wire::parse_key_package_in(
@@ -1693,7 +1693,7 @@ mod tests {
 
         // Mallory's KeyPackage claims Bob's DID with Mallory's key.
         let (forged_key, _forged_secret) = generate_wrapping_keypair();
-        let (forged, _forged_signer, _forged_provider): (_, SignatureKeyPair, _) =
+        let (forged, _forged_signer, _forged_provider): (_, LeafSigner, _) =
             generate_key_package(&credential(BOB), forged_key.as_bytes(), &SystemClock).unwrap();
         let (commit, _welcome, _info) = mallory
             .add_members(

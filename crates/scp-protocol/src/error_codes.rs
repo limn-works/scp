@@ -206,6 +206,7 @@ pub const fn tree_key_error_code(e: &TreeKeyError) -> &'static str {
         | TreeKeyError::Contested { .. }
         | TreeKeyError::SignerMismatch
         | TreeKeyError::LeafKeyHashMismatch
+        | TreeKeyError::LeafSignaturePending
         | TreeKeyError::NotActive
         | TreeKeyError::ActiveKeyInvalid
         | TreeKeyError::SignatureInvalid

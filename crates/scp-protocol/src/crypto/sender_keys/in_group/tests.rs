@@ -66,7 +66,7 @@ impl Scenario {
         LeafMapEntry {
             identifier,
             active_key: key.public_key().to_compressed(),
-            signature_key: key.public_key().to_uncompressed(),
+            signature_key: Box::new([0x5A; crate::context::tree_key::LEAF_SIGNATURE_KEY_LEN]),
             status,
             closed: false,
         }

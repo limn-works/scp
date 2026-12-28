@@ -38,8 +38,6 @@ scp-crypto = { path = "../scp-crypto", version = "=0.1.0-beta.2" }
 # only under `#[cfg(target_arch = "wasm32")]`.
 openmls = { workspace = true }
 openmls_traits = { workspace = true }
-openmls_basic_credential = { workspace = true }
-openmls_rust_crypto = { workspace = true }
 openmls_memory_storage = { workspace = true }
 tls_codec = "0.5"
 # `lifetime.rs` passes a `web_time::SystemTime` to `Lifetime::validate_with_time` so SCP's temporal rule cannot drift from openmls's; version matches openmls 0.9.0's `web-time = "1.1"`.
@@ -55,6 +53,11 @@ rmp-serde = { workspace = true }
 # (keypackage_attestation.rs). Workspace-pinned 0.10, wasm32-safe (the same dep
 # scp-protocol uses on the wasm path).
 sha2 = { workspace = true }
+# SHA-384, HKDF-SHA384, HMAC-SHA384 and AES-256-GCM of the suite `0xF014`
+# (`crypto_provider.rs`; 09 §9.5); the versions scp-protocol already compiles.
+hkdf = { workspace = true }
+hmac = { workspace = true }
+aes-gcm = { workspace = true }
 zeroize = { workspace = true, features = ["serde"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }

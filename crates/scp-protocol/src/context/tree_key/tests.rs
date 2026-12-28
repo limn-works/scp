@@ -69,7 +69,7 @@ impl Signer {
         LeafMapEntry {
             identifier: self.identifier,
             active_key: self.key.public_key().to_compressed(),
-            signature_key: self.key.public_key().to_uncompressed(),
+            signature_key: Box::new([0x5A; LEAF_SIGNATURE_KEY_LEN]),
             status,
             closed: false,
         }
@@ -281,7 +281,7 @@ fn entry_from_attested_copies_the_attested_key() -> TestResult {
         active_key_algorithm,
     };
     let entry =
-        LeafMapEntry::from_attested(key(0x01), x.key.public_key().to_uncompressed(), |_| {
+        LeafMapEntry::from_attested(key(0x01), Box::new([0x5A; LEAF_SIGNATURE_KEY_LEN]), |_| {
             LeafStanding::Stale(StaleCause::Presented)
         });
     assert_eq!(entry, Some(x.entry(LeafStatus::Stale)));
@@ -302,7 +302,7 @@ fn entry_from_attested_refuses_another_algorithm() -> TestResult {
             active_key_algorithm: algorithm,
         };
         assert_eq!(
-            LeafMapEntry::from_attested(key, x.key.public_key().to_uncompressed(), |_| {
+            LeafMapEntry::from_attested(key, Box::new([0x5A; LEAF_SIGNATURE_KEY_LEN]), |_| {
                 LeafStanding::Current
             }),
             None,

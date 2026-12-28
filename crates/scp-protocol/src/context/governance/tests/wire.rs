@@ -1777,7 +1777,7 @@ fn reset_request_digest_changes_with_each_field() -> TestResult {
 
 #[test]
 fn leaf_key_hash_is_sha256_of_the_signature_key() {
-    let key = [0x04; 65];
+    let key = [0x04; crate::context::tree_key::LEAF_SIGNATURE_KEY_LEN];
     assert_eq!(leaf_key_hash(&key), <[u8; 32]>::from(Sha256::digest(key)));
 }
 

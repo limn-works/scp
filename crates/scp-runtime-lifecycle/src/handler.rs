@@ -648,8 +648,8 @@ fn handle_shutdown_self_actor(
     // The reason to dispose explicitly here is EAGER release: this close leaves
     // the `PerContextState` alive (a later respawn rehydrates it), so nothing else
     // frees the crypto until the state eventually drops — `dispose_secrets`
-    // (OpenMLS `destroy_group`) releases it NOW. The Ed25519 signer zeroizes on
-    // drop (`SignatureKeyPair` holds its private key in `SecretVLBytes`) — same as
+    // (OpenMLS `destroy_group`) releases it NOW. The leaf signer zeroizes on
+    // drop (`LeafSigner` holds its seed in `Zeroizing`) — same as
     // a bare drop, just eager.
     // A broadcast context carries no `ContextCryptoState` (`crypto_mut() == None`)
     // so this is a clean no-op there. NOT marked `mutated`: shutdown must not

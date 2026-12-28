@@ -66,22 +66,26 @@ impl LeafStatus {
 
 /// One leaf's entry in one epoch's map: `{identifier, active_key,
 /// signature_key, status, closed}` (§9.7.1, "The leaf map").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeafMapEntry {
     /// The identity the leaf's `0xFF03` attestation binds.
     pub identifier: Identifier,
     /// The attestation's `active_key`: a SEC1 compressed P-256 point.
     pub active_key: [u8; 33],
     /// The leaf's own `signature_key` in the epoch's ratchet tree: the
-    /// 65-byte uncompressed SEC1 P-256 point a governance proposal or vote
-    /// from the leaf verifies under (`05-contexts.md` §5.9.1 check 2).
-    pub signature_key: [u8; 65],
+    /// 2,689-byte composite public key a governance proposal or vote from
+    /// the leaf verifies under (`05-contexts.md` §5.9.1 check 2).
+    pub signature_key: Box<[u8; LEAF_SIGNATURE_KEY_LEN]>,
     /// The leaf's status in the epoch.
     pub status: LeafStatus,
     /// Whether a later Commit that made the leaf stale or contested closed
     /// this entry.
     pub closed: bool,
 }
+
+/// Bytes of a leaf's `signature_key`: a composite public key
+/// (`09-security-model.md` §9.5).
+pub const LEAF_SIGNATURE_KEY_LEN: usize = scp_crypto::composite::PUBLIC_KEY_LEN;
 
 /// The `active_key_algorithm` byte of ECDSA P-256 with SHA-256, the only
 /// algorithm a leaf-map entry holds (§9.18.17).
@@ -98,7 +102,7 @@ impl LeafMapEntry {
     #[must_use]
     pub fn from_attested(
         key: AttestedKey<'_>,
-        signature_key: [u8; 65],
+        signature_key: Box<[u8; LEAF_SIGNATURE_KEY_LEN]>,
         standing: impl FnOnce(AttestedKey<'_>) -> LeafStanding,
     ) -> Option<Self> {
         (key.active_key_algorithm == P256_ALGORITHM).then(|| Self {
@@ -123,8 +127,8 @@ impl LeafMapEntry {
 }
 
 /// The encoded length of one entry: `BE32(leaf_index) ‖ identifier (32) ‖
-/// active_key (33) ‖ signature_key (65) ‖ status (1) ‖ closed (1)`.
-const ENTRY_LEN: usize = 4 + 32 + 33 + 65 + 1 + 1;
+/// active_key (33) ‖ signature_key (2,689) ‖ status (1) ‖ closed (1)`.
+const ENTRY_LEN: usize = 4 + 32 + 33 + LEAF_SIGNATURE_KEY_LEN + 1 + 1;
 
 /// One epoch's leaf map, from `leaf_index` to the leaf's entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -164,7 +168,7 @@ impl LeafMap {
             out.extend_from_slice(&index.to_be_bytes());
             out.extend_from_slice(entry.identifier.as_bytes());
             out.extend_from_slice(&entry.active_key);
-            out.extend_from_slice(&entry.signature_key);
+            out.extend_from_slice(entry.signature_key.as_slice());
             out.push(entry.status.to_byte());
             out.push(u8::from(entry.closed));
         }
@@ -210,7 +214,7 @@ fn decode_entry(bytes: &[u8; ENTRY_LEN]) -> Result<(u32, LeafMapEntry), LeafMapD
     let (index, rest) = bytes.split_at(4);
     let (identifier, rest) = rest.split_at(32);
     let (active_key, rest) = rest.split_at(33);
-    let (signature_key, flags) = rest.split_at(65);
+    let (signature_key, flags) = rest.split_at(LEAF_SIGNATURE_KEY_LEN);
     let index: [u8; 4] = index
         .try_into()
         .map_err(|_| LeafMapDecodeError::Truncated)?;
@@ -220,7 +224,7 @@ fn decode_entry(bytes: &[u8; ENTRY_LEN]) -> Result<(u32, LeafMapEntry), LeafMapD
     let active_key: [u8; 33] = active_key
         .try_into()
         .map_err(|_| LeafMapDecodeError::Truncated)?;
-    let signature_key: [u8; 65] = signature_key
+    let signature_key: [u8; LEAF_SIGNATURE_KEY_LEN] = signature_key
         .try_into()
         .map_err(|_| LeafMapDecodeError::Truncated)?;
     let [status, closed] = *flags else {
@@ -236,7 +240,7 @@ fn decode_entry(bytes: &[u8; ENTRY_LEN]) -> Result<(u32, LeafMapEntry), LeafMapD
         LeafMapEntry {
             identifier: Identifier::from_bytes(identifier),
             active_key,
-            signature_key,
+            signature_key: Box::new(signature_key),
             status: LeafStatus::from_byte(status)?,
             closed,
         },

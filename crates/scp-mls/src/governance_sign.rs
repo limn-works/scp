@@ -2,7 +2,7 @@
 //! (`05-contexts.md` §5.9.1; `09-security-model.md` §9.5.2; SCP-407
 //! criterion 5).
 //!
-//! The leaf key is the group's own `signature_key`; its scalar never leaves
+//! The leaf key is the group's own `signature_key`; its seed never leaves
 //! this crate. A receiver verifies the record with
 //! `scp_protocol::context::governance::in_group`.
 

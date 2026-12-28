@@ -122,7 +122,7 @@ mod with_test_kel {
         CloseNotice::new(CloseNoticeConfig {
             entry: entry([0x41; 32], 9).map_err(|_| HeadRouteError::NoLabelOpens)?,
             item: ItemBytes::new(item).map_err(HeadRouteError::ItemTooLong)?,
-            leaf_key: Zeroizing::new([0xa7; 16]),
+            leaf_key: Zeroizing::new([0xa7; 32]),
             sender_leaf_index: 4,
             assignments,
         })
@@ -230,7 +230,7 @@ mod with_test_kel {
         let notice = CloseNotice::new(CloseNoticeConfig {
             entry: ReceivedChainEntry::decode(&entry.encode())?,
             item: ItemBytes::new(b"closing commit item")?,
-            leaf_key: Zeroizing::new([0xa7; 16]),
+            leaf_key: Zeroizing::new([0xa7; 32]),
             sender_leaf_index: 4,
             assignments,
         })?;
@@ -306,7 +306,7 @@ mod with_test_kel {
         };
         assert_eq!(format!("{received:?}"), "ReceivedCloseNotice { .. }");
         let notice = check.check(received)?;
-        assert!(notice.leaf_key() == &[0xa7; 16], "leaf_key differs");
+        assert!(notice.leaf_key() == &[0xa7; 32], "leaf_key differs");
         assert_eq!(notice.item(), b"closing commit item");
         Ok(())
     }

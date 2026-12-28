@@ -421,8 +421,8 @@ fn key_schedule_secret<S: HpkeSuite>(shared_secret: &[u8]) -> Zeroizing<Vec<u8>>
 /// RFC 9180 §5.1 `KeySchedule(mode, shared_secret, info, psk="", psk_id="")`
 /// under the suite `S`.
 ///
-/// Derives the AEAD `key` and `base_nonce`. The exporter secret is not derived
-/// (SCP never uses HPKE export).
+/// Derives the AEAD `key` and `base_nonce`. [`key_schedule_export`] derives
+/// the exporter secret, which only the MLS provider's export calls read.
 fn key_schedule<S: HpkeSuite>(
     mode: HpkeMode,
     shared_secret: &[u8],
@@ -452,6 +452,40 @@ fn key_schedule<S: HpkeSuite>(
     )?;
 
     Ok(KeyScheduleOutput { key, base_nonce })
+}
+
+/// RFC 9180 §5.1 `exporter_secret = LabeledExpand(secret, "exp",
+/// key_schedule_context, Nh)` followed by §5.3 `Export(exporter_context, L)
+/// = LabeledExpand(exporter_secret, "sec", exporter_context, L)`, under the
+/// suite `S`, into `out` (`L = out.len()`).
+///
+/// MLS calls this through its crypto provider for an external join (RFC 9420
+/// §8.3, `ExternalInit`); every other SCP use of HPKE seals and opens.
+fn key_schedule_export<S: HpkeSuite>(
+    mode: HpkeMode,
+    shared_secret: &[u8],
+    info: &[u8],
+    exporter_context: &[u8],
+    out: &mut [u8],
+) -> Result<(), HpkeError> {
+    let ks_context = key_schedule_context::<S>(mode, info);
+    let secret = key_schedule_secret::<S>(shared_secret);
+    // `secret` is the `Nh`-byte output of `Extract`, so its length is `Nh`.
+    let mut exporter_secret = Zeroizing::new(vec![0u8; secret.len()]);
+    labeled_expand::<S::Kdf>(
+        &secret,
+        &S::HPKE_SUITE_ID,
+        b"exp",
+        &ks_context,
+        exporter_secret.as_mut_slice(),
+    )?;
+    labeled_expand::<S::Kdf>(
+        &exporter_secret,
+        &S::HPKE_SUITE_ID,
+        b"sec",
+        exporter_context,
+        out,
+    )
 }
 
 // ---------------------------------------------------------------------------

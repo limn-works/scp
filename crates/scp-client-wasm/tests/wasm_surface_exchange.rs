@@ -206,9 +206,15 @@ mod native_host {
         let bob_kp = bob
             .generate_key_package_for_join(CTX.to_owned())
             .expect("Bob key package");
+        // `KeyPackage`: version (2) ‖ cipher_suite (2): the browser offers
+        // SCP's suite `0xF014` (`09-security-model.md` §9.5).
+        assert_eq!(bob_kp[2..4], 0xF014u16.to_be_bytes());
         let add = alice
             .add_member(CTX.to_owned(), bob_kp)
             .expect("Alice adds Bob");
+        // `MLSMessage`: version (2) ‖ wire_format (2) ‖ `Welcome.cipher_suite`
+        // (2): the browser joins a group under `0xF014`.
+        assert_eq!(add.welcome()[4..6], 0xF014u16.to_be_bytes());
         let bob_dists = bob
             .join_context_encrypted(
                 CTX.to_owned(),

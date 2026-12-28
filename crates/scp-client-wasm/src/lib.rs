@@ -990,8 +990,8 @@ impl WasmScpClient {
 // a caller-supplied 32-byte seed to produce the §5.4.5 signature. This
 // momentarily holds a private-key seed in wasm linear memory — the SAME as-built
 // posture ADR-057 already documents and sanctions for the MLS signing key in
-// Slice 3 (§Consequences "As-built caveat (Slice 3)": the ed25519
-// `SignatureKeyPair` "is generated and held inside `scp-mls` in wasm linear
+// Slice 3 (§Consequences "As-built caveat (Slice 3)": the MLS signing key,
+// now the composite `LeafSigner`, "is generated and held inside `scp-mls` in wasm linear
 // memory … Until then it is defense-in-depth that is *not yet realized*, not a
 // property confidentiality currently rests on (in the tab threat model an
 // attacker able to read wasm memory can already read plaintext + group secrets

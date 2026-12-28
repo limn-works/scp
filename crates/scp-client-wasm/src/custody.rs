@@ -13,7 +13,7 @@
 //! The driver's identity abstraction is [`scp_client::Signer`], and in Slice 2
 //! that trait does **not** sign: it returns only `did()` and
 //! `signing_key_id()`. The MLS signing key actually used to sign MLS leaves and
-//! commits is an ed25519 `SignatureKeyPair` generated and held **inside
+//! commits is a composite `LeafSigner` generated and held **inside
 //! `scp-mls`** (`create_group` / `generate_key_package`), in wasm linear
 //! memory. So in this slice the "key never enters wasm" property is **not yet
 //! achievable through `Signer`** — `scp-mls` holds the MLS key directly. This is

@@ -28,7 +28,7 @@ fn entry(member: u8, active: u8, status: LeafStatus) -> TestResult<LeafMapEntry>
     Ok(LeafMapEntry {
         identifier: id(member),
         active_key: key(active)?.public_key().to_compressed(),
-        signature_key: key(active)?.public_key().to_uncompressed(),
+        signature_key: Box::new([active; crate::context::tree_key::LEAF_SIGNATURE_KEY_LEN]),
         status,
         closed: false,
     })

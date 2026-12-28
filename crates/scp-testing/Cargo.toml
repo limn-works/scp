@@ -26,7 +26,6 @@ harness = [
     "dep:async-trait",
     "dep:openmls",
     "dep:openmls_basic_credential",
-    "dep:openmls_rust_crypto",
     "dep:rand",
     "dep:rmp-serde",
     "dep:rmpv",
@@ -112,7 +111,6 @@ ed25519-dalek = { workspace = true }
 hex = { workspace = true }
 openmls = { workspace = true, optional = true }
 openmls_basic_credential = { workspace = true, optional = true }
-openmls_rust_crypto = { workspace = true, optional = true }
 sha2 = { workspace = true }
 subtle = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }

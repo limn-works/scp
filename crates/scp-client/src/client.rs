@@ -38,7 +38,7 @@ use scp_mls::group::{
     join_group_from_bytes,
 };
 use scp_mls::{
-    InMemoryMlsProvider, MlsError, ScpCredential, SignatureKeyPair, restore_pending_join,
+    InMemoryMlsProvider, LeafSigner, MlsError, ScpCredential, restore_pending_join,
     serialize_pending_join,
 };
 use scp_protocol::context::context_routing_id;
@@ -80,7 +80,7 @@ use scp_relay_client::relay_error_text;
 /// Welcome. This struct holds that retained half, keyed by context id on the
 /// client.
 struct PendingJoin {
-    signer: SignatureKeyPair,
+    signer: LeafSigner,
     provider: InMemoryMlsProvider,
     /// The stable wrapping public key embedded in this join's published
     /// `KeyPackage` leaf (§9.16.1). Adopted into the joined context's crypto state

@@ -370,7 +370,13 @@ pub enum MlsError {
         got: u16,
     },
 
-    /// An MLS signer is not a valid P-256 key pair for `SCP_CIPHERSUITE`.
+    /// A proposal or vote record asked the leaf key for a 64-byte P-256
+    /// signature. The leaf key is the composite key of suite `0xF014`, and
+    /// the records' composite form is PQ-008's (`05-contexts.md` §5.9.1).
+    #[error("leaf-signed governance records await their composite form (PQ-008)")]
+    LeafRecordSigningPending,
+
+    /// An MLS signer is not a valid composite leaf key for `SCP_CIPHERSUITE`.
     ///
     /// Raised when a signer is restored (group snapshot, pending join, runtime
     /// provider, Welcome join) and when its scalar is read for a pseudonym.
@@ -501,7 +507,7 @@ pub enum GovernanceLeafBlockError {
     /// `ciphertext_len` is not 32,784.
     #[error("ciphertext_len is {0}, expected 32784")]
     WrongCiphertextLen(u32),
-    /// The AES-128-GCM tag did not verify under the block's key and binding.
+    /// The AES-256-GCM tag did not verify under the block's key and binding.
     #[error("block AEAD tag does not verify")]
     TagMismatch,
     /// A padding byte after the body is not zero.
@@ -536,26 +542,33 @@ pub enum GovernanceLeafBlockError {
 #[non_exhaustive]
 pub enum SignerDefect {
     /// The signer's scheme is not the SCP ciphersuite's signature scheme.
-    #[error("signature scheme is {got}, expected {expected} (P-256)")]
+    #[error("signature scheme is {got}, expected {expected} (composite ML-DSA-87 and P-384)")]
     WrongScheme {
-        /// The expected scheme (`ECDSA_SECP256R1_SHA256`), as its `Debug` name.
+        /// The expected scheme (`MLDSA87_ECDSA_P384`), as its `Debug` name.
         expected: String,
         /// The signer's scheme, as its `Debug` name.
         got: String,
     },
-    /// The signer's private or public key bytes could not be read back.
+    /// The signer's key bytes could not be read back, or the random source
+    /// failed while a key was generated.
     #[error("signer key bytes unreadable: {0}")]
     Unreadable(String),
-    /// The private key is not a 32-byte P-256 scalar.
-    #[error("private key is {0} bytes, expected a 32-byte P-256 scalar")]
+    /// The private key is not a 32-byte composite seed.
+    #[error("private key is {0} bytes, expected a 32-byte composite seed")]
     PrivateKeyLength(usize),
-    /// The public key is not a 65-byte uncompressed P-256 point.
-    #[error("public key is {0} bytes, expected a 65-byte uncompressed P-256 point")]
+    /// The public key is not a 2,689-byte composite public key.
+    #[error("public key is {0} bytes, expected a 2,689-byte composite public key")]
     PublicKeyLength(usize),
-    /// The scalar is zero or not below the group order, or the public key is
-    /// not `scalar·G`.
-    #[error("key pair check failed: {0}")]
-    KeyPair(scp_crypto::p256::P256Error),
+    /// The seed derives no composite key.
+    #[error("key derivation failed: {0}")]
+    KeyPair(scp_crypto::composite::CompositeError),
+    /// The seed is refused: the all-zero value, or the random source failed
+    /// to draw one.
+    #[error("leaf seed refused: {0}")]
+    Seed(scp_crypto::seed::SeedError),
+    /// The seed derives another public key than the one stored beside it.
+    #[error("public key is not the key the seed derives")]
+    PublicKeyMismatch,
     /// The signer's public key is not the signature key of the group's own
     /// leaf, so the group would sign with a key no member can verify.
     #[error("signer public key is not the own leaf's signature key")]

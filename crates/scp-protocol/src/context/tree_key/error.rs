@@ -50,6 +50,11 @@ pub enum TreeKeyError {
     /// leaf's `signature_key` (`05-contexts.md` §5.9.1 check 2).
     #[error("the record's leaf_key_hash does not name the sender leaf's signature_key")]
     LeafKeyHashMismatch,
+    /// A governance proposal or vote names a composite leaf key, and the
+    /// record's signature under it is not built yet.
+    // Stub — see PQ-008.
+    #[error("governance signatures under a composite leaf key are not built")]
+    LeafSignaturePending,
     /// The payload's `signing_key_id` is not `#active`.
     #[error("signing_key_id is not #active")]
     NotActive,

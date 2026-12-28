@@ -269,8 +269,8 @@ pub async fn finalize_close(
     // freed when `PerContextState` drops — but a closed actor STAYS registered (its
     // `state` is NOT dropped here), so without an explicit dispose the crypto would
     // linger live. `dispose_secrets` runs OpenMLS `destroy_group`, which eagerly
-    // frees the group NOW; the Ed25519 signer zeroizes on drop
-    // (`SignatureKeyPair` holds its private key in `SecretVLBytes`) — same as a
+    // frees the group NOW; the leaf signer zeroizes on drop
+    // (`LeafSigner` holds its seed in `Zeroizing`) — same as a
     // bare drop, just eager; the sender key zeroizes on its own drop (security
     // model spec §9.15 lists the copies no wipe reaches). Full scope retains keys
     // (readable after close), so it is

@@ -761,16 +761,23 @@ fn worst_case_key_position_commit_fits_the_blob() -> TestResult {
 }
 
 /// The committer's `0xFF03` attestation (`09-security-model.md` §9.5.2) at
-/// its real size: the committer's DID, four 65-byte keys, `#active`, two
+/// its real size: the committer's DID, the four leaf keys, `#active`, two
 /// timestamps and a 64-byte signature. The receivers read no attestation
 /// on an `UpdatePath` leaf, so the signature is not one.
 fn attestation_extension() -> TestResult<Extension> {
-    let point = |seed: u8| scp_crypto::p256::testing::valid_uncompressed_point(seed);
+    let hpke = |byte: u8| -> TestResult<_> {
+        Ok(*scp_crypto::mlkem1024p384::derive_key_pair(&[byte; 32])?
+            .public_key()
+            .as_bytes())
+    };
     let attestation = crate::keypackage_attestation::KeyPackageAttestation {
         did: cred("alice")?.did,
-        leaf_signature_key: point(0x31),
-        leaf_encryption_key: point(0x32),
-        init_key: point(0x33),
+        leaf_signature_key: *crate::leaf_key::LeafSigner::from_seed(&zeroize::Zeroizing::new(
+            [0x31; 32],
+        ))?
+        .public(),
+        leaf_encryption_key: hpke(0x32)?,
+        init_key: hpke(0x33)?,
         wrapping_key: wrapping_key("alice")?,
         signing_key_id: scp_did::SigningKeyId::Active,
         issued_at: 1_700_000_000,
@@ -1215,9 +1222,8 @@ fn key_package_declaring(
 ) -> TestResult<openmls::prelude::KeyPackageIn> {
     use openmls::prelude::{BasicCredential, CredentialType, CredentialWithKey, ExtensionType};
     let provider = crate::InMemoryMlsProvider::default();
-    let signer = openmls_basic_credential::SignatureKeyPair::new(
-        crate::group::SCP_CIPHERSUITE.signature_algorithm(),
-    )?;
+    let signer =
+        crate::leaf_key::LeafSigner::new(crate::group::SCP_CIPHERSUITE.signature_algorithm())?;
     let bundle = KeyPackage::builder()
         .leaf_node_capabilities(Capabilities::new(
             None,

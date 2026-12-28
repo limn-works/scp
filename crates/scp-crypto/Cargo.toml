@@ -51,7 +51,7 @@ libcrux-ml-kem = { workspace = true }
 libcrux-sha3 = { workspace = true }
 # The rand_core 0.10 `TryCryptoRng` (`getrandom::SysRng`) that ml-dsa's hedged
 # `sign_randomized` draws its 32 random bytes from (§9.5: "from the operating
-# system's random source"). Already in the graph through openmls_rust_crypto.
+# system's random source").
 getrandom_04 = { package = "getrandom", version = "0.4", features = ["sys_rng"] }
 # The RNG trait `P256SecretKey::random` takes. p256 0.14 re-exports rand_core 0.10,
 # which `rand` 0.8 (`rand::rngs::OsRng`, the workspace RNG) does not implement, so

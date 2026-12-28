@@ -20,11 +20,11 @@
 //! [`crate::snapshot::capture_signer_and_storage`] does on capture (§17.9.1).
 //!
 //! openmls draws path secrets, leaf HPKE key pairs, init secrets, and commit
-//! randomness from `provider.rand()`. `openmls_rust_crypto`'s `RustCrypto`
-//! answers that from one `ChaCha20Rng` seeded once per provider and never
-//! reseeded or zeroized, so its seed would regenerate every one of those secrets.
-//! [`OsRand`] replaces it as the `RandProvider`: each request reads the
-//! operating system's generator and keeps nothing, so no seed exists to recover.
+//! randomness from `provider.rand()`. [`OsRand`] answers it: each request
+//! reads the operating system's generator and keeps nothing, so no seed exists
+//! to recover. The crypto half, [`ScpMlsCrypto`], is stateless as well: the KEM
+//! and the composite signature draw their randomness from the operating system
+//! for the call that uses it (`crate::crypto_provider`).
 //!
 //! What this provider's wipe does not reach, and what reaches it instead.
 //! Every shipped SCP artifact installs the wiping global allocator, which
@@ -38,32 +38,13 @@
 //!   the original it drops after storing `value.to_vec()`, the buffers each
 //!   list append and removal outgrows when it re-encodes the stored list, and
 //!   the buffers every `serde_json` read decodes through;
-//! - hpke-rs 0.8.0's encapsulation intermediates (the ephemeral private key
-//!   derived from the input key material `hpke.random()` returns, which
-//!   hpke-rs itself wipes; the Diffie-Hellman output, the `eae_prk`, and the KEM shared secret `zz`),
-//!   the `labeled_ikm` and `dkp_prk` that `derive_key_pair` builds for every
-//!   leaf and path-node encryption key openmls derives through
-//!   `derive_hpke_keypair`, and the Diffie-Hellman output, `eae_prk`, and `zz`
-//!   of decapsulation (`hpke_open`, `hpke_setup_receiver_and_export`), all
-//!   plain `Vec<u8>` values.
+//! - the plain `Vec<u8>` copies of HPKE private keys, KEM outputs and
+//!   plaintexts that openmls's own types hold while it uses them.
 //!
 //! The allocator does not reach these, which §9.15 states as limits:
 //! - each copy while it is live, before it is freed;
-//! - the `ChaCha20Rng` inside the wrapped `RustCrypto`. It stays in memory for
-//!   the provider's life, and two kinds of draw reach its seed.
-//!   `OpenMlsCrypto::signature_key_gen` is one: the `disallowed-methods` ban
-//!   in `.clippy.toml` and `crates/scp-runtime/clippy.toml` forbids it, and
-//!   SCP creates signers through `SignatureKeyPair::new`, which draws from
-//!   `OsRng`. `OpenMlsRand::random_array` and `random_vec` are the other:
-//!   `RustCrypto` implements `OpenMlsRand` too, so `crypto()` exposes them.
-//!   No SCP code calls them through `crypto()` today, but nothing enforces
-//!   that yet;
-//! - HPKE encapsulation randomness. openmls draws it through `crypto()`, not
-//!   `rand()`: each `hpke_seal` builds an hpke-rs context whose
-//!   `HpkeRustCryptoPrng` seeds a `ChaCha20Rng` from the operating system for
-//!   that call. That type's `Zeroize` is a no-op, and the generator state it
-//!   holds on the stack is outside any allocator. [`OsRand`] therefore covers
-//!   `rand()` draws only;
+//! - the stack copies `libcrux-ml-kem`, `ml-dsa` and `p384` leave while they
+//!   build a key (`scp_crypto::mlkem1024p384`, `scp_crypto::composite`);
 //! - every copy above in a Rust application that links this crate without
 //!   linking `scp-alloc`, because that application chooses its own global
 //!   allocator.
@@ -72,12 +53,12 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 
 use openmls_memory_storage::{MemoryStorage, MemoryStorageError};
-use openmls_rust_crypto::RustCrypto;
 use openmls_traits::OpenMlsProvider;
 use openmls_traits::random::OpenMlsRand;
 use openmls_traits::storage::{CURRENT_VERSION, StorageProvider, traits};
 use zeroize::Zeroize;
 
+use crate::crypto_provider::ScpMlsCrypto;
 use crate::error::MlsError;
 use crate::snapshot::ProviderStorageEntries;
 
@@ -818,24 +799,26 @@ impl StorageProvider<CURRENT_VERSION> for InMemoryMlsStorage {
     }
 }
 
-/// The in-memory MLS provider: `openmls_rust_crypto`'s crypto, with
-/// [`InMemoryMlsStorage`] as storage (every value zeroized on drop, a stored
-/// signer refused), and [`OsRand`] as the random source.
+/// The in-memory MLS provider for SCP's suite `0xF014`.
+///
+/// Its crypto is [`ScpMlsCrypto`], its storage [`InMemoryMlsStorage`] (every
+/// value zeroized on drop, a stored signer refused), and its random source
+/// [`OsRand`].
 ///
 /// See ADR-001 and ADR-006 for the storage provider strategy, and ADR-057 for
 /// why it lives in `scp-mls`.
 #[derive(Default)]
 pub struct InMemoryMlsProvider {
-    crypto: RustCrypto,
+    crypto: ScpMlsCrypto,
     storage: InMemoryMlsStorage,
 }
 
 impl InMemoryMlsProvider {
     /// Wraps `storage`, which already holds what a build under another
     /// provider wrote, in a provider with default crypto and [`OsRand`].
-    pub(crate) fn from_storage(storage: InMemoryMlsStorage) -> Self {
+    pub(crate) const fn from_storage(storage: InMemoryMlsStorage) -> Self {
         Self {
-            crypto: RustCrypto::default(),
+            crypto: ScpMlsCrypto,
             storage,
         }
     }
@@ -886,7 +869,7 @@ impl std::fmt::Debug for InMemoryMlsProvider {
 }
 
 impl OpenMlsProvider for InMemoryMlsProvider {
-    type CryptoProvider = RustCrypto;
+    type CryptoProvider = ScpMlsCrypto;
     type RandProvider = OsRand;
     type StorageProvider = InMemoryMlsStorage;
 
@@ -907,7 +890,7 @@ impl OpenMlsProvider for InMemoryMlsProvider {
 
 // openmls draws path secrets, leaf HPKE keys, and init secrets from
 // `provider.rand()`, so the provider's `RandProvider` must be the stateless OS
-// source: `RustCrypto` there again would put one long-lived seed behind every
+// source: a seeded generator there would put one long-lived seed behind every
 // one of those secrets (security model spec §9.15 step 2). Both assertions fail
 // the build: the first if `rand()` returns any other type, the second if
 // `OsRand` gains a field, since a zero-sized source has nowhere to keep a seed
@@ -934,8 +917,9 @@ mod tests {
         assert_ne!(v, vec![0u8; 48]);
     }
 
-    /// `RustCrypto::signature_key_gen` draws from the provider's long-lived
-    /// `ChaCha20Rng`, which `OsRand` does not replace.
+    /// `signature_key_gen` returns a composite leaf key: the 32-byte seed and
+    /// the 2,689-byte public key. SCP creates leaf keys through
+    /// `LeafSigner::generate`, so the call stays banned.
     ///
     /// The `expect` is the control for the `signature_key_gen` entry in the
     /// workspace `.clippy.toml`: it is unfulfilled, and the CI clippy run
@@ -948,14 +932,14 @@ mod tests {
         let provider = InMemoryMlsProvider::default();
         #[expect(
             clippy::disallowed_methods,
-            reason = "control for the lint: generates a signer from the long-lived seed on purpose"
+            reason = "control for the lint: generates a signer through the provider on purpose"
         )]
         let (private, public) = provider
             .crypto()
-            .signature_key_gen(SignatureScheme::ED25519)
+            .signature_key_gen(SignatureScheme::MLDSA87_ECDSA_P384)
             .unwrap();
-        assert_eq!(public.len(), 32);
-        assert!(!private.is_empty());
+        assert_eq!(public.len(), 2689);
+        assert_eq!(private.len(), 32);
     }
 
     fn signer() -> openmls_basic_credential::SignatureKeyPair {

@@ -359,8 +359,13 @@ doc = false
 # versions (openmls 0.10, openmls_traits 0.7).
 [patch.crates-io]
 openmls = { git = "https://github.com/openmls/openmls", rev = "be248d4b1306d87a641ce24ed0ffcab2b27967f6" }
-openmls_traits = { git = "https://github.com/openmls/openmls", rev = "be248d4b1306d87a641ce24ed0ffcab2b27967f6" }
+openmls_traits = { path = "../vendor/openmls_traits" }
 openmls_basic_credential = { git = "https://github.com/openmls/openmls", rev = "be248d4b1306d87a641ce24ed0ffcab2b27967f6" }
-openmls_rust_crypto = { git = "https://github.com/openmls/openmls", rev = "be248d4b1306d87a641ce24ed0ffcab2b27967f6" }
 openmls_memory_storage = { git = "https://github.com/openmls/openmls", rev = "be248d4b1306d87a641ce24ed0ffcab2b27967f6" }
 openmls_serialization_helpers = { git = "https://github.com/openmls/openmls", rev = "be248d4b1306d87a641ce24ed0ffcab2b27967f6" }
+
+# openmls's crates name `openmls_traits` by path inside their own repository, so
+# cargo resolves that edge in the git source; this block points it at SCP's copy
+# as well, so one `openmls_traits` exists in the graph (ADR-073 decision 10).
+[patch."https://github.com/openmls/openmls"]
+openmls_traits = { path = "../vendor/openmls_traits" }

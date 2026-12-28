@@ -47,12 +47,12 @@
 //! A group restore runs `MlsGroup::load`, then
 //! [`ScpMlsGroup::from_parts`](crate::ScpMlsGroup::from_parts), which checks
 //! the ciphersuite, the signer, and that the signer is the own leaf's key. A
-//! pending-join restore loads no group, so it runs only
-//! [`check_p256_signer`](crate::group::check_p256_signer). No older snapshot
-//! is migrated.
+//! pending-join restore loads no group; its signer decodes only when its
+//! seed derives the stored public key (`LeafSigner::from_raw`). No older
+//! snapshot is migrated.
 
+use crate::leaf_key::LeafSigner;
 use openmls::prelude::{GroupId, MlsGroup};
-use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -85,8 +85,8 @@ struct ProviderSignerDump {
     /// `(key_bytes, value_bytes)`. Includes MLS epoch secrets, HPKE private keys,
     /// and the key schedule; the signer travels only in `signer_bytes`.
     mls_storage_entries: ProviderStorageEntries,
-    /// The MLS signer (`SignatureKeyPair`) serialized to bytes via serde.
-    /// `SignatureKeyPair` does not derive `Clone` without the `clonable`
+    /// The MLS signer (`LeafSigner`) serialized to bytes via serde.
+    /// `LeafSigner` does not derive `Clone` without the `clonable`
     /// feature, so it is serialized separately and stored here.
     signer_bytes: Zeroizing<Vec<u8>>,
     /// The group's pending leaf signers (`17-persistence-and-storage.md`
@@ -148,10 +148,7 @@ impl ProviderSignerDump {
     /// # Errors
     ///
     /// The errors of [`capture_signer_and_storage`].
-    fn pre_join(
-        provider: &InMemoryMlsProvider,
-        signer: &SignatureKeyPair,
-    ) -> Result<Self, MlsError> {
+    fn pre_join(provider: &InMemoryMlsProvider, signer: &LeafSigner) -> Result<Self, MlsError> {
         let (signer_bytes, mls_storage_entries) = capture_signer_and_storage(provider, signer)?;
         Ok(Self {
             mls_storage_entries,
@@ -183,10 +180,10 @@ impl ProviderSignerDump {
 }
 
 /// A rebuilt dump: the provider, the signer and the pending leaf signers.
-type RebuiltDump = (InMemoryMlsProvider, SignatureKeyPair, PendingSigners);
+type RebuiltDump = (InMemoryMlsProvider, LeafSigner, PendingSigners);
 
 /// The pending leaf signers' encodings, each the named `MessagePack`
-/// encoding of one `SignatureKeyPair`, as the signer's is. Wiped on drop;
+/// encoding of one `LeafSigner`, as the signer's is. Wiped on drop;
 /// encodes as the plain `Vec` it wraps.
 pub type PendingSignerBytes = Zeroizing<Vec<Vec<u8>>>;
 
@@ -233,18 +230,15 @@ impl std::fmt::Debug for CapturedGroupSigners {
 /// # Errors
 ///
 /// [`MlsError::Snapshot`] if an encoding does not decode to a
-/// `SignatureKeyPair`.
+/// `LeafSigner`.
 pub fn decode_signers(
     signer_bytes: &[u8],
     pending_signer_bytes: &[Vec<u8>],
-) -> Result<(SignatureKeyPair, PendingSigners), MlsError> {
-    let signer: SignatureKeyPair = rmp_serde::from_slice(signer_bytes)
-        .map_err(|e| MlsError::Snapshot(format!("signer deserialization: {e}")))?;
+) -> Result<(LeafSigner, PendingSigners), MlsError> {
+    let signer = LeafSigner::decode(signer_bytes)?;
     let mut pending = Vec::with_capacity(pending_signer_bytes.len());
     for bytes in pending_signer_bytes {
-        let pending_signer: SignatureKeyPair = rmp_serde::from_slice(bytes)
-            .map_err(|e| MlsError::Snapshot(format!("pending signer deserialization: {e}")))?;
-        pending.push(pending_signer);
+        pending.push(LeafSigner::decode(bytes)?);
     }
     Ok((signer, PendingSigners::from_restored(pending)))
 }
@@ -276,7 +270,7 @@ pub type ProviderStorageEntries = Zeroizing<Vec<(Vec<u8>, Vec<u8>)>>;
 /// provider-storage lock is poisoned.
 pub fn capture_signer_and_storage(
     provider: &InMemoryMlsProvider,
-    signer: &SignatureKeyPair,
+    signer: &LeafSigner,
 ) -> Result<(Zeroizing<Vec<u8>>, ProviderStorageEntries), MlsError> {
     let signer_bytes = rmp_serde::to_vec_named(signer)
         .map(Zeroizing::new)
@@ -506,7 +500,7 @@ impl std::fmt::Debug for PendingJoinSnapshot {
 /// [`ScpMlsGroup::serialize_state`] returns its blob.
 pub fn serialize_pending_join(
     provider: &InMemoryMlsProvider,
-    signer: &SignatureKeyPair,
+    signer: &LeafSigner,
     owner_did: &str,
     context_id: &str,
 ) -> Result<Zeroizing<Vec<u8>>, MlsError> {
@@ -543,11 +537,11 @@ pub fn serialize_pending_join(
 /// carries openmls's signature-key-pair label (§17.9.1), and
 /// [`MlsError::Snapshot`] if the blob cannot be deserialized, the
 /// provider-storage lock is poisoned, or the signer cannot be reconstructed.
-/// Returns [`MlsError::InvalidSigner`] if the signer is not a valid P-256 key
-/// pair (no group exists yet, so no ciphersuite check runs).
+/// Returns [`MlsError::InvalidSigner`] if the signer's seed does not derive
+/// its stored public key (no group exists yet, so no ciphersuite check runs).
 pub fn restore_pending_join(
     blob: &[u8],
-) -> Result<(InMemoryMlsProvider, SignatureKeyPair, String, String), MlsError> {
+) -> Result<(InMemoryMlsProvider, LeafSigner, String, String), MlsError> {
     let PendingJoinSnapshot {
         provider_signer,
         owner_did,
@@ -561,7 +555,6 @@ pub fn restore_pending_join(
             "a pending-join snapshot carries pending leaf signers".to_owned(),
         ));
     }
-    crate::group::check_p256_signer(&signer)?;
     Ok((provider, signer, owner_did, context_id))
 }
 
@@ -836,16 +829,18 @@ mod tests {
         assert!(matches!(result, Err(MlsError::Snapshot(_))));
     }
 
-    /// A live group on ciphersuite 1 (X25519 / Ed25519), built the way
-    /// `create_group` builds one but without `SCP_CIPHERSUITE`. Deliberate
-    /// negative fixture: SCP never creates such a group.
-    fn cs1_group() -> ScpMlsGroup {
+    /// A group under another suite cannot be created: the provider supports
+    /// `0xF014` alone, so openmls refuses a group under ciphersuite `0x0001`
+    /// (`09-security-model.md` §9.5).
+    #[test]
+    fn group_under_another_suite_is_refused() {
         use openmls::prelude::{
             BasicCredential, Ciphersuite, CredentialWithKey, MlsGroupCreateConfig,
         };
         let cs1 = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
         let provider = InMemoryMlsProvider::default();
-        let signer = SignatureKeyPair::new(cs1.signature_algorithm()).unwrap();
+        let signer =
+            openmls_basic_credential::SignatureKeyPair::new(cs1.signature_algorithm()).unwrap();
         let credential_with_key = CredentialWithKey {
             credential: BasicCredential::new(credential(ALICE).to_bytes().unwrap()).into(),
             signature_key: signer.to_public_vec().into(),
@@ -854,88 +849,39 @@ mod tests {
             .ciphersuite(cs1)
             .use_ratchet_tree_extension(true)
             .build();
-        let group = MlsGroup::new(&provider, &signer, &config, credential_with_key).unwrap();
-        ScpMlsGroup::from_parts_unchecked(group, provider, signer)
+        assert!(MlsGroup::new(&provider, &signer, &config, credential_with_key).is_err());
     }
 
-    /// A P-256 signer whose public key is a valid point that is not
-    /// `scalar·G`.
-    fn tampered_p256_signer() -> SignatureKeyPair {
-        use scp_crypto::p256::P256SecretKey;
-        let key = P256SecretKey::from_seed(scp_crypto::p256::SeedLabel::TestVectorKey, &[3; 32]);
-        let other = P256SecretKey::from_seed(scp_crypto::p256::SeedLabel::TestVectorKey, &[4; 32]);
-        SignatureKeyPair::from_raw(
-            crate::group::SCP_CIPHERSUITE.signature_algorithm(),
-            key.to_scalar_bytes().to_vec(),
-            other.public_key().to_uncompressed().to_vec(),
-        )
+    /// The stored form of a leaf signer whose public key is a valid composite
+    /// key the seed does not derive.
+    fn tampered_signer_bytes() -> Vec<u8> {
+        let other = LeafSigner::from_seed(&zeroize::Zeroizing::new([4; 32])).unwrap();
+        crate::leaf_key::encode_form(&[3; 32], other.public())
     }
 
-    /// A snapshot of a ciphersuite-1 group fails closed on restore with
-    /// `UnsupportedCiphersuite { expected: 2, got: 1 }`. The ciphersuite check
-    /// runs before the signer check; without it the Ed25519 signer
-    /// would surface as `InvalidSigner` instead, and this test fails.
-    #[test]
-    fn deserialize_state_rejects_cs1_group() {
-        let blob = cs1_group().serialize_state().unwrap();
-        let result = ScpMlsGroup::deserialize_state(&blob);
-        assert!(
-            matches!(
-                result,
-                Err(MlsError::UnsupportedCiphersuite {
-                    expected: 2,
-                    got: 1
-                })
-            ),
-            "got {:?}",
-            result.err()
-        );
-    }
-
-    /// A pending join loads no group, so an Ed25519 signer fails the
-    /// signer check with `WrongScheme`.
-    #[test]
-    fn restore_pending_join_rejects_ed25519_signer() {
-        let signer = SignatureKeyPair::new(openmls::prelude::SignatureScheme::ED25519).unwrap();
-        let blob =
-            serialize_pending_join(&InMemoryMlsProvider::default(), &signer, ALICE, "ctx").unwrap();
-        let result = restore_pending_join(&blob);
-        assert!(
-            matches!(
-                result,
-                Err(MlsError::InvalidSigner(SignerDefect::WrongScheme { .. }))
-            ),
-            "got {:?}",
-            result.err().map(|e| e.to_string())
-        );
-    }
-
-    /// A pending join whose P-256 signer carries a public key that does not
-    /// match its scalar fails `check_keypair` on restore.
+    /// A pending join whose stored signer carries a public key its seed does
+    /// not derive fails on restore with `PublicKeyMismatch`.
     #[test]
     fn restore_pending_join_rejects_mismatched_signer() {
-        let blob = serialize_pending_join(
-            &InMemoryMlsProvider::default(),
-            &tampered_p256_signer(),
-            ALICE,
-            "ctx",
-        )
-        .unwrap();
-        let result = restore_pending_join(&blob);
+        let signer = LeafSigner::generate().unwrap();
+        let blob =
+            serialize_pending_join(&InMemoryMlsProvider::default(), &signer, ALICE, "ctx").unwrap();
+        let mut snapshot: PendingJoinSnapshot = rmp_serde::from_slice(&blob).unwrap();
+        snapshot.provider_signer.signer_bytes = zeroize::Zeroizing::new(tampered_signer_bytes());
+        let tampered = rmp_serde::to_vec_named(&snapshot).unwrap();
+        let result = restore_pending_join(&tampered);
         assert!(
             matches!(
                 result,
-                Err(MlsError::InvalidSigner(SignerDefect::KeyPair(
-                    scp_crypto::p256::P256Error::VerificationFailed
-                )))
+                Err(MlsError::InvalidSigner(SignerDefect::PublicKeyMismatch))
             ),
             "got {:?}",
             result.err().map(|e| e.to_string())
         );
     }
 
-    /// A cs2 group snapshot whose signer bytes are swapped for a
-    /// mismatched P-256 pair fails `check_keypair` in `deserialize_state`.
+    /// A group snapshot whose signer bytes are swapped for a pair whose seed
+    /// does not derive its public key fails in `deserialize_state`.
     #[test]
     fn deserialize_state_rejects_mismatched_signer() {
         let blob = create_group(
@@ -947,16 +893,13 @@ mod tests {
         .serialize_state()
         .unwrap();
         let mut snapshot: MlsGroupSnapshot = rmp_serde::from_slice(&blob).unwrap();
-        snapshot.provider_signer.signer_bytes =
-            zeroize::Zeroizing::new(rmp_serde::to_vec_named(&tampered_p256_signer()).unwrap());
+        snapshot.provider_signer.signer_bytes = zeroize::Zeroizing::new(tampered_signer_bytes());
         let tampered = rmp_serde::to_vec_named(&snapshot).unwrap();
         let result = ScpMlsGroup::deserialize_state(&tampered);
         assert!(
             matches!(
                 result,
-                Err(MlsError::InvalidSigner(SignerDefect::KeyPair(
-                    scp_crypto::p256::P256Error::VerificationFailed
-                )))
+                Err(MlsError::InvalidSigner(SignerDefect::PublicKeyMismatch))
             ),
             "got {:?}",
             result.err()
