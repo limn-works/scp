@@ -182,6 +182,10 @@ pub const fn error_code(err: &ClientError) -> &'static str {
         // second tab over one database) wrote the record after this client
         // read it (17-persistence-and-storage.md §17.6). Browser-owned.
         ClientError::StorageSuperseded { .. } => "SCP-STORAGE-8017",
+        // Another holder holds the client's store: another client over one
+        // store, or another tab or worker over one database
+        // (17-persistence-and-storage.md §17.6). Browser-owned.
+        ClientError::StoreHeld => "SCP-STORAGE-8018",
         // The build's `NODE_LIST_POINTER` breaks a bootstrap rule
         // (09-security-model.md §9.6.4). The native identity network refuses
         // the same build with the same code and meaning (sdk-common.md).
@@ -280,6 +284,7 @@ mod tests {
             ClientError::StorageIdentityMismatch(_) => "SCP-STORAGE-8012",
             ClientError::ContextPoisoned { .. } => "SCP-STORAGE-8013",
             ClientError::StorageSuperseded { .. } => "SCP-STORAGE-8017",
+            ClientError::StoreHeld => "SCP-STORAGE-8018",
             ClientError::ReleasePointerRefused(_) => "SCP-IDENT-1138",
             ClientError::NodeListRefreshInFlight => "SCP-CTX-2158",
             ClientError::ClientClosed => "SCP-CTX-2159",
@@ -316,6 +321,7 @@ mod tests {
             | ClientError::StorageIdentityMismatch(_)
             | ClientError::ContextPoisoned { .. }
             | ClientError::StorageSuperseded { .. }
+            | ClientError::StoreHeld
             | ClientError::ReleasePointerRefused(_)
             | ClientError::NodeListRefreshInFlight
             | ClientError::ClientClosed => {}
@@ -371,6 +377,7 @@ mod tests {
             ClientError::StorageSuperseded {
                 key: "k".to_owned(),
             },
+            ClientError::StoreHeld,
             ClientError::ReleasePointerRefused(
                 scp_protocol::node::NodeListPointerError::MinListSequenceZero,
             ),

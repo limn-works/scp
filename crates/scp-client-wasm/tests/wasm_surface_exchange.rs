@@ -453,6 +453,7 @@ mod wasm_tests {
     #[wasm_bindgen(inline_js = "export function makeMapStore() { \
         const m = new Map(); \
         const r = new Map(); \
+        let held = false; \
         const same = (a, b) => a === undefined ? b === undefined \
             : b !== undefined && a.length === b.length && a.every((x, i) => x === b[i]); \
         return { \
@@ -460,8 +461,11 @@ mod wasm_tests {
             set(k, v, rev) { m.set(k, v); r.set(k, rev); }, \
             putIf(k, expected, v, rev) { \
                 if (!same(expected, r.get(k))) { return false; } \
-                m.set(k, v); r.set(k, rev); return true; \
+                if (v === undefined) { m.delete(k); r.delete(k); } else { m.set(k, v); r.set(k, rev); } \
+                return true; \
             }, \
+            claim() { if (held) { return false; } held = true; return true; }, \
+            release() { held = false; }, \
             delete(k) { m.delete(k); r.delete(k); }, \
             listKeys(prefix) { const out = []; for (const k of m.keys()) { if (k.startsWith(prefix)) out.push(k); } return out; } \
         }; \
@@ -512,23 +516,48 @@ mod wasm_tests {
         store.put("scp-client/ctx/a", vec![1]).unwrap();
         assert_eq!(
             store
-                .put_if("scp-client/ctx/a", Some(&revision(&[1])), vec![2])
+                .put_if("scp-client/ctx/a", Some(&revision(&[1])), Some(vec![2]))
                 .unwrap(),
             PutIf::Written
         );
         assert_eq!(
             store
-                .put_if("scp-client/ctx/a", Some(&revision(&[1])), vec![3])
+                .put_if("scp-client/ctx/a", Some(&revision(&[1])), Some(vec![3]))
                 .unwrap(),
             PutIf::Refused {
                 stored: Some(vec![2])
             }
         );
         assert_eq!(
-            store.put_if("scp-client/ctx/b", None, vec![4]).unwrap(),
+            store
+                .put_if("scp-client/ctx/b", None, Some(vec![4]))
+                .unwrap(),
             PutIf::Written
         );
         assert_eq!(store.get("scp-client/ctx/a").unwrap(), Some(vec![2]));
+        // A conditional delete passes no value and no revision.
+        assert_eq!(
+            store
+                .put_if("scp-client/ctx/a", Some(&revision(&[2])), None)
+                .unwrap(),
+            PutIf::Written
+        );
+        assert_eq!(store.get("scp-client/ctx/a").unwrap(), None);
+    }
+
+    /// The adapter forwards `claim` and `release`: a second claim of a held
+    /// store answers `Held` until the holder releases it.
+    ///
+    /// Mutant: the adapter answers `Taken` without calling the JS `claim`;
+    /// the second claim takes a held store.
+    #[wasm_bindgen_test]
+    fn claim_reaches_the_js_store() {
+        use scp_client::Claim;
+        let store = JsStorageAdapter::new(make_map_store());
+        assert_eq!(store.claim().unwrap(), Claim::Taken);
+        assert_eq!(store.claim().unwrap(), Claim::Held);
+        store.release();
+        assert_eq!(store.claim().unwrap(), Claim::Taken);
     }
 
     #[wasm_bindgen_test]

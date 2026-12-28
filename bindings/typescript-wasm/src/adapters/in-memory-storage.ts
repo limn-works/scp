@@ -18,6 +18,8 @@ import type { JsStorage } from "./types";
 export class InMemoryStorage implements JsStorage {
   readonly #map = new Map<string, Uint8Array>();
   readonly #revisions = new Map<string, Uint8Array>();
+  /** Whether a holder holds this store; its data is this object alone. */
+  #claimed = false;
 
   /** Returns the value under `key`, or `undefined` if absent. Never throws. */
   get(key: string): Uint8Array | undefined {
@@ -34,20 +36,39 @@ export class InMemoryStorage implements JsStorage {
   }
 
   /**
-   * Stores `value` under `key` only while the key's revision is `expected`
-   * (absent where `expected` is `undefined`); returns whether it stored it.
+   * Stores `value` under `key`, or deletes it where `value` is `undefined`, only
+   * while the key's revision is `expected` (absent where `expected` is
+   * `undefined`); returns whether it did.
    */
   putIf(
     key: string,
     expected: Uint8Array | undefined,
-    value: Uint8Array,
-    revision: Uint8Array,
+    value: Uint8Array | undefined,
+    revision: Uint8Array | undefined,
   ): boolean {
     if (!sameRevision(expected, this.#revisions.get(key))) {
       return false;
     }
-    this.set(key, value, revision);
+    if (value === undefined || revision === undefined) {
+      this.delete(key);
+    } else {
+      this.set(key, value, revision);
+    }
     return true;
+  }
+
+  /** Takes this store for one holder; `false` while another holds it. */
+  claim(): boolean {
+    if (this.#claimed) {
+      return false;
+    }
+    this.#claimed = true;
+    return true;
+  }
+
+  /** Gives back the hold {@link claim} took. */
+  release(): void {
+    this.#claimed = false;
   }
 
   /** Removes the value and the revision under `key`. Idempotent. */

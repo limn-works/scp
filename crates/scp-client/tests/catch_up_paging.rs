@@ -8,9 +8,13 @@ mod common;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
-use common::{Relay, RelayExt};
-use scp_client::{ClientError, LocalSigner, MemoryStorage, Storage};
+use common::{NoNodeSockets, Party, Relay, RelayExt};
+use scp_client::testing::ManualTimer;
+use scp_client::{
+    ClientError, LocalSigner, MemoryStorage, NodeListTimer, ScpClient, ScpClientConfig, Storage,
+};
 use scp_clock::{Clock, SystemClock, TestClock};
 use scp_protocol::context::context_routing_id;
 use scp_protocol::envelope::inner::MessageType;
@@ -265,6 +269,72 @@ fn a_failed_walk_then_a_live_blob_loses_no_stored_blob() -> Result<(), String> {
         counts.get(&live),
         Some(&2),
         "the live BLOB is read live and again by the reconnect walk"
+    );
+    Ok(())
+}
+
+/// A walk whose second page fails is walked again 30 s later while the
+/// connection stays up, with no reconnect (`09-security-model.md` §9.10.2,
+/// "The point it last read"): before 30 s no `QUERY` leaves, and at 30 s the
+/// retried walk reads the second page's 200 blobs and the 5 s below the first
+/// page's cursor.
+///
+/// Mutant: the client schedules no walk on a failed page; the timer runs
+/// nothing and the second page's blobs never arrive.
+#[test]
+fn a_failed_walk_is_walked_again_after_the_retry_wait() -> Result<(), String> {
+    let relay = Relay::new();
+    let shared = context_routing_id(CTX);
+    let timer = Arc::new(ManualTimer::default());
+    let (conn, sink) = relay.connect();
+    let client = ScpClient::new(ScpClientConfig {
+        signer: Arc::new(LocalSigner::active(DID)),
+        storage: Arc::new(MemoryStorage::new()),
+        clock: Arc::new(TestClock::new(SystemClock.now_secs())),
+        relay_sink: sink,
+        node_sockets: Arc::new(NoNodeSockets),
+        timer: Arc::clone(&timer) as Arc<dyn NodeListTimer>,
+    })
+    .map_err(|e| e.to_string())?;
+    let mut party = Party { client, conn };
+    party
+        .client
+        .create_context(CTX)
+        .map_err(|e| e.to_string())?;
+    relay.pump(&mut [&mut party]);
+    for i in 0..1_200 {
+        let _ = relay.store_at(shared, 1_000 + u64::from(i), junk(i)?);
+    }
+    // Two routing IDs each take one first page; the shared one's second page
+    // is the third QUERY.
+    relay.fail_queries_after(party.conn, 2);
+    party.client.resubscribe_all();
+    let mut failed = false;
+    while let Some(frame) = relay.next_frame(party.conn) {
+        failed |= matches!(
+            party.client.handle_relay_frame(&frame),
+            Err(ClientError::CatchUpPageFailed { page: 1, .. })
+        );
+    }
+    assert!(failed, "the second page failed");
+    let _ = relay.drain_delivered(party.conn);
+    relay.fail_queries_after(party.conn, usize::MAX);
+
+    timer.advance(Duration::from_secs(29));
+    timer.run();
+    relay.pump(&mut [&mut party]);
+    assert!(
+        relay.drain_delivered(party.conn).is_empty(),
+        "no walk before the retry wait"
+    );
+
+    timer.advance(Duration::from_secs(1));
+    timer.run();
+    relay.pump(&mut [&mut party]);
+    assert_eq!(
+        relay.drain_delivered(party.conn).len(),
+        205,
+        "the retried walk reads from 1,994 on: the second page and the 5 s overlap"
     );
     Ok(())
 }

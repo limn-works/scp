@@ -143,11 +143,13 @@
       "gating": "production",
       "impl_count": 1,
       "methods": [
+        "claim",
         "delete",
         "get",
         "list_keys",
         "put",
-        "put_if"
+        "put_if",
+        "release"
       ],
       "reason": "the participant driver's ephemeral key/value store; ADR-062 row \"Participant-driver client storage\"",
       "trait": "Storage",

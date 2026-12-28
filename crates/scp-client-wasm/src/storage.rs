@@ -5,25 +5,34 @@
 //! wrapper injects, backed by a browser key/value store (`IndexedDB`, or
 //! wa-sqlite/OPFS). The deleted extern exposed `get`/`set`/`delete` plus
 //! `listKeys`/`exists`; the driver's [`scp_client::Storage`] trait needs
-//! `get`/`put`/`put_if`/`delete`/`list_keys` (out-of-band snapshot persistence,
-//! the conditional write of a record a later value supersedes, and reopen
-//! enumeration — ADR-057 component 3, T2), so the adapter binds exactly those
-//! five and nothing speculative.
+//! `get`/`put`/`put_if`/`delete`/`list_keys`/`claim`/`release` (out-of-band
+//! snapshot persistence, the conditional write of a record a later value
+//! supersedes, reopen enumeration, and the store's one holder — ADR-057
+//! component 3, T2), so the adapter binds exactly those seven and nothing
+//! speculative.
 //!
-//! # Several holders of one store
+//! # One holder per store
 //!
-//! Two tabs that name one `IndexedDB` database hold one durable store, each
-//! behind its own in-memory mirror. A context's snapshot, its read marks and
-//! the node-list state are written only through `putIf`
-//! (`17-persistence-and-storage.md` §17.6, "Browser Clients Run Storage
-//! In-Process"): the adapter passes the revision the driver last read or
-//! wrote (`expected`) and the new value's revision, the SHA-256 of its bytes
-//! ([`scp_client::revision`]), and `set` passes the revision of its value too,
-//! so the store keeps a revision beside every value and never hashes. The
-//! store answers `putIf` against its mirror at once and compares again in the
-//! durable transaction that writes the value; a durable refusal fails the
-//! store closed like a durable-write fault, and re-opening it loads the newer
-//! value.
+//! A store has one holder at a time (`17-persistence-and-storage.md` §17.6,
+//! "Browser Clients Run Storage In-Process"). The client calls `claim` when
+//! it is built and builds no client while `claim` answers `false`, and calls
+//! `release` when it closes or drops. A JS store MUST answer `claim` for
+//! every holder that can reach its data: another client over the same
+//! object, and another tab, worker or page over the same durable database.
+//! `IndexedDbStorage` meets it with an exclusive Web Locks lock named after
+//! its database, taken when it opens; an `open` that cannot take the lock, or
+//! that finds no Web Locks API, fails. The synchronous facade answers a write
+//! before the durable store confirms it, so only one holder may answer at
+//! all: two holders could each release output derived from one single-use
+//! state before either learned of the other.
+//!
+//! A context's snapshot, its read marks, its pending join and the node-list
+//! state are also written and deleted only through `putIf`: the adapter
+//! passes the revision the driver last read or wrote (`expected`) and the new
+//! value's revision, the SHA-256 of its bytes ([`scp_client::revision`]), or
+//! no value and no revision for a delete, and `set` passes the revision of
+//! its value too, so the store keeps a revision beside every value and never
+//! hashes.
 //!
 //! # Synchronous-facade embedder contract (ADR-057 T2)
 //!
@@ -120,7 +129,7 @@ pub use wasm_impl::{JsStorage, JsStorageAdapter};
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_impl {
-    use scp_client::{PutIf, Storage, revision};
+    use scp_client::{Claim, PutIf, Storage, revision};
     use wasm_bindgen::prelude::*;
 
     #[wasm_bindgen]
@@ -159,21 +168,32 @@ mod wasm_impl {
             revision: Vec<u8>,
         ) -> Result<(), JsValue>;
 
-        /// Stores `value`, with its `revision`, under `key` only while the
-        /// revision stored beside the key's value is `expected`, or the key is
-        /// absent where `expected` is `undefined`; returns whether it stored
-        /// it. A refusal changes nothing. The store compares against its
-        /// mirror at once and again in the durable transaction that writes
-        /// the value, and a durable refusal fails the store closed. Throws on
-        /// storage access failure.
+        /// Stores `value`, with its `revision`, under `key`, or deletes the
+        /// key where both are `undefined`, only while the revision stored
+        /// beside the key's value is `expected`, or the key is absent where
+        /// `expected` is `undefined`; returns whether it did. A refusal
+        /// changes nothing. Throws on storage access failure.
         #[wasm_bindgen(method, catch, js_name = "putIf")]
         fn put_if(
             this: &JsStorage,
             key: &str,
             expected: Option<Vec<u8>>,
-            value: Vec<u8>,
-            revision: Vec<u8>,
+            value: Option<Vec<u8>>,
+            revision: Option<Vec<u8>>,
         ) -> Result<bool, JsValue>;
+
+        /// Takes the store for one holder and returns `true`, or returns
+        /// `false` while another holder holds it: another client over this
+        /// object, or another tab, worker or page over its durable data.
+        /// Throws when the store cannot be reached.
+        #[wasm_bindgen(method, catch, js_name = "claim")]
+        fn claim(this: &JsStorage) -> Result<bool, JsValue>;
+
+        /// Gives back the hold `claim` took. A conforming store never throws
+        /// here; a throw reaches the JS caller that freed or closed the
+        /// client.
+        #[wasm_bindgen(method, js_name = "release")]
+        fn release(this: &JsStorage);
 
         /// Removes the value stored under `key`. Idempotent. Throws on storage
         /// access failure.
@@ -244,9 +264,9 @@ mod wasm_impl {
             &self,
             key: &str,
             expected: Option<&[u8; 32]>,
-            value: Vec<u8>,
+            value: Option<Vec<u8>>,
         ) -> Result<PutIf, String> {
-            let revision = revision(&value).to_vec();
+            let revision = value.as_deref().map(|value| revision(value).to_vec());
             let written = self
                 .inner
                 .put_if(key, expected.map(|e| e.to_vec()), value, revision)
@@ -259,6 +279,15 @@ mod wasm_impl {
             Ok(PutIf::Refused {
                 stored: self.get(key)?,
             })
+        }
+
+        fn claim(&self) -> Result<Claim, String> {
+            let taken = self.inner.claim().map_err(|e| js_err("claim", &e))?;
+            Ok(if taken { Claim::Taken } else { Claim::Held })
+        }
+
+        fn release(&self) {
+            self.inner.release();
         }
 
         fn delete(&self, key: &str) -> Result<(), String> {

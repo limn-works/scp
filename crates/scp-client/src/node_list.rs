@@ -1185,7 +1185,7 @@ impl NodeListReader {
         let written = revision(&bytes);
         match self
             .storage
-            .put_if(&key, base.as_ref(), bytes)
+            .put_if(&key, base.as_ref(), Some(bytes))
             .map_err(NodeListReadError::StorageBackend)?
         {
             PutIf::Written => {

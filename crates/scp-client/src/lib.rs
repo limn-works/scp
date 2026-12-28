@@ -120,4 +120,4 @@ pub use signer::{LocalSigner, Signer};
 // the snapshot blob format is a crate-internal persistence detail (captured/
 // restored only inside this driver), so it stays `crate`-visible in the private
 // `snapshot` module rather than surfacing on the public API.
-pub use storage::{MemoryStorage, PutIf, Storage, revision};
+pub use storage::{Claim, MemoryStorage, PutIf, Storage, revision};
