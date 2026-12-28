@@ -758,12 +758,7 @@ export type ReconnectTier = "short" | "extended" | "long";
 
 /** Per-context reconnection outcome reported by {@link SCP.reconnect}. */
 export type ReconnectOutcome =
-  | "fully_caught_up"
-  | "fast_forwarded"
-  | "reset"
-  | "context_gone"
-  | "failed"
-  | "pending";
+  "fully_caught_up" | "fast_forwarded" | "reset" | "context_gone" | "failed" | "pending";
 
 /**
  * Per-context result of {@link SCP.reconnect} (ADR-029).
@@ -881,11 +876,7 @@ export interface KeyPackageReservation {
  * decision 7).
  */
 export type CustodyKeyType =
-  | "ed25519"
-  | "p256"
-  | "hpke-p256"
-  | "p256-key-event"
-  | "hpke-mlkem1024-p384";
+  "ed25519" | "p256" | "hpke-p256" | "p256-key-event" | "hpke-mlkem1024-p384";
 
 /**
  * The role a custody key was minted in: `"identity"` (the only source a

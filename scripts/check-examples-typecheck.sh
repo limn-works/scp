@@ -44,7 +44,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 PY="${PYTHON:-python3.12}"
 CONF_DIR="$ROOT/scripts/examples-typecheck"
-TSC="$ROOT/bindings/typescript/node_modules/typescript/bin/tsc"
+TSC="$ROOT/bindings/typescript/node_modules/typescript-7/bin/tsc"
 
 py_files=()
 ts_files=()

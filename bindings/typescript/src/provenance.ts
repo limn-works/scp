@@ -29,10 +29,7 @@ import { safeJsonParse } from "./internal/json-utils";
  * - `{ Registry: string }` — found via a discovery registry context.
  */
 export type DiscoveryMethod =
-  | "OutOfBand"
-  | "None"
-  | { readonly SharedContext: string }
-  | { readonly Registry: string };
+  "OutOfBand" | "None" | { readonly SharedContext: string } | { readonly Registry: string };
 
 /** Provenance record returned by `SCP.provenanceAttach(...)`. */
 export interface ProvenanceRecord {
