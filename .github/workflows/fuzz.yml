@@ -165,7 +165,7 @@ jobs:
             time: 900
           - target: fuzz_context_submission
             dict: fuzz_context_submission.dict
-            max_len: 131072
+            max_len: 524288
             time: 900
           - target: fuzz_context_chain
             dict: fuzz_context_chain.dict
