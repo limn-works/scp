@@ -1123,8 +1123,64 @@ fn the_target_runs_the_invocation_token_layers() {
             SAGA_HANDLER_SRC,
             "validate_inbound_policy",
             "CounterVerdict::consume_on"
-        ) && fn_body_contains(SAGA_HANDLER_SRC, "prepare_b", "caveat_counters.insert"),
+        ) && fn_body_contains(SAGA_HANDLER_SRC, "prepare_b", "caveat_counters.write"),
         "Prepare-B must run the resolved token's caveat layers and consume its counters at staging"
+    );
+}
+
+/// Spec 07 §7.3.8 "Caveat counters": the guard's counter consume reads the
+/// context's own counter ledger, never a map a caller assembled, and shipped
+/// code rebuilds a ledger from records only where Class-S state is restored
+/// from its durable snapshot.
+#[test]
+fn the_guard_reads_the_context_counter_ledger() {
+    let guard = strip_non_code(OUTLET_GUARD_SRC)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        guard.contains("records: &CaveatCounterLedger, ) -> (PresentedCaveats")
+            && guard.contains("records: &CaveatCounterLedger, binding: &InvocationCaveatBinding,"),
+        "consume_on and reserve_at_stream_open must read a CaveatCounterLedger"
+    );
+
+    let mut files = Vec::new();
+    collect_rust_files(&crates_dir(), &mut files);
+    files.retain(|file| file.components().any(|part| part.as_os_str() == "src"));
+    let sources: Vec<(std::path::PathBuf, String, String)> = files
+        .into_iter()
+        .map(|file| {
+            let src = std::fs::read_to_string(&file).expect("a source file is readable");
+            let code = strip_non_code_keeping_cfg(&src);
+            (file, src, code)
+        })
+        .collect();
+    let test_files: std::collections::HashSet<std::path::PathBuf> = sources
+        .iter()
+        .flat_map(|(file, src, code)| test_gated_mod_files(file, src, code))
+        .collect();
+    let root = crates_dir();
+    let mut restorers: Vec<String> = sources
+        .iter()
+        .filter(|(file, _, _)| !test_files.contains(file))
+        .filter(|(_, _, code)| {
+            without_test_gated_mod_blocks(code).contains("CaveatCounterLedger::restore(")
+        })
+        .map(|(file, _, _)| {
+            file.strip_prefix(&root)
+                .expect("a scanned file sits under crates/")
+                .display()
+                .to_string()
+        })
+        .collect();
+    restorers.sort();
+    assert_eq!(
+        restorers,
+        [
+            "scp-runtime-core/src/context/actor/state.rs",
+            "scp-runtime-lifecycle/src/helpers.rs",
+        ],
+        "only the Class-S snapshot restore and the context restore rebuild a counter ledger"
     );
 }
 

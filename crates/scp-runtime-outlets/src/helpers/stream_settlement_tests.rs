@@ -17,7 +17,7 @@ use super::{
     StreamSettleOutcome, reconcile_stream_reservations, reverse_stream_escrow, settle_outlet_stream,
 };
 use scp_protocol::context::ContextState;
-use scp_protocol::trust::caveat_counters::CaveatCounters;
+use scp_protocol::trust::caveat_counters::{CaveatCounterLedger, CaveatCounters};
 use scp_runtime_core::context::actor::class_s::ClassSCell;
 use scp_runtime_core::context::actor::deps::ActorDeps;
 use scp_runtime_core::context::actor::state::PerContextState;
@@ -230,13 +230,14 @@ fn member_state(spent: u64, reserved_counter: u64) -> PerContextState {
             .expect("record open-time escrow debit");
     }
     if reserved_counter > 0 {
-        state.class_s_mut().caveat_counters.insert(
-            UCAN_CID.to_owned(),
-            CaveatCounters {
-                amount_cumulative_used: reserved_counter,
-                ..Default::default()
-            },
-        );
+        state.class_s_mut().caveat_counters =
+            CaveatCounterLedger::restore(std::collections::HashMap::from([(
+                UCAN_CID.to_owned(),
+                CaveatCounters {
+                    amount_cumulative_used: reserved_counter,
+                    ..Default::default()
+                },
+            )]));
     }
     state
 }
@@ -733,17 +734,18 @@ async fn reconcile_sweep_releases_the_reserve_from_every_ancestor_counter() {
     let deps = deps_for(&supervisor).await;
 
     let mut state = member_state(0, 350);
-    let counters = &mut state.class_s_mut().caveat_counters;
-    if let Some(leaf) = counters.get_mut(UCAN_CID) {
+    let mut records = state.class_s().caveat_counters.records().clone();
+    if let Some(leaf) = records.get_mut(UCAN_CID) {
         leaf.chain_ancestors = vec!["cid-root".to_owned()];
     }
-    counters.insert(
+    records.insert(
         "cid-root".to_owned(),
         CaveatCounters {
             amount_cumulative_used: 400,
             ..Default::default()
         },
     );
+    state.class_s_mut().caveat_counters = CaveatCounterLedger::restore(records);
     state.class_s_mut().stream_reservations.insert(
         hex::encode([8u8; 16]),
         StreamReservationRecord {

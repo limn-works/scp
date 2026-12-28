@@ -420,6 +420,8 @@ fn response_without_provenance_is_denied_only_when_required() {
 /// chain with no counter-bearing caveat.
 #[test]
 fn counter_verdict_consumes_through_the_record_it_is_handed() {
+    use crate::trust::caveat_counters::CaveatCounterLedger;
+    use crate::trust::caveats::test_binding::binding;
     let who = invoker();
     let request = json!({});
     let call = Invocation {
@@ -428,17 +430,18 @@ fn counter_verdict_consumes_through_the_record_it_is_handed() {
         input: &request,
         cost: Amount::new(4),
     };
-    let binding = InvocationCaveatBinding {
-        caveats: InvocationCaveats {
+    let capped = binding(
+        "capped",
+        InvocationCaveats {
             max_calls: Some(1),
             amount_max_cumulative: Some(Amount::new(10)),
             ..InvocationCaveats::empty()
         },
-        ucan_cid: "cid".to_owned(),
-        ancestors: Vec::new(),
-    };
-    let consume = |records: &std::collections::HashMap<String, CaveatCounters>,
-                   binding: &InvocationCaveatBinding| {
+        &[],
+    )
+    .expect("the test chain resolves");
+    let cid = capped.ucan_cid().to_owned();
+    let consume = |records: &CaveatCounterLedger, binding: &InvocationCaveatBinding| {
         let (presented, staged) =
             CounterVerdict::consume_on(ValueVerdict::check(binding, call, None, None), records);
         (
@@ -446,50 +449,47 @@ fn counter_verdict_consumes_through_the_record_it_is_handed() {
             staged.map(|staged| staged.into_parts().0),
         )
     };
-    let mut records = std::collections::HashMap::new();
-    let (exhausted, staged) = consume(&records, &binding);
+    let mut records = CaveatCounterLedger::default();
+    let (exhausted, staged) = consume(&records, &capped);
     assert_eq!(exhausted, None);
     assert!(records.is_empty(), "the verdict writes no record it reads");
     let staged = staged.expect("a counter-bearing caveat stages");
-    let [(cid, record)] = staged.as_slice() else {
+    let [(staged_cid, record)] = staged.records() else {
         panic!("one staged record, got {staged:?}");
     };
-    assert_eq!(cid, "cid");
+    assert_eq!(staged_cid, &cid);
     assert_eq!(
         (record.max_calls_used, record.amount_cumulative_used),
         (1, 4),
         "one call and the cost are consumed on the copy"
     );
-    records.extend(staged);
+    records.write(staged);
 
     // The record has spent its one call, so the next consume refuses on
     // `max_calls` and stages nothing.
-    assert_eq!(
-        consume(&records, &binding),
-        (Some(CaveatKind::MaxCalls), None)
-    );
+    let (exhausted, staged) = consume(&records, &capped);
+    assert_eq!(exhausted, Some(CaveatKind::MaxCalls));
+    assert!(staged.is_none());
 
     // A record with the call left but the cumulative amount spent refuses on
     // `amount_max_cumulative`.
-    records.insert(
-        "cid".to_owned(),
+    let spent = CaveatCounterLedger::restore(std::collections::HashMap::from([(
+        cid,
         CaveatCounters {
             amount_cumulative_used: 8,
             ..CaveatCounters::default()
         },
-    );
+    )]));
     assert_eq!(
-        consume(&records, &binding).0,
+        consume(&spent, &capped).0,
         Some(CaveatKind::AmountCumulative)
     );
 
     // A chain with no counter-bearing caveat admits and stages nothing.
-    let free = InvocationCaveatBinding {
-        caveats: InvocationCaveats::empty(),
-        ucan_cid: "cid".to_owned(),
-        ancestors: Vec::new(),
-    };
-    assert_eq!(consume(&records, &free), (None, None));
+    let free = binding("free", InvocationCaveats::empty(), &[]).expect("the test chain resolves");
+    let (exhausted, staged) = consume(&spent, &free);
+    assert_eq!(exhausted, None);
+    assert!(staged.is_none());
 }
 
 /// Spec 07 §7.3.8 "Caveat counters": an ancestor's cap bounds every token
@@ -497,8 +497,8 @@ fn counter_verdict_consumes_through_the_record_it_is_handed() {
 /// so the presenting token's own counter is unchanged.
 #[test]
 fn counter_verdict_refusal_at_an_ancestor_stages_no_level() {
-    use crate::trust::caveat_counters::ChainCounterCap;
-    use std::collections::HashMap;
+    use crate::trust::caveat_counters::CaveatCounterLedger;
+    use crate::trust::caveats::test_binding::binding;
     let who = invoker();
     let request = json!({});
     let call = Invocation {
@@ -507,28 +507,23 @@ fn counter_verdict_refusal_at_an_ancestor_stages_no_level() {
         input: &request,
         cost: Amount::new(0),
     };
-    let leaf = InvocationCaveatBinding {
-        caveats: InvocationCaveats {
-            max_calls: Some(1),
-            ..InvocationCaveats::empty()
-        },
-        ucan_cid: "leaf".to_owned(),
-        ancestors: vec![ChainCounterCap {
-            ucan_cid: "root".to_owned(),
-            caveats: InvocationCaveats {
-                max_calls: Some(1),
-                ..InvocationCaveats::empty()
-            },
-        }],
+    let one_call = InvocationCaveats {
+        max_calls: Some(1),
+        ..InvocationCaveats::empty()
+    };
+    let leaf =
+        binding("leaf", one_call.clone(), &[("root", one_call)]).expect("the test chain resolves");
+    let [root] = leaf.ancestors() else {
+        panic!("the chain walk finds the capped root");
     };
     // The root's one call is spent by a sibling; this leaf's counter is fresh.
-    let records = HashMap::from([(
-        "root".to_owned(),
+    let records = CaveatCounterLedger::restore(std::collections::HashMap::from([(
+        root.ucan_cid.clone(),
         CaveatCounters {
             max_calls_used: 1,
             ..CaveatCounters::default()
         },
-    )]);
+    )]));
     let (presented, staged) =
         CounterVerdict::consume_on(ValueVerdict::check(&leaf, call, None, None), &records);
     assert_eq!(presented.counters.exhausted(), Some(CaveatKind::MaxCalls));
@@ -536,6 +531,7 @@ fn counter_verdict_refusal_at_an_ancestor_stages_no_level() {
         staged.is_none(),
         "a refusal at the root stages the leaf too"
     );
+    assert!(!records.contains_key(leaf.ucan_cid()));
 }
 
 /// The unary counter consume reads the records stored under the presented
@@ -544,6 +540,8 @@ fn counter_verdict_refusal_at_an_ancestor_stages_no_level() {
 /// counter-bearing caveat; the stored records are untouched.
 #[test]
 fn consume_on_runs_on_the_record_of_the_token_it_checked() {
+    use crate::trust::caveat_counters::CaveatCounterLedger;
+    use crate::trust::caveats::test_binding::binding;
     let who = invoker();
     let request = json!({ "q": "x" });
     let call = Invocation {
@@ -552,38 +550,33 @@ fn consume_on_runs_on_the_record_of_the_token_it_checked() {
         input: &request,
         cost: Amount::new(4),
     };
-    let capped = InvocationCaveatBinding {
-        caveats: InvocationCaveats {
-            max_calls: Some(1),
-            ..InvocationCaveats::empty()
-        },
-        ucan_cid: "cid-capped".to_owned(),
-        ancestors: Vec::new(),
+    let one_call = InvocationCaveats {
+        max_calls: Some(1),
+        ..InvocationCaveats::empty()
     };
+    let capped = binding("capped", one_call.clone(), &[]).expect("the test chain resolves");
+    let other = binding("other", one_call.clone(), &[]).expect("the test chain resolves");
     // Another token's record has a call left; the capped token's has none.
-    let records = std::collections::HashMap::from([
-        ("cid-other".to_owned(), CaveatCounters::default()),
+    let records = CaveatCounterLedger::restore(std::collections::HashMap::from([
+        (other.ucan_cid().to_owned(), CaveatCounters::default()),
         (
-            "cid-capped".to_owned(),
+            capped.ucan_cid().to_owned(),
             CaveatCounters {
                 max_calls_used: 1,
                 ..CaveatCounters::default()
             },
         ),
-    ]);
+    ]));
     let (presented, staged) =
         CounterVerdict::consume_on(ValueVerdict::check(&capped, call, None, None), &records);
     assert_eq!(presented.counters.exhausted(), Some(CaveatKind::MaxCalls));
-    assert!(std::ptr::eq(presented.caveats, &raw const capped.caveats));
+    assert!(std::ptr::eq(presented.caveats, capped.caveats()));
     assert!(staged.is_none(), "a refusal stages nothing");
-    assert_eq!(records["cid-capped"].max_calls_used, 1);
+    assert_eq!(records[capped.ucan_cid()].max_calls_used, 1);
 
     // A first call on a token with no record starts from an empty one, and
     // stages that token's record alone.
-    let fresh = InvocationCaveatBinding {
-        ucan_cid: "cid-fresh".to_owned(),
-        ..capped.clone()
-    };
+    let fresh = binding("fresh", one_call, &[]).expect("the test chain resolves");
     let (presented, staged) =
         CounterVerdict::consume_on(ValueVerdict::check(&fresh, call, None, None), &records);
     assert_eq!(presented.counters.exhausted(), None);
@@ -591,17 +584,13 @@ fn consume_on_runs_on_the_record_of_the_token_it_checked() {
         .expect("a counter-bearing caveat stages")
         .into_parts()
         .0;
-    let [(cid, record)] = staged.as_slice() else {
+    let [(cid, record)] = staged.records() else {
         panic!("one staged record, got {staged:?}");
     };
-    assert_eq!((cid.as_str(), record.max_calls_used), ("cid-fresh", 1));
+    assert_eq!((cid.as_str(), record.max_calls_used), (fresh.ucan_cid(), 1));
 
     // No counter-bearing caveat: admits and stages nothing.
-    let free = InvocationCaveatBinding {
-        caveats: InvocationCaveats::empty(),
-        ucan_cid: "cid-free".to_owned(),
-        ancestors: Vec::new(),
-    };
+    let free = binding("free", InvocationCaveats::empty(), &[]).expect("the test chain resolves");
     let (presented, staged) =
         CounterVerdict::consume_on(ValueVerdict::check(&free, call, None, None), &records);
     assert_eq!(presented.counters.exhausted(), None);

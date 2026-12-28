@@ -974,14 +974,13 @@ pub fn build_stream_post_input_hook(
 ) -> Result<StreamPostInputBuild, crate::context::outlets::dispatch::OpenStreamRejection> {
     use scp_protocol::context::outlets::error_codes;
 
-    let caveats = &binding.caveats;
-    let reservation = if caveats.has_counter_bearing_caveat() || !binding.ancestors.is_empty() {
+    let caveats = binding.caveats();
+    let reservation = if caveats.has_counter_bearing_caveat() || !binding.ancestors().is_empty() {
         match counter_store {
             Some(store) => Some(
                 crate::context::outlets::dispatch::StreamCounterReservation {
                     counter_store: Arc::clone(store),
-                    caveats: caveats.clone(),
-                    ancestors: binding.ancestors.clone(),
+                    binding: binding.clone(),
                 },
             ),
             None => {

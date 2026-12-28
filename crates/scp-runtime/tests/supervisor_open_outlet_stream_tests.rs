@@ -34,7 +34,7 @@ use scp_protocol::context::roles::{Capability, ContextRoleState, default_ceiling
 use scp_protocol::economy::types::{Amount, CostSchedule, CurrencyCode, EconomicPolicy};
 use scp_protocol::trust::caveats::InvocationCaveats;
 
-use scp_protocol::trust::caveats::InvocationCaveatBinding;
+use scp_protocol::trust::caveats::test_binding::{binding as test_binding, cid_of};
 use scp_runtime_core::context::actor::state::PerContextState;
 use scp_runtime_core::context::outlets::dispatch::{CancelIdentity, OpenStreamParams};
 use scp_runtime_core::context::outlets::invoke::{
@@ -252,7 +252,7 @@ async fn open_outlet_stream_reserve_pump_settle_end_to_end() {
     let request_id: RequestId = [CTX_BYTE; 16];
     let caveats_jcs = caveats.to_canonical_json_bytes().expect("jcs");
     let caveats_binding = compute_caveats_binding(
-        UCAN_CID.as_bytes(),
+        cid_of(UCAN_CID).as_bytes(),
         &request_id,
         &invoker().0,
         DECLARED_ESTIMATE,
@@ -296,18 +296,15 @@ async fn open_outlet_stream_reserve_pump_settle_end_to_end() {
         stream_credit_stall_secs: 999,
         stream_cancel_ack_secs: 3_600,
         stream_ucan_recheck_secs: 999,
-        ucan_cid: UCAN_CID.to_owned(),
+        ucan_cid: cid_of(UCAN_CID),
         request_id,
         revocation_checker: Arc::new(
             scp_protocol::crypto::ucan::validate::InMemoryRevocationChecker::new(),
         ),
         economic_policy_snapshot: None,
     };
-    let invocation_binding = Some(InvocationCaveatBinding {
-        caveats,
-        ucan_cid: UCAN_CID.to_owned(),
-        ancestors: Vec::new(),
-    });
+    let invocation_binding =
+        Some(test_binding(UCAN_CID, caveats, &[]).expect("the test chain resolves"));
 
     let executor: Arc<dyn OutletExecutor> = Arc::new(BlockingStreamExecutor);
     let outlet_id: OutletId = "calculator".to_owned();
@@ -524,7 +521,7 @@ async fn open_outlet_stream_persists_one_invoked_event_035() {
     let request_id: RequestId = [CTX_BYTE; 16];
     let caveats_jcs = caveats.to_canonical_json_bytes().expect("jcs");
     let caveats_binding = compute_caveats_binding(
-        UCAN_CID.as_bytes(),
+        cid_of(UCAN_CID).as_bytes(),
         &request_id,
         &invoker().0,
         DECLARED_ESTIMATE,
@@ -561,18 +558,15 @@ async fn open_outlet_stream_persists_one_invoked_event_035() {
         stream_credit_stall_secs: 999,
         stream_cancel_ack_secs: 3_600,
         stream_ucan_recheck_secs: 999,
-        ucan_cid: UCAN_CID.to_owned(),
+        ucan_cid: cid_of(UCAN_CID),
         request_id,
         revocation_checker: Arc::new(
             scp_protocol::crypto::ucan::validate::InMemoryRevocationChecker::new(),
         ),
         economic_policy_snapshot: None,
     };
-    let invocation_binding = Some(InvocationCaveatBinding {
-        caveats,
-        ucan_cid: UCAN_CID.to_owned(),
-        ancestors: Vec::new(),
-    });
+    let invocation_binding =
+        Some(test_binding(UCAN_CID, caveats, &[]).expect("the test chain resolves"));
 
     let executor: Arc<dyn OutletExecutor> = Arc::new(BlockingStreamExecutor);
     let outlet_id: OutletId = "calculator".to_owned();
@@ -794,7 +788,7 @@ async fn open_outlet_stream_post_reserve_failure_refunds_escrow() {
     let request_id: RequestId = [CTX_BYTE; 16];
     let caveats_jcs = caveats.to_canonical_json_bytes().expect("jcs");
     let caveats_binding = compute_caveats_binding(
-        UCAN_CID.as_bytes(),
+        cid_of(UCAN_CID).as_bytes(),
         &request_id,
         &invoker().0,
         DECLARED_ESTIMATE,
@@ -841,18 +835,15 @@ async fn open_outlet_stream_post_reserve_failure_refunds_escrow() {
         stream_credit_stall_secs: 999,
         stream_cancel_ack_secs: 3_600,
         stream_ucan_recheck_secs: 999,
-        ucan_cid: UCAN_CID.to_owned(),
+        ucan_cid: cid_of(UCAN_CID),
         request_id,
         revocation_checker: Arc::new(
             scp_protocol::crypto::ucan::validate::InMemoryRevocationChecker::new(),
         ),
         economic_policy_snapshot: None,
     };
-    let invocation_binding = Some(InvocationCaveatBinding {
-        caveats,
-        ucan_cid: UCAN_CID.to_owned(),
-        ancestors: Vec::new(),
-    });
+    let invocation_binding =
+        Some(test_binding(UCAN_CID, caveats, &[]).expect("the test chain resolves"));
 
     let executor: Arc<dyn OutletExecutor> = Arc::new(BlockingStreamExecutor);
     let outlet_id: OutletId = "calculator".to_owned();
@@ -989,7 +980,7 @@ async fn open_outlet_stream_per_invoker_cap_sourced_from_context_params() {
         let request_id: RequestId = [req_byte; 16];
         let caveats_jcs = caveats.to_canonical_json_bytes().expect("jcs");
         let caveats_binding = compute_caveats_binding(
-            UCAN_CID.as_bytes(),
+            cid_of(UCAN_CID).as_bytes(),
             &request_id,
             &invoker().0,
             DECLARED_ESTIMATE,
@@ -1023,18 +1014,14 @@ async fn open_outlet_stream_per_invoker_cap_sourced_from_context_params() {
             stream_credit_stall_secs: 30,
             stream_cancel_ack_secs: 1,
             stream_ucan_recheck_secs: 3_600,
-            ucan_cid: UCAN_CID.to_owned(),
+            ucan_cid: cid_of(UCAN_CID),
             request_id,
             revocation_checker: Arc::new(
                 scp_protocol::crypto::ucan::validate::InMemoryRevocationChecker::new(),
             ),
             economic_policy_snapshot: None,
         };
-        let binding = InvocationCaveatBinding {
-            caveats,
-            ucan_cid: UCAN_CID.to_owned(),
-            ancestors: Vec::new(),
-        };
+        let binding = test_binding(UCAN_CID, caveats, &[]).expect("the test chain resolves");
         (params, binding)
     };
 

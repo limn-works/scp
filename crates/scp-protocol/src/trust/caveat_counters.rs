@@ -68,35 +68,6 @@ pub struct ChainCounterCap {
     pub caveats: InvocationCaveats,
 }
 
-/// Returns `amount` of `kind` to a token's counter and its ancestors'.
-///
-/// The counters are the presenting token's and those of every ancestor its
-/// record names in
-/// [`CaveatCounters::chain_ancestors`], the set
-/// [`CounterVerdict::consume_on`](crate::context::outlets::guard::CounterVerdict::consume_on)
-/// charged (spec 07 §7.3.8 "Caveat counters": settlement and release follow
-/// the same set). Saturates at `0`, like [`CaveatCounters::release`].
-pub fn release_chain<S: std::hash::BuildHasher>(
-    records: &mut HashMap<String, CaveatCounters, S>,
-    ucan_cid: &str,
-    kind: CaveatKind,
-    amount: u64,
-) {
-    let ancestors = records
-        .get(ucan_cid)
-        .map(|record| record.chain_ancestors.clone())
-        .unwrap_or_default();
-    records
-        .entry(ucan_cid.to_owned())
-        .or_default()
-        .release(kind, amount);
-    for ancestor in ancestors {
-        if let Some(record) = records.get_mut(&ancestor) {
-            record.release(kind, amount);
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // CounterExhausted
 // ---------------------------------------------------------------------------
@@ -284,46 +255,134 @@ impl CaveatCounters {
     }
 }
 
-/// Returns what one admitted invocation consumed to the records it charged.
+// ---------------------------------------------------------------------------
+// CaveatCounterLedger
+// ---------------------------------------------------------------------------
+
+/// A context's caveat-counter records, keyed by each token's revocation CID.
 ///
-/// That is one `max_calls` call, the cost of `amount_max_cumulative` and the
-/// `rate_window` entry, on each record only for a kind that token's caps set.
-///
-/// Only an invocation whose outlet never ran is returned: the runtime calls
-/// this when a check after the reserve refuses the call before the handler
-/// starts (spec 07 §7.3.8, "One consumption is returned"). A call whose
-/// handler ran keeps its consumption, whatever it returned. `consumed` comes
-/// only from the consume it undoes ([`StagedCounters::into_parts`]) and is
-/// taken by value, so a consumption is returned at most once and never one
-/// that did not happen. Each kind saturates at zero, and a window entry that
-/// has aged out is not there to remove.
-pub fn return_unrun_call<S: std::hash::BuildHasher>(
-    records: &mut HashMap<String, CaveatCounters, S>,
-    consumed: ConsumedCounters,
-) {
-    let ConsumedCounters {
-        charged,
-        cost,
-        consumed_at,
-    } = consumed;
-    for (ucan_cid, caps) in charged {
-        let Some(record) = records.get_mut(&ucan_cid) else {
-            continue;
-        };
-        if caps.max_calls.is_some() {
-            record.release(CaveatKind::MaxCalls, 1);
+/// The ledger is the runtime's Class-S state itself (`ClassSState`), and the
+/// guard's counter consume
+/// ([`CounterVerdict::consume_on`](crate::context::outlets::guard::CounterVerdict::consume_on))
+/// reads it, never a map a caller assembled. It is not `Clone`, and it
+/// changes only through what a consume staged ([`Self::write`]), a release
+/// ([`Self::release_chain`]) and the return of a call whose outlet never ran
+/// ([`Self::return_unrun_call`]). [`Self::default`] is the ledger of a new
+/// context, and [`Self::restore`] rebuilds a durable one; the runtime calls
+/// `restore` only where it restores Class-S state from its snapshot.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CaveatCounterLedger {
+    records: HashMap<String, CaveatCounters>,
+}
+
+impl CaveatCounterLedger {
+    /// The ledger a durable snapshot recorded (ADR-049 §9 Class-S restore).
+    #[must_use]
+    pub const fn restore(records: HashMap<String, CaveatCounters>) -> Self {
+        Self { records }
+    }
+
+    /// Every record, keyed by its token's CID, for the Class-S snapshot and
+    /// for reads.
+    #[must_use]
+    pub const fn records(&self) -> &HashMap<String, CaveatCounters> {
+        &self.records
+    }
+
+    /// The record of the token `ucan_cid`, if it has one.
+    #[must_use]
+    pub fn get(&self, ucan_cid: &str) -> Option<&CaveatCounters> {
+        self.records.get(ucan_cid)
+    }
+
+    /// Whether the token `ucan_cid` has a record.
+    #[must_use]
+    pub fn contains_key(&self, ucan_cid: &str) -> bool {
+        self.records.contains_key(ucan_cid)
+    }
+
+    /// Whether the ledger holds no record.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// Writes the copies one consume staged, each under its token's CID.
+    pub fn write(&mut self, staged: StagedRecords) {
+        self.records.extend(staged.records);
+    }
+
+    /// Returns `amount` of `kind` to a token's counter and its ancestors'.
+    ///
+    /// The counters are the presenting token's and those of every ancestor
+    /// its record names in [`CaveatCounters::chain_ancestors`], the set
+    /// [`CounterVerdict::consume_on`](crate::context::outlets::guard::CounterVerdict::consume_on)
+    /// charged (spec 07 §7.3.8 "Caveat counters": settlement and release
+    /// follow the same set). Saturates at `0`, like [`CaveatCounters::release`].
+    pub fn release_chain(&mut self, ucan_cid: &str, kind: CaveatKind, amount: u64) {
+        let ancestors = self
+            .records
+            .get(ucan_cid)
+            .map(|record| record.chain_ancestors.clone())
+            .unwrap_or_default();
+        self.records
+            .entry(ucan_cid.to_owned())
+            .or_default()
+            .release(kind, amount);
+        for ancestor in ancestors {
+            if let Some(record) = self.records.get_mut(&ancestor) {
+                record.release(kind, amount);
+            }
         }
-        if caps.amount_max_cumulative.is_some() {
-            record.release(CaveatKind::AmountCumulative, cost.value());
+    }
+
+    /// Returns what one admitted invocation consumed to the records it
+    /// charged.
+    ///
+    /// That is one `max_calls` call, the cost of `amount_max_cumulative` and
+    /// the `rate_window` entry, on each record only for a kind that token's
+    /// caps set. Only an invocation whose outlet never ran is returned: the
+    /// runtime calls this when a check after the reserve refuses the call
+    /// before the handler starts (spec 07 §7.3.8, "One consumption is
+    /// returned"). A call whose handler ran keeps its consumption, whatever it
+    /// returned. `consumed` comes only from the consume it undoes
+    /// ([`StagedCounters::into_parts`]) and is taken by value, so a
+    /// consumption is returned at most once and never one that did not
+    /// happen. Each kind saturates at zero, and a window entry that has aged
+    /// out is not there to remove.
+    pub fn return_unrun_call(&mut self, consumed: ConsumedCounters) {
+        let ConsumedCounters {
+            charged,
+            cost,
+            consumed_at,
+        } = consumed;
+        for (ucan_cid, caps) in charged {
+            let Some(record) = self.records.get_mut(&ucan_cid) else {
+                continue;
+            };
+            if caps.max_calls.is_some() {
+                record.release(CaveatKind::MaxCalls, 1);
+            }
+            if caps.amount_max_cumulative.is_some() {
+                record.release(CaveatKind::AmountCumulative, cost.value());
+            }
+            if caps.rate_window.is_some()
+                && let Some(at) = record
+                    .rate_window_timestamps
+                    .iter()
+                    .rposition(|t| *t == consumed_at)
+            {
+                record.rate_window_timestamps.remove(at);
+            }
         }
-        if caps.rate_window.is_some()
-            && let Some(at) = record
-                .rate_window_timestamps
-                .iter()
-                .rposition(|t| *t == consumed_at)
-        {
-            record.rate_window_timestamps.remove(at);
-        }
+    }
+}
+
+impl std::ops::Index<&str> for CaveatCounterLedger {
+    type Output = CaveatCounters;
+
+    fn index(&self, ucan_cid: &str) -> &CaveatCounters {
+        &self.records[ucan_cid]
     }
 }
 
@@ -332,11 +391,12 @@ pub fn return_unrun_call<S: std::hash::BuildHasher>(
 ///
 /// Only [`CounterVerdict::consume_on`](crate::context::outlets::guard::CounterVerdict::consume_on)
 /// produces one, for a chain with a counter-bearing cap. The runtime writes
-/// each record back under its CID once every layer admits, and keeps the
-/// [`ConsumedCounters`] for a settle of an outlet that never ran.
+/// the records back ([`CaveatCounterLedger::write`]) once every layer admits,
+/// and keeps the [`ConsumedCounters`] for a settle of an outlet that never
+/// ran.
 #[derive(Debug)]
 pub struct StagedCounters {
-    records: Vec<(String, CaveatCounters)>,
+    records: StagedRecords,
     consumed: ConsumedCounters,
 }
 
@@ -345,14 +405,40 @@ impl StagedCounters {
         records: Vec<(String, CaveatCounters)>,
         consumed: ConsumedCounters,
     ) -> Self {
-        Self { records, consumed }
+        Self {
+            records: StagedRecords { records },
+            consumed,
+        }
     }
 
-    /// The records to write back, each under its CID, and what the consume
-    /// took.
+    /// The records to write back, and what the consume took.
     #[must_use]
-    pub fn into_parts(self) -> (Vec<(String, CaveatCounters)>, ConsumedCounters) {
+    pub fn into_parts(self) -> (StagedRecords, ConsumedCounters) {
         (self.records, self.consumed)
+    }
+}
+
+/// The copies one guard counter consume staged, each under its token's CID.
+///
+/// Its field is private and it is not `Clone`: only a consume produces one,
+/// and [`CaveatCounterLedger::write`] takes it by value, so a write puts back
+/// what one consume staged, once.
+#[derive(Debug, Default)]
+pub struct StagedRecords {
+    records: Vec<(String, CaveatCounters)>,
+}
+
+impl StagedRecords {
+    /// Whether the consume staged no record.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// The staged copies, each under its token's CID.
+    #[must_use]
+    pub fn records(&self) -> &[(String, CaveatCounters)] {
+        &self.records
     }
 }
 
@@ -361,7 +447,8 @@ impl StagedCounters {
 /// It holds each charged record's key with the caps the consume ran on, the
 /// cost charged against `amount_max_cumulative` and the time of the
 /// `rate_window` entry. Its fields are private and it is not `Clone`: only a
-/// consume produces one, and [`return_unrun_call`] takes it by value.
+/// consume produces one, and [`CaveatCounterLedger::return_unrun_call`] takes
+/// it by value.
 #[derive(Debug)]
 pub struct ConsumedCounters {
     charged: Vec<(String, InvocationCaveats)>,
@@ -583,37 +670,22 @@ mod tests {
     use crate::context::outlets::guard::{CounterVerdict, Invocation, ValueVerdict};
     use crate::economy::types::Amount;
     use crate::trust::caveats::InvocationCaveatBinding;
-
-    fn binding(
-        ucan_cid: &str,
-        caveats: InvocationCaveats,
-        ancestors: Vec<ChainCounterCap>,
-    ) -> InvocationCaveatBinding {
-        InvocationCaveatBinding {
-            caveats,
-            ucan_cid: ucan_cid.to_owned(),
-            ancestors,
-        }
-    }
-
-    fn root_cap(caveats: InvocationCaveats) -> ChainCounterCap {
-        ChainCounterCap {
-            ucan_cid: "root".to_owned(),
-            caveats,
-        }
-    }
+    use crate::trust::caveats::test_binding::binding;
 
     /// Two children delegated from one root each present their own token;
     /// the root's cap bounds both, so the second child's call refuses and
     /// stages nothing.
     fn second_child_refuses(caveats: &InvocationCaveats, amount: u64) -> CounterExhausted {
-        let mut records: HashMap<String, CaveatCounters> = HashMap::new();
-        let child_a = binding("child-a", caveats.clone(), vec![root_cap(caveats.clone())]);
+        let mut records = CaveatCounterLedger::default();
+        let child_a = binding("child-a", caveats.clone(), &[("root", caveats.clone())])
+            .expect("the test chain resolves");
         let staged =
             CounterVerdict::reserve_at_stream_open(&records, &child_a, Amount::new(amount), 1_000)
                 .expect("the first child's call fits");
-        records.extend(staged);
-        let child_b = binding("child-b", caveats.clone(), vec![root_cap(caveats.clone())]);
+        records.write(staged);
+        let child_b = binding("child-b", caveats.clone(), &[("root", caveats.clone())])
+            .expect("the test chain resolves");
+        assert_eq!(child_a.ancestors(), child_b.ancestors(), "one shared root");
         CounterVerdict::reserve_at_stream_open(&records, &child_b, Amount::new(amount), 1_001)
             .expect_err("the second child's call exceeds the root's cap")
     }
@@ -665,17 +737,20 @@ mod tests {
             amount_max_cumulative: Some(Amount::new(100)),
             ..InvocationCaveats::empty()
         };
-        let mut records: HashMap<String, CaveatCounters> = HashMap::new();
-        let leaf = binding("leaf", caveats.clone(), vec![root_cap(caveats)]);
+        let mut records = CaveatCounterLedger::default();
+        let leaf = binding("leaf", caveats.clone(), &[("root", caveats)])
+            .expect("the test chain resolves");
+        let leaf_cid = leaf.ucan_cid().to_owned();
+        let root_cid = leaf.ancestors()[0].ucan_cid.clone();
         let staged =
             CounterVerdict::reserve_at_stream_open(&records, &leaf, Amount::new(40), 1_000)
                 .expect("40 of 100");
-        records.extend(staged);
-        assert_eq!(records["leaf"].chain_ancestors, vec!["root".to_owned()]);
-        assert_eq!(records["root"].amount_cumulative_used, 40);
-        release_chain(&mut records, "leaf", CaveatKind::AmountCumulative, 30);
-        assert_eq!(records["leaf"].amount_cumulative_used, 10);
-        assert_eq!(records["root"].amount_cumulative_used, 10);
+        records.write(staged);
+        assert_eq!(records[&leaf_cid].chain_ancestors, vec![root_cid.clone()]);
+        assert_eq!(records[&root_cid].amount_cumulative_used, 40);
+        records.release_chain(&leaf_cid, CaveatKind::AmountCumulative, 30);
+        assert_eq!(records[&leaf_cid].amount_cumulative_used, 10);
+        assert_eq!(records[&root_cid].amount_cumulative_used, 10);
     }
 
     // ----- return_unrun_call -------------------------------------------------
@@ -688,7 +763,7 @@ mod tests {
     fn return_unrun_call_undoes_one_consume() {
         let invoker = scp_did::DID("did:dht:invoker".to_owned());
         let input = serde_json::json!({});
-        let consume = |records: &HashMap<String, CaveatCounters>,
+        let consume = |records: &CaveatCounterLedger,
                        binding: &InvocationCaveatBinding,
                        cost: u64,
                        now_secs: u64| {
@@ -715,22 +790,25 @@ mod tests {
             max_calls: Some(10),
             ..InvocationCaveats::empty()
         };
-        let all = binding("cid-all", caveats, vec![root_cap(root_calls)]);
-        let mut records = HashMap::new();
+        let all =
+            binding("all", caveats, &[("root", root_calls)]).expect("the test chain resolves");
+        let root_cid = all.ancestors()[0].ucan_cid.clone();
+        let mut records = CaveatCounterLedger::default();
         let (first, _) = consume(&records, &all, 7, 1000).expect("counter-bearing caveats stage");
-        records.extend(first);
-        let before = records.clone();
+        records.write(first);
+        let before = records.records().clone();
         let (second, consumed) =
             consume(&records, &all, 9, 1010).expect("counter-bearing caveats stage");
-        records.extend(second);
-        assert_ne!(records, before);
-        assert_eq!(records["root"].max_calls_used, 2);
-        return_unrun_call(&mut records, consumed);
-        assert_eq!(records, before);
+        records.write(second);
+        assert_ne!(records.records(), &before);
+        assert_eq!(records[&root_cid].max_calls_used, 2);
+        records.return_unrun_call(consumed);
+        assert_eq!(records.records(), &before);
 
         // A token with no counter-bearing caveat and no capped ancestor
         // stages nothing to return.
-        let free = binding("cid-free", InvocationCaveats::empty(), Vec::new());
+        let free =
+            binding("free", InvocationCaveats::empty(), &[]).expect("the test chain resolves");
         assert!(consume(&records, &free, 9, 1000).is_none());
     }
 }
