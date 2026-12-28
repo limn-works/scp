@@ -606,7 +606,7 @@ fn invariant_3_no_economic_policy_all_actions_free() {
 /// Invariant 3: `estimate_cost` returns 0 when no economic policy.
 #[test]
 fn invariant_3_estimate_cost_zero_without_policy() {
-    use scp_protocol::economy::estimate::estimate_cost;
+    use scp_protocol_ext::economy::estimate::estimate_cost;
 
     let metrics = default_metrics();
 

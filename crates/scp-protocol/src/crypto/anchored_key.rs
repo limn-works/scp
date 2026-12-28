@@ -317,7 +317,7 @@ pub(crate) fn active_at<S: ChainView + ?Sized>(
 
 /// The current-key class: the `#active` key `Current` at the head of
 /// `resolved`'s chain, when `resolved` is `signer`'s.
-pub(crate) fn current_active<S: ChainView + ?Sized>(
+pub fn current_active<S: ChainView + ?Sized>(
     fresh: &FreshState<'_, S>,
     signer: &Identifier,
 ) -> Result<P256PublicKey, AnchoredKeyError> {

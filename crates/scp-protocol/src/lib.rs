@@ -39,7 +39,6 @@ pub mod test_kel;
 //   All the concrete types are re-exported below so every story-named facade
 //   is reachable from the crate root.
 pub use context::outlets::OutletId;
-pub use context::outlets::integrity::OutletVerificationSchedule;
 pub use context::outlets::interface::OutletInterface;
 pub use context::outlets::message_catalog::{
     CATALOG_MAX_ENTRIES, MessageTemplate, MessageTemplateError, TEMPLATE_MAX_BYTES,

@@ -311,6 +311,7 @@ scp-platform/in-memory-storage	durability-only	`InMemoryStorage`, which loses st
 scp-platform/software_platform	real-backend	software crypto primitives (ed25519-dalek, rand, hmac, sha2, subtle, uuid) and aes-gcm, argon2 and unicode-normalization for the headless next-set custody's encrypted offline backup
 scp-platform/sqlite	real-backend	the SQLCipher storage adapter through scp-sqlite-pools, with argon2 and rand for passphrase key derivation
 scp-platform/vendored-openssl	real-backend	builds SQLCipher against an OpenSSL compiled from source on a non-Apple target; activates nothing on an Apple target or without `sqlite`
+scp-protocol-ext/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
 scp-protocol/default	real-backend	an empty `default` list; it compiles nothing
 scp-relay-client/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
 scp-runtime-broadcast/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
@@ -418,6 +419,7 @@ scp-mls
 scp-node
 scp-platform
 scp-protocol
+scp-protocol-ext
 scp-relay
 scp-relay-client
 scp-runtime

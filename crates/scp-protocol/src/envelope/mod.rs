@@ -3,7 +3,6 @@
 //! `SCP_PROTOCOL_VERSION`, `EnvelopeError`, `VersionCompatibility`.
 //! Async modules (pseudonym, inner/sign, outer/ops) stay in scp-runtime.
 
-pub mod chunk;
 pub mod did_record;
 pub mod inner;
 pub mod outer;

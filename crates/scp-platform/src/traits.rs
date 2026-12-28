@@ -2273,7 +2273,7 @@ pub trait NextSetCustody: Send + Sync + scp_kel::KeyEventSigner<Member = NextSet
 /// `.docs/adrs/phase-5.md`). §9.3.1 of `.docs/specs/09-security-model.md`
 /// states how a reader verifies an Apple App Attest attestation object, and
 /// stories SCP-316 and SCP-383 to SCP-386 specify that reader. The reader's
-/// checks live in `scp_protocol::trust::device_attestation`, and no
+/// checks live in `scp_protocol_ext::trust::device_attestation`, and no
 /// production path calls them yet. OQ-22 of `.docs/specs/27-attestations.md`
 /// keeps open which of the two traits is normative.
 pub trait DeviceAttestation: Send + Sync {

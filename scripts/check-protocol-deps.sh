@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
-# Verify scp-protocol has no async runtime dependencies in production.
+# Verify scp-protocol and scp-protocol-ext have no async runtime dependencies in
+# production.
 set -euo pipefail
+
+# The crates that hold the pure protocol logic (ADR-070 §1, ADR-074). Every check
+# below that names scp-protocol runs over each of them.
+PROTOCOL_CRATES="scp-protocol scp-protocol-ext"
 
 # network_crates_in LISTING prints, one per line and sorted, the network
 # crates named in LISTING, a `cargo tree --prefix none --format '{p}'` listing
@@ -208,8 +213,6 @@ runtime_domains_are_siblings() {
 }
 runtime_domains_are_siblings
 
-echo "Checking scp-protocol dependency tree..."
-
 # async-trait is excluded: it's a proc-macro that generates trait impls at
 # compile time and does not pull in an async runtime at run time.
 #
@@ -237,16 +240,19 @@ echo "Checking scp-protocol dependency tree..."
 # scripts/check-shipped-feature-graph.sh asserts this flag across every shell
 # script under scripts/.
 banned="tokio|scp-platform|openmls"
-output=$(cargo tree -p scp-protocol --edges no-dev --target all 2>&1) || { echo "ERROR: cargo tree failed: $output"; exit 1; }
-matches=$(echo "$output" | grep -iE "$banned" || true)
+for crate in $PROTOCOL_CRATES; do
+    echo "Checking $crate dependency tree..."
+    output=$(cargo tree -p "$crate" --edges no-dev --target all 2>&1) || { echo "ERROR: cargo tree failed: $output"; exit 1; }
+    matches=$(echo "$output" | grep -iE "$banned" || true)
 
-if [ -n "$matches" ]; then
-    echo "ERROR: scp-protocol has banned dependencies:"
-    echo "$matches"
-    exit 1
-fi
+    if [ -n "$matches" ]; then
+        echo "ERROR: $crate has banned dependencies:"
+        echo "$matches"
+        exit 1
+    fi
 
-echo "scp-protocol dependency check passed: no async runtime deps."
+    echo "$crate dependency check passed: no async runtime deps."
+done
 
 # scp-kel computes key-event preimages, digests and routing ids
 # (09-security-model.md §9.7.4.2), which a native node and the wasm32 browser
@@ -314,65 +320,66 @@ jsonschema_has_no_resolve_features() {
 }
 jsonschema_has_no_resolve_features
 
-# protocol_has_no_network_crates: scp-protocol verifies device attestations
-# offline from the bytes a candidate presents (spec 09 §9.3.1), and it builds
-# for wasm32, so its production graph holds no HTTP client, HTTP or TLS stack,
+# protocol_has_no_network_crates: scp-protocol-ext verifies device
+# attestations offline from the bytes a candidate presents (spec 09 §9.3.1), and
+# both protocol crates build for wasm32, so their production graphs hold no HTTP client, HTTP or TLS stack,
 # or async runtime. Every target's edges are resolved, so a cfg-gated edge
 # cannot hide.
 protocol_has_no_network_crates() {
     local listing found
-    listing=$(cargo tree -p scp-protocol --edges no-dev --target all --prefix none --format '{p}' 2>&1) || {
+    listing=$(cargo tree -p "$1" --edges no-dev --target all --prefix none --format '{p}' 2>&1) || {
         echo "ERROR: cargo tree failed: $listing"
         exit 1
     }
     found=$(network_crates_in "$listing")
     if [ -n "$found" ]; then
-        echo "ERROR: scp-protocol depends on network crates:"
+        echo "ERROR: $1 depends on network crates:"
         echo "$found"
         exit 1
     fi
-    echo "scp-protocol network check passed: no HTTP, TLS or async runtime crate."
+    echo "$1 network check passed: no HTTP, TLS or async runtime crate."
 }
-protocol_has_no_network_crates
+for crate in $PROTOCOL_CRATES; do protocol_has_no_network_crates "$crate"; done
 
 # protocol_packages_are_allowlisted: the denylist above names known network
 # crates and misses any it does not name (curl, native-tls, mio, socket2,
-# quinn). This check compares every package of scp-protocol's production
+# quinn). This check compares every package of a protocol crate's production
 # graph, every feature and every target resolved, against the checked-in
 # ALLOWLIST and fails on any package the list does not name, so a new
 # dependency of any kind needs a reviewed line in that file.
 protocol_packages_are_allowlisted() {
     local listing err outside
     err=$(mktemp)
-    listing=$(cargo tree -p scp-protocol --edges no-dev --all-features --target all --prefix none --format '{p}' 2>"$err") || {
+    listing=$(cargo tree -p "$1" --edges no-dev --all-features --target all --prefix none --format '{p}' 2>"$err") || {
         echo "ERROR: cargo tree failed: $(cat "$err")"
         rm -f "$err"
         exit 1
     }
     rm -f "$err"
     if [ -z "$listing" ]; then
-        echo "ERROR: cargo tree printed no package for scp-protocol"
+        echo "ERROR: cargo tree printed no package for $1"
         exit 1
     fi
-    outside=$(packages_outside_allowlist "$listing" "$ALLOWLIST")
+    # The first line is the crate itself, which is not a dependency of it.
+    outside=$(packages_outside_allowlist "$(sed 1d <<< "$listing")" "$ALLOWLIST")
     if [ -n "$outside" ]; then
-        echo "ERROR: scp-protocol depends on packages outside $ALLOWLIST:"
+        echo "ERROR: $1 depends on packages outside $ALLOWLIST:"
         echo "$outside"
         exit 1
     fi
-    echo "scp-protocol allowlist check passed: every package is in $(basename "$ALLOWLIST")."
+    echo "$1 allowlist check passed: every package is in $(basename "$ALLOWLIST")."
 }
-protocol_packages_are_allowlisted
+for crate in $PROTOCOL_CRATES; do protocol_packages_are_allowlisted "$crate"; done
 
 # protocol_packages_come_from_crates_io: the allowlist names packages, not
 # where they come from, so a `[patch]`, a git dependency or a path outside the
 # workspace could swap an allowed name for other code. This check fails on
-# any package of scp-protocol's production graph, every feature and every
+# any package of a protocol crate's production graph, every feature and every
 # target resolved, whose source is neither crates.io nor a workspace member.
 protocol_packages_come_from_crates_io() {
     local listing err members foreign
     err=$(mktemp)
-    listing=$(cargo tree -p scp-protocol --edges no-dev --all-features --target all --prefix none --format '{p}' 2>"$err") || {
+    listing=$(cargo tree -p "$1" --edges no-dev --all-features --target all --prefix none --format '{p}' 2>"$err") || {
         echo "ERROR: cargo tree failed: $(cat "$err")"
         rm -f "$err"
         exit 1
@@ -385,10 +392,10 @@ protocol_packages_come_from_crates_io() {
     fi
     foreign=$(packages_from_other_sources "$listing" "$members")
     if [ -n "$foreign" ]; then
-        echo "ERROR: scp-protocol depends on packages from a source other than crates.io or a workspace member:"
+        echo "ERROR: $1 depends on packages from a source other than crates.io or a workspace member:"
         echo "$foreign"
         exit 1
     fi
-    echo "scp-protocol source check passed: every package comes from crates.io or a workspace member."
+    echo "$1 source check passed: every package comes from crates.io or a workspace member."
 }
-protocol_packages_come_from_crates_io
+for crate in $PROTOCOL_CRATES; do protocol_packages_come_from_crates_io "$crate"; done

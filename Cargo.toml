@@ -12,6 +12,7 @@ members = [
     "crates/scp-event-log",
     "crates/scp-kel",
     "crates/scp-protocol",
+    "crates/scp-protocol-ext",
     "crates/scp-relay-client",
     "crates/scp-mls",
     "crates/scp-client",
@@ -110,6 +111,7 @@ default-members = [
     "crates/scp-event-log",
     "crates/scp-kel",
     "crates/scp-protocol",
+    "crates/scp-protocol-ext",
     "crates/scp-relay-client",
     "crates/scp-mls",
     "crates/scp-client",
@@ -163,6 +165,7 @@ scp-kel = { path = "crates/scp-kel", version = "=0.1.0-beta.2" }
 scp-mls = { path = "crates/scp-mls", version = "=0.1.0-beta.2" }
 scp-platform = { path = "crates/scp-platform", version = "=0.1.0-beta.2" }
 scp-protocol = { path = "crates/scp-protocol", version = "=0.1.0-beta.2" }
+scp-protocol-ext = { path = "crates/scp-protocol-ext", version = "=0.1.0-beta.2" }
 scp-relay-client = { path = "crates/scp-relay-client", version = "=0.1.0-beta.2" }
 scp-runtime-broadcast = { path = "crates/scp-runtime-broadcast", version = "=0.1.0-beta.2" }
 scp-runtime-core = { path = "crates/scp-runtime-core", version = "=0.1.0-beta.2" }

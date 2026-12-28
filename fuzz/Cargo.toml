@@ -38,6 +38,7 @@ hex = "0.4"
 base64 = "0.22"
 ed25519-dalek = "3"
 scp-protocol = { path = "../crates/scp-protocol", features = ["testing"] }
+scp-protocol-ext = { path = "../crates/scp-protocol-ext" }
 scp-relay-client = { path = "../crates/scp-relay-client" }
 scp-runtime-core = { path = "../crates/scp-runtime-core", features = ["testing"] }
 scp-event-log = { path = "../crates/scp-event-log" }

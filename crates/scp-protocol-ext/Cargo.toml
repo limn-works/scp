@@ -1,0 +1,40 @@
+[package]
+name = "scp-protocol-ext"
+version = "0.1.0-beta.2"
+description = "Pure sync SCP protocol logic that the runtime's core crates do not use"
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+homepage.workspace = true
+
+[dependencies]
+scp-clock = { path = "../scp-clock", version = "=0.1.0-beta.2" }
+scp-crypto = { path = "../scp-crypto", version = "=0.1.0-beta.2" }
+scp-did = { path = "../scp-did", version = "=0.1.0-beta.2" }
+scp-kel = { path = "../scp-kel", version = "=0.1.0-beta.2" }
+scp-protocol = { path = "../scp-protocol", version = "=0.1.0-beta.2" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_bytes = { workspace = true }
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+hkdf = { workspace = true }
+hex = { workspace = true }
+base64 = { workspace = true }
+subtle = { workspace = true }
+# Strict DER parsing of the App Attest certificates' `tbsCertificate`
+# (09-security-model.md §9.3.1 check 3). No default features: the reader needs
+# neither alloc-backed types nor OID helpers, and compares OID bytes directly.
+der = { version = "0.8", default-features = false }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true }
+rand = { workspace = true }
+rmp-serde = { workspace = true }
+scp-clock = { workspace = true, features = ["testing"] }
+scp-crypto = { path = "../scp-crypto", features = ["testing"] }
+scp-did = { path = "../scp-did", features = ["testing"] }
+scp-protocol = { path = "../scp-protocol", features = ["testing"] }
+
+[lints]
+workspace = true

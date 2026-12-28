@@ -591,7 +591,7 @@ mod inner_envelope {
 
 mod chunk_envelope {
     use super::*;
-    use scp_protocol::envelope::chunk::ChunkEnvelope;
+    use scp_protocol_ext::envelope::chunk::ChunkEnvelope;
 
     /// §13.5.1, §13.9 item 3: `ChunkEnvelope` MUST ignore unknown fields.
     #[test]

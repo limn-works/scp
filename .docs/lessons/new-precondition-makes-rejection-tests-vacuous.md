@@ -51,8 +51,8 @@ the only one left to fail.
 The device-attestation reader runs that mutation in every test. Its checks are
 arrays of named functions, `APP_ATTEST_CHECKS` and `PLAY_INTEGRITY_CHECKS`, and
 every rejection test goes through one `rejection_case` helper, in
-`crates/scp-protocol/src/trust/device_attestation/app_attest/tests.rs` and
-`crates/scp-protocol/src/trust/device_attestation/tests/play_integrity.rs`. The
+`crates/scp-protocol-ext/src/trust/device_attestation/app_attest/tests.rs` and
+`crates/scp-protocol-ext/src/trust/device_attestation/tests/play_integrity.rs`. The
 helper first reads the unmutated fixture as `Verified`, so a new precondition
 that rejects the fixture fails every case at once. It then asserts the named
 outcome and that the named check stopped the run, and reruns the same input

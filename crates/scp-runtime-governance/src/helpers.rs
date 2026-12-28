@@ -2689,7 +2689,7 @@ pub async fn execute_resolve_conflict(
         let proposer_b = &view.governance().approved_proposals[proposal_b]
             .0
             .proposer_did;
-        if !scp_protocol::sync::conflict_resolution::actions_conflict(
+        if !scp_protocol_ext::sync::conflict_resolution::actions_conflict(
             act_a, proposer_a, act_b, proposer_b,
         ) {
             return Err(ContextError::PermissionDenied(

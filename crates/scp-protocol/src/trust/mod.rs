@@ -17,16 +17,12 @@ pub mod challenge;
 mod challenge_fixtures;
 pub mod challenge_p256;
 pub mod consequence;
-pub mod device_attestation;
 pub mod identifier;
 mod language_tag;
 pub mod participation;
 pub mod participation_p256;
 pub mod participation_seed;
-pub mod renewal;
 pub mod schema_gate;
-pub mod sybil;
-pub mod ucan;
 
 // Re-exports for backward compatibility.
 pub use admission::{
@@ -88,11 +84,6 @@ pub use participation_seed::{
     seal_participation_seed,
 };
 pub use schema_gate::{SchemaGate, SchemaVerdict};
-pub use sybil::{
-    EarnedCapacityLevel, FreshnessWeight, IdentityDepthAssessment, TrustSignal,
-    TrustSignalCategory, evaluate_earned_capacity,
-};
-pub use ucan::outlet_kind_for_stem;
 
 use std::collections::HashMap;
 
