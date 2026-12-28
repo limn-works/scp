@@ -105,6 +105,7 @@ jobs:
       matrix:
         include:
           - { name: rust-test-testing, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
+          - { name: rust-test-testing-2, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-runtime, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-runtime-parts, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-protocol, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
@@ -125,6 +126,7 @@ jobs:
           - { name: rust-clippy-workspace-ffi, group: workspace-check, os: ubuntu-latest }
           - { name: rust-clippy-workspace-bridges, group: workspace-check, os: ubuntu-latest }
           - { name: rust-doctest-workspace, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-doctest-workspace-ffi, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-doctest-workspace-bridges, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-clippy-examples, group: clippy-examples, os: ubuntu-latest }
           - { name: rust-clippy-examples-2, group: clippy-examples, os: ubuntu-latest }
