@@ -2407,23 +2407,16 @@ fn on_two_threads(test: impl Future<Output = TestResult> + Send) -> TestResult {
 /// the same time, each on a runtime of its own, because on the real clock they
 /// mostly wait: together they take as long as the slowest.
 #[test]
-fn every_registrar_test_passes_on_two_threads() {
-    let failed: Vec<String> = std::thread::scope(|scope| {
-        let running: Vec<_> = TWO_THREADS
-            .iter()
-            .map(|(name, test)| {
-                let run = move || test().map_err(|error| error.to_string());
-                (name, scope.spawn(run))
-            })
-            .collect();
-        running
-            .into_iter()
-            .filter_map(|(name, thread)| match thread.join() {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(format!("{name}: {error}")),
-                Err(_) => Some(format!("{name}: panicked, see its message above")),
-            })
-            .collect()
-    });
-    assert!(failed.is_empty(), "{failed:#?}");
+fn every_registrar_test_passes_on_two_threads() -> TestResult {
+    std::thread::scope(|scope| {
+        for (name, test) in TWO_THREADS {
+            // A failure's message names the thread, so each thread has its test's name.
+            std::thread::Builder::new()
+                .name((*name).to_owned())
+                .spawn_scoped(scope, || {
+                    test().unwrap_or_else(|error| panic!("{error}"));
+                })?;
+        }
+        Ok(())
+    })
 }

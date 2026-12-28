@@ -134,7 +134,7 @@ edit() {
     git add "$1"
 }
 
-ALL_FEATURES="scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-core/testing,scp-runtime/testing,scp-runtime-types/testing,scp-runtime-core/testing,scp-runtime-core/saga-witness-test-mint,scp-runtime-broadcast/testing,scp-runtime-economy/testing,scp-runtime-governance/testing,scp-runtime-lifecycle/testing,scp-runtime-lifecycle-control/testing,scp-runtime-messaging/testing,scp-runtime-outlets/testing,scp-runtime-push/testing,scp-runtime-queries/testing,scp-runtime-saga/testing,scp-runtime-standing/testing,scp-runtime-trust-recovery/testing,scp-runtime-ttl-close/testing"
+ALL_FEATURES="scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-runtime-types/testing,scp-runtime-core/testing,scp-runtime-core/saga-witness-test-mint,scp-runtime-broadcast/testing,scp-runtime-economy/testing,scp-runtime-governance/testing,scp-runtime-lifecycle/testing,scp-runtime-lifecycle-control/testing,scp-runtime-messaging/testing,scp-runtime-outlets/testing,scp-runtime-push/testing,scp-runtime-queries/testing,scp-runtime-saga/testing,scp-runtime-standing/testing,scp-runtime-trust-recovery/testing,scp-runtime-ttl-close/testing"
 CLIPPY="cargo clippy -Z feature-unification --config profile.dev.package.\"*\".opt-level=0"
 TAIL="--all-targets -- -D warnings"
 
@@ -193,7 +193,7 @@ edit crates/scp-runtime/src/lib.rs
 : > "$LOG"
 land -q -m "runtime change" >/dev/null
 assert_clippy "a change in scp-runtime lints scp-runtime with its testing feature only" \
-    "$CLIPPY -p scp-runtime --features scp-runtime/testing $TAIL"
+    "$CLIPPY -p scp-runtime --features scp-runtime/testing,scp-runtime/saga-witness-test-mint $TAIL"
 
 # Case 2c: two members in one commit select both, in name order.
 new_repo "$WORK/two-members"
@@ -202,7 +202,7 @@ edit crates/scp-protocol/src/lib.rs
 : > "$LOG"
 land -q -m "protocol and runtime change" >/dev/null
 assert_clippy "a commit changing scp-protocol and scp-runtime lints exactly those two" \
-    "$CLIPPY -p scp-protocol -p scp-runtime --features scp-runtime/testing $TAIL"
+    "$CLIPPY -p scp-protocol -p scp-runtime --features scp-runtime/testing,scp-runtime/saga-witness-test-mint $TAIL"
 
 # Case 2d: an ADR-070 runtime domain crate, whose testing feature the hook passes. The
 # crate's test targets refuse to compile without it, and scp-runtime, which depends on it,
@@ -509,7 +509,7 @@ edit crates/scp-runtime/src/lib.rs
 : > "$LOG"
 land -q -m "runtime change" >/dev/null
 assert_clippy "a second push lints only the members changed since the first" \
-    "$CLIPPY -p scp-runtime --features scp-runtime/testing $TAIL"
+    "$CLIPPY -p scp-runtime --features scp-runtime/testing,scp-runtime/saga-witness-test-mint $TAIL"
 
 # Case 17: merging main into a pushed branch lints none of what main brought in.
 git checkout -q main
