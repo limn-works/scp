@@ -778,12 +778,16 @@ jobs:
               - 'bindings/typescript-wasm/**'
             kotlin:
               - 'bindings/kotlin/**'
+              # Every Kotlin job installs its Android packages or its JDK with these.
+              - '.github/actions/android-sdk/**'
+              - '.github/actions/toolcache-setup/**'
               - 'crates/scp-ffi/uniffi/**'
               # scp-alloc is linked into every shipped artifact (its crate root
               # carries `use scp_alloc as _;`), so a change there changes what
               # this lane builds.
               - 'crates/scp-alloc/**'
               - 'crates/scp-ffi/common/**'
+              - 'scripts/ci-boot-emulator.sh'
               - 'scripts/generate-uniffi-kotlin.sh'
               # Every Kotlin job that needs a bridge artifact waits for it with this
               # script.
@@ -5726,22 +5730,98 @@ jobs:
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
         with:
           cache-read-only: true
+      # One Gradle build for the four checks, so they start one client, configure once and
+      # run beside each other. `--continue` reports every failing check, not the first.
+      #
       # `ktlintCheck`, not `runKtlintCheckOverMainSourceSet`: the `runKtlint*`
       # tasks only write the report and exit 0 whatever it lists; the
       # ktlint-gradle plugin fails the build in the `ktlint*SourceSetCheck`
       # tasks, and `ktlintCheck` runs them for the main, test and Kotlin-script
       # source sets (#2379). `:scp-kt` is the only module that applies ktlint.
-      - run: ./gradlew :scp-kt:ktlintCheck
-      - run: ./gradlew :scp-kt:detekt
+      #
       # `generateUniffiBindings` writes into `src/main/kotlin`, so Gradle fails
       # any task that reads that root and carries no ordering edge to it. Gradle
       # reports the failure only when both tasks land in one build and the
       # reader executes, and no job ran `sourcesJar` or `dokkaHtml` beside the
       # generator — so both shipped without an edge, and the release workflow's
-      # publish-maven step would have aborted at `sourcesJar`. This gate reads
-      # the edges out of Gradle's task model, so it fails on a missing edge
-      # whatever the caller asked to build.
-      - run: ./gradlew :scp-kt:checkUniffiBindingsOrdering
+      # publish-maven step would have aborted at `sourcesJar`.
+      # `checkUniffiBindingsOrdering` reads the edges out of Gradle's task model, so
+      # it fails on a missing edge whatever the caller asked to build.
+      #
+      # `:scp-kt-android` declares detekt in its own build.gradle.kts and no job
+      # invoked it, so every rule in ../detekt.yml — ForbiddenComment among them,
+      # which is how this repository enforces its Kotlin stub policy — went
+      # unread across that entire Android module.
+      #
+      # Add no task here that runs `:scp-kt:generateUniffiBindings`: Gradle rejects
+      # `detekt` in one invocation with it, because detekt reads that task's output
+      # directory without declaring a dependency on it.
+      - name: Run ktlint, detekt and the bindings ordering check
+        run: >-
+          ./gradlew --parallel --continue :scp-kt:ktlintCheck :scp-kt:detekt
+          :scp-kt:checkUniffiBindingsOrdering :scp-kt-android:detekt
+      - name: Check the Scp-Uniffi attributes in the scp-kt JAR manifest
+        run: |
+          set -euo pipefail
+          for args in -Pscp.uniffi.cargoFeatures= -Pscp.uniffi.cargoFeatures=testing; do
+            rm -f scp-kt/build/libs/*.jar
+            ./gradlew -q :scp-kt:jar -x compileKotlin -x compileJava "$args"
+            manifest=$(unzip -p scp-kt/build/libs/*.jar META-INF/MANIFEST.MF | tr -d '\r')
+            if ! grep -qx "Scp-Uniffi-Cargo-Features: ${args#-Pscp.uniffi.cargoFeatures=}" <<<"$manifest" ||
+              ! grep -qx 'Scp-Uniffi-Bindings: prebuilt' <<<"$manifest"; then
+              echo "$manifest"
+              echo "::error::Gradle task :scp-kt:jar with $args wrote the wrong Scp-Uniffi attributes"
+              exit 1
+            fi
+          done
+
+  # The Gradle properties scp-kt/build.gradle.kts reads and the publish guard they drive.
+  # These two steps make about 50 Gradle calls and were most of kotlin-lint's 140 to
+  # 168 s, so they run beside it.
+  kotlin-build-properties:
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.kotlin == 'true'
+    name: Kotlin / Gradle build properties
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 7 }}
+    # cache-warm.yml's `gradle` job writes the Gradle home this job restores; its
+    # comment says why every Kotlin job shares this key.
+    env:
+      GRADLE_BUILD_ACTION_CACHE_KEY_JOB: kotlin
+    defaults:
+      run:
+        working-directory: bindings/kotlin
+    steps:
+      - name: Free disk space when the runner is short of it
+        working-directory: /
+        run: |
+          # Conditional for the reason job rust-test's copy of this step states in
+          # full: the image these jobs run on reports `/dev/root 145G 40G 105G 28% /`
+          # AFTER the deletions, so about 85 GB was free before them, against the
+          # ~12 GB this workspace needs. The deletions reclaimed space nothing was
+          # short of and cost between 21 s and 2 min 12 s per job.
+          AVAILABLE_GB=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          echo "available: ${AVAILABLE_GB}G"
+          if [ "$AVAILABLE_GB" -lt 40 ]; then
+            echo "under 40G — reclaiming the preinstalled SDK trees"
+            sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+            df -h /
+          fi
+      - *bounded-git
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: java
+          version: "17"
+      # A package the runner image already holds at its pinned revision is kept from the
+      # image; every other package is downloaded and checked against a pinned SHA-256
+      # before it is unpacked. .github/actions/android-sdk/install.py states why.
+      - uses: ./.github/actions/android-sdk
+        with:
+          packages: platforms;android-36
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+        with:
+          cache-read-only: true
       # `kotlin-test` and `bridge-parity-kotlin` pass `scp.uniffi.prebuiltBindings=true`
       # with the bindings present, so neither reaches
       # the property's failure branches or a relative directory. This step runs those
@@ -5780,8 +5860,11 @@ jobs:
           ./gradlew -q :scp-kt:compileKotlin --dry-run -Pscp.uniffi.prebuiltBindings=true
           # Gradle runs with cargo off PATH, so the `cargo metadata` fallback fails
           # and only the branch that reads CARGO_TARGET_DIR can print the path.
-          # These calls pass --no-daemon, because a daemon that earlier steps
-          # started can resolve `cargo` against the PATH it started with.
+          # A daemon can resolve `cargo` against the PATH it started with, so these calls
+          # name a daemon registry of their own. Only calls with cargo off PATH read it,
+          # which ci_gate_selftest.py's no-cargo-gradle check holds, so no daemon in it
+          # started with cargo. One daemon serves all three calls; `--no-daemon` started
+          # one for each.
           no_cargo_path="$(dirname "$(command -v java)"):/usr/bin:/bin"
           if PATH=$no_cargo_path command -v cargo >/dev/null; then
             echo "::error::cargo is on $no_cargo_path, so the fallback could answer"
@@ -5790,7 +5873,8 @@ jobs:
           # `--dry-run` evaluates no onlyIf predicate, so this call executes the task.
           # The onlyIf skip prints SKIPPED; without it the generator runs and fails,
           # because cargo is off PATH.
-          skip_output=$(PATH=$no_cargo_path ./gradlew --no-daemon --console=plain \
+          skip_output=$(PATH=$no_cargo_path ./gradlew \
+            "-Dorg.gradle.daemon.registry.base=$RUNNER_TEMP/no-cargo-daemons" --console=plain \
             :scp-kt:generateUniffiBindings -Pscp.uniffi.prebuiltBindings=true)
           if ! grep -qF ":scp-kt:generateUniffiBindings SKIPPED" <<<"$skip_output"; then
             echo "$skip_output"
@@ -5804,7 +5888,9 @@ jobs:
               *) dir=$GITHUB_WORKSPACE/$value ;;
             esac
             want="-Djna.library.path=$dir/debug:$dir/release"
-            got=$(CARGO_TARGET_DIR=$value PATH=$no_cargo_path ./gradlew --no-daemon -q :scp-kt:printJnaLibraryPath | tail -n 1)
+            got=$(CARGO_TARGET_DIR=$value PATH=$no_cargo_path ./gradlew \
+              "-Dorg.gradle.daemon.registry.base=$RUNNER_TEMP/no-cargo-daemons" \
+              -q :scp-kt:printJnaLibraryPath | tail -n 1)
             if [ "$got" != "$want" ]; then
               echo "::error::CARGO_TARGET_DIR=$value gave '$got', not '$want'"
               exit 1
@@ -5877,30 +5963,6 @@ jobs:
             expect_failure "$guard" ./gradlew "$publish" -x generateUniffiBindings
             ./gradlew -q "$publish" --dry-run
           done
-      - name: Check the Scp-Uniffi attributes in the scp-kt JAR manifest
-        run: |
-          set -euo pipefail
-          for args in -Pscp.uniffi.cargoFeatures= -Pscp.uniffi.cargoFeatures=testing; do
-            rm -f scp-kt/build/libs/*.jar
-            ./gradlew -q :scp-kt:jar -x compileKotlin -x compileJava "$args"
-            manifest=$(unzip -p scp-kt/build/libs/*.jar META-INF/MANIFEST.MF | tr -d '\r')
-            if ! grep -qx "Scp-Uniffi-Cargo-Features: ${args#-Pscp.uniffi.cargoFeatures=}" <<<"$manifest" ||
-              ! grep -qx 'Scp-Uniffi-Bindings: prebuilt' <<<"$manifest"; then
-              echo "$manifest"
-              echo "::error::Gradle task :scp-kt:jar with $args wrote the wrong Scp-Uniffi attributes"
-              exit 1
-            fi
-          done
-      # `:scp-kt-android` declares detekt in its own build.gradle.kts and no job
-      # invoked it, so every rule in ../detekt.yml — ForbiddenComment among them,
-      # which is how this repository enforces its Kotlin stub policy — went
-      # unread across that entire Android module.
-      #
-      # Run it in a step of its own rather than alongside a test task: Gradle
-      # rejects `detekt` in one invocation with `:scp-kt:generateUniffiBindings`,
-      # because detekt reads that task's output directory without declaring a
-      # dependency on it.
-      - run: ./gradlew :scp-kt-android:detekt
 
   # Producer of artifact `uniffi-kotlin-linux`, which kotlin-test, kotlin-release-jars
   # and bridge-parity-kotlin download: the `scp-ffi-uniffi --features testing` cdylib and
@@ -6138,6 +6200,14 @@ jobs:
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
         with:
           cache-read-only: true
+      # The shared Gradle entry leaves these out, because no other job reads them; the
+      # `gradle` job of cache-warm.yml says more. On a miss Gradle downloads them.
+      - name: Restore the Robolectric jars
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.gradle/caches/modules-2/files-2.1/org.robolectric
+          key: gradle-robolectric-v1-${{ hashFiles('bindings/kotlin/gradle/verification-metadata.xml', 'bindings/kotlin/scp-kt-android/build.gradle.kts') }}
+          restore-keys: gradle-robolectric-v1-
       # A failure here says nothing about this change: the bindings are another
       # commit's. The step that runs the tests compiles again, against this run's.
       - name: Compile against the last run's bindings while this run's are built
@@ -6343,7 +6413,7 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: >-
-          ./gradlew :scp-kt:javadocJar :scp-kt:sourcesJar
+          ./gradlew --parallel :scp-kt:javadocJar :scp-kt:sourcesJar
           :scp-kt-android:javaDocReleaseJar :scp-kt-android:releaseSourcesJar
           -Pscp.uniffi.prebuiltBindings=true
       # This step replaces the generator script with one that exits 0, so
@@ -6545,14 +6615,23 @@ jobs:
       # A package the runner image already holds at its pinned revision is kept from the
       # image; every other package is downloaded and checked against a pinned SHA-256
       # before it is unpacked. .github/actions/android-sdk/install.py states why.
-      # The emulator, its system image and adb come from the same step: the instrumented
+      # The emulator, its system image and adb come from the same action: the instrumented
       # run below starts the emulator itself rather than through an action that runs
       # `sdkmanager --install` for each of them on every run.
+      #
+      # The first use installs what the Gradle build reads, which the runner image holds.
+      # The second downloads about 1.0 GB and unpacks 4.3 GB of system image, which only
+      # the emulator reads, so it runs in the background while Gradle sets up and builds.
+      # In the foreground it held every later step for 33 to 39 s.
       - uses: ./.github/actions/android-sdk
         with:
           packages: >-
             platforms;android-36
             platform-tools
+      - uses: ./.github/actions/android-sdk
+        with:
+          background: "true"
+          packages: >-
             emulator
             system-images;android-${{ matrix.api-level }};default;x86_64
       - name: Enable KVM for the emulator
@@ -6583,17 +6662,14 @@ jobs:
       # job 125594057792 printed `Error reading Zip content from a SeekableByteChannel`
       # for the emulator package and ran no test. The android-sdk step above installs
       # each of them from a checked archive.
-      - name: Start the emulator
+      #
+      # scripts/ci-boot-emulator.sh waits for the background install above and then
+      # becomes the emulator, so emulator.pid names a dead process when either failed.
+      - name: Start the emulator once its packages are installed
         env:
           SYSTEM_IMAGE: system-images;android-${{ matrix.api-level }};default;x86_64
         run: |
-          set -euo pipefail
-          export ANDROID_AVD_HOME="$HOME/.android/avd"
-          mkdir -p "$ANDROID_AVD_HOME"
-          echo no | avdmanager create avd --force -n test --package "$SYSTEM_IMAGE"
-          printf 'hw.cpu.ncore=2\n' >> "$ANDROID_AVD_HOME/test.avd/config.ini"
-          nohup emulator -port 5554 -avd test -no-window -gpu swiftshader_indirect -noaudio \
-            -no-boot-anim -camera-back none -no-snapshot \
+          nohup bash scripts/ci-boot-emulator.sh "$SYSTEM_IMAGE" \
             > "$RUNNER_TEMP/emulator.log" 2>&1 < /dev/null &
           echo "$!" > "$RUNNER_TEMP/emulator.pid"
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
@@ -6658,11 +6734,15 @@ jobs:
           set -euo pipefail
           log="$RUNNER_TEMP/emulator.log"
           emulator_pid=$(cat "$RUNNER_TEMP/emulator.pid")
-          trap 'adb -s emulator-5554 emu kill || kill "$emulator_pid" 2>/dev/null || true' EXIT
+          # Printed as it is written, so a run cancelled at its time limit shows how far
+          # the install and the boot came.
+          tail -n +1 -F "$log" &
+          tail_pid=$!
+          trap 'kill "$tail_pid" 2>/dev/null || true; adb -s emulator-5554 emu kill || kill "$emulator_pid" 2>/dev/null || true' EXIT
           booted=""
           for _ in $(seq 300); do
             if ! kill -0 "$emulator_pid" 2>/dev/null; then
-              cat "$log"
+              sleep 1.5
               echo "::error::the emulator exited before it booted; its log is above"
               exit 1
             fi
@@ -6673,10 +6753,14 @@ jobs:
             sleep 2
           done
           if [ -z "$booted" ]; then
-            cat "$log"
-            echo "::error::the emulator did not set sys.boot_completed within 600 seconds"
+            if [ -s "$RUNNER_TEMP/android-sdk-install.status" ]; then
+              echo "::error::the emulator did not set sys.boot_completed within 600 seconds"
+            else
+              echo "::error::the emulator packages were still installing after 600 seconds"
+            fi
             exit 1
           fi
+          kill "$tail_pid"
           adb -s emulator-5554 shell input keyevent 82
           adb -s emulator-5554 shell settings put global window_animation_scale 0.0
           adb -s emulator-5554 shell settings put global transition_animation_scale 0.0
@@ -7849,6 +7933,7 @@ jobs:
       - typescript-check
       - typescript-wasm-check
       - scaffold-typescript-web-check
+      - kotlin-build-properties
       - kotlin-lint
       - uniffi-cdylib-linux
       - kotlin-test

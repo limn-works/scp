@@ -993,6 +993,7 @@ NOT_ON_PUSH_FILTER_JOBS = (
     "fail-closed-pre-rotation",
     "fuzz-build",
     "kotlin-android-instrumented",
+    "kotlin-build-properties",
     "kotlin-lint",
     "kotlin-release-jars",
     "kotlin-test",
@@ -1076,6 +1077,7 @@ RUST_ONLY_RUNS = {
     "docker-image-cache": True,
     "fuzz-build": False,
     "kotlin-android-instrumented": False,
+    "kotlin-build-properties": False,
     "kotlin-lint": False,
     "kotlin-release-jars": True,
     "kotlin-test": True,
@@ -2229,44 +2231,65 @@ def no_cargo_gradle_calls(job: dict) -> list[str]:
     ]
 
 
-def passes_no_daemon(line: str) -> bool:
-    """Report whether one `./gradlew` command line passes --no-daemon."""
-    return "--no-daemon" in line.split()
+NO_CARGO_REGISTRY = "-Dorg.gradle.daemon.registry.base=$RUNNER_TEMP/no-cargo-daemons"
 
 
-def check_no_cargo_gradle_calls_skip_the_daemon(jobs: dict) -> None:
-    """kotlin-lint's cargo-free Gradle calls run without the shared daemon.
+def reads_no_cargo_registry(line: str) -> bool:
+    """Report whether one `./gradlew` command line names the cargo-free daemon registry."""
+    return NO_CARGO_REGISTRY in line.replace('"', "").split()
+
+
+def no_cargo_daemon_gaps(job: dict) -> list[str]:
+    """Name each way a call with cargo off PATH could reach a daemon started with cargo.
+
+    A Gradle client reuses only a daemon its registry lists, so the calls are safe while
+    each reads the cargo-free registry and no other line of the job touches it.
+    """
+    calls = no_cargo_gradle_calls(job)
+    gaps = [
+        f"{line[:58]} does not name {NO_CARGO_REGISTRY}"
+        for line in calls
+        if not reads_no_cargo_registry(line)
+    ]
+    for step in job.get("steps", []):
+        for line in logical_lines(step.get("run", "")):
+            if "no-cargo-daemons" in line and line not in calls:
+                gaps.append(f"{line[:58]} names the cargo-free registry with cargo on PATH")
+    return gaps
+
+
+def check_no_cargo_gradle_calls_use_their_own_daemon(jobs: dict) -> None:
+    """kotlin-build-properties' cargo-free Gradle calls reuse no daemon that has cargo.
 
     CRITERION: a Gradle daemon that an earlier step started can resolve `cargo`
     against the PATH it started with, so a call that reuses it can reach the
-    `cargo metadata` fallback whatever PATH the shell passes. Each call that
-    strips cargo from PATH passes --no-daemon, and stripping the flag from each
-    one fails the predicate.
+    `cargo metadata` fallback whatever PATH the shell passes. Each call that strips
+    cargo from PATH names a daemon registry that only such calls name. Dropping the
+    registry from a call, and naming it in a call that has cargo, each fail.
     """
-    calls = no_cargo_gradle_calls(jobs["kotlin-lint"])
+    job = jobs["kotlin-build-properties"]
+    calls = no_cargo_gradle_calls(job)
     check(
-        "kotlin-lint runs ./gradlew with cargo off PATH",
+        "kotlin-build-properties runs ./gradlew with cargo off PATH",
         len(calls) >= 2,
         f"found {len(calls)} such calls; the skip check and the "
         f"CARGO_TARGET_DIR loop each make one",
     )
-    for line in calls:
-        check(
-            f"kotlin-lint: {line[:58]} passes --no-daemon",
-            passes_no_daemon(line),
-            "a reused daemon can resolve cargo against the PATH it started with",
-        )
-        stripped = " ".join(t for t in line.split() if t != "--no-daemon")
-        check(
-            f"kotlin-lint: {line[:40]} with --no-daemon removed -> reported",
-            not passes_no_daemon(stripped),
-            "the predicate accepted a call that reuses the daemon",
-        )
+    gaps = no_cargo_daemon_gaps(job)
     check(
-        "passes_no_daemon rejects a token that only starts with --no-daemon",
-        not passes_no_daemon("./gradlew --no-daemon-x detekt"),
-        "the predicate matched a prefix rather than the whole flag",
+        "kotlin-build-properties' cargo-free Gradle calls share no daemon with the others",
+        not gaps,
+        "; ".join(gaps),
     )
+    for line in calls:
+        dropped = {"steps": [{"run": line.replace(f'"{NO_CARGO_REGISTRY}"', "")}]}
+        with_cargo = {"steps": [{"run": line.replace(NO_CARGO_PATH, "")}]}
+        for what, planted in (("its registry", dropped), ("PATH", with_cargo)):
+            check(
+                f"kotlin-build-properties: {line[:40]} without {what} -> reported",
+                planted["steps"][0]["run"] != line and bool(no_cargo_daemon_gaps(planted)),
+                "the check accepted a call that can reuse a daemon started with cargo",
+            )
 
 
 def check_workspace_and_rustdoc_readers(documents: list[tuple[Path, dict]]) -> None:
@@ -15223,6 +15246,7 @@ def check_android_sdk_keeps_only_the_pinned_revision() -> None:
             f"held_by_image returned {held_rc!r}",
         )
     check_android_sdk_main_against_a_planted_root()
+    check_android_sdk_extract()
 
 
 def run_android_sdk_main(
@@ -15331,6 +15355,67 @@ def run_android_sdk_main(
 
 
 PLANTED_REVISION = "3.1"
+
+
+def check_android_sdk_extract() -> None:
+    """install.py's extract keeps modes, links and bytes, and refuses a bad archive."""
+    import stat
+    import zipfile
+
+    installer = load_module("android_sdk_install_extract", ANDROID_SDK_INSTALLER)
+    chunk = installer.CHUNK
+    # A hole in the middle, at the end, and a tail shorter than one chunk.
+    image = b"a" * chunk + bytes(2 * chunk) + b"b" * 7 + bytes(chunk)
+    members = {
+        "pkg/": (stat.S_IFDIR | 0o755, b""),
+        "pkg/bin/tool": (stat.S_IFREG | 0o755, b"#!/bin/sh\n"),
+        "pkg/bin/alias": (stat.S_IFLNK | 0o777, b"tool"),
+        "pkg/system.img": (stat.S_IFREG | 0o644, image),
+        "pkg/zeros.img": (stat.S_IFREG | 0o644, bytes(3 * chunk)),
+        "pkg/empty": (stat.S_IFREG | 0o644, b""),
+    }
+
+    def write(path: Path, entries: dict) -> None:
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, (mode, data) in entries.items():
+                info = zipfile.ZipInfo(name)
+                info.external_attr = mode << 16
+                info.compress_type = zipfile.ZIP_DEFLATED
+                archive.writestr(info, data)
+
+    def refusal(archive: Path, into: Path) -> str:
+        into.mkdir()
+        try:
+            installer.extract(archive, into)
+        except Exception as raised:  # noqa: BLE001 - the type is the result compared
+            return type(raised).__name__
+        return "none"
+
+    with tempfile.TemporaryDirectory() as scratch:
+        good, out = Path(scratch, "good.zip"), Path(scratch, "out")
+        write(good, members)
+        error = refusal(good, out)
+        check("install.py extract unpacks a planted archive", error == "none", error)
+        for name, (mode, data) in members.items():
+            path = out / name
+            if stat.S_ISDIR(mode):
+                held = path.is_dir()
+            elif stat.S_ISLNK(mode):
+                held = path.is_symlink() and os.readlink(path) == data.decode()
+            else:
+                held = path.read_bytes() == data and path.stat().st_mode == mode
+            check(f"install.py extract keeps {name}'s bytes, mode and kind", held, f"{path}")
+        for index, name in enumerate(("../outside", "/outside", "pkg/../../outside")):
+            bad = Path(scratch, f"bad{index}.zip")
+            write(bad, {name: (stat.S_IFREG | 0o644, b"x")})
+            got = refusal(bad, Path(scratch, f"bad{index}"))
+            check(f"install.py extract refuses a member named {name}", got == "InstallError", got)
+        stored = Path(scratch, "corrupt.zip")
+        with zipfile.ZipFile(stored, "w") as archive:
+            archive.writestr("pkg/data", b"payload-bytes")
+        stored.write_bytes(stored.read_bytes().replace(b"payload-bytes", b"payl0ad-bytes"))
+        got = refusal(stored, Path(scratch, "corrupt"))
+        check("install.py extract refuses a member whose CRC-32 differs", got == "BadZipFile", got)
 
 
 def check_android_sdk_main_against_a_planted_root() -> None:
@@ -17714,8 +17799,8 @@ def run_private_items(inputs: Inputs) -> None:
 
 def run_no_cargo_gradle(inputs: Inputs) -> None:
     jobs = inputs.jobs
-    print("no-cargo-gradle — kotlin-lint's cargo-free Gradle calls skip the daemon")
-    check_no_cargo_gradle_calls_skip_the_daemon(jobs)
+    print("no-cargo-gradle — kotlin-build-properties' cargo-free Gradle calls use their own daemon")
+    check_no_cargo_gradle_calls_use_their_own_daemon(jobs)
 
 
 def run_merge_queue(inputs: Inputs) -> None:
