@@ -710,8 +710,11 @@ final class OutletErrorRedactionAndKeyTests: XCTestCase, OutletErrorFixtureReadi
     /// not return.
     func testRedactIsLinearOnAMillionPercentSigns() {
         let percents = String(repeating: "%", count: 1_000_000)
-        XCTAssertEqual(OutletError.redact(percents), percents)
-        XCTAssertEqual(OutletError.redact(percents + "@"), percents + "@")
+        let elapsed = ContinuousClock().measure {
+            XCTAssertEqual(OutletError.redact(percents), percents)
+            XCTAssertEqual(OutletError.redact(percents + "@"), percents + "@")
+        }
+        XCTAssertLessThan(elapsed, .seconds(5))
     }
 
     func testRedactReplacesEveryEmailAndEveryDid() {

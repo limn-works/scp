@@ -36,6 +36,8 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.measureTime
 
 /** Gradle runs this module's tests in `bindings/kotlin/scp-kt`, three levels below the repository root. */
 private val repositoryRoot = File(System.getProperty("user.dir")).parentFile.parentFile.parentFile
@@ -599,8 +601,12 @@ class OutletErrorRedactionTest {
         // A backtracking email pattern tries every start in the run, which is
         // quadratic: at this length the call would not return.
         val percents = "%".repeat(1_000_000)
-        assertEquals(percents, redactPii(percents))
-        assertEquals("$percents@", redactPii("$percents@"))
+        val elapsed =
+            measureTime {
+                assertEquals(percents, redactPii(percents))
+                assertEquals("$percents@", redactPii("$percents@"))
+            }
+        assertTrue(elapsed < 5.seconds, "redacting a million percent signs took $elapsed")
     }
 
     @Test

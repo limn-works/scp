@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import copy
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -568,10 +569,13 @@ class TestRedaction:
 
     def test_redact_pii_is_linear_on_a_million_percent_signs(self) -> None:
         # A backtracking email pattern tries every start in the run, which is
-        # quadratic: at this length the call would run for hours.
+        # quadratic: at this length the call would run for hours, past the bound.
         percents = "%" * 1_000_000
+        started = time.monotonic()
         assert redact_pii(percents) == percents
         assert redact_pii(percents + "@") == percents + "@"
+        elapsed = time.monotonic() - started
+        assert elapsed < 5.0, f"redacting a million percent signs took {elapsed:.2f}s"
 
     def test_redact_pii_replaces_emails_and_dids(self) -> None:
         text = "mail bob.smith+x@mail.example.org as did:dht:abc123 or did:web:a.b%3A8080:p"

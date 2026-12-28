@@ -2028,6 +2028,30 @@
     {
       "text": "a.b@c.d.ef.g",
       "redacted": "[redacted].g"
+    },
+    {
+      "text": "a@@b.com",
+      "redacted": "a@@b.com"
+    },
+    {
+      "text": "a@b.coc@d.com",
+      "redacted": "[redacted]@d.com"
+    },
+    {
+      "text": "a@b.co-",
+      "redacted": "[redacted]-"
+    },
+    {
+      "text": "a@b.co\u0301",
+      "redacted": "[redacted]\u0301"
+    },
+    {
+      "text": "\ud83d\ude00a@b.co\ud83d\ude00",
+      "redacted": "\ud83d\ude00[redacted]\ud83d\ude00"
+    },
+    {
+      "text": "did:web:abc\u0301",
+      "redacted": "[redacted]\u0301"
     }
   ]
 }

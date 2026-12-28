@@ -653,9 +653,12 @@ public extension OutletError {
     /// every start in a long run of local-part characters. The DID pattern is
     /// linear as a regular expression: a match starts only at a `did:`
     /// literal, the method run holds no `:` so it ends before the next `did:`
-    /// begins, and a match consumes its id run.
+    /// begins, and a match consumes its id run. It matches Unicode scalars,
+    /// not grapheme clusters, so a combining mark after an identifier
+    /// character leaves no character of the identifier visible, as in the
+    /// other three SDKs.
     static func redact(_ message: String) -> String {
-        let did = #/did:[a-z0-9]+:[A-Za-z0-9._:%-]+/#
+        let did = #/did:[a-z0-9]+:[A-Za-z0-9._:%-]+/#.matchingSemantics(.unicodeScalar)
         return redactEmails(message).replacing(did, with: redactionMarker)
     }
 }
