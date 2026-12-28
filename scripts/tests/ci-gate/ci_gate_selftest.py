@@ -16792,7 +16792,7 @@ def check_bounded_git(documents: list[tuple[Path, dict]]) -> None:
                     continue
                 before = steps[index - 1] if index else {}
                 if before.get("name") == BOUNDED_GIT_STEP:
-                    scripts.add(before["run"])
+                    scripts.add((before["run"], before["env"]["BOUNDED_GIT"]))
                 else:
                     unbounded.append(job_id)
         check(
@@ -16804,7 +16804,7 @@ def check_bounded_git(documents: list[tuple[Path, dict]]) -> None:
     if len(scripts) != 1:
         return
     # A stub git that hangs for its first $HANGS fetches, and a limit of 1 s for 15.
-    script = scripts.pop().replace("limit=15", "limit=1")
+    install, wrapper_text = scripts.pop()
     stub = (
         "#!/bin/bash\n"
         '[ "$1" = version ] && exit 0\n'
@@ -16827,6 +16827,7 @@ def check_bounded_git(documents: list[tuple[Path, dict]]) -> None:
             (root / "bin/git").chmod(0o755)
             environment = {
                 "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
+                "BOUNDED_GIT": wrapper_text.replace("limit=15", "limit=1"),
                 "RUNNER_OS": "Linux",
                 "RUNNER_TEMP": directory,
                 "GITHUB_PATH": str(root / "path"),
@@ -16834,7 +16835,7 @@ def check_bounded_git(documents: list[tuple[Path, dict]]) -> None:
                 "HANGS": str(hangs),
                 "STATUS": str(status),
             }
-            subprocess.run(["bash", "-e", "-c", script], env=environment, check=True)
+            subprocess.run(["bash", "-e", "-c", install], env=environment, check=True)
             wrapper = Path((root / "path").read_text(encoding="utf-8").strip()) / "git"
             subprocess.run([wrapper, "version"], env=environment, check=True)
             result = subprocess.run(
