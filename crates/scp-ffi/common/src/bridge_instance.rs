@@ -78,7 +78,6 @@ use scp_core::discovery::petnames::PetnameMap;
 use scp_core::discovery::scope::ScopeRegistry;
 use scp_protocol::context::invitation::RateLimitTracker;
 use scp_protocol::economy::antispam::SenderVelocityTracker;
-use scp_protocol::economy::budget::MemberBudgetTracker;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -504,12 +503,10 @@ const MAX_KNOWN_CONTEXTS: usize = 10_000;
 /// single-process deployment.
 const MAX_RATE_LIMITERS: usize = 1_000;
 
-/// Maximum number of economy budget tracker entries. Budget trackers are
-/// 1:1 with contexts and are bounded by context membership, so growth is
-/// inherently limited in practice. This constant provides a hard ceiling
-/// against any pathological caller. When at capacity and a new context ID
-/// is requested, an ephemeral (non-persisted) tracker is used and a warning
-/// is logged.
+/// Maximum number of economy antispam tracker entries. This constant provides
+/// a hard ceiling against any pathological caller. When at capacity and a new
+/// context ID is requested, an ephemeral (non-persisted) tracker is used and a
+/// warning is logged.
 const MAX_ECONOMY_CONTEXTS: usize = 10_000;
 
 /// Default sliding window duration for antispam velocity tracking (seconds).
@@ -714,14 +711,6 @@ pub struct CoreFields {
     // -----------------------------------------------------------------
     // Economy state — previously per-bridge OnceLock singletons
     // -----------------------------------------------------------------
-    /// Per-context member budget trackers for economic governance.
-    ///
-    /// Keyed by context ID. Created lazily on first access via
-    /// [`Self::with_economy_budget`] / [`Self::with_economy_budget_mut`]. Budget trackers
-    /// are NOT removed automatically when contexts are closed -- call
-    /// [`Self::remove_economy_state`] for cleanup in long-running processes.
-    economy_budgets: DashMap<String, MemberBudgetTracker>,
-
     /// Per-context antispam velocity trackers for economic governance.
     ///
     /// Keyed by context ID. Created lazily on first access with a default
@@ -1008,7 +997,6 @@ impl CoreFields {
             delete_tokens,
             known_contexts: DashMap::new(),
             rate_limiters: DashMap::new(),
-            economy_budgets: DashMap::new(),
             economy_antispam: DashMap::new(),
             did_resolver: OnceLock::new(),
             dht_client: OnceLock::new(),
@@ -1123,7 +1111,6 @@ impl CoreFields {
             delete_tokens,
             known_contexts: DashMap::new(),
             rate_limiters: DashMap::new(),
-            economy_budgets: DashMap::new(),
             economy_antispam: DashMap::new(),
             did_resolver: OnceLock::new(),
             dht_client: OnceLock::new(),
@@ -2870,86 +2857,6 @@ impl CoreFields {
     // Economy accessors
     // -----------------------------------------------------------------
 
-    /// Reads the budget tracker for a context, creating one if it doesn't exist.
-    ///
-    /// The closure receives an immutable reference to the tracker.
-    ///
-    /// When the registry is at capacity ([`MAX_ECONOMY_CONTEXTS`]) and the
-    /// requested context ID does not already have a tracker, an ephemeral
-    /// (non-persisted) default tracker is used and a warning is logged.
-    /// Budget trackers are 1:1 with contexts, so the cap should never be
-    /// reached unless [`Self::remove_economy_state`] is not called on context cleanup.
-    ///
-    /// After shutdown, returns an ephemeral tracker to avoid re-populating
-    /// the cleared `DashMap`.
-    pub fn with_economy_budget<T, F>(&self, context_id: &str, f: F) -> T
-    where
-        F: FnOnce(&MemberBudgetTracker) -> T,
-    {
-        if self.is_shutdown() {
-            // Post-shutdown: use ephemeral tracker, don't re-populate cleared map
-            let ephemeral = MemberBudgetTracker::default();
-            return f(&ephemeral);
-        }
-        if let Some(entry) = self.economy_budgets.get(context_id) {
-            return f(entry.value());
-        }
-        if self.economy_budgets.len() >= MAX_ECONOMY_CONTEXTS {
-            tracing::warn!(
-                context_id = %context_id,
-                capacity = MAX_ECONOMY_CONTEXTS,
-                "economy budget registry at capacity — using ephemeral tracker; \
-                 call remove_economy_state during context cleanup"
-            );
-            let ephemeral = MemberBudgetTracker::default();
-            return f(&ephemeral);
-        }
-        let entry = self
-            .economy_budgets
-            .entry(context_id.to_owned())
-            .or_default();
-        f(entry.value())
-    }
-
-    /// Mutably accesses the budget tracker for a context, creating one if needed.
-    ///
-    /// The closure receives a mutable reference to the tracker.
-    ///
-    /// When the registry is at capacity ([`MAX_ECONOMY_CONTEXTS`]) and the
-    /// requested context ID does not already have a tracker, an ephemeral
-    /// (non-persisted) default tracker is used and a warning is logged.
-    ///
-    /// After shutdown, returns an ephemeral tracker to avoid re-populating
-    /// the cleared `DashMap`.
-    pub fn with_economy_budget_mut<T, F>(&self, context_id: &str, f: F) -> T
-    where
-        F: FnOnce(&mut MemberBudgetTracker) -> T,
-    {
-        if self.is_shutdown() {
-            // Post-shutdown: use ephemeral tracker, don't re-populate cleared map
-            let mut ephemeral = MemberBudgetTracker::default();
-            return f(&mut ephemeral);
-        }
-        if let Some(mut entry) = self.economy_budgets.get_mut(context_id) {
-            return f(entry.value_mut());
-        }
-        if self.economy_budgets.len() >= MAX_ECONOMY_CONTEXTS {
-            tracing::warn!(
-                context_id = %context_id,
-                capacity = MAX_ECONOMY_CONTEXTS,
-                "economy budget registry at capacity — using ephemeral tracker; \
-                 call remove_economy_state during context cleanup"
-            );
-            let mut ephemeral = MemberBudgetTracker::default();
-            return f(&mut ephemeral);
-        }
-        let mut entry = self
-            .economy_budgets
-            .entry(context_id.to_owned())
-            .or_default();
-        f(entry.value_mut())
-    }
-
     /// Accesses the antispam velocity tracker for a context, creating one if
     /// needed.
     ///
@@ -2992,11 +2899,10 @@ impl CoreFields {
         f(entry.value())
     }
 
-    /// Removes economy state (budget tracker and antispam tracker) for a context.
+    /// Removes the antispam tracker for a context.
     ///
     /// Should be called during context cleanup for long-running processes.
     pub fn remove_economy_state(&self, context_id: &str) {
-        self.economy_budgets.remove(context_id);
         self.economy_antispam.remove(context_id);
     }
 
@@ -3388,7 +3294,6 @@ impl CoreFields {
     fn finish_shutdown_cleanup(&self) {
         self.known_contexts.clear();
         self.rate_limiters.clear();
-        self.economy_budgets.clear();
         self.economy_antispam.clear();
 
         if let Ok(mut hooks) = self.shutdown_hooks.lock() {
@@ -5456,26 +5361,6 @@ pub(crate) mod tests {
     // -----------------------------------------------------------------
 
     #[test]
-    fn economy_budget_creates_default_on_first_access() {
-        let instance = CoreFields::with_supervisor(test_supervisor(), test_delete_tokens());
-        let remaining = instance.with_economy_budget("ctx-1", |tracker| {
-            tracker.remaining(&scp_did::DID::from("did:dht:zalice"))
-        });
-        assert_eq!(remaining.value(), 0);
-    }
-
-    #[test]
-    fn economy_budget_mut_grants_and_reads() {
-        let instance = CoreFields::with_supervisor(test_supervisor(), test_delete_tokens());
-        let did = scp_did::DID::from("did:dht:zalice");
-        instance.with_economy_budget_mut("ctx-eco", |tracker| {
-            tracker.grant(&did, scp_protocol::economy::Amount::new(500));
-        });
-        let remaining = instance.with_economy_budget("ctx-eco", |tracker| tracker.remaining(&did));
-        assert_eq!(remaining.value(), 500);
-    }
-
-    #[test]
     fn economy_antispam_creates_default_on_first_access() {
         let instance = CoreFields::with_supervisor(test_supervisor(), test_delete_tokens());
         let did = scp_did::DID::from("did:dht:zbob");
@@ -5485,42 +5370,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn remove_economy_state_clears_both() {
+    fn remove_economy_state_clears_the_antispam_tracker() {
         let instance = CoreFields::with_supervisor(test_supervisor(), test_delete_tokens());
         let did = scp_did::DID::from("did:dht:zalice");
-        instance.with_economy_budget_mut("ctx-rm", |tracker| {
-            tracker.grant(&did, scp_protocol::economy::Amount::new(100));
-        });
         instance.with_economy_antispam("ctx-rm", |tracker| {
             tracker.record_message(&did, 1000);
         });
 
         instance.remove_economy_state("ctx-rm");
 
-        // Budget should be fresh (zero) after removal.
-        let remaining = instance.with_economy_budget("ctx-rm", |tracker| tracker.remaining(&did));
-        assert_eq!(remaining.value(), 0);
-    }
-
-    #[test]
-    fn economy_existing_context_id_bypasses_capacity_check() {
-        let instance = CoreFields::with_supervisor(test_supervisor(), test_delete_tokens());
-        let did = scp_did::DID::from("did:dht:zalice");
-
-        // Create one entry.
-        instance.with_economy_budget_mut("ctx-exist", |tracker| {
-            tracker.grant(&did, scp_protocol::economy::Amount::new(777));
-        });
-
-        // Reading the same context ID when the map is non-empty uses the
-        // existing entry (not ephemeral).
-        let remaining =
-            instance.with_economy_budget("ctx-exist", |tracker| tracker.remaining(&did));
-        assert_eq!(
-            remaining.value(),
-            777,
-            "existing entry must be served, not an ephemeral default"
-        );
+        // The velocity window should be fresh (zero) after removal.
+        let velocity =
+            instance.with_economy_antispam("ctx-rm", |tracker| tracker.get_velocity(&did, 1000));
+        assert_eq!(velocity, 0);
     }
 
     #[tokio::test]
@@ -5528,37 +5390,9 @@ pub(crate) mod tests {
         let instance = CoreFields::with_supervisor(test_supervisor(), test_delete_tokens());
         let did = scp_did::DID::from("did:dht:zalice");
 
-        // Grant a budget before shutdown.
-        instance.with_economy_budget_mut("ctx-sd", |tracker| {
-            tracker.grant(&did, scp_protocol::economy::Amount::new(500));
-        });
-
         shut_down(&instance).await;
 
-        // Post-shutdown: budget should be empty (ephemeral), NOT re-populate the map.
-        let remaining = instance.with_economy_budget("ctx-sd", |tracker| tracker.remaining(&did));
-        assert_eq!(
-            remaining.value(),
-            0,
-            "post-shutdown economy_budget must use ephemeral tracker"
-        );
-
-        // The DashMap must remain empty — economy_budget must NOT re-insert.
-        assert!(
-            instance.economy_budgets.is_empty(),
-            "economy_budgets must not be re-populated after shutdown"
-        );
-
-        // with_economy_budget_mut also returns ephemeral.
-        instance.with_economy_budget_mut("ctx-sd2", |tracker| {
-            tracker.grant(&did, scp_protocol::economy::Amount::new(100));
-        });
-        assert!(
-            instance.economy_budgets.is_empty(),
-            "economy_budgets must not be re-populated after shutdown via _mut"
-        );
-
-        // with_economy_antispam also returns ephemeral.
+        // Post-shutdown: with_economy_antispam returns an ephemeral tracker.
         instance.with_economy_antispam("ctx-sd3", |tracker| {
             tracker.record_message(&did, 1000);
         });
@@ -5587,16 +5421,11 @@ pub(crate) mod tests {
         let instance = CoreFields::with_supervisor(test_supervisor(), test_delete_tokens());
 
         // Populate economy
-        let did = scp_did::DID::from("did:dht:zalice");
-        instance.with_economy_budget_mut("ctx-sd", |tracker| {
-            tracker.grant(&did, scp_protocol::economy::Amount::new(100));
-        });
         instance.with_economy_antispam("ctx-sd", |_| {});
 
         shut_down(&instance).await;
 
-        // Economy DashMaps should be cleared
-        assert!(instance.economy_budgets.is_empty());
+        // The economy DashMap should be cleared
         assert!(instance.economy_antispam.is_empty());
     }
 

@@ -412,3 +412,66 @@ pub fn outlet_hash_fixture_stored_hash(
         OutletHashFixtureTerm::Schema { .. } => schema_hash(&stored.schema),
     })
 }
+
+/// Signs a spending UCAN `did` delegates to itself under its `#active` key.
+///
+/// The token covers any context in `currency` (spec §19.5); a paid action
+/// presents it beside its action capability. No bridge operation mints one,
+/// so a bridge test that makes a paid call builds it here from
+/// [`mint_spending_ucan_payload`](scp_protocol::crypto::ucan::spending::mint_spending_ucan_payload)
+/// and `custody`, as a participant's own code would.
+///
+/// # Errors
+///
+/// The text of a malformed `currency`, of a payload or header that does not
+/// serialize, and of a custody that refuses to sign.
+pub async fn signed_spending_ucan_jwt<C: scp_platform::traits::KeyCustody>(
+    custody: &C,
+    active_key: &scp_platform::traits::KeyHandle,
+    did: &str,
+    currency: &str,
+) -> Result<String, String> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use scp_protocol::crypto::ucan::UcanHeader;
+    use scp_protocol::crypto::ucan::spending::{
+        MintSpendingParams, SpendingCapability, SpendingScope, mint_spending_ucan_payload,
+    };
+    use scp_protocol::economy::types::{Amount, CurrencyCode};
+
+    let capability = SpendingCapability {
+        max_per_action: Amount(u64::MAX),
+        max_total: Amount(u64::MAX),
+        currency: CurrencyCode::from_code(currency).map_err(|e| e.to_string())?,
+        time_window: std::time::Duration::from_secs(3600),
+        allowed_adapters: Vec::new(),
+    };
+    let payload = mint_spending_ucan_payload(
+        &MintSpendingParams {
+            did,
+            key_scope: scp_did::SigningKeyId::Active,
+            scope: &SpendingScope::Global,
+            capability: &capability,
+            lifetime_secs: 3600,
+            not_before: None,
+        },
+        &scp_clock::SystemClock,
+    )
+    .map_err(|e| e.to_string())?;
+    let header = UcanHeader::with_kid(scp_did::SigningKeyId::Active.as_fragment().to_owned());
+    let header_json = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
+    let payload_json = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    let signing_input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(header_json),
+        URL_SAFE_NO_PAD.encode(payload_json)
+    );
+    let signature = custody
+        .sign(active_key, signing_input.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{signing_input}.{}",
+        URL_SAFE_NO_PAD.encode(signature.as_bytes())
+    ))
+}

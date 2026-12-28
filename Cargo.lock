@@ -5081,6 +5081,7 @@ name = "scp-ffi-common"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64",
  "dashmap",
  "ed25519-dalek",
  "futures",

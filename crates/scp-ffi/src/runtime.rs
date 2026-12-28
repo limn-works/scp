@@ -3293,10 +3293,11 @@ pub fn remove_identity_if_present(bi: &PyBridgeInstance, did: &str) -> bool {
     identity_registry(bi).remove(did).is_some()
 }
 
-// Economy state is owned by `PyBridgeInstance`. Callers thread a
+// Antispam state is owned by `PyBridgeInstance`. Callers thread a
 // `&PyBridgeInstance` through from the enclosing `PyScp` method and
-// access it via `bi.with_economy_budget(...)` / `bi.economy_*(...)`
-// directly. The `bridge_instance()` default-lookup helper was deleted
+// access it via `bi.core.with_economy_antispam(...)` directly. A member's
+// budget lives in the context actor's governance budget tracker, read through
+// `scp_ffi_common::economy_budget::read_budget_remaining`. The `bridge_instance()` default-lookup helper was deleted
 // in Phase D (#1549 PR 4) along with the rest of the process-wide
 // default-instance scaffolding.
 

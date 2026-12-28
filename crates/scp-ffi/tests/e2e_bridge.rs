@@ -5190,3 +5190,194 @@ fn xctx_streaming_saga_open_signs_as_the_supervisor_creators() {
             .expect("release the blocked target handler");
     });
 }
+
+/// A `single_admin` context priced at 7 per outlet call (spec §19.3) whose
+/// creator is `owner`, with `holder` a member holding `outlet_call:*`, and
+/// an outlet whose handler answers `{sum, ok}`. Returns the instance, the
+/// owner, the holder, the context handle and the outlet id.
+#[cfg(all(feature = "testing", feature = "outlet-capability-test-grant"))]
+fn priced_context_with_member(
+    py: Python<'_>,
+) -> (
+    _scp_core::scp::PyScp,
+    String,
+    String,
+    PyContextHandle,
+    String,
+) {
+    setup();
+    let scp = _scp_core::scp::PyScp::new_in_memory_for_test();
+    let owner = published_identity_did(py, &scp);
+    let holder = published_identity_did(py, &scp);
+    let bi = scp.bridge_instance();
+    runtime::init_context_manager_for_test(bi).expect("the test supervisor initializes");
+    let policy = scp_core::economy::EconomicPolicy {
+        locked: false,
+        cost_schedule: scp_core::economy::CostSchedule {
+            currency: scp_core::economy::CurrencyCode::from_code("USD").unwrap(),
+            per_message: None,
+            per_outlet_call: Some(scp_core::economy::Amount::new(7)),
+            per_join: None,
+            per_period: None,
+            per_byte_stored: None,
+        },
+        payment_adapters: Vec::new(),
+        pricing_formula: None,
+        payee: scp_did::DID(owner.clone()),
+    };
+    let params = PyDict::new(py);
+    let ceiling = PyList::new(
+        py,
+        [
+            "governance:propose",
+            "outlet:register",
+            "outlet:call:*",
+            "context:close",
+            "messages:read",
+            "messages:write",
+        ],
+    )
+    .unwrap();
+    params.set_item("ceiling", ceiling).unwrap();
+    params
+        .set_item("governance", single_admin_governance(py))
+        .unwrap();
+    params
+        .set_item("economic_policy", serde_json::to_string(&policy).unwrap())
+        .unwrap();
+    set_creation_members(&params);
+    let handle = scp
+        .context_create(py, &owner, &params.as_borrowed())
+        .unwrap();
+    let ctx = handle_context_id(py, &handle);
+    let supervisor = runtime::supervisor(bi).unwrap().clone();
+    test_runtime()
+        .block_on(supervisor.test_insert_member(&ctx, scp_did::DID(holder.clone()), "member"))
+        .expect("test_insert_member seeds the holder as a member");
+    test_runtime()
+        .block_on(supervisor.test_grant_member_capability(
+            &ctx,
+            scp_did::DID(holder.clone()),
+            "outlet_call:*",
+        ))
+        .expect("grant OutletCallAll to the member holder");
+    let reg = build_outlet_reg(py, "budget_paid_outlet", &owner);
+    let outlet_id =
+        _scp_core::outlets::outlet_register_for_test(py, bi, &ctx, &reg.as_borrowed()).unwrap();
+    runtime::register_outlet_handler(
+        bi,
+        &ctx,
+        &outlet_id,
+        Arc::new(
+            |_input: serde_json::Value| -> Result<serde_json::Value, String> {
+                Ok(serde_json::json!({ "sum": 42, "ok": 1 }))
+            },
+        ),
+    )
+    .unwrap();
+    (scp, owner, holder, handle, outlet_id)
+}
+
+/// `economy_budget_remaining` reads the context actor's governance budget
+/// tracker: zero before any grant, the amount a governance `ApproveSpend`
+/// granted, and that amount less the 7 a paid outlet call reserved against it
+/// (spec §19.5).
+#[cfg(all(feature = "testing", feature = "outlet-capability-test-grant"))]
+#[test]
+fn economy_budget_remaining_reads_a_governance_grant_less_a_paid_outlet_call() {
+    Python::with_gil(|py| {
+        let (scp, owner, holder, handle, outlet_id) = priced_context_with_member(py);
+        let ctx = handle_context_id(py, &handle);
+        assert_eq!(
+            scp.economy_budget_remaining(py, &handle, &holder).unwrap(),
+            0,
+            "no budget before a grant"
+        );
+
+        let grant = serde_json::json!({
+            "ApproveSpend": {"spender": holder, "amount": "1000", "purpose": "outlet calls"}
+        })
+        .to_string();
+        scp.governance_propose(py, &handle, &owner, &grant)
+            .expect("ApproveSpend must auto-execute under single_admin");
+        assert_eq!(
+            scp.economy_budget_remaining(py, &handle, &holder).unwrap(),
+            1000,
+            "the grant reaches the tracker"
+        );
+
+        let ucan = scp
+            .ucan_mint(
+                py,
+                &ctx,
+                &holder,
+                vec!["outlet_call:*".to_owned()],
+                None,
+                None,
+            )
+            .unwrap();
+        let (custody, active_key) = runtime::with_identity(scp.bridge_instance(), &holder, |e| {
+            Ok((Arc::clone(&e.custody), e.identity.active_signing_key))
+        })
+        .unwrap();
+        let spending = test_runtime()
+            .block_on(scp_ffi_common::test_helpers::signed_spending_ucan_jwt(
+                custody.as_ref(),
+                &active_key,
+                &holder,
+                "USD",
+            ))
+            .expect("the holder signs its spending UCAN");
+        let input = PyDict::new(py);
+        input.set_item("a", "x").unwrap();
+        input.set_item("b", "y").unwrap();
+        scp.outlet_invoke(
+            py,
+            &ctx,
+            &outlet_id,
+            &input,
+            &holder,
+            &ucan.encoded,
+            None,
+            Some(&spending),
+        )
+        .expect("a paid call within the granted budget succeeds");
+
+        assert_eq!(
+            scp.economy_budget_remaining(py, &handle, &holder).unwrap(),
+            993,
+            "the paid call reserved its 7 against the governance grant"
+        );
+    });
+}
+
+/// `economy_budget_remaining` refuses a DID that is not a member of the
+/// context with `SCP-PERM-3001`, and a closed context with `ContextError`
+/// `SCP-CTX-2001`.
+#[cfg(all(feature = "testing", feature = "outlet-capability-test-grant"))]
+#[test]
+fn economy_budget_remaining_refuses_a_non_member_and_a_closed_context() {
+    Python::with_gil(|py| {
+        let (scp, owner, _holder, handle, _outlet_id) = priced_context_with_member(py);
+        let outsider = published_identity_did(py, &scp);
+
+        let err = scp
+            .economy_budget_remaining(py, &handle, &outsider)
+            .expect_err("a non-member's budget read must refuse");
+        assert!(
+            err.to_string().contains("SCP-PERM-3001"),
+            "a non-member read refuses with SCP-PERM-3001: {err}"
+        );
+
+        scp.context_close(py, &handle, &owner)
+            .expect("the owner closes the context");
+        let err = scp
+            .economy_budget_remaining(py, &handle, &owner)
+            .expect_err("a closed context's budget read must refuse");
+        assert!(
+            err.is_instance_of::<_scp_core::error::ContextError>(py)
+                && err.to_string().contains("SCP-CTX-2001"),
+            "a closed context's read refuses with ContextError SCP-CTX-2001: {err}"
+        );
+    });
+}
