@@ -532,6 +532,23 @@ def parse_toml(text: str) -> dict:
 # costs minutes rather than six hours, which GitHub allows by default.
 MAX_TIMEOUT_MINUTES = 90
 
+# A ci.yml job stops this soon unless the change makes it compile its dependencies
+# again. The jobs named compile for macOS or Windows from a cache that is often cold, or
+# wait for a job that does.
+MAX_WARM_TIMEOUT_MINUTES = 15
+SLOW_WARM_JOBS = frozenset(
+    (
+        "bridge-parity-swift",
+        "native-c-universal2",
+        "native-c-windows",
+        "swift-build-test",
+        "xcframework",
+    )
+)
+COLD_BUDGET = re.compile(
+    r"\$\{\{ needs\.changes\.outputs\.cold == 'true' && (\d+) \|\| (\d+) \}\}"
+)
+
 # Scheduled fuzz and release workflows run longer by design: fuzz-weekly passes
 # `-max_total_time=7200` to libFuzzer, and a release builds every target.
 MAX_TIMEOUT_MINUTES_OTHER_WORKFLOWS = 240
@@ -884,6 +901,7 @@ RUST_ONLY = {
     "native-c": "false",
     "sqlite-exit": "false",
     "toolchain": "false",
+    "cold": "false",
 }
 DOCS_ONLY = dict.fromkeys(RUST_ONLY, "false")
 
@@ -11486,11 +11504,12 @@ TESTED_EXCEPTIONS = {
 UNCLEARED_OUTPUTS = {
     "rust-changed": "${{ steps.filter.outputs.rust == 'true' || steps.filter.outputs.toolchain == 'true' }}",
     "toolchain": "${{ steps.filter.outputs.toolchain }}",
+    "cold": "${{ steps.filter.outputs.toolchain == 'true' || steps.filter.outputs.lock == 'true' }}",
     "native-c": "${{ steps.native-c.outputs.changed == 'true' || steps.filter.outputs.toolchain == 'true' }}",
 }
 FILTER_BASES = {
-    "filter": "${{ github.event.merge_group.base_sha }}",
-    "untested": "${{ steps.tested.outputs.commit || github.event.merge_group.base_sha }}",
+    "filter": "${{ github.event.merge_group.base_sha || inputs.base_sha }}",
+    "untested": "${{ steps.tested.outputs.commit || github.event.merge_group.base_sha || inputs.base_sha }}",
 }
 
 
@@ -16750,6 +16769,19 @@ def run_timeout(inputs: Inputs) -> None:
     documents = inputs.documents
     print("timeout — every job in every workflow bounds its own runtime")
     for path, doc in documents:
+        # .github/actions/rust-cache digests cache-warm.yml into every cargo cache key, so
+        # adding the two lines there would make every cache compile again.
+        if path.name != "cache-warm.yml" and "actions/checkout@" in json.dumps(doc["jobs"]):
+            environment = doc.get("env") or {}
+            check(
+                f"{path.name} ends a stalled git fetch",
+                all(
+                    str(environment.get(name, "")).isdigit()
+                    for name in ("GIT_HTTP_LOW_SPEED_LIMIT", "GIT_HTTP_LOW_SPEED_TIME")
+                ),
+                "its top-level env sets no GIT_HTTP_LOW_SPEED_LIMIT and "
+                "GIT_HTTP_LOW_SPEED_TIME, so a checkout can wait minutes on a dead transfer",
+            )
         ceiling = (
             MAX_TIMEOUT_MINUTES
             if path == WORKFLOW
@@ -16763,7 +16795,29 @@ def run_timeout(inputs: Inputs) -> None:
                 continue
             budget = job.get("timeout-minutes")
             label = f"{path.name}:{job_id}"
-            if isinstance(budget, str) and "${{" in budget:
+            if path == WORKFLOW and job_id == "ci":
+                # In the merge queue it waits for the second run of a hung one.
+                check(
+                    f"{label} stops a hung job within 5 minutes outside the merge queue",
+                    budget == "${{ github.event_name == 'merge_group' && 25 || 5 }}",
+                    f"got {budget!r}",
+                )
+            elif path == WORKFLOW:
+                selected = COLD_BUDGET.fullmatch(str(budget))
+                cold, warm = map(int, selected.groups()) if selected else (budget, budget)
+                needs = job.get("needs", [])
+                limit = ceiling if job_id in SLOW_WARM_JOBS else MAX_WARM_TIMEOUT_MINUTES
+                check(
+                    f"{label} stops a hung job within {limit} minutes",
+                    isinstance(warm, int)
+                    and 0 < warm <= limit
+                    and warm <= cold <= ceiling
+                    and (not selected or needs == "changes" or "changes" in needs),
+                    f"got {budget!r}, want an integer in 1..{limit}, or a `cold` "
+                    f"expression whose first budget is at most {ceiling}, in a job that "
+                    "needs `changes`",
+                )
+            elif isinstance(budget, str) and "${{" in budget:
                 check_selected_budget(label, budget, dispatch_inputs, ceiling)
             else:
                 check(

@@ -31,6 +31,9 @@ permissions:
   contents: read
 
 env:
+  # ci.yml's copy of these two says why.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "15"
   CARGO_TERM_COLOR: always
   # The build settings of ci.yml, whose test jobs this workflow compares.
   CARGO_INCREMENTAL: 0

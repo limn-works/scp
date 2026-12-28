@@ -6,12 +6,25 @@ on:
   pull_request:
     branches: [main]
   merge_group:
+  # Job `ci` starts this when a hang is all that failed a merge-queue run, on that run's
+  # own branch, and reports the result. Job check-draft fails it on any other branch.
+  workflow_dispatch:
+    inputs:
+      base_sha:
+        description: The commit the merge queue compared the hung run against.
+        required: true
+        type: string
 
 permissions:
   contents: read
   pull-requests: read
 
 env:
+  # git gives up on a transfer that moves under 1000 bytes a second for 15 s, and
+  # actions/checkout then fetches again. Without a limit a stalled fetch waits for the
+  # server: on 2026-12-27, 63 checkouts in 602 runs sat 57 to 142 s on one.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "15"
   CARGO_TERM_COLOR: always
   # CARGO_INCREMENTAL=0 turns off incremental compilation, which a CI job that compiles
   # a tree once gains nothing from. `Swatinem/rust-cache` hashes every CARGO_* variable
@@ -289,6 +302,12 @@ jobs:
     timeout-minutes: 5
     steps:
       - run: echo "Not a draft PR, proceeding"
+      # The changed paths of a run started by hand come from its input, so such a run
+      # must not report a green `ci` for a pull request's commit.
+      - if: github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/heads/gh-readonly-queue/')
+        run: |
+          echo "::error::only a merge-queue branch can start this workflow by dispatch"
+          exit 1
 
   # Detect which language areas changed. Jobs skip when their paths
   # haven't been touched, but still report "success" to branch protection.
@@ -326,7 +345,7 @@ jobs:
     # so this workflow names each of them once. `scripts/check-toolchain-wiring.sh` reads
     # these output names out of this file and fails when one of them drops the OR, so a
     # lane added later is covered without editing that gate.
-    timeout-minutes: 10
+    timeout-minutes: 5
     #
     # An output that guards jobs is true when the change selects its filter and the pull
     # request's own green run did not test the same files already. Step `filter` compares
@@ -344,6 +363,11 @@ jobs:
       # among them. The rust-test-prose jobs read it: a Rust change skips them, and a
       # change to their own commands must not.
       toolchain: ${{ steps.filter.outputs.toolchain }}
+      # True when the change can leave a job without most of its cached dependencies. A
+      # job's `timeout-minutes` reads it: the first number is the budget for compiling
+      # them all, the second about 1.5 times the longest warm run, and at least 5. A job
+      # that hangs is stopped at the second, where it once held a run for 30 minutes.
+      cold: ${{ steps.filter.outputs.toolchain == 'true' || steps.filter.outputs.lock == 'true' }}
       rust-prose-testing: ${{ (steps.filter.outputs.rust-prose-testing == 'true' || steps.filter.outputs.toolchain == 'true') && steps.untested.outputs.changes != '[]' }}
       rust-prose-protocol: ${{ (steps.filter.outputs.rust-prose-protocol == 'true' || steps.filter.outputs.toolchain == 'true') && steps.untested.outputs.changes != '[]' }}
       python: ${{ (steps.filter.outputs.python == 'true' || steps.filter.outputs.toolchain == 'true') && steps.untested.outputs.changes != '[]' }}
@@ -399,13 +423,15 @@ jobs:
           # grouping strategy is ALLGREEN, which merges no entry whose own run failed;
           # under HEADGREEN a failed entry can merge with the passing one behind it.
           # Empty on every other event, where the action's default applies.
-          base: ${{ github.event.merge_group.base_sha }}
+          base: ${{ github.event.merge_group.base_sha || inputs.base_sha }}
           filters: &filters |
             # The files that decide how every lane compiles, rather than what any one lane
             # compiles. The `outputs:` block above ORs this filter into every other lane,
             # so no other filter repeats an entry listed here — except `fuzz`, whose
             # output reads its own filter alone, so the `fuzz` filter lists this workflow
             # file a second time.
+            lock:
+              - 'Cargo.lock'
             toolchain:
               - 'rust-toolchain.toml'
               # This file itself. Every job a filter in this workflow guards takes its
@@ -813,7 +839,7 @@ jobs:
       - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         id: untested
         with:
-          base: ${{ steps.tested.outputs.commit || github.event.merge_group.base_sha }}
+          base: ${{ steps.tested.outputs.commit || github.event.merge_group.base_sha || inputs.base_sha }}
           filters: *filters
 
   # ── Compiled crates of main ───────────────────────────────────────
@@ -823,7 +849,7 @@ jobs:
     # hour across every run of the repository.
     name: Find the crates earlier runs compiled
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     permissions:
       contents: read
       # scripts/ci-crate-snapshot.py lists the runs and artifacts of crate-snapshot.yml and
@@ -875,7 +901,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: Fail-closed pre-rotation (SCP-IDENT-1059, ${{ matrix.leg }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 5 }}
     # Two builds share no crate of ours under one feature set, and one leg ran both in 98 s.
     strategy:
       fail-fast: false
@@ -981,7 +1007,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: Shipped-feature-graph (G1 prove-absence)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 20 || 5 }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/rust-toolchain
@@ -1014,7 +1040,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: Vendored-OpenSSL scope
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 20 || 5 }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/rust-toolchain
@@ -1047,7 +1073,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: Examples type-check
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -1085,7 +1111,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: Wiping allocator (§9.15)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 10 || 5 }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/rust-toolchain
@@ -1099,7 +1125,7 @@ jobs:
     if: github.event_name == 'pull_request'
     name: Cross-layer check
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -1134,7 +1160,7 @@ jobs:
     if: github.event_name != 'push'
     name: Bridge symmetry
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -1154,7 +1180,7 @@ jobs:
     if: github.event_name != 'push'
     name: SDK capability matrix
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -1178,7 +1204,7 @@ jobs:
     if: github.event_name != 'push'
     name: Protocol sync check
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -1194,7 +1220,7 @@ jobs:
     if: github.event_name != 'push'
     name: Python stub signature parity
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -1217,7 +1243,7 @@ jobs:
     if: github.event_name != 'push'
     name: Construction pattern (ADR-052)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -1231,7 +1257,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: Protocol deps check
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 15 || 5 }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/rust-toolchain
@@ -1283,7 +1309,7 @@ jobs:
     if: github.event_name != 'push'
     name: FFI / no-bridge-globals + OnceLock ratchet
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -1297,7 +1323,7 @@ jobs:
     if: github.event_name != 'push'
     name: FFI / no-fallback-registry regression
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - run: bash scripts/check-no-fallback-registry.sh
@@ -1307,7 +1333,7 @@ jobs:
     if: github.event_name != 'push'
     name: FFI / handle-affinity check
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - run: bash scripts/check-handle-affinity.sh
@@ -1332,7 +1358,7 @@ jobs:
     if: github.event_name != 'push'
     name: enforcement / toolchain wiring
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # The mise check parses `.mise.toml` with `tomllib`, which the Python standard
@@ -1369,7 +1395,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: enforcement / toolchain wiring cases
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 10 || 5 }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -1468,7 +1494,7 @@ jobs:
     if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
     name: enforcement / fix-round-check runner (${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 6 }}
     # Each case runs the script's whole gate list, and all of them on one runner took 160 s.
     strategy:
       fail-fast: false
@@ -1543,7 +1569,7 @@ jobs:
     if: github.event_name != 'push'
     name: enforcement / no-mutable-globals (rust workspace)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - run: bash scripts/check-no-mutable-globals.sh
@@ -1553,7 +1579,7 @@ jobs:
     if: github.event_name != 'push'
     name: enforcement / no-mutable-module-globals (python sdk)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -1567,7 +1593,7 @@ jobs:
     if: github.event_name != 'push'
     name: enforcement / no-mutable-globals (typescript sdk)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - run: bash scripts/check-no-ts-mutable-globals.sh
@@ -1577,7 +1603,7 @@ jobs:
     if: github.event_name != 'push'
     name: enforcement / no-mutable-globals (kotlin sdk)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - run: bash scripts/check-no-kotlin-mutable-globals.sh
@@ -1597,7 +1623,7 @@ jobs:
     if: github.event_name != 'push'
     name: Actor / block-in-place AST check + ratchet
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -1626,7 +1652,7 @@ jobs:
     if: github.event_name != 'push'
     name: Docs / spec citations resolve
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -1653,7 +1679,7 @@ jobs:
     if: github.event_name != 'push'
     name: Docs / spec 25 test vectors match the generator
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -1682,7 +1708,7 @@ jobs:
     if: github.event_name != 'push'
     name: Docs / transcluded fragments match their owner
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -1707,7 +1733,7 @@ jobs:
     if: github.event_name != 'push'
     name: Agents / every definition states a verdict criterion
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Real check
@@ -1722,7 +1748,7 @@ jobs:
     if: github.event_name != 'push'
     name: Actor / deleted primitives ban
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - run: bash scripts/check-deleted-primitives.sh
@@ -1742,7 +1768,7 @@ jobs:
     if: github.event_name != 'push'
     name: Actor / handler panic-family ban (ADR-049 §10)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - run: bash scripts/check-handler-no-panic.sh
@@ -1752,7 +1778,7 @@ jobs:
     if: github.event_name != 'push'
     name: FFI / no panic=abort in cdylib profiles
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # Self-test MUST run first: it plants panic = "abort" in a scratch
@@ -1769,7 +1795,7 @@ jobs:
     if: github.event_name != 'push'
     name: Hygiene / canonical NoOp identifier prefix
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # Self-test MUST run first: it proves the detector flags the planted
@@ -1786,7 +1812,7 @@ jobs:
     if: github.event_name != 'push'
     name: Actor / saga gating granularity (ADR-049 §3a)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # Self-test MUST run first: it plants an instance-wide AtomicBool saga
@@ -1803,7 +1829,7 @@ jobs:
     if: github.event_name != 'push'
     name: Actor / BridgeInstance lifecycle drift
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -1818,7 +1844,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: WASM / protocol
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 5 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -1860,7 +1886,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: WASM / test
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 5 }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -1906,7 +1932,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / fmt
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/rust-toolchain
@@ -1948,7 +1974,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / clippy (${{ matrix.leg }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 7 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -2241,7 +2267,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / test (${{ matrix.leg }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 60 || 7 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -2385,7 +2411,7 @@ jobs:
       (needs.changes.outputs.rust != 'true' || needs.changes.outputs.toolchain == 'true')
     name: Rust / test (prose readers, testing)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 5 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -2427,7 +2453,7 @@ jobs:
       (needs.changes.outputs.rust != 'true' || needs.changes.outputs.toolchain == 'true')
     name: Rust / test (prose readers, protocol)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 5 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -2556,7 +2582,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / test (optional features, ${{ matrix.group }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 9 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -2878,7 +2904,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / test (macos-latest, ${{ matrix.leg }})
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 10 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -2971,7 +2997,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / test (napi production config, ${{ matrix.leg }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 5 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -3109,7 +3135,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / shipped napi addon
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 5 }}
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -3200,7 +3226,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / build (pyo3 production config)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 5 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -3317,7 +3343,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / fail-closed test (pyo3 production config)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 5 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -3401,7 +3427,7 @@ jobs:
     if: github.event_name != 'push' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true')
     name: Rust / build (pyo3 wheel features)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 5 }}
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -3495,7 +3521,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / build + fail-closed test (uniffi production config, ${{ matrix.leg }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 6 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -3648,7 +3674,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / build (uniffi production library)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 6 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -3717,7 +3743,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / doctest
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 8 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -3767,7 +3793,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / doc
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 5 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -3843,7 +3869,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / deny
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # cargo-deny comes from its upstream release binary, which taiki-e/install-action
@@ -3930,7 +3956,7 @@ jobs:
       (needs.changes.outputs.rust == 'true' || needs.changes.outputs.fuzz == 'true')
     name: Rust / deny (fuzz)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # The comment on rust-deny's install step says why cargo-deny comes from this action
@@ -3966,7 +3992,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / standalone template and scaffold crates (${{ matrix.half }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 8 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -4053,7 +4079,11 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Docker / relay and node image (${{ matrix.binary }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 60 || 9 }}
+    env:
+      # The action otherwise uploads a build record when the job ends. In run 52175346480
+      # GitHub's artifact service refused it and the retries held the finished job 10 minutes.
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
     # One runner per binary: the two builds took 53 s and 61 s in a row, and the
     # `Dockerfile` states why running them at once on one runner is slower still. Each leg
     # builds the whole runtime image with a placeholder file in place of the other leg's
@@ -4151,8 +4181,11 @@ jobs:
     if: github.event_name == 'push' && needs.changes.outputs.rust == 'true'
     name: Docker / relay and node image (cache export)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 60 || 10 }}
     environment: docker-cache
+    env:
+      # Job `docker-image`'s copy of this says why.
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
     permissions:
       contents: read
       packages: read
@@ -4323,7 +4356,7 @@ jobs:
       needs.changes.outputs.rust == 'true'
     name: Bridge artifact / PyO3 module (linux)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 5 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -4455,7 +4488,7 @@ jobs:
       needs.changes.outputs.rust == 'true'
     name: Bridge artifact / NAPI addon (linux)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 5 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -4582,7 +4615,7 @@ jobs:
       needs.changes.outputs.rust-changed == 'true')
     name: Bridge artifact / Swift XCFramework (macOS)
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 60 || 18 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -4732,7 +4765,7 @@ jobs:
       needs.changes.outputs.rust-changed == 'true')
     name: Bridge artifact / PyO3 module (macOS)
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 60 || 9 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -4827,7 +4860,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.python == 'true'
     name: Python / lint
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     defaults:
       run:
         working-directory: bindings/python
@@ -4882,7 +4915,7 @@ jobs:
       needs.changes.outputs.rust == 'true')
     name: Python / test
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 5 }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -4994,7 +5027,7 @@ jobs:
       needs.changes.outputs.python == 'true')
     name: Python / wheel (vendored OpenSSL)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 6 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -5099,7 +5132,7 @@ jobs:
       needs.changes.outputs.rust == 'true')
     name: TypeScript / check + lint + test
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/pinned-tool
@@ -5213,7 +5246,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.typescript-wasm == 'true'
     name: TypeScript-wasm / check + lint + test
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 6 }}
     permissions:
       contents: read
       # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
@@ -5319,7 +5352,7 @@ jobs:
       needs.changes.outputs.typescript-wasm == 'true')
     name: TypeScript-web scaffold / build wasm dep + guards + check + lint + build
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 5 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -5408,7 +5441,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.kotlin == 'true'
     name: Kotlin / lint + format
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 7 }}
     # cache-warm.yml's `gradle` job writes the Gradle home this job restores; its
     # comment says why every Kotlin job shares this key.
     env:
@@ -5640,7 +5673,7 @@ jobs:
       needs.changes.outputs.rust == 'true'
     name: Bridge artifact / UniFFI cdylib + Kotlin bindings (linux)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 5 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -5807,7 +5840,7 @@ jobs:
       needs.changes.outputs.rust == 'true')
     name: Kotlin / test
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 6 }}
     permissions:
       contents: read
       # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
@@ -5957,7 +5990,7 @@ jobs:
       needs.changes.outputs.rust == 'true')
     name: Kotlin / release jars
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 6 }}
     permissions:
       contents: read
       # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
@@ -6092,7 +6125,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.kotlin == 'true'
     name: Bridge artifact / UniFFI cdylib + Kotlin bindings (android x86_64)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 5 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -6220,7 +6253,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.kotlin == 'true'
     name: Kotlin / instrumented (API ${{ matrix.api-level }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 9 }}
     permissions:
       contents: read
       # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
@@ -6431,7 +6464,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.swift == 'true'
     name: Swift / lint + format
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
     defaults:
       run:
         working-directory: bindings/swift
@@ -6479,7 +6512,7 @@ jobs:
       needs.changes.outputs.rust-changed == 'true'))
     name: Swift / build + test
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 60 || 20 }}
     permissions:
       contents: read
       # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
@@ -6552,7 +6585,7 @@ jobs:
     if: github.event_name == 'pull_request' && needs.changes.outputs.native-c == 'true'
     name: Native C / Python wheel (x86_64-pc-windows-msvc)
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 90 || 37 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -6597,7 +6630,7 @@ jobs:
     if: github.event_name == 'pull_request' && needs.changes.outputs.native-c == 'true'
     name: Native C / Python wheel (universal2-apple-darwin)
     runs-on: macos-latest
-    timeout-minutes: 90
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 90 || 43 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -6644,7 +6677,7 @@ jobs:
     if: github.event_name == 'pull_request' && (needs.changes.outputs.native-c == 'true' || needs.changes.outputs.rust == 'true')
     name: Native C / Python wheel (manylinux_2_28 aarch64)
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 90 || 14 }}
     env:
       RUSTFLAGS: "-D warnings"
     steps:
@@ -6736,7 +6769,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.sqlite-exit == 'true'
     name: SQLCipher exit fence (x86_64-pc-windows-msvc)
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 15 || 5 }}
     env:
       RUSTFLAGS: "-D warnings"
     steps:
@@ -6769,7 +6802,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.fuzz == 'true'
     name: Fuzz / build check
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 5 }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # rust-cache runs `rustc -vV` in the checkout root, where the stable pin governs,
@@ -6830,7 +6863,7 @@ jobs:
       needs.changes.outputs.rust == 'true')
     name: Cross-bridge runtime parity
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Check for unresolved issue placeholders
@@ -7008,7 +7041,7 @@ jobs:
       needs.changes.outputs.rust == 'true')
     name: Cross-bridge runtime parity (UniFFI Kotlin)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 6 }}
     permissions:
       contents: read
       # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
@@ -7164,7 +7197,7 @@ jobs:
       needs.changes.outputs.rust-changed == 'true'))
     name: Cross-bridge runtime parity (UniFFI Swift)
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 60 || 18 }}
     permissions:
       contents: read
       # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
@@ -7290,7 +7323,7 @@ jobs:
     if: github.event_name != 'push'
     name: CI workflow / self-test (prose readers)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -7305,7 +7338,7 @@ jobs:
     if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: CI workflow / self-test
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -7326,6 +7359,8 @@ jobs:
       - run: bash scripts/tests/publish-swift-package/run-tests.sh
       # cache-prune.yml runs this script only after a push to `main`.
       - run: bash scripts/tests/prune-superseded-caches/run-tests.sh
+      # retry-hung-jobs.yml runs this script only after a run fails.
+      - run: bash scripts/tests/ci-retry-hung-jobs/run-tests.sh
       # The criterion that decides whether the native-c-* jobs run.
       - run: bash scripts/tests/native-c-lock-change/run-tests.sh
       - run: bash scripts/tests/ci-await-artifact/run-tests.sh
@@ -7460,7 +7495,12 @@ jobs:
       - ci-workflow-selftest
       - ci-workflow-selftest-docs
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # In the merge queue this job may wait for a whole second run.
+    timeout-minutes: ${{ github.event_name == 'merge_group' && 25 || 5 }}
+    permissions:
+      contents: read
+      checks: read # reads why GitHub ended each job
+      actions: write # starts the second run
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -7473,4 +7513,12 @@ jobs:
       - name: Check job results
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
-        run: python3 scripts/ci-aggregate-result.py .github/workflows/ci.yml
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        # A merge-queue run that fails drops its pull request from the queue. So when a
+        # hang is all that failed this one, the second command runs the workflow again on
+        # the same branch while this job is still open, and exits 0 only if that run passes.
+        run: |
+          python3 scripts/ci-aggregate-result.py .github/workflows/ci.yml && exit 0
+          [ "$GITHUB_EVENT_NAME" = merge_group ] || exit 1
+          python3 scripts/ci-retry-hung-jobs.py --in-queue "$GITHUB_RUN_ID"

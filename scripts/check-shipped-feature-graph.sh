@@ -696,7 +696,7 @@ Dockerfile	GITHUB_ENV="$(mktemp)" GITHUB_OUTPUT="$(mktemp)" bash /usr/local/bin/
 .github/workflows/build-matrix.yml	sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
 .github/workflows/release.yml	sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 Dockerfile	apt-get update
-Dockerfile	apt-get install -y --no-install-recommends cmake perl pkg-config libssl-dev xz-utils
+Dockerfile	apt-get install -y --no-install-recommends cmake git perl pkg-config libssl-dev xz-utils
 Dockerfile	apt-get update
 Dockerfile	apt-get install -y --no-install-recommends ca-certificates libssl3
 .github/workflows/build-matrix.yml	cd bindings/python
