@@ -281,15 +281,16 @@
     },
     {
       "id": "SCP-GG-006",
-      "title": "Wire RevokeReadAccess execution in ContextManager for broadcast mode",
+      "title": "Wire RevokeReadAccess execution in execute_governance_action for broadcast mode",
       "gate": "gate-governance-bans",
       "priority": "P1",
       "severity": "major",
       "status": "in-progress",
       "files": [
-        "crates/scp-core/src/context/manager.rs"
+        "crates/scp-runtime-governance/src/helpers.rs",
+        "crates/scp-protocol/src/context/broadcast/mod.rs"
       ],
-      "description": "Extend execute_governance_action() in ContextManager to handle RevokeReadAccess for broadcast contexts. Before execution, verify MemberBan capability is in the context's ceiling. Delegate to BroadcastContext::governance_ban_subscriber(). The executor is the broadcast context's running context, which executes the ban as an authors-group Commit that its context leaf authors (05-contexts.md section 5.16.2 item 5), whose GovernanceActionExecuted leaf records it, removes the subscriber from each author's registry, and adds it to `read_bans`, and surface the local ReadAccessRevoked ContextEvent (05-contexts.md sections 5.14.8 and 5.14.13, ADR-066 decision 38). The execution path on main, governance_helpers.rs in scp-runtime, appends an AccessRevoked event-log leaf outside any Commit, so the criterion is unmet. Persist broadcast state snapshot. Follow existing BlockAuthor execution pattern in block_broadcast_author_internal() for structure.",
+      "description": "Extend `execute_governance_action` in `crates/scp-runtime-governance/src/helpers.rs`, which reaches `execute_revoke` and `execute_restore_access` in that file for `GovernanceAction::RevokeAccess` and `GovernanceAction::RestoreAccess`, to handle RevokeReadAccess for broadcast contexts. Before execution, verify MemberBan capability is in the context's ceiling. Delegate to `BroadcastContext::governance_ban_subscriber` in `crates/scp-protocol/src/context/broadcast/mod.rs`. The executor is the broadcast context's running context, which executes the ban as an authors-group Commit that its context leaf authors (05-contexts.md section 5.16.2 item 5), whose GovernanceActionExecuted leaf records it, removes the subscriber from each author's registry, and adds it to `read_bans`, and surface the local ReadAccessRevoked ContextEvent (05-contexts.md sections 5.14.8 and 5.14.13, ADR-066 decision 38). The execution path on main, `execute_revoke` in `crates/scp-runtime-governance/src/helpers.rs`, appends an AccessRevoked event-log leaf outside any Commit, so the criterion is unmet. Broadcast state rides the Class-S `ContextSnapshot`, which `commit_class_s_keep` persists fail-closed inside `execute_revoke`; main holds no `persist_broadcast_snapshot` and no `block_broadcast_author_internal`, the two functions criterion 5 names.",
       "acceptanceCriteria": [
         "execute_governance_action match arm for GovernanceAction::RevokeReadAccess exists",
         "Execution checks context ceiling for Capability::MemberBan — returns PermissionDenied if absent",

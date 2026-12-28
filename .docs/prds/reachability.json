@@ -39,7 +39,7 @@
         "SCP-244",
         "SCP-246",
         "SCP-247",
-        "SCP-328"
+        "SCP-416"
       ]
     },
     {
@@ -735,7 +735,7 @@
       "result": "Signature verification for BRIDGE_REGISTER: domain-separated payload SCP-BRIDGE-REGISTER-V1: || routing_id || timestamp, 60s replay window, routing ID ownership validation via did_routing_id derivation. Tests: valid_signature_accepted, invalid_signature_rejected, expired_timestamp_rejected."
     },
     {
-      "id": "SCP-328",
+      "id": "SCP-416",
       "title": "Publish a bridge's routing target as the SCPRelay entry's bridgeTarget field",
       "gate": "gate-reachability-3",
       "priority": "P1",
@@ -844,7 +844,9 @@
           "section": "## ADR-032: Addressability and Deployment"
         }
       ],
-      "details": {},
+      "details": {
+        "former_id": "SCP-328: this story carried that id until 2026-12-27, when the governance leaf block story in `.docs/prds/main.json` also carried it. The code comments that cite SCP-328 for the `SCPRelay` entry's `bridgeTarget`, in `crates/scp-did/src/document.rs`, `crates/scp-identity/src/dht.rs` and `crates/scp-identity/src/resolution.rs`, mean this story."
+      },
       "result": "Service gains bridge_target (bridgeTarget, 64 lowercase hex). scp-did's RelayEndpoint (a §9.18.2 canonical URL ending in /scp/v1), BridgeEndpoint (a wss RelayEndpoint) and BridgeTarget (32 bytes other than SHA-256(0x00)) validate at construction, and RelayService::direct and RelayService::bridge build an SCPRelay entry from them without failing. DidDocument drops each service entry §18.2.1 rejects while it deserializes and keeps the record, so every typed accessor and every FFI projection reads the filtered list. The §9.18.2 canonicalizer moved from scp-protocol into scp-did with no re-export of the module. scp-node takes the bridge relay as a BridgeEndpoint, holds the advertised RelayService in its live slot, publishes the bridge relay URL with bridgeTarget = did_routing_id(did) on tier 3 (Stub — see SCP-315 for the §10.12.4.1 identifier-bytes value), clears it on a move off tier 3, keeps its relay's reserved push routing ID for a bridge entry, and shuts its relay down when Node::start fails after starting it. Node::start already rejected a non-ASCII domain on main; this story adds a test for it. scp-transport's query-string bridge parser is deleted. PyO3 services carry bridge_target. Each acceptance-criterion test named above exists, and each was seen failing with its behavior removed."
     },
     {
