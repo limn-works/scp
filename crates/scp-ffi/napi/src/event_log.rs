@@ -674,7 +674,6 @@ mod tests {
                 custody_type: "external".to_owned(),
                 scp_identity: None,
                 custody: None,
-                document: None,
                 bi: std::sync::Arc::clone(&bi),
                 verifying_key_hex: None,
                 instance_id,

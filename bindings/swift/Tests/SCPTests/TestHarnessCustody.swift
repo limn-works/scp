@@ -31,12 +31,6 @@ func createInMemoryIdentity(_ scp: SCP, seed: Data? = nil) async throws -> Ident
     try await scp.inner.identityCreate(custody: harnessInMemoryCustody, testingSeed: seed)
 }
 
-/// Creates an identity carrying an `#agent` signing key (ADR-039) in the
-/// testing build's in-memory key store.
-func createInMemoryIdentityWithAgentKey(_ scp: SCP) async throws -> Identity {
-    try await scp.inner.identityCreateWithAgentKey(custody: harnessInMemoryCustody)
-}
-
 /// The `SQLCipher` key every ``persistentTestScp(at:)`` instance opens with.
 let persistentTestKey = Data(repeating: 0x5C, count: 32)
 

@@ -72,7 +72,7 @@ Full 11-step UCAN validation (ADR-016 criterion 2) runs at **token presentation 
 The 11 validation steps are:
 
 1. Parse the JWT-format UCAN token
-2. Verify the composite signature under `alg` `SCP-MLDSA87-ES384` (`09-security-model.md` §9.5.2), refusing every other `alg`, and resolving `kid` against the key state derived from the issuer's key-event log (`03-identity.md` §3.10.4)
+2. Verify the composite signature under `alg` `SCP-MLDSA87-ES384` (`09-security-model.md` §9.5.2), refusing every other `alg`, and resolving `kid` against the key state derived from the issuer's key-event log (`03-identity.md` §3.10.4). The verifier runs this step on the presented token and on every token of its `prf` chain. A token's `kid` is `#active` or absent, which reads as `#active`, and the signature verifies under the issuer's current `#active` key; the verifier refuses any other `kid`, `#0` and a retired key's fragment included, before it looks up a key (`09-security-model.md` §9.5.2, UCAN signing). A token signed by a key the issuer has since rotated out therefore fails, so a rotation revokes the old key's power to delegate.
 3. Verify delegation chain integrity (`prf` chain, each parent's `aud` matches child's `iss`)
 4. Verify root issuer is the context creator's identifier
 5. Verify audience matches the presenting agent's identifier (self-delegation valid with `fct.scp_key_scope`)

@@ -721,7 +721,7 @@ impl SelfHostDeployer {
 /// the `resolver` should share the node's [`DidCache`](scp_identity::DidCache),
 /// whose sequence check is the load-bearing anti-rollback guard) and extracts
 /// the Ed25519 verifying key for the *exact* signing key the caller claims
-/// (`#active` or `#agent`) via the hoisted, shared
+/// (`#active`) via the hoisted, shared
 /// [`scp_identity::resolver::verifying_key_from_document`] (SHB-008) — the SAME
 /// helper the FFI bridges' `document_vm_key_resolver` consumes. This makes the
 /// bundled self-host participant a REAL participant: governance vote signatures

@@ -5335,7 +5335,6 @@ dependencies = [
 name = "scp-mls"
 version = "0.1.0-beta.2"
 dependencies = [
- "bs58",
  "ed25519-dalek",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
@@ -5547,7 +5546,6 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "base64",
- "bs58",
  "dashmap",
  "ed25519-dalek",
  "futures",

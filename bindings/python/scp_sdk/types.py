@@ -29,8 +29,7 @@ class CustodyType(enum.Enum):
     """The custody request value of spec 03 section 3.2.2: the backend that holds
     a new identity's private keys.
 
-    :meth:`scp_sdk.SCP.identity_create` and
-    :meth:`scp_sdk.SCP.identity_create_with_agent_key` send the value to the
+    :meth:`scp_sdk.SCP.identity_create` sends the value to the
     PyO3 bridge, and :attr:`scp_sdk.Identity.custody_type` reports the value an
     identity was created with.  The bridge answers ``SCP-VALID-7005`` to every
     string outside the vocabulary except ``"in_memory"``, so ``"platform"``,

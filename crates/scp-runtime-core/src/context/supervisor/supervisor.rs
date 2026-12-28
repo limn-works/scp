@@ -2131,19 +2131,17 @@ pub struct StreamingSagaHandle {
 }
 
 // ---------------------------------------------------------------------------
-// MessageSigner (ADR-039)
+// MessageSigner
 // ---------------------------------------------------------------------------
 
 /// Pairs the signer with its verification method so the persona stamped on
 /// the wire cannot disagree with the key that signed. Every send path requires a
 /// signer, so this is non-optional.
 ///
-/// ADR-039 — the inner envelope's `signing_key_id` (`#active` / `#agent`)
-/// selects which DID-document verification method the recipient resolves to
-/// check the signature. Carrying the signer and its persona as two independent
-/// arguments let a caller stamp `#agent` while signing with the `#active` key
-/// (or vice versa), producing a message the recipient cannot verify. This enum
-/// binds the two together: [`Self::signing_key_id`] is derived from the same
+/// The inner envelope's `signing_key_id` (`#active`, the one operational
+/// role ADR-063 leaves an identity) selects which DID-document verification
+/// method the recipient resolves to check the signature. This enum binds the
+/// signer to that stamp: [`Self::signing_key_id`] is derived from the same
 /// variant that carries the signer, so the stamp and the key are one source of
 /// truth. The single stamp+sign site
 /// (`build_encrypted_envelope_actor`)
@@ -2153,10 +2151,8 @@ pub struct StreamingSagaHandle {
 /// [`CommandSigner`]: crate::context::actor::signer::CommandSigner
 #[derive(Clone, Copy)]
 pub enum MessageSigner<'a> {
-    /// Sign under the human `#active` verification method.
+    /// Sign under the `#active` verification method.
     Active(&'a crate::context::actor::signer::CommandSigner),
-    /// Sign under the autonomous `#agent` verification method (ADR-039).
-    Agent(&'a crate::context::actor::signer::CommandSigner),
 }
 
 impl<'a> MessageSigner<'a> {
@@ -2164,18 +2160,17 @@ impl<'a> MessageSigner<'a> {
     #[must_use]
     pub const fn signer(&self) -> &'a crate::context::actor::signer::CommandSigner {
         match self {
-            Self::Active(s) | Self::Agent(s) => s,
+            Self::Active(s) => s,
         }
     }
 
-    /// The verification method (`#active` / `#agent`) this signer stamps —
+    /// The verification method (`#active`) this signer stamps —
     /// derived from the same variant that carries the key, so the stamped
     /// persona and the signing key can never disagree.
     #[must_use]
     pub const fn signing_key_id(&self) -> scp_did::SigningKeyId {
         match self {
             Self::Active(_) => scp_did::SigningKeyId::Active,
-            Self::Agent(_) => scp_did::SigningKeyId::Agent,
         }
     }
 }
@@ -18312,12 +18307,10 @@ impl Supervisor {
     /// group via the actor mailbox.
     ///
     /// `signer` ([`MessageSigner`]) pairs the custody-backed signer with the
-    /// verification method it is signed under (ADR-039):
-    /// [`MessageSigner::Active`] for human-originated sends,
-    /// [`MessageSigner::Agent`] for agent-autonomous sends. The persona is
-    /// stamped into the inner envelope's `signing_key_id` from the same enum
-    /// variant that carries the signer, so the recipient resolves the matching
-    /// public key (`#active` / `#agent`) from the sender's DID document and the
+    /// verification method it is signed under, [`MessageSigner::Active`]. The
+    /// method is stamped into the inner envelope's `signing_key_id` from the
+    /// same enum variant that carries the signer, so the recipient resolves the
+    /// matching public key (`#active`) from the sender's DID document and the
     /// stamp can never disagree with the key that signed. Every send path
     /// requires a signer, so it is non-optional.
     ///

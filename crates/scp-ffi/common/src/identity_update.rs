@@ -195,7 +195,6 @@ mod tests {
         ScpIdentity {
             identity_key: scp_platform::KeyHandle::new(seed),
             active_signing_key: scp_platform::KeyHandle::new(seed + 1),
-            agent_signing_key: None,
             pre_rotation_commitment: [0; 32],
             did: did.to_owned(),
         }

@@ -162,7 +162,7 @@ pub struct SendMessagePayload {
     /// turn; the key stays in custody.
     pub signer: crate::context::actor::signer::CommandSigner,
     /// Which verification method this message is signed under
-    /// (`#active` or `#agent`, ADR-039). Stamped into the inner
+    /// (`#active`). Stamped into the inner
     /// envelope's `signing_key_id` so the recipient resolves the
     /// matching public key from the sender's DID document. Set together
     /// with `signer` from one [`MessageSigner`](crate::context::supervisor::MessageSigner).

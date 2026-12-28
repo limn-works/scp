@@ -56,7 +56,7 @@ SCP_RELAY_URL=wss://relay.example.com python messaging.py
 
 | File | Description |
 |------|-------------|
-| `identity.py` | Create identity, resolve DID, inspect document, agent key management |
+| `identity.py` | Create identity, resolve DID, inspect document |
 | `context.py` | Create a context, reserve a KeyPackage, invite a member, join from the sealed invitation |
 | `messaging.py` | Two nodes on one relay: invite, join, send, receive, leave. The send does not complete yet; see below |
 | `tools.py` | Define an outlet with JSON schemas and test vectors, call `ctx.outlets.register` (it refuses with `SCP-OUTLET-6036` until SCP-342), and invoke each listed outlet under a scoped UCAN |

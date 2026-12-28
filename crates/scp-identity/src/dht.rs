@@ -64,7 +64,12 @@ const DID_DHT_PREFIX: &str = "did:dht:";
 /// correlation (ordering of key creation across identities sharing a
 /// custody) without revealing key material. The DID and commitment
 /// hash are public values, so they print verbatim.
+///
+/// Decoding refuses an unknown field, so a stored entry that still names the
+/// retired agent key (`agent_signing_key`) fails to load rather than loading
+/// with that key's handle dropped (ADR-063: an identity names no agent key).
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScpIdentity {
     /// `did:dht` Identity Key (`#0`). Derives the DID string. Stored in
     /// highest-security custody (Secure Enclave, HSM). Used ONLY for DID
@@ -76,11 +81,6 @@ pub struct ScpIdentity {
     /// DID document. Used for MLS credentials, inner envelope signatures, UCAN
     /// issuance. Rotatable via `rotate_active_key` (DID string stays the same).
     pub active_signing_key: KeyHandle,
-
-    /// Optional Agent Signing Key (`#agent`). Software-held key for autonomous
-    /// agent operations. `None` when no agent is delegated. Rotatable
-    /// independently of `#active`. See ADR-039.
-    pub agent_signing_key: Option<KeyHandle>,
 
     /// SHA-256 hash of the next Identity Key's public key.
     /// Published in DID document as a `PreRotationCommitment` service.
@@ -115,12 +115,6 @@ impl std::fmt::Debug for ScpIdentity {
             .field("did", &self.did)
             .field("identity_key", &"KeyHandle(<redacted>)")
             .field("active_signing_key", &"KeyHandle(<redacted>)")
-            .field(
-                "agent_signing_key",
-                &self
-                    .agent_signing_key
-                    .map_or("None", |_| "KeyHandle(<redacted>)"),
-            )
             .field(
                 "pre_rotation_commitment",
                 &format_args!("{}", hex::encode(self.pre_rotation_commitment)),
@@ -277,30 +271,6 @@ pub enum IdentityError {
         last_known: u64,
     },
 
-    /// An `#agent` verification method already exists in the DID document.
-    #[error("agent key already exists in DID document")]
-    AgentKeyAlreadyExists,
-
-    /// No `#agent` verification method exists in the DID document.
-    #[error("no agent key exists in DID document")]
-    AgentKeyNotFound,
-
-    /// The DID document contains multiple `#agent` verification methods.
-    #[error("DID document contains {count} #agent verification methods, expected at most 1")]
-    MultipleAgentKeys {
-        /// The number of `#agent` VMs found.
-        count: usize,
-    },
-
-    /// Too many retired agent keys in the DID document.
-    #[error("too many retired agent keys: found {count}, maximum is {max}")]
-    TooManyRetiredAgentKeys {
-        /// The number of retired agent keys found.
-        count: usize,
-        /// The maximum allowed.
-        max: usize,
-    },
-
     /// A DHT publish step inside [`DidDht::migrate_identity`](crate::dht::DidDht::migrate_identity)
     /// failed AFTER the irreversible cold-custody mutation (step 5
     /// `destroy_after_migration`) — meaning the caller cannot simply
@@ -436,9 +406,6 @@ impl From<scp_did::DidError> for IdentityError {
                 Self::InvalidNodeUrl { url, reason }
             }
             scp_did::DidError::AbsentSentinelBridgeTarget => Self::AbsentSentinelBridgeTarget,
-            scp_did::DidError::AgentKeyAlreadyExists => Self::AgentKeyAlreadyExists,
-            scp_did::DidError::AgentKeyNotFound => Self::AgentKeyNotFound,
-            scp_did::DidError::MultipleAgentKeys { count } => Self::MultipleAgentKeys { count },
         }
     }
 }
@@ -799,7 +766,7 @@ impl<D: DhtClient> DidDht<D, SystemClock> {
 ///   step 7b (destroy OLD operational keys), and step 8 (republish OLD
 ///   document with `alsoKnownAs`).
 /// - **Step 8** — republish the OLD DID document with
-///   `alsoKnownAs = new_did` (with `#active`/`#agent` retired). Failure
+///   `alsoKnownAs = new_did` (with `#active` retired). Failure
 ///   here maps to [`MigrationResumePhase::RepublishOldAlsoKnownAs`]. Resume
 ///   re-runs only step 8 — the NEW document is already on the DHT, and
 ///   OLD operational keys are already destroyed.
@@ -821,7 +788,7 @@ pub enum MigrationResumePhase {
     /// Step 8 — republish of the OLD DID document with `alsoKnownAs` failed.
     ///
     /// At the moment of failure, the NEW DID document is already published
-    /// (step 7 succeeded), and the OLD `#active` / `#agent` keys are already
+    /// (step 7 succeeded), and the OLD `#active` key is already
     /// destroyed (step 7b ran). The OLD `#0` is intentionally retained so
     /// step 8 can re-sign the republish. Resume re-runs only step 8.
     RepublishOldAlsoKnownAs,
@@ -893,7 +860,7 @@ pub struct MigrationOutcome {
 /// # OLD `#0` retention contract
 ///
 /// Step 7b (`destroy_old_operational_keys`) destroys the OLD `#active`
-/// and `#agent` keys but intentionally retains the OLD `#0`. Step 8 needs
+/// key but intentionally retains the OLD `#0`. Step 8 needs
 /// `#0` to sign the BEP44 publish of the OLD document with `alsoKnownAs`,
 /// and any later forwarding republish (recommended 90 days, ADR-003 §4b)
 /// uses the same key. The OLD `#0` handle therefore continues to live in
@@ -954,8 +921,7 @@ pub struct MigrationPartialState {
     pub(crate) new_pre_rotation_handle: PreRotationKeyHandle,
     /// The OLD [`ScpIdentity`] (the one passed into `migrate_identity`).
     /// Its `#0` is still present in operational custody — step 8 uses it
-    /// to sign the republish — even after step 7b destroyed `#active`
-    /// (and `#agent` if present).
+    /// to sign the republish — even after step 7b destroyed `#active`.
     pub(crate) old_identity: ScpIdentity,
     /// The OLD DID document. Resume clones this, calls
     /// `set_also_known_as(new_identity.did)` +
@@ -1161,7 +1127,7 @@ impl<D: DhtClient, C: Clock> DidDht<D, C> {
     ///    genuine "no record exists" (`Ok(None)`) is a legitimate seq-0 first
     ///    publish and proceeds. A resolve *failure*, however, is propagated
     ///    (fail-closed): every caller of this method is a re-publish path (key
-    ///    rotation, agent-key add/rotate/remove, migration, node republish), so
+    ///    rotation, migration, node republish), so
     ///    proceeding at a possibly-stale sequence would republish beneath a live
     ///    BEP44 record — real-DHT monotonicity then rejects the write while the
     ///    OLD (possibly compromised) document stays authoritative. That is
@@ -1483,297 +1449,6 @@ impl<D: DhtClient, C: Clock> DidDht<D, C> {
         let updated_identity = ScpIdentity {
             identity_key: identity.identity_key,
             active_signing_key: new_active_key,
-            agent_signing_key: identity.agent_signing_key,
-            pre_rotation_commitment: identity.pre_rotation_commitment,
-            did: identity.did.clone(),
-        };
-
-        Ok((updated_identity, updated_doc))
-    }
-
-    /// Creates a new identity with an agent signing key (ADR-039).
-    ///
-    /// Like [`DidMethod::create`] but generates a 4th Ed25519 keypair for the
-    /// agent key. The agent key is included in the DID document as the `#agent`
-    /// verification method and stored in `ScpIdentity::agent_signing_key`.
-    ///
-    /// # Arguments
-    ///
-    /// * `key_custody` - The key custody for generating Identity, Active,
-    ///   and Agent keypairs (operational keys).
-    /// * `pre_rotation_custody` - Cold-storage custody for the pre-rotation
-    ///   key (spec §9.7.4.1 §3 — separate substrate from operational
-    ///   custody). See [`DidMethod::create`] for the lifecycle.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`IdentityError::Platform`] if operational key generation
-    /// fails. Returns [`IdentityError::PreRotation`] if the pre-rotation
-    /// key cannot be stored in cold custody.
-    ///
-    /// See ADR-039 acceptance criterion 4.
-    pub async fn create_with_agent_key(
-        &self,
-        key_custody: &impl KeyCustody,
-        pre_rotation_custody: &impl PreRotationCustody,
-    ) -> Result<(ScpIdentity, DidDocument, PreRotationKeyHandle), IdentityError> {
-        // Step 1: Operational keypairs (#0, #active, #agent).
-        let identity_key = key_custody
-            .generate_identity_keypair()
-            .await
-            .map_err(IdentityError::Platform)?;
-
-        let active_signing_key = key_custody
-            .generate_keypair(KeyType::Ed25519)
-            .await
-            .map_err(IdentityError::Platform)?;
-
-        // Step 2: Ephemeral pre-rotation seed from the same RNG stream
-        // (ADR-046 byte parity). Order matters: identity → active →
-        // pre-rotation, MATCHING the seed-byte windows
-        // [0..32]/[32..64]/[64..96] that cross-bridge tests pin. The
-        // agent key follows after pre-rotation; no cross-bridge
-        // byte-parity contract is currently asserted for the agent
-        // slot ([96..128]), so adding a fifth seed-window consumer
-        // before the agent slot would not break any existing test.
-        let pre_rotation_seed = key_custody
-            .generate_ephemeral_ed25519_seed()
-            .await
-            .map_err(IdentityError::Platform)?;
-        let pre_rotation_signing = ed25519_dalek::SigningKey::from_bytes(&pre_rotation_seed);
-        let pre_rotation_public_bytes = pre_rotation_signing.verifying_key().to_bytes();
-        drop(pre_rotation_signing);
-
-        // Step 3: Agent keypair (the fourth in the seed window).
-        let agent_key = key_custody
-            .generate_keypair(KeyType::Ed25519)
-            .await
-            .map_err(IdentityError::Platform)?;
-
-        // Step 4: Get operational public keys.
-        let identity_public = key_custody
-            .public_key(&identity_key)
-            .await
-            .map_err(IdentityError::Platform)?;
-
-        let active_public = key_custody
-            .public_key(&active_signing_key)
-            .await
-            .map_err(IdentityError::Platform)?;
-
-        let agent_public = key_custody
-            .public_key(&agent_key)
-            .await
-            .map_err(IdentityError::Platform)?;
-
-        // Step 5: Derive the DID string.
-        let did = format!(
-            "{DID_DHT_PREFIX}z{}",
-            zbase32::encode(identity_public.as_bytes())
-        );
-
-        // Step 6: Compute pre-rotation commitment.
-        let mut hasher = Sha256::new();
-        hasher.update(pre_rotation_public_bytes);
-        let commitment_bytes = hasher.finalize();
-        let mut pre_rotation_commitment = [0u8; 32];
-        pre_rotation_commitment.copy_from_slice(&commitment_bytes);
-
-        // Step 7: Hand the pre-rotation seed to cold custody. Operational
-        // copy drops here (Zeroizing).
-        let pre_rotation_handle = pre_rotation_custody
-            .store_committed_pre_rotation_key(&pre_rotation_public_bytes, pre_rotation_seed)
-            .await
-            .map_err(IdentityError::PreRotation)?;
-
-        // Step 8: Build the DID document with agent key.
-        let document = DidDocument::new_with_agent_key(
-            &did,
-            identity_public.as_bytes(),
-            active_public.as_bytes(),
-            &pre_rotation_commitment,
-            Some(agent_public.as_bytes()),
-        );
-
-        // Step 9: Return the identity, document, and pre-rotation handle.
-        let identity = ScpIdentity {
-            identity_key,
-            active_signing_key,
-            agent_signing_key: Some(agent_key),
-            pre_rotation_commitment,
-            did,
-        };
-
-        Ok((identity, document, pre_rotation_handle))
-    }
-
-    /// Adds an agent signing key to an existing identity (ADR-039).
-    ///
-    /// Generates a new Ed25519 keypair for the agent key, adds it to the DID
-    /// document as the `#agent` verification method, signs the document with
-    /// the Identity Key, and publishes to the DHT.
-    ///
-    /// # Arguments
-    ///
-    /// * `identity` - The current identity (must not already have an agent key).
-    /// * `document` - The current DID document.
-    /// * `key_custody` - The key custody for generating the agent keypair.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`IdentityError::AgentKeyAlreadyExists`] if `#agent` already exists.
-    /// Returns [`IdentityError::Platform`] if key generation fails.
-    /// Returns [`IdentityError::DhtPublishFailed`] if DHT publishing fails.
-    ///
-    /// See ADR-039 acceptance criterion 4.
-    pub async fn add_agent_key(
-        &self,
-        identity: &ScpIdentity,
-        document: &DidDocument,
-        key_custody: &impl KeyCustody,
-    ) -> Result<(ScpIdentity, DidDocument), IdentityError> {
-        // Step 1: Check if the document already has an agent key.
-        // This must happen BEFORE key generation to avoid leaking key material
-        // in the custody provider on the error path.
-        if document.has_agent_key() {
-            return Err(IdentityError::AgentKeyAlreadyExists);
-        }
-
-        // Step 2: Generate a new Ed25519 keypair for the agent key.
-        let agent_key = key_custody
-            .generate_keypair(KeyType::Ed25519)
-            .await
-            .map_err(IdentityError::Platform)?;
-
-        // Step 3: Get the agent key's public key.
-        let agent_public = key_custody
-            .public_key(&agent_key)
-            .await
-            .map_err(IdentityError::Platform)?;
-
-        // Step 4: Clone and update the document.
-        let mut updated_doc = document.clone();
-        updated_doc.add_agent_key(agent_public.as_bytes())?;
-
-        // Step 5: Publish the updated document (signed with Identity Key).
-        self.publish_document(identity, &updated_doc).await?;
-
-        // Step 6: Build the updated identity.
-        let updated_identity = ScpIdentity {
-            identity_key: identity.identity_key,
-            active_signing_key: identity.active_signing_key,
-            agent_signing_key: Some(agent_key),
-            pre_rotation_commitment: identity.pre_rotation_commitment,
-            did: identity.did.clone(),
-        };
-
-        Ok((updated_identity, updated_doc))
-    }
-
-    /// Rotates the agent signing key for an identity (ADR-039).
-    ///
-    /// Generates a new Ed25519 keypair, updates the DID document (moves the old
-    /// `#agent` key to `#retired-agent-{sequence}`, installs the new key as
-    /// `#agent`), signs the document with the Identity Key, and publishes to
-    /// the DHT.
-    ///
-    /// # Arguments
-    ///
-    /// * `identity` - The current identity (must have an existing agent key).
-    /// * `document` - The current DID document.
-    /// * `key_custody` - The key custody for generating the new agent keypair.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`IdentityError::AgentKeyNotFound`] if no `#agent` VM exists.
-    /// Returns [`IdentityError::Platform`] if key generation fails.
-    /// Returns [`IdentityError::DhtPublishFailed`] if DHT publishing fails.
-    ///
-    /// See ADR-039 acceptance criterion 4.
-    pub async fn rotate_agent_key(
-        &self,
-        identity: &ScpIdentity,
-        document: &DidDocument,
-        key_custody: &impl KeyCustody,
-    ) -> Result<(ScpIdentity, DidDocument), IdentityError> {
-        // Step 0: Verify identity/document consistency — the identity must
-        // track an agent key before we attempt rotation.
-        if identity.agent_signing_key.is_none() {
-            return Err(IdentityError::AgentKeyNotFound);
-        }
-
-        // Step 1: Generate a new Ed25519 keypair.
-        let new_agent_key = key_custody
-            .generate_keypair(KeyType::Ed25519)
-            .await
-            .map_err(IdentityError::Platform)?;
-
-        // Step 2: Get the new key's public key.
-        let new_agent_public = key_custody
-            .public_key(&new_agent_key)
-            .await
-            .map_err(IdentityError::Platform)?;
-
-        // Step 3: Clone and update the document.
-        let mut updated_doc = document.clone();
-        let sequence = self.current_sequence().saturating_add(1);
-        updated_doc.rotate_agent_key(new_agent_public.as_bytes(), sequence)?;
-
-        // Step 4: Publish the updated document (signed with Identity Key).
-        self.publish_document(identity, &updated_doc).await?;
-
-        // Step 5: Build the updated identity. DID, identity key, active key,
-        // and pre-rotation commitment are preserved.
-        let updated_identity = ScpIdentity {
-            identity_key: identity.identity_key,
-            active_signing_key: identity.active_signing_key,
-            agent_signing_key: Some(new_agent_key),
-            pre_rotation_commitment: identity.pre_rotation_commitment,
-            did: identity.did.clone(),
-        };
-
-        Ok((updated_identity, updated_doc))
-    }
-
-    /// Removes the agent signing key from an identity (ADR-039).
-    ///
-    /// Removes the `#agent` verification method from the DID document, signs
-    /// the document with the Identity Key, and publishes to the DHT.
-    ///
-    /// # Arguments
-    ///
-    /// * `identity` - The current identity (must have an existing agent key).
-    /// * `document` - The current DID document.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`IdentityError::AgentKeyNotFound`] if no `#agent` VM exists.
-    /// Returns [`IdentityError::DhtPublishFailed`] if DHT publishing fails.
-    ///
-    /// See ADR-039 acceptance criterion 4.
-    pub async fn remove_agent_key(
-        &self,
-        identity: &ScpIdentity,
-        document: &DidDocument,
-    ) -> Result<(ScpIdentity, DidDocument), IdentityError> {
-        // Step 0: Verify identity/document consistency — the identity must
-        // track an agent key before we attempt removal.
-        if identity.agent_signing_key.is_none() {
-            return Err(IdentityError::AgentKeyNotFound);
-        }
-
-        // Step 1: Clone and update the document.
-        let mut updated_doc = document.clone();
-        updated_doc.remove_agent_key()?;
-
-        // Step 2: Publish the updated document (signed with Identity Key).
-        self.publish_document(identity, &updated_doc).await?;
-
-        // Step 3: Build the updated identity with agent_signing_key: None.
-        let updated_identity = ScpIdentity {
-            identity_key: identity.identity_key,
-            active_signing_key: identity.active_signing_key,
-            agent_signing_key: None,
             pre_rotation_commitment: identity.pre_rotation_commitment,
             did: identity.did.clone(),
         };
@@ -2022,7 +1697,6 @@ impl<D: DhtClient, C: Clock> DidDht<D, C> {
         let new_identity = ScpIdentity {
             identity_key: new_identity_key,
             active_signing_key: new_active_key,
-            agent_signing_key: None,
             pre_rotation_commitment: new_pre_rotation_commitment,
             did: new_did.clone(),
         };
@@ -2108,7 +1782,7 @@ impl<D: DhtClient, C: Clock> DidDht<D, C> {
             }
 
             // Step 7b (spec §9.12, "compromise recovery"): destroy the
-            // OLD `#active` and (when present) `#agent` operational keys.
+            // OLD `#active` operational key.
             // `destroy_old_operational_keys` is idempotent — re-invoking
             // after a `RepublishOldAlsoKnownAs`-phase resume is safe
             // (per-key `KeyNotFound` failures are swallowed as
@@ -2193,7 +1867,7 @@ impl<D: DhtClient, C: Clock> DidDht<D, C> {
     /// # Behavior by phase
     ///
     /// - [`MigrationResumePhase::PublishNew`] — re-runs step 7 (publish
-    ///   NEW), step 7b (destroy OLD `#active`/`#agent`), and step 8
+    ///   NEW), step 7b (destroy OLD `#active`), and step 8
     ///   (publish OLD with `alsoKnownAs`). If step 7 succeeds but step 8
     ///   fails, returns `MigrationPublishFailed { phase:
     ///   RepublishOldAlsoKnownAs, .. }` so the caller can resume from
@@ -2228,7 +1902,7 @@ impl<D: DhtClient, C: Clock> DidDht<D, C> {
     ///
     /// # OLD `#0` retention
     ///
-    /// Step 7b destroys OLD `#active` and `#agent` but intentionally
+    /// Step 7b destroys OLD `#active` but intentionally
     /// retains OLD `#0`. Step 8 needs `#0` to sign the BEP44 publish.
     /// `key_custody` is the parameter that holds it — pass the SAME
     /// custody instance that was passed to the original `migrate_identity`
@@ -2538,7 +2212,6 @@ impl<D: DhtClient + 'static, C: Clock + 'static> DidMethod for DidDht<D, C> {
             let identity = ScpIdentity {
                 identity_key,
                 active_signing_key,
-                agent_signing_key: None,
                 pre_rotation_commitment,
                 did,
             };
@@ -2684,12 +2357,12 @@ fn check_rotated_at_window(rotated_at: u64, now: u64) -> Result<(), IdentityErro
 }
 
 /// Best-effort destruction of the OLD identity's operational
-/// signing keys (`#active` and, when present, `#agent`) after a
+/// signing key (`#active`) after a
 /// successful migration.
 ///
 /// Spec §9.12 ("compromise recovery"): once the new identity is
 /// published and the old DID document delegates via `alsoKnownAs`,
-/// the old `#active` and `#agent` verification methods are revoked
+/// the old `#active` verification method is revoked
 /// and must not remain decryptable from operational custody. The
 /// OLD identity key (`#0`) is intentionally retained: the
 /// post-step-7b code path re-publishes the OLD document with the
@@ -2707,7 +2380,7 @@ fn check_rotated_at_window(rotated_at: u64, now: u64) -> Result<(), IdentityErro
 /// other per-key destroy error) as `tracing::warn!`. A
 /// `PublishNew`-phase resume calls this function unconditionally after
 /// step 7 succeeds — even though the first-pass attempt may have
-/// already destroyed the OLD `#active` (and `#agent`) before its
+/// already destroyed the OLD `#active` before its
 /// step-8 publish failed. Re-invocation on already-destroyed handles
 /// must therefore be a no-op, not an error. The pinning test
 /// `destroy_old_operational_keys_is_idempotent_when_keys_already_gone`
@@ -2719,16 +2392,6 @@ async fn destroy_old_operational_keys<C: KeyCustody>(key_custody: &C, identity: 
             old_did = %identity.did,
             error = %e,
             "step 7b: failed to destroy old #active key during migration; \
-             migration completed but old operational key remains in custody"
-        );
-    }
-    if let Some(agent_handle) = identity.agent_signing_key.as_ref()
-        && let Err(e) = key_custody.destroy_key(agent_handle).await
-    {
-        tracing::warn!(
-            old_did = %identity.did,
-            error = %e,
-            "step 7b: failed to destroy old #agent key during migration; \
              migration completed but old operational key remains in custody"
         );
     }
@@ -3160,6 +2823,32 @@ mod tests {
         let sign_fn =
             DidDht::<InMemoryDhtClient, Arc<TestClock>>::make_sign_fn(Arc::clone(custody));
         DidDht::with_client_and_signer(dht_client, cache, sign_fn)
+    }
+
+    /// A stored identity entry that still names the retired agent key is
+    /// refused on decode, never loaded with that key's handle dropped.
+    #[tokio::test]
+    async fn stored_identity_naming_an_agent_key_is_refused() {
+        let custody = InMemoryKeyCustody::new();
+        let dht = DidDht::with_client(Arc::new(InMemoryDhtClient::new()));
+        let pre_rotation_custody =
+            Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
+        let (identity, _, _) = dht.create(&custody, &*pre_rotation_custody).await.unwrap();
+
+        let mut stored = serde_json::to_value(&identity).unwrap();
+        assert!(
+            serde_json::from_value::<ScpIdentity>(stored.clone()).is_ok(),
+            "control: the entry as written decodes"
+        );
+        stored.as_object_mut().unwrap().insert(
+            "agent_signing_key".to_owned(),
+            serde_json::to_value(identity.active_signing_key).unwrap(),
+        );
+        let err = serde_json::from_value::<ScpIdentity>(stored).unwrap_err();
+        assert!(
+            err.to_string().contains("agent_signing_key"),
+            "an entry naming the agent key must be refused, got: {err}"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -4203,7 +3892,7 @@ mod tests {
 
     /// Defense-in-depth (spec §9.12): the OLD DID document
     /// republished by `migrate_identity` MUST drop its `#active`
-    /// (and any `#agent`) verification methods. The OLD `#active`
+    /// verification method. The OLD `#active`
     /// has been destroyed in operational custody (step 7b); leaving
     /// it listed as a current verification method would let a
     /// verifier resolving the OLD doc still treat the destroyed key
@@ -4246,7 +3935,7 @@ mod tests {
             .unwrap();
 
         // Re-resolve the OLD DID and assert the republished doc has
-        // no `#active` (or `#agent`) verification method, and no
+        // no `#active` verification method, and no
         // `#active` reference in `authentication` / `assertionMethod`.
         dht.cache().remove(&identity.did).await;
         let old_resolved = dht.resolve_did(&identity.did).await.unwrap();
@@ -4258,14 +3947,6 @@ mod tests {
                 .iter()
                 .any(|vm| vm.id.ends_with("#active")),
             "OLD doc MUST NOT contain #active after migration; got verification_method = {:?}",
-            old_doc.verification_method,
-        );
-        assert!(
-            !old_doc
-                .verification_method
-                .iter()
-                .any(|vm| vm.id.ends_with("#agent")),
-            "OLD doc MUST NOT contain #agent after migration; got verification_method = {:?}",
             old_doc.verification_method,
         );
         assert!(
@@ -5571,63 +5252,6 @@ mod tests {
     }
 
     #[test]
-    fn retire_operational_keys_for_migration_drops_active_and_agent() {
-        let did = "did:dht:zTestRetireMigration";
-        let mut doc = DidDocument::new_with_agent_key(
-            did,
-            &[1u8; 32],
-            &[2u8; 32],
-            &[3u8; 32],
-            Some(&[4u8; 32]),
-        );
-
-        // Sanity: pre-retire doc has #0, #active, #agent (and the
-        // pre-rotation service, which is unaffected).
-        assert!(doc.verification_method_by_fragment("0").is_some());
-        assert!(doc.verification_method_by_fragment("active").is_some());
-        assert!(doc.verification_method_by_fragment("agent").is_some());
-
-        doc.retire_operational_keys_for_migration();
-
-        // #0 retained; #active and #agent dropped.
-        assert!(
-            doc.verification_method_by_fragment("0").is_some(),
-            "#0 MUST be retained — it signs the alsoKnownAs republish"
-        );
-        assert!(
-            doc.verification_method_by_fragment("active").is_none(),
-            "#active MUST be dropped"
-        );
-        assert!(
-            doc.verification_method_by_fragment("agent").is_none(),
-            "#agent MUST be dropped"
-        );
-
-        // Authentication / assertionMethod arrays must not reference
-        // the dropped fragments.
-        assert!(
-            !doc.authentication.iter().any(|r| r.ends_with("#active")),
-            "authentication MUST NOT reference #active; got {:?}",
-            doc.authentication,
-        );
-        assert!(
-            !doc.authentication.iter().any(|r| r.ends_with("#agent")),
-            "authentication MUST NOT reference #agent; got {:?}",
-            doc.authentication,
-        );
-        assert!(
-            !doc.assertion_method.iter().any(|r| r.ends_with("#active")),
-            "assertion_method MUST NOT reference #active; got {:?}",
-            doc.assertion_method,
-        );
-        assert!(
-            !doc.assertion_method.iter().any(|r| r.ends_with("#agent")),
-            "assertion_method MUST NOT reference #agent; got {:?}",
-            doc.assertion_method,
-        );
-    }
-
-    #[test]
     fn retire_operational_keys_for_migration_preserves_retired_history() {
         let did = "did:dht:zTestRetireHistory";
         let mut doc = DidDocument::new(did, &[1u8; 32], &[2u8; 32], &[3u8; 32]);
@@ -6016,399 +5640,6 @@ mod tests {
         assert_eq!(resolved.document.relay_services(), [plain]);
     }
 
-    // -----------------------------------------------------------------------
-    // SCP-AB-009 tests — Agent key DHT wiring (ADR-039)
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn create_with_agent_key_produces_four_verification_methods() {
-        let custody = Arc::new(InMemoryKeyCustody::new());
-        let dht = make_dht_with_custody(&custody);
-
-        let pre_rotation_custody =
-            Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
-        let (identity, document, _pre_rotation_handle) = dht
-            .create_with_agent_key(&*custody, &*pre_rotation_custody)
-            .await
-            .unwrap();
-
-        // DID format is valid.
-        assert!(identity.did.starts_with("did:dht:z"));
-        assert_eq!(document.id, identity.did);
-
-        // Should have three verification methods: #0, #active, #agent.
-        assert_eq!(document.verification_method.len(), 3);
-        assert!(document.verification_method_by_fragment("0").is_some());
-        assert!(document.verification_method_by_fragment("active").is_some());
-        assert!(document.verification_method_by_fragment("agent").is_some());
-
-        // agent_signing_key should be set.
-        assert!(identity.agent_signing_key.is_some());
-
-        // authentication and assertionMethod should reference both #active and #agent.
-        assert_eq!(document.authentication.len(), 2);
-        assert!(
-            document
-                .authentication
-                .iter()
-                .any(|r| r.ends_with("#active"))
-        );
-        assert!(
-            document
-                .authentication
-                .iter()
-                .any(|r| r.ends_with("#agent"))
-        );
-        assert_eq!(document.assertion_method.len(), 2);
-        assert!(
-            document
-                .assertion_method
-                .iter()
-                .any(|r| r.ends_with("#active"))
-        );
-        assert!(
-            document
-                .assertion_method
-                .iter()
-                .any(|r| r.ends_with("#agent"))
-        );
-    }
-
-    #[tokio::test]
-    async fn create_without_agent_key_backward_compat() {
-        let custody = Arc::new(InMemoryKeyCustody::new());
-        let dht = make_dht_with_custody(&custody);
-
-        let pre_rotation_custody =
-            Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
-        let (identity, document, _pre_rotation_handle) =
-            dht.create(&*custody, &*pre_rotation_custody).await.unwrap();
-
-        // Should have two verification methods: #0 and #active.
-        assert_eq!(document.verification_method.len(), 2);
-        assert!(!document.has_agent_key());
-
-        // agent_signing_key should be None.
-        assert!(identity.agent_signing_key.is_none());
-
-        // authentication and assertionMethod should reference only #active.
-        assert_eq!(document.authentication.len(), 1);
-        assert_eq!(document.assertion_method.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn create_with_agent_key_self_certifies() {
-        let custody = Arc::new(InMemoryKeyCustody::new());
-        let dht = make_dht_with_custody(&custody);
-
-        let pre_rotation_custody =
-            Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
-        let (identity, document, _pre_rotation_handle) = dht
-            .create_with_agent_key(&*custody, &*pre_rotation_custody)
-            .await
-            .unwrap();
-
-        // Self-certification: identity key in document matches DID string.
-        let identity_public = custody.public_key(&identity.identity_key).await.unwrap();
-        assert!(dht.verify(&identity.did, identity_public.as_bytes()));
-
-        // verify_self_certification should succeed.
-        verify_self_certification(&identity.did, &document).unwrap();
-    }
-
-    #[tokio::test]
-    async fn create_with_agent_key_publish_and_resolve_roundtrip() {
-        let custody = Arc::new(InMemoryKeyCustody::new());
-        let dht = make_dht_with_custody(&custody);
-
-        let pre_rotation_custody =
-            Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
-        let (identity, document, _pre_rotation_handle) = dht
-            .create_with_agent_key(&*custody, &*pre_rotation_custody)
-            .await
-            .unwrap();
-        dht.publish_document(&identity, &document).await.unwrap();
-
-        // Resolve and verify the agent key survives the roundtrip.
-        dht.cache().remove(&identity.did).await;
-        let resolved = dht.resolve_did(&identity.did).await.unwrap();
-        assert_eq!(resolved.document, document);
-        assert!(resolved.document.has_agent_key());
-        assert_eq!(resolved.document.verification_method.len(), 3);
-    }
-
-    #[tokio::test]
-    async fn add_agent_key_to_existing_identity() {
-        let custody = Arc::new(InMemoryKeyCustody::new());
-        let dht = make_dht_with_custody(&custody);
-
-        // Create identity without agent key.
-        let pre_rotation_custody =
-            Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
-        let (identity, document, _pre_rotation_handle) =
-            dht.create(&*custody, &*pre_rotation_custody).await.unwrap();
-        dht.publish_document(&identity, &document).await.unwrap();
-        assert!(!document.has_agent_key());
-        assert!(identity.agent_signing_key.is_none());
-
-        // Add agent key.
-        let (updated_identity, updated_doc) = dht
-            .add_agent_key(&identity, &document, &*custody)
-            .await
-            .unwrap();
-
-        // Identity should now have an agent key.
-        assert!(updated_identity.agent_signing_key.is_some());
-        assert!(updated_doc.has_agent_key());
-
-        // DID and identity key preserved.
-        assert_eq!(updated_identity.did, identity.did);
-        assert_eq!(updated_identity.identity_key, identity.identity_key);
-        assert_eq!(
-            updated_identity.active_signing_key,
-            identity.active_signing_key
-        );
-
-        // Resolve from DHT and verify.
-        dht.cache().remove(&identity.did).await;
-        let resolved = dht.resolve_did(&identity.did).await.unwrap();
-        assert!(resolved.document.has_agent_key());
-        assert_eq!(resolved.document.verification_method.len(), 3);
-    }
-
-    #[tokio::test]
-    async fn add_agent_key_fails_if_already_exists() {
-        let custody = Arc::new(InMemoryKeyCustody::new());
-        let dht = make_dht_with_custody(&custody);
-
-        let pre_rotation_custody =
-            Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
-        let (identity, document, _pre_rotation_handle) = dht
-            .create_with_agent_key(&*custody, &*pre_rotation_custody)
-            .await
-            .unwrap();
-        dht.publish_document(&identity, &document).await.unwrap();
-
-        // Trying to add again should fail.
-        let result = dht.add_agent_key(&identity, &document, &*custody).await;
-        assert!(matches!(result, Err(IdentityError::AgentKeyAlreadyExists)));
-    }
-
-    #[tokio::test]
-    async fn rotate_agent_key_produces_new_key() {
-        let custody = Arc::new(InMemoryKeyCustody::new());
-        let dht = make_dht_with_custody(&custody);
-
-        let pre_rotation_custody =
-            Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
-        let (identity, document, _pre_rotation_handle) = dht
-            .create_with_agent_key(&*custody, &*pre_rotation_custody)
-            .await
-            .unwrap();
-        dht.publish_document(&identity, &document).await.unwrap();
-
-        let old_agent_key = identity.agent_signing_key.unwrap();
-        let old_agent_public = custody.public_key(&old_agent_key).await.unwrap();
-
-        // Rotate the agent key.
-        let (rotated_identity, rotated_doc) = dht
-            .rotate_agent_key(&identity, &document, &*custody)
-            .await
-            .unwrap();
-
-        // New agent key should be different.
-        let new_agent_key = rotated_identity.agent_signing_key.unwrap();
-        let new_agent_public = custody.public_key(&new_agent_key).await.unwrap();
-        assert_ne!(old_agent_public.as_bytes(), new_agent_public.as_bytes());
-
-        // Document should have #agent with new key.
-        assert!(rotated_doc.has_agent_key());
-        let agent_vm = rotated_doc
-            .verification_method_by_fragment("agent")
-            .unwrap();
-        assert!(agent_vm.id.ends_with("#agent"));
-
-        // Should have a retired agent key.
-        assert!(rotated_doc.retired_agent_key_count() >= 1);
-
-        // DID, identity key, active key preserved.
-        assert_eq!(rotated_identity.did, identity.did);
-        assert_eq!(rotated_identity.identity_key, identity.identity_key);
-        assert_eq!(
-            rotated_identity.active_signing_key,
-            identity.active_signing_key
-        );
-
-        // Resolve from DHT and verify.
-        dht.cache().remove(&identity.did).await;
-        let resolved = dht.resolve_did(&identity.did).await.unwrap();
-        assert!(resolved.document.has_agent_key());
-    }
-
-    #[tokio::test]
-    async fn rotate_agent_key_fails_without_existing_agent_key() {
-        let custody = Arc::new(InMemoryKeyCustody::new());
-        let dht = make_dht_with_custody(&custody);
-
-        let pre_rotation_custody =
-            Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
-        let (identity, document, _pre_rotation_handle) =
-            dht.create(&*custody, &*pre_rotation_custody).await.unwrap();
-        dht.publish_document(&identity, &document).await.unwrap();
-
-        let result = dht.rotate_agent_key(&identity, &document, &*custody).await;
-        assert!(matches!(result, Err(IdentityError::AgentKeyNotFound)));
-    }
-
-    #[tokio::test]
-    async fn remove_agent_key_clears_identity_and_document() {
-        let custody = Arc::new(InMemoryKeyCustody::new());
-        let dht = make_dht_with_custody(&custody);
-
-        let pre_rotation_custody =
-            Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
-        let (identity, document, _pre_rotation_handle) = dht
-            .create_with_agent_key(&*custody, &*pre_rotation_custody)
-            .await
-            .unwrap();
-        dht.publish_document(&identity, &document).await.unwrap();
-        assert!(document.has_agent_key());
-
-        // Remove the agent key.
-        let (updated_identity, updated_doc) =
-            dht.remove_agent_key(&identity, &document).await.unwrap();
-
-        // Agent key should be gone from identity and document.
-        assert!(updated_identity.agent_signing_key.is_none());
-        assert!(!updated_doc.has_agent_key());
-
-        // DID, identity key, active key preserved.
-        assert_eq!(updated_identity.did, identity.did);
-        assert_eq!(updated_identity.identity_key, identity.identity_key);
-        assert_eq!(
-            updated_identity.active_signing_key,
-            identity.active_signing_key
-        );
-
-        // authentication and assertionMethod should only reference #active.
-        assert_eq!(updated_doc.authentication.len(), 1);
-        assert!(updated_doc.authentication[0].ends_with("#active"));
-        assert_eq!(updated_doc.assertion_method.len(), 1);
-        assert!(updated_doc.assertion_method[0].ends_with("#active"));
-
-        // Resolve from DHT and verify.
-        dht.cache().remove(&identity.did).await;
-        let resolved = dht.resolve_did(&identity.did).await.unwrap();
-        assert!(!resolved.document.has_agent_key());
-        assert_eq!(resolved.document.verification_method.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn remove_agent_key_fails_without_existing_agent_key() {
-        let custody = Arc::new(InMemoryKeyCustody::new());
-        let dht = make_dht_with_custody(&custody);
-
-        let pre_rotation_custody =
-            Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
-        let (identity, document, _pre_rotation_handle) =
-            dht.create(&*custody, &*pre_rotation_custody).await.unwrap();
-        dht.publish_document(&identity, &document).await.unwrap();
-
-        let result = dht.remove_agent_key(&identity, &document).await;
-        assert!(matches!(result, Err(IdentityError::AgentKeyNotFound)));
-    }
-
-    #[tokio::test]
-    async fn rotate_active_key_preserves_agent_key() {
-        let custody = Arc::new(InMemoryKeyCustody::new());
-        let dht = make_dht_with_custody(&custody);
-
-        // Create identity with agent key.
-        let pre_rotation_custody =
-            Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
-        let (identity, document, _pre_rotation_handle) = dht
-            .create_with_agent_key(&*custody, &*pre_rotation_custody)
-            .await
-            .unwrap();
-        dht.publish_document(&identity, &document).await.unwrap();
-
-        let agent_key = identity.agent_signing_key.unwrap();
-        let agent_public = custody.public_key(&agent_key).await.unwrap();
-
-        // Rotate the active key.
-        let (rotated_identity, rotated_doc) = dht
-            .rotate_active_key(&identity, &document, &*custody)
-            .await
-            .unwrap();
-
-        // Agent key should be preserved in the identity.
-        assert_eq!(rotated_identity.agent_signing_key, Some(agent_key));
-
-        // Document should still have #agent.
-        assert!(rotated_doc.has_agent_key());
-        let agent_vm = rotated_doc
-            .verification_method_by_fragment("agent")
-            .unwrap();
-        let doc_agent_bytes = decode_multibase_key(&agent_vm.public_key_multibase).unwrap();
-        assert_eq!(
-            doc_agent_bytes,
-            <[u8; 32]>::try_from(agent_public.as_bytes()).unwrap()
-        );
-
-        // authentication and assertionMethod should reference both #active and #agent.
-        assert_eq!(rotated_doc.authentication.len(), 2);
-        assert!(
-            rotated_doc
-                .authentication
-                .iter()
-                .any(|r| r.ends_with("#active"))
-        );
-        assert!(
-            rotated_doc
-                .authentication
-                .iter()
-                .any(|r| r.ends_with("#agent"))
-        );
-        assert_eq!(rotated_doc.assertion_method.len(), 2);
-        assert!(
-            rotated_doc
-                .assertion_method
-                .iter()
-                .any(|r| r.ends_with("#active"))
-        );
-        assert!(
-            rotated_doc
-                .assertion_method
-                .iter()
-                .any(|r| r.ends_with("#agent"))
-        );
-
-        // Resolve from DHT and verify.
-        dht.cache().remove(&identity.did).await;
-        let resolved = dht.resolve_did(&identity.did).await.unwrap();
-        assert!(resolved.document.has_agent_key());
-    }
-
-    #[tokio::test]
-    async fn verify_self_certification_works_with_agent_key() {
-        let custody = Arc::new(InMemoryKeyCustody::new());
-        let dht = make_dht_with_custody(&custody);
-
-        let pre_rotation_custody =
-            Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
-        let (identity, document, _pre_rotation_handle) = dht
-            .create_with_agent_key(&*custody, &*pre_rotation_custody)
-            .await
-            .unwrap();
-        dht.publish_document(&identity, &document).await.unwrap();
-
-        // Self-certification only checks #0 (identity key), so it should work
-        // regardless of how many VMs exist.
-        dht.cache().remove(&identity.did).await;
-        let resolved = dht.resolve_did(&identity.did).await.unwrap();
-        verify_self_certification(&identity.did, &resolved.document).unwrap();
-    }
-
     /// DID↔key binding (self-certifying invariant). `verify_self_certification`
     /// MUST reject a `(DID, document)` pair whose `#0` identity key does not
     /// equal the key the DID suffix cryptographically commits to. This is the
@@ -6447,46 +5678,6 @@ mod tests {
         // proving the rejection above is due to the mismatch, not a malformed doc.
         let matched_doc = DidDocument::new(&did_a, &key_a, &key_a, &[0x44u8; 32]);
         verify_self_certification(&did_a, &matched_doc).unwrap();
-    }
-
-    #[tokio::test]
-    async fn migrate_identity_drops_agent_key() {
-        let custody = Arc::new(InMemoryKeyCustody::new());
-        let dht = make_dht_with_custody(&custody);
-
-        // Create identity with agent key via the production constructor.
-        let pre_rotation_custody =
-            Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
-        let (identity, document, pre_rotation_handle) = dht
-            .create_with_agent_key(&*custody, &*pre_rotation_custody)
-            .await
-            .unwrap();
-
-        dht.publish_document(&identity, &document).await.unwrap();
-
-        // Migrate the identity.
-        let rotated_at = 1_700_000_000u64;
-        let MigrationOutcome {
-            new_identity,
-            new_document: new_doc,
-            rotation_event: _event,
-            new_pre_rotation_handle: _new_pre_rotation_handle,
-        } = dht
-            .migrate_identity(
-                &identity,
-                &document,
-                &pre_rotation_handle,
-                &*pre_rotation_custody,
-                &*custody,
-                rotated_at,
-            )
-            .await
-            .unwrap();
-
-        // Migration creates a new identity -- agent key is NOT carried forward.
-        // The agent relationship must be re-established with add_agent_key.
-        assert!(new_identity.agent_signing_key.is_none());
-        assert!(!new_doc.has_agent_key());
     }
 
     /// Records every `publish` call's DID (derived from the public key)
@@ -6656,46 +5847,6 @@ mod tests {
         assert!(
             after_identity.is_ok(),
             "old #0 (identity_key) must be RETAINED after migrate_identity (needed to re-sign old document); got {after_identity:?}"
-        );
-    }
-
-    /// Migration of an identity that carries an `#agent` key MUST
-    /// destroy the old `#agent` handle alongside the old `#active`.
-    #[tokio::test]
-    async fn migrate_identity_destroys_old_agent_key_when_present() {
-        let custody = Arc::new(InMemoryKeyCustody::new());
-        let dht = make_dht_with_custody(&custody);
-
-        let pre_rotation_custody =
-            Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
-        let (identity, document, pre_rotation_handle) = dht
-            .create_with_agent_key(&*custody, &*pre_rotation_custody)
-            .await
-            .unwrap();
-        dht.publish_document(&identity, &document).await.unwrap();
-
-        let old_agent = *identity
-            .agent_signing_key
-            .as_ref()
-            .expect("create_with_agent_key produces an agent handle");
-
-        let rotated_at = 1_700_000_000u64;
-        let _ = dht
-            .migrate_identity(
-                &identity,
-                &document,
-                &pre_rotation_handle,
-                &*pre_rotation_custody,
-                &*custody,
-                rotated_at,
-            )
-            .await
-            .unwrap();
-
-        let after_agent = custody.public_key(&old_agent).await;
-        assert!(
-            matches!(after_agent, Err(scp_platform::PlatformError::KeyNotFound)),
-            "old #agent must be destroyed after migrate_identity; got {after_agent:?}"
         );
     }
 
@@ -7059,7 +6210,7 @@ mod tests {
     async fn initialize_sequence_fails_closed_on_dht_resolve_error() {
         // Regression for the P4 fail-open-on-revocation finding: every caller
         // of `initialize_sequence` is a re-publish path (key rotation,
-        // agent-key add/rotate/remove, migration, node republish). If a
+        // migration, node republish). If a
         // transient DHT resolve failure were swallowed, `best_seq` would stay
         // at its stale stored value (0 with no store), the next publish would
         // republish at seq=1 beneath a live BEP44 record already at seq=N,
@@ -7519,7 +6670,7 @@ mod tests {
         assert_ne!(partial.new_did(), identity.did);
 
         // Step-7 failure invariant: step 7b has NOT run yet, so the OLD
-        // operational keys (`#active`, optionally `#agent`) AND the OLD
+        // operational key (`#active`) AND the OLD
         // `#0` MUST all still be live in operational custody. Verifies
         // the symmetric contract to the step-8-failure test below
         // (which asserts `#active` IS destroyed because step 7b DID
@@ -7535,12 +6686,6 @@ mod tests {
             custody.public_key(&identity.identity_key).await.is_ok(),
             "PublishNew failure must retain OLD #0 (signs the step-8 republish on resume)"
         );
-        if let Some(agent) = identity.agent_signing_key {
-            assert!(
-                custody.public_key(&agent).await.is_ok(),
-                "PublishNew failure must NOT destroy OLD #agent (step 7b hasn't run)"
-            );
-        }
 
         // SHA-256(revealed_key) MUST equal the OLD document's
         // PreRotationCommitment service entry's commitment. The OLD doc
@@ -8053,7 +7198,7 @@ mod tests {
     /// S6: `destroy_old_operational_keys` MUST be idempotent. A
     /// `PublishNew`-phase resume calls this function unconditionally
     /// after step 7 succeeds, even though the original first-pass
-    /// attempt may have already destroyed the OLD `#active` / `#agent`
+    /// attempt may have already destroyed the OLD `#active`
     /// before its step-8 publish failed. Re-invocation must be a no-op
     /// — per-key `KeyNotFound` failures swallow to `tracing::warn!`,
     /// not propagated as `Err`. Pinning test: weakening this contract
@@ -8066,45 +7211,23 @@ mod tests {
         let (identity, _document, _pre_rotation_handle, _pre_rotation_custody) =
             setup_failing_migration_inputs(&custody, &dht).await;
 
-        // Construct an `agent_signing_key` so the function exercises
-        // both `#active` and `#agent` arms of the destroy loop.
-        let agent_handle = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
-        let identity_with_agent = ScpIdentity {
-            identity_key: identity.identity_key,
-            active_signing_key: identity.active_signing_key,
-            agent_signing_key: Some(agent_handle),
-            pre_rotation_commitment: identity.pre_rotation_commitment,
-            did: identity.did.clone(),
-        };
-
-        // First call: both keys live → both destroyed cleanly.
-        destroy_old_operational_keys(&*custody, &identity_with_agent).await;
-        // Sanity-check: both keys are now gone.
+        // First call: the key is live → destroyed cleanly.
+        destroy_old_operational_keys(&*custody, &identity).await;
+        // Sanity-check: the key is now gone.
         assert!(
             matches!(
-                custody
-                    .public_key(&identity_with_agent.active_signing_key)
-                    .await,
+                custody.public_key(&identity.active_signing_key).await,
                 Err(scp_platform::PlatformError::KeyNotFound)
             ),
             "first call MUST have destroyed OLD #active"
         );
-        assert!(
-            matches!(
-                custody
-                    .public_key(identity_with_agent.agent_signing_key.as_ref().unwrap())
-                    .await,
-                Err(scp_platform::PlatformError::KeyNotFound)
-            ),
-            "first call MUST have destroyed OLD #agent"
-        );
 
-        // Second call: both keys already gone — every `destroy_key`
+        // Second call: the key is already gone — every `destroy_key`
         // surfaces `KeyNotFound`. The function MUST swallow them as
         // `tracing::warn!` and return normally (the function's return
         // type is `()`, so any panic / `?` would surface as a panic
         // here). This is the idempotency contract that
         // `run_migration_publish_chain` relies on for resume.
-        destroy_old_operational_keys(&*custody, &identity_with_agent).await;
+        destroy_old_operational_keys(&*custody, &identity).await;
     }
 }

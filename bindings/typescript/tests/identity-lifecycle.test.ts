@@ -1,7 +1,6 @@
 /**
  * Tests for the identity-lifecycle methods on the {@link SCP} class
- * (`identityRotateKey`, `identityMigrate`, `identityAddAgentKey`,
- * `identityRotateAgentKey`, `identityRemoveAgentKey`).
+ * (`identityRotateKey`, `identityMigrate`).
  *
  * These verify the public SCP wrappers added to restore cross-SDK parity with
  * the Python (`identity_rotate_key`, …) and Swift surfaces. Each takes an
@@ -23,7 +22,6 @@
  */
 
 import { describe, expect, it, test } from "bun:test";
-import { IdentityError } from "../src/errors";
 import { Identity } from "../src/identity";
 import type { Bridge, BridgeIdentityHandle } from "../src/internal/bridge";
 import { __setBridgeForTests } from "../src/internal/bridge";
@@ -32,21 +30,12 @@ import { createInMemoryIdentity } from "./harness-custody";
 import { mountMockScp } from "./mock-bridge";
 import { napiSuite } from "./napi-guard";
 
-const LIFECYCLE_METHODS = [
-  "identityRotateKey",
-  "identityMigrate",
-  "identityAddAgentKey",
-  "identityRotateAgentKey",
-  "identityRemoveAgentKey",
-] as const;
+const LIFECYCLE_METHODS = ["identityRotateKey", "identityMigrate"] as const;
 
 /** Bridge method names on the `Bridge` interface for each lifecycle wrapper. */
 const BRIDGE_METHOD: Record<(typeof LIFECYCLE_METHODS)[number], keyof Bridge> = {
   identityRotateKey: "identityRotateKey",
   identityMigrate: "identityMigrate",
-  identityAddAgentKey: "identityAddAgentKey",
-  identityRotateAgentKey: "identityRotateAgentKey",
-  identityRemoveAgentKey: "identityRemoveAgentKey",
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -191,22 +180,6 @@ suite.describe("Real NAPI identity lifecycle", () => {
       }
     });
 
-    test("agent-key lifecycle: add, rotate, remove round-trips", async () => {
-      const scp = new SCP({ storage: { type: "in_memory" } });
-      try {
-        const identity = await createInMemoryIdentity(scp);
-        const withAgent = await scp.identityAddAgentKey(identity);
-        expect(withAgent.did).toBe(identity.did);
-        const rotated = await scp.identityRotateAgentKey(withAgent);
-        expect(rotated.did).toBe(identity.did);
-        const removed = await scp.identityRemoveAgentKey(rotated);
-        expect(removed).toBeInstanceOf(Identity);
-        expect(removed.did).toBe(identity.did);
-      } finally {
-        await scp.shutdown(1);
-      }
-    });
-
     test("migrate returns an Identity with a NEW DID (spec §9.12)", async () => {
       const scp = new SCP({ storage: { type: "in_memory" } });
       try {
@@ -219,29 +192,6 @@ suite.describe("Real NAPI identity lifecycle", () => {
         // Migration must produce a rotation event callers MUST distribute (spec §9.12)
         expect(typeof migrated.rotationEventJson).toBe("string");
         expect(migrated.rotationEventJson?.length).toBeGreaterThan(0);
-      } finally {
-        await scp.shutdown(1);
-      }
-    });
-
-    test("migrate drops the #agent key — identityRemoveAgentKey throws on migrated identity", async () => {
-      const scp = new SCP({ storage: { type: "in_memory" } });
-      try {
-        // Start with an identity that has an #agent key.
-        const identity = await scp.identityAddAgentKey(await createInMemoryIdentity(scp));
-        const migrated = await scp.identityMigrate(identity);
-        expect(migrated).toBeInstanceOf(Identity);
-        // Migration MUST have dropped the #agent key from the new DID document
-        // (spec §9.12). Attempting to remove a non-existent agent key produces
-        // IdentityError (Rust: IdentityError::AgentKeyNotFound).
-        let threw = false;
-        try {
-          await scp.identityRemoveAgentKey(migrated);
-        } catch (err) {
-          threw = true;
-          expect(err).toBeInstanceOf(IdentityError);
-        }
-        expect(threw).toBe(true);
       } finally {
         await scp.shutdown(1);
       }

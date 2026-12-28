@@ -1068,25 +1068,14 @@ mod tests {
             ("unknown", VALID_7005),
         ] {
             let scp = scp_test();
-            for (entry, outcome) in [
-                (
-                    "identity_create",
-                    create_outcome(rt.block_on(scp.identity_create(custody.to_owned(), None))),
-                ),
-                (
-                    "identity_create_with_agent_key",
-                    create_outcome(
-                        rt.block_on(scp.identity_create_with_agent_key(custody.to_owned())),
-                    ),
-                ),
-            ] {
-                assert_eq!(outcome.0, want, "{entry}({custody}): {}", outcome.1);
-                assert!(
-                    outcome.1.contains(ACCEPTED_CUSTODY),
-                    "{entry}({custody}): {}",
-                    outcome.1
-                );
-            }
+            let outcome =
+                create_outcome(rt.block_on(scp.identity_create(custody.to_owned(), None)));
+            assert_eq!(outcome.0, want, "identity_create({custody}): {}", outcome.1);
+            assert!(
+                outcome.1.contains(ACCEPTED_CUSTODY),
+                "identity_create({custody}): {}",
+                outcome.1
+            );
         }
     }
 
@@ -1107,14 +1096,10 @@ mod tests {
             .block_on(scp.identity_create("in_memory".to_owned(), Some(vec![7u8; 32])))
             .expect("seeded in_memory custody on a testing build");
         assert_eq!(seeded.custody_type(), "in_memory");
-        let agent = rt
-            .block_on(scp.identity_create_with_agent_key("in_memory".to_owned()))
-            .expect("in_memory agent-key identity on a testing build");
-        assert_eq!(agent.custody_type(), "in_memory");
     }
 
     /// A shipped (no-`testing`) build rejects `"in_memory"` at the boundary with
-    /// `SCP-IDENT-1008`, on both entry points that take a custody string, rather
+    /// `SCP-IDENT-1008` on the entry point that takes a custody string, rather
     /// than admitting a custody kind whose only backing implementation the
     /// feature severs. This is the shipped half of the severance. Job
     /// rust-build-uniffi-production names this test in its `-E` filter and runs
@@ -1127,35 +1112,23 @@ mod tests {
 
         let rt = runtime();
         let scp = scp_test();
-        for (entry, outcome) in [
-            (
-                "identity_create",
-                create_outcome(rt.block_on(scp.identity_create("in_memory".to_owned(), None))),
-            ),
-            (
-                "identity_create_with_agent_key",
-                create_outcome(
-                    rt.block_on(scp.identity_create_with_agent_key("in_memory".to_owned())),
-                ),
-            ),
-        ] {
-            assert_eq!(
-                outcome.0,
-                scp_ffi_common::error_codes::IDENT_1008,
-                "{entry}: expected the custody-unavailable code SCP-IDENT-1008: {}",
-                outcome.1
-            );
-            assert!(
-                outcome.1.contains(ACCEPTED_CUSTODY),
-                "{entry}: {}",
-                outcome.1
-            );
-        }
+        let outcome =
+            create_outcome(rt.block_on(scp.identity_create("in_memory".to_owned(), None)));
+        assert_eq!(
+            outcome.0,
+            scp_ffi_common::error_codes::IDENT_1008,
+            "identity_create: expected the custody-unavailable code SCP-IDENT-1008: {}",
+            outcome.1
+        );
+        assert!(
+            outcome.1.contains(ACCEPTED_CUSTODY),
+            "identity_create: {}",
+            outcome.1
+        );
     }
 
     /// `"encrypted_file"` on a `testing` build opens `$HOME/.scp/keys.bin`
-    /// under `SCP_KEY_PASSPHRASE` and mints the identity over it, on both entry
-    /// points that take a custody string. A bad variable is `SCP-VALID-7001`,
+    /// under `SCP_KEY_PASSPHRASE` and mints the identity over it. A bad variable is `SCP-VALID-7001`,
     /// and a key directory or key file this process cannot open is
     /// `SCP-IDENT-1008` (`.docs/standards/sdk-common.md` §Custody request).
     ///
@@ -1171,22 +1144,16 @@ mod tests {
         use std::ffi::OsStr;
 
         if let Some(case) = test_env::child_case() {
-            // (uses identity_create_with_agent_key, expected code or None for success)
-            let (agent_key, want) = match case.as_str() {
-                "create" => (false, None),
-                "agent key" => (true, None),
-                "wrong passphrase" | "HOME names a file" => (false, Some(IDENT_1008)),
-                "relative HOME" => (false, Some(VALID_7001)),
-                "unset passphrase" => (true, Some(VALID_7001)),
+            // The expected code, or None for success.
+            let want = match case.as_str() {
+                "create" => None,
+                "wrong passphrase" | "HOME names a file" => Some(IDENT_1008),
+                "relative HOME" | "unset passphrase" => Some(VALID_7001),
                 other => panic!("unknown case {other}"),
             };
             let rt = runtime();
             let scp = scp_test();
-            let result = if agent_key {
-                rt.block_on(scp.identity_create_with_agent_key("encrypted_file".to_owned()))
-            } else {
-                rt.block_on(scp.identity_create("encrypted_file".to_owned(), None))
-            };
+            let result = rt.block_on(scp.identity_create("encrypted_file".to_owned(), None));
             match want {
                 None => {
                     let identity = result.unwrap_or_else(|e| panic!("{case}: {e:?}"));
@@ -1203,13 +1170,11 @@ mod tests {
 
         let base = tempfile::tempdir().expect("tempdir");
         let home_create = base.path().join("create");
-        let home_agent = base.path().join("agent");
         let home_is_a_file = base.path().join("plain-file");
         std::fs::write(&home_is_a_file, b"not a directory").expect("write plain file");
         let passphrase = OsStr::new("encrypted-file-test-passphrase");
-        let cases: [(&str, &OsStr, Option<&OsStr>); 6] = [
+        let cases: [(&str, &OsStr, Option<&OsStr>); 5] = [
             ("create", home_create.as_os_str(), Some(passphrase)),
-            ("agent key", home_agent.as_os_str(), Some(passphrase)),
             (
                 "wrong passphrase",
                 home_create.as_os_str(),
@@ -1235,14 +1200,12 @@ mod tests {
                 &[("HOME", Some(home)), ("SCP_KEY_PASSPHRASE", passphrase)],
             );
         }
-        for home in [&home_create, &home_agent] {
-            let key_file = home.join(".scp").join("keys.bin");
-            assert!(
-                key_file.is_file(),
-                "a create must make {}",
-                key_file.display()
-            );
-        }
+        let key_file = home_create.join(".scp").join("keys.bin");
+        assert!(
+            key_file.is_file(),
+            "a create must make {}",
+            key_file.display()
+        );
         assert!(
             !std::path::Path::new("relative-home").exists(),
             "a refused relative HOME must create no directory under the working directory"

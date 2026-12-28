@@ -480,16 +480,6 @@ ALIASES: dict[tuple[str, str], dict[str, list[str]]] = {
         "typescript": ["mcpClientConnectStdio", "mcpClientConnectSse"],
         "swift": ["McpClient", "connect"],
     },
-    # Identity -- Swift uses bare method names without domain prefix
-    ("Identity", "add_agent_key"): {
-        "swift": ["addAgentKey"],
-    },
-    ("Identity", "rotate_agent_key"): {
-        "swift": ["rotateAgentKey"],
-    },
-    ("Identity", "remove_agent_key"): {
-        "swift": ["removeAgentKey"],
-    },
     # Identity -- identity_remove / identity_remove_if_present already carry the
     # domain prefix in the op name itself; the auto-generated domain_snake form
     # would be 'identity_identity_remove' (double-prefix), so explicit aliases
@@ -1769,7 +1759,7 @@ def _check_operation_in_sdk(
 
     # NOTE: The candidate list includes bare op_name/camelCase/PascalCase.
     # These are necessary because Swift/Kotlin SDKs use bare method names
-    # (e.g. Swift: `addAgentKey`, Kotlin: `isMember`) rather than
+    # (e.g. Swift: `rotateKey`, Kotlin: `isMember`) rather than
     # domain-prefixed forms. The tradeoff is that a fabricated op whose name
     # collides with an unrelated SDK symbol will pass the gate — this is the
     # name-existence vs name-resolution limitation documented in

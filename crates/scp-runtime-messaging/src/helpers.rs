@@ -830,7 +830,7 @@ pub async fn send_message(
         )?;
     }
 
-    // ADR-039: pair the signer with its persona into a single
+    // Pair the signer with its verification method into a single
     // `MessageSigner` up front — both the broadcast envelope build and the
     // encrypted stamp+sign site below read the signer and the stamped
     // verification method from this one value, so they cannot disagree. The
@@ -838,7 +838,6 @@ pub async fn send_message(
     // reaches here without one.
     let signer = match signing_key_id {
         SigningKeyId::Active => MessageSigner::Active(signer),
-        SigningKeyId::Agent => MessageSigner::Agent(signer),
     };
 
     // ADR-049 §9 Class-S cell seam: the pre-economy gate runs through the
@@ -2307,9 +2306,7 @@ pub async fn finalize_send(
 /// transport failure is logged but never rolls back the just-completed
 /// application send, because the checkpoint is an independent
 /// consistency-monitoring artifact, not part of the message's delivery
-/// guarantee. An agent-persona send builds no checkpoint, because a
-/// checkpoint is stamped `#active` and only the `#active` key may sign it.
-/// A refused or timed-out checkpoint sign is logged the same way
+/// guarantee. A refused or timed-out checkpoint sign is logged the same way
 /// and leaves the §9.9.3 thresholds armed, so the next send retries it; the
 /// checkpoint fields change only after the signature exists.
 async fn create_and_broadcast_checkpoint_if_due(
@@ -2320,13 +2317,8 @@ async fn create_and_broadcast_checkpoint_if_due(
     signer: MessageSigner<'_>,
     now: u64,
 ) {
-    // A checkpoint is stamped `#active` (ADR-039), so only the `#active` key may
-    // sign it: the key comes out of the same variant as the stamp. After an
-    // agent-persona send the §9.9.3 thresholds stay armed, and the next
-    // `#active` operation builds the due checkpoint.
-    let MessageSigner::Active(signer) = signer else {
-        return;
-    };
+    // A checkpoint is stamped `#active`, and the `#active` key signs it.
+    let signer = signer.signer();
     // Build + retain the checkpoint through the non-persisting Class-C view
     // (coalesced — the run loop persists on `mutated`). The `&mut view` borrow
     // ends before the shared-`&` `send_checkpoint` read below (NLL).

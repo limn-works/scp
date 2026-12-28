@@ -85,23 +85,18 @@ final class CustodyTypeTests: XCTestCase {
     }
 
     /// Strings outside the vocabulary, including the retired `platform`,
-    /// `software`, `file` and `callback`, are `SCP-VALID-7005` on both
-    /// entry points.
+    /// `software`, `file` and `callback`, are `SCP-VALID-7005`.
     func testStringsOutsideTheVocabularyAreValid7005() async {
         for custody in ["platform", "software", "file", "callback", "EncryptedFile"] {
             let create = await errorCode {
                 try await self.scp.inner.identityCreate(custody: custody, testingSeed: nil)
             }
             XCTAssertEqual(create, "SCP-VALID-7005", "identityCreate(\(custody))")
-            let agent = await errorCode {
-                try await self.scp.inner.identityCreateWithAgentKey(custody: custody)
-            }
-            XCTAssertEqual(agent, "SCP-VALID-7005", "identityCreateWithAgentKey(\(custody))")
         }
     }
 
-    /// `osKeystore` needs a `KeyCustodyProvider`, which neither method takes,
-    /// so both answer it with `SCP-IDENT-1003` naming the method that does.
+    /// `osKeystore` needs a `KeyCustodyProvider`, which `identityCreate` does
+    /// not take, so it answers with `SCP-IDENT-1003` naming the method that does.
     func testOsKeystoreWithoutAProviderIsIdent1003() async throws {
         do {
             _ = try await scp.identityCreate(custody: .osKeystore)
@@ -110,10 +105,6 @@ final class CustodyTypeTests: XCTestCase {
             XCTAssertEqual(code, "SCP-IDENT-1003")
             XCTAssertTrue(msg.contains("identity_create_with_custody"), msg)
         }
-        let agent = await errorCode {
-            try await self.scp.identityCreateWithAgentKey(custody: .osKeystore)
-        }
-        XCTAssertEqual(agent, "SCP-IDENT-1003")
     }
 
     /// The bridge answers a testing seed with either `CustodyType` case with
@@ -129,8 +120,8 @@ final class CustodyTypeTests: XCTestCase {
         }
     }
 
-    /// The harness's raw `in_memory` string creates an identity through both
-    /// bridge methods on the testing build, and the handle reports the
+    /// The harness's raw `in_memory` string creates an identity on the
+    /// testing build, and the handle reports the
     /// request value. The same seed yields the same verifying key on two
     /// instances and a different seed yields another key, so the helper
     /// passes its seed through to the bridge.
@@ -138,8 +129,6 @@ final class CustodyTypeTests: XCTestCase {
         let identity = try await createInMemoryIdentity(scp)
         XCTAssertEqual(identity.custodyType(), "in_memory")
         XCTAssertFalse(identity.verifyingKey()?.isEmpty ?? true)
-        let agent = try await createInMemoryIdentityWithAgentKey(scp)
-        XCTAssertEqual(agent.custodyType(), "in_memory")
 
         let seed = Data(repeating: 9, count: 32)
         let first = try await createInMemoryIdentity(scp, seed: seed)
@@ -153,7 +142,7 @@ final class CustodyTypeTests: XCTestCase {
     }
 
     /// `encryptedFile` opens `$HOME/.scp/keys.bin` under `SCP_KEY_PASSPHRASE`
-    /// through both methods, and the handle reports the request value. A
+    /// and the handle reports the request value. A
     /// missing passphrase is `SCP-VALID-7001`, and a key file sealed under
     /// another passphrase is `SCP-IDENT-1008`. XCTest runs these methods
     /// serially, and the variables are restored before the method returns.
@@ -162,7 +151,6 @@ final class CustodyTypeTests: XCTestCase {
         let base = fileManager.temporaryDirectory
             .appendingPathComponent("scp-custody-\(UUID().uuidString)")
         let createHome = base.appendingPathComponent("create")
-        let agentHome = base.appendingPathComponent("agent")
         let savedHome = getenv("HOME").map { String(cString: $0) }
         let savedPassphrase = getenv("SCP_KEY_PASSPHRASE").map { String(cString: $0) }
         defer {
@@ -187,11 +175,6 @@ final class CustodyTypeTests: XCTestCase {
         let keyFile = createHome.appendingPathComponent(".scp/keys.bin")
         XCTAssertTrue(fileManager.fileExists(atPath: keyFile.path), keyFile.path)
 
-        setenv("HOME", agentHome.path, 1)
-        let agent = try await scp.identityCreateWithAgentKey(custody: .encryptedFile)
-        XCTAssertEqual(agent.custodyType(), "encrypted_file")
-
-        setenv("HOME", createHome.path, 1)
         setenv("SCP_KEY_PASSPHRASE", "another-passphrase", 1)
         let wrongPassphrase = await errorCode {
             try await self.scp.identityCreate(custody: .encryptedFile)
@@ -200,7 +183,7 @@ final class CustodyTypeTests: XCTestCase {
 
         unsetenv("SCP_KEY_PASSPHRASE")
         let noPassphrase = await errorCode {
-            try await self.scp.identityCreateWithAgentKey(custody: .encryptedFile)
+            try await self.scp.identityCreate(custody: .encryptedFile)
         }
         XCTAssertEqual(noPassphrase, "SCP-VALID-7001")
     }

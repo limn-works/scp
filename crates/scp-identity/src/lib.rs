@@ -20,18 +20,16 @@
 //!
 //! # Key Separation
 //!
-//! SCP separates four key roles (three verification methods per ADR-039):
+//! SCP separates three key roles (two verification methods):
 //! 1. **Identity Key (`#0`)** — Derives the DID string. Highest-security custody
 //!    (hardware-backed). Used only for DID document updates. Never rotates.
-//! 2. **Active Signing Key (`#active`)** — Human's operational key. Used for MLS,
-//!    envelopes, UCANs. Rotatable via Layer 1 rotation.
-//! 3. **Agent Signing Key (`#agent`)** — Optional. Software-held key for autonomous
-//!    agent operations. Rotatable independently. Generated only when agent
-//!    delegation is needed. See ADR-039.
-//! 4. **Pre-Rotation Key** — Cold/offline custody. Provides the commitment
+//! 2. **Active Signing Key (`#active`)** — The identity's operational key. Used
+//!    for MLS, envelopes, UCANs. Rotatable via Layer 1 rotation.
+//! 3. **Pre-Rotation Key** — Cold/offline custody. Provides the commitment
 //!    for identity migration.
 //!
-//! See ADR-003 and ADR-039 in `.docs/adrs/phase-1.md` for the full design.
+//! ADR-063 leaves an identity one operational role, `#active`, and no agent
+//! key. See ADR-003 in `.docs/adrs/phase-1.md` and ADR-063 in `.docs/adrs/`.
 
 pub mod backend;
 pub mod cache;

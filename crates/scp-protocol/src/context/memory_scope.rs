@@ -215,8 +215,8 @@ pub struct PlatformAttestation {
 /// Publishable key destruction attestation per spec §9.15.
 ///
 /// Published to relays after context key destruction. Signed by the
-/// member's Identity Key (`#0`) or Active Signing Key (`#active`) — NOT
-/// the Agent Signing Key (`#agent`, ADR-039). The signature remains
+/// member's Identity Key (`#0`) or Active Signing Key (`#active`). The
+/// signature remains
 /// verifiable after context keys are destroyed because it is bound to the
 /// identity key, not the context key material.
 ///

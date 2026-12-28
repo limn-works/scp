@@ -63,9 +63,9 @@ function installScpidStubs(native: MockNativeScp, identityDid = TEST_DID): void 
     const did = didArg as string;
     const signingKeyId = keyArg as string;
     const challengeJson = challengeArg as string;
-    if (signingKeyId !== "#active" && signingKeyId !== "#agent") {
+    if (signingKeyId !== "#active") {
       throw new Error(
-        `[SCP-IDENT-1034] unsupported signing_key_id: ${signingKeyId}; expected '#active' or '#agent'`,
+        `[SCP-IDENT-1034] unsupported signing_key_id: ${signingKeyId}; expected '#active'`,
       );
     }
     const challenge = JSON.parse(challengeJson) as ScpIdChallenge;
@@ -182,17 +182,10 @@ describe("scpid roundtrip", () => {
     expect(() => scp.scpidSign(identity.did, "#owner", challengeJson)).toThrow(/SCP-IDENT-1034/);
   });
 
-  it("works with #agent signing key", async () => {
+  it("rejects the #agent signing key id", async () => {
     const identity = await createInMemoryIdentity(scp);
-    const challengeJson = scp.scpidChallenge("https://agent-service.example.com", 60);
-    const responseJson = scp.scpidSign(identity.did, "#agent", challengeJson);
-    const response = JSON.parse(responseJson) as ScpIdResponse;
-    expect(response.signing_key_id).toBe("#agent");
-
-    const authJson = scp.scpidVerify(responseJson, challengeJson);
-    const auth = JSON.parse(authJson) as { did: string; signing_key_id: string };
-    expect(auth.did).toBe(identity.did);
-    expect(auth.signing_key_id).toBe("#agent");
+    const challengeJson = scp.scpidChallenge("https://example.com", 60);
+    expect(() => scp.scpidSign(identity.did, "#agent", challengeJson)).toThrow(/SCP-IDENT-1034/);
   });
 });
 

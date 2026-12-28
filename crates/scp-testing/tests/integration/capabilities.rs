@@ -24,7 +24,6 @@ use scp_core::crypto::ucan::validate::{
     TokenNbCaveatResolver, ValidationContext,
 };
 use scp_core::crypto::ucan::{Attenuation, UcanError, UcanHeader, UcanPayload};
-use scp_did::SigningKeyId;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::traits::{KeyCustody, KeyType};
 
@@ -78,17 +77,8 @@ async fn ucan_header_defaults() {
 
 #[tokio::test]
 async fn ucan_header_with_kid() {
-    let header = UcanHeader::with_kid("#agent");
-    assert_eq!(header.kid, Some("#agent".to_owned()));
-    assert_eq!(header.signing_key_id(), SigningKeyId::Agent);
-
-    // #active kid returns Active
     let active_header = UcanHeader::with_kid("#active");
-    assert_eq!(active_header.signing_key_id(), SigningKeyId::Active);
-
-    // No kid defaults to Active
-    let default_header = UcanHeader::new();
-    assert_eq!(default_header.signing_key_id(), SigningKeyId::Active);
+    assert_eq!(active_header.kid, Some("#active".to_owned()));
 }
 
 // ---------------------------------------------------------------------------
@@ -584,7 +574,7 @@ async fn broken_delegation_chain() {
         not_before: None,
         proofs: vec![root_cid.clone()],
         facts: None,
-        key_scope: Some("#active".to_owned()), // allow self-delegation
+        key_scope: Some(scp_did::SigningKeyId::Active), // allow self-delegation
         signing_key_id: None,
         ceiling: Some(ceiling.clone()),
         caveats: None,

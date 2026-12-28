@@ -1374,28 +1374,6 @@ export class SCP {
   }
 
   /**
-   * Same as {@link SCP.identityCreate}, and the identity also carries an agent key.
-   *
-   * @throws IdentityError `SCP-IDENT-1116` when `custody` is `undefined` or
-   *   `null`, before any bridge call.
-   * @throws ValidationError `SCP-VALID-7005` when `custody` is not a string,
-   *   or names no custody request.
-   * @throws The other errors {@link SCP.identityCreate} throws, for the same
-   *   custody values.
-   */
-  async identityCreateWithAgentKey(custody: CustodyType): Promise<Identity> {
-    requireCustody("identityCreateWithAgentKey", custody);
-    try {
-      const raw = await (
-        this.#native.identityCreateWithAgentKey as (c: string) => Promise<unknown>
-      )(custody);
-      return Identity._fromHandle(this, raw);
-    } catch (err) {
-      throw mapBridgeError(err);
-    }
-  }
-
-  /**
    * Create a DID whose key material lives in a caller-provided custody backend:
    * custody `"os_keystore"` (spec `03-identity.md` §3.2.2), which the returned
    * identity's `custodyType` reports.
@@ -1522,61 +1500,6 @@ export class SCP {
     try {
       const bridge = await getBridge(this);
       const raw = await bridge.identityMigrate(rawIdentity);
-      return Identity._fromHandle(this, raw);
-    } catch (err) {
-      throw mapBridgeError(err);
-    }
-  }
-
-  /**
-   * Adds an `#agent` delegation key to an identity's DID document (spec §9.12,
-   * ADR-003), enabling agent-scoped capability delegation distinct from the
-   * human-bound `#active` key.
-   *
-   * @param identity The identity to add an agent key to.
-   * @returns The updated {@link Identity}.
-   */
-  async identityAddAgentKey(identity: Identity): Promise<Identity> {
-    const rawIdentity = identityHandle("identityAddAgentKey", "identity", identity);
-    try {
-      const bridge = await getBridge(this);
-      const raw = await bridge.identityAddAgentKey(rawIdentity);
-      return Identity._fromHandle(this, raw);
-    } catch (err) {
-      throw mapBridgeError(err);
-    }
-  }
-
-  /**
-   * Rotates the `#agent` delegation key for an identity, retiring the prior
-   * agent key and publishing the updated DID document (spec §9.12, ADR-003).
-   *
-   * @param identity The identity whose `#agent` key to rotate.
-   * @returns The updated {@link Identity}.
-   */
-  async identityRotateAgentKey(identity: Identity): Promise<Identity> {
-    const rawIdentity = identityHandle("identityRotateAgentKey", "identity", identity);
-    try {
-      const bridge = await getBridge(this);
-      const raw = await bridge.identityRotateAgentKey(rawIdentity);
-      return Identity._fromHandle(this, raw);
-    } catch (err) {
-      throw mapBridgeError(err);
-    }
-  }
-
-  /**
-   * Removes the `#agent` delegation key from an identity's DID document
-   * (spec §9.12, ADR-003), revoking agent-scoped delegation for this DID.
-   *
-   * @param identity The identity whose `#agent` key to remove.
-   * @returns The updated {@link Identity}.
-   */
-  async identityRemoveAgentKey(identity: Identity): Promise<Identity> {
-    const rawIdentity = identityHandle("identityRemoveAgentKey", "identity", identity);
-    try {
-      const bridge = await getBridge(this);
-      const raw = await bridge.identityRemoveAgentKey(rawIdentity);
       return Identity._fromHandle(this, raw);
     } catch (err) {
       throw mapBridgeError(err);
