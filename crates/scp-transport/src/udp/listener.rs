@@ -1806,6 +1806,16 @@ mod tests {
         handle.shutdown();
     }
 
+    /// Waits until a datagram is queued on the non-blocking `socket`: macOS can deliver
+    /// one shortly after `send_to` returns.
+    fn wait_for_datagram(socket: &std::net::UdpSocket) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while socket.peek_from(&mut [0; 8]).is_err() {
+            assert!(Instant::now() < deadline, "the datagram must arrive");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// A client's own socket receives any client's datagrams between its `bind` and
     /// its `connect`, and tokio learns of a datagram on the main socket only when the
     /// runtime polls. Neither may cost a client part of its hello.
@@ -1813,24 +1823,35 @@ mod tests {
     async fn datagrams_queued_on_either_socket_reach_their_own_client() {
         let localhost = SocketAddr::from(([127, 0, 0, 1], 0));
         let bind = || std::net::UdpSocket::bind(localhost).unwrap();
-        let (a, b, own) = (bind(), bind(), bind());
-        let main = create_listener_socket(localhost).unwrap();
-        // tokio now takes the main socket for empty until the runtime polls again.
-        assert!(main.try_recv_from(&mut [0; 8]).is_err());
+        for new_client_reached_main in [true, false] {
+            let (new, other, own) = (bind(), bind(), bind());
+            let main = create_listener_socket(localhost).unwrap();
+            // tokio now takes the main socket for empty until the runtime polls again.
+            assert!(main.try_recv_from(&mut [0; 8]).is_err());
+            let main: std::net::UdpSocket =
+                socket2::SockRef::from(&main).try_clone().unwrap().into();
+            own.set_nonblocking(true).unwrap();
 
-        a.send_to(b"a1", main.local_addr().unwrap()).unwrap();
-        b.send_to(b"b1", main.local_addr().unwrap()).unwrap();
-        a.send_to(b"a2", own.local_addr().unwrap()).unwrap();
-        b.send_to(b"b2", own.local_addr().unwrap()).unwrap();
-        let (addr_a, addr_b) = (a.local_addr().unwrap(), b.local_addr().unwrap());
-        own.connect(addr_a).unwrap();
+            // One datagram per socket, so that a wait covers all that was sent to it.
+            let (new_to, other_to) = if new_client_reached_main {
+                (&main, &own)
+            } else {
+                (&own, &main)
+            };
+            new.send_to(b"new", new_to.local_addr().unwrap()).unwrap();
+            other
+                .send_to(b"other", other_to.local_addr().unwrap())
+                .unwrap();
+            wait_for_datagram(&main);
+            wait_for_datagram(&own);
+            let new_addr = new.local_addr().unwrap();
+            own.connect(new_addr).unwrap();
 
-        let main = socket2::SockRef::from(&main).try_clone().unwrap().into();
-        let mut backlog = Backlog::new();
-        let taken = take_datagrams_of(&main, &own, addr_a, &mut backlog, 64).unwrap();
-        assert_eq!(taken, [b"a1", b"a2"]);
-        let left = [(b"b1".to_vec(), addr_b), (b"b2".to_vec(), addr_b)];
-        assert_eq!(backlog, left);
+            let mut backlog = Backlog::new();
+            let taken = take_datagrams_of(&main, &own, new_addr, &mut backlog, 64).unwrap();
+            assert_eq!(taken, [b"new"]);
+            assert_eq!(backlog, [(b"other".to_vec(), other.local_addr().unwrap())]);
+        }
     }
 
     #[tokio::test]
