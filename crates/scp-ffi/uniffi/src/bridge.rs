@@ -37439,7 +37439,9 @@ mod tests {
             TreeKeyError::ActiveKeyInvalid,
             TreeKeyError::SignatureInvalid,
             TreeKeyError::LeafKeyHashMismatch,
-            TreeKeyError::LeafSignaturePending,
+            TreeKeyError::LeafKeyInvalid,
+            TreeKeyError::LeafSignatureInvalid,
+            TreeKeyError::ActiveSignaturePending,
             TreeKeyError::EpochMismatch {
                 envelope_epoch: 2,
                 epoch: 1,
@@ -37462,7 +37464,9 @@ mod tests {
                 | TreeKeyError::ActiveKeyInvalid
                 | TreeKeyError::SignatureInvalid
                 | TreeKeyError::LeafKeyHashMismatch
-                | TreeKeyError::LeafSignaturePending
+                | TreeKeyError::LeafKeyInvalid
+                | TreeKeyError::LeafSignatureInvalid
+                | TreeKeyError::ActiveSignaturePending
                 | TreeKeyError::EpochMismatch { .. }
                 | TreeKeyError::PreimageUnencodable
                 | TreeKeyError::ContextMismatch

@@ -550,7 +550,7 @@ pub(in crate::context) fn xctx_nonce_dedup_snapshot(
 pub(in crate::context) fn caveat_counters_snapshot(
     state: &PerContextState,
 ) -> std::collections::HashMap<String, scp_protocol::trust::caveat_counters::CaveatCounters> {
-    state.class_s.caveat_counters.clone()
+    state.class_s.caveat_counters.records().clone()
 }
 
 /// Project

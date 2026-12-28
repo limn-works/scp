@@ -32,7 +32,9 @@ use crate::crypto::ucan::spending::{SpendingError, check_spending_capability};
 use crate::economy::budget::{BudgetError, MemberBudgetTracker};
 use crate::economy::types::{Amount, PaymentAdapterRef};
 use crate::trust::CaveatKind;
-use crate::trust::caveat_counters::{CaveatCounters, ConsumedCounters, StagedCounters};
+use crate::trust::caveat_counters::{
+    CaveatCounterLedger, CaveatCounters, ConsumedCounters, StagedCounters, StagedRecords,
+};
 use crate::trust::caveats::{CheckInvocationError, InvocationCaveatBinding, InvocationCaveats};
 
 /// The authorization layer a [`GuardDenial`] names (§7.3.8 order).
@@ -204,7 +206,7 @@ impl<'a> ValueVerdict<'a> {
             binding,
             cost: call.cost,
             now_secs: call.now_secs,
-            result: binding.caveats.check_invocation_local(
+            result: binding.caveats().check_invocation_local(
                 call.input,
                 call.cost,
                 negotiated_adapter,
@@ -246,9 +248,9 @@ impl CounterVerdict {
     /// refusal at any level stages nothing at any level. A chain with no
     /// counter-bearing cap admits and stages nothing.
     #[must_use]
-    pub fn consume_on<'a, S: std::hash::BuildHasher>(
+    pub fn consume_on<'a>(
         value: ValueVerdict<'a>,
-        records: &std::collections::HashMap<String, CaveatCounters, S>,
+        records: &CaveatCounterLedger,
     ) -> (PresentedCaveats<'a>, Option<StagedCounters>) {
         let ValueVerdict {
             binding,
@@ -257,19 +259,19 @@ impl CounterVerdict {
             result,
         } = value;
         let presented = |counters| PresentedCaveats {
-            caveats: &binding.caveats,
+            caveats: binding.caveats(),
             value: result,
             counters,
         };
-        if !binding.caveats.has_counter_bearing_caveat() && binding.ancestors.is_empty() {
+        if !binding.caveats().has_counter_bearing_caveat() && binding.ancestors().is_empty() {
             return (presented(Self(CounterState::Admit)), None);
         }
         // The presenting token first, then each ancestor; the token's staged
         // record names the ancestors so a release reaches the same set
         // (`release_chain`).
-        let holders = std::iter::once((binding.ucan_cid.as_str(), &binding.caveats)).chain(
+        let holders = std::iter::once((binding.ucan_cid(), binding.caveats())).chain(
             binding
-                .ancestors
+                .ancestors()
                 .iter()
                 .map(|cap| (cap.ucan_cid.as_str(), &cap.caveats)),
         );
@@ -307,9 +309,9 @@ impl CounterVerdict {
             if let Err(exhausted) = consumed {
                 return (presented(Self(CounterState::Exhausted(exhausted))), None);
             }
-            if cid == binding.ucan_cid {
+            if cid == binding.ucan_cid() {
                 record.chain_ancestors = binding
-                    .ancestors
+                    .ancestors()
                     .iter()
                     .map(|cap| cap.ucan_cid.clone())
                     .collect();
@@ -338,13 +340,12 @@ impl CounterVerdict {
     /// # Errors
     ///
     /// The counter that refused; nothing is staged at any level.
-    pub fn reserve_at_stream_open<S: std::hash::BuildHasher>(
-        records: &std::collections::HashMap<String, CaveatCounters, S>,
+    pub fn reserve_at_stream_open(
+        records: &CaveatCounterLedger,
         binding: &InvocationCaveatBinding,
         cost: Amount,
         now_secs: u64,
-    ) -> Result<Vec<(String, CaveatCounters)>, crate::trust::caveat_counters::CounterExhausted>
-    {
+    ) -> Result<StagedRecords, crate::trust::caveat_counters::CounterExhausted> {
         let value = ValueVerdict {
             binding,
             cost,
@@ -616,7 +617,7 @@ impl<'a> StreamCaveats<'a> {
     #[must_use]
     pub fn reserved_at_open(value: ValueVerdict<'a>) -> Self {
         Self {
-            caveats: &value.binding.caveats,
+            caveats: value.binding.caveats(),
             value: value.result,
         }
     }

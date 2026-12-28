@@ -1,11 +1,12 @@
 //! SCP-407 criterion 5: a governance leaf signature under the committer's
-//! leaf, with the criterion 4 tests.
+//! leaf, with the criterion 4 tests. A member's leaf names its signature
+//! field by digest (PQ-008 criterion 6); the composite `#active` check is the
+//! PQ-014 gap.
 
 use std::collections::BTreeMap;
 
-use scp_crypto::p256::{P256SecretKey, sign_prehash_rfc6979};
 use scp_did::Identifier;
-use scp_event_log::leaf::{Actor, ContextLeafInputs};
+use scp_event_log::leaf::{Actor, ContextLeafInputs, MemberLeafInputs};
 use scp_event_log::{EventPayload, EventType};
 
 use super::*;
@@ -18,20 +19,15 @@ fn id(n: u8) -> Identifier {
     Identifier::from_bytes([n; 32])
 }
 
-/// Key `n`: the scalar `[n; 32]`.
-fn key(n: u8) -> TestResult<P256SecretKey> {
-    Ok(P256SecretKey::from_scalar_bytes(&[n; 32])?)
-}
-
-/// The entry of `member`'s leaf attesting key `active` at `status`.
-fn entry(member: u8, active: u8, status: LeafStatus) -> TestResult<LeafMapEntry> {
-    Ok(LeafMapEntry {
+/// The entry of `member`'s leaf at `status`.
+fn entry(member: u8, status: LeafStatus) -> LeafMapEntry {
+    LeafMapEntry {
         identifier: id(member),
-        active_key: key(active)?.public_key().to_compressed(),
-        signature_key: Box::new([active; crate::context::tree_key::LEAF_SIGNATURE_KEY_LEN]),
+        active_key: crate::test_kel::point(member),
+        signature_key: Box::new([member; crate::context::tree_key::LEAF_SIGNATURE_KEY_LEN]),
         status,
         closed: false,
-    })
+    }
 }
 
 fn maps(epoch: u64, entry: LeafMapEntry) -> TestResult<LeafMaps> {
@@ -47,6 +43,13 @@ const fn at(epoch: u64) -> HeldRef {
     }
 }
 
+/// A signature field holding the one-byte signature `byte`.
+fn field(byte: u8) -> TestResult<ScpSignature> {
+    let mut bytes = vec![0u8; 4732];
+    bytes[..3].copy_from_slice(&[0, 1, byte]);
+    Ok(ScpSignature::decode(&bytes)?)
+}
+
 fn inputs(actor: u8) -> MemberLeafInputs {
     MemberLeafInputs {
         event_type: EventType::ContextCreated,
@@ -59,57 +62,43 @@ fn inputs(actor: u8) -> MemberLeafInputs {
     }
 }
 
-/// `actor`'s leaf signed under key `signed_by`, as a receiver reads it.
-fn received(actor: u8, signed_by: u8) -> TestResult<ReceivedLeaf> {
-    let inputs = inputs(actor);
-    let digest = member_leaf_signing_digest(&inputs)?;
-    let signature = sign_prehash_rfc6979(&key(signed_by)?, digest.as_bytes())?;
+/// `actor`'s leaf naming the field `field(0x5A)`, as a receiver reads it.
+fn received(actor: u8) -> TestResult<ReceivedLeaf> {
     Ok(ReceivedLeaf::decode(
-        Event::member_leaf(inputs, signature)?.encode(),
+        Event::member_leaf(inputs(actor), &field(0x5A)?)?.encode(),
     )?)
 }
 
 #[test]
-fn member_leaf_round_trips() -> TestResult {
-    let maps = maps(1, entry(1, 1, LeafStatus::Current)?)?;
-    let event = verify_member_leaf_in_group(received(1, 1)?, &maps, at(1))?;
-    assert_eq!(event.actor_did(), Actor::Identity(id(1)));
-    assert_eq!(event.key_state_head(), &[0x0B; 32]);
+fn member_leaf_on_current_leaf_reaches_the_active_signature_gap() -> TestResult {
+    let maps = maps(1, entry(1, LeafStatus::Current))?;
+    assert_eq!(
+        verify_member_leaf_in_group(received(1)?, &field(0x5A)?, &maps, at(1)),
+        Err(TreeKeyError::ActiveSignaturePending)
+    );
     Ok(())
 }
 
 #[test]
-fn member_leaf_k_prime_before_rotation_rejected() -> TestResult {
-    // Before X's rotation Commit, X's leaf attests key 1; key 2 is K'.
-    let maps = maps(1, entry(1, 1, LeafStatus::Current)?)?;
+fn member_leaf_field_it_does_not_name_rejected() -> TestResult {
+    let maps = maps(1, entry(1, LeafStatus::Current))?;
     assert_eq!(
-        verify_member_leaf_in_group(received(1, 2)?, &maps, at(1)),
+        verify_member_leaf_in_group(received(1)?, &field(0x5B)?, &maps, at(1)),
         Err(TreeKeyError::SignatureInvalid)
     );
     Ok(())
 }
 
 #[test]
-fn member_leaf_k_after_rotation_rejected() -> TestResult {
-    let maps = maps(2, entry(1, 2, LeafStatus::Current)?)?;
-    assert_eq!(
-        verify_member_leaf_in_group(received(1, 1)?, &maps, at(2)),
-        Err(TreeKeyError::SignatureInvalid)
-    );
-    Ok(())
-}
-
-#[test]
-fn member_leaf_old_leaf_before_merge_accepted_after_rejected() -> TestResult {
-    let mut maps = maps(1, entry(1, 1, LeafStatus::Current)?)?;
-    assert!(verify_member_leaf_in_group(received(1, 1)?, &maps, at(1)).is_ok());
+fn member_leaf_old_leaf_closed_after_merge_rejected() -> TestResult {
+    let mut maps = maps(1, entry(1, LeafStatus::Current))?;
     maps.merge(
         2,
-        LeafMap::new(BTreeMap::from([(3, entry(1, 2, LeafStatus::Current)?)])),
+        LeafMap::new(BTreeMap::from([(3, entry(1, LeafStatus::Current))])),
         |_| LeafStanding::Stale(StaleCause::NotCurrentInRole),
     )?;
     assert_eq!(
-        verify_member_leaf_in_group(received(1, 1)?, &maps, at(1)),
+        verify_member_leaf_in_group(received(1)?, &field(0x5A)?, &maps, at(1)),
         Err(TreeKeyError::Closed {
             epoch: 1,
             leaf_index: 3
@@ -121,9 +110,9 @@ fn member_leaf_old_leaf_before_merge_accepted_after_rejected() -> TestResult {
 #[test]
 fn member_leaf_actor_not_committer_leaf_rejected() -> TestResult {
     // The committer's leaf is Y's (member 7); the leaf names X.
-    let maps = maps(1, entry(7, 7, LeafStatus::Current)?)?;
+    let maps = maps(1, entry(7, LeafStatus::Current))?;
     assert_eq!(
-        verify_member_leaf_in_group(received(1, 7)?, &maps, at(1)),
+        verify_member_leaf_in_group(received(1)?, &field(0x5A)?, &maps, at(1)),
         Err(TreeKeyError::SignerMismatch)
     );
     Ok(())
@@ -131,9 +120,9 @@ fn member_leaf_actor_not_committer_leaf_rejected() -> TestResult {
 
 #[test]
 fn member_leaf_stale_leaf_rejected_from_recording_commit() -> TestResult {
-    let maps = maps(2, entry(1, 1, LeafStatus::Stale)?)?;
+    let maps = maps(2, entry(1, LeafStatus::Stale))?;
     assert_eq!(
-        verify_member_leaf_in_group(received(1, 1)?, &maps, at(2)),
+        verify_member_leaf_in_group(received(1)?, &field(0x5A)?, &maps, at(2)),
         Err(TreeKeyError::Stale {
             epoch: 2,
             leaf_index: 3
@@ -143,20 +132,8 @@ fn member_leaf_stale_leaf_rejected_from_recording_commit() -> TestResult {
 }
 
 #[test]
-fn member_leaf_stale_leaf_accepted_before() -> TestResult {
-    let mut maps = maps(1, entry(1, 1, LeafStatus::Current)?)?;
-    maps.merge(
-        2,
-        LeafMap::new(BTreeMap::from([(3, entry(1, 1, LeafStatus::Stale)?)])),
-        |_| LeafStanding::Current,
-    )?;
-    assert!(verify_member_leaf_in_group(received(1, 1)?, &maps, at(1)).is_ok());
-    Ok(())
-}
-
-#[test]
 fn ctx_leaf_refused() -> TestResult {
-    let maps = maps(1, entry(1, 1, LeafStatus::Current)?)?;
+    let maps = maps(1, entry(1, LeafStatus::Current))?;
     let leaf = Event::context_leaf(ContextLeafInputs {
         event_type: EventType::ContextCreated,
         actor_did: Actor::Identity(id(1)),
@@ -165,27 +142,15 @@ fn ctx_leaf_refused() -> TestResult {
         payload: EventPayload::default(),
         prev_hash: [0; 32],
     })?;
+    assert_eq!(leaf.signature_digest(), &[0u8; 32]);
     assert_eq!(
-        verify_member_leaf_in_group(ReceivedLeaf::decode(leaf.encode())?, &maps, at(1)),
+        verify_member_leaf_in_group(
+            ReceivedLeaf::decode(leaf.encode())?,
+            &field(0x5A)?,
+            &maps,
+            at(1)
+        ),
         Err(TreeKeyError::NotActive)
-    );
-    Ok(())
-}
-
-#[test]
-fn the_signature_covers_key_state_head() -> TestResult {
-    let maps = maps(1, entry(1, 1, LeafStatus::Current)?)?;
-    let signed = inputs(1);
-    let signature =
-        sign_prehash_rfc6979(&key(1)?, member_leaf_signing_digest(&signed)?.as_bytes())?;
-    let moved = MemberLeafInputs {
-        key_state_head: [0x0C; 32],
-        ..signed
-    };
-    let leaf = ReceivedLeaf::decode(Event::member_leaf(moved, signature)?.encode())?;
-    assert_eq!(
-        verify_member_leaf_in_group(leaf, &maps, at(1)),
-        Err(TreeKeyError::SignatureInvalid)
     );
     Ok(())
 }

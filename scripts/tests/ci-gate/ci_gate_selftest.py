@@ -911,32 +911,14 @@ DOCS_ONLY = dict.fromkeys(RUST_ONLY, "false")
 # scenario below but docs-only runs them. cross-layer and fix-round-check-selftest are
 # in PULL_REQUEST_ONLY_FILTER_JOBS; the rest are in NOT_ON_PUSH_FILTER_JOBS.
 CODE_JOBS = (
-    "block-in-place",
-    "bridge-globals",
-    "bridge-instance-lifecycle",
-    "bridge-symmetry",
     "ci-workflow-selftest",
-    "construction-pattern",
     "cross-layer",
-    "deleted-primitives",
-    "error-codes",
     "examples-typecheck",
     "fail-closed-pre-rotation",
-    "fallback-registry",
     "fix-round-check-selftest",
-    "handle-affinity",
-    "handler-no-panic",
-    "no-mutable-globals-kotlin",
-    "no-mutable-globals-python",
-    "no-mutable-globals-rust",
-    "no-mutable-globals-ts",
-    "no-panic-abort",
     "protocol-deps",
-    "protocol-sync",
-    "pyi-generated",
-    "saga-gating-granularity",
-    "sdk-coverage-selftest",
     "shipped-feature-graph",
+    "source-checks",
     "toolchain-wiring-cases",
     "vendored-openssl-scope",
     "wasm-protocol",
@@ -1021,6 +1003,7 @@ NOT_ON_PUSH_FILTER_JOBS = (
     "rust-test-prose-testing",
     "scaffold-typescript-web-check",
     "shipped-feature-graph",
+    "source-checks",
     "sqlite-exit-windows",
     "standalone-crates",
     "swift-build-test",
@@ -1033,25 +1016,6 @@ NOT_ON_PUSH_FILTER_JOBS = (
     "wasm-protocol",
     "wasm-test",
     "wiping-allocator",
-    "block-in-place",
-    "bridge-globals",
-    "bridge-instance-lifecycle",
-    "bridge-symmetry",
-    "construction-pattern",
-    "deleted-primitives",
-    "error-codes",
-    "fallback-registry",
-    "handle-affinity",
-    "handler-no-panic",
-    "no-mutable-globals-kotlin",
-    "no-mutable-globals-python",
-    "no-mutable-globals-rust",
-    "no-mutable-globals-ts",
-    "no-panic-abort",
-    "protocol-sync",
-    "pyi-generated",
-    "saga-gating-granularity",
-    "sdk-coverage-selftest",
 )
 
 
@@ -10251,7 +10215,7 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
                 "--all-targets -- -D warnings"
             ),
             (
-                "cargo clippy -p scp-node --features quic,http3,udp,coap,upnp,testing --all-targets "
+                "cargo clippy -p scp-node --features quic,http3,upnp,testing --all-targets "
                 "-- -D warnings"
             ),
             (
@@ -10317,8 +10281,7 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
             'cargo nextest run --no-tests=fail -p scp-transport --features push-store --lib store_without_testing_has_only_the_sqlite_arm',
             'cargo nextest run --no-tests=fail -p scp-node --features quic,testing --test quic_listener',
             'cargo nextest run --no-tests=fail -p scp-node --features quic,testing --test quic_cross_transport',
-            "cargo nextest run --no-tests=fail -p scp-node --features http3,udp,testing --lib -E 'test(=well_known::tests::advertised_transports_includes_webtransport_with_feature)'",
-            "cargo nextest run --no-tests=fail -p scp-node --features http3,udp,testing --lib -E 'test(=well_known::tests::advertised_transports_includes_udp_dtls_with_feature)'",
+            "cargo nextest run --no-tests=fail -p scp-node --features http3,testing --lib -E 'test(=well_known::tests::advertised_transports_without_running_listeners_is_websocket_only)'",
             "cargo nextest run --no-tests=fail -p scp-node --features http3,testing --lib -E 'test(=http::tests::http3_well_known_carries_the_key_and_cors_star)'",
             'cargo nextest run --no-tests=fail -p scp-node --features cloud-blobs,testing --test storage_backend_selection',
             'cargo nextest run --no-tests=fail -p scp-relay --features cloud-blobs --test storage_backend',

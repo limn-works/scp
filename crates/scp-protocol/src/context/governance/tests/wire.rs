@@ -59,49 +59,50 @@ fn fx() -> BoxResult<Fx> {
     })
 }
 
+/// A composite signature of the largest length, 4,730 bytes of `byte`. The
+/// codec checks lengths and encodings; `in_group` checks signatures.
+fn sig(byte: u8) -> LeafSignature {
+    LeafSignature(vec![byte; MAX_SIGNATURE_LEN])
+}
+
 impl Fx {
-    const fn vote(self, choice: VoteChoice, expires_epoch: u64) -> VoteRecord {
+    fn vote(self, choice: VoteChoice, expires_epoch: u64) -> VoteRecord {
         VoteRecord {
             voter_did: self.voter,
             vote: choice,
             leaf_key_hash: [0x11; 32],
             expires_epoch,
-            signature: [0x22; 64],
+            signature: sig(0x22),
         }
     }
 
-    const fn block(self, anchor_seq: u64, expires_epoch: u64) -> BlockProposalRecord {
+    fn block(self, anchor_seq: u64, expires_epoch: u64) -> BlockProposalRecord {
         BlockProposalRecord {
             proposer_did: self.proposer,
             anchor_seq,
             expires_epoch,
             leaf_key_hash: [0x33; 32],
-            signature: [0x44; 64],
+            signature: sig(0x44),
         }
     }
 
-    const fn approval(self, expires_epoch: u64) -> ApprovalRecord {
+    fn approval(self, expires_epoch: u64) -> ApprovalRecord {
         ApprovalRecord {
             voter_did: self.voter,
             leaf_key_hash: [0x11; 32],
             expires_epoch,
-            signature: [0x22; 64],
+            signature: sig(0x22),
         }
     }
 
-    const fn proposal(
-        self,
-        action: ActionBytes,
-        anchor_seq: u64,
-        expires_epoch: u64,
-    ) -> ProposalRecord {
+    fn proposal(self, action: ActionBytes, anchor_seq: u64, expires_epoch: u64) -> ProposalRecord {
         ProposalRecord {
             proposer_did: self.proposer,
             action,
             anchor_seq,
             expires_epoch,
             leaf_key_hash: [0x33; 32],
-            signature: [0x44; 64],
+            signature: sig(0x44),
             child_params: None,
         }
     }
@@ -117,16 +118,18 @@ impl Fx {
             reason,
             nonce: [0x77; 16],
             timestamp: ints,
-            signature: [0x88; 64],
+            signature_digest: [0x88; 32],
         }
     }
 
-    fn max_votes_body(self) -> GovernanceBody {
-        GovernanceBody::Proposal {
+    /// A body holding the largest block proposal record, 96 vote digests and
+    /// a full leaves array.
+    fn max_votes_body(self) -> BoxResult<GovernanceBody> {
+        Ok(GovernanceBody::Proposal {
             proposal: self.block(u64::MAX, u64::MAX),
-            approvals: vec![self.approval(u64::MAX); MAX_GOVERNANCE_APPROVALS],
+            vote_digests: vec![self.approval(u64::MAX).digest()?; MAX_GOVERNANCE_APPROVALS],
             leaves: leaves_of_array_len(MAX_GOVERNANCE_LEAF_BYTES),
-        }
+        })
     }
 
     /// The largest reset-request record a member can sign: its 75-byte
@@ -247,7 +250,7 @@ fn vote_value(record: &VoteRecord) -> Value {
         uint(u64::from(record.vote.as_byte())),
         bin(&record.leaf_key_hash),
         uint(record.expires_epoch),
-        bin(&record.signature),
+        bin(record.signature.as_bytes()),
     ])
 }
 
@@ -257,7 +260,7 @@ fn block_value(record: &BlockProposalRecord) -> Value {
         uint(record.anchor_seq),
         uint(record.expires_epoch),
         bin(&record.leaf_key_hash),
-        bin(&record.signature),
+        bin(record.signature.as_bytes()),
     ])
 }
 
@@ -274,7 +277,7 @@ fn proposal_items_with_action(record: &ProposalRecord, action_bytes: &[u8]) -> V
         uint(record.anchor_seq),
         uint(record.expires_epoch),
         bin(&record.leaf_key_hash),
-        bin(&record.signature),
+        bin(record.signature.as_bytes()),
     ];
     if let Some(child_params) = &record.child_params {
         items.push(bin(child_params.as_bytes()));
@@ -299,7 +302,7 @@ fn reset_value_with_reason(record: &ResetRequestRecord, reason: &str) -> Value {
         text(reason),
         bin(&record.nonce),
         uint(record.timestamp),
-        bin(&record.signature),
+        bin(&record.signature_digest),
     ])
 }
 
@@ -308,16 +311,11 @@ fn body_value(body: &GovernanceBody) -> Value {
     match body {
         GovernanceBody::Proposal {
             proposal,
-            approvals,
+            vote_digests,
             ..
         } => Value::Array(vec![
             block_value(proposal),
-            Value::Array(
-                approvals
-                    .iter()
-                    .map(|a| vote_value(&VoteRecord::from(*a)))
-                    .collect(),
-            ),
+            Value::Array(vote_digests.iter().map(|d| bin(d)).collect()),
             leaves,
             Value::Array(Vec::new()),
         ]),
@@ -397,22 +395,25 @@ fn body_with_nil_proposal_and_zero_votes_round_trips() -> TestResult {
 }
 
 #[test]
-fn body_with_96_votes_round_trips() -> TestResult {
+fn body_with_96_vote_digests_round_trips() -> TestResult {
     let f = fx()?;
+    let digest = f.approval(7).digest()?;
     let body = GovernanceBody::Proposal {
         proposal: f.block(4, 7),
-        approvals: vec![f.approval(7); 96],
+        vote_digests: vec![digest; 96],
         leaves: vec![b"leaf".to_vec()],
     };
     let bytes = round_trip(&body)?;
     let mut block_bytes = Vec::new();
     f.block(4, 7).write(&mut block_bytes)?;
-    // array16 header for 96 votes.
+    // array16 header for 96 digests, then the first digest as a bin8 of 32.
     let votes_at = 1 + block_bytes.len();
     assert_eq!(
-        bytes.get(votes_at..votes_at + 3),
-        Some(&[0xdc, 0x00, 0x60][..])
+        bytes.get(votes_at..votes_at + 5),
+        Some(&[0xdc, 0x00, 0x60, 0xc4, 0x20][..])
     );
+    assert_eq!(bytes.get(votes_at + 5..votes_at + 37), Some(&digest[..]));
+    assert_eq!(body.vote_digests(), &[digest; 96][..]);
     Ok(())
 }
 
@@ -421,7 +422,7 @@ fn body_with_16_leaves_round_trips() -> TestResult {
     let f = fx()?;
     round_trip(&GovernanceBody::Proposal {
         proposal: f.block(4, 7),
-        approvals: vec![f.approval(7)],
+        vote_digests: vec![f.approval(7).digest()?],
         leaves: (0u8..16).map(|i| vec![i; 300]).collect(),
     })?;
     Ok(())
@@ -437,8 +438,10 @@ fn body_with_16_reset_requests_round_trips() -> TestResult {
     Ok(())
 }
 
+/// Criterion 2: the largest vote record, a uint64 expiry and a 4,730-byte
+/// signature, is 1 + 58 + 1 + 34 + 9 + 4,733 = 4,836 bytes.
 #[test]
-fn vote_record_with_uint64_expiry_encodes_in_169_bytes() -> TestResult {
+fn vote_record_with_uint64_expiry_encodes_in_4836_bytes() -> TestResult {
     let f = fx()?;
     let message = VoteMessage {
         proposal_id: [0x99; 32],
@@ -453,27 +456,30 @@ fn vote_record_with_uint64_expiry_encodes_in_169_bytes() -> TestResult {
         ]))?
     );
     // Message: fixarray (1) + bin8 32 (34) + the vote record.
-    assert_eq!(bytes.len() - 1 - 34, 169);
+    assert_eq!(bytes.len() - 1 - 34, 4_836);
+    assert_eq!(message.vote.encode()?.len(), MAX_VOTE_RECORD_BYTES);
     assert_eq!(VoteMessage::decode(&bytes)?, message);
     Ok(())
 }
 
+/// Criterion 2: 1 + 58 + 3 + 9 + 9 + 34 + 4,733 = 4,847 bytes plus the
+/// action bytes, whose `bin16` header the 3 counts.
 #[test]
-fn proposal_record_with_uint64_integers_encodes_in_180_plus_action_bytes() -> TestResult {
+fn proposal_record_with_uint64_integers_encodes_in_4847_plus_action_bytes() -> TestResult {
     let record = fx()?.proposal(close_action_of_len(300)?, u64::MAX, u64::MAX);
     let bytes = record.encode()?;
     assert_eq!(bytes, mp(&Value::Array(proposal_items(&record)))?);
-    assert_eq!(bytes.len(), 180 + 300);
+    assert_eq!(bytes.len(), 4_847 + 300);
     assert_eq!(ProposalRecord::decode(&bytes)?, record);
     Ok(())
 }
 
 #[test]
-fn proposal_record_with_largest_action_encodes_in_180_plus_8192() -> TestResult {
+fn proposal_record_with_largest_action_encodes_in_4847_plus_8192() -> TestResult {
     let action = close_action_of_len(MAX_GOVERNANCE_ACTION_BYTES)?;
     let record = fx()?.proposal(action, u64::MAX, u64::MAX);
     let bytes = record.encode()?;
-    assert_eq!(bytes.len(), 180 + 8_192);
+    assert_eq!(bytes.len(), 4_847 + 8_192);
     assert_eq!(ProposalRecord::decode(&bytes)?, record);
     Ok(())
 }
@@ -507,14 +513,15 @@ fn proposal_record_rejects_child_params_over_limit() -> TestResult {
     Ok(())
 }
 
+/// Criterion 2: 1 + 58 + 9 + 9 + 34 + 4,733 = 4,844 bytes.
 #[test]
-fn block_proposal_record_with_uint64_integers_encodes_in_177_bytes() -> TestResult {
+fn block_proposal_record_with_uint64_integers_encodes_in_4844_bytes() -> TestResult {
     let f = fx()?;
     let record = f.block(u64::MAX, u64::MAX);
     let mut bytes = Vec::new();
     record.write(&mut bytes)?;
     assert_eq!(bytes, mp(&block_value(&record))?);
-    assert_eq!(bytes.len(), 177);
+    assert_eq!(bytes.len(), 4_844);
     // The proposal record with the same values, less its action bytes.
     let full = f.proposal(close_action_of_len(300)?, u64::MAX, u64::MAX);
     assert_eq!(full.to_block_record(), record);
@@ -522,17 +529,18 @@ fn block_proposal_record_with_uint64_integers_encodes_in_177_bytes() -> TestResu
 }
 
 /// Spec 07 §7.3.1.1 sizes the reset-request record at its 256-byte `reason`
-/// bound: 506 bytes. No `ResetReason` writes 256 bytes (its longest text form
-/// is 75), so the 506 bytes are written by `rmpv`; the decoder accepts the
-/// length and then refuses the text, which is neither text form.
+/// bound: 474 bytes, its tenth item the 32-byte `signature_digest`. No
+/// `ResetReason` writes 256 bytes (its longest text form is 75), so the 474
+/// bytes are written by `rmpv`; the decoder accepts the length and then
+/// refuses the text, which is neither text form.
 #[test]
-fn reset_request_record_with_256_byte_reason_is_506_bytes_and_refused() -> TestResult {
+fn reset_request_record_with_256_byte_reason_is_474_bytes_and_refused() -> TestResult {
     let record = fx()?.max_reset()?;
     let bytes = mp(&reset_value_with_reason(
         &record,
         &"x".repeat(MAX_RESET_REASON_BYTES),
     ))?;
-    assert_eq!(bytes.len(), 506);
+    assert_eq!(bytes.len(), 474);
     assert_eq!(
         ResetRequestRecord::decode(&bytes),
         Err(GovernanceWireError::InvalidReason(
@@ -542,14 +550,14 @@ fn reset_request_record_with_256_byte_reason_is_506_bytes_and_refused() -> TestR
     Ok(())
 }
 
-/// The largest record a member signs: the 506-byte layout with a 75-byte
-/// reason in a `str8` header, 506 − (3 + 256) + (2 + 75) = 324 bytes.
+/// The largest record a member signs: the 474-byte layout with a 75-byte
+/// reason in a `str8` header, 474 − (3 + 256) + (2 + 75) = 292 bytes.
 #[test]
-fn largest_signable_reset_request_record_encodes_in_324_bytes() -> TestResult {
+fn largest_signable_reset_request_record_encodes_in_292_bytes() -> TestResult {
     let record = fx()?.max_reset()?;
     let bytes = record.encode()?;
     assert_eq!(bytes, mp(&reset_value(&record))?);
-    assert_eq!(bytes.len(), 324);
+    assert_eq!(bytes.len(), 292);
     assert_eq!(ResetRequestRecord::decode(&bytes)?, record);
     Ok(())
 }
@@ -784,15 +792,70 @@ fn decoder_rejects_leaf_key_hash_of_wrong_length() -> TestResult {
     Ok(())
 }
 
+/// A signature one byte longer than a composite signature is refused; one
+/// of 4,730 bytes, and one of 4,635, decode, because `in_group` checks the
+/// signature.
 #[test]
-fn decoder_rejects_signature_of_wrong_length() -> TestResult {
-    let bytes = raw_vote_message(vote_items_with(fx()?, 4, bin(&[0x22; 65])))?;
+fn decoder_rejects_signature_longer_than_4730_bytes() -> TestResult {
+    let long = vec![0x22; MAX_SIGNATURE_LEN + 1];
+    let bytes = raw_vote_message(vote_items_with(fx()?, 4, bin(&long)))?;
     assert_eq!(
         VoteMessage::decode(&bytes),
+        Err(GovernanceWireError::SignatureTooLong {
+            size: 4_731,
+            max: 4_730
+        })
+    );
+    assert_eq!(
+        LeafSignature::new(long),
+        Err(GovernanceWireError::SignatureTooLong {
+            size: 4_731,
+            max: 4_730
+        })
+    );
+    for len in [MIN_SIGNATURE_LEN, MAX_SIGNATURE_LEN] {
+        let bytes = raw_vote_message(vote_items_with(fx()?, 4, bin(&vec![0x22; len])))?;
+        assert_eq!(
+            VoteMessage::decode(&bytes)?.vote.signature.as_bytes().len(),
+            len
+        );
+    }
+    Ok(())
+}
+
+/// A signature shorter than the shortest composite signature, 4,635 bytes,
+/// is refused by the decoder and by [`LeafSignature::new`]: an empty one, a
+/// 64-byte P-256 one, and one a byte short (`09-security-model.md` §9.5).
+#[test]
+fn decoder_rejects_signature_shorter_than_4635_bytes() -> TestResult {
+    for len in [0, 64, MIN_SIGNATURE_LEN - 1] {
+        let short = vec![0x22; len];
+        let refusal = Some(GovernanceWireError::SignatureTooShort {
+            size: len,
+            min: 4_635,
+        });
+        let bytes = raw_vote_message(vote_items_with(fx()?, 4, bin(&short)))?;
+        assert_eq!(VoteMessage::decode(&bytes).err(), refusal, "{len} bytes");
+        assert_eq!(LeafSignature::new(short).err(), refusal, "{len} bytes");
+    }
+    Ok(())
+}
+
+/// A reset-request record's tenth item is a 32-byte digest; the 64-byte
+/// signature it once held is refused.
+#[test]
+fn decoder_rejects_reset_request_signature_digest_of_wrong_length() -> TestResult {
+    let record = fx()?.reset(EIGHT_DAYS, 1);
+    let mut items = reset_value(&record);
+    if let Value::Array(fields) = &mut items {
+        fields[9] = bin(&[0x88; 64]);
+    }
+    assert_eq!(
+        ResetRequestRecord::decode(&mp(&items)?),
         Err(GovernanceWireError::FieldLength {
-            field: Field::Signature,
-            expected: 64,
-            found: 65
+            field: Field::SignatureDigest,
+            expected: 32,
+            found: 64
         })
     );
     Ok(())
@@ -811,7 +874,7 @@ fn decoder_rejects_vote_choice_above_2() -> TestResult {
 #[test]
 fn decoder_rejects_more_than_96_votes() -> TestResult {
     let f = fx()?;
-    let votes = vec![vote_value(&f.vote(VoteChoice::Approve, 7)); 97];
+    let votes = vec![bin(&f.approval(7).digest()?); 97];
     let bytes = raw_body(
         block_value(&f.block(4, 7)),
         votes,
@@ -955,9 +1018,10 @@ fn child_params_limit_is_67164_bytes() -> TestResult {
 
 /// `05-contexts.md` §5.9.1 c4: 16 operators with 64-byte roles and a
 /// 65,536-byte `c_child` make `child_params` of 67,105 bytes, and the record
-/// with `u64::MAX` integers fits 67,453 bytes and decodes to itself.
+/// with `u64::MAX` integers and a 4,730-byte signature fits
+/// 4,847 + 104 + 5 + 67,105 = 72,061 bytes and decodes to itself.
 #[test]
-fn child_record_16_operators_max_c_within_67453() -> TestResult {
+fn child_record_16_operators_max_c_within_72061() -> TestResult {
     let mut ids: Vec<Identifier> = (0..15)
         .map(|i| fixture_identifier(&format!("child operator {i}")))
         .chain([child_admin()])
@@ -1005,11 +1069,11 @@ fn child_record_16_operators_max_c_within_67453() -> TestResult {
     let mut record = fx()?.proposal(child_action_for(&child_params)?, u64::MAX, u64::MAX);
     record.child_params = Some(child_params);
     let bytes = record.encode()?;
-    // §5.9.1's 180 bytes allow a bin16 header for the action; the 104-byte
+    // §5.9.1's 4,847 bytes allow a bin16 header for the action; the 104-byte
     // action takes a bin8 header, one byte less. Then the action, item 7's
     // bin32 header and its 67,105 bytes.
-    assert_eq!(bytes.len(), 180 - 1 + 104 + 5 + 67_105);
-    assert!(bytes.len() <= 67_453, "{} bytes", bytes.len());
+    assert_eq!(bytes.len(), 4_847 - 1 + 104 + 5 + 67_105);
+    assert!(bytes.len() <= 72_061, "{} bytes", bytes.len());
     assert_eq!(bytes, mp(&Value::Array(proposal_items(&record)))?);
     assert_eq!(ProposalRecord::decode(&bytes)?, record);
     Ok(())
@@ -1193,7 +1257,7 @@ fn decoder_rejects_reset_reason_of_neither_text_form() -> TestResult {
 
 #[test]
 fn decoder_rejects_votes_with_nil_proposal() -> TestResult {
-    let votes = vec![vote_value(&fx()?.vote(VoteChoice::Approve, 7))];
+    let votes = vec![bin(&fx()?.approval(7).digest()?)];
     let bytes = raw_body(Value::Nil, votes, vec![bin(b"l")], Vec::new())?;
     assert_eq!(
         GovernanceBody::decode(&bytes),
@@ -1219,22 +1283,29 @@ fn decoder_rejects_reset_requests_with_proposal() -> TestResult {
     Ok(())
 }
 
+/// A Commit carries only approvals: a `Reject` or `Withdraw` record is not
+/// an `ApprovalRecord`, so the `signatures` field refuses it.
 #[test]
-fn body_rejects_votes_other_than_approve() -> TestResult {
+fn signatures_field_rejects_votes_other_than_approve() -> TestResult {
     let f = fx()?;
     for choice in [VoteChoice::Reject, VoteChoice::Withdraw] {
-        let votes = vec![
-            vote_value(&f.vote(VoteChoice::Approve, 7)),
-            vote_value(&f.vote(choice, 7)),
-        ];
-        let bytes = raw_body(
-            block_value(&f.block(4, 7)),
-            votes,
-            vec![bin(b"l")],
-            Vec::new(),
-        )?;
+        let record = f.vote(choice, 7).encode()?;
+        let mut plaintext = 1u32.to_be_bytes().to_vec();
+        plaintext.extend_from_slice(&u32::try_from(record.len())?.to_be_bytes());
+        plaintext.extend_from_slice(&record);
+        plaintext.extend_from_slice(&0u32.to_be_bytes());
+        let digest: [u8; 32] = Sha256::digest(&record).into();
         let expected = GovernanceWireError::VoteNotApprove { choice };
-        assert_eq!(GovernanceBody::decode(&bytes), Err(expected.clone()));
+        assert_eq!(
+            CommitSignatures::decode_plaintext(
+                &plaintext,
+                NamedDigests {
+                    votes: &[digest],
+                    signatures: &[]
+                }
+            ),
+            Err(expected.clone())
+        );
         assert_eq!(ApprovalRecord::try_from(f.vote(choice, 7)), Err(expected));
     }
     let approval = ApprovalRecord::try_from(f.vote(VoteChoice::Approve, 7))?;
@@ -1280,22 +1351,25 @@ fn decoder_rejects_identifier_not_in_text_form() -> TestResult {
 // Criteria 4, 12 and 16: body sizes and limits
 // ---------------------------------------------------------------------------
 
+/// Criterion 3: a block proposal record of 4,844 bytes, 96 digests of 34
+/// encoded bytes and a 15,616-byte leaves array make
+/// 1 + 4,844 + 3 + 3,264 + 15,616 + 1 = 23,729 bytes.
 #[test]
-fn body_max_votes_encodes_in_32022() -> TestResult {
-    let bytes = round_trip(&fx()?.max_votes_body())?;
-    assert_eq!(bytes.len(), 32_022);
+fn body_max_votes_encodes_in_23729() -> TestResult {
+    let bytes = round_trip(&fx()?.max_votes_body()?)?;
+    assert_eq!(bytes.len(), 23_729);
     assert!(bytes.len() <= MAX_GOVERNANCE_BODY_BYTES);
     Ok(())
 }
 
 /// Spec 07 §7.3.1.1 sizes 16 reset-request records at the 256-byte `reason`
-/// bound and a full leaves array at 23,718 bytes. `rmpv` writes those bytes,
+/// bound and a full leaves array at 23,206 bytes. `rmpv` writes those bytes,
 /// because no `ResetReason` is 256 bytes long; the decoder accepts every
 /// limit they reach and refuses the first reason, which is neither text form.
 /// The largest body a member's records make, with 75-byte reasons, is
-/// 23,718 − 16 × (506 − 324) = 20,806 bytes, and it round-trips.
+/// 23,206 − 16 × (474 − 292) = 20,294 bytes, and it round-trips.
 #[test]
-fn body_16_resets_encodes_in_20806_and_refuses_23718() -> TestResult {
+fn body_16_resets_encodes_in_20294_and_refuses_23206() -> TestResult {
     let f = fx()?;
     let record = f.max_reset()?;
     let reason = "x".repeat(MAX_RESET_REASON_BYTES);
@@ -1306,7 +1380,7 @@ fn body_16_resets_encodes_in_20806_and_refuses_23718() -> TestResult {
         leaves.iter().map(|l| bin(l)).collect(),
         vec![reset_value_with_reason(&record, &reason); 16],
     )?;
-    assert_eq!(bytes.len(), 23_718);
+    assert_eq!(bytes.len(), 23_206);
     assert_eq!(
         GovernanceBody::decode(&bytes),
         Err(GovernanceWireError::InvalidReason(
@@ -1317,17 +1391,17 @@ fn body_16_resets_encodes_in_20806_and_refuses_23718() -> TestResult {
         leaves,
         reset_requests: vec![record; 16],
     };
-    assert_eq!(round_trip(&signable)?.len(), 20_806);
+    assert_eq!(round_trip(&signable)?.len(), 20_294);
     Ok(())
 }
 
 #[test]
 fn decoder_rejects_97th_vote() -> TestResult {
-    // 97 maximum-size votes and a one-byte leaf fit in 32,764 bytes.
+    // 97 digests and a one-byte leaf fit in 32,764 bytes.
     let f = fx()?;
     let body = GovernanceBody::Proposal {
         proposal: f.block(u64::MAX, u64::MAX),
-        approvals: vec![f.approval(u64::MAX); MAX_GOVERNANCE_APPROVALS + 1],
+        vote_digests: vec![f.approval(u64::MAX).digest()?; MAX_GOVERNANCE_APPROVALS + 1],
         leaves: vec![vec![0xab]],
     };
     let bytes = mp(&body_value(&body))?;
@@ -1343,14 +1417,14 @@ fn decoder_rejects_97th_vote() -> TestResult {
 
 #[test]
 fn encoder_rejects_body_over_limit() -> TestResult {
-    // 53 of the largest signable reset requests and a full leaves array:
-    // 1 + 1 + 1 + 15,616 + 3 + 53 × 324 = 32,794 bytes.
+    // 59 of the largest signable reset requests and a full leaves array:
+    // 1 + 1 + 1 + 15,616 + 3 + 59 × 292 = 32,850 bytes.
     let body = GovernanceBody::NoProposal {
         leaves: leaves_of_array_len(MAX_GOVERNANCE_LEAF_BYTES),
-        reset_requests: vec![fx()?.max_reset()?; 53],
+        reset_requests: vec![fx()?.max_reset()?; 59],
     };
     let expected = GovernanceWireError::BodyTooLarge {
-        size: 32_794,
+        size: 32_850,
         max: 32_764,
     };
     let err = err_of(body.encode())?;
@@ -1366,10 +1440,11 @@ fn encoder_rejects_body_over_limit() -> TestResult {
 
 /// The `Checkpoint` leaf of `07-trust-validation-and-capabilities.md`
 /// §7.3.1.1 ("The leaf bound") with 95 cosignatures and every integer a
-/// uint64, built from its positional layout with `rmpv`. Returns the
-/// `CheckpointPayload` bytes and the `rmp_serde(Event)` bytes.
+/// uint64, built from its positional layout with `rmpv`. Every signature is
+/// named by a 32-byte digest. Returns the `CheckpointPayload` bytes and the
+/// `rmp_serde(Event)` bytes.
 fn checkpoint_leaf() -> BoxResult<(Vec<u8>, Vec<u8>)> {
-    let cosignature = Value::Array(vec![text(VOTER), bin(&[0x01; 32]), bin(&[0x02; 64])]);
+    let cosignature = Value::Array(vec![text(VOTER), bin(&[0x01; 32]), bin(&[0x02; 32])]);
     let payload = mp(&Value::Array(vec![
         uint(u64::MAX),   // checkpoint_seq
         bin(&[0x03; 32]), // merkle_root
@@ -1378,7 +1453,7 @@ fn checkpoint_leaf() -> BoxResult<(Vec<u8>, Vec<u8>)> {
         bin(&[0x05; 32]), // state_snapshot_hash
         uint(u64::MAX),   // created_at
         bin(&[0x06; 32]), // creator_key_state_head
-        bin(&[0x07; 64]), // signature
+        bin(&[0x07; 32]), // signature_digest
         Value::Array(vec![cosignature; 95]),
     ]))?;
     let event = mp(&Value::Array(vec![
@@ -1388,34 +1463,91 @@ fn checkpoint_leaf() -> BoxResult<(Vec<u8>, Vec<u8>)> {
         uint(u64::MAX),
         Value::Array(vec![bin(&payload)]),
         Value::Array(vec![uint(0xff); 32]),
-        bin(&[0x08; 64]),
+        bin(&[0x08; 32]),
         text("#active"),
         bin(&[0x09; 32]),
     ]))?;
     Ok((payload, event))
 }
 
+/// Criterion 6: a checkpoint with 95 cosignatures is a 12,266-byte payload,
+/// a 12,501-byte leaf and 12,505 leaf-array bytes, and its body is
+/// 1 + 1 + 1 + 12,505 + 1 = 12,509 bytes.
 #[test]
-fn checkpoint_body_encodes_in_15613() -> TestResult {
+fn checkpoint_with_95_cosignatures_encodes_in_12505_leaf_bytes() -> TestResult {
     let (payload, event) = checkpoint_leaf()?;
-    assert_eq!(payload.len(), 15_338);
-    assert_eq!(event.len(), 15_605);
+    assert_eq!(payload.len(), 12_266);
+    assert_eq!(event.len(), 12_501);
     let body = GovernanceBody::NoProposal {
         leaves: vec![event.clone()],
         reset_requests: Vec::new(),
     };
     let bytes = round_trip(&body)?;
-    assert_eq!(bytes.len(), 15_613);
+    assert_eq!(bytes.len(), 12_509);
     // The leaves array, after the body header, the nil and the empty votes
     // array and before the empty reset-request array: fixarray 1, a bin16
-    // header of 15,605, the leaf.
+    // header of 12,501, the leaf.
     let leaves_array = bytes.get(3..bytes.len() - 1).ok_or("short body")?;
+    assert_eq!(leaves_array.len(), 12_505);
     assert_eq!(
         leaves_array,
         mp(&Value::Array(vec![bin(&event)]))?.as_slice()
     );
-    assert_eq!(leaves_array.get(..4), Some(&[0x91, 0xc5, 0x3c, 0xf5][..]));
+    assert_eq!(leaves_array.get(..4), Some(&[0x91, 0xc5, 0x30, 0xd5][..]));
     assert_eq!(bytes.last(), Some(&0x90));
+    // The leaf names its own signature, the creator's and the 95
+    // cosigners', in that order.
+    let mut named = vec![[0x08; 32], [0x07; 32]];
+    named.extend([[0x02; 32]; 95]);
+    assert_eq!(body.signature_digests()?, named);
+    Ok(())
+}
+
+/// The digests a body names: each leaf's own `signature_digest`, which a
+/// `"#ctx"` leaf's zero digest leaves out, then the reset-request records'.
+#[test]
+fn body_names_leaf_and_reset_request_signature_digests_in_order() -> TestResult {
+    use scp_event_log::leaf::{Actor, ContextLeafInputs, Event, MemberLeafInputs};
+    use scp_event_log::{EventPayload, EventType};
+    let f = fx()?;
+    let field = ScpSignature::decode(&[0; SCP_SIGNATURE_BYTES])?;
+    let member = Event::member_leaf(
+        MemberLeafInputs {
+            event_type: EventType::MemberLeft,
+            actor: f.voter,
+            timestamp: 1,
+            sequence: 2,
+            payload: EventPayload { data: vec![0x90] },
+            prev_hash: [0x0a; 32],
+            key_state_head: [0x0b; 32],
+        },
+        &field,
+    )?;
+    let context = Event::context_leaf(ContextLeafInputs {
+        event_type: EventType::MemberReset,
+        actor_did: Actor::Identity(f.new_member),
+        timestamp: 1,
+        sequence: 3,
+        payload: EventPayload { data: vec![0x90] },
+        prev_hash: [0x0c; 32],
+    })?;
+    let reset = f.reset(EIGHT_DAYS, 1);
+    let body = GovernanceBody::NoProposal {
+        leaves: vec![member.encode().to_vec(), context.encode().to_vec()],
+        reset_requests: vec![reset],
+    };
+    let leaf_digest: [u8; 32] = Sha256::digest(field.as_bytes()).into();
+    assert_eq!(body.signature_digests()?, vec![leaf_digest, [0x88; 32]]);
+    assert_eq!(body.vote_digests(), &[] as &[[u8; 32]]);
+    // A leaf that is not a §9.5.2 leaf names nothing a receiver can read.
+    let opaque = GovernanceBody::NoProposal {
+        leaves: vec![vec![0xc0]],
+        reset_requests: Vec::new(),
+    };
+    assert!(matches!(
+        opaque.signature_digests(),
+        Err(GovernanceWireError::Leaf(_))
+    ));
     Ok(())
 }
 
@@ -1453,7 +1585,7 @@ fn empty_body_is_not_encoded() {
 fn body_is_a_four_item_array() -> TestResult {
     let bytes = round_trip(&GovernanceBody::Proposal {
         proposal: fx()?.block(1, 2),
-        approvals: Vec::new(),
+        vote_digests: Vec::new(),
         leaves: Vec::new(),
     })?;
     assert_eq!(bytes.first(), Some(&0x94));
@@ -1469,17 +1601,17 @@ const V104_PROPOSAL_PREIMAGE: &str = "5343502d50524f504f53414c2d56323a0000004463
 /// Vector 104's proposal ID.
 const V104_PROPOSAL_ID: &str = "86b04a237725ab1593c3bc55ae95300a9a2f2d77d95dc32078e9990b58d959dc";
 /// Vector 104's voter `leaf_key_hash`.
-const V104_LEAF_KEY_HASH: &str = "77a8336abdcffcbd495ba0237415cad1eaad710505e61b3691c0227e2c158d63";
+const V104_LEAF_KEY_HASH: &str = "58fb00a1fd829a41cfe58ec7cb0c622a1eb6d7a20e3821f00854713d7a6e6baa";
 /// Vector 104's "SCP-VOTE-V2:" canonical hash.
-const V104_VOTE_HASH: &str = "f1c1b1305b84fa3321ce06d05cb06ddea8c26e965b008e8c4bea5f5b29f205c7";
+const V104_VOTE_HASH: &str = "80ee4509b17343cfe1f7eb6eca5f575ea6b024ac91bc9187be53320ae319972e";
 /// Vector 104's proposer `leaf_key_hash`.
 const V104_PROPOSER_LEAF_KEY_HASH: &str =
-    "ac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86";
+    "b9cc25fcd33dab30b8bc227bbcf82334d74e68e90918291e4216b9310c005ae3";
 /// Vector 104's 163-byte "SCP-GOVERNANCE-PROPOSAL-V1:" preimage.
-const V104_GOVERNANCE_PROPOSAL_PREIMAGE: &str = "5343502d474f5645524e414e43452d50524f504f53414c2d56313a000000446374782d3264643433636465636137323735663333623633663830333030326366306236393063306166633337663334633038386334656336396664636564316439626486b04a237725ab1593c3bc55ae95300a9a2f2d77d95dc32078e9990b58d959dcac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86";
+const V104_GOVERNANCE_PROPOSAL_PREIMAGE: &str = "5343502d474f5645524e414e43452d50524f504f53414c2d56313a000000446374782d3264643433636465636137323735663333623633663830333030326366306236393063306166633337663334633038386334656336396664636564316439626486b04a237725ab1593c3bc55ae95300a9a2f2d77d95dc32078e9990b58d959dcb9cc25fcd33dab30b8bc227bbcf82334d74e68e90918291e4216b9310c005ae3";
 /// Vector 104's "SCP-GOVERNANCE-PROPOSAL-V1:" canonical hash.
 const V104_GOVERNANCE_PROPOSAL_HASH: &str =
-    "fdc57694dec0c36e1f4e99e280c83051282feb15eca301e5fe94dd765190cd8e";
+    "f1d9ce7703d8ea2244f96eb6bf34116037bd289ea5f99e5a62a84878d256e016";
 /// SHA-256 of Vector 8's 243-byte "SCP-RESET-REQUEST-V2:" preimage.
 const V8_RESET_HASH: &str = "297543898a4b59aa32bd65a6f008edc362f47875ab5eb9d485237a923ce8f76e";
 
@@ -1567,10 +1699,13 @@ fn governance_proposal_digest_matches_vector_104() -> TestResult {
     assert_eq!(<[u8; 32]>::from(Sha256::digest(&preimage)), expected);
     let action = add_member_action()?;
     let lkh = arr32(V104_PROPOSER_LEAF_KEY_HASH)?;
-    assert_eq!(
-        v104_proposal(&fx()?.proposer, &action, &lkh).digest()?,
-        expected
-    );
+    let proposer = fx()?.proposer;
+    let signed = v104_proposal(&proposer, &action, &lkh).signed_preimage()?;
+    // The leaf key signs these bytes whole; their SHA-256 names the
+    // structure and is signed by no key (§9.5).
+    assert_eq!(signed.as_bytes(), preimage.as_slice());
+    assert_eq!(signed.sha256(), expected);
+    assert_eq!(v104_proposal(&proposer, &action, &lkh).digest()?, expected);
     Ok(())
 }
 
@@ -1733,7 +1868,7 @@ fn v8_record(f: Fx) -> BoxResult<ResetRequestRecord> {
             .try_into()
             .map_err(|_| "not 16 bytes")?,
         timestamp: 1_700_000_000,
-        signature: [0; 64],
+        signature_digest: [0; 32],
     })
 }
 
@@ -2531,25 +2666,70 @@ fn unsigned_reset_requests_for_two_contexts_carry_different_nonces_and_digests()
     assert_ne!(a.nonce(), b.nonce());
     assert_ne!(a.digest()?, b.digest()?);
     let (nonce_a, digest_a) = (*a.nonce(), a.digest()?);
-    let record_a = a.signed([0x99; 64]);
+    let record_a = a.signed(&ScpSignature::decode(&[0; SCP_SIGNATURE_BYTES])?);
     assert_eq!(record_a.preimage("ctx-a").digest()?, digest_a);
     assert_eq!(record_a.nonce(), &nonce_a);
     Ok(())
 }
 
+/// The reset-request API hands a signer the whole `"SCP-RESET-REQUEST-V2:"`
+/// preimage: a composite `#active` signature over it verifies under
+/// `SCP-ACTIVE-SIGNATURE-V1`, and one over its SHA-256, the request's digest,
+/// does not (`09-security-model.md` §9.5; ADR-073 decision 12).
+#[test]
+fn reset_request_signer_signs_the_whole_preimage() -> TestResult {
+    use scp_crypto::SignatureContext;
+    use scp_crypto::composite::verify;
+    let unsigned = UnsignedResetRequest::create(reset_config("ctx", fx()?))?;
+    let preimage = unsigned.signed_preimage()?;
+    assert!(
+        preimage
+            .as_bytes()
+            .starts_with(RESET_REQUEST_SEPARATOR.as_bytes())
+    );
+    assert_eq!(preimage.sha256(), unsigned.digest()?);
+    let key = scp_crypto::seed::CompositeSeed::from_bytes(&zeroize::Zeroizing::new([0x55; 32]))?
+        .signing_key()?;
+    let public = key.public_key();
+    let whole = key.sign(preimage.as_bytes(), SignatureContext::Active)?;
+    verify(
+        &public,
+        preimage.as_bytes(),
+        SignatureContext::Active,
+        whole.as_bytes(),
+    )?;
+    let over_digest = key.sign(&unsigned.digest()?, SignatureContext::Active)?;
+    assert!(
+        verify(
+            &public,
+            preimage.as_bytes(),
+            SignatureContext::Active,
+            over_digest.as_bytes()
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
 /// The signed record holds the config's fields, the drawn nonce and the
-/// signature, its preimage hashes to the digest the signer signed, and it
-/// round-trips through the wire.
+/// digest of the signature field, its preimage hashes to the digest of the
+/// preimage the signer signed, and it round-trips through the wire.
 #[test]
 fn signed_reset_request_is_the_record_the_signer_hashed() -> TestResult {
     let config = reset_config("ctx", fx()?);
     let unsigned = UnsignedResetRequest::create(config)?;
     let digest = unsigned.digest()?;
     let nonce = *unsigned.nonce();
-    let record = unsigned.signed([0x99; 64]);
+    let mut field = [0u8; SCP_SIGNATURE_BYTES];
+    field[..3].copy_from_slice(&[0, 1, 0x99]);
+    let field = ScpSignature::decode(&field)?;
+    let record = unsigned.signed(&field);
     assert_eq!(record.preimage("ctx").digest()?, digest);
     assert_eq!(record.nonce(), &nonce);
-    assert_eq!(record.signature, [0x99; 64]);
+    assert_eq!(
+        record.signature_digest,
+        <[u8; 32]>::from(Sha256::digest(field.as_bytes()))
+    );
     assert_eq!(record.member_did, config.member_did);
     assert_eq!(record.reason, config.reason);
     assert_eq!(record.timestamp, config.timestamp);
@@ -2584,7 +2764,11 @@ proptest::proptest! {
         let body = if with_proposal {
             GovernanceBody::Proposal {
                 proposal: f.block(anchor_seq, expires_epoch),
-                approvals: vote_expiries.iter().map(|&e| f.approval(e)).collect(),
+                vote_digests: vote_expiries
+                    .iter()
+                    .map(|&e| f.approval(e).digest())
+                    .collect::<Result<_, _>>()
+                    .map_err(fail)?,
                 leaves,
             }
         } else {
@@ -2701,8 +2885,8 @@ mod vector_80 {
         leaf.extend_from_slice(&payload);
         leaf.extend_from_slice(&[0xdc, 0x00, 0x20]);
         leaf.extend_from_slice(&[0xcc, 0xff].repeat(32));
-        leaf.extend_from_slice(&[0xc4, 0x40]);
-        leaf.extend_from_slice(&[0; 64]);
+        leaf.extend_from_slice(&[0xc4, 0x20]);
+        leaf.extend_from_slice(&[0; 32]);
         leaf.push(0xa7);
         leaf.extend_from_slice(b"#active");
         leaf.extend_from_slice(&[0xc4, 0x20]);
@@ -2710,38 +2894,41 @@ mod vector_80 {
         Ok(leaf)
     }
 
-    /// Thirteen copies of Vector 80's largest leaf encode in a body whose leaves
-    /// array is the length Vector 80 prints, and fourteen are refused at the
-    /// length it prints, so `MAX_KEY_ADVANCES_PER_COMMIT` (13) is the largest
-    /// count `MAX_GOVERNANCE_LEAF_BYTES` admits (`09-security-model.md`
-    /// §9.18.17).
+    /// Thirteen and fourteen copies of Vector 80's largest leaf encode in
+    /// bodies whose leaves arrays are the lengths Vector 80 prints, and
+    /// fifteen are refused at the length it prints. `MAX_KEY_ADVANCES_PER_COMMIT`
+    /// stays 13, within the count `MAX_GOVERNANCE_LEAF_BYTES` admits
+    /// (`09-security-model.md` §9.18.17).
     #[test]
-    fn thirteen_largest_key_position_leaves_fit_and_fourteen_do_not() -> TestResult {
+    fn thirteen_and_fourteen_largest_key_position_leaves_fit_and_fifteen_do_not() -> TestResult {
         let leaf = vector_80_largest_leaf()?;
         assert_eq!(
             Sha256::digest(&leaf).to_vec(),
             vector_80_hash_after(&format!("leaf ({} bytes), SHA-256:", leaf.len()))?
         );
-        let fits = GovernanceBody::NoProposal {
-            leaves: vec![leaf.clone(); 13],
-            reset_requests: Vec::new(),
-        };
-        let bytes = round_trip(&fits)?;
-        // The body header, the nil proposal and the empty votes array precede the
-        // leaves array, and the empty reset-request array follows it.
-        let leaves_array = bytes.get(3..bytes.len() - 1).ok_or("short body")?;
-        assert_eq!(
-            leaves_array.len(),
-            vector_80_figure("leaves array of 13 leaves: ")?
-        );
+        for count in [13, 14] {
+            let fits = GovernanceBody::NoProposal {
+                leaves: vec![leaf.clone(); count],
+                reset_requests: Vec::new(),
+            };
+            let bytes = round_trip(&fits)?;
+            // The body header, the nil proposal and the empty votes array
+            // precede the leaves array, and the empty reset-request array
+            // follows it.
+            let leaves_array = bytes.get(3..bytes.len() - 1).ok_or("short body")?;
+            assert_eq!(
+                leaves_array.len(),
+                vector_80_figure(&format!("leaves array of {count} leaves: "))?
+            );
+        }
         let over = GovernanceBody::NoProposal {
-            leaves: vec![leaf; 14],
+            leaves: vec![leaf; 15],
             reset_requests: Vec::new(),
         };
         assert_eq!(
             over.encode(),
             Err(GovernanceWireError::LeavesTooLarge {
-                size: vector_80_figure("leaves array of 14 leaves: ")?,
+                size: vector_80_figure("leaves array of 15 leaves: ")?,
                 max: MAX_GOVERNANCE_LEAF_BYTES,
             })
         );

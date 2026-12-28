@@ -8981,8 +8981,8 @@ impl Supervisor {
             // whatever caveats it holds, or the open is refused.
             let caveat_gate = match resolved_binding.as_ref() {
                 Some(resolved)
-                    if resolved.ucan_cid != phase1.params.ucan_cid
-                        || resolved.caveats != phase1.params.caveats =>
+                    if resolved.ucan_cid() != phase1.params.ucan_cid
+                        || resolved.caveats() != &phase1.params.caveats =>
                 {
                     Err(SagaError::Aborted {
                         reason: SagaAbortReason::Rejected,
@@ -18328,7 +18328,8 @@ impl Supervisor {
                     Arc::clone(&deps.clock),
                 ),
                 // §7.3.8 value-caveat counters: a fresh joiner carries none.
-                caveat_counters: HashMap::new(),
+                caveat_counters: scp_protocol::trust::caveat_counters::CaveatCounterLedger::default(
+                ),
                 // Fix-D streaming reservation recovery: a fresh joiner carries none.
                 stream_reservations: HashMap::new(),
                 // §9.10.4.1 "First v2 derivation": under a policy a joiner's

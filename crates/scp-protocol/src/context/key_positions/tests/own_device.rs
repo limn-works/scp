@@ -111,7 +111,7 @@ fn each_condition_of_an_own_device_commit_refuses_it() -> TestResult {
     let one = devices(&x, 1);
     let block = no_proposal_block();
     let (only_d, only_stale, only_other) = ([d], [stale], [other]);
-    let record = proposal();
+    let record = proposal()?;
     let cases = [
         (
             own_device(stale, &only_d, &[], &three),

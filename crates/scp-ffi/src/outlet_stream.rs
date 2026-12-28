@@ -467,8 +467,8 @@ fn outlet_stream_open_impl(
             .map_err(|e| {
                 ScpPyError::ucan(format!("invocation UCAN chain for '{outlet_id}': {e}"))
             })?;
-    let ucan_cid = value_caveat_binding.ucan_cid.clone();
-    let caveats = value_caveat_binding.caveats.clone();
+    let ucan_cid = value_caveat_binding.ucan_cid().to_owned();
+    let caveats = value_caveat_binding.caveats().clone();
 
     // §5.4.5 caveats binding. The runtime RECOMPUTES this at open from
     // `(ucan_cid, request_id, invoker_did, declared_estimate.unwrap_or(0),
@@ -1330,14 +1330,15 @@ fn outlet_streaming_saga_open_impl(
                 "invalid invocation UCAN for '{outlet_registration_id}': {e}"
             ))
         })?;
-    let scp_core::trust::caveats::InvocationCaveatBinding {
-        caveats, ucan_cid, ..
-    } = scp_ffi_common::invocation_caveat_binding(&invocation_ucan, proof_tokens.as_deref())
-        .map_err(|e| {
-            ScpPyError::ucan(format!(
-                "invocation UCAN chain for '{outlet_registration_id}': {e}"
-            ))
-        })?;
+    let invocation_binding =
+        scp_ffi_common::invocation_caveat_binding(&invocation_ucan, proof_tokens.as_deref())
+            .map_err(|e| {
+                ScpPyError::ucan(format!(
+                    "invocation UCAN chain for '{outlet_registration_id}': {e}"
+                ))
+            })?;
+    let caveats = invocation_binding.caveats().clone();
+    let ucan_cid = invocation_binding.ucan_cid().to_owned();
 
     // §5.4.5 caveats binding. The runtime RECOMPUTES this at open from
     // `(ucan_cid, request_id, invoker_did, declared_estimate.unwrap_or(0),

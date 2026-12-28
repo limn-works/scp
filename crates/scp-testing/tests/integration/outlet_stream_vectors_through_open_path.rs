@@ -49,7 +49,6 @@ use scp_protocol::context::roles::{ContextRoleState, default_ceiling};
 use scp_protocol::economy::types::Amount;
 use scp_protocol::trust::caveats::InvocationCaveats;
 
-use scp_protocol::trust::caveats::InvocationCaveatBinding;
 use scp_runtime_core::context::outlets::dispatch::{CancelIdentity, OpenStreamParams};
 use scp_runtime_types::context::outlets::signer::InProcessStreamSigner;
 use scp_runtime_types::context::outlets::stream::{AdmissionCaps, StreamIdentity};
@@ -170,7 +169,7 @@ async fn drive_vector(vec: &Vector) -> DrainOutcome {
     // by the caveats-binding KAT.
     let caveats = InvocationCaveats::empty();
     let caveats_jcs = caveats.to_canonical_json_bytes().expect("caveats jcs");
-    let ucan_cid = "cid-through-open-path".to_owned();
+    let ucan_cid = scp_protocol::trust::caveats::test_binding::cid_of("cid-through-open-path");
     let caveats_binding = compute_caveats_binding(
         ucan_cid.as_bytes(),
         &request_id,
@@ -229,11 +228,10 @@ async fn drive_vector(vec: &Vector) -> DrainOutcome {
         economic_policy_snapshot: None,
     };
 
-    let invocation_binding = Some(InvocationCaveatBinding {
-        caveats,
-        ucan_cid,
-        ancestors: Vec::new(),
-    });
+    let invocation_binding = Some(
+        scp_protocol::trust::caveats::test_binding::binding("cid-through-open-path", caveats, &[])
+            .expect("the test chain resolves"),
+    );
 
     let mut handle = node
         .manager

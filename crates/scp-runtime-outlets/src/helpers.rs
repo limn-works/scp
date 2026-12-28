@@ -831,9 +831,7 @@ pub async fn reserve_outlet_economy(
                         // so the paid path persists exactly once. It rides the
                         // fail-closed persist below and is KEPT on persist failure
                         // (a consumed cap must never un-consume).
-                        for (ucan_cid, record) in staged_counters.clone() {
-                            state.class_s_mut().caveat_counters.insert(ucan_cid, record);
-                        }
+                        state.class_s_mut().caveat_counters.write(staged_counters);
 
                         // `value` = the deducted cost; `external` = the handle the
                         // persist-failure reversal needs to reverse the Class-C
@@ -891,10 +889,10 @@ pub async fn reserve_outlet_economy(
         if !staged_counters.is_empty() {
             let consume_result = cell
                 .commit_class_s_keep(deps, context_id, |mut view| {
-                    let counters = &mut view.rest_mut().class_s_mut().caveat_counters;
-                    for (ucan_cid, record) in staged_counters {
-                        counters.insert(ucan_cid, record);
-                    }
+                    view.rest_mut()
+                        .class_s_mut()
+                        .caveat_counters
+                        .write(staged_counters);
                     Ok(())
                 })
                 .await;
@@ -1822,8 +1820,7 @@ pub async fn settle_outlet_stream(
                     // The unspent amount returns to every counter the open
                     // charged: the token's and each capped ancestor's (spec
                     // 07 §7.3.8 "Caveat counters").
-                    scp_protocol::trust::caveat_counters::release_chain(
-                        &mut state.class_s_mut().caveat_counters,
+                    state.class_s_mut().caveat_counters.release_chain(
                         &ucan_for_commit,
                         CaveatKind::AmountCumulative,
                         unspent_release,
@@ -1985,8 +1982,7 @@ pub async fn reconcile_stream_reservations(
             if record.amount_cumulative_reserved > 0 && !record.ucan_cid.is_empty() {
                 // Release the FULL cumulative reserve back to every counter
                 // the open charged (spec 07 §7.3.8 "Caveat counters").
-                scp_protocol::trust::caveat_counters::release_chain(
-                    &mut state.class_s_mut().caveat_counters,
+                state.class_s_mut().caveat_counters.release_chain(
                     &record.ucan_cid,
                     CaveatKind::AmountCumulative,
                     record.amount_cumulative_reserved,
@@ -2310,10 +2306,10 @@ pub async fn settle_outlet_economy(
             rollback_outlet_economy(cell.class_c_view(), deps, ticket).await;
             if let Some(counters) = counters {
                 cell.commit_class_s_keep(deps, context_id, |mut view| {
-                    scp_protocol::trust::caveat_counters::return_unrun_call(
-                        &mut view.rest_mut().class_s_mut().caveat_counters,
-                        *counters,
-                    );
+                    view.rest_mut()
+                        .class_s_mut()
+                        .caveat_counters
+                        .return_unrun_call(*counters);
                     Ok(())
                 })
                 .await?;
@@ -2344,7 +2340,7 @@ pub async fn settle_outlet_economy(
 /// `rate_window` = `try_consume(RateWindow, 0, max, window_secs)`.
 fn consume_caveat_counters<'a>(
     value: ValueVerdict<'a>,
-    records: &HashMap<String, scp_protocol::trust::caveat_counters::CaveatCounters>,
+    records: &scp_protocol::trust::caveat_counters::CaveatCounterLedger,
 ) -> (PresentedCaveats<'a>, Option<StagedCounters>) {
     CounterVerdict::consume_on(value, records)
 }
@@ -2378,7 +2374,7 @@ fn guard_reserve(
         // ucan_cid here so the operator diagnostic is not lost across the seam.
         tracing::debug!(
             layer = %denial.layer,
-            ucan_cid = caveat_binding.map_or("", |b| b.ucan_cid.as_str()),
+            ucan_cid = caveat_binding.map_or("", InvocationCaveatBinding::ucan_cid),
             detail = %denial.detail,
             "outlet invocation guard denied the invocation"
         );
@@ -2858,8 +2854,10 @@ mod tests {
 
         use scp_protocol::context::ContextError;
         use scp_protocol::context::ContextState;
+        use scp_protocol::trust::caveat_counters::CaveatCounterLedger;
         use scp_protocol::trust::caveat_counters::CaveatCounters;
         use scp_protocol::trust::caveats::InvocationCaveatBinding;
+        use scp_protocol::trust::caveats::test_binding::{binding as test_binding, cid_of};
         use scp_runtime_core::context::actor::class_s::ClassSCell;
         use scp_runtime_core::context::actor::deps::ActorDeps;
         use scp_runtime_core::context::actor::state::PerContextState;
@@ -3071,18 +3069,15 @@ mod tests {
             let mut caveats = InvocationCaveats::empty();
             caveats.max_calls = Some(5);
             caveats.amount_max_cumulative = Some(Amount::new(3));
-            let binding = InvocationCaveatBinding {
-                caveats,
-                ucan_cid: "cid-exhausted".to_owned(),
-                ancestors: Vec::new(),
-            };
-            let records = HashMap::from([(
-                binding.ucan_cid.clone(),
+            let binding =
+                test_binding("cid-exhausted", caveats, &[]).expect("the test chain resolves");
+            let records = CaveatCounterLedger::restore(HashMap::from([(
+                binding.ucan_cid().to_owned(),
                 CaveatCounters {
                     amount_cumulative_used: 3,
                     ..Default::default()
                 },
-            )]);
+            )]));
             let invoker = DID(INVOKER.to_owned());
             let input = serde_json::json!({});
             let call = Invocation {
@@ -3109,7 +3104,7 @@ mod tests {
                 GuardDetail::CounterExhausted(CaveatKind::AmountCumulative)
             ));
             assert!(staged.is_none(), "a refusal stages nothing");
-            assert_eq!(records["cid-exhausted"].max_calls_used, 0);
+            assert_eq!(records[&cid_of("cid-exhausted")].max_calls_used, 0);
         }
 
         /// A guard counter denial maps to the Authorization-class
@@ -3199,7 +3194,7 @@ mod tests {
         #[test]
         fn caveat_counters_survive_class_s_snapshot_round_trip() {
             let mut state = active_state();
-            state.class_s_mut().caveat_counters.insert(
+            state.class_s_mut().caveat_counters = CaveatCounterLedger::restore(HashMap::from([(
                 "cid-snap".to_owned(),
                 CaveatCounters {
                     max_calls_used: 3,
@@ -3207,9 +3202,9 @@ mod tests {
                     rate_window_timestamps: vec![1, 2, 3],
                     chain_ancestors: Vec::new(),
                 },
-            );
+            )]));
             let snap = state.class_s().snapshot_for_test();
-            state.class_s_mut().caveat_counters.clear();
+            state.class_s_mut().caveat_counters = CaveatCounterLedger::default();
             assert!(state.class_s().caveat_counters.is_empty());
             state.class_s_mut().restore_for_test(snap);
             let rec = &state.class_s().caveat_counters["cid-snap"];
@@ -3360,11 +3355,9 @@ mod tests {
         ) -> Result<(), ContextError> {
             // Mirror the bridge: caveats + cid are minted together from the
             // ONE invocation UCAN, so they bundle into one binding or neither.
-            let binding = caveats.zip(cid).map(|(c, id)| InvocationCaveatBinding {
-                caveats: c.clone(),
-                ucan_cid: id.to_owned(),
-                ancestors: Vec::new(),
-            });
+            let binding = caveats
+                .zip(cid)
+                .map(|(c, id)| test_binding(id, c.clone(), &[]).expect("the test chain resolves"));
             reserve_binding_step(cell, deps, binding.as_ref(), input, now).await
         }
 
@@ -3400,14 +3393,9 @@ mod tests {
         fn sibling_bindings(
             caveats: &InvocationCaveats,
         ) -> (InvocationCaveatBinding, InvocationCaveatBinding) {
-            let root = scp_protocol::trust::caveat_counters::ChainCounterCap {
-                ucan_cid: "cid-root".to_owned(),
-                caveats: caveats.clone(),
-            };
-            let child = |cid: &str| InvocationCaveatBinding {
-                caveats: caveats.clone(),
-                ucan_cid: cid.to_owned(),
-                ancestors: vec![root.clone()],
+            let child = |cid: &str| {
+                test_binding(cid, caveats.clone(), &[("cid-root", caveats.clone())])
+                    .expect("the test chain resolves")
             };
             (child("cid-child-a"), child("cid-child-b"))
         }
@@ -3430,10 +3418,10 @@ mod tests {
                 .expect_err("the second child's call exceeds the root's one call");
             assert!(format!("{err}").contains("authorization.denied"), "{err}");
             let counters = &cell.class_s().caveat_counters;
-            assert_eq!(counters["cid-root"].max_calls_used, 1);
-            assert_eq!(counters["cid-child-a"].max_calls_used, 1);
+            assert_eq!(counters[&cid_of("cid-root")].max_calls_used, 1);
+            assert_eq!(counters[&cid_of("cid-child-a")].max_calls_used, 1);
             assert!(
-                !counters.contains_key("cid-child-b"),
+                !counters.contains_key(&cid_of("cid-child-b")),
                 "a refusal at the root consumes nothing at the child"
             );
         }
@@ -3462,7 +3450,12 @@ mod tests {
                 format!("{err}").contains("authorization.rate-exceeded"),
                 "{err}"
             );
-            assert!(!cell.class_s().caveat_counters.contains_key("cid-child-b"));
+            assert!(
+                !cell
+                    .class_s()
+                    .caveat_counters
+                    .contains_key(&cid_of("cid-child-b"))
+            );
         }
 
         /// Spec 07 §7.3.8 "The invocation guard": the target of a
@@ -3539,7 +3532,7 @@ mod tests {
                 "reject must surface the Authorization collapse slug: {err}"
             );
             assert_eq!(
-                cell.class_s().caveat_counters[cid].max_calls_used,
+                cell.class_s().caveat_counters[&cid_of(cid)].max_calls_used,
                 1,
                 "exactly one call consumed"
             );
@@ -3557,11 +3550,8 @@ mod tests {
             let deps = build_deps(Box::new(OkPersistence)).await;
             let invoker = DID(INVOKER.to_owned());
             let caveats = max_calls_caveats(1);
-            let binding = InvocationCaveatBinding {
-                caveats: caveats.clone(),
-                ucan_cid: "cid-not-run".to_owned(),
-                ancestors: Vec::new(),
-            };
+            let binding =
+                test_binding("cid-not-run", caveats.clone(), &[]).expect("the test chain resolves");
             let input = serde_json::json!({});
             let now = 1_700_000_100;
             let context_id = ctx_key();
@@ -3595,7 +3585,7 @@ mod tests {
                     .await
                     .expect("the first call within max_calls=1 admits");
                 assert_eq!(
-                    cell.class_s().caveat_counters["cid-not-run"].max_calls_used,
+                    cell.class_s().caveat_counters[&cid_of("cid-not-run")].max_calls_used,
                     1
                 );
                 let settle = if not_run {
@@ -3619,7 +3609,7 @@ mod tests {
                 .await
                 .expect("the settle runs on the reserving actor");
                 assert_eq!(
-                    cell.class_s().caveat_counters["cid-not-run"].max_calls_used,
+                    cell.class_s().caveat_counters[&cid_of("cid-not-run")].max_calls_used,
                     used_after,
                     "not_run={not_run}"
                 );
@@ -3671,8 +3661,14 @@ mod tests {
             )
             .await
             .expect_err("cid-a's second call exceeds its cap");
-            assert_eq!(cell.class_s().caveat_counters["cid-a"].max_calls_used, 1);
-            assert_eq!(cell.class_s().caveat_counters["cid-b"].max_calls_used, 1);
+            assert_eq!(
+                cell.class_s().caveat_counters[&cid_of("cid-a")].max_calls_used,
+                1
+            );
+            assert_eq!(
+                cell.class_s().caveat_counters[&cid_of("cid-b")].max_calls_used,
+                1
+            );
         }
 
         /// Spec section 17.3 ("Event log write failures"): a reserve whose
@@ -3808,7 +3804,7 @@ mod tests {
                 "must reject on the input_schema sync check: {err}"
             );
             assert!(
-                !cell.class_s().caveat_counters.contains_key(cid),
+                !cell.class_s().caveat_counters.contains_key(&cid_of(cid)),
                 "a sync-rejected call must NOT create or consume a counter record"
             );
             reserve_step(
@@ -3824,7 +3820,7 @@ mod tests {
                 "conforming input within max_calls=1 must admit — the rejected call spent nothing",
             );
             assert_eq!(
-                cell.class_s().caveat_counters[cid].max_calls_used,
+                cell.class_s().caveat_counters[&cid_of(cid)].max_calls_used,
                 1,
                 "the single slot was consumed only by the conforming call"
             );
@@ -3950,7 +3946,7 @@ mod tests {
                 "expected a fail-closed persistence error: {err}"
             );
             assert_eq!(
-                cell.class_s().caveat_counters[cid].max_calls_used,
+                cell.class_s().caveat_counters[&cid_of(cid)].max_calls_used,
                 1,
                 "the consumed cap must be KEPT across the persist failure (no un-consume)"
             );
@@ -4184,11 +4180,7 @@ mod tests {
             input: &serde_json::Value,
             now: u64,
         ) -> Result<(), ContextError> {
-            let binding = InvocationCaveatBinding {
-                caveats: caveats.clone(),
-                ucan_cid: cid.to_owned(),
-                ancestors: Vec::new(),
-            };
+            let binding = test_binding(cid, caveats.clone(), &[]).expect("the test chain resolves");
             paid_reserve_binding_step(cell, deps, spending, &binding, input, now).await
         }
 
@@ -4268,7 +4260,7 @@ mod tests {
                 .await
                 .expect("first paid reserve within max_calls=1 must admit on the PAID branch");
             assert_eq!(
-                cell.class_s().caveat_counters[cid].max_calls_used,
+                cell.class_s().caveat_counters[&cid_of(cid)].max_calls_used,
                 1,
                 "the PAID path consumed exactly one max_calls slot"
             );
@@ -4305,7 +4297,7 @@ mod tests {
                  only the first, admitted call's charge stuck"
             );
             assert_eq!(
-                cell.class_s().caveat_counters[cid].max_calls_used,
+                cell.class_s().caveat_counters[&cid_of(cid)].max_calls_used,
                 1,
                 "a rejected paid reserve does not advance the exhausted counter past its cap"
             );
@@ -4357,7 +4349,7 @@ mod tests {
                 .await
                 .expect("first paid reserve: cumulative 5 <= 12 admits");
             assert_eq!(
-                cell.class_s().caveat_counters[cid].amount_cumulative_used,
+                cell.class_s().caveat_counters[&cid_of(cid)].amount_cumulative_used,
                 5,
                 "the paid path charged the per_outlet_call cost against the cumulative counter"
             );
@@ -4367,7 +4359,7 @@ mod tests {
                 .await
                 .expect("second paid reserve: cumulative 10 <= 12 admits");
             assert_eq!(
-                cell.class_s().caveat_counters[cid].amount_cumulative_used,
+                cell.class_s().caveat_counters[&cid_of(cid)].amount_cumulative_used,
                 10
             );
 
@@ -4383,7 +4375,7 @@ mod tests {
             // The rejected call did not advance the cumulative counter past its
             // last admitted value (all-or-nothing consume on a clone).
             assert_eq!(
-                cell.class_s().caveat_counters[cid].amount_cumulative_used,
+                cell.class_s().caveat_counters[&cid_of(cid)].amount_cumulative_used,
                 10,
                 "a rejected paid reserve leaves the cumulative counter at its last admitted total"
             );
@@ -4418,8 +4410,8 @@ mod tests {
                 "{err}"
             );
             let counters = &cell.class_s().caveat_counters;
-            assert_eq!(counters["cid-root"].amount_cumulative_used, 5);
-            assert!(!counters.contains_key("cid-child-b"));
+            assert_eq!(counters[&cid_of("cid-root")].amount_cumulative_used, 5);
+            assert!(!counters.contains_key(&cid_of("cid-child-b")));
         }
 
         /// A payment adapter that refuses every authorization.
@@ -4538,7 +4530,7 @@ mod tests {
                 "the refused call charged no budget"
             );
             assert!(
-                !cell.class_s().caveat_counters.contains_key(cid),
+                !cell.class_s().caveat_counters.contains_key(&cid_of(cid)),
                 "the refused call consumed no caveat counter"
             );
 
@@ -4546,7 +4538,10 @@ mod tests {
             paid_reserve_step(&mut cell, &admitting, &spending, &caveats, cid, &input, now)
                 .await
                 .expect("the spending nonce was not consumed by the refused call");
-            assert_eq!(cell.class_s().caveat_counters[cid].max_calls_used, 1);
+            assert_eq!(
+                cell.class_s().caveat_counters[&cid_of(cid)].max_calls_used,
+                1
+            );
         }
 
         /// The caller side of a cross-context call (Prepare-A) consumes the
@@ -4729,7 +4724,7 @@ mod tests {
                     !cell
                         .class_s()
                         .caveat_counters
-                        .contains_key("cid-2196-unary"),
+                        .contains_key(&cid_of("cid-2196-unary")),
                     "the gate short-circuits before any caveat-counter mutation ({target})"
                 );
             }

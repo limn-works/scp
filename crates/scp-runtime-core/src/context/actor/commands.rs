@@ -2402,12 +2402,12 @@ pub enum OutletsCommand {
     ReserveStreamCaveatCounter {
         /// Context identifier string.
         context_id: String,
-        /// The invocation token's CID keying its counter record.
-        ucan_cid: String,
-        /// The invocation token's caveats.
-        caveats: scp_protocol::trust::caveats::InvocationCaveats,
-        /// The ancestors in its chain that carry a counter-bearing cap.
-        ancestors: Vec<scp_protocol::trust::caveat_counters::ChainCounterCap>,
+        /// The invocation token's caveats, its CID keying its counter
+        /// record, and the ancestors in its chain that carry a
+        /// counter-bearing cap, as
+        /// [`InvocationCaveatBinding::of_token`](scp_protocol::trust::caveats::InvocationCaveatBinding::of_token)
+        /// derived them from the token.
+        binding: scp_protocol::trust::caveats::InvocationCaveatBinding,
         /// The cumulative reserve charged against each `amount_max_cumulative`.
         amount: u64,
         /// Current Unix time in seconds — the supervisor-side adapter sources
@@ -2428,7 +2428,7 @@ pub enum OutletsCommand {
     /// reservation to the counters it charged at close-time settlement (SCP R4
     /// HIGH-1).
     ///
-    /// The handler runs [`scp_protocol::trust::caveat_counters::release_chain`] (infallible /
+    /// The handler runs [`scp_protocol::trust::caveat_counters::CaveatCounterLedger::release_chain`] (infallible /
     /// saturating at `0`) against the owned record keyed by `ucan_cid` and the
     /// record of every ancestor its reservation charged, under a fail-closed
     /// `commit_class_s_keep`. The reply carries only the persist /

@@ -994,17 +994,192 @@ jobs:
           path: ${{runner.temp}}/crate-archive-links.json
           retention-days: 1
 
-  # ── Error codes ───────────────────────────────────────────────────
-  error-codes:
+  # ── Checks that read source and compile nothing ─────────────────────
+  # Each of these scripts reads tracked files and takes under 15 s; together they take
+  # about 70 s. Nineteen jobs ran them, one machine each. GitHub runs about 400 of this
+  # organization's Linux jobs at once, and a job past that waits: in merge-queue run
+  # 52222658535 every job waited 23 to 36 s for a machine. One job holds one machine.
+  # `!cancelled()` runs every step whatever an earlier one reported, so a run names every
+  # check that fails.
+  source-checks:
     needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Error code conformance
+    name: Source checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - run: bash scripts/check-error-codes.sh
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      # ruff.in says why ruff is pinned.
+      - run: pip install --require-hashes -r .github/requirements/gates.txt
+
+      # ── Error codes ───────────────────────────────────────────────────
+      - name: Error code conformance
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-error-codes.sh
+
+      # ── Bridge symmetry (ADR-047) ────────────────────────────────────────
+      # Verifies that the three FFI bridges (PyO3, UniFFI, NAPI) expose the
+      # same canonical operation set (per scripts/bridge-aliases.json). Scope is
+      # SURFACE-AREA symmetry only; call-ordering invariants are enforced by
+      # Layer B (scripts/check-call-invariants.py). Complements the Rust-side
+      # enforcement in crates/scp-testing/tests/integration/ffi_conformance.rs —
+      # the JSON alias table is the shared source of truth. See
+      # .docs/adrs/ADR-047-bridge-symmetry-enforcement.md for rationale,
+      # alternatives considered, and enforcement invariants.
+      # The runner image ships jq; this fails the job by name if an image drops it.
+      - name: Bridge symmetry, require jq
+        if: ${{ !cancelled() }}
+        run: command -v jq || { echo "::error::jq is not on PATH"; exit 1; }
+      - name: Bridge symmetry, run bridge-symmetry CI check
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-bridge-symmetry.sh
+      - name: Bridge symmetry, run bridge-symmetry fixture tests
+        if: ${{ !cancelled() }}
+        run: bash scripts/tests/bridge-symmetry/run-tests.sh
+
+      # ── SDK coverage self-tests ──────────────────────────────────────────
+      # The unit tests of scripts/check-sdk-coverage.py, scripts/check-call-invariants.py and
+      # one more script. Each builds its own matrix and sources, so a prose-only change alters
+      # no answer. The two checks themselves read `.docs/standards/`, and job docs-checks runs
+      # them on every change.
+      - name: SDK capability matrix / self-tests, gate self-tests (extractor null-safety)
+        if: ${{ !cancelled() }}
+        run: python3.12 -m pytest scripts/test_check_sdk_coverage.py -v
+      - name: SDK capability matrix / self-tests, cfg-walker unit tests (regression guard for MAJOR-1/MINOR-1/MINOR-2)
+        if: ${{ !cancelled() }}
+        run: python3.12 -m pytest scripts/tests/call-invariants/ -v
+      - name: SDK capability matrix / self-tests, summarize-cargo-timings unit tests
+        if: ${{ !cancelled() }}
+        run: python3.12 -m pytest scripts/tests/summarize-cargo-timings/ -v
+
+      # ── Protocol enforcement ─────────────────────────────────────────────
+      - name: Protocol sync check
+        if: ${{ !cancelled() }}
+        run: python3.12 scripts/check-protocol-sync.py
+
+      # ── Python stub parity ───────────────────────────────────────────────
+      # Self-test MUST run first: it plants a deliberately-transposed stub
+      # parameter and proves the gate REJECTS it, before we trust it on the
+      # real tree.
+      - name: Python stub signature parity, self-test gate
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-pyi-generated.sh --self-test
+      - name: Python stub signature parity, real check (.pyi ↔ PyO3 signature parity)
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-pyi-generated.sh
+
+      # ── Construction pattern (ADR-052) ──────────────────────────────────────
+      - name: Construction pattern (ADR-052)
+        if: ${{ !cancelled() }}
+        run: python3.12 scripts/check-construction-pattern.py
+
+      # ── FFI singleton enforcement (ADR-048, #1549 Phase 4) ──────────────────
+      - name: FFI / no-bridge-globals + OnceLock ratchet
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-no-bridge-globals.sh
+
+      - name: FFI / no-fallback-registry regression
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-no-fallback-registry.sh
+
+      - name: FFI / handle-affinity check
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-handle-affinity.sh
+
+      # ── Mutable shared process-global enforcement (ADR-048, #1549 Phase 4) ──
+      # Forward-prevention gates that forbid the DEFAULT_BRIDGE_INSTANCE pattern
+      # from creeping back in any language. Every new piece of per-system state
+      # must live on the bridge instance or the language SDK class — not in a
+      # module-level `static` / `let` / `var` / `static var` declaration.
+      #
+      # One step per language to keep failure attribution obvious.
+      - name: enforcement / no-mutable-globals (rust workspace)
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-no-mutable-globals.sh
+
+      - name: enforcement / no-mutable-module-globals (python sdk)
+        if: ${{ !cancelled() }}
+        run: python3.12 scripts/check-no-mutable-module-globals.py
+
+      - name: enforcement / no-mutable-globals (typescript sdk)
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-no-ts-mutable-globals.sh
+
+      - name: enforcement / no-mutable-globals (kotlin sdk)
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-no-kotlin-mutable-globals.sh
+      # Swift `no_static_var` / `no_static_lazy_var` custom rules live inside
+      # `bindings/swift/.swiftlint.yml` and are enforced by the existing
+      # `swift` job's `swiftlint --strict` step (see the Swift build matrix).
+
+      # ── Actor-refactor enforcement (ADR-049) ────────────────────────────
+      # Gates introduced by the actor-per-context refactor. Each script is
+      # documented in its own file header; see .docs/adrs/ADR-049-actor-per-context.md
+      # for the bigger picture.
+      # Self-test MUST run first: it proves the scanner catches every
+      # known bypass pattern before we trust it on the real tree.
+      - name: Actor / block-in-place AST check + ratchet, self-test scanner
+        if: ${{ !cancelled() }}
+        run: python3.12 scripts/check-block-in-place.py --self-test
+      - name: Actor / block-in-place AST check + ratchet, real scan
+        if: ${{ !cancelled() }}
+        run: python3.12 scripts/check-block-in-place.py
+      # ADR-049 Decision 7a: `bridge_block_on` is the only bridge wait, and
+      # only listed callers reach it. Self-test first, as above.
+      - name: Actor / block-in-place AST check + ratchet, bridge block_on self-test
+        if: ${{ !cancelled() }}
+        run: python3.12 scripts/check-bridge-block-on.py --self-test
+      - name: Actor / block-in-place AST check + ratchet, bridge block_on whitelist + caller list
+        if: ${{ !cancelled() }}
+        run: python3.12 scripts/check-bridge-block-on.py
+
+      - name: Actor / deleted primitives ban, check-deleted-primitives.sh
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-deleted-primitives.sh
+      - name: Actor / deleted primitives ban, run deleted-primitives fixture tests
+        if: ${{ !cancelled() }}
+        run: bash scripts/tests/deleted-primitives/run-tests.sh
+      - name: Actor / deleted primitives ban, check-runtime-clippy-config.sh --self-test
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-runtime-clippy-config.sh --self-test
+      - name: Actor / deleted primitives ban, check-runtime-clippy-config.sh
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-runtime-clippy-config.sh
+
+      - name: Actor / handler panic-family ban (ADR-049 §10)
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-handler-no-panic.sh
+
+      # Self-test MUST run first: it plants panic = "abort" in a scratch
+      # manifest (must be DETECTED) and confirms benign lines
+      # (panic = "unwind" / the clippy lint panic = "deny" / a comment) are
+      # NOT flagged — proving the gate is alive before we trust it on the tree.
+      - name: FFI / no panic=abort in cdylib profiles, self-test gate
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-no-panic-abort.sh --self-test
+      - name: FFI / no panic=abort in cdylib profiles, real check
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-no-panic-abort.sh
+
+      # Self-test MUST run first: it plants an instance-wide AtomicBool saga
+      # guard + a fake FFI saga export (must FAIL), correct per-set gating
+      # (must PASS), and a no-gating-at-all supervisor (must FAIL) — proving
+      # the gate is alive before we trust it on the real tree.
+      - name: Actor / saga gating granularity (ADR-049 §3a), self-test gate
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-saga-gating-granularity.sh --self-test
+      - name: Actor / saga gating granularity (ADR-049 §3a), real check
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-saga-gating-granularity.sh
+
+      - name: Actor / BridgeInstance lifecycle drift
+        if: ${{ !cancelled() }}
+        run: python3.12 scripts/check-bridge-instance-lifecycle.py
 
   # ── Fail-closed pre-rotation (ADR-062 §Decision 6 / SCP-CAPINJECT-006) ──
   # Runs the production (no-`testing`) identity-creation paths and asserts they
@@ -1271,8 +1446,7 @@ jobs:
       # the gate's three-dot diff needs that commit alone and not the history.
       - name: Name the base branch the gate diffs against
         run: git update-ref "refs/remotes/origin/$GITHUB_BASE_REF" HEAD^1
-      # Self-test MUST run first, following a convention pyi-generated,
-      # block-in-place, no-panic-abort and saga-gating-granularity jobs set: it
+      # Self-test MUST run first, as the self-tests in job source-checks do: it
       # plants an FFI export at a first line and at a last line of a 155 KB
       # diff and proves this gate finds both, then plants a missing export and
       # proves it still rejects that. Its search used to return one verdict
@@ -1284,119 +1458,6 @@ jobs:
           GITHUB_BASE_REF: ${{ github.base_ref }}
           PR_BODY: ${{ github.event.pull_request.body }}
         run: bash scripts/check-cross-layer.sh
-
-  # ── Bridge symmetry (ADR-047) ────────────────────────────────────────
-  # Verifies that the three FFI bridges (PyO3, UniFFI, NAPI) expose the
-  # same canonical operation set (per scripts/bridge-aliases.json). Scope is
-  # SURFACE-AREA symmetry only; call-ordering invariants are enforced by
-  # Layer B (scripts/check-call-invariants.py). Complements the Rust-side
-  # enforcement in crates/scp-testing/tests/integration/ffi_conformance.rs —
-  # the JSON alias table is the shared source of truth. See
-  # .docs/adrs/ADR-047-bridge-symmetry-enforcement.md for rationale,
-  # alternatives considered, and enforcement invariants.
-  bridge-symmetry:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Bridge symmetry
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      # The runner image ships jq; this fails the job by name if an image drops it.
-      - name: Require jq
-        run: command -v jq || { echo "::error::jq is not on PATH"; exit 1; }
-      - name: Run bridge-symmetry CI check
-        run: bash scripts/check-bridge-symmetry.sh
-      - name: Run bridge-symmetry fixture tests
-        run: bash scripts/tests/bridge-symmetry/run-tests.sh
-
-  # ── SDK coverage self-tests ──────────────────────────────────────────
-  # The unit tests of scripts/check-sdk-coverage.py, scripts/check-call-invariants.py and
-  # one more script. Each builds its own matrix and sources, so a prose-only change alters
-  # no answer. The two checks themselves read `.docs/standards/`, and job docs-checks runs
-  # them on every change.
-  sdk-coverage-selftest:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: SDK capability matrix / self-tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      - run: pip install --require-hashes -r .github/requirements/gates.txt
-      - name: Gate self-tests (extractor null-safety)
-        run: python3.12 -m pytest scripts/test_check_sdk_coverage.py -v
-      - name: cfg-walker unit tests (regression guard for MAJOR-1/MINOR-1/MINOR-2)
-        run: python3.12 -m pytest scripts/tests/call-invariants/ -v
-      - name: summarize-cargo-timings unit tests
-        run: python3.12 -m pytest scripts/tests/summarize-cargo-timings/ -v
-
-  # ── Protocol enforcement ─────────────────────────────────────────────
-  protocol-sync:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Protocol sync check
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      - run: pip install --require-hashes -r .github/requirements/gates.txt
-      - run: python3.12 scripts/check-protocol-sync.py
-
-  # ── Python stub parity ───────────────────────────────────────────────
-  pyi-generated:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Python stub signature parity
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      # ruff.in says why ruff is pinned.
-      - run: pip install --require-hashes -r .github/requirements/gates.txt
-      # Self-test MUST run first: it plants a deliberately-transposed stub
-      # parameter and proves the gate REJECTS it, before we trust it on the
-      # real tree.
-      - name: Self-test gate
-        run: bash scripts/check-pyi-generated.sh --self-test
-      - name: Real check (.pyi ↔ PyO3 signature parity)
-        run: bash scripts/check-pyi-generated.sh
-
-  # ── Construction pattern (ADR-052) ──────────────────────────────────────
-  construction-pattern:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Construction pattern (ADR-052)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      - run: python3.12 scripts/check-construction-pattern.py
 
   protocol-deps:
     needs: changes
@@ -1440,44 +1501,6 @@ jobs:
       # The self-test plants each defect first and proves the gate rejects it.
       - run: python3 scripts/check-publish-graph.py --self-test
       - run: python3 scripts/check-publish-graph.py
-
-  # ── FFI singleton enforcement (ADR-048, #1549 Phase 4) ──────────────────
-  bridge-globals:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: FFI / no-bridge-globals + OnceLock ratchet
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      - run: bash scripts/check-no-bridge-globals.sh
-
-  fallback-registry:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: FFI / no-fallback-registry regression
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - run: bash scripts/check-no-fallback-registry.sh
-
-  handle-affinity:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: FFI / handle-affinity check
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - run: bash scripts/check-handle-affinity.sh
 
   # ── Toolchain wiring cases ───────────────────────────────────────────
   # The fixture suite of scripts/check-toolchain-wiring.sh, other suites and the
@@ -1612,8 +1635,7 @@ jobs:
         with:
           tool: python
           version: "3.12"
-      # The same pins the sdk-coverage-selftest and pyi-generated jobs carry, for the
-      # same reason: a breaking upstream release cannot red a required check
+      # The same pins job source-checks carries, for the same reason: a breaking upstream release cannot red a required check
       # without a deliberate bump.
       # PyYAML for check-workflow-compile-steps.py, which parses every workflow
       # file and which the toolchain-wiring-cases job installs the same pin for.
@@ -1657,182 +1679,6 @@ jobs:
           name: fix-round-check-evidence-${{ matrix.shard }}
           path: ${{runner.temp}}/fix-round-check-evidence
           retention-days: 7
-
-  # ── Mutable shared process-global enforcement (ADR-048, #1549 Phase 4) ──
-  # Forward-prevention gates that forbid the DEFAULT_BRIDGE_INSTANCE pattern
-  # from creeping back in any language. Every new piece of per-system state
-  # must live on the bridge instance or the language SDK class — not in a
-  # module-level `static` / `let` / `var` / `static var` declaration.
-  #
-  # One job per language to keep failure attribution obvious.
-  no-mutable-globals-rust:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: enforcement / no-mutable-globals (rust workspace)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - run: bash scripts/check-no-mutable-globals.sh
-
-  no-mutable-globals-python:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: enforcement / no-mutable-module-globals (python sdk)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      - run: python3.12 scripts/check-no-mutable-module-globals.py
-
-  no-mutable-globals-ts:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: enforcement / no-mutable-globals (typescript sdk)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - run: bash scripts/check-no-ts-mutable-globals.sh
-
-  no-mutable-globals-kotlin:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: enforcement / no-mutable-globals (kotlin sdk)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - run: bash scripts/check-no-kotlin-mutable-globals.sh
-
-  # Swift `no_static_var` / `no_static_lazy_var` custom rules live inside
-  # `bindings/swift/.swiftlint.yml` and are enforced by the existing
-  # `swift` job's `swiftlint --strict` step (see the Swift build matrix).
-  # This block is documentation — the gate runs elsewhere.
-
-  # ── Actor-refactor enforcement (ADR-049) ────────────────────────────
-  # Gates introduced by the actor-per-context refactor. Each script is
-  # documented in its own file header; see .docs/adrs/ADR-049-actor-per-context.md
-  # for the bigger picture.
-
-  block-in-place:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Actor / block-in-place AST check + ratchet
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      - run: pip install --require-hashes -r .github/requirements/gates.txt
-      # Self-test MUST run first: it proves the scanner catches every
-      # known bypass pattern before we trust it on the real tree.
-      - name: Self-test scanner
-        run: python3.12 scripts/check-block-in-place.py --self-test
-      - name: Real scan
-        run: python3.12 scripts/check-block-in-place.py
-      # ADR-049 Decision 7a: `bridge_block_on` is the only bridge wait, and
-      # only listed callers reach it. Self-test first, as above.
-      - name: Bridge block_on self-test
-        run: python3.12 scripts/check-bridge-block-on.py --self-test
-      - name: Bridge block_on whitelist + caller list
-        run: python3.12 scripts/check-bridge-block-on.py
-
-  deleted-primitives:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Actor / deleted primitives ban
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - run: bash scripts/check-deleted-primitives.sh
-      - name: Run deleted-primitives fixture tests
-        run: bash scripts/tests/deleted-primitives/run-tests.sh
-      # check-runtime-clippy-config.sh reads each clippy configuration with
-      # Python's TOML parser.
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      - run: bash scripts/check-runtime-clippy-config.sh --self-test
-      - run: bash scripts/check-runtime-clippy-config.sh
-
-  handler-no-panic:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Actor / handler panic-family ban (ADR-049 §10)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - run: bash scripts/check-handler-no-panic.sh
-
-  no-panic-abort:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: FFI / no panic=abort in cdylib profiles
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      # Self-test MUST run first: it plants panic = "abort" in a scratch
-      # manifest (must be DETECTED) and confirms benign lines
-      # (panic = "unwind" / the clippy lint panic = "deny" / a comment) are
-      # NOT flagged — proving the gate is alive before we trust it on the tree.
-      - name: Self-test gate
-        run: bash scripts/check-no-panic-abort.sh --self-test
-      - name: Real check
-        run: bash scripts/check-no-panic-abort.sh
-
-  saga-gating-granularity:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Actor / saga gating granularity (ADR-049 §3a)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      # Self-test MUST run first: it plants an instance-wide AtomicBool saga
-      # guard + a fake FFI saga export (must FAIL), correct per-set gating
-      # (must PASS), and a no-gating-at-all supervisor (must FAIL) — proving
-      # the gate is alive before we trust it on the real tree.
-      - name: Self-test gate
-        run: bash scripts/check-saga-gating-granularity.sh --self-test
-      - name: Real check
-        run: bash scripts/check-saga-gating-granularity.sh
-
-  bridge-instance-lifecycle:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Actor / BridgeInstance lifecycle drift
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      - run: pip install --require-hashes -r .github/requirements/gates.txt
-      - run: python3.12 scripts/check-bridge-instance-lifecycle.py
 
   wasm-protocol:
     needs: [changes, crate-snapshots]
@@ -1969,9 +1815,9 @@ jobs:
   # `cargo clippy --workspace` took 160 s in merge-queue run 52192252824 on a change to
   # scp-protocol. The bridges start after every other crate, and scp-ffi's tests alone took
   # the last 60 s. The bridges' two legs check their dependencies without those crates'
-  # tests. The other crates then took 117 s in merge-queue run 52220116626, where the
-  # crates above scp-runtime started 68 s in, so `workspace-runtime` lints those and
-  # `workspace` lints the crates scp-runtime is built from.
+  # tests. The other crates then took 117 s in merge-queue run 52220116626, where
+  # scp-runtime and the crates above it started 68 s in, so `workspace-runtime` lints
+  # those and scp-relay, and `workspace` lints every other crate that is not a bridge.
   # scripts/check-test-shard-features.py fails unless the legs lint every member once, with
   # the features `--workspace` resolves for it. Job rust-doctest is split the same way.
   #
@@ -2064,13 +1910,13 @@ jobs:
           shared-key: clippy-packages
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-      - name: Run clippy over the crates scp-runtime is built from
+      - name: Run clippy over the crates no other workspace leg lints
         if: matrix.leg == 'workspace'
         run: |
           PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           cargo clippy -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-mls -p scp-event-log -p scp-protocol -p scp-participant -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-transport -p scp-client -p scp-relay-mock -p scp-client-wasm --features scp-dht/production-dht,scp-identity/production-dht,scp-runtime-core/outlet-capability-test-grant,scp-runtime-core/saga-witness-test-mint,scp-runtime-messaging/outlet-capability-test-grant,scp-transport/push-store,scp-transport/redb-blob,scp-transport/sqlite-blob,scp-transport/startup,scp-transport/testing,scp-transport/webpush --all-targets -- -D warnings
-      - name: Run clippy over scp-runtime and the crates that use it
+      - name: Run clippy over scp-runtime, the crates above it and scp-relay
         if: matrix.leg == 'workspace-runtime'
         run: |
           PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
@@ -2139,13 +1985,13 @@ jobs:
           export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # Job rust-test-optional-features also runs code behind four more
           # feature sets that no other command of this job activates: scp-node's quic test
-          # files and its http3/udp well_known arms (linted here), scp-platform's
+          # files and its http3 build (linted here), scp-platform's
           # `apple` SQLCipher adapter and `sync` storage module, and scp-testing's
           # persistence_advanced tests (each linted by a step below). That job
           # denies no warnings, so these commands are the only lint those builds get.
-          # scp-node's `coap` well_known arm and `upnp` port mapping compile only
-          # under their own features, so this command enables them as well.
-          cargo clippy -p scp-node --features quic,http3,udp,coap,upnp,testing --all-targets -- -D warnings
+          # scp-node's `upnp` port mapping compiles only under its own feature,
+          # so this command enables it as well.
+          cargo clippy -p scp-node --features quic,http3,upnp,testing --all-targets -- -D warnings
       - name: Run clippy over scp-platform's feature set
         if: matrix.leg == 'packages-platform'
         run: |
@@ -2555,7 +2401,7 @@ jobs:
       #                             cross-checks each key through `cryptography`.
       #   check-sdk-coverage,       the SDK capability matrix and the call rules, both in
       #   check-call-invariants     `.docs/standards/`, against the code. Their unit tests read
-      #                             no prose and run in sdk-coverage-selftest.
+      #                             no prose and run in source-checks.
       #   check-agent-verdict-criterion
       #                             every definition in `.claude/agents/` opens with a
       #                             `## Verdict criterion` section.
@@ -2978,26 +2824,24 @@ jobs:
           # this lane.
           cargo nextest run --no-tests=fail -p scp-node --features quic,testing --test quic_listener
           cargo nextest run --no-tests=fail -p scp-node --features quic,testing --test quic_cross_transport
-      - name: Run the node's HTTP/3 and UDP tests
+      - name: Run the node's HTTP/3 tests
         if: matrix.group == 'node-http3'
         run: |
           LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          # scp-node's well_known module asserts its advertised-transport
-          # list twice per transport: once for a feature-off arm and once for a
-          # feature-on arm. --workspace activates neither http3 nor udp, so only
-          # those off arms ran.
+          # scp-node's well_known module asserts that a node with no QUIC
+          # listener running advertises websocket alone. --workspace does not
+          # activate http3, so this run is the one that proves the http3 feature
+          # adds no transport to `.well-known/scp`.
           #
-          # One nextest run per feature-on arm, each selecting that one test by
-          # its exact path, with `--no-tests=fail`: a filter that selects nothing
-          # exits 0 under `cargo test`, while `--no-tests=fail` exits 4. Because
-          # each expression names exactly one test, renaming the module, deleting
-          # that arm, or re-gating it behind another feature selects nothing and
-          # fails this lane. A substring filter such as `test(well_known)` would
-          # not: it also selects well_known-named tests in http.rs and lib.rs, so
-          # it keeps selecting tests after both arms are gone.
-          cargo nextest run --no-tests=fail -p scp-node --features http3,udp,testing --lib -E 'test(=well_known::tests::advertised_transports_includes_webtransport_with_feature)'
-          cargo nextest run --no-tests=fail -p scp-node --features http3,udp,testing --lib -E 'test(=well_known::tests::advertised_transports_includes_udp_dtls_with_feature)'
+          # The run selects that one test by its exact path, with
+          # `--no-tests=fail`: a filter that selects nothing exits 0 under
+          # `cargo test`, while `--no-tests=fail` exits 4. Because the expression
+          # names exactly one test, renaming the module, deleting the test, or
+          # gating it behind another feature selects nothing and fails this lane.
+          # A substring filter such as `test(well_known)` would not: it also
+          # selects well_known-named tests in http.rs and lib.rs.
+          cargo nextest run --no-tests=fail -p scp-node --features http3,testing --lib -E 'test(=well_known::tests::advertised_transports_without_running_listeners_is_websocket_only)'
           # The HTTP/3 `.well-known/scp` handler's VAPID key and CORS `*` test
           # compiles only under `http3`, so it runs on this exact path alone.
           cargo nextest run --no-tests=fail -p scp-node --features http3,testing --lib -E 'test(=http::tests::http3_well_known_carries_the_key_and_cors_star)'
@@ -7848,7 +7692,7 @@ jobs:
           tool: python
           version: "3.12"
       # Pinned to a compatible range so a breaking upstream release cannot red
-      # one required status check, matching a pytest pin in sdk-coverage-selftest.
+      # one required status check, matching a pytest pin in source-checks.
       - run: pip install --require-hashes -r .github/requirements/docs-checks.txt # ci-parallel runs checks that import these
       # One after another the three took 141 s, and each uses one of the four cores.
       - name: Run the ci-gate assertions beside the two longest script suites
@@ -7941,37 +7785,19 @@ jobs:
       - check-draft
       - changes
       - crate-snapshots
-      - error-codes
+      - source-checks
       - shipped-feature-graph
       - vendored-openssl-scope
       - examples-typecheck
       - wiping-allocator
       - fail-closed-pre-rotation
       - cross-layer
-      - bridge-symmetry
-      - sdk-coverage-selftest
-      - protocol-sync
-      - pyi-generated
-      - construction-pattern
       - protocol-deps
-      - bridge-globals
-      - fallback-registry
-      - handle-affinity
-      - block-in-place
-      - no-panic-abort
-      - handler-no-panic
-      - saga-gating-granularity
-      - deleted-primitives
-      - bridge-instance-lifecycle
       - toolchain-wiring-cases
       - fix-round-check-selftest
       - standalone-crates
       - docker-image
       - docker-image-cache
-      - no-mutable-globals-rust
-      - no-mutable-globals-python
-      - no-mutable-globals-ts
-      - no-mutable-globals-kotlin
       - wasm-protocol
       - wasm-test
       - rust-fmt
@@ -8040,7 +7866,7 @@ jobs:
           tool: python
           version: "3.12"
       # Pinned to a compatible range so a breaking upstream release cannot red
-      # one required status check, matching a pytest pin in sdk-coverage-selftest.
+      # one required status check, matching a pytest pin in source-checks.
       - run: pip install --require-hashes -r .github/requirements/pyyaml.txt
       - name: Check job results
         env:

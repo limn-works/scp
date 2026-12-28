@@ -12,8 +12,8 @@ use super::super::{
 };
 use super::{Grant, Receivers, TestResult, committer, governance, member, tree_of};
 use crate::context::governance::wire::{
-    BlockProposalRecord, GovernanceBody, ResetReason, ResetRequestConfig, ResetRequestRecord,
-    UnsignedResetRequest,
+    BlockProposalRecord, GovernanceBody, LeafSignature, ResetReason, ResetRequestConfig,
+    ResetRequestRecord, UnsignedResetRequest,
 };
 
 /// The parts of a Commit the class check reads.
@@ -93,18 +93,18 @@ fn no_proposal(resets: Vec<ResetRequestRecord>) -> GovernanceBody {
 }
 
 /// A body with a block proposal record and one leaf placeholder.
-pub(super) fn proposal() -> GovernanceBody {
-    GovernanceBody::Proposal {
+pub(super) fn proposal() -> TestResult<GovernanceBody> {
+    Ok(GovernanceBody::Proposal {
         proposal: BlockProposalRecord {
             proposer_did: member(0x0A),
             anchor_seq: 1,
             expires_epoch: 9,
             leaf_key_hash: [0x33; 32],
-            signature: [0x44; 64],
+            signature: LeafSignature::new(vec![0x44; scp_crypto::composite::MIN_SIGNATURE_LEN])?,
         },
-        approvals: Vec::new(),
+        vote_digests: Vec::new(),
         leaves: vec![vec![0xC0]],
-    }
+    })
 }
 
 /// One byte, shorter than a body's length prefix.
@@ -152,7 +152,9 @@ fn commit_class_every_other_class_with_an_advance_is_rejected() -> TestResult {
         reason: ResetReason::extended_offline(691_200),
         timestamp: 0,
     })?
-    .signed([1; 64]);
+    .signed(&scp_crypto::signature_field::ScpSignature::decode(
+        &[0; 4732],
+    )?);
     let cases = [
         ("empty block", Contents::with_advance(None)),
         (
@@ -200,7 +202,7 @@ fn commit_class_key_position_commit_with_a_remove_is_rejected() -> TestResult {
 /// it records or executes. Vote records ride only beside one.
 #[test]
 fn commit_class_key_position_commit_with_a_block_proposal_is_rejected() -> TestResult {
-    let contents = Contents::with_advance(Some(proposal()));
+    let contents = Contents::with_advance(Some(proposal()?));
     assert_eq!(contents.check()?, forbidden(Forbidden::Proposal));
     Ok(())
 }

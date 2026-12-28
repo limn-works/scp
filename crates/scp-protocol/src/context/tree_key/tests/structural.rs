@@ -71,7 +71,7 @@ const IN_GROUP_FILES: [&str; 4] = [
 /// The items an in-group verifier file may name: the tree-key arm, the
 /// §9.5.1 digest type and canonical encoding, and each family's wire type
 /// and existing preimage function.
-const IN_GROUP_ITEMS: [&str; 42] = [
+const IN_GROUP_ITEMS: [&str; 45] = [
     "scp_did::SigningKeyId",
     "crate::context::tree_key::HeldRef",
     "crate::context::tree_key::LeafMaps",
@@ -109,11 +109,14 @@ const IN_GROUP_ITEMS: [&str; 42] = [
     "crate::context::governance::wire::VoteRecord",
     "crate::context::governance::wire::leaf_key_hash",
     "scp_event_log::leaf::Event",
-    "scp_event_log::leaf::LeafError",
     "scp_event_log::leaf::MemberLeafError",
-    "scp_event_log::leaf::MemberLeafInputs",
     "scp_event_log::leaf::ReceivedLeaf",
-    "scp_event_log::leaf::member_leaf_digest",
+    "scp_crypto::SignatureContext",
+    "scp_crypto::composite::CompositePublicKey",
+    "scp_crypto::composite::verify",
+    "scp_crypto::signature_field::ScpSignature",
+    "crate::context::governance::wire::LeafPreimage",
+    "crate::context::governance::wire::LeafSignature",
 ];
 
 /// Primitive and prelude names a path may start with.

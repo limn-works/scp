@@ -40,8 +40,8 @@ use crate::context::actor::commands::OutletsCommand;
 use crate::context::supervisor::supervisor::Supervisor;
 use crate::store::StoreError;
 use crate::trust::caveat_counters::{CaveatCounterApi, CounterError};
-use scp_protocol::trust::caveat_counters::{ChainCounterCap, CounterExhausted};
-use scp_protocol::trust::caveats::InvocationCaveats;
+use scp_protocol::trust::caveat_counters::CounterExhausted;
+use scp_protocol::trust::caveats::InvocationCaveatBinding;
 
 scp_runtime_types::pub_under_testing! {
     /// Concrete [`CaveatCounterApi`] implementation routing to the actor-owned
@@ -120,18 +120,14 @@ impl ActorClassSCaveatCounterAdapter {
     async fn reserve_via_actor(
         &self,
         context_id: &str,
-        ucan_cid: &str,
-        caveats: &InvocationCaveats,
-        ancestors: &[ChainCounterCap],
+        binding: &InvocationCaveatBinding,
         amount: u64,
         now_secs: u64,
     ) -> Result<Result<(), CounterExhausted>, ContextError> {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let cmd = OutletsCommand::ReserveStreamCaveatCounter {
             context_id: context_id.to_owned(),
-            ucan_cid: ucan_cid.to_owned(),
-            caveats: caveats.clone(),
-            ancestors: ancestors.to_vec(),
+            binding: binding.clone(),
             amount,
             now_secs,
             reply: reply_tx,
@@ -188,15 +184,13 @@ impl CaveatCounterApi for ActorClassSCaveatCounterAdapter {
     fn reserve_chain<'a>(
         &'a self,
         context_id: &'a str,
-        ucan_cid: &'a str,
-        caveats: &'a InvocationCaveats,
-        ancestors: &'a [ChainCounterCap],
+        binding: &'a InvocationCaveatBinding,
         amount: u64,
     ) -> Pin<Box<dyn Future<Output = Result<(), CounterError>> + Send + 'a>> {
         Box::pin(async move {
             let now_secs = self.now_secs()?;
             match self
-                .reserve_via_actor(context_id, ucan_cid, caveats, ancestors, amount, now_secs)
+                .reserve_via_actor(context_id, binding, amount, now_secs)
                 .await
             {
                 Ok(Ok(())) => Ok(()),
@@ -243,8 +237,10 @@ mod tests {
             max_calls: Some(5),
             ..scp_protocol::trust::caveats::InvocationCaveats::empty()
         };
+        let binding = scp_protocol::trust::caveats::test_binding::binding("gone", caveats, &[])
+            .expect("a token with no proofs has no chain to walk");
         let err = adapter
-            .reserve_chain(&ctx_key(), "cid-gone", &caveats, &[], 0)
+            .reserve_chain(&ctx_key(), &binding, 0)
             .await
             .expect_err("a dropped Supervisor cannot enforce the cap");
         assert!(

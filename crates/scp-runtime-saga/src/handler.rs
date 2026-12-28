@@ -1434,9 +1434,7 @@ async fn prepare_b(
                 //      KEEP direction: a consumed cap never un-consumes.
                 //      The staged set is the token's record and every capped
                 //      ancestor's (spec 07 §7.3.8 "Caveat counters").
-                for (ucan_cid, record) in staged_counters {
-                    class_s.caveat_counters.insert(ucan_cid, record);
-                }
+                class_s.caveat_counters.write(staged_counters);
                 // (b) Stage the prepared projection — RESTORE direction.
                 class_s.saga_pending.insert(
                     saga_id.clone(),
@@ -1611,7 +1609,7 @@ struct PrepareBAdmitted {
     /// The counter records of the token and of every capped ancestor after
     /// this invocation's consume, computed on copies, keyed by each token's
     /// CID; empty when nothing is consumed at staging.
-    staged_counters: Vec<(String, scp_protocol::trust::caveat_counters::CaveatCounters)>,
+    staged_counters: scp_protocol::trust::caveat_counters::StagedRecords,
     /// The caller's outlet stems on the target outlet, which the caller's
     /// wrap of a returned outlet error reads (spec 05 §5.4.4 "Cross-context
     /// wrapping").
@@ -1928,7 +1926,7 @@ fn validate_inbound_policy(
     // consume reads the records under its own CID and its capped ancestors'.
     let value_of = |binding| ValueVerdict::check(binding, call, adapter.as_ref(), Some(&target));
 
-    let mut staged_counters = Vec::new();
+    let mut staged_counters = scp_protocol::trust::caveat_counters::StagedRecords::default();
     let verdict = match charge {
         PrepareBCharge::Streaming { .. } => evaluate_all_layers(&GuardInput::prepare_b_stream(
             call,
@@ -6368,7 +6366,9 @@ mod tests {
             if admits {
                 let fields = expect_prepared_b(rx.await.unwrap(), "the token names this target");
                 assert_eq!(
-                    fields.caveat_binding.map(|binding| binding.ucan_cid),
+                    fields
+                        .caveat_binding
+                        .map(|binding| binding.ucan_cid().to_owned()),
                     Some(cid),
                     "the open reads the token Prepare-B resolved"
                 );

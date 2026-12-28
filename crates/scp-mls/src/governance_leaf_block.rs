@@ -184,6 +184,12 @@ impl BlockKey {
         Ok(Self(key))
     }
 
+    /// The key's bytes, for the `signatures` field's AEAD, which takes the
+    /// block's key (`crate::governance_signatures`).
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
     /// A key of fixed bytes, for the known-answer tests whose key spec 25
     /// fixes in place of an exporter output.
     #[cfg(test)]
@@ -195,13 +201,24 @@ impl BlockKey {
 /// The AEAD additional data:
 /// `magic ‖ version ‖ BE32(len(group_id)) ‖ group_id ‖ BE64(epoch) ‖ BE32(sender_leaf_index)`.
 fn additional_data(binding: &BlockBinding<'_>) -> Result<Vec<u8>, GovernanceLeafBlockError> {
+    additional_data_with_magic(GOVERNANCE_LEAF_BLOCK_MAGIC, binding)
+}
+
+/// [`additional_data`] with `magic` in place of `b"SCPG"`: the `signatures`
+/// field beside the block takes `b"SCPV"`, so neither ciphertext opens as the
+/// other (`07-trust-validation-and-capabilities.md` §7.3.1.1, "Signatures
+/// beside the block").
+pub(crate) fn additional_data_with_magic(
+    magic: [u8; 4],
+    binding: &BlockBinding<'_>,
+) -> Result<Vec<u8>, GovernanceLeafBlockError> {
     let group_id_len = u32::try_from(binding.group_id.len()).map_err(|_| {
         GovernanceLeafBlockError::GroupIdTooLong {
             len: binding.group_id.len(),
         }
     })?;
     let mut aad = Vec::with_capacity(4 + 1 + 4 + binding.group_id.len() + 8 + 4);
-    aad.extend_from_slice(&GOVERNANCE_LEAF_BLOCK_MAGIC);
+    aad.extend_from_slice(&magic);
     aad.push(GOVERNANCE_LEAF_BLOCK_VERSION);
     aad.extend_from_slice(&group_id_len.to_be_bytes());
     aad.extend_from_slice(binding.group_id);
@@ -1182,8 +1199,8 @@ mod tests {
     /// Commit sent in epoch 1 from leaf 0: the key is
     /// SHA-256(`SCP test vector governance leaf key`) in place of the
     /// exporter output, the nonce the first 12 bytes of SHA-256(`SCP test
-    /// vector governance leaf nonce`), and the 265-byte body is
-    /// `[nil, [], [leaf], []]` (§7.3.1.1 "Body") around the vector's 257-byte
+    /// vector governance leaf nonce`), and the 231-byte body is
+    /// `[nil, [], [leaf], []]` (§7.3.1.1 "Body") around the vector's 224-byte
     /// leaf. The group id, the additional data, and the block's SHA-256 are
     /// the vector's literals, so a change to the layout, the AAD's field
     /// order, widths, or byte order, or the AEAD turns this test red.
@@ -1198,18 +1215,17 @@ mod tests {
                 .unwrap();
         let leaf = hex::decode(concat!(
                 "99ae436f6e7465787445787069726564d9446374782d326464343363646563613732373566333362363366383033303032636630623639306330616663333766",
-                "33346330383863346563363966646365643164396264ce6553ff100491c40691ce6553ff10dc0020ccf851ccf8ccf938ccdb4accdfcc97cc851eccf7ccc7ccc4",
-                "0075cce161366ccc99235a2ecc9876ccad127bccff4fccd3c4400000000000000000000000000000000000000000000000000000000000000000000000000000",
-                "0000000000000000000000000000000000000000000000000000a423637478c42000000000000000000000000000000000000000000000000000000000000000",
-                "00",
+                "33346330383863346563363966646365643164396264ce6553ff100491c40691ce6553ff10dc002053cce00dccdb786ecca7ccc1cca9ccb8cc945fccdeccd6cc",
+                "fa2cccceccab2816cce6366acc862170030a513b00ccbbc4200000000000000000000000000000000000000000000000000000000000000000a423637478c420",
+                "0000000000000000000000000000000000000000000000000000000000000000",
             ))
         .unwrap();
-        assert_eq!(leaf.len(), 257);
-        // fixarray(4), nil, fixarray(0), fixarray(1), bin16(257), leaf, fixarray(0).
-        let mut b = vec![0x94, 0xc0, 0x90, 0x91, 0xc5, 0x01, 0x01];
+        assert_eq!(leaf.len(), 224);
+        // fixarray(4), nil, fixarray(0), fixarray(1), bin8(224), leaf, fixarray(0).
+        let mut b = vec![0x94, 0xc0, 0x90, 0x91, 0xc4, 0xe0];
         b.extend_from_slice(&leaf);
         b.push(0x90);
-        assert_eq!(b.len(), 265);
+        assert_eq!(b.len(), 231);
         let binding = BlockBinding {
             group_id: &group_id,
             epoch: 1,
@@ -1226,7 +1242,7 @@ mod tests {
         assert_eq!(block.len(), 32_805);
         assert_eq!(
             hex::encode(sha256(&block)),
-            "e890c00a94c83a6a29a7dd1adabcbca1685fb6d3728a6e1258072fa03b75e76f"
+            "e000d5327fe533e7e6330469d98d3938d5edae5c6e51be517f891cda276deafe"
         );
         assert_eq!(
             decode_block(provider.crypto(), &key, &binding, &block)
