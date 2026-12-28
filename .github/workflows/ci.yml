@@ -2353,7 +2353,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           git show refs/cached/main:scripts/ci-tested-commit.py > "$RUNNER_TEMP/ci-tested-commit.py"
-          python3.12 "$RUNNER_TEMP/ci-tested-commit.py" --docs >> "$GITHUB_OUTPUT"
+          python3 "$RUNNER_TEMP/ci-tested-commit.py" --docs >> "$GITHUB_OUTPUT"
       # Fetching what changed since the copy takes about 0.6 s here and 3 s in
       # actions/checkout, which does the work when there is no copy or this fails.
       # ci-prose-tests.py compares the commit with its parent, hence two commits.
