@@ -842,22 +842,52 @@ fn source_roots() -> Vec<PathBuf> {
     roots
 }
 
-fn read_parse(rel: &str) -> (String, syn::File) {
-    let src = std::fs::read_to_string(crate_path(rel))
-        .unwrap_or_else(|e| panic!("{rel} is not readable: {e}"));
-    let file = syn::parse_file(&src).unwrap_or_else(|e| panic!("{rel} does not parse: {e}"));
-    (rel.to_owned(), file)
+fn read_source(rel: &str) -> String {
+    std::fs::read_to_string(crate_path(rel))
+        .unwrap_or_else(|e| panic!("{rel} is not readable: {e}"))
+}
+
+fn parse_source(rel: &str, src: &str) -> syn::File {
+    syn::parse_file(src).unwrap_or_else(|e| panic!("{rel} does not parse: {e}"))
+}
+
+/// Whether some `word` in `src` is followed by `end`, with at most whitespace
+/// between them, and one identifier too when `named`.
+fn spells(src: &str, word: &str, named: bool, end: char) -> bool {
+    src.match_indices(word).any(|(at, _)| {
+        let rest = src[at + word.len()..].trim_start();
+        let rest = if named {
+            rest.trim_start_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '#'))
+                .trim_start()
+        } else {
+            rest
+        };
+        rest.starts_with(end)
+    })
+}
+
+/// Whether the scan can read anything from `src`: a mention of one of `names`, an
+/// alias of one, a `mod x;` declaration or an `include!`. Each needs its own text in
+/// the file, so a file for which this is false changes no result.
+fn has_scanned_text(src: &str, names: &BTreeSet<String>) -> bool {
+    names.iter().any(|n| src.contains(n.as_str()))
+        || spells(src, "mod", true, ';')
+        || spells(src, "include", false, '!')
 }
 
 /// Every Rust file under the source roots, plus every file a module
 /// declaration reaches outside them (through `#[path]`, or as a child of such
 /// a file), read until no declaration reaches an unread file on disk.
+///
+/// Parsing is most of this gate's time, so a file without [`has_scanned_text`]
+/// stays in the list as an empty file. Each alias found adds a name to look for,
+/// so the files left out are checked again until no name is new.
 fn workspace_files() -> Vec<(String, syn::File)> {
     let mut paths = Vec::new();
     for src in source_roots() {
         rust_files(&src, &mut paths);
     }
-    let mut files: Vec<_> = paths
+    let mut unparsed: Vec<(String, String)> = paths
         .iter()
         .map(|p| {
             let rel = p
@@ -865,23 +895,56 @@ fn workspace_files() -> Vec<(String, syn::File)> {
                 .expect("source sits under the workspace root")
                 .to_string_lossy()
                 .replace('\\', "/");
-            read_parse(&rel)
+            let src = read_source(&rel);
+            (rel, src)
         })
         .collect();
+    let mut files: Vec<(String, syn::File)> = Vec::new();
     loop {
+        let names = gated_names(&files);
+        let (parse_now, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut unparsed)
+            .into_iter()
+            .partition(|(_, src)| has_scanned_text(src, &names));
+        unparsed = rest;
+        if !parse_now.is_empty() {
+            files.extend(parse_now.into_iter().map(|(rel, src)| {
+                let file = parse_source(&rel, &src);
+                (rel, file)
+            }));
+            continue;
+        }
+        let known: BTreeSet<&str> = unparsed.iter().map(|(r, _)| r.as_str()).collect();
         let mut reached: Vec<String> = loads(&files)
             .into_iter()
             .filter(|l| l.target.is_none())
+            .filter(|l| !l.candidates.iter().any(|c| known.contains(c.as_str())))
             .filter_map(|l| l.candidates.into_iter().find(|c| crate_path(c).is_file()))
             .collect();
         reached.sort();
         reached.dedup();
         if reached.is_empty() {
-            files.sort_by(|a, b| a.0.cmp(&b.0));
-            return files;
+            break;
         }
-        files.extend(reached.iter().map(|r| read_parse(r)));
+        unparsed.extend(reached.into_iter().map(|rel| {
+            let src = read_source(&rel);
+            (rel, src)
+        }));
     }
+    println!(
+        "key_state_params: parsed {} files, {} hold no text the scan reads",
+        files.len(),
+        unparsed.len()
+    );
+    files.extend(unparsed.into_iter().map(|(rel, _)| {
+        let empty = syn::File {
+            shebang: None,
+            attrs: Vec::new(),
+            items: Vec::new(),
+        };
+        (rel, empty)
+    }));
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
 }
 
 const OTHER: &str = "crates/scp-other/src/lib.rs";
@@ -1168,7 +1231,12 @@ fn assert_test_only_files() {
 }
 
 fn assert_fixtures() {
+    let gated = gated_names(&[]);
     for (src, want) in FIXTURES {
+        assert!(
+            *want == 0 || has_scanned_text(src, &gated),
+            "the workspace scan would leave this out: {src}"
+        );
         let s = scan(&[parse(OTHER, src)]);
         assert_eq!(s.unapproved().len(), *want, "{src}: {:#?}", s.mentions);
     }
@@ -1177,7 +1245,7 @@ fn assert_fixtures() {
 }
 
 fn real(rel: &str) -> (String, syn::File) {
-    read_parse(rel)
+    (rel.to_owned(), parse_source(rel, &read_source(rel)))
 }
 
 fn entry(path: &str, item: &str) -> usize {
