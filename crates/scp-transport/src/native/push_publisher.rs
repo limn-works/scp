@@ -28,7 +28,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use scp_did::{NodeUrlError, canonical_node_url};
 use scp_relay_client::{MIN_BLOB_TTL, sanitize_relay_text};
-use scp_runtime_types::push::{PushPublishError, PushRelayPublisher};
+use scp_transport_api::push::{PushPublishError, PushRelayPublisher};
 
 use crate::error::TransportError;
 use crate::native::BoundRelays;

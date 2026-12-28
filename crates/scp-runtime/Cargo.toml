@@ -50,6 +50,8 @@ scp-runtime-lifecycle-control = { workspace = true }
 scp-protocol = { workspace = true }
 
 [dev-dependencies]
+# The `.well-known/scp` document types that `economy_integration` builds.
+scp-transport-api = { workspace = true }
 # The shared valid-P-256-point test fixture (`scp_crypto::p256::testing`).
 scp-crypto = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

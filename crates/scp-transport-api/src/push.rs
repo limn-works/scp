@@ -1,8 +1,6 @@
 //! How a push message reaches a relay (`10-discovery-and-interop.md` §10.7.1).
 //!
-//! `scp-runtime-core`'s registrar calls the trait and `scp-transport` implements it. It sits
-//! in this crate so that `scp-transport` compiles without waiting for `scp-runtime-core` and
-//! the crates above it (ADR-070, amendment of 2026-12-28).
+//! `scp-runtime-core`'s registrar calls the trait and `scp-transport` implements it.
 
 use std::future::Future;
 use std::pin::Pin;

@@ -71,6 +71,7 @@ context-store = ["dep:scp-sqlite-pools", "dep:aes-gcm", "dep:aes", "dep:polyval"
 
 [dependencies]
 scp-runtime-types = { workspace = true }
+scp-transport-api = { workspace = true }
 openmls = { workspace = true }
 openmls_traits = { workspace = true }
 tokio = { workspace = true }
