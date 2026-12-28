@@ -108,13 +108,24 @@ jobs:
           python3 scripts/ci-date-by-content.py bindings/swift/Sources bindings/swift/Tests bindings/swift/Package.swift
           python3 scripts/ci-date-by-content.py --save $R $H
           build "from nothing"
-          find bindings/swift/.build -name '*.xctest' -prune -exec rm -rf {} +
-          find bindings/swift/.build -type f -name libscp_ffi_uniffi.a -delete
-          find $H -type f -exec touch {} +
+          # What every run of ci.yml does: another library, and headers generated again.
+          again() {
+            find bindings/swift/.build -name '*.xctest' -prune -exec rm -rf {} +
+            find bindings/swift/.build -type f -name libscp_ffi_uniffi.a -delete
+            find bindings/swift/ScpFFI.xcframework -name '*.a' -exec touch {} +
+            find $H -type f -exec touch {} +
+          }
+          again
           python3 scripts/ci-date-by-content.py --match $R $H
           build "same headers generated again, with this change"
+          again
+          build "same headers generated again, without this change"
+          python3 scripts/ci-date-by-content.py --save $R $H
+          again; build "settle"
+          again
+          python3 scripts/ci-date-by-content.py --match $R $H
+          build "same headers again, with this change"
+          again
           find $H -name '*.h' -type f | while read -r h; do echo "int32_t scp_measure_only(void);" >> "$h"; touch -t 200901010000 "$h"; done
           python3 scripts/ci-date-by-content.py --match $R $H
           build "changed header"
-          find $H -type f -exec touch {} +
-          build "same headers generated again, without this change"
