@@ -29,32 +29,38 @@ use crate::error::TransportError;
 ///
 /// `node` names the node the token's claim lives at, so a blob published to
 /// two nodes holds two tokens, one at each. A store holds at most
-/// [`MAX_HELD_TOKENS`] tokens for one `node` and `blob_id`, because a node
-/// keeps no more claims than that for one blob.
+/// [`MAX_HELD_TOKENS`] tokens for one `node`, `routing_id` and `blob_id`,
+/// because a node keeps no more claims than that for the row it stores at
+/// one routing id; one blob published at many routing ids holds a token for
+/// each.
 ///
 /// Its production implementation persists in the instance's storage
 /// ([`StorageDeleteTokenStore`]). The
 /// adapter that publishes receives the store through its initializer.
 #[async_trait::async_trait]
 pub trait DeleteTokenStore: Send + Sync + fmt::Debug {
-    /// Keeps `token` for `blob_id` at `node` for `ttl_secs` seconds from now.
+    /// Keeps `token` for `blob_id` published at `routing_id` on `node` for
+    /// `ttl_secs` seconds from now.
     ///
     /// # Errors
     ///
     /// [`TransportError::delete_tokens_full`] when the store already holds
-    /// [`MAX_HELD_TOKENS`] live tokens for them, keeping none, so no PUBLISH
-    /// carries a claim whose token was discarded;
-    /// [`TransportError::DeleteTokenStore`] when the backing storage fails.
+    /// [`MAX_HELD_TOKENS`] live tokens for that `node`, `routing_id` and
+    /// `blob_id`, keeping none, so no PUBLISH carries a claim whose token was
+    /// discarded; [`TransportError::DeleteTokenStore`] when the backing
+    /// storage fails.
     async fn keep(
         &self,
         node: &str,
+        routing_id: &[u8; 32],
         blob_id: &[u8; 32],
         token: &DeleteToken,
         ttl_secs: u32,
     ) -> Result<(), TransportError>;
 
-    /// The tokens held for `blob_id` at `node` whose TTL has not ended, in
-    /// the order they were kept; empty when it holds none.
+    /// The tokens held for `blob_id` at `node`, at every routing id, whose
+    /// TTL has not ended, in the order they were kept; empty when it holds
+    /// none.
     ///
     /// # Errors
     ///
@@ -79,8 +85,9 @@ pub trait DeleteTokenStore: Send + Sync + fmt::Debug {
     ) -> Result<(), TransportError>;
 }
 
-/// The most tokens a [`DeleteTokenStore`] holds for one node and blob: the
-/// most delete claims a node keeps for one blob (ADR-004 operation 1).
+/// The most tokens a [`DeleteTokenStore`] holds for one node, routing id and
+/// blob: the most delete claims a node keeps for the row of one blob at one
+/// routing id (ADR-004 operation 1).
 pub const MAX_HELD_TOKENS: usize = crate::native::storage::MAX_DELETE_CLAIMS;
 
 /// The token one PUBLISH drew, kept before the PUBLISH is sent.
@@ -146,22 +153,27 @@ impl DeleteTokens {
         &self.node
     }
 
-    /// Draws a fresh token for a PUBLISH of `blob` with a `ttl_secs` TTL and
-    /// keeps it, before the PUBLISH is sent, so no claim reaches a node
-    /// without its token held.
+    /// Draws a fresh token for a PUBLISH of `blob` at `routing_id` with a
+    /// `ttl_secs` TTL and keeps it, before the PUBLISH is sent, so no claim
+    /// reaches a node without its token held.
     ///
     /// # Errors
     ///
     /// [`TransportError::delete_tokens_full`] when the store holds the most
-    /// tokens one blob takes at this node, and
+    /// tokens one blob takes at this routing id on this node, and
     /// [`TransportError::DeleteTokenStore`] when the store fails; the caller
     /// then sends no PUBLISH.
-    pub async fn draw(&self, blob: &[u8], ttl_secs: u32) -> Result<DrawnToken, TransportError> {
+    pub async fn draw(
+        &self,
+        routing_id: &[u8; 32],
+        blob: &[u8],
+        ttl_secs: u32,
+    ) -> Result<DrawnToken, TransportError> {
         let blob_id: [u8; 32] = Sha256::digest(blob).into();
         let token = DeleteToken::draw();
         let hash = token.claim(&blob_id);
         self.store
-            .keep(&self.node, &blob_id, &token, ttl_secs)
+            .keep(&self.node, routing_id, &blob_id, &token, ttl_secs)
             .await?;
         Ok(DrawnToken {
             blob_id,
@@ -256,17 +268,21 @@ const DELETE_TOKEN_PREFIX: &str = "transport/delete_token/";
 /// tokens whose TTL ended.
 const SWEEP_INTERVAL_SECS: u64 = 3600;
 
-/// One held token's stored bytes: the token, then its expiry in Unix seconds
-/// big-endian.
-const ENTRY_LEN: usize = 40;
+/// One held token's stored bytes: the routing id it was published at, the
+/// token, then its expiry in Unix seconds big-endian.
+const ENTRY_LEN: usize = 72;
+
+/// One held token: the routing id its PUBLISH named, the token and its
+/// expiry in Unix seconds.
+type Entry = ([u8; 32], DeleteToken, u64);
 
 /// The [`DeleteTokenStore`] that persists in the instance's
 /// [`Storage`](scp_platform::Storage): the production store.
 ///
 /// One record per node and blob, at
-/// `transport/delete_token/{hex(SHA-256(node))}/{hex(blob_id)}`, holding up
-/// to [`MAX_HELD_TOKENS`] entries of the token followed by its expiry in Unix
-/// seconds. A token past its expiry is never handed back; `keep` drops a
+/// `transport/delete_token/{hex(SHA-256(node))}/{hex(blob_id)}`, holding
+/// entries of the routing id, the token and its expiry in Unix seconds, at
+/// most [`MAX_HELD_TOKENS`] of them per routing id. A token past its expiry is never handed back; `keep` drops a
 /// record's expired entries when it rewrites it, and sweeps every record once
 /// an hour.
 pub struct StorageDeleteTokenStore<S> {
@@ -306,7 +322,7 @@ impl<S: scp_platform::Storage + 'static> StorageDeleteTokenStore<S> {
     }
 
     /// The live entries of the record at `key`.
-    async fn read(&self, key: &str, now: u64) -> Result<Vec<(DeleteToken, u64)>, TransportError> {
+    async fn read(&self, key: &str, now: u64) -> Result<Vec<Entry>, TransportError> {
         let bytes = Zeroizing::new(
             self.storage
                 .retrieve(key)
@@ -322,7 +338,10 @@ impl<S: scp_platform::Storage + 'static> StorageDeleteTokenStore<S> {
         }
         let mut entries = Vec::with_capacity(chunks.len());
         for entry in chunks {
-            let (token, expiry) = entry.split_at(32);
+            let (routing, rest) = entry.split_at(32);
+            let (token, expiry) = rest.split_at(32);
+            let mut routing_id = [0u8; 32];
+            routing_id.copy_from_slice(routing);
             let mut token_bytes = [0u8; 32];
             token_bytes.copy_from_slice(token);
             let token = DeleteToken::from_bytes(token_bytes);
@@ -331,19 +350,20 @@ impl<S: scp_platform::Storage + 'static> StorageDeleteTokenStore<S> {
             expiry_bytes.copy_from_slice(expiry);
             let expires_at = u64::from_be_bytes(expiry_bytes);
             if expires_at > now {
-                entries.push((token, expires_at));
+                entries.push((routing_id, token, expires_at));
             }
         }
         Ok(entries)
     }
 
     /// Writes `entries` at `key`, or deletes the record when none is left.
-    async fn write(&self, key: &str, entries: &[(DeleteToken, u64)]) -> Result<(), TransportError> {
+    async fn write(&self, key: &str, entries: &[Entry]) -> Result<(), TransportError> {
         if entries.is_empty() {
             return self.storage.delete(key).await.map_err(|e| store_error(&e));
         }
         let mut bytes = Zeroizing::new(Vec::with_capacity(entries.len() * ENTRY_LEN));
-        for (token, expires_at) in entries {
+        for (routing_id, token, expires_at) in entries {
+            bytes.extend_from_slice(routing_id);
             bytes.extend_from_slice(token.expose());
             bytes.extend_from_slice(&expires_at.to_be_bytes());
         }
@@ -377,6 +397,7 @@ impl<S: scp_platform::Storage + 'static> DeleteTokenStore for StorageDeleteToken
     async fn keep(
         &self,
         node: &str,
+        routing_id: &[u8; 32],
         blob_id: &[u8; 32],
         token: &DeleteToken,
         ttl_secs: u32,
@@ -389,11 +410,16 @@ impl<S: scp_platform::Storage + 'static> DeleteTokenStore for StorageDeleteToken
         }
         let key = Self::key(node, blob_id);
         let mut entries = self.read(&key, now).await?;
-        if entries.len() >= MAX_HELD_TOKENS {
+        let at_routing_id = entries.iter().filter(|(at, ..)| at == routing_id).count();
+        if at_routing_id >= MAX_HELD_TOKENS {
             drop(next_sweep);
             return Err(TransportError::delete_tokens_full());
         }
-        entries.push((token.clone(), now.saturating_add(u64::from(ttl_secs))));
+        entries.push((
+            *routing_id,
+            token.clone(),
+            now.saturating_add(u64::from(ttl_secs)),
+        ));
         let written = self.write(&key, &entries).await;
         drop(next_sweep);
         written
@@ -406,7 +432,7 @@ impl<S: scp_platform::Storage + 'static> DeleteTokenStore for StorageDeleteToken
     ) -> Result<Vec<DeleteToken>, TransportError> {
         let now = self.clock.now_secs();
         let entries = self.read(&Self::key(node, blob_id), now).await?;
-        Ok(entries.into_iter().map(|(token, _)| token).collect())
+        Ok(entries.into_iter().map(|(_, token, _)| token).collect())
     }
 
     async fn release(
@@ -419,7 +445,7 @@ impl<S: scp_platform::Storage + 'static> DeleteTokenStore for StorageDeleteToken
         let now = self.clock.now_secs();
         let key = Self::key(node, blob_id);
         let mut entries = self.read(&key, now).await?;
-        entries.retain(|(held, _)| !held.same(token));
+        entries.retain(|(_, held, _)| !held.same(token));
         let written = self.write(&key, &entries).await;
         drop(guard);
         written
@@ -449,6 +475,7 @@ impl DeleteTokenStore for UnavailableDeleteTokenStore {
     async fn keep(
         &self,
         _node: &str,
+        _routing_id: &[u8; 32],
         _blob_id: &[u8; 32],
         _token: &DeleteToken,
         _ttl_secs: u32,
@@ -474,9 +501,10 @@ impl DeleteTokenStore for UnavailableDeleteTokenStore {
     }
 }
 
-/// The tokens a [`TestDeleteTokenStore`] holds, by node and `blob_id`.
+/// The tokens a [`TestDeleteTokenStore`] holds, by node and `blob_id`, each
+/// with the routing id its PUBLISH named.
 #[cfg(test)]
-type HeldTokens = std::collections::HashMap<(String, [u8; 32]), Vec<DeleteToken>>;
+type HeldTokens = std::collections::HashMap<(String, [u8; 32]), Vec<([u8; 32], DeleteToken)>>;
 
 /// A [`DeleteTokenStore`] in process memory for this crate's unit tests.
 ///
@@ -501,7 +529,7 @@ impl TestDeleteTokenStore {
     pub fn tokens(&self, node: &str, blob_id: &[u8; 32]) -> Vec<DeleteToken> {
         self.with_held(|held| {
             held.get(&(node.to_owned(), *blob_id))
-                .cloned()
+                .map(|tokens| tokens.iter().map(|(_, token)| token.clone()).collect())
                 .unwrap_or_default()
         })
     }
@@ -520,16 +548,17 @@ impl DeleteTokenStore for TestDeleteTokenStore {
     async fn keep(
         &self,
         node: &str,
+        routing_id: &[u8; 32],
         blob_id: &[u8; 32],
         token: &DeleteToken,
         _ttl_secs: u32,
     ) -> Result<(), TransportError> {
         self.with_held(|held| {
             let tokens = held.entry((node.to_owned(), *blob_id)).or_default();
-            if tokens.len() >= MAX_HELD_TOKENS {
+            if tokens.iter().filter(|(at, _)| at == routing_id).count() >= MAX_HELD_TOKENS {
                 return Err(TransportError::delete_tokens_full());
             }
-            tokens.push(token.clone());
+            tokens.push((*routing_id, token.clone()));
             Ok(())
         })
     }
@@ -551,7 +580,7 @@ impl DeleteTokenStore for TestDeleteTokenStore {
         self.with_held(|held| {
             let key = (node.to_owned(), *blob_id);
             if let Some(tokens) = held.get_mut(&key) {
-                tokens.retain(|t| !t.same(token));
+                tokens.retain(|(_, t)| !t.same(token));
                 if tokens.is_empty() {
                     held.remove(&key);
                 }
@@ -566,6 +595,8 @@ impl DeleteTokenStore for TestDeleteTokenStore {
 mod tests {
     use super::*;
     use scp_protocol::node::delete_claim::delete_token_hash;
+
+    const ROUTING_ID: [u8; 32] = [0x2A; 32];
 
     fn tokens(store: &Arc<TestDeleteTokenStore>, node: &str) -> DeleteTokens {
         DeleteTokens::new(Arc::clone(store) as Arc<dyn DeleteTokenStore>, node)
@@ -598,7 +629,7 @@ mod tests {
     async fn an_instance_without_storage_fails_closed() {
         let t = DeleteTokens::new(Arc::new(UnavailableDeleteTokenStore), "n");
         assert!(matches!(
-            t.draw(b"blob", 60).await,
+            t.draw(&ROUTING_ID, b"blob", 60).await,
             Err(TransportError::DeleteTokenStore(_))
         ));
         let mut sent = 0;
@@ -621,7 +652,7 @@ mod tests {
     async fn publish_then_delete_presents_and_drops_the_token() {
         let store = Arc::new(TestDeleteTokenStore::new());
         let t = tokens(&store, "n");
-        let drawn = t.draw(b"blob", 60).await.unwrap();
+        let drawn = t.draw(&ROUTING_ID, b"blob", 60).await.unwrap();
         let blob_id: [u8; 32] = Sha256::digest(b"blob").into();
         assert_eq!(drawn.blob_id(), &blob_id);
         let held = store.tokens("n", &blob_id);
@@ -635,13 +666,12 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(
-            presented,
-            vec![DeleteProof::Token {
-                blob_id,
-                delete_token: *held[0].expose()
-            }]
-        );
+        assert_eq!(presented.len(), 1);
+        assert!(matches!(
+            presented[0],
+            DeleteProof::Token { blob_id: id, delete_token }
+                if id == blob_id && held[0].same(&DeleteToken::from_bytes(delete_token))
+        ));
         assert!(store.tokens("n", &blob_id).is_empty());
     }
 
@@ -651,7 +681,7 @@ mod tests {
     async fn refusals_map_to_the_typed_error() {
         let store = Arc::new(TestDeleteTokenStore::new());
         let t = tokens(&store, "n");
-        let drawn = t.draw(b"blob", 60).await.unwrap();
+        let drawn = t.draw(&ROUTING_ID, b"blob", 60).await.unwrap();
         let blob_id = *drawn.blob_id();
 
         let err = t
@@ -688,7 +718,7 @@ mod tests {
     async fn a_refused_publish_drops_its_token() {
         let store = Arc::new(TestDeleteTokenStore::new());
         let t = tokens(&store, "n");
-        let drawn = t.draw(b"blob", 60).await.unwrap();
+        let drawn = t.draw(&ROUTING_ID, b"blob", 60).await.unwrap();
         t.refused(&drawn).await;
         assert!(store.tokens("n", drawn.blob_id()).is_empty());
     }
@@ -707,15 +737,39 @@ mod tests {
         let store = Arc::new(TestDeleteTokenStore::new());
         let t = tokens(&store, "n");
         for _ in 0..MAX_HELD_TOKENS {
-            t.draw(b"blob", 60).await.unwrap();
+            t.draw(&ROUTING_ID, b"blob", 60).await.unwrap();
         }
-        let refused = t.draw(b"blob", 60).await.unwrap_err();
+        let refused = t.draw(&ROUTING_ID, b"blob", 60).await.unwrap_err();
         assert_eq!(
             refused.to_string(),
             TransportError::delete_tokens_full().to_string()
         );
         let blob_id: [u8; 32] = Sha256::digest(b"blob").into();
         assert_eq!(store.tokens("n", &blob_id).len(), MAX_HELD_TOKENS);
+    }
+
+    /// One blob published at 17 routing ids on one node draws 17 tokens,
+    /// because the node keeps a row, and its claims, per routing id; and
+    /// `delete` presents every one. Fails if the cap counted the blob across
+    /// routing ids, which would drop the 17th recipient's PUBLISH.
+    #[tokio::test]
+    async fn one_blob_at_seventeen_routing_ids_draws_seventeen_tokens() {
+        let store = Arc::new(TestDeleteTokenStore::new());
+        let t = tokens(&store, "n");
+        for i in 0..=MAX_HELD_TOKENS {
+            let routing_id = [u8::try_from(i).unwrap(); 32];
+            t.draw(&routing_id, b"fanned", 60).await.unwrap();
+        }
+        let blob_id: [u8; 32] = Sha256::digest(b"fanned").into();
+        let mut presented = 0;
+        t.delete(&blob_id, |_| {
+            presented += 1;
+            async { Ok(DeleteAnswer::Ok) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(presented, MAX_HELD_TOKENS + 1);
+        assert!(store.tokens("n", &blob_id).is_empty());
     }
 
     mod storage_store {
@@ -737,11 +791,12 @@ mod tests {
             )
         }
 
-        /// Tokens persist per node and blob, come back in order, a 17th is
-        /// refused with the typed error and kept nowhere, and a released
-        /// token is gone. Fails if two nodes shared a record, the cap were
-        /// not applied, the 17th were accepted silently, or `release`
-        /// dropped the wrong token.
+        /// Tokens persist per node and blob, come back in order, a 17th at
+        /// one routing id is refused with the typed error and kept nowhere
+        /// while another routing id takes it, and a released token is gone.
+        /// Fails if two nodes shared a record, the cap were not applied per
+        /// routing id, the 17th were accepted silently, or `release` dropped
+        /// the wrong token.
         #[tokio::test]
         async fn keeps_per_node_refuses_a_seventeenth_and_releases() {
             let (store, storage, _) = store();
@@ -749,20 +804,31 @@ mod tests {
                 .map(|i| DeleteToken::from_bytes([i; 32]))
                 .collect();
             for token in &tokens[..16] {
-                store.keep("a", &[1; 32], token, 60).await.unwrap();
+                store
+                    .keep("a", &ROUTING_ID, &[1; 32], token, 60)
+                    .await
+                    .unwrap();
             }
             let full = store
-                .keep("a", &[1; 32], &tokens[16], 60)
+                .keep("a", &ROUTING_ID, &[1; 32], &tokens[16], 60)
                 .await
                 .unwrap_err();
             assert_eq!(
                 full.to_string(),
                 TransportError::delete_tokens_full().to_string()
             );
-            store.keep("b", &[1; 32], &tokens[0], 60).await.unwrap();
+            store
+                .keep("b", &ROUTING_ID, &[1; 32], &tokens[0], 60)
+                .await
+                .unwrap();
+            // Another routing id of the same blob has a cap of its own.
+            store
+                .keep("a", &[0x2B; 32], &[1; 32], &tokens[16], 60)
+                .await
+                .unwrap();
             assert_eq!(
                 exposed(&store.held("a", &[1; 32]).await.unwrap()),
-                exposed(&tokens[..16])
+                exposed(&tokens)
             );
             assert_eq!(
                 exposed(&store.held("b", &[1; 32]).await.unwrap()),
@@ -772,7 +838,7 @@ mod tests {
             store.release("a", &[1; 32], &tokens[0]).await.unwrap();
             assert_eq!(
                 exposed(&store.held("a", &[1; 32]).await.unwrap()),
-                exposed(&tokens[1..16])
+                exposed(&tokens[1..])
             );
             assert_eq!(store.held("b", &[1; 32]).await.unwrap().len(), 1);
             assert_eq!(
@@ -788,7 +854,13 @@ mod tests {
         async fn expired_tokens_are_dropped() {
             let (store, storage, clock) = store();
             store
-                .keep("a", &[1; 32], &DeleteToken::from_bytes([9; 32]), 60)
+                .keep(
+                    "a",
+                    &ROUTING_ID,
+                    &[1; 32],
+                    &DeleteToken::from_bytes([9; 32]),
+                    60,
+                )
                 .await
                 .unwrap();
             clock.advance(60);
@@ -796,7 +868,13 @@ mod tests {
 
             clock.advance(SWEEP_INTERVAL_SECS);
             store
-                .keep("a", &[2; 32], &DeleteToken::from_bytes([8; 32]), 60)
+                .keep(
+                    "a",
+                    &ROUTING_ID,
+                    &[2; 32],
+                    &DeleteToken::from_bytes([8; 32]),
+                    60,
+                )
                 .await
                 .unwrap();
             let keys = storage.list_keys(DELETE_TOKEN_PREFIX).await.unwrap();

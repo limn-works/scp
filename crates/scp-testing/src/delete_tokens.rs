@@ -6,16 +6,17 @@ use std::sync::{Arc, Mutex};
 
 use scp_transport::error::TransportError;
 
-/// The tokens a [`MemoryDeleteTokenStore`] holds, by node and `blob_id`.
+/// The tokens a [`MemoryDeleteTokenStore`] holds, by node and `blob_id`,
+/// each with the routing id its PUBLISH named.
 type HeldTokens = std::collections::HashMap<
     (String, [u8; 32]),
-    Vec<scp_protocol::node::delete_claim::DeleteToken>,
+    Vec<([u8; 32], scp_protocol::node::delete_claim::DeleteToken)>,
 >;
 
 /// A delete token store in process memory, for tests.
 ///
 /// It implements [`DeleteTokenStore`](scp_transport::delete_token::DeleteTokenStore)
-/// with the production store's cap and refusal, compares tokens in
+/// with the production store's cap per routing id and refusal, compares tokens in
 /// constant time as the production store does, ignores TTLs, and loses
 /// every token when
 /// the process exits. Production adapters persist tokens through
@@ -43,7 +44,7 @@ impl MemoryDeleteTokenStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&(node.to_owned(), *blob_id))
-            .cloned()
+            .map(|tokens| tokens.iter().map(|(_, token)| token.clone()).collect())
             .unwrap_or_default()
     }
 
@@ -60,16 +61,18 @@ impl scp_transport::delete_token::DeleteTokenStore for MemoryDeleteTokenStore {
     async fn keep(
         &self,
         node: &str,
+        routing_id: &[u8; 32],
         blob_id: &[u8; 32],
         token: &scp_protocol::node::delete_claim::DeleteToken,
         _ttl_secs: u32,
     ) -> Result<(), TransportError> {
         self.with_held(|held| {
             let tokens = held.entry((node.to_owned(), *blob_id)).or_default();
-            if tokens.len() >= scp_transport::delete_token::MAX_HELD_TOKENS {
+            let at_routing_id = tokens.iter().filter(|(at, _)| at == routing_id).count();
+            if at_routing_id >= scp_transport::delete_token::MAX_HELD_TOKENS {
                 return Err(TransportError::delete_tokens_full());
             }
-            tokens.push(token.clone());
+            tokens.push((*routing_id, token.clone()));
             Ok(())
         })
     }
@@ -91,7 +94,7 @@ impl scp_transport::delete_token::DeleteTokenStore for MemoryDeleteTokenStore {
         self.with_held(|held| {
             let key = (node.to_owned(), *blob_id);
             if let Some(tokens) = held.get_mut(&key) {
-                tokens.retain(|t| !t.same(token));
+                tokens.retain(|(_, t)| !t.same(token));
                 if tokens.is_empty() {
                     held.remove(&key);
                 }

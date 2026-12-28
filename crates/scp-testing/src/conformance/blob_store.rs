@@ -1771,7 +1771,7 @@ macro_rules! blob_store_conformance {
             /// step: with two handles on one store, calls in a fixed order
             /// and concurrent calls lose no claim, and no redemption deletes
             /// a row while another claim on it stands.
-            #[tokio::test]
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
             async fn interleaved_publishes_and_deletes_lose_no_claim() {
                 use scp_transport::native::storage::ClaimRedemption;
                 let (store, clock) = $factory;
@@ -1798,38 +1798,69 @@ macro_rules! blob_store_conformance {
                 assert_eq!(claims_of(two, &routing, &id).await, vec![c3]);
                 assert_eq!(redeem(two, &id, &c3).await, ClaimRedemption::Deleted);
 
-                // Two first PUBLISHes at once: one stores, the other adds.
-                let raced = vec![0xDA; 8];
-                let raced_id = sha256_blob_id(&raced);
-                let (a, b) = tokio::join!(
-                    publish(one, &clock, base, routing, &raced, c1),
-                    publish(two, &clock, base, routing, &raced, c2)
-                );
-                let mut outcomes = [outcome(&a), outcome(&b)];
-                outcomes.sort_unstable();
-                assert_eq!(outcomes, ["added", "stored"]);
-                let mut held = claims_of(one, &routing, &raced_id).await;
-                held.sort_unstable();
-                assert_eq!(held, vec![c1, c2]);
+                // Two first PUBLISHes released together by a barrier on two
+                // worker threads, so both enter the backend at once, and a
+                // DELETE of a row's last claim released together with a
+                // PUBLISH of it, each over 32 rounds of fresh bytes. A
+                // store-with-claim split into a store and a later add leaves
+                // a window in which the other call finds a row with no
+                // claim: the second first PUBLISH then answers
+                // `unclaimable`, or the DELETE removes the row the PUBLISH
+                // just claimed.
+                for round in 0u8..32 {
+                    let raced = vec![0xDA, round];
+                    let raced_id = sha256_blob_id(&raced);
+                    let racer = |barrier: &Arc<tokio::sync::Barrier>, claim: [u8; 32]| {
+                        let (store, clock) = (store.clone(), Arc::clone(&clock));
+                        let (barrier, raced) = (Arc::clone(barrier), raced.clone());
+                        tokio::spawn(async move {
+                            barrier.wait().await;
+                            outcome(&publish(&store, &clock, base, routing, &raced, claim).await)
+                        })
+                    };
+                    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+                    let (a, b) = (racer(&barrier, c1), racer(&barrier, c2));
+                    let mut outcomes = [
+                        a.await.expect("a racing PUBLISH should not panic"),
+                        b.await.expect("a racing PUBLISH should not panic"),
+                    ];
+                    outcomes.sort_unstable();
+                    assert_eq!(outcomes, ["added", "stored"], "round {round}");
+                    let mut held = claims_of(one, &routing, &raced_id).await;
+                    held.sort_unstable();
+                    assert_eq!(held, vec![c1, c2], "round {round}");
 
-                // A DELETE of the last claim and a PUBLISH at once: the
-                // PUBLISH's claim survives on a held row either way.
-                assert_eq!(redeem(one, &raced_id, &c1).await, ClaimRedemption::Removed);
-                let (redeemed, published) = tokio::join!(
-                    redeem(one, &raced_id, &c2),
-                    publish(two, &clock, base, routing, &raced, c3)
-                );
-                assert_ne!(redeemed, ClaimRedemption::NoMatch);
-                assert!(matches!(outcome(&published), "added" | "stored"));
-                assert_eq!(claims_of(one, &routing, &raced_id).await, vec![c3]);
-                assert!(
-                    store
-                        .get(&raced_id)
+                    assert_eq!(redeem(one, &raced_id, &c1).await, ClaimRedemption::Removed);
+                    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+                    let deleter = {
+                        let (store, barrier) = (store.clone(), Arc::clone(&barrier));
+                        tokio::spawn(async move {
+                            barrier.wait().await;
+                            redeem(&store, &raced_id, &c2).await
+                        })
+                    };
+                    let publisher = racer(&barrier, c3);
+                    let redeemed = deleter.await.expect("the racing DELETE should not panic");
+                    let published = publisher
                         .await
-                        .expect("get should succeed")
-                        .is_some(),
-                    "the row that carries c3 stays"
-                );
+                        .expect("the racing PUBLISH should not panic");
+                    assert_ne!(redeemed, ClaimRedemption::NoMatch, "round {round}");
+                    assert!(matches!(published, "added" | "stored"), "round {round}");
+                    assert_eq!(
+                        claims_of(one, &routing, &raced_id).await,
+                        vec![c3],
+                        "round {round}"
+                    );
+                    assert!(
+                        store
+                            .get(&raced_id)
+                            .await
+                            .expect("get should succeed")
+                            .is_some(),
+                        "round {round}: the row that carries c3 stays"
+                    );
+                    assert_eq!(redeem(one, &raced_id, &c3).await, ClaimRedemption::Deleted);
+                }
             }
         }
     };

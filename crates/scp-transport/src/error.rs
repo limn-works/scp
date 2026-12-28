@@ -131,14 +131,14 @@ impl TransportError {
     }
 
     /// A PUBLISH draws a token the adapter keeps until the blob's TTL ends,
-    /// and a node keeps at most 16 claims for one blob (ADR-004 operation 1);
-    /// an adapter that already holds that many live tokens for the blob at
-    /// its node keeps no more, sends no PUBLISH, and returns this typed
-    /// error.
+    /// and a node keeps at most 16 claims for the row of one blob at one
+    /// routing id (ADR-004 operation 1); an adapter that already holds that
+    /// many live tokens for the blob at that routing id on its node keeps no
+    /// more, sends no PUBLISH, and returns this typed error.
     #[must_use]
     pub fn delete_tokens_full() -> Self {
         Self::DeleteTokenStore(
-            "the adapter holds the most delete tokens one blob takes at this node".to_owned(),
+            "the adapter holds the most delete tokens one blob takes at this routing id on this node".to_owned(),
         )
     }
 }

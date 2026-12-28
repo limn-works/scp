@@ -907,7 +907,10 @@ impl TransportAdapter for WebTransportAdapter {
             }
             let ttl = scp_relay_client::PublishTtl::new(envelope.blob_ttl)
                 .map_err(|e| TransportError::SendFailed(e.to_string()))?;
-            let drawn = self.delete_tokens.draw(&blob, envelope.blob_ttl).await?;
+            let drawn = self
+                .delete_tokens
+                .draw(&routing_id, &blob, envelope.blob_ttl)
+                .await?;
 
             match state {
                 FallbackState::Connected(TransportKind::WebTransport) => {

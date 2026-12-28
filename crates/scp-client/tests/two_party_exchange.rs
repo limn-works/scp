@@ -317,14 +317,14 @@ fn two_party_message_exchange_end_to_end() {
 /// hash, which a node answers `4002`, or if a token were reused.
 #[test]
 fn every_publish_carries_a_fresh_delete_claim() {
-    let relay = Relay::new();
-    let (mut alice, _bob) = common::connect_two(&relay, CTX, ALICE_DID, BOB_DID);
+    let node = Relay::new();
+    let (mut alice, _bob) = common::connect_two(&node, CTX, ALICE_DID, BOB_DID);
     alice.client.send_message(CTX, b"one").expect("Alice sends");
     alice
         .client
         .send_message(CTX, b"two")
         .expect("Alice sends again");
-    let claims: Vec<[u8; 32]> = relay
+    let claims: Vec<[u8; 32]> = node
         .drain_publish_log()
         .into_iter()
         .filter(|p| p.blob_ttl.is_some())

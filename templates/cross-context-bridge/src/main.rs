@@ -275,13 +275,24 @@ fn create_operator_identity(_custody: &SqliteKeyCustody) -> Result<ScpIdentity, 
 
 /// Connects to `url` as an operator-supplied URL, which must be `wss://`, or
 /// `ws://` to a loopback host (`10-infrastructure-and-self-hosting.md` §10.12.6).
-async fn connect(url: &str, cover: CoverTraffic) -> Result<NativeRelayAdapter, BridgeError> {
+/// Each PUBLISH's delete token is kept in `storage`, so a restart can still
+/// delete what was published (ADR-004 operations 1 and 5).
+async fn connect(
+    url: &str,
+    cover: CoverTraffic,
+    storage: &Arc<SqliteStorage>,
+) -> Result<NativeRelayAdapter, BridgeError> {
     let sourced = SourcedRelayUrl {
         url: url.to_owned(),
         source: RelayUrlSource::Explicit,
     };
     let profile = TransportProfile::platform_default();
-    NativeRelayAdapter::connect_sourced(&sourced, Some(&profile), cover)
+    let delete_tokens: Arc<dyn scp_transport::delete_token::DeleteTokenStore> =
+        Arc::new(scp_transport::delete_token::StorageDeleteTokenStore::new(
+            Arc::clone(storage),
+            Arc::new(scp_clock::SystemClock),
+        ));
+    NativeRelayAdapter::connect_sourced(&sourced, Some(&profile), cover, delete_tokens)
         .await
         .map_err(BridgeError::Transport)
 }
@@ -309,7 +320,7 @@ async fn build_supervisor(
     // lands (story SCP-368), so the relay layer answers the honest absent
     // state.
     let transport: Box<dyn ContextTransportProvider> = Box::new(RelayTransportProvider::new(
-        connect(transport_url, CoverTraffic::FromProfile).await?,
+        connect(transport_url, CoverTraffic::FromProfile, &storage.mls).await?,
     ));
     let resolver = Arc::new(DualLayerResolver::without_healing(
         Arc::new(NoOpRelayQuerier),

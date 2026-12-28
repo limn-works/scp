@@ -152,19 +152,20 @@ async fn query_returns_stored() {
 async fn delete_without_a_token_keeps_the_blob() {
     let (shutdown, addr) = start_ephemeral_relay().await;
 
+    let publisher = connect_adapter(addr).await;
     let adapter = connect_adapter(addr).await;
 
     let routing_id_bytes = [0xCC; 32];
     let routing_id = RoutingId::new(routing_id_bytes);
 
     let env = make_envelope(&routing_id_bytes, &[5, 6, 7]);
-    let blob_id = adapter.send(&env).await.unwrap();
+    let blob_id = publisher.send(&env).await.unwrap();
 
     // Allow a brief moment for the relay to store the blob.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-    // The adapter holds no delete token, so it sends no DELETE (ADR-004
-    // operation 5) and the relay keeps the blob.
+    // This adapter published nothing, so it holds no delete token, sends no
+    // DELETE (ADR-004 operation 5), and the node keeps the publisher's blob.
     let refused = adapter.delete(&blob_id).await;
     assert!(
         matches!(&refused, Err(TransportError::NotSupported(_))),

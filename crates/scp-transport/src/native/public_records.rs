@@ -163,7 +163,7 @@ pub struct TtlPublish {
 #[async_trait::async_trait]
 pub trait PublicRecordStore: Send + Sync {
     /// Admits a retained record under its kind's admission rule, stores it
-    /// with [`StoredLifetime::Retained`], and drops what its kind's selection
+    /// with [`StoredLifetime::Retained`](super::storage::StoredLifetime::Retained), and drops what its kind's selection
     /// no longer keeps.
     ///
     /// # Errors
@@ -965,7 +965,7 @@ mod tests {
             [2; 32],
             None,
             BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
-            DeletionKeys::NONE,
+            claimed(&blob),
             &blob,
         )
         .await;

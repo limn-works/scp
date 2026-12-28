@@ -260,6 +260,9 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
                     ("count", OK),
                     ("store_streaming", OK),
                     ("get_streaming", OK),
+                    ("store_claimed", OK),
+                    ("redeem_delete_claim", OK),
+                    ("delete_claims", OK),
                 ],
             },
             RegisteredTrait {

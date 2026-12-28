@@ -371,8 +371,11 @@ mod byte_array_32_opt {
 /// so no decoded `DELETE` holds a half pair or two proofs.
 ///
 /// `Debug` prints the public half of each pair and `<redacted>` for the
-/// `delete_token` or `write_key`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// `delete_token` or `write_key`. It derives no equality or hash: its
+/// `PartialEq` compares the secret half in constant time
+/// ([`same_secret`](scp_protocol::node::delete_claim::same_secret)), and it
+/// has no `Hash`.
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(try_from = "DeleteFields", into = "DeleteFields")]
 pub enum DeleteProof {
     /// The token whose hash a PUBLISH of `blob_id` carried as
@@ -405,6 +408,37 @@ impl fmt::Debug for Redacted {
         f.write_str(REDACTED)
     }
 }
+
+impl PartialEq for DeleteProof {
+    fn eq(&self, other: &Self) -> bool {
+        use scp_protocol::node::delete_claim::same_secret;
+        match (self, other) {
+            (
+                Self::Token {
+                    blob_id,
+                    delete_token,
+                },
+                Self::Token {
+                    blob_id: other_blob,
+                    delete_token: other_token,
+                },
+            ) => same_secret(delete_token, other_token) && blob_id == other_blob,
+            (
+                Self::WriteKey {
+                    routing_id,
+                    write_key,
+                },
+                Self::WriteKey {
+                    routing_id: other_routing,
+                    write_key: other_key,
+                },
+            ) => same_secret(write_key, other_key) && routing_id == other_routing,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for DeleteProof {}
 
 impl fmt::Debug for DeleteProof {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

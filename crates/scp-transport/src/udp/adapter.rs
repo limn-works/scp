@@ -285,7 +285,10 @@ impl TransportAdapter for UdpDtlsAdapter {
             if !self.is_connected().await {
                 return Err(TransportError::NotConnected);
             }
-            let drawn = self.delete_tokens.draw(&blob, blob_ttl).await?;
+            let drawn = self
+                .delete_tokens
+                .draw(&routing_id, &blob, blob_ttl)
+                .await?;
 
             let msg = ClientMessage::Publish {
                 ref_id: None,
