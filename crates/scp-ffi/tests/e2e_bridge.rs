@@ -4535,7 +4535,10 @@ fn ucan_mint_refuses_caveats_it_cannot_sign_unchanged() {
         let hours = PyDict::new(py);
         hours.set_item("hours_of_day", 0x0100_0000_u32).unwrap();
         let err = mint(&hours, "outlet_call:*");
-        assert!(err.contains("SCP-OUTLET-6114"), "{err}");
+        assert!(
+            err.contains(scp_core::context::outlets::error_codes::CODE_AUTHORIZATION_ATTENUATION),
+            "{err}"
+        );
 
         let too_many = PyDict::new(py);
         for (key, value) in [
@@ -4555,7 +4558,8 @@ fn ucan_mint_refuses_caveats_it_cannot_sign_unchanged() {
             .unwrap();
         let err = mint(&too_many, "outlet_call:*");
         assert!(
-            err.contains("SCP-OUTLET-6114") && err.contains("caveat-mint-limit-exceeded"),
+            err.contains(scp_core::context::outlets::error_codes::CODE_AUTHORIZATION_ATTENUATION)
+                && err.contains("caveat-mint-limit-exceeded"),
             "{err}"
         );
 

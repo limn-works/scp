@@ -7663,7 +7663,7 @@ mod tests {
                     days_of_week: Some(0x80),
                     ..no_caveats()
                 },
-                "SCP-OUTLET-6114",
+                scp_core::context::outlets::error_codes::CODE_AUTHORIZATION_ATTENUATION,
             ),
             (
                 "outlet_call:*",
@@ -7679,7 +7679,7 @@ mod tests {
                     allowed_target_dids: Some(vec![f.holder_did.clone()]),
                     ..no_caveats()
                 },
-                "SCP-OUTLET-6114",
+                scp_core::context::outlets::error_codes::CODE_AUTHORIZATION_ATTENUATION,
             ),
             (
                 "outlet_call:*",

@@ -215,7 +215,7 @@ mod tests {
         for refusal in refusals {
             assert_eq!(
                 ucan_error_code(&UcanError::CaveatMintLimit(refusal)),
-                "SCP-OUTLET-6114"
+                scp_protocol::context::outlets::error_codes::CODE_AUTHORIZATION_ATTENUATION
             );
         }
     }

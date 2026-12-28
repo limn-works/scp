@@ -23490,7 +23490,7 @@ mod tests {
                     hours_of_day: Some(0x0100_0000),
                     ..no_caveats()
                 },
-                "SCP-OUTLET-6114",
+                scp_core::context::outlets::error_codes::CODE_AUTHORIZATION_ATTENUATION,
             ),
             // The weekday mask crosses as a u32, as on the other bridges, so
             // a bit past the 8th reaches `DaysOfWeekMask::from_bits`, which
@@ -23501,7 +23501,7 @@ mod tests {
                     days_of_week: Some(0x0100),
                     ..no_caveats()
                 },
-                "SCP-OUTLET-6114",
+                scp_core::context::outlets::error_codes::CODE_AUTHORIZATION_ATTENUATION,
             ),
             (
                 "outlet_call:*",
@@ -23517,7 +23517,7 @@ mod tests {
                     allowed_target_dids: Some(vec![f.holder.clone()]),
                     ..no_caveats()
                 },
-                "SCP-OUTLET-6114",
+                scp_core::context::outlets::error_codes::CODE_AUTHORIZATION_ATTENUATION,
             ),
             (
                 "messages:write",

@@ -361,7 +361,7 @@ mod tests {
         );
         assert_eq!(
             CaveatMintError::HoursOfDayHighBitsSet { bits: 0 }.code(),
-            "SCP-OUTLET-6114"
+            scp_protocol::context::outlets::error_codes::CODE_AUTHORIZATION_ATTENUATION
         );
     }
 
