@@ -471,10 +471,6 @@ jobs:
               # `changes` job of every paths-filtered workflow and fails when one of them
               # reads no filter that lists the workflow's own path.
               - '.github/workflows/ci.yml'
-              # How the rust-test-prose jobs run tests without compiling them. Those jobs
-              # skip on a change to Rust alone, so only this filter runs them on an edit here.
-              - '.github/actions/prose-tests/**'
-              - 'scripts/ci-prose-tests.py'
               # Cargo reads `.cargo/config.toml` out of every ancestor directory of the
               # one a cargo command runs in, so this file reaches every cargo invocation
               # in this workspace and every `wasm-pack build` under it. Its
@@ -872,8 +868,11 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         continue-on-error: true
+        with:
+          fetch-depth: 2 # `locate` compares the commit with its parent
       # `locate` warns and prints `{}` when the lookup fails, and each job then compiles
-      # every crate.
+      # every crate. The lookup takes 5 to 25 s, so on a change to prose alone it prints
+      # `null` at once, and a job that compiles after all looks up its own snapshot.
       - id: locate
         continue-on-error: true
         env:
@@ -1185,8 +1184,9 @@ jobs:
 
   # ── SDK coverage ─────────────────────────────────────────────────────
   sdk-coverage:
-    needs: check-draft
-    if: github.event_name != 'push'
+    if: >-
+      github.event_name != 'push' &&
+      (github.event_name == 'merge_group' || github.event.pull_request.draft == false)
     name: SDK capability matrix
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1371,8 +1371,9 @@ jobs:
   # toolchain, which is the state the check proves before it skips running `rustc` — a
   # comparison that would otherwise download the pin's 13 targets and could not disagree.
   toolchain-wiring:
-    needs: check-draft
-    if: github.event_name != 'push'
+    if: >-
+      github.event_name != 'push' &&
+      (github.event_name == 'merge_group' || github.event.pull_request.draft == false)
     name: enforcement / toolchain wiring
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1663,8 +1664,9 @@ jobs:
   # work names a heading its spec file carries. It runs on every pull request, without a
   # paths filter, because the `ci` aggregator counts a skipped job as a pass.
   doc-citations:
-    needs: check-draft
-    if: github.event_name != 'push'
+    if: >-
+      github.event_name != 'push' &&
+      (github.event_name == 'merge_group' || github.event.pull_request.draft == false)
     name: Docs / spec citations resolve
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1690,8 +1692,9 @@ jobs:
   # request, without a paths filter, because the `ci` aggregator counts a skipped job as
   # a pass.
   test-vectors:
-    needs: check-draft
-    if: github.event_name != 'push'
+    if: >-
+      github.event_name != 'push' &&
+      (github.event_name == 'merge_group' || github.event.pull_request.draft == false)
     name: Docs / spec 25 test vectors match the generator
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1704,7 +1707,7 @@ jobs:
       # The generator cross-checks every key and signature through `cryptography` when it
       # imports, so CI installs it to run the stronger check.
       - name: Install generator dependencies
-        run: python3.12 -m pip install --require-hashes -r .github/requirements/python-test.txt
+        run: python3.12 -m pip install --require-hashes -r .github/requirements/cryptography.txt
       # Self-test MUST run first: it plants a changed digit in spec 25 and in a Rust
       # vector test and asserts the check names each one, so a green real scan means the
       # check compared the files rather than that it can no longer fail.
@@ -1717,8 +1720,9 @@ jobs:
   # every pull request, without a paths filter, because the `ci` aggregator counts a
   # skipped job as a pass.
   doc-includes:
-    needs: check-draft
-    if: github.event_name != 'push'
+    if: >-
+      github.event_name != 'push' &&
+      (github.event_name == 'merge_group' || github.event.pull_request.draft == false)
     name: Docs / transcluded fragments match their owner
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1742,8 +1746,9 @@ jobs:
   # instead of asserting a state nobody produced. It runs on every pull request, without
   # a paths filter, because the `ci` aggregator counts a skipped job as a pass.
   agent-verdict-criterion:
-    needs: check-draft
-    if: github.event_name != 'push'
+    if: >-
+      github.event_name != 'push' &&
+      (github.event_name == 'merge_group' || github.event.pull_request.draft == false)
     name: Agents / every definition states a verdict criterion
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1804,8 +1809,9 @@ jobs:
         run: bash scripts/check-no-panic-abort.sh
 
   noop-spelling:
-    needs: check-draft
-    if: github.event_name != 'push'
+    if: >-
+      github.event_name != 'push' &&
+      (github.event_name == 'merge_group' || github.event.pull_request.draft == false)
     name: Hygiene / canonical NoOp identifier prefix
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -2454,6 +2460,42 @@ jobs:
           cargo nextest run --no-tests=fail -p scp-mcp -p scp-node -p scp-relay --features serde_json/unbounded_depth,rustix/net,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-node/allow_unencrypted_storage,scp-node/testing
       - uses: ./.github/actions/crate-snapshot-save
 
+  # ── Rust tests that read prose, already compiled ────────────────────────────
+  #
+  # Runs every Rust test that reads a spec from the programs crate-snapshot.yml compiled
+  # on `main`, when this change edits no file outside prose. scripts/ci-prose-tests.py
+  # states why the result is the same. It starts with the run instead of after `changes`,
+  # because the script tells such a change apart by itself, and on any other change it ends
+  # at once. `passed` is `true` only when every test passed.
+  prose-tests:
+    if: >-
+      github.event_name != 'push' &&
+      (github.event_name == 'merge_group' || github.event.pull_request.draft == false)
+    name: Rust / prose readers main compiled
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # downloads an artifact of crate-snapshot.yml
+    outputs:
+      passed: ${{ steps.run.outputs.passed }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 2 # the script compares the commit with its parent
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      - name: Put libpython on the loader path
+        run: |
+          LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          echo "LD_LIBRARY_PATH=${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+      - id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci-prose-tests.py run --job rust-test-prose-testing --job rust-test-prose-protocol >> "$GITHUB_OUTPUT"
+
   # ── Rust tests that read prose ──────────────────────────────────────────────
   #
   # The test targets that compile in or read a file of the `rust-prose-testing` or the
@@ -2474,17 +2516,18 @@ jobs:
   # `prose-route` check of scripts/tests/ci-gate/ci_gate_selftest.py derives the
   # targets from the reads it scans and fails when either job runs a different set.
   #
-  # On a change to prose alone each job first runs its tests from the programs
-  # crate-snapshot.yml compiled on `main`, which takes seconds, and compiles only when
-  # there are none. scripts/ci-prose-tests.py states why the result is the same.
+  # Job prose-tests runs the same readers from programs `main` compiled, and both jobs
+  # skip when it did. They compile when `main` holds no such programs, or when the change
+  # also edits a file outside prose.
   #
   # They write no cache and skip on a push: rust-test's legs run these targets
   # there whenever `rust` selects the push, and the merge_group run already ran
   # them before the change merged.
   rust-test-prose-testing:
-    needs: [changes, crate-snapshots]
+    needs: [changes, crate-snapshots, prose-tests]
     if: >-
-      github.event_name != 'push' && needs.changes.outputs.rust-prose-testing == 'true' &&
+      github.event_name != 'push' && needs.prose-tests.outputs.passed != 'true' &&
+      needs.changes.outputs.rust-prose-testing == 'true' &&
       (needs.changes.outputs.rust != 'true' || needs.changes.outputs.toolchain == 'true')
     name: Rust / test (prose readers, testing)
     runs-on: ubuntu-latest
@@ -2503,41 +2546,31 @@ jobs:
         run: |
           LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           echo "LD_LIBRARY_PATH=${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-      # Every step below this one compiles what no archive of `main` holds.
-      - uses: ./.github/actions/prose-tests
-        id: prebuilt
       - uses: ./.github/actions/crate-snapshot
-        if: steps.prebuilt.outputs.done != 'true'
         with:
           background: "true"
           artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
-        if: steps.prebuilt.outputs.done != 'true'
       - uses: ./.github/actions/crate-snapshot-finish
-        if: steps.prebuilt.outputs.done != 'true'
       - uses: ./.github/actions/rust-cache
-        if: steps.prebuilt.outputs.done != 'true'
         with:
           shared-key: workspace-debug
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-        if: steps.prebuilt.outputs.done != 'true'
       - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        if: steps.prebuilt.outputs.done != 'true'
         with:
           tool: nextest
           fallback: none
       - name: Run the conformance and trust targets
-        if: steps.prebuilt.outputs.done != 'true'
         run: |
           cargo nextest run --no-tests=fail -p scp-testing --features openmls_basic_credential/test-utils,serde_json/unbounded_depth,scp-core/outlet-capability-test-grant,tokio/test-util,scp-runtime/outlet-capability-test-grant,scp-runtime/saga-witness-test-mint,scp-platform/filesystem,scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing --test ffi_conformance --test trust
       - uses: ./.github/actions/crate-snapshot-save
-        if: steps.prebuilt.outputs.done != 'true'
 
   rust-test-prose-protocol:
-    needs: [changes, crate-snapshots]
+    needs: [changes, crate-snapshots, prose-tests]
     if: >-
-      github.event_name != 'push' && needs.changes.outputs.rust-prose-protocol == 'true' &&
+      github.event_name != 'push' && needs.prose-tests.outputs.passed != 'true' &&
+      needs.changes.outputs.rust-prose-protocol == 'true' &&
       (needs.changes.outputs.rust != 'true' || needs.changes.outputs.toolchain == 'true')
     name: Rust / test (prose readers, protocol)
     runs-on: ubuntu-latest
@@ -2556,36 +2589,26 @@ jobs:
         run: |
           LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           echo "LD_LIBRARY_PATH=${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-      - uses: ./.github/actions/prose-tests
-        id: prebuilt
       - uses: ./.github/actions/crate-snapshot
-        if: steps.prebuilt.outputs.done != 'true'
         with:
           background: "true"
           artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
-        if: steps.prebuilt.outputs.done != 'true'
       - uses: ./.github/actions/crate-snapshot-finish
-        if: steps.prebuilt.outputs.done != 'true'
       - uses: ./.github/actions/rust-cache
-        if: steps.prebuilt.outputs.done != 'true'
         with:
           shared-key: workspace-debug
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-        if: steps.prebuilt.outputs.done != 'true'
       - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        if: steps.prebuilt.outputs.done != 'true'
         with:
           tool: nextest
           fallback: none
       - name: Run the protocol and event-log targets
-        if: steps.prebuilt.outputs.done != 'true'
         run: |
           cargo nextest run --no-tests=fail -p scp-event-log -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth --lib
           cargo nextest run --no-tests=fail -p scp-event-log --features scp-event-log/testing,serde_json/unbounded_depth --test test_vectors
       - uses: ./.github/actions/crate-snapshot-save
-        if: steps.prebuilt.outputs.done != 'true'
 
   # ── Optional-feature test lanes ─────────────────────────────────────────────
   #
@@ -7423,8 +7446,9 @@ jobs:
   # along with the signing-guard cases and the selection-chain evaluation, which
   # read release.yml, scripts/ and nothing else.
   ci-workflow-selftest-docs:
-    needs: check-draft
-    if: github.event_name != 'push'
+    if: >-
+      github.event_name != 'push' &&
+      (github.event_name == 'merge_group' || github.event.pull_request.draft == false)
     name: CI workflow / self-test (prose readers)
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -7506,10 +7530,34 @@ jobs:
   # own `if:` condition against a `changes` job's filter outputs. A job that
   # was supposed to run and did not report success fails this gate.
   #
+  # On a change to prose alone this job skips once every job such a change runs has
+  # succeeded. GitHub reports a skipped required check as passed, and the skip saves the
+  # 15 s a runner takes to start and read results the condition below already holds. When
+  # one of those jobs did not succeed the condition is false, and this job runs and fails.
+  # The self-test's `prose-skip` check derives the jobs the condition has to name.
+  #
   # scripts/tests/ci-gate/ci_gate_selftest.py reports a cache writer, or a job a
   # writer needs, that a push would skip.
   ci:
-    if: always() && github.event_name != 'push'
+    if: >-
+      always() && github.event_name != 'push' && !(
+        needs.changes.outputs.code == 'false' &&
+        needs.prose-tests.outputs.passed == 'true' &&
+        needs.check-draft.result == 'success' &&
+        needs.changes.result == 'success' &&
+        needs.crate-snapshots.result == 'success' &&
+        needs.agent-verdict-criterion.result == 'success' &&
+        needs.ci-workflow-selftest-docs.result == 'success' &&
+        needs.doc-citations.result == 'success' &&
+        needs.doc-includes.result == 'success' &&
+        needs.noop-spelling.result == 'success' &&
+        needs.prose-tests.result == 'success' &&
+        needs.sdk-coverage.result == 'success' &&
+        needs.test-vectors.result == 'success' &&
+        needs.toolchain-wiring.result == 'success' &&
+        !contains(needs.*.result, 'failure') &&
+        !contains(needs.*.result, 'cancelled')
+      )
     needs:
       - check-draft
       - changes
@@ -7558,6 +7606,7 @@ jobs:
       - rust-clippy
       - rust-test
       - rust-test-prose-protocol
+      - prose-tests
       - rust-test-prose-testing
       - rust-test-optional-features
       - rust-test-macos

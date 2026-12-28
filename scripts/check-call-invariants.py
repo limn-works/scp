@@ -87,10 +87,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import tree_sitter_rust as tsr
-from tree_sitter import Language, Node, Parser
+from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
 RUST_LANG = Language(tsr.language())
 PARSER = Parser(RUST_LANG)
+FUNCTION_QUERY = Query(RUST_LANG, "(function_item) @function")
+CONTAINER_QUERY = Query(RUST_LANG, "[(mod_item) (impl_item) (trait_item)] @container")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MATRIX_PATH = REPO_ROOT / ".docs" / "standards" / "sdk-capability-matrix.json"
@@ -358,33 +360,39 @@ def _walk_functions(
     function body, so it cannot see a containing-item cfg attribute from
     the other direction — exclusion must happen here at walk time.
     """
+    # The queries walk the tree in C. Visiting each of its three million nodes from Python
+    # took 4 s of a docs-only CI run.
+    gated = [
+        (node.start_byte, node.end_byte)
+        for node in _captures(CONTAINER_QUERY, root)
+        if _has_test_cfg_attribute(node, source)
+    ]
     out: list[FnRecord] = []
-    test_ctx = in_test
-
-    if root.type in ("mod_item", "impl_item", "trait_item") and _has_test_cfg_attribute(
-        root, source
-    ):
-        test_ctx = True
-
-    if root.type == "function_item" and not test_ctx:
+    for node in _captures(FUNCTION_QUERY, root):
+        if in_test or any(start <= node.start_byte and node.end_byte <= end for start, end in gated):
+            continue
         # Respect function-level #[cfg(test)] attributes as well.
-        if not _has_test_cfg_attribute(root, source):
-            name = _function_name(root, source)
-            body = _function_body(root)
-            if name is not None and body is not None:
-                out.append(
-                    FnRecord(
-                        name=name,
-                        path=path,
-                        line=root.start_point[0] + 1,
-                        body=body,
-                        source=source,
-                    )
+        if _has_test_cfg_attribute(node, source):
+            continue
+        name = _function_name(node, source)
+        body = _function_body(node)
+        if name is not None and body is not None:
+            out.append(
+                FnRecord(
+                    name=name,
+                    path=path,
+                    line=node.start_point[0] + 1,
+                    body=body,
+                    source=source,
                 )
-
-    for child in root.children:
-        out.extend(_walk_functions(child, source, path, test_ctx))
+            )
     return out
+
+
+def _captures(query: Query, root: Node) -> list[Node]:
+    """The nodes a query captures under ``root``, itself included, in source order."""
+    nodes = [node for found in QueryCursor(query).captures(root).values() for node in found]
+    return sorted(nodes, key=lambda node: (node.start_byte, -node.end_byte))
 
 
 def _extract_callee_identifier(call_node: Node, source: bytes) -> str | None:
