@@ -283,10 +283,11 @@ const SWIFT: Shape = Shape {
     entry: swift_entry,
     inline: false,
 };
+/// ktlint writes the constructor over three lines, so the last two of them open the block.
 const KOTLIN: Shape = Shape {
-    declaration: "enum class {}(val rawValue: String) {",
+    declaration: "enum class {}(",
     terminator: "    ;",
-    allowed_prefixes: &["    //"],
+    allowed_prefixes: &["    //", "    val rawValue: String,", ") {"],
     entry: kotlin_entry,
     inline: false,
 };
@@ -554,7 +555,8 @@ fn rust_extraction_rejects_a_wildcard_arm_and_a_non_literal_arm() -> Result<(), 
 fn sdk_extraction_reads_each_shape() -> Result<(), String> {
     let py = "class X(enum.Enum):\n    \"\"\"Doc.\n\n    More.\n    \"\"\"\n\n    A = \"A\"\n    # note\n    B_C = \"BC\"\n\n    @classmethod\n";
     let swift = "public enum X: String, Sendable {\n    /// doc\n    case a = \"A\"\n    case bC = \"BC\"\n}\n";
-    let kt = "enum class X(val rawValue: String) {\n    A(\"A\"),\n    B_C(\"BC\"),\n    ;\n";
+    let kt =
+        "enum class X(\n    val rawValue: String,\n) {\n    A(\"A\"),\n    B_C(\"BC\"),\n    ;\n";
     let ts = "export const X = [\n  \"A\",\n  \"BC\",\n] as const;\n";
     let ts_one_line = "export const X = [\"A\", \"BC\"] as const;\n";
     for (source, shape) in [
@@ -577,7 +579,7 @@ fn sdk_extraction_rejects_a_line_it_cannot_classify() -> Result<(), String> {
     // never vanish from the set.
     let py = "class X(enum.Enum):\n    A = \"A\"\n    B = auto()\n    @classmethod\n";
     let swift = "public enum X: String, Sendable {\n    case a = \"A\", b = \"B\"\n}\n";
-    let kt = "enum class X(val rawValue: String) {\n    A(\"A\"), B(\"B\"),\n    ;\n";
+    let kt = "enum class X(\n    val rawValue: String,\n) {\n    A(\"A\"), B(\"B\"),\n    ;\n";
     let ts = "export const X = [\n  \"A\", \"B\",\n] as const;\n";
     let unterminated = "export const X = [\n  \"A\",\n";
     let ts_one_line = "export const X = [\"A\", B] as const;\n";

@@ -72,9 +72,11 @@ env:
   # with the parallel collector, building the Android test APKs after a Kotlin edit took 45
   # to 55 s in place of 60 to 68 s (run 52222783559, two warm builds on each of two
   # machines). Test JVMs keep their defaults. This value replaces `org.gradle.jvmargs` of
-  # bindings/kotlin/gradle.properties, so it repeats the arguments there. The android-sdk
-  # action adds to it.
-  GRADLE_OPTS: '"-Dorg.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8 -XX:+UseParallelGC -XX:TieredStopAtLevel=1"'
+  # bindings/kotlin/gradle.properties, so it repeats the arguments there. Without C2 the
+  # JVM reserves 48 MB for compiled code, which Kotlin 2.5 fills and then dies with "Out of
+  # space in CodeCache", so the value restores the 240 MB a JVM with C2 reserves. The
+  # android-sdk action adds to it.
+  GRADLE_OPTS: '"-Dorg.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8 -XX:+UseParallelGC -XX:TieredStopAtLevel=1 -XX:ReservedCodeCacheSize=240m"'
   # rustup installs nothing on first use, so a cargo or rustc call that no
   # `./.github/actions/rust-toolchain` step covers fails with "toolchain '1.98.0' is not
   # installed" in place of a one-attempt download of every target and component
