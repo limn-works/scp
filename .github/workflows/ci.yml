@@ -6828,6 +6828,11 @@ jobs:
           restore-keys: swift-build-v1-package-${{ runner.os }}-${{ runner.arch }}-
       - name: Date the Swift sources by content
         run: python3 scripts/ci-date-by-content.py bindings/swift/Sources bindings/swift/Tests bindings/swift/Package.swift bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/Sources bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/Package.swift
+      # Every run generates the headers of the bridge library again, and one newer than the
+      # restored build makes the compiler start over. Those that build read are older.
+      - name: Date the bridge library's headers by content
+        if: steps.previous.outputs.cache-matched-key != ''
+        run: python3 scripts/ci-date-by-content.py --match bindings/swift/.build/bridge-headers.json bindings/swift/Headers bindings/swift/ScpFFI.xcframework/macos-arm64/Headers
       # `--build-tests` compiles the library and the test bundle in one pass. A plain
       # `swift build` first left `swift test` to plan again and recompile the module.
       #
@@ -7586,6 +7591,11 @@ jobs:
           restore-keys: swift-build-v1-parity-runner-${{ runner.os }}-${{ runner.arch }}-
       - name: Date the Swift sources by content
         run: python3 scripts/ci-date-by-content.py bindings/swift/Sources bindings/swift/Tests bindings/swift/Package.swift bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/Sources bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/Package.swift
+      # Every run generates the headers of the bridge library again, and one newer than the
+      # restored build makes the compiler start over. Those that build read are older.
+      - name: Date the bridge library's headers by content
+        if: steps.previous.outputs.cache-matched-key != ''
+        run: python3 scripts/ci-date-by-content.py --match bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/.build/bridge-headers.json bindings/swift/Headers bindings/swift/ScpFFI.xcframework/macos-arm64/Headers
       # A failure here says nothing about this change: the bindings are another
       # commit's. The build after the wait is the one that decides.
       - name: Compile the runner against the last run's XCFramework while this run's is built
