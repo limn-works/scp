@@ -45,6 +45,19 @@ import {
   stringField,
 } from "./participant";
 
+/** The RFC 6962 Merkle tree hash of `leaves` (leaf hashes). */
+function rfc6962Root(leaves: readonly Buffer[]): Buffer {
+  if (leaves.length === 0) return createHash("sha256").digest();
+  if (leaves.length === 1) return leaves[0] as Buffer;
+  let split = 1;
+  while (split * 2 < leaves.length) split *= 2;
+  return createHash("sha256")
+    .update(Buffer.from([0x01]))
+    .update(rfc6962Root(leaves.slice(0, split)))
+    .update(rfc6962Root(leaves.slice(split)))
+    .digest();
+}
+
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
@@ -362,10 +375,18 @@ export async function runWorkspace(
     log("events", `Checkpoint root: ${stringField(checkpoint, "merkleRoot")}`);
 
     if (events.length > 0) {
-      const proof = await scp.eventLogVerify(
-        ctx,
-        JSON.stringify({ type: "inclusion", leaf_index: 0 }),
+      // A proof is checked against a head the caller trusts: here the
+      // queried event count and the RFC 6962 root over the queried leaf
+      // hashes (spec 07 §7.3.1).
+      const leaves = (events as { payloadJson: string }[]).map((e) =>
+        Buffer.from(String((JSON.parse(e.payloadJson) as { hash: string }).hash), "hex"),
       );
+      const proof = await scp.eventLogVerify(ctx, {
+        type: "inclusion",
+        leafIndex: 0,
+        treeSize: leaves.length,
+        root: rfc6962Root(leaves).toString("hex"),
+      });
       log("events", `First event inclusion proof: ${JSON.stringify(proof)}`);
     }
 
