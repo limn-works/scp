@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs the cases for scripts/ci-prose-tests.py, which the rust-test-prose-* jobs of ci.yml
-# run to test a prose change with programs `main` compiled.
+# Runs the cases for scripts/ci-prose-tests.py, which job docs-checks of ci.yml
+# runs to test a prose change with programs `main` compiled.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"

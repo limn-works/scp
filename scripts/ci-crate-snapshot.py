@@ -680,6 +680,25 @@ def pull_request_archives() -> dict[str, int]:
     return newest_archives(sorted(runs, key=lambda run: run["created_at"], reverse=True))
 
 
+def is_prose(path: str) -> bool:
+    """Whether a tracked path is prose, which cargo compiles nothing from."""
+    if path.startswith(".docs/migration/"):
+        return False
+    if path.startswith((".docs/", ".claude/")):
+        return True
+    return path.endswith(".md") and ("/" not in path or path.startswith("docs/guides/"))
+
+
+def prose_only(root: Path) -> bool:
+    """Whether HEAD differs from its first parent in prose alone."""
+    try:
+        changed = run("git", "diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD", cwd=root).split("\0")
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"::warning::cannot compare HEAD with its parent: {error}", file=sys.stderr)
+        return False
+    return all(is_prose(path) for path in changed if path)
+
+
 def locate() -> dict[str, dict[str, int]]:
     """The artifact id of each leg's archive from `main`, and from the pull request being tested."""
 
@@ -947,6 +966,8 @@ def restore(root: Path, artifacts: str, name: str) -> bool:
     started = time.monotonic()
     try:
         located = json.loads(artifacts or "{}")
+        if located is None:  # The crate-snapshots job left the lookup to the job that needs one.
+            located = locate()
         wanted = {source: int(ids[name]) for source, ids in located.items() if source != LINKS and name in ids}
         if not wanted:
             print(f"no archive named {name} exists")
@@ -1015,7 +1036,7 @@ def restore_toolchain(root: Path, artifacts: str, pinned_by: str) -> None:
     started = time.monotonic()
     try:
         name = toolchain_name(root, pinned_by)
-        located = json.loads(artifacts or "{}")
+        located = json.loads(artifacts or "{}") or {}
         artifact = located.get(MAIN, {}).get(name)
         if artifact is None:
             print(f"no archive named {name} exists")
@@ -1173,7 +1194,7 @@ def main() -> int:
         return 0
     if args.command == "finish":
         return finish(args.limit)
-    print(json.dumps(locate()))
+    print(json.dumps(None if prose_only(args.root) else locate()))
     return 0
 
 
