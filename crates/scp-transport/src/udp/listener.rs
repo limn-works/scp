@@ -414,30 +414,53 @@ type Backlog = VecDeque<(Vec<u8>, SocketAddr)>;
 /// in the kernel's receive buffer, which drops what it cannot hold.
 const MAX_BACKLOG: usize = 64;
 
-/// Takes the datagrams of `remote_addr` that already reached the main socket, in
-/// order, and leaves those of other clients in `backlog`.
+/// Reads up to `limit` datagrams already queued on a non-blocking `socket`.
+fn read_queued(socket: &std::net::UdpSocket, limit: usize, max_len: usize) -> Backlog {
+    let mut buf = vec![0u8; max_len];
+    // `WouldBlock` means the queue is empty. Any other error shows again on the
+    // socket's next read, which reports it.
+    std::iter::from_fn(|| {
+        socket
+            .recv_from(&mut buf)
+            .ok()
+            .map(|(n, from)| (buf[..n].to_vec(), from))
+    })
+    .take(limit)
+    .collect()
+}
+
+/// Takes the datagrams of `remote_addr` that already arrived, in order, and leaves
+/// those of other clients in `backlog`.
 ///
 /// A `ClientHello` larger than one DTLS record arrives as several datagrams:
-/// OpenSSL 4.1 sends one of about 1.6 kB in seven. Those that arrive before the
-/// client's own socket is connected are queued on the main socket.
-fn take_datagrams_of<S: BlobStorage + 'static>(
-    ctx: &DispatchCtx<S>,
+/// OpenSSL 4.1 sends one of about 1.6 kB in seven. They can be on either socket:
+///
+/// - `main`, the listener's socket, has those that arrived before `client` was
+///   connected.
+/// - `client`, the client's own socket, shares the listener's address without a
+///   remote address between its `bind` and its `connect`. In that time the kernel
+///   gives it datagrams of any client, and `connect` keeps them queued.
+///
+/// `main` is read without tokio, whose `try_recv_from` reports an empty queue until
+/// the runtime has seen the arrival.
+fn take_datagrams_of(
+    main: &std::net::UdpSocket,
+    client: &std::net::UdpSocket,
     remote_addr: SocketAddr,
     backlog: &mut Backlog,
-) -> VecDeque<Vec<u8>> {
-    let mut buf = vec![0u8; ctx.listener_config.recv_buffer_size];
-    // `WouldBlock` means the queue is empty; any other error shows again on the
-    // receive loop's next `recv_from`, which logs it.
-    while backlog.len() < MAX_BACKLOG
-        && let Ok((n, from)) = ctx.socket.try_recv_from(&mut buf)
-    {
-        backlog.push_back((buf[..n].to_vec(), from));
-    }
+    max_len: usize,
+) -> std::io::Result<VecDeque<Vec<u8>>> {
+    client.set_nonblocking(true)?;
+    let room = MAX_BACKLOG.saturating_sub(backlog.len());
+    let on_client = read_queued(client, room, max_len);
+    client.set_nonblocking(false)?;
+    backlog.extend(read_queued(main, room - on_client.len(), max_len));
+    backlog.extend(on_client);
     let (own, others): (Backlog, Backlog) = std::mem::take(backlog)
         .into_iter()
         .partition(|(_, from)| *from == remote_addr);
     *backlog = others;
-    own.into_iter().map(|(datagram, _)| datagram).collect()
+    Ok(own.into_iter().map(|(datagram, _)| datagram).collect())
 }
 
 /// The content type of a DTLS handshake record (RFC 5246 §6.2.1), the first byte of
@@ -584,7 +607,26 @@ async fn handle_new_client<S: BlobStorage + 'static>(
         }
     };
 
-    let mut received = take_datagrams_of(ctx, remote_addr, backlog);
+    let queued = socket2::SockRef::from(ctx.socket.as_ref())
+        .try_clone()
+        .and_then(|main| {
+            take_datagrams_of(
+                &main.into(),
+                &client_socket,
+                remote_addr,
+                backlog,
+                ctx.listener_config.recv_buffer_size,
+            )
+        });
+    let mut received = match queued {
+        Ok(datagrams) => datagrams,
+        Err(e) => {
+            warn!(remote = %remote_addr, error = %e, "failed to read the client's queued datagrams");
+            ctx.pending_sessions.fetch_sub(1, Ordering::AcqRel);
+            rate_limit::unregister_connection(&ctx.conn_tracker, remote_addr.ip()).await;
+            return false;
+        }
+    };
     received.push_front(client_hello);
 
     let ssl_ctx = ctx.ssl_ctx.clone();
@@ -1774,6 +1816,33 @@ mod tests {
         let clients = futures::future::join_all(connects).await;
         assert_eq!(clients.len(), 4);
         handle.shutdown();
+    }
+
+    /// A client's own socket receives any client's datagrams between its `bind` and
+    /// its `connect`, and tokio learns of a datagram on the main socket only when the
+    /// runtime polls. Neither may cost a client part of its hello.
+    #[tokio::test]
+    async fn datagrams_queued_on_either_socket_reach_their_own_client() {
+        let localhost = SocketAddr::from(([127, 0, 0, 1], 0));
+        let bind = || std::net::UdpSocket::bind(localhost).unwrap();
+        let (a, b, own) = (bind(), bind(), bind());
+        let main = create_listener_socket(localhost).unwrap();
+        // tokio now takes the main socket for empty until the runtime polls again.
+        assert!(main.try_recv_from(&mut [0; 8]).is_err());
+
+        a.send_to(b"a1", main.local_addr().unwrap()).unwrap();
+        b.send_to(b"b1", main.local_addr().unwrap()).unwrap();
+        a.send_to(b"a2", own.local_addr().unwrap()).unwrap();
+        b.send_to(b"b2", own.local_addr().unwrap()).unwrap();
+        let (addr_a, addr_b) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+        own.connect(addr_a).unwrap();
+
+        let main = socket2::SockRef::from(&main).try_clone().unwrap().into();
+        let mut backlog = Backlog::new();
+        let taken = take_datagrams_of(&main, &own, addr_a, &mut backlog, 64).unwrap();
+        assert_eq!(taken, [b"a1", b"a2"]);
+        let left = [(b"b1".to_vec(), addr_b), (b"b2".to_vec(), addr_b)];
+        assert_eq!(backlog, left);
     }
 
     #[tokio::test]
