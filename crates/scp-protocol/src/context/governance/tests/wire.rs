@@ -793,7 +793,7 @@ fn decoder_rejects_leaf_key_hash_of_wrong_length() -> TestResult {
 }
 
 /// A signature one byte longer than a composite signature is refused; one
-/// of 4,730 bytes, and a shorter one, decode, because `in_group` checks the
+/// of 4,730 bytes, and one of 4,635, decode, because `in_group` checks the
 /// signature.
 #[test]
 fn decoder_rejects_signature_longer_than_4730_bytes() -> TestResult {
@@ -813,12 +813,30 @@ fn decoder_rejects_signature_longer_than_4730_bytes() -> TestResult {
             max: 4_730
         })
     );
-    for len in [64, MAX_SIGNATURE_LEN] {
+    for len in [MIN_SIGNATURE_LEN, MAX_SIGNATURE_LEN] {
         let bytes = raw_vote_message(vote_items_with(fx()?, 4, bin(&vec![0x22; len])))?;
         assert_eq!(
             VoteMessage::decode(&bytes)?.vote.signature.as_bytes().len(),
             len
         );
+    }
+    Ok(())
+}
+
+/// A signature shorter than the shortest composite signature, 4,635 bytes,
+/// is refused by the decoder and by [`LeafSignature::new`]: an empty one, a
+/// 64-byte P-256 one, and one a byte short (`09-security-model.md` §9.5).
+#[test]
+fn decoder_rejects_signature_shorter_than_4635_bytes() -> TestResult {
+    for len in [0, 64, MIN_SIGNATURE_LEN - 1] {
+        let short = vec![0x22; len];
+        let refusal = Some(GovernanceWireError::SignatureTooShort {
+            size: len,
+            min: 4_635,
+        });
+        let bytes = raw_vote_message(vote_items_with(fx()?, 4, bin(&short)))?;
+        assert_eq!(VoteMessage::decode(&bytes).err(), refusal, "{len} bytes");
+        assert_eq!(LeafSignature::new(short).err(), refusal, "{len} bytes");
     }
     Ok(())
 }
@@ -2650,6 +2668,45 @@ fn unsigned_reset_requests_for_two_contexts_carry_different_nonces_and_digests()
     let record_a = a.signed(&ScpSignature::decode(&[0; SCP_SIGNATURE_BYTES])?);
     assert_eq!(record_a.preimage("ctx-a").digest()?, digest_a);
     assert_eq!(record_a.nonce(), &nonce_a);
+    Ok(())
+}
+
+/// The reset-request API hands a signer the whole `"SCP-RESET-REQUEST-V2:"`
+/// preimage: a composite `#active` signature over it verifies under
+/// `SCP-ACTIVE-SIGNATURE-V1`, and one over its SHA-256, the request's digest,
+/// does not (`09-security-model.md` §9.5; ADR-073 decision 12).
+#[test]
+fn reset_request_signer_signs_the_whole_preimage() -> TestResult {
+    use scp_crypto::SignatureContext;
+    use scp_crypto::composite::verify;
+    let unsigned = UnsignedResetRequest::create(reset_config("ctx", fx()?))?;
+    let preimage = unsigned.signed_preimage()?;
+    assert!(
+        preimage
+            .as_bytes()
+            .starts_with(RESET_REQUEST_SEPARATOR.as_bytes())
+    );
+    assert_eq!(preimage.sha256(), unsigned.digest()?);
+    let key = scp_crypto::seed::CompositeSeed::from_bytes(&zeroize::Zeroizing::new([0x55; 32]))?
+        .signing_key()?;
+    let public = key.public_key();
+    let whole = key.sign(preimage.as_bytes(), SignatureContext::Active)?;
+    verify(
+        &public,
+        preimage.as_bytes(),
+        SignatureContext::Active,
+        whole.as_bytes(),
+    )?;
+    let over_digest = key.sign(&unsigned.digest()?, SignatureContext::Active)?;
+    assert!(
+        verify(
+            &public,
+            preimage.as_bytes(),
+            SignatureContext::Active,
+            over_digest.as_bytes()
+        )
+        .is_err()
+    );
     Ok(())
 }
 

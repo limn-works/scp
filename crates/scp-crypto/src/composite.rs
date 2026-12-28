@@ -78,6 +78,10 @@ pub const MLDSA87_SIGNATURE_LEN: usize = 4627;
 /// 103-byte low-`s` DER (§9.5).
 pub const MAX_SIGNATURE_LEN: usize = MLDSA87_SIGNATURE_LEN + 103;
 
+/// The shortest composite signature a verifier reads: the ML-DSA-87 part and
+/// the shortest strict DER, 8 bytes (§9.5).
+pub const MIN_SIGNATURE_LEN: usize = MLDSA87_SIGNATURE_LEN + MIN_DER_LEN;
+
 /// Length of the ML-DSA-87 seed `ξ` a private key is built from.
 pub const MLDSA87_SEED_LEN: usize = 32;
 
@@ -427,9 +431,8 @@ fn verify_under(
     context: &[u8],
     signature: &[u8],
 ) -> Result<(), CompositeError> {
-    let min = MLDSA87_SIGNATURE_LEN + MIN_DER_LEN;
     let max = MLDSA87_SIGNATURE_LEN + MAX_PARSED_DER_LEN;
-    if !(min..=max).contains(&signature.len()) {
+    if !(MIN_SIGNATURE_LEN..=max).contains(&signature.len()) {
         return Err(CompositeError::SignatureLength(signature.len()));
     }
     let m_prime = message_representative(message, context)?;
@@ -565,7 +568,7 @@ mod tests {
                     .map_err(|e| e.to_string())?;
                 let len = signature.as_bytes().len();
                 assert!(
-                    (MLDSA87_SIGNATURE_LEN + MIN_DER_LEN..=MAX_SIGNATURE_LEN).contains(&len),
+                    (MIN_SIGNATURE_LEN..=MAX_SIGNATURE_LEN).contains(&len),
                     "signature length {len}"
                 );
                 let der = der_part(signature.as_bytes()).map_err(|e| e.to_string())?;

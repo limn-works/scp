@@ -3315,7 +3315,7 @@ leaf hash:
 
 ### Vector 107: a `ContextExpired` leaf
 
-Vector 101's context closes at `ttl_deadline` 4300000000, which takes 9 MessagePack bytes. The leaf names the `context_id` as `actor_did`, carries `ttl_deadline` as `timestamp`, and sits at sequence 12 with `prev_hash` the fixture "ttl close prev leaf". `07-trust-validation-and-capabilities.md` §7.3.1.1 bounds such a leaf at 289 bytes, which a sequence of 9 bytes and a `prev_hash` whose every byte is above 0x7f reach.
+Vector 101's context closes at `ttl_deadline` 4300000000, which takes 9 MessagePack bytes. The leaf names the `context_id` as `actor_did`, carries `ttl_deadline` as `timestamp`, and sits at sequence 12 with `prev_hash` the fixture "ttl close prev leaf". `07-trust-validation-and-capabilities.md` §7.3.1.1 bounds such a leaf at 257 bytes, which a sequence of 9 bytes and a `prev_hash` whose every byte is above 0x7f reach.
 
 ```
 ContextExpired (234 bytes):

@@ -100,7 +100,7 @@ pub(super) fn proposal() -> TestResult<GovernanceBody> {
             anchor_seq: 1,
             expires_epoch: 9,
             leaf_key_hash: [0x33; 32],
-            signature: LeafSignature::new(vec![0x44; 64])?,
+            signature: LeafSignature::new(vec![0x44; scp_crypto::composite::MIN_SIGNATURE_LEN])?,
         },
         vote_digests: Vec::new(),
         leaves: vec![vec![0xC0]],

@@ -631,7 +631,7 @@ fn verify_stored_in_group(
         leaf_key_hash,
         expires_epoch,
         signature: wire::LeafSignature::new(vote.signature.clone())
-            .map_err(|_| failed("the signature is longer than a composite signature"))?,
+            .map_err(|_| failed("the signature is not a composite signature's length"))?,
     };
     in_group::verify_vote_in_group(
         &record,

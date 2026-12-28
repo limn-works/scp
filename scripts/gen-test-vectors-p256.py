@@ -4690,7 +4690,7 @@ def emit_context_leaf_commits() -> None:
         mp_array([mp_uint(deadline)]),
         fixture_digest("ttl close prev leaf"),
     )
-    assert len(expired) <= 289
+    assert len(expired) <= 257
     emit("vector_107.context_expired_len", len(expired))
     emit_hex("vector_107.context_expired", expired)
     emit_hex("vector_107.context_expired_leaf_hash", leaf_hash(expired))

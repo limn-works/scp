@@ -29,7 +29,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use scp_crypto::composite::{CompositeSignature, MAX_SIGNATURE_LEN};
+use scp_crypto::composite::{CompositeSignature, MAX_SIGNATURE_LEN, MIN_SIGNATURE_LEN};
 use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature, SignatureFieldError};
 use scp_did::{DID, Identifier, IdentifierError};
 use scp_event_log::EventType;
@@ -313,6 +313,16 @@ pub enum GovernanceWireError {
         size: usize,
         /// [`MAX_SIGNATURE_LEN`].
         max: usize,
+    },
+    /// A record's composite signature is shorter than the 4,635 bytes a
+    /// composite signature takes at least: the ML-DSA-87 part and the
+    /// shortest strict DER (`09-security-model.md` §9.5).
+    #[error("the signature takes {size} bytes, below {min}")]
+    SignatureTooShort {
+        /// The signature's length.
+        size: usize,
+        /// [`MIN_SIGNATURE_LEN`].
+        min: usize,
     },
     /// The `signatures` plaintext holds another number of vote records than
     /// the body names vote digests.
@@ -742,9 +752,10 @@ impl LeafPreimage {
 }
 
 /// A leaf key's composite signature as a proposal or vote record carries it:
-/// at most [`MAX_SIGNATURE_LEN`] (4,730) bytes (`05-contexts.md` §5.9.1).
+/// [`MIN_SIGNATURE_LEN`] (4,635) to [`MAX_SIGNATURE_LEN`] (4,730) bytes
+/// (`05-contexts.md` §5.9.1; `09-security-model.md` §9.5).
 ///
-/// A value holds no more than that, so every record encodes; it is not known
+/// A value holds a length in that range, so every record encodes; it is not known
 /// to verify until `in_group` verifies it under the signer's leaf key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LeafSignature(Vec<u8>);
@@ -754,7 +765,9 @@ impl LeafSignature {
     ///
     /// # Errors
     ///
-    /// [`GovernanceWireError::SignatureTooLong`] above [`MAX_SIGNATURE_LEN`].
+    /// [`GovernanceWireError::SignatureTooLong`] above [`MAX_SIGNATURE_LEN`],
+    /// and [`GovernanceWireError::SignatureTooShort`] below
+    /// [`MIN_SIGNATURE_LEN`].
     pub fn new(bytes: Vec<u8>) -> Result<Self, GovernanceWireError> {
         check_signature_len(bytes.len())?;
         Ok(Self(bytes))
@@ -780,6 +793,12 @@ impl TryFrom<CompositeSignature> for LeafSignature {
 }
 
 const fn check_signature_len(size: usize) -> Result<(), GovernanceWireError> {
+    if size < MIN_SIGNATURE_LEN {
+        return Err(GovernanceWireError::SignatureTooShort {
+            size,
+            min: MIN_SIGNATURE_LEN,
+        });
+    }
     if size > MAX_SIGNATURE_LEN {
         return Err(GovernanceWireError::SignatureTooLong {
             size,
@@ -820,17 +839,18 @@ pub struct ResetRequestPreimage<'a> {
 }
 
 impl ResetRequestPreimage<'_> {
-    /// The canonical hash the member's `#active` key signs.
+    /// The `"SCP-RESET-REQUEST-V2:"` preimage the member's `#active` key
+    /// signs whole (`09-security-model.md` §9.5).
     ///
     /// # Errors
     ///
     /// [`GovernanceWireError::Canonical`] when `context_id` exceeds the 4-byte
     /// length prefix.
-    pub fn digest(&self) -> Result<[u8; 32], GovernanceWireError> {
+    pub fn signed_preimage(&self) -> Result<ActivePreimage, GovernanceWireError> {
         let member = self.member_did.to_string();
         let reason = self.reason.to_string();
-        Ok(canonical_hash(
-            RESET_REQUEST_SEPARATOR,
+        Ok(ActivePreimage(canonical_hash_bytes(
+            RESET_REQUEST_SEPARATOR.as_bytes(),
             &[
                 CanonicalField::VarBytes(self.context_id.as_bytes()),
                 CanonicalField::VarBytes(member.as_bytes()),
@@ -843,7 +863,46 @@ impl ResetRequestPreimage<'_> {
                 CanonicalField::RawBytes(self.nonce),
                 CanonicalField::U64(self.timestamp),
             ],
-        )?)
+        )?))
+    }
+
+    /// SHA-256 of [`Self::signed_preimage`]: the `"SCP-RESET-REQUEST-V2:"`
+    /// canonical hash, which names the request and which no key signs.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::signed_preimage`].
+    pub fn digest(&self) -> Result<[u8; 32], GovernanceWireError> {
+        self.signed_preimage().map(|preimage| preimage.sha256())
+    }
+}
+
+/// The whole §9.5.2 preimage a member's `#active` key signs for a reset
+/// request (`09-security-model.md` §9.5).
+///
+/// The composite signature signs these bytes under `SCP-ACTIVE-SIGNATURE-V1`,
+/// never their SHA-256. Only [`ResetRequestPreimage::signed_preimage`] builds
+/// one, so a signer that takes an `ActivePreimage` signs no bytes a caller
+/// chose:
+///
+/// ```compile_fail,E0423
+/// use scp_protocol::context::governance::wire::ActivePreimage;
+/// let _ = ActivePreimage(vec![0; 32]);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivePreimage(Vec<u8>);
+
+impl ActivePreimage {
+    /// The preimage's bytes, which the composite signature signs.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The preimage's SHA-256, the request's canonical hash.
+    #[must_use]
+    pub fn sha256(&self) -> [u8; 32] {
+        Sha256::digest(&self.0).into()
     }
 }
 
@@ -2446,13 +2505,24 @@ impl<'a> UnsignedResetRequest<'a> {
         self.context_id
     }
 
-    /// The `"SCP-RESET-REQUEST-V2:"` hash the member's `#active` key signs,
-    /// over the context the config named.
+    /// The `"SCP-RESET-REQUEST-V2:"` preimage the member's `#active` key
+    /// signs whole under `SCP-ACTIVE-SIGNATURE-V1`, over the context the
+    /// config named.
     ///
     /// # Errors
     ///
     /// [`GovernanceWireError::Canonical`] when the context identifier exceeds
     /// the 4-byte length prefix.
+    pub fn signed_preimage(&self) -> Result<ActivePreimage, GovernanceWireError> {
+        self.record.preimage(self.context_id).signed_preimage()
+    }
+
+    /// SHA-256 of [`Self::signed_preimage`], the request's canonical hash,
+    /// which no key signs.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::signed_preimage`].
     pub fn digest(&self) -> Result<[u8; 32], GovernanceWireError> {
         self.record.preimage(self.context_id).digest()
     }
@@ -2740,16 +2810,112 @@ impl GovernanceBody {
             if *leaf.signature_digest() != [0u8; 32] {
                 named.push(*leaf.signature_digest());
             }
-            if leaf.event_type() == EventType::Checkpoint {
-                let payload: CheckpointPayload = decode_payload(leaf.payload())
-                    .map_err(|_| GovernanceWireError::CheckpointPayloadUndecodable)?;
-                named.push(payload.signature_digest);
-                named.extend(payload.cosignatures.iter().map(|c| c.signature_digest));
-            }
+            payload_signature_digests(leaf.event_type(), leaf.payload(), &mut named)?;
         }
         named.extend(reset_requests.iter().map(|r| r.signature_digest));
         Ok(named)
     }
+}
+
+/// Appends to `named` the signature digests a leaf's payload holds, in
+/// payload order (`07-trust-validation-and-capabilities.md` §7.3.1.1,
+/// "Signatures beside the block").
+///
+/// The match names every [`EventType`] with no wildcard arm, so an event
+/// type added later fails to compile here until its payload's digests are
+/// listed or it is placed among the types whose payload holds none.
+fn payload_signature_digests(
+    event_type: EventType,
+    payload: &scp_event_log::EventPayload,
+    named: &mut Vec<[u8; 32]>,
+) -> Result<(), GovernanceWireError> {
+    match event_type {
+        EventType::Checkpoint => {
+            let payload: CheckpointPayload = decode_payload(payload)
+                .map_err(|_| GovernanceWireError::CheckpointPayloadUndecodable)?;
+            named.push(payload.signature_digest);
+            named.extend(payload.cosignatures.iter().map(|c| c.signature_digest));
+        }
+        EventType::ContextCreated
+        | EventType::ContextClosing
+        | EventType::ContextClosed
+        | EventType::ContextExpired
+        | EventType::MemberJoined
+        | EventType::MemberLeft
+        | EventType::RoleAssigned
+        | EventType::TokenRevoked
+        | EventType::MessageSent
+        | EventType::OutletRegistered
+        | EventType::OutletUpdated
+        | EventType::OutletInvoked
+        | EventType::OutletVerified
+        | EventType::OutletInterfaceEstablished
+        | EventType::GovernanceAction
+        | EventType::ConsistencyCheckpoint
+        | EventType::MemberBlocked
+        | EventType::KeyEpochAdvance
+        | EventType::MediaSessionStarted
+        | EventType::MediaSessionEnded
+        | EventType::PaymentReceived
+        | EventType::EconomicPolicyChanged
+        | EventType::EconomicPolicyApplied
+        | EventType::SpendingUcanGranted
+        | EventType::SpendingUcanRevoked
+        | EventType::GovernanceProposalCreated
+        | EventType::GovernanceVoteCast
+        | EventType::GovernanceVoteWithdrawn
+        | EventType::GovernanceProposalResolved
+        | EventType::GovernanceConflictDetected
+        | EventType::GovernanceConflictResolved
+        | EventType::GovernanceDeadlockRecovery
+        | EventType::GovernanceActionExecuted
+        | EventType::ProvenanceAttached
+        | EventType::ProvenanceReceived
+        | EventType::AdminTransferred
+        | EventType::CeilingModified
+        | EventType::CeilingModificationPending
+        | EventType::ThresholdModified
+        | EventType::SignerAdded
+        | EventType::SignerRemoved
+        | EventType::ChildContextCreated
+        | EventType::ContextPromoted
+        | EventType::ContentKeysRotated
+        | EventType::MemberReset
+        | EventType::MemberSuspended
+        | EventType::MemberSuspendedAll
+        | EventType::MemberUnblocked
+        | EventType::AccessRestored
+        | EventType::GovernanceReconfigured
+        | EventType::GovernanceFreezeExpired
+        | EventType::HardRateLimitModified
+        | EventType::EconomicPolicyLocked
+        | EventType::ContextMigrationStarted
+        | EventType::OutletRemoved
+        | EventType::PruningPolicyModified
+        | EventType::CommitBroadcasted
+        | EventType::CommitBroadcastPending
+        | EventType::ContextTombstoned
+        | EventType::ContextMigrationCancelled
+        | EventType::TtlExtended
+        | EventType::TtlExtensionRejected
+        | EventType::AccessRevoked
+        | EventType::SpendApproved
+        | EventType::PaymentCaptureFailed
+        | EventType::ConsequenceTriggered
+        | EventType::ConsequenceEnforced
+        | EventType::ConsequenceEnforcementFailed
+        | EventType::ConsequenceEscalatedToSuspendAll
+        | EventType::CommitBroadcastSucceeded
+        | EventType::CommitBroadcastFailed
+        | EventType::RecoveryEpochAdvanced
+        | EventType::AppBound
+        | EventType::AppUnbound
+        | EventType::CrossContextOutletInvoked
+        | EventType::CrossContextDivergenceMarker
+        | EventType::PseudonymRotationPolicyModified
+        | EventType::KeyPositionRecorded => {}
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

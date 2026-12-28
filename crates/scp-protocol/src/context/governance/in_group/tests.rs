@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
-use scp_crypto::composite::CompositeSigningKey;
+use scp_crypto::composite::{CompositeSigningKey, MIN_SIGNATURE_LEN};
 use scp_crypto::p256::P256SecretKey;
 use scp_did::{Identifier, SigningKeyId};
 use sha2::{Digest, Sha256};
@@ -128,7 +128,7 @@ fn vote_record(voter: u8, named: u8, signing: Signing) -> TestResult<VoteRecord>
         vote: VoteChoice::Approve,
         leaf_key_hash: leaf_key_hash(&signature_key(named)?),
         expires_epoch: 9,
-        signature: LeafSignature::new(Vec::new())?,
+        signature: LeafSignature::new(vec![0; MIN_SIGNATURE_LEN])?,
     };
     record.signature = sign(signing, &record.preimage(CTX, &PID).signed_preimage()?)?;
     Ok(record)
@@ -144,7 +144,7 @@ fn proposal_record(proposer: u8, named: u8, signing: Signing) -> TestResult<Prop
         anchor_seq: 4,
         expires_epoch: 9,
         leaf_key_hash: leaf_key_hash(&signature_key(named)?),
-        signature: LeafSignature::new(Vec::new())?,
+        signature: LeafSignature::new(vec![0; MIN_SIGNATURE_LEN])?,
         child_params: None,
     };
     record.signature = sign(signing, &record.preimage(CTX).signed_preimage()?)?;
@@ -487,7 +487,7 @@ fn a_verified_tree_key_vote_passes_the_tally_check() -> TestResult {
         vote: VoteChoice::Approve,
         leaf_key_hash: leaf_key_hash(&signature_key(2)?),
         expires_epoch: 9,
-        signature: LeafSignature::new(Vec::new())?,
+        signature: LeafSignature::new(vec![0; MIN_SIGNATURE_LEN])?,
     };
     record.signature = sign(
         Signing::Leaf(2),

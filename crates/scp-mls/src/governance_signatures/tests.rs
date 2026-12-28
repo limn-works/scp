@@ -129,7 +129,7 @@ fn plaintext_error(result: Result<CommitSignatures, MlsError>) -> Option<Governa
 #[test]
 fn field_holds_votes_then_signatures_under_the_scpv_additional_data() -> TestResult {
     let signatures = CommitSignatures {
-        votes: vec![vote(0x31, 4_730)?, vote(0x32, 3_309)?],
+        votes: vec![vote(0x31, 4_730)?, vote(0x32, 4_635)?],
         signatures: vec![field_of(0x41)?, field_of(0x42)?],
     };
     let field = seal(&signatures)?;
@@ -399,11 +399,11 @@ fn a_byte_left_over_is_refused() -> TestResult {
 /// where a positive fixint fits, is refused though its digest names it.
 #[test]
 fn a_non_minimal_messagepack_header_is_refused() -> TestResult {
-    let record = VoteRecord::from(vote(0x31, 64)?).encode()?;
-    // `... bin8(32) leaf_key_hash ‖ 09 ‖ c4 40 signature`.
+    let record = VoteRecord::from(vote(0x31, 4_635)?).encode()?;
+    // `... bin8(32) leaf_key_hash ‖ 09 ‖ c5 12 1b signature`.
     let at = record
-        .windows(3)
-        .position(|w| w == [0x09, 0xc4, 0x40])
+        .windows(4)
+        .position(|w| w == [0x09, 0xc5, 0x12, 0x1b])
         .ok_or("expires_epoch")?;
     let mut wide = record.get(..at).ok_or("head")?.to_vec();
     wide.extend_from_slice(&[0xcc, 0x09]);
