@@ -3808,14 +3808,17 @@ fn wire_site_scan_rejects_a_debug_rendering() {
 
 fn wire_site_offenders(sites: &[WireSite]) -> Vec<String> {
     let mut offenders = Vec::new();
+    // Many sites share one large source file, so each is parsed once.
+    let mut parsed: HashMap<&str, syn::File> = HashMap::new();
     for &(bridge, src, name, required) in sites {
-        let file =
-            syn::parse_file(src).unwrap_or_else(|e| panic!("{bridge} source failed to parse: {e}"));
+        let file = parsed.entry(src).or_insert_with(|| {
+            syn::parse_file(src).unwrap_or_else(|e| panic!("{bridge} source failed to parse: {e}"))
+        });
         let mut finder = WireFnFinder {
             name,
             scans: Vec::new(),
         };
-        finder.visit_file(&file);
+        finder.visit_file(file);
         if finder.scans.is_empty() {
             offenders.push(format!("{bridge}::{name} not found outside test code"));
         }

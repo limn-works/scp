@@ -111,6 +111,41 @@ jobs:
     outputs:
       docs: ${{ steps.filter.outputs.docs == 'true' || steps.filter.outputs.toolchain == 'true' }}
     steps:
+      - &bounded-git
+        name: Bound the checkout's git fetch
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          # Git's own low-speed limit starts only once a connection is up, so a checkout
+          # whose connection never comes up waits about a minute. This stands in for git
+          # until that fetch ends: it stops a silent one, tries again, and lets a third
+          # attempt run unbounded. A shallow fetch takes under 13 s here, a full one 28 s.
+          BOUNDED_GIT: |
+            #!/bin/bash
+            read -r real < "$0.real"
+            case " $* " in
+              *" fetch "*"--no-recurse-submodules "*) ;;
+              *) exec "$real" "$@" ;;
+            esac
+            limit=45
+            case " $* " in *" --depth="*) limit=15 ;; esac
+            # Every later git call in this job goes straight to the real one.
+            ln -sf "$real" "$0"
+            for _ in 1 2; do
+              timeout -k 5 "$limit" "$real" "$@"
+              status=$?
+              case $status in 124 | 137) ;; *) exit "$status" ;; esac
+              echo "::warning::git fetch did not finish in $limit s, so it was stopped and started again"
+            done
+            exec "$real" "$@"
+        run: |
+          [ "$RUNNER_OS" = Linux ] || exit 0
+          mkdir -p "$RUNNER_TEMP/bounded-git"
+          command -v git > "$RUNNER_TEMP/bounded-git/git.real"
+          # The copy is there for its executable mode; the script replaces its content.
+          cp "$(command -v git)" "$RUNNER_TEMP/bounded-git/git"
+          printf '%s' "$BOUNDED_GIT" > "$RUNNER_TEMP/bounded-git/git"
+          echo "$RUNNER_TEMP/bounded-git" >> "$GITHUB_PATH"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         id: filter
@@ -162,6 +197,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # Every crate Cargo.lock names, downloaded once with retries; `cargo doc` below
       # runs with CARGO_NET_OFFLINE=true. fetch.sh states why.
@@ -213,6 +249,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
         with:
@@ -243,6 +280,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/pinned-tool
         with:
@@ -268,6 +306,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # gradlew runs the wrapper jar committed under bindings/kotlin/gradle/wrapper;
       # this job has no setup-gradle, whose `validate-wrappers` does the same check.
