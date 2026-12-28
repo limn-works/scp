@@ -647,6 +647,17 @@ pub enum ContextError {
     #[error("invalid key package: {0}")]
     InvalidKeyPackage(String),
 
+    /// A peer `KeyPackage` names a ciphersuite other than SCP's, refused
+    /// before it is validated: the same refusal `scp_mls` reports as its
+    /// `UnsupportedCiphersuite`, with the same two code points.
+    #[error("unsupported MLS ciphersuite {got:#06x}, expected {expected:#06x}")]
+    UnsupportedKeyPackageSuite {
+        /// The ciphersuite SCP requires, as its RFC 9420 code point.
+        expected: u16,
+        /// The ciphersuite the `KeyPackage` names.
+        got: u16,
+    },
+
     /// A governance action would exceed a protocol-level collection size limit
     /// (§5.9). The message includes the limit value for debuggability.
     #[error("limit exceeded: {0}")]

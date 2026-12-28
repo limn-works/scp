@@ -876,8 +876,12 @@ impl NodeMlsFactory {
 
         // Validate ciphersuite and signature; another suite is refused with
         // the typed suite error before openmls validates it.
-        scp_mls::require_key_package_suite(&kp_in)
-            .map_err(|e| ContextError::InvalidKeyPackage(e.to_string()))?;
+        scp_mls::require_key_package_suite(&kp_in).map_err(|e| match e {
+            scp_mls::MlsError::UnsupportedCiphersuite { expected, got } => {
+                ContextError::UnsupportedKeyPackageSuite { expected, got }
+            }
+            other => ContextError::InvalidKeyPackage(other.to_string()),
+        })?;
         let provider = scp_mls::InMemoryMlsProvider::default();
         let verified = kp_in
             .validate(provider.crypto(), ProtocolVersion::Mls10)
@@ -1566,14 +1570,12 @@ mod tests {
         assert_eq!(kp_bytes[2..4], 0xF014u16.to_be_bytes());
         kp_bytes[2..4].copy_from_slice(&0x0002u16.to_be_bytes());
         let provider = NodeMlsFactory::new(TEST_DID.to_string(), Arc::new(SystemClock));
-        let expected = scp_mls::MlsError::UnsupportedCiphersuite {
-            expected: 0xF014,
-            got: 0x0002,
-        }
-        .to_string();
         match provider.validate_key_package(&bob_cred.did, Some(&kp_bytes)) {
-            Err(ContextError::InvalidKeyPackage(message)) => assert_eq!(message, expected),
-            other => panic!("expected the suite refusal, got {other:?}"),
+            Err(ContextError::UnsupportedKeyPackageSuite {
+                expected: 0xF014,
+                got: 0x0002,
+            }) => {}
+            other => panic!("expected the typed suite refusal, got {other:?}"),
         }
     }
 

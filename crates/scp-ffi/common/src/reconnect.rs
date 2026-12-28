@@ -1594,6 +1594,7 @@ pub const fn delivery_reached_verdict(error: &ContextError) -> bool {
         | ContextError::MemberNotFound(_)
         | ContextError::InvalidState(_)
         | ContextError::InvalidKeyPackage(_)
+        | ContextError::UnsupportedKeyPackageSuite { .. }
         | ContextError::ClassArm(_)
         | ContextError::LimitExceeded(_)
         | ContextError::InvalidMemoryScopeForBroadcast
