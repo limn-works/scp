@@ -57,16 +57,19 @@ jobs:
       compiles: ${{ steps.files.outputs.compiles }}
     steps:
       # A commit that touches prose alone leaves every archive as good as it was, and the
-      # jobs below take a macOS runner each. An unreadable or cut-off list compiles.
+      # jobs below take a macOS runner each. Prose is what `is_prose` in
+      # scripts/ci-prose-tests.py says it is, because that script's archive is named by a
+      # digest of every other file. An unreadable or cut-off list compiles.
       - id: files
         env:
           GH_TOKEN: ${{ github.token }}
           COMPARED: ${{ github.event.merge_group.base_sha }}...${{ github.event.merge_group.head_sha }}
         run: |
           compiles=true
-          if files="$(gh api "repos/$GITHUB_REPOSITORY/compare/$COMPARED" --jq '.files[].filename')" &&
+          if files="$(gh api "repos/$GITHUB_REPOSITORY/compare/$COMPARED" --jq '.files[] | .filename, (.previous_filename // empty)')" &&
             [ -n "$files" ] && [ "$(wc -l <<< "$files")" -lt 300 ] &&
-            ! grep -qvE '^(\.docs|\.claude|docs)/|^[^/]*\.md$' <<< "$files"; then
+            ! grep -q '^\.docs/migration/' <<< "$files" &&
+            ! grep -qvE '^(\.docs|\.claude)/|^docs/guides/.*\.md$|^[^/]*\.md$' <<< "$files"; then
             compiles=false
           fi
           echo "compiles=$compiles" >> "$GITHUB_OUTPUT"
