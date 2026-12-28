@@ -121,6 +121,12 @@ new_repo() {
     git push -q --no-verify origin main
 }
 
+# edit_async <path> — like edit, with a line that holds the word `async`.
+edit_async() {
+    echo "// async edit $RANDOM" >> "$1"
+    git add "$1"
+}
+
 # edit <path> — change one line of a file, creating it if it is absent, and stage it.
 edit() {
     mkdir -p "$(dirname "$1")"
@@ -168,16 +174,16 @@ edit crates/scp-relay/src/main.rs
 : > "$LOG"
 land -q -m "leaf change" >/dev/null
 assert_clippy "a change in leaf crate scp-relay lints scp-relay only" \
-    "cargo clippy -p scp-relay $TAIL"
+    "cargo clippy -Z feature-unification -p scp-relay $TAIL"
 
 # Case 2: scp-protocol, which twenty members depend on. None of them is linted, and no
 # testing feature is passed, because each feature names a package outside the selection.
 new_repo "$WORK/protocol"
-edit crates/scp-protocol/src/lib.rs
+edit_async crates/scp-protocol/src/lib.rs
 : > "$LOG"
 land -q -m "protocol change" >/dev/null
 assert_clippy "a change in scp-protocol lints scp-protocol and none of its dependents" \
-    "cargo clippy -p scp-protocol $TAIL" sync
+    "cargo clippy -Z feature-unification -p scp-protocol $TAIL" sync
 
 # Case 2b: scp-runtime, whose testing feature the hook passes. scp-core, scp-transport,
 # scp-node and the bridges depend on it and are not linted.
@@ -186,7 +192,7 @@ edit crates/scp-runtime/src/lib.rs
 : > "$LOG"
 land -q -m "runtime change" >/dev/null
 assert_clippy "a change in scp-runtime lints scp-runtime with its testing feature only" \
-    "cargo clippy -p scp-runtime --features scp-runtime/testing $TAIL"
+    "cargo clippy -Z feature-unification -p scp-runtime --features scp-runtime/testing $TAIL"
 
 # Case 2c: two members in one commit select both, in name order.
 new_repo "$WORK/two-members"
@@ -195,7 +201,7 @@ edit crates/scp-protocol/src/lib.rs
 : > "$LOG"
 land -q -m "protocol and runtime change" >/dev/null
 assert_clippy "a commit changing scp-protocol and scp-runtime lints exactly those two" \
-    "cargo clippy -p scp-protocol -p scp-runtime --features scp-runtime/testing $TAIL" sync
+    "cargo clippy -Z feature-unification -p scp-protocol -p scp-runtime --features scp-runtime/testing $TAIL"
 
 # Case 2d: an ADR-070 runtime domain crate, whose testing feature the hook passes. The
 # crate's test targets refuse to compile without it, and scp-runtime, which depends on it,
@@ -205,7 +211,7 @@ edit crates/scp-runtime-governance/src/lib.rs
 : > "$LOG"
 land -q -m "runtime domain change" >/dev/null
 assert_clippy "a change in scp-runtime-governance lints it with its testing feature only" \
-    "cargo clippy -p scp-runtime-governance --features scp-runtime-governance/testing $TAIL"
+    "cargo clippy -Z feature-unification -p scp-runtime-governance --features scp-runtime-governance/testing $TAIL"
 
 # Case 3: the root manifest beside a leaf change.
 new_repo "$WORK/manifest"
@@ -214,7 +220,7 @@ edit crates/scp-relay/src/main.rs
 : > "$LOG"
 land -q -m "manifest change" >/dev/null
 assert_clippy "a root Cargo.toml change lints the whole workspace" \
-    "cargo clippy --workspace --features $ALL_FEATURES $TAIL" deps
+    "cargo clippy -Z feature-unification --workspace --features $ALL_FEATURES $TAIL" deps
 
 # Case 4: a member manifest beside a change in that member.
 new_repo "$WORK/member-manifest"
@@ -223,7 +229,7 @@ edit crates/scp-relay/src/main.rs
 : > "$LOG"
 land -q -m "member manifest change" >/dev/null
 assert_clippy "a member Cargo.toml change lints the whole workspace" \
-    "cargo clippy --workspace --features $ALL_FEATURES $TAIL" deps
+    "cargo clippy -Z feature-unification --workspace --features $ALL_FEATURES $TAIL" deps
 
 # Cases 3b on: each full-run path, alone, with no `.rs` file. The three lists are written
 # out here rather than read from the script, so deleting an entry from the script's
@@ -245,7 +251,7 @@ for f in $FULL_RUN_PATHS; do
     # build.rs and the clippy configs decide no dependency tree.
     case "$f" in *build.rs | *clippy.toml) protocol=none ;; *) protocol=deps ;; esac
     assert_clippy "a commit changing only $f lints the whole workspace" \
-        "cargo clippy --workspace --features $ALL_FEATURES $TAIL" "$protocol"
+        "cargo clippy -Z feature-unification --workspace --features $ALL_FEATURES $TAIL" "$protocol"
 done
 SCRIPT_LISTS="$("$REAL_PYTHON" - "$SCOPE" <<'EOF'
 import importlib.util, sys
@@ -276,7 +282,7 @@ edit crates/scp-relay/data.json
 : > "$LOG"
 land -q -m "relay data change" >/dev/null
 assert_clippy "a commit changing only a non-Rust file in scp-relay lints scp-relay" \
-    "cargo clippy -p scp-relay $TAIL"
+    "cargo clippy -Z feature-unification -p scp-relay $TAIL"
 
 # Case 3g: a file in no member, with no `.rs` file, runs neither clippy nor the protocol checks.
 new_repo "$WORK/docs"
@@ -292,7 +298,7 @@ edit "crates/scp-relay/src/é.rs"
 : > "$LOG"
 land -q -m "non-ASCII relay module" >/dev/null
 assert_clippy "a commit adding only crates/scp-relay/src/é.rs lints scp-relay" \
-    "cargo clippy -p scp-relay $TAIL"
+    "cargo clippy -Z feature-unification -p scp-relay $TAIL"
 
 # Case 3i: a non-ASCII `.rs` file name in no member. The hook's `*.rs` match must still see
 # it, so the notice names the path as written.
@@ -331,7 +337,7 @@ git rm -q crates/scp-relay/src/extra.rs
 : > "$LOG"
 land -q -m "delete a relay module" >/dev/null
 assert_clippy "a commit that only deletes a .rs file in scp-relay lints scp-relay" \
-    "cargo clippy -p scp-relay $TAIL"
+    "cargo clippy -Z feature-unification -p scp-relay $TAIL"
 
 # Case 6b: a commit that only replaces a .rs file with a symlink stages a type change (`T`),
 # and the crate then compiles the symlink's target.
@@ -342,7 +348,7 @@ git add crates/scp-relay/src/extra.rs
 : > "$LOG"
 land -q -m "replace a relay module with a symlink" >/dev/null
 assert_clippy "a commit that only replaces a .rs file in scp-relay with a symlink lints scp-relay" \
-    "cargo clippy -p scp-relay $TAIL"
+    "cargo clippy -Z feature-unification -p scp-relay $TAIL"
 
 # Case 7: a commit that only renames a .rs file out of scp-relay into the fuzz workspace.
 new_repo "$WORK/rename"
@@ -351,7 +357,7 @@ git mv crates/scp-relay/src/extra.rs fuzz/src/extra.rs
 : > "$LOG"
 land -q -m "move a relay module" >/dev/null
 assert_clippy "a commit that only moves a .rs file out of scp-relay lints scp-relay" \
-    "cargo clippy -p scp-relay $TAIL"
+    "cargo clippy -Z feature-unification -p scp-relay $TAIL"
 
 # Case 8: a merge. `feature` changes scp-relay, `main` changes scp-protocol, and `feature`
 # merges `main`. Only scp-relay differs from the merged-in head, so only scp-relay is
@@ -369,7 +375,7 @@ git merge -q --no-ff --no-commit main >/dev/null 2>&1
 : > "$LOG"
 land -q -m "merge main into feature" >/dev/null
 assert_clippy "a merge selects from the files that differ from the merged-in head" \
-    "cargo clippy -p scp-relay $TAIL"
+    "cargo clippy -Z feature-unification -p scp-relay $TAIL"
 
 # assert_fmt <name> <want: the exact `cargo fmt` line, or "none">
 assert_fmt() {
@@ -458,7 +464,7 @@ fi
 
 # Case 14b: the same for check-protocol-sync.py, which the python3.12 stub answers for.
 new_repo "$WORK/protocol-sync-fails"
-edit crates/scp-protocol/src/lib.rs
+edit_async crates/scp-protocol/src/lib.rs
 if SCOPE_TEST_SYNC_FAILS=1 g commit -q -m "protocol change" >/dev/null 2>&1; then
     echo "  FAIL  a failing check-protocol-sync.py rejects the commit (the commit succeeded)"
     FAILED=$((FAILED + 1))
@@ -493,16 +499,16 @@ assert_push_rejected "a push clippy fails on is rejected" SCOPE_TEST_CLIPPY_FAIL
 new_repo "$WORK/two-pushes"
 edit crates/scp-relay/src/main.rs
 g commit -q -m "relay change" >/dev/null
-edit crates/scp-protocol/src/lib.rs
+edit_async crates/scp-protocol/src/lib.rs
 : > "$LOG"
 land -q -m "protocol change" >/dev/null
 assert_clippy "a push of two commits lints the members both change" \
-    "cargo clippy -p scp-protocol -p scp-relay $TAIL" sync
+    "cargo clippy -Z feature-unification -p scp-protocol -p scp-relay $TAIL" sync
 edit crates/scp-runtime/src/lib.rs
 : > "$LOG"
 land -q -m "runtime change" >/dev/null
 assert_clippy "a second push lints only the members changed since the first" \
-    "cargo clippy -p scp-runtime --features scp-runtime/testing $TAIL"
+    "cargo clippy -Z feature-unification -p scp-runtime --features scp-runtime/testing $TAIL"
 
 # Case 17: merging main into a pushed branch lints none of what main brought in.
 git checkout -q main
@@ -515,7 +521,7 @@ edit crates/scp-relay/src/main.rs
 : > "$LOG"
 land -q -m "merge main, edit relay" >/dev/null
 assert_clippy "a push after merging main lints the branch's own change only" \
-    "cargo clippy -p scp-relay $TAIL"
+    "cargo clippy -Z feature-unification -p scp-relay $TAIL"
 
 # Case 18: clippy reads the working tree, so a push of another commit is not linted, and
 # deleting a remote branch pushes no commit.
