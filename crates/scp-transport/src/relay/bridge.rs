@@ -1418,7 +1418,6 @@ mod tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod composite_tests {
     use scp_crypto::SignatureContext;
     use scp_crypto::composite::{CompositeSignature, CompositeSigningKey, MLDSA87_SIGNATURE_LEN};
@@ -1429,14 +1428,13 @@ mod composite_tests {
 
     use super::*;
 
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
     const NOW: u64 = 1_700_000_000;
     const IDENTIFIER: [u8; 32] = [0x42; 32];
 
-    fn key() -> CompositeSigningKey {
-        CompositeSeed::from_bytes(&Zeroizing::new([0x42; 32]))
-            .unwrap()
-            .signing_key()
-            .unwrap()
+    fn key() -> TestResult<CompositeSigningKey> {
+        Ok(CompositeSeed::from_bytes(&Zeroizing::new([0x42; 32]))?.signing_key()?)
     }
 
     /// `SHA-256("scp:did:" || identifier)`, recomposed from §10.12.4.1.
@@ -1451,26 +1449,26 @@ mod composite_tests {
     /// A registration of [`IDENTIFIER`] whose signature field is `sign`'s
     /// output over its preimage.
     fn registration_with(
-        sign: impl FnOnce(&CompositeSigningKey, &[u8]) -> CompositeSignature,
-    ) -> CompositeBridgeRegistration {
-        let key = key();
+        sign: impl FnOnce(&CompositeSigningKey, &[u8]) -> TestResult<CompositeSignature>,
+    ) -> TestResult<CompositeBridgeRegistration> {
+        let key = key()?;
         let public_key = key.public_key();
         let routing_id = oracle_routing_id(&IDENTIFIER);
         let preimage =
             composite_bridge_register_preimage(&IDENTIFIER, &public_key, &routing_id, NOW);
-        CompositeBridgeRegistration {
+        Ok(CompositeBridgeRegistration {
             routing_id,
             identifier: IDENTIFIER,
             public_key,
-            signature: ScpSignature::from_composite(&sign(&key, &preimage)).unwrap(),
+            signature: ScpSignature::from_composite(&sign(&key, &preimage)?)?,
             timestamp: NOW,
-        }
+        })
     }
 
     /// The preimage is 2,784 bytes and equals the bytes its definition names.
     #[test]
-    fn composite_bridge_register_preimage_is_2784_bytes_built_from_its_definition() {
-        let public_key = key().public_key();
+    fn composite_bridge_register_preimage_is_2784_bytes_built_from_its_definition() -> TestResult {
+        let public_key = key()?.public_key();
         let preimage = composite_bridge_register_preimage(
             &IDENTIFIER,
             &public_key,
@@ -1484,69 +1482,69 @@ mod composite_tests {
         expected.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(preimage.len(), 2784);
         assert_eq!(preimage, expected);
+        Ok(())
     }
 
     /// A registration signed through the `CompositeSigner` trait under the
     /// carried key is accepted, at the oracle's routing id, and survives its
     /// `MessagePack` form.
     #[tokio::test]
-    async fn composite_registration_signed_under_the_carried_key_is_accepted() {
-        let reg = sign_composite_bridge_registration(&key(), IDENTIFIER, NOW)
-            .await
-            .unwrap();
+    async fn composite_registration_signed_under_the_carried_key_is_accepted() -> TestResult {
+        let reg = sign_composite_bridge_registration(&key()?, IDENTIFIER, NOW).await?;
         assert_eq!(reg.routing_id, oracle_routing_id(&IDENTIFIER));
         assert_eq!(reg.signature.as_bytes().len(), 4732);
         assert_eq!(reg.public_key.as_bytes().len(), 2689);
-        verify_composite_bridge_registration(&reg, NOW).unwrap();
-        let decoded =
-            CompositeBridgeRegistration::from_msgpack(&reg.to_msgpack().unwrap()).unwrap();
+        verify_composite_bridge_registration(&reg, NOW)?;
+        let decoded = CompositeBridgeRegistration::from_msgpack(&reg.to_msgpack()?)?;
         assert_eq!(decoded, reg);
-        verify_composite_bridge_registration(&decoded, NOW + 60).unwrap();
+        verify_composite_bridge_registration(&decoded, NOW + 60)?;
+        Ok(())
     }
 
     #[test]
-    fn composite_registration_refuses_a_signature_over_the_preimage_digest() {
-        let reg = registration_with(|key, m| {
-            key.sign(&Sha256::digest(m), SignatureContext::Active)
-                .unwrap()
-        });
+    fn composite_registration_refuses_a_signature_over_the_preimage_digest() -> TestResult {
+        let reg =
+            registration_with(
+                |key, m| Ok(key.sign(&Sha256::digest(m), SignatureContext::Active)?),
+            )?;
         assert!(matches!(
             verify_composite_bridge_registration(&reg, NOW),
             Err(BridgeAuthError::InvalidSignature(_))
         ));
+        Ok(())
     }
 
     #[test]
-    fn composite_registration_refuses_a_signature_under_another_context() {
-        let reg = registration_with(|key, m| key.sign(m, SignatureContext::Host).unwrap());
+    fn composite_registration_refuses_a_signature_under_another_context() -> TestResult {
+        let reg = registration_with(|key, m| Ok(key.sign(m, SignatureContext::Host)?))?;
         assert!(matches!(
             verify_composite_bridge_registration(&reg, NOW),
             Err(BridgeAuthError::InvalidSignature(_))
         ));
+        Ok(())
     }
 
     /// The ML-DSA-87 part of a signature over another message and the P-384
     /// part of one over this preimage: the P-384 part alone verifies.
     #[test]
-    fn composite_registration_refuses_a_signature_whose_p384_part_alone_verifies() {
+    fn composite_registration_refuses_a_signature_whose_p384_part_alone_verifies() -> TestResult {
         let reg = registration_with(|key, m| {
-            let genuine = key.sign(m, SignatureContext::Active).unwrap();
-            let other = key
-                .sign(b"another message", SignatureContext::Active)
-                .unwrap();
+            let genuine = key.sign(m, SignatureContext::Active)?;
+            let other = key.sign(b"another message", SignatureContext::Active)?;
             let mut spliced = other.as_bytes()[..MLDSA87_SIGNATURE_LEN].to_vec();
             spliced.extend_from_slice(&genuine.as_bytes()[MLDSA87_SIGNATURE_LEN..]);
-            CompositeSignature::from_published_bytes(spliced)
-        });
+            Ok(CompositeSignature::from_published_bytes(spliced))
+        })?;
         assert!(matches!(
             verify_composite_bridge_registration(&reg, NOW),
             Err(BridgeAuthError::InvalidSignature(_))
         ));
+        Ok(())
     }
 
     #[test]
-    fn composite_registration_refuses_another_routing_id_and_a_stale_timestamp() {
-        let mut reg = registration_with(|key, m| key.sign(m, SignatureContext::Active).unwrap());
+    fn composite_registration_refuses_another_routing_id_and_a_stale_timestamp() -> TestResult {
+        let mut reg = registration_with(|key, m| Ok(key.sign(m, SignatureContext::Active)?))?;
         assert!(matches!(
             verify_composite_bridge_registration(&reg, NOW + 61),
             Err(BridgeAuthError::TimestampExpired { .. })
@@ -1556,11 +1554,12 @@ mod composite_tests {
             verify_composite_bridge_registration(&reg, NOW),
             Err(BridgeAuthError::RoutingIdMismatch { .. })
         ));
+        Ok(())
     }
 
     /// The registration's `MessagePack` map with the key and signature field
     /// given as raw bytes.
-    fn raw(public_key: Vec<u8>, signature: Vec<u8>) -> Vec<u8> {
+    fn raw(public_key: Vec<u8>, signature: Vec<u8>) -> TestResult<Vec<u8>> {
         #[derive(serde::Serialize)]
         struct Raw {
             #[serde(with = "serde_bytes")]
@@ -1573,37 +1572,41 @@ mod composite_tests {
             signature: Vec<u8>,
             timestamp: u64,
         }
-        rmp_serde::to_vec_named(&Raw {
+        Ok(rmp_serde::to_vec_named(&Raw {
             routing_id: oracle_routing_id(&IDENTIFIER),
             identifier: IDENTIFIER,
             public_key,
             signature,
             timestamp: NOW,
-        })
-        .unwrap()
+        })?)
     }
 
     /// Decoding refuses a 2,688- or 2,690-byte key.
     #[test]
-    fn composite_registration_refuses_a_key_of_another_length_at_decode() {
-        let reg = registration_with(|key, m| key.sign(m, SignatureContext::Active).unwrap());
+    fn composite_registration_refuses_a_key_of_another_length_at_decode() -> TestResult {
+        let reg = registration_with(|key, m| Ok(key.sign(m, SignatureContext::Active)?))?;
         let key = reg.public_key.as_bytes().to_vec();
         let field = reg.signature.as_bytes().to_vec();
         assert!(
-            CompositeBridgeRegistration::from_msgpack(&raw(key.clone(), field.clone())).is_ok()
+            CompositeBridgeRegistration::from_msgpack(&raw(key.clone(), field.clone())?).is_ok()
         );
         let mut long = key.clone();
         long.push(0);
-        for bad in [key[..2688].to_vec(), long] {
-            assert!(CompositeBridgeRegistration::from_msgpack(&raw(bad, field.clone())).is_err());
+        let short = key
+            .get(..2688)
+            .ok_or("key shorter than 2,688 bytes")?
+            .to_vec();
+        for bad in [short, long] {
+            assert!(CompositeBridgeRegistration::from_msgpack(&raw(bad, field.clone())?).is_err());
         }
+        Ok(())
     }
 
     /// Decoding refuses a signature field with a nonzero fill byte, a `len`
     /// above 4,730, or 4,731 bytes.
     #[test]
-    fn composite_registration_refuses_a_malformed_signature_field_at_decode() {
-        let reg = registration_with(|key, m| key.sign(m, SignatureContext::Active).unwrap());
+    fn composite_registration_refuses_a_malformed_signature_field_at_decode() -> TestResult {
+        let reg = registration_with(|key, m| Ok(key.sign(m, SignatureContext::Active)?))?;
         let key = reg.public_key.as_bytes().to_vec();
         let field = reg.signature.as_bytes().to_vec();
         // A `len` shorter than the signature leaves nonzero signature bytes
@@ -1612,8 +1615,13 @@ mod composite_tests {
         nonzero_fill[..2].copy_from_slice(&4000u16.to_be_bytes());
         let mut long_len = field.clone();
         long_len[..2].copy_from_slice(&4731u16.to_be_bytes());
-        for bad in [nonzero_fill, long_len, field[..4731].to_vec()] {
-            assert!(CompositeBridgeRegistration::from_msgpack(&raw(key.clone(), bad)).is_err());
+        let short = field
+            .get(..4731)
+            .ok_or("field shorter than 4,731 bytes")?
+            .to_vec();
+        for bad in [nonzero_fill, long_len, short] {
+            assert!(CompositeBridgeRegistration::from_msgpack(&raw(key.clone(), bad)?).is_err());
         }
+        Ok(())
     }
 }

@@ -8570,8 +8570,9 @@ def emit_governance_signatures() -> None:
     the block"). The record approves Vector 104's proposal under Vector 104's
     voter leaf key, with `expires_epoch` 7. Its 4,730 signature bytes, and
     the 4,730 bytes the signature field holds, are `fixture_expand` bytes:
-    the field's decoder checks encodings and digests, and a composite
-    signature is randomized, so no vector can fix one over a preimage."""
+    the field's decoder checks encodings and digests, not signatures, so
+    these bytes need not be one; Vector 104 prints real composite signatures
+    under fixed randomness (§25.1)."""
     section("§25.45 Vector 164 governance signatures field")
     signature = fixture_expand("governance signatures vote signature", 4730)
     field = (4730).to_bytes(2, "big") + fixture_expand(

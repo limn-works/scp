@@ -5,28 +5,20 @@
 //! invitations §5.12.3.1, PSK distribution §3.7.2). This module root holds
 //! the labeled KDF, `KeySchedule`, and AEAD layers that every suite shares.
 //!
-//! Two suites share these layers, each an implementation of one private suite
-//! trait that names its HPKE suite id, its KDF and its AEAD:
+//! One suite implements these layers, through a private suite trait that
+//! names its HPKE suite id, its KDF and its AEAD:
+//! [`mlkem1024p384`], the suite §9.5 mandates, MLKEM1024-P384 (KEM `0x0051`),
+//! `HKDF-SHA384` (KDF `0x0002`), `AES-256-GCM` (AEAD `0x0002`), Base mode
+//! only (ADR-073 decisions 3 and 6), with a 1,665-byte `enc` and public key.
+//! Every seal SCP makes, the MLS provider `scp_mls::ScpMlsCrypto` included,
+//! seals and opens through it.
 //!
-//! - [`p256`]: `DHKEM(P-256, HKDF-SHA256)` (KEM `0x0010`), `HKDF-SHA256` (KDF
-//!   `0x0001`), `AES-128-GCM` (AEAD `0x0001`), with a 65-byte uncompressed
-//!   SEC1 `enc` and public key. Every caller, the invitation seal and the PSK
-//!   recovery wrap included, still seals to a P-256 key.
-//! - [`mlkem1024p384`]: the suite §9.5 now mandates, MLKEM1024-P384 (KEM
-//!   `0x0051`), `HKDF-SHA384` (KDF `0x0002`), `AES-256-GCM` (AEAD `0x0002`),
-//!   Base mode only (ADR-073 decisions 3 and 6). Key custody opens through it
-//!   (PQ-005), and the MLS provider `scp_mls::ScpMlsCrypto` seals, opens and
-//!   exports every MLS HPKE call through it (PQ-006); PQ-007 moves each other
-//!   caller to it and deletes [`p256`].
-//!
-//! Only **single-shot** Base mode and Auth mode are implemented: each seal
+//! Only **single-shot** Base mode is implemented: each seal
 //! generates a fresh ephemeral keypair, the HPKE context performs exactly one
 //! `Seal` (sequence number 0), so the AEAD nonce is always `base_nonce` (no
 //! sequence counter, no `ComputeNonce` increment is ever exercised). This
 //! matches the protocol: every key-distribution operation creates a fresh HPKE
-//! context. Auth mode (RFC 9180 §5.1.3) serves the running context's storage
-//! key wrap (`05-contexts.md` §5.16.2 item 8), whose sender key is held in
-//! custody, so [`p256::auth`] takes both DH outputs from its caller.
+//! context.
 //!
 //! # Why hand-implemented
 //!
@@ -37,19 +29,18 @@
 //! wire). Re-implementing it here — over the RustCrypto-family `hkdf`/`sha2`/`aes-gcm`
 //! primitives already in this crate — keeps the wasm32 artifact free of extra
 //! transitive crates and makes the construction fully auditable. Correctness
-//! is pinned by the RFC 9180 Appendix A.3 (P-256) and draft-ietf-hpke-pq-05
-//! Appendix A.6.1 (MLKEM1024-P384) known-answer tests, including intermediate
+//! is pinned by the draft-ietf-hpke-pq-05 Appendix A.6.1 (MLKEM1024-P384)
+//! known-answer tests, including intermediate
 //! values, and cross-validated against the `hpke-rs` reference implementation
 //! as a dev-dependency oracle.
 //!
 //! # Custody Decap
 //!
-//! For recipient secret keys held inside a `KeyCustody` boundary, the raw DH
-//! scalar multiplication happens in custody and only the DH output crosses
-//! the boundary. [`p256::custody::open_with_external_dh`] completes RFC 9180
-//! DHKEM Decap + `KeySchedule` + AEAD open from that DH output plus the
-//! recipient public key. See that function's documentation for the strict
-//! caller contract.
+//! For recipient secret keys held inside a `KeyCustody` boundary, custody
+//! decapsulates (`KeyCustody::decapsulate`) and only the KEM shared secret
+//! crosses the boundary. [`mlkem1024p384::custody::open_with_shared_secret`]
+//! completes `KeySchedule` and the AEAD open from that shared secret. See that
+//! function's documentation for the strict caller contract.
 //!
 //! # Zeroization
 //!
@@ -321,7 +312,7 @@ fn labeled_expand<K: HpkeKdf>(
 }
 
 // ---------------------------------------------------------------------------
-// KeySchedule (RFC 9180 §5.1, mode_base and mode_auth)
+// KeySchedule (RFC 9180 §5.1, mode_base)
 // ---------------------------------------------------------------------------
 
 /// The HPKE modes this module implements (RFC 9180 §5, Table 1): Base mode
@@ -365,8 +356,7 @@ fn key_schedule_context<S: HpkeSuite>(mode: HpkeMode, info: &[u8]) -> Vec<u8> {
 }
 
 /// `secret = LabeledExtract(shared_secret, "secret", default_psk="")`
-/// (RFC 9180 §5.1) under the suite `S`. The PSK is empty in both Base and
-/// Auth mode, so the secret does not depend on the mode.
+/// (RFC 9180 §5.1) under the suite `S`. The PSK is empty in Base mode.
 fn key_schedule_secret<S: HpkeSuite>(shared_secret: &[u8]) -> Zeroizing<Vec<u8>> {
     labeled_extract::<S::Kdf>(shared_secret, &S::HPKE_SUITE_ID, b"secret", b"")
 }
