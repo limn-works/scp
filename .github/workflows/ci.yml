@@ -4675,6 +4675,7 @@ jobs:
           # installs is read: every module under bindings/python/scp_sdk imports
           # the standard library and `scp_sdk` alone.
           name: pyo3-module-linux
+          compression-level: 1 # level 6 takes 5 s, and a job waits for this
           path: bindings/python/scp_sdk/_scp_core*.so
           retention-days: 30
           if-no-files-found: error
@@ -4791,6 +4792,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: napi-addon-linux
+          compression-level: 1 # level 6 takes 5 s, and a job waits for this
           path: target/ci-bridge/libscp_ffi_napi.so
           retention-days: 30
           if-no-files-found: error
@@ -5189,7 +5191,7 @@ jobs:
           cd bindings/python
           # Parity tests require Bun/Kotlin/Swift runners that are not
           # available in this job — they run in dedicated parity jobs below.
-          PYTHONPATH=. pytest tests/ -v -m "not parity"
+          PYTHONPATH=. pytest tests/ -v -m "not parity" -n auto --dist worksteal
       # The examples call the public SCP methods, which take the SDK's Context and
       # Identity objects. Context._raw_handle and Identity._raw_handle carry the
       # native stub types, so an example that passes one where a method expects
