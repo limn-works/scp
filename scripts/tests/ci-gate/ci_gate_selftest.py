@@ -10062,7 +10062,7 @@ RUST_TEST_SHARDS = (
         "scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing"
     ),
     (
-        f"{NEXTEST} -p scp-platform --features scp-platform/filesystem,scp-platform/sqlite"
+        f"{NEXTEST} -p scp-platform --features scp-platform/file,scp-platform/filesystem,scp-platform/sqlite"
     ),
     (
         f"{NEXTEST} -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth"
