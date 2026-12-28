@@ -679,8 +679,12 @@ pub struct OutletError {
     /// Cross-context hop trail (tag 8). Empty for non-cross-context errors;
     /// each cross-context hop prepends one entry (spec 05 §5.4.4
     /// "Cross-context wrapping").
-    #[serde(rename = "8", default)]
-    pub source_chain: Vec<ContextHop>,
+    ///
+    /// Private, so [`OutletError::new`] and deserialization, which both run
+    /// [`validate_source_chain`], are the only ways to set it; read it with
+    /// [`OutletError::source_chain`].
+    #[serde(rename = "8", default, deserialize_with = "deserialize_source_chain")]
+    source_chain: Vec<ContextHop>,
     /// `[u8; 16]` — fresh-per-envelope CSPRNG nonce keying §5.4.4 trail-pad
     /// pseudonyms. Emitted unconditionally (no `Option` wrapper) per §5.4.4
     /// round-5 — closes the visibility-vs-absence oracle.
@@ -792,6 +796,13 @@ pub struct OutletErrorNewOpts<'a> {
 }
 
 impl OutletError {
+    /// The cross-context hop trail (§5.4.4 tag 8), outermost hop first. It
+    /// meets every rule of [`validate_source_chain`].
+    #[must_use]
+    pub fn source_chain(&self) -> &[ContextHop] {
+        &self.source_chain
+    }
+
     /// Constructs a new [`OutletError`] envelope per §5.4.4 with full
     /// validation.
     ///
@@ -818,6 +829,8 @@ impl OutletError {
     ///   ([`OutletErrorConstructionFailed::MessageTooLong`]). The §5.4.4
     ///   message cap is on the catalog template; catalog keys are bounded
     ///   the same way.
+    /// - A `source_chain` that breaks a rule of [`validate_source_chain`]
+    ///   ([`OutletErrorConstructionFailed::SourceChain`]).
     pub fn new(opts: OutletErrorNewOpts<'_>) -> Result<Self, OutletErrorConstructionFailed> {
         use super::error_codes::{SlugError, error_code_to_class, slug_to_class, validate_slug};
 
@@ -837,6 +850,9 @@ impl OutletError {
         } = opts;
         let code = code.to_owned();
         let slug = slug.to_owned();
+
+        // 0. The chain rules of spec 05 §5.4.4 "Cross-context wrapping".
+        validate_source_chain(&source_chain).map_err(OutletErrorConstructionFailed::SourceChain)?;
 
         // 1. code regex check (§5.4.4 6100-6199 sub-block).
         if !validate_outlet_error_code(&code) {
@@ -1588,6 +1604,22 @@ pub enum OutletErrorConstructionFailed {
         /// The class the caller supplied.
         actual: OutletErrorClass,
     },
+    /// `source_chain` breaks a rule of spec 05 §5.4.4 "Cross-context
+    /// wrapping" that [`validate_source_chain`] checks.
+    #[error("OutletError source chain refused: {0}")]
+    SourceChain(SourceChainViolation),
+}
+
+/// Deserializes the tag-8 `source_chain` of an [`OutletError`] and refuses a
+/// chain that breaks a rule of [`validate_source_chain`] (spec 05 §5.4.4: a
+/// receiver rejects such an envelope).
+fn deserialize_source_chain<'de, D>(deserializer: D) -> Result<Vec<ContextHop>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let chain = <Vec<ContextHop> as Deserialize>::deserialize(deserializer)?;
+    validate_source_chain(&chain).map_err(serde::de::Error::custom)?;
+    Ok(chain)
 }
 
 // ---------------------------------------------------------------------------
@@ -2460,7 +2492,7 @@ mod tests {
         // AC-5: MessagePack round-trip on a fully-populated OutletError.
         let mut err = build_authorization_error();
         err.source_chain = vec![ContextHop {
-            context_id: "ctx-x".to_owned(),
+            context_id: hex::encode([0xa1; 32]),
             hop_index: 0,
             wrapped_code: CODE_AUTHORIZATION_DENIED.to_owned(),
         }];
@@ -2474,8 +2506,8 @@ mod tests {
         // AC-6: JSON round-trip on a fully-populated OutletError.
         let mut err = build_authorization_error();
         err.source_chain = vec![ContextHop {
-            context_id: "ctx-y".to_owned(),
-            hop_index: 1,
+            context_id: hex::encode([0xa2; 32]),
+            hop_index: 0,
             wrapped_code: CODE_EXECUTION_FAULT.to_owned(),
         }];
         let bytes = serde_json::to_vec(&err).unwrap();
@@ -2613,12 +2645,12 @@ mod tests {
         let mut err = build_authorization_error();
         err.source_chain = vec![
             ContextHop {
-                context_id: "ctx-0".to_owned(),
+                context_id: hex::encode([0xb0; 32]),
                 hop_index: 0,
                 wrapped_code: CODE_AUTHORIZATION_DENIED.to_owned(),
             },
             ContextHop {
-                context_id: "ctx-1".to_owned(),
+                context_id: hex::encode([0xb1; 32]),
                 hop_index: 1,
                 wrapped_code: CODE_EXECUTION_FAULT.to_owned(),
             },
@@ -2628,6 +2660,89 @@ mod tests {
         assert_eq!(back.source_chain.len(), 2);
         assert_eq!(back.source_chain[0].hop_index, 0);
         assert_eq!(back.source_chain[1].hop_index, 1);
+    }
+
+    /// One chain per rule of [`validate_source_chain`]: 17 hops, an index off
+    /// its slot, a code outside the sub-block, and a context id that is not
+    /// 64 lowercase hex.
+    fn chains_breaking_each_rule() -> Vec<(&'static str, Vec<ContextHop>)> {
+        let hop = |context_id: String, hop_index: u16, wrapped_code: &str| ContextHop {
+            context_id,
+            hop_index,
+            wrapped_code: wrapped_code.to_owned(),
+        };
+        let id = hex::encode([0xc0; 32]);
+        vec![
+            (
+                "seventeen hops",
+                (0..17)
+                    .map(|i| hop(id.clone(), i, CODE_AUTHORIZATION_DENIED))
+                    .collect(),
+            ),
+            (
+                "index off its slot",
+                vec![hop(id.clone(), 1, CODE_AUTHORIZATION_DENIED)],
+            ),
+            (
+                "code outside 6100..=6199",
+                vec![hop(id.clone(), 0, "SCP-OUTLET-6001")],
+            ),
+            (
+                "context id not lowercase hex",
+                vec![hop(id.to_uppercase(), 0, CODE_AUTHORIZATION_DENIED)],
+            ),
+            (
+                "context id not 64 characters",
+                vec![hop("ctx-a".to_owned(), 0, CODE_AUTHORIZATION_DENIED)],
+            ),
+        ]
+    }
+
+    #[test]
+    fn deserialization_refuses_a_chain_that_breaks_each_rule() {
+        for (rule, chain) in chains_breaking_each_rule() {
+            let mut err = build_authorization_error();
+            err.source_chain = chain;
+            let packed = rmp_serde::to_vec_named(&err).unwrap();
+            assert!(
+                rmp_serde::from_slice::<OutletError>(&packed).is_err(),
+                "MessagePack accepted a chain with {rule}"
+            );
+            let json = serde_json::to_vec(&err).unwrap();
+            assert!(
+                serde_json::from_slice::<OutletError>(&json).is_err(),
+                "JSON accepted a chain with {rule}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_refuses_a_chain_that_breaks_each_rule() {
+        let outlet_id: OutletId = "outlet-test".to_owned();
+        let key = CatalogKey::try_new("authorization.denied").unwrap();
+        let registered = registered();
+        for (rule, chain) in chains_breaking_each_rule() {
+            let expected = validate_source_chain(&chain).unwrap_err();
+            let res = OutletError::new(OutletErrorNewOpts {
+                outlet_id: &outlet_id,
+                outlet_message_key: &fixed_outlet_message_key(),
+                registration_event_id: fixed_registration_event_id(),
+                catalog_key: &key,
+                registered_keys: &registered,
+                class: OutletErrorClass::Authorization,
+                code: CODE_AUTHORIZATION_DENIED,
+                slug: "authorization.denied",
+                retry: RetryPolicy::Never,
+                detail: None,
+                source_chain: chain,
+                pad_nonce: fixed_pad_nonce(),
+            });
+            assert_eq!(
+                res,
+                Err(OutletErrorConstructionFailed::SourceChain(expected)),
+                "{rule}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------

@@ -645,7 +645,12 @@ fn supplementary_hazard_fixtures_round_trip_with_exact_field_fidelity() {
             )
         });
         assert_eq!(env.detail, f.detail, "fixture {}", f.name);
-        assert_eq!(env.source_chain, f.source_chain, "fixture {}", f.name);
+        assert_eq!(
+            env.source_chain(),
+            f.source_chain.as_slice(),
+            "fixture {}",
+            f.name
+        );
 
         match f.name.as_str() {
             // Hazard 1: the ONLY fixed-length-byte-array + custom-serde detail

@@ -1616,6 +1616,60 @@ mod outlet_fixture_bridge_tests {
         }
     }
 
+    /// The fixture's `bridge_envelopes.napi` text around `message`: what this
+    /// bridge raises for an outlet error with `code` and `message`, and what
+    /// the SDK that reads this bridge parses.
+    fn enveloped(file: &serde_json::Value, code: &str, message: &str) -> Result<String, String> {
+        let template = file["bridge_envelopes"]["napi"]
+            .as_str()
+            .ok_or("the fixture file names no napi envelope")?;
+        Ok(template
+            .replace(&format!("{{{}}}", "code"), code)
+            .replace(&format!("{{{}}}", "message"), message))
+    }
+
+    #[test]
+    fn every_classed_bridge_message_is_the_text_this_bridge_raises() -> Result<(), String> {
+        let file: serde_json::Value =
+            serde_json::from_str(FIXTURES_JSON).map_err(|e| e.to_string())?;
+        let entries = file["bridge_messages"]
+            .as_array()
+            .ok_or("fixture section bridge_messages is not an array")?;
+        let mut classed = 0_usize;
+        for entry in entries.iter().filter(|e| !e["class"].is_null()) {
+            let name = entry["name"].as_str().unwrap_or_default();
+            let code = entry["code"]
+                .as_str()
+                .ok_or("a bridge message without a code")?;
+            let message = entry["message"]
+                .as_str()
+                .ok_or("a bridge message without a message")?;
+            let surface: OutletErrorSurface = serde_json::from_value(serde_json::json!({
+                "class": entry["class"],
+                "code": code,
+                "slug": entry["slug"],
+                "retry": { "policy": "never" },
+                "detail": serde_json::Value::Null,
+                "source_chain": [],
+            }))
+            .map_err(|e| format!("bridge message {name}: {e}"))?;
+            assert_eq!(
+                napi::Error::from(ScpNapiError::from(ContextError::Outlet(Box::new(
+                    surface.clone()
+                ))))
+                .reason,
+                enveloped(&file, code, message)?,
+                "bridge message {name}"
+            );
+            classed += 1;
+        }
+        assert!(
+            classed >= 2,
+            "the classed bridge messages crossed: {classed}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn every_outlet_fixture_crosses_this_bridge_as_its_code_and_surface_text() -> Result<(), String>
     {
@@ -1652,6 +1706,15 @@ mod outlet_fixture_bridge_tests {
                     surface.slug
                 );
                 let want_code = surface.code.clone();
+                // The text the SDK parses, byte for byte.
+                assert_eq!(
+                    napi::Error::from(ScpNapiError::from(ContextError::Outlet(Box::new(
+                        surface.clone()
+                    ))))
+                    .reason,
+                    enveloped(&file, &want_code, &expected)?,
+                    "fixture {name}"
+                );
                 let bridged = ScpNapiError::from(ContextError::Outlet(Box::new(surface)));
                 let rendered = format!("{bridged:?}");
                 let ScpNapiError::Outlet { message, code } = bridged else {
