@@ -533,6 +533,54 @@ pub struct NapiInvocationCaveats {
     pub origin_kind: Option<crate::outlets::NapiOutletKind>,
 }
 
+/// Reads the caveats object a JS caller passes to `ucanMint` or
+/// `ucanDelegate`, refusing a property name outside the twelve camelCase
+/// §7.3.8 fields, or outside `max` and `windowSecs` inside `rateWindow`, with
+/// `SCP-VALID-7005` (spec 07 §7.3.8 "Caller-supplied caveats at mint", rule
+/// 5). The bridge checks the names itself, so a caller that skips the SDK
+/// helper gets the same refusal: the typed record conversion alone drops an
+/// unknown property.
+///
+/// # Errors
+///
+/// `SCP-VALID-7005` for an unknown property name, and the record
+/// conversion's error for a value of the wrong type.
+pub(crate) fn napi_caveats_from_object(
+    caveats: &napi::bindgen_prelude::Object<'_>,
+) -> napi::Result<NapiInvocationCaveats> {
+    use napi::bindgen_prelude::{FromNapiValue, JsValue, Object};
+    use scp_ffi_common::caveats::{CAVEAT_FIELD_NAMES_CAMEL, refuse_unknown_caveat_keys};
+
+    let refuse = |err| {
+        napi::Error::from(match err {
+            scp_ffi_common::caveats::CaveatsInputError::Invalid { message, code } => {
+                ScpNapiError::Validation {
+                    message,
+                    code: code.to_owned(),
+                }
+            }
+            scp_ffi_common::caveats::CaveatsInputError::MintLimit(mint) => {
+                ScpNapiError::from(CoreUcanError::CaveatMintLimit(mint))
+            }
+        })
+    };
+    let keys = Object::keys(caveats)?;
+    refuse_unknown_caveat_keys(keys.iter().map(String::as_str), &CAVEAT_FIELD_NAMES_CAMEL)
+        .map_err(refuse)?;
+    if let Some(window) = caveats.get::<Object<'_>>("rateWindow")? {
+        let window_keys = Object::keys(&window)?;
+        refuse_unknown_caveat_keys(
+            window_keys.iter().map(String::as_str),
+            &["max", "windowSecs"],
+        )
+        .map_err(refuse)?;
+    }
+    let raw = caveats.value();
+    // SAFETY: `raw` is the live `napi_value` of the object the call received,
+    // on the env that call runs in.
+    unsafe { NapiInvocationCaveats::from_napi_value(raw.env, raw.value) }
+}
+
 /// Converts a JS `bigint` caveat field to an exact `u64`, refusing a negative
 /// value or one past `u64` with `SCP-VALID-7005`.
 fn caveat_u64(

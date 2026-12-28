@@ -3138,8 +3138,14 @@ impl Scp {
         member_did: String,
         capabilities: Vec<String>,
         proofs: Option<Vec<String>>,
-        caveats: Option<crate::ucan::NapiInvocationCaveats>,
+        #[napi(ts_arg_type = "InvocationCaveats | null | undefined")] caveats: Option<
+            napi::bindgen_prelude::Object<'_>,
+        >,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiUcanToken>> {
+        let caveats = caveats
+            .as_ref()
+            .map(crate::ucan::napi_caveats_from_object)
+            .transpose()?;
         let this = self.clone();
         let handle = handle.clone();
         env.spawn_future(async move {
@@ -3166,8 +3172,14 @@ impl Scp {
         delegatee_did: String,
         parent_token: String,
         capabilities: Vec<String>,
-        caveats: Option<crate::ucan::NapiInvocationCaveats>,
+        #[napi(ts_arg_type = "InvocationCaveats | null | undefined")] caveats: Option<
+            napi::bindgen_prelude::Object<'_>,
+        >,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiUcanToken>> {
+        let caveats = caveats
+            .as_ref()
+            .map(crate::ucan::napi_caveats_from_object)
+            .transpose()?;
         let this = self.clone();
         let handle = handle.clone();
         env.spawn_future(async move {

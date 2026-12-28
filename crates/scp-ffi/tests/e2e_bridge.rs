@@ -4567,6 +4567,16 @@ fn ucan_mint_refuses_caveats_it_cannot_sign_unchanged() {
             "{err}"
         );
 
+        // A misspelled key refuses at the bridge itself (spec 07 §7.3.8
+        // "Caller-supplied caveats at mint", rule 5).
+        let misspelled = PyDict::new(py);
+        misspelled.set_item("max_call", 1_u64).unwrap();
+        let err = mint(&misspelled, "outlet_call:*");
+        assert!(
+            err.contains("SCP-VALID-7005") && err.contains("max_call"),
+            "{err}"
+        );
+
         let boolean = PyDict::new(py);
         boolean.set_item("max_calls", true).unwrap();
         let err = mint(&boolean, "outlet_call:*");

@@ -47,6 +47,50 @@ pub const CAVEAT_FIELD_NAMES: [&str; 12] = [
     "origin_kind",
 ];
 
+/// [`CAVEAT_FIELD_NAMES`] in the camelCase the JS bridge receives, in the
+/// same order.
+pub const CAVEAT_FIELD_NAMES_CAMEL: [&str; 12] = [
+    "amountMaxPerCall",
+    "amountMaxCumulative",
+    "validFrom",
+    "validUntil",
+    "hoursOfDay",
+    "daysOfWeek",
+    "maxCalls",
+    "rateWindow",
+    "inputSchema",
+    "allowedAdapters",
+    "allowedTargetDids",
+    "originKind",
+];
+
+/// Refuses a caveats key outside `known` with `SCP-VALID-7005`.
+///
+/// `known` is a bridge's spelling of the twelve field names, or of a nested
+/// record's; every bridge refuses with the same typed error
+/// ([`unknown_caveat_field`] for the `snake_case` spelling).
+///
+/// # Errors
+///
+/// [`CaveatsInputError::Invalid`] naming the first unknown key.
+pub fn refuse_unknown_caveat_keys<'a>(
+    keys: impl IntoIterator<Item = &'a str>,
+    known: &[&str],
+) -> Result<(), CaveatsInputError> {
+    for key in keys {
+        if !known.contains(&key) {
+            return Err(CaveatsInputError::Invalid {
+                message: format!(
+                    "caveats: unknown field {key:?}; the fields are {}",
+                    known.join(", ")
+                ),
+                code: codes::VALID_7005,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The twelve §7.3.8 caveat fields as a bridge receives them, before the core
 /// types check them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -259,6 +303,39 @@ mod tests {
             .map(serde_json::Map::len);
         assert_eq!(keys, Some(12));
         Ok(())
+    }
+
+    /// The camelCase names are the `nb` wire keys, so the JS bridge's key
+    /// check admits exactly the twelve fields the token carries.
+    #[test]
+    fn the_camel_case_names_are_the_nb_wire_keys() -> TestResult {
+        let wire = serde_json::to_value(invocation_caveats(every_field())?)?;
+        let mut keys: Vec<&str> = wire
+            .as_object()
+            .map(|object| object.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        keys.sort_unstable();
+        let mut names = CAVEAT_FIELD_NAMES_CAMEL.to_vec();
+        names.sort_unstable();
+        assert_eq!(keys, names);
+        Ok(())
+    }
+
+    #[test]
+    fn a_key_outside_the_known_names_refuses_with_valid_7005() {
+        assert_eq!(
+            refuse_unknown_caveat_keys(["maxCalls", "maxCall"], &CAVEAT_FIELD_NAMES_CAMEL).map_err(
+                |err| match err {
+                    CaveatsInputError::Invalid { code, .. } => code,
+                    CaveatsInputError::MintLimit(_) => "mint",
+                }
+            ),
+            Err(codes::VALID_7005)
+        );
+        assert_eq!(
+            refuse_unknown_caveat_keys(["maxCalls"], &CAVEAT_FIELD_NAMES_CAMEL),
+            Ok(())
+        );
     }
 
     #[test]

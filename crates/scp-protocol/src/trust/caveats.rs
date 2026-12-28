@@ -725,7 +725,9 @@ impl InvocationCaveats {
         // days_of_week: child & parent == child (subset bitmask)
         narrow_subset_days(self.days_of_week, child.days_of_week)?;
 
-        // rate_window: both .max and .window_secs narrow downward.
+        // rate_window: .max narrows downward and .window_secs upward — the
+        // same max in a shorter window admits more calls, so a shorter child
+        // window widens the parent's rate.
         match (self.rate_window, child.rate_window) {
             (None, _) => {} // child may introduce a bound where parent had none.
             (Some(_), None) => {
@@ -740,7 +742,7 @@ impl InvocationCaveats {
                         child: child_rw.max,
                     });
                 }
-                if child_rw.window_secs > parent.window_secs {
+                if child_rw.window_secs < parent.window_secs {
                     return Err(AttenuationViolation::RateWindowSecsWidened {
                         parent: parent.window_secs,
                         child: child_rw.window_secs,
@@ -786,25 +788,26 @@ impl InvocationCaveats {
     /// - `amount_max_per_call` — the computed invocation cost MUST be
     ///   `<=` the per-call ceiling.
     /// - `allowed_adapters` — the negotiated adapter MUST be in the list.
-    /// - `allowed_target_dids` — the cross-context target DID MUST be in
-    ///   the list.
+    /// - `allowed_target_dids` — the target context (the context that runs
+    ///   the outlet) MUST be in the list.
     ///
     /// The three counter-bearing caveats (`max_calls`,
-    /// `amount_max_cumulative`, `rate_window`) are NOT checked here. Those
-    /// require atomic CAS against a durable counter store (`CaveatCounterStore`,
-    /// §7.3.8 runtime enforcement) that lives in `scp-runtime`. That runtime
-    /// value-caveat enforcement is a decided-but-not-yet-wired slice (§7.3.8):
-    /// this function is its specified synchronous entrypoint, and when the
-    /// counter-backed post-input glue is wired it MUST call
-    /// `check_invocation_local` FIRST so a failure on a synchronous caveat does
-    /// not consume counter capacity. There is no live divergence today because
-    /// the mint emits no value-caveats, so no in-circulation token asserts one.
+    /// `amount_max_cumulative`, `rate_window`) are NOT checked here: they
+    /// need the context's owned Class-S counter records. The invocation guard
+    /// (`context::outlets::guard`) runs this check as its value layer before
+    /// the counter layer, and the runtime writes the counters only after every
+    /// layer admits, so a refusal here consumes no counter capacity. The
+    /// mint signs caller-supplied value caveats, so tokens in circulation
+    /// carry them and this check is live on every outlet invocation: the
+    /// same-context reserve, the streaming open and the cross-context
+    /// Prepare-B step.
     ///
-    /// `negotiated_adapter` and `target_did` are `Option` to model the
-    /// "no adapter selected" / "intra-context invocation" cases. Absent
-    /// values trigger the caveat only when the caveat is `Some(non_empty_list)`
-    /// — i.e., a token that restricts to specific adapters cannot be
-    /// invoked with no adapter at all.
+    /// `negotiated_adapter` is `None` when the invocation selects no adapter.
+    /// `target_did` is the context that runs the outlet (spec 07 §7.3.8: the
+    /// target of a same-context invocation is that context itself, and a
+    /// cross-context target compares its own context identifier). An absent
+    /// value refuses whenever the matching caveat is `Some`, so a token that
+    /// restricts adapters or targets is never admitted without one.
     ///
     /// # Errors
     ///
@@ -855,7 +858,7 @@ impl InvocationCaveats {
             }
         }
 
-        // allowed_target_dids — cross-context target MUST be in list.
+        // allowed_target_dids — the target context MUST be in list.
         if let Some(allowed) = self.allowed_target_dids.as_ref() {
             let target = target_did.ok_or_else(|| CheckInvocationError::TargetDidNotAllowed {
                 target: None,
@@ -2042,9 +2045,9 @@ pub enum AttenuationViolation {
         child: u32,
     },
 
-    /// `rate_window.window_secs` widened (child > parent — longer window
-    /// is less strict).
-    #[error("attenuation: rateWindow.windowSecs child {child} exceeds parent {parent}")]
+    /// `rate_window.window_secs` widened (child < parent — the same `max` in
+    /// a shorter window admits more calls).
+    #[error("attenuation: rateWindow.windowSecs child {child} is shorter than parent {parent}")]
     RateWindowSecsWidened {
         /// Parent rate-window seconds.
         parent: u32,
@@ -3338,8 +3341,9 @@ mod tests {
     }
 
     #[test]
-    fn test_narrow_rate_window_secs_child_below_parent_admissible() {
-        // Shorter window = stricter.
+    fn test_narrow_rate_window_secs_child_below_parent_rejected() {
+        // The same max in a shorter window admits more calls: 100 a minute is
+        // looser than 100 per ten minutes.
         let parent = InvocationCaveats {
             rate_window: Some(RateWindow {
                 max: 100,
@@ -3351,33 +3355,37 @@ mod tests {
             rate_window: Some(RateWindow {
                 max: 100,
                 window_secs: 60,
-            }),
-            ..child_caveats()
-        };
-        assert!(parent.narrow(&child).is_ok());
-    }
-
-    #[test]
-    fn test_narrow_rate_window_secs_child_above_parent_rejected() {
-        let parent = InvocationCaveats {
-            rate_window: Some(RateWindow {
-                max: 100,
-                window_secs: 60,
-            }),
-            ..parent_caveats()
-        };
-        let child = InvocationCaveats {
-            rate_window: Some(RateWindow {
-                max: 100,
-                window_secs: 600,
             }),
             ..child_caveats()
         };
         let err = parent.narrow(&child).unwrap_err();
-        assert!(matches!(
+        assert_eq!(
             err,
-            AttenuationViolation::RateWindowSecsWidened { .. }
-        ));
+            AttenuationViolation::RateWindowSecsWidened {
+                parent: 600,
+                child: 60
+            }
+        );
+    }
+
+    #[test]
+    fn test_narrow_rate_window_secs_child_above_parent_admissible() {
+        // A longer window with the same or smaller max admits fewer calls.
+        let parent = InvocationCaveats {
+            rate_window: Some(RateWindow {
+                max: 100,
+                window_secs: 60,
+            }),
+            ..parent_caveats()
+        };
+        let child = InvocationCaveats {
+            rate_window: Some(RateWindow {
+                max: 100,
+                window_secs: 600,
+            }),
+            ..child_caveats()
+        };
+        assert!(parent.narrow(&child).is_ok());
     }
 
     // ----- allowed_adapters rule ----------------------------------------

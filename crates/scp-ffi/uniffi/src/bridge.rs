@@ -3001,7 +3001,7 @@ pub struct InvocationCaveats {
     /// 7-bit weekday mask, bit 0 Sunday; a bit at 7 or above refuses with
     /// `SCP-OUTLET-6114`.
     #[uniffi(default = None)]
-    pub days_of_week: Option<u8>,
+    pub days_of_week: Option<u32>,
     /// Absolute invocation cap.
     #[uniffi(default = None)]
     pub max_calls: Option<u64>,
@@ -3039,7 +3039,7 @@ impl InvocationCaveats {
             valid_from: self.valid_from,
             valid_until: self.valid_until,
             hours_of_day: self.hours_of_day,
-            days_of_week: self.days_of_week.map(u32::from),
+            days_of_week: self.days_of_week,
             max_calls: self.max_calls,
             rate_window: self.rate_window.map(|w| (w.max, w.window_secs)),
             input_schema: self.input_schema,
@@ -6770,14 +6770,15 @@ impl McpUniFfiBridgeProvider {
             use scp_core::crypto::ucan::validate::CaveatResolver as _;
             scp_core::crypto::ucan::validate::TokenNbCaveatResolver
                 .resolve_caveats(&token)
-                .map(
-                    |caveats| scp_core::context::outlets::InvocationCaveatBinding {
+                .map(|caveats| {
+                    scp_ffi_common::invocation_caveat_binding(
+                        &token,
                         caveats,
-                        ucan_cid: scp_core::crypto::ucan::revoke::compute_revocation_cid(
-                            &token.encoded,
-                        ),
-                    },
-                )
+                        self.agent_proof_tokens.as_deref(),
+                    )
+                })
+                .transpose()
+                .map_err(|e| format!("invocation UCAN chain for outlet '{outlet_name}': {e}"))?
         };
         let supervisor = bi
             .context_manager_expect()
@@ -14917,14 +14918,18 @@ impl Scp {
                     use scp_core::crypto::ucan::validate::CaveatResolver as _;
                     scp_core::crypto::ucan::validate::TokenNbCaveatResolver
                         .resolve_caveats(&invocation_ucan_token)
-                        .map(
-                            |caveats| scp_core::context::outlets::InvocationCaveatBinding {
+                        .map(|caveats| {
+                            scp_ffi_common::invocation_caveat_binding(
+                                &invocation_ucan_token,
                                 caveats,
-                                ucan_cid: scp_core::crypto::ucan::revoke::compute_revocation_cid(
-                                    &invocation_ucan_token.encoded,
-                                ),
-                            },
-                        )
+                                proof_tokens.as_deref(),
+                            )
+                        })
+                        .transpose()
+                        .map_err(|e| ScpError::Permission {
+                            msg: format!("invocation UCAN chain for outlet '{outlet_id}': {e}"),
+                            code: codes::PERM_3001.to_owned(),
+                        })?
                 };
 
                 // Snapshot the bridge-owned outlet registry and (optionally) the
@@ -23487,6 +23492,17 @@ mod tests {
                 },
                 "SCP-OUTLET-6114",
             ),
+            // The weekday mask crosses as a u32, as on the other bridges, so
+            // a bit past the 8th reaches `DaysOfWeekMask::from_bits`, which
+            // refuses it.
+            (
+                "outlet_call:*",
+                InvocationCaveats {
+                    days_of_week: Some(0x0100),
+                    ..no_caveats()
+                },
+                "SCP-OUTLET-6114",
+            ),
             (
                 "outlet_call:*",
                 InvocationCaveats {
@@ -30954,6 +30970,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
         let token =
             scp_core::crypto::ucan::mint::mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -31464,6 +31481,7 @@ mod tests {
                 key_scope: None,
                 signing_key_id: None,
                 ceiling: None,
+                caveats: None,
             },
             &custody,
             &scp_clock::SystemClock,

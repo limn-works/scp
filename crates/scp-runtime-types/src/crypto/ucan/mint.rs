@@ -4086,6 +4086,43 @@ mod tests {
         assert!(matches!(err, UcanError::AttenuationViolation(_)), "{err:?}");
     }
 
+    /// §7.3.8 `rate_window`: the same `max` in a shorter window admits more
+    /// calls, so an overlay that shortens the parent's window refuses.
+    #[tokio::test]
+    async fn a_delegation_refuses_an_overlay_that_shortens_the_parent_rate_window() {
+        use scp_protocol::trust::caveats::RateWindow;
+        let (alice_custody, alice_key, alice) = setup_custody().await;
+        let (bob_custody, bob_key, bob) = setup_custody().await;
+        let caps = vec!["outlet_call:*".to_owned()];
+        let window = |window_secs| InvocationCaveats {
+            rate_window: Some(RateWindow {
+                max: 10,
+                window_secs,
+            }),
+            ..InvocationCaveats::empty()
+        };
+        let root = mint_caveated_root(
+            &alice_custody,
+            &alice_key,
+            &alice,
+            &bob,
+            &caps,
+            Some(window(86_400)),
+        )
+        .await
+        .unwrap();
+        let err = delegate_caveated(&bob_custody, &bob_key, &bob, &root, Some(window(1)))
+            .await
+            .expect_err("10 calls a second is looser than 10 a day");
+        assert!(
+            matches!(&err, UcanError::AttenuationViolation(msg) if msg.contains("windowSecs")),
+            "{err:?}"
+        );
+        delegate_caveated(&bob_custody, &bob_key, &bob, &root, Some(window(86_400)))
+            .await
+            .expect("the parent's own window narrows");
+    }
+
     #[tokio::test]
     async fn a_delegation_refuses_an_overlay_origin_kind_that_disagrees_with_its_stem() {
         let (alice_custody, alice_key, alice) = setup_custody().await;

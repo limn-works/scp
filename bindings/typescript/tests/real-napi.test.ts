@@ -3272,6 +3272,47 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         napi.ucanMint(ctx, member.did, ["messages:write"], undefined, { maxCalls: 1n }),
       ).rejects.toThrow("SCP-PERM-3001");
     });
+
+    // Spec 07 §7.3.8 "Caller-supplied caveats at mint", rule 5: the bridge
+    // itself refuses a caveat field outside the twelve, with no SDK helper in
+    // front of it, at the top level and inside `rateWindow`.
+    test("the bridge refuses a misspelled caveat key with SCP-VALID-7005", async () => {
+      const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+      const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["outlet_call:*"],
+        }),
+      );
+      // The raw addon method, with no SDK `caveatsToNative` in front of it.
+      const raw = __getNativeScp(scpInstance) as unknown as {
+        ucanMint: (...args: unknown[]) => Promise<unknown>;
+        ucanDelegate: (...args: unknown[]) => Promise<unknown>;
+      };
+      const refusal = async (call: () => Promise<unknown>): Promise<unknown> => {
+        try {
+          await call();
+        } catch (err) {
+          return err;
+        }
+        return undefined;
+      };
+      const mintErr = await refusal(() =>
+        raw.ucanMint(ctx, member.did, ["outlet_call:*"], null, { maxCall: 1n }),
+      );
+      expect(String(mintErr)).toContain("SCP-VALID-7005");
+      const parent = await napi.ucanMint(ctx, member.did, ["outlet_call:*"]);
+      const delegateErr = await refusal(() =>
+        raw.ucanDelegate(ctx, member.did, admin.did, parent.encoded, parent.capabilities, {
+          rateWindow: { max: 1, windowSec: 60 },
+        }),
+      );
+      expect(String(delegateErr)).toContain("SCP-VALID-7005");
+    });
   });
 
   // ---------------------------------------------------------------------------
