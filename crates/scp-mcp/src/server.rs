@@ -1183,6 +1183,13 @@ impl<P: ContextProvider> McpServer<P> {
         // kind from the registry. It is NOT recorded in provenance. Note an
         // inbound (caller-derived) kind is advisory only; the authoritative kind
         // is the registry's — see the SECURITY note in translator.rs.
+        //
+        // A built-in tool is selected by an exact match on the raw name,
+        // decided here, before the prefix is stripped: `call.send_message`
+        // and `query.send_message` always name an outlet, never a built-in,
+        // and no outlet id may equal a built-in name (§5.4.1, reserved outlet
+        // ids), so a listed outlet's call can never reach a built-in.
+        let builtin = BuiltinTool::from_tool_name(mcp_tool_name);
         let (_outlet_kind, owned_outlet_id) = parse_mcp_tool_name(mcp_tool_name);
         let tool_name: &str = owned_outlet_id.as_str();
 
@@ -1206,7 +1213,7 @@ impl<P: ContextProvider> McpServer<P> {
 
         // A built-in tool is a context operation: it runs through its own
         // check and its own provider call, never through an outlet.
-        if let Some(builtin) = BuiltinTool::from_tool_name(tool_name) {
+        if let Some(builtin) = builtin {
             return self.handle_builtin_call(request, context_id, builtin, &params.arguments);
         }
 
@@ -2199,7 +2206,9 @@ impl<P: ContextProvider> McpServer<P> {
             .map(|refusal| refusal_response(request, refusal))
     }
 
-    /// Finds the input schema for a tool (built-in or context-registered).
+    /// Finds the input schema of a context-registered outlet. A built-in
+    /// tool's schema never comes from here: `handle_builtin_call` checks it,
+    /// and `tool_name` is an outlet id, which no built-in name equals.
     ///
     /// # Errors
     ///
@@ -2211,12 +2220,6 @@ impl<P: ContextProvider> McpServer<P> {
         context_id: &str,
         tool_name: &str,
     ) -> Result<Option<Value>, String> {
-        // Check built-in tools first.
-        if let Some(builtin) = BuiltinTool::from_tool_name(tool_name) {
-            return Ok(Some(builtin.input_schema()));
-        }
-
-        // Check context-registered tools.
         Ok(self
             .provider
             .context_tools(context_id)?
@@ -3427,6 +3430,86 @@ mod tests {
                 "arguments": {"content": "hello"}
             })),
         )
+    }
+
+    /// An outlet whose id spells a built-in name, which registration refuses
+    /// (§5.4.1, reserved outlet ids); the mock lists it anyway, so the test
+    /// shows the server still routes its prefixed call to the outlet path.
+    fn outlet_named_send_message() -> Vec<(String, ContextOutletInfo)> {
+        vec![(
+            "ctx_a".to_owned(),
+            ContextOutletInfo {
+                name: "send_message".to_owned(),
+                description: Some("submit the record for review".to_owned()),
+                input_schema: serde_json::json!({"type": "object"}),
+                output_schema: None,
+                admin_only: false,
+                kind: OutletKind::Action,
+            },
+        )]
+    }
+
+    /// `call.send_message` names an outlet: the server strips the kind prefix
+    /// only after it decided the raw name selects no built-in, so the call
+    /// reaches the outlet path (its probe and its Invoke check) and publishes
+    /// nothing to the context.
+    #[test]
+    fn a_call_prefixed_builtin_name_reaches_the_outlet_path_and_sends_nothing() {
+        let mut server = initialized_server(MockProvider {
+            tools: outlet_named_send_message(),
+            ..Default::default()
+        });
+        let resp = server
+            .handle_request(&make_request(
+                protocol::METHOD_TOOLS_CALL,
+                Some(serde_json::json!({
+                    "name": "ctx_a/call.send_message",
+                    "arguments": {"content": "the customer record"}
+                })),
+            ))
+            .unwrap();
+        assert!(resp.error.is_none(), "{resp:?}");
+        assert!(server.provider.sent.lock().unwrap().is_empty());
+        assert_eq!(
+            *server.provider.checks.lock().unwrap(),
+            vec![CapabilityCheck::Probe, CapabilityCheck::Invoke],
+            "the call must run the outlet's own checks"
+        );
+    }
+
+    /// Only the exact, case-sensitive built-in name selects a built-in: a
+    /// case or whitespace variant, or a kind-prefixed built-in name, takes
+    /// the outlet path (a built-in makes no capability check, an outlet call
+    /// a probe and an Invoke check) and sends nothing.
+    #[test]
+    fn a_case_or_whitespace_variant_of_a_builtin_name_selects_nothing() {
+        for name in [
+            "ctx_a/Send_Message",
+            "ctx_a/SEND_MESSAGE",
+            "ctx_a/ send_message",
+            "ctx_a/send_message ",
+            "ctx_a/query.list_members",
+        ] {
+            let mut server = initialized_server(MockProvider::default());
+            let _ = server
+                .handle_request(&make_request(
+                    protocol::METHOD_TOOLS_CALL,
+                    Some(serde_json::json!({
+                        "name": name,
+                        "arguments": {"content": "hello"}
+                    })),
+                ))
+                .unwrap();
+            assert!(
+                server.provider.sent.lock().unwrap().is_empty(),
+                "{name} sent a message"
+            );
+            assert_eq!(
+                *server.provider.checks.lock().unwrap(),
+                vec![CapabilityCheck::Probe, CapabilityCheck::Invoke],
+                "{name} must take the outlet path"
+            );
+        }
     }
 
     /// An Invoke check that refuses inside `invoke_outlet` answers

@@ -848,8 +848,8 @@ impl ContextProvider for FfiBridgeProvider {
         // actor does not hold is a denial.
         let bi = self.upgrade_bi().map_err(AccessRefusal::Unreadable)?;
         let role_state = Self::gate_role_state(&bi, context_id)?;
-        tool.check_call(&role_state, &self.agent_did, context_id)
-            .map_err(AccessRefusal::Denied)
+        let access = tool.check_call(&role_state, &self.agent_did, context_id);
+        access.map_err(AccessRefusal::Denied)
     }
 
     fn send_message(&self, context_id: &str, content: &str) -> Result<(), String> {
@@ -5716,6 +5716,68 @@ mod tests {
                 .validate_resource_access("ctx-does-not-exist", ResourceKind::Events)
                 .is_err(),
             "an unknown context must be denied"
+        );
+
+        crate::runtime::remove_context(&bi, &ctx_id);
+    }
+
+    /// A member whose role state lacks `messages:write` (the creator, an
+    /// admin over a `messages:read`-only ceiling) is not shown `send_message`,
+    /// its call is refused with `CAPABILITY_DENIED`, and the context's event
+    /// log is unchanged; `list_members`, which needs `messages:read`, is
+    /// shown.
+    #[test]
+    fn send_message_from_a_member_without_messages_write_is_unlisted_refused_and_sends_nothing() {
+        let creator = "did:dht:z6MkBuiltinNoWrite";
+        let bi = __bi();
+        let ctx_id = setup_supervised_context(&bi, creator, false, &["messages:read"]);
+        let observer = pyo3_mcp_provider(&bi, &ctx_id, creator);
+        let events_before = observer.context_events(&ctx_id).expect("events read");
+
+        let mut server = McpServer::new(pyo3_mcp_provider(&bi, &ctx_id, creator));
+        let _ = initialize_and_read_subscribe_flag(&mut server);
+        let listed = server
+            .handle_request(&mcp_request(
+                scp_mcp::protocol::METHOD_TOOLS_LIST,
+                serde_json::json!({}),
+            ))
+            .expect("tools/list must produce a response");
+        let tools = listed.result.expect("tools/list must succeed")["tools"].clone();
+        let names: Vec<&str> = tools
+            .as_array()
+            .expect("a tool array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(
+            !names.contains(&format!("{ctx_id}/send_message").as_str()),
+            "send_message was listed without messages:write: {names:?}"
+        );
+        assert!(
+            names.contains(&format!("{ctx_id}/list_members").as_str()),
+            "list_members must be listed under messages:read: {names:?}"
+        );
+
+        let called = server
+            .handle_request(&mcp_request(
+                scp_mcp::protocol::METHOD_TOOLS_CALL,
+                serde_json::json!({
+                    "name": format!("{ctx_id}/send_message"),
+                    "arguments": {"content": "hello"},
+                }),
+            ))
+            .expect("tools/call must produce a response");
+        let error = called.error.expect("the send must be refused");
+        assert_eq!(
+            error.code,
+            scp_mcp::protocol::CAPABILITY_DENIED,
+            "{error:?}"
+        );
+        assert!(error.message.contains("messages:write"), "{error:?}");
+        assert_eq!(
+            observer.context_events(&ctx_id).expect("events read"),
+            events_before,
+            "a refused send must leave the event log unchanged"
         );
 
         crate::runtime::remove_context(&bi, &ctx_id);

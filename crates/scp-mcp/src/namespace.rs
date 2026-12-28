@@ -415,6 +415,17 @@ mod tests {
         );
     }
 
+    /// The built-in names are exactly the outlet ids §5.4.1 reserves, so no
+    /// registered outlet can share a name with a built-in.
+    #[test]
+    fn builtin_names_are_the_reserved_outlet_ids() {
+        let names: Vec<&str> = BUILTIN_TOOLS.iter().map(|t| t.tool_name()).collect();
+        assert_eq!(
+            names,
+            scp_core::context::outlets::RESERVED_OUTLET_IDS.to_vec()
+        );
+    }
+
     #[test]
     fn from_tool_name_returns_none_for_unknown() {
         assert_eq!(BuiltinTool::from_tool_name("unknown_tool"), None);

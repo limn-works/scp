@@ -770,8 +770,8 @@ impl ContextProvider for McpNapiBridgeProvider {
         }
         let bi = self.upgrade_bi().map_err(AccessRefusal::Unreadable)?;
         let role_state = gate_role_state(&bi, context_id)?;
-        tool.check_call(&role_state, &self.agent_did, context_id)
-            .map_err(AccessRefusal::Denied)
+        let access = tool.check_call(&role_state, &self.agent_did, context_id);
+        access.map_err(AccessRefusal::Denied)
     }
 
     fn send_message(&self, _context_id: &str, _content: &str) -> Result<(), String> {
