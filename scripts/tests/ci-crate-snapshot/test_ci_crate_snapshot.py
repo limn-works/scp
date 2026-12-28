@@ -118,6 +118,7 @@ class CompileOnly(unittest.TestCase):
             "cargo nextest run -p a --partition count:1/2": ["cargo", "test", "-p", "a", "--no-run"],
             "cargo nextest run -p a --partition=count:1/2": ["cargo", "test", "-p", "a", "--no-run"],
             "  cargo test -p a --features b": ["cargo", "test", "-p", "a", "--features", "b", "--no-run"],
+            "cargo nextest run -p a --test b &": ["cargo", "test", "-p", "a", "--test", "b", "--no-run"],
             "cargo test -p a -- --ignored": ["cargo", "test", "-p", "a", "--no-run"],
             "cargo test -p a --doc": ["cargo", "test", "-p", "a", "--doc", "--", "--list"],
             "cargo clippy -p a -- -D warnings": ["cargo", "clippy", "-p", "a", "--", "-D", "warnings"],
@@ -1071,7 +1072,9 @@ class Workflows(unittest.TestCase):
         ]
 
     def test_both_workflows_compile_under_one_environment(self):
-        self.assertEqual(self.writer["env"], self.ci["env"])
+        # crate-snapshot.yml runs no Gradle, and cargo reads no variable of Gradle's.
+        env = {key: value for key, value in self.ci["env"].items() if key != "GRADLE_OPTS"}
+        self.assertEqual(self.writer["env"], env)
 
     def test_every_leg_exists_and_compiles_through_plain_cargo_lines(self):
         for row in self.rows:

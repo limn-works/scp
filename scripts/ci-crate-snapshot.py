@@ -206,7 +206,8 @@ def compile_only(line: str) -> list[str] | None:
         return shlex.split(line, comments=True)
     if not re.match(r"\s*cargo\s", line):
         return None
-    words = shlex.split(line, comments=True)[1:]
+    # ci.yml runs a few commands in the shell's background, and a compile here waits.
+    words = shlex.split(re.sub(r"\s&\s*$", "", line), comments=True)[1:]
     if words[:2] == ["nextest", "run"]:
         kept = ["test"]
         rest = iter(words[2:])

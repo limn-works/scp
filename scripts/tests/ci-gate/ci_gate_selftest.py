@@ -9648,8 +9648,9 @@ def leg_commands(job: dict, axis: str | None, value: object) -> list[str] | None
     Each command is a logical line of the `run:` script of a step leg_steps finds
     the leg running that starts with one of LEG_COMMAND_PREFIXES, with every
     `${{ matrix.<axis> }}` replaced by the leg's value, so two legs whose step text
-    is the same but whose matrix value differs run two different commands. Returns
-    None when leg_steps does.
+    is the same but whose matrix value differs run two different commands. A command
+    that runs in the background keeps its `&`, which no pinned command has, unless the
+    step waits for it. Returns None when leg_steps does.
     """
     steps = leg_steps(job, axis, value)
     if steps is None:
@@ -9657,7 +9658,11 @@ def leg_commands(job: dict, axis: str | None, value: object) -> list[str] | None
     placeholder = leg_placeholder(axis)
     commands: list[str] = []
     for step in steps:
-        for line in logical_lines(step.get("run") or ""):
+        lines = logical_lines(step.get("run") or "")
+        for line, after in zip(lines, [*lines[1:], ""]):
+            # A command left running fails its step only when a loop waits for its id.
+            if after == 'pids+=("$!")' and 'for pid in "${pids[@]}"; do wait "$pid"; done' in lines:
+                line = line.removesuffix(" &")
             if line.startswith(LEG_COMMAND_PREFIXES):
                 commands.append(placeholder.sub(str(value), line) if placeholder else line)
     return commands
