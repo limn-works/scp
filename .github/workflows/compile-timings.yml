@@ -83,49 +83,63 @@ env:
   PYO3_PYTHON: python3.12
 
 jobs:
-  swift:
-    name: Swift header dates
-    runs-on: macos-latest
+  cross:
+    name: Mac tests compiled on Linux
+    runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      SCP_SWIFT_OMIT_DOCC_PLUGIN: "1"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: ./.github/actions/toolcache-setup
         with:
-          path: |
-            bindings/swift/ScpFFI.xcframework
-            bindings/swift/Headers
-            bindings/swift/Sources/SCP/Internal/ScpBindings.swift
-          key: bridge-artifact-v1-xcframework-Linux-X64-none
-          restore-keys: bridge-artifact-v1-xcframework-Linux-X64-
+          tool: python
+          version: "3.12"
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: aarch64-apple-darwin
+      - uses: ./.github/actions/cargo-fetch
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+          fallback: none
       - run: |
-          H="bindings/swift/Headers bindings/swift/ScpFFI.xcframework/macos-arm64/Headers"
-          R=bindings/swift/.build/bridge-headers.json
+          set -o pipefail
+          . scripts/apple-cross/env.sh
+          export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$PWD/scripts/apple-cross/link"
           build() {
-            (cd bindings/swift; SECONDS=0; swift build --build-tests > "$RUNNER_TEMP/log" 2>&1 || { grep error: "$RUNNER_TEMP/log" | head; exit 1; }; echo "== $1: $SECONDS s, $(grep -c 'Compiling SCP' "$RUNNER_TEMP/log") files compiled")
+            SECONDS=0
+            cargo nextest archive --target aarch64-apple-darwin -p scp-transport --features $2 --archive-file "$RUNNER_TEMP/a/$1.tar.zst" 2>&1 | grep -vE '^ +.*(Compiling|Downloaded)' | tail -60
+            echo "== $1: $SECONDS s, $(du -h "$RUNNER_TEMP/a/$1.tar.zst")"
           }
-          python3 scripts/ci-date-by-content.py bindings/swift/Sources bindings/swift/Tests bindings/swift/Package.swift
-          python3 scripts/ci-date-by-content.py --save $R $H
-          build "from nothing"
-          # What every run of ci.yml does: another library, and headers generated again.
-          again() {
-            find bindings/swift/.build -name '*.xctest' -prune -exec rm -rf {} +
-            find bindings/swift/.build -type f -name libscp_ffi_uniffi.a -delete
-            find bindings/swift/ScpFFI.xcframework -name '*.a' -exec touch {} +
-            find $H -type f -exec touch {} +
-          }
-          again
-          python3 scripts/ci-date-by-content.py --match $R $H
-          build "same headers generated again, with this change"
-          again
-          build "same headers generated again, without this change"
-          python3 scripts/ci-date-by-content.py --save $R $H
-          again; build "settle"
-          again
-          python3 scripts/ci-date-by-content.py --match $R $H
-          build "same headers again, with this change"
-          again
-          find $H -name '*.h' -type f | while read -r h; do echo "int32_t scp_measure_only(void);" >> "$h"; touch -t 200901010000 "$h"; done
-          python3 scripts/ci-date-by-content.py --match $R $H
-          build "changed header"
+          mkdir "$RUNNER_TEMP/a"
+          build backends sqlite-blob,redb-blob,startup
+          touch crates/scp-protocol/src/lib.rs
+          build backends sqlite-blob,redb-blob,startup
+          build local combined,local-cache || true
+          build network quic,http3,udp,coap,nostr,webrtc || true
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mac-tests
+          path: ${{ runner.temp }}/a
+          compression-level: 0
+  run:
+    needs: cross
+    if: always()
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: mac-tests
+          path: a
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+          fallback: none
+      - run: |
+          for n in a/*; do
+            SECONDS=0
+            cargo nextest run --archive-file $n --workspace-remap . --no-fail-fast 2>&1 | grep -vE ' PASS ' | tail -40
+            echo "== $n: $SECONDS s"
+          done

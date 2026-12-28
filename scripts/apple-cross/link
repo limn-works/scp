@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Link a test program for Apple silicon on Linux with the lld the Rust toolchain ships."""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+STUB = """--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-macos ]
+install-name:    '{name}'
+current-version: 1
+exports:
+  - targets:         [ arm64-macos ]
+    symbols:         [ {symbols} ]
+...
+"""
+RENAMED = {"System": "libSystem.B", "objc": "libobjc.A", "iconv": "libiconv.2", "c++": "libc++.1"}
+
+
+def main() -> int:
+    words = []
+    for word in sys.argv[1:]:
+        words += [w.strip('"') for w in Path(word[1:]).read_text().split("\n") if w] if word.startswith("@") else [word]
+    output = Path(words[words.index("-o") + 1])
+    stubs = output.parent / f".stubs-{output.name}"
+    (stubs / "f").mkdir(parents=True, exist_ok=True)
+
+    def stub(path: Path, name: str, symbols: str = "") -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(STUB.format(name=name, symbols=symbols))
+
+    linked = ["-undefined", "dynamic_lookup", "-F", str(stubs / "f"), "-L" + str(stubs), "-adhoc_codesign"]
+    words_in = iter(words)
+    system = False
+    for word in words_in:
+        if word in ("-nodefaultlibs", "-dynamiclib", "-Wl,-dylib"):
+            linked += ["-dylib"] if "dyl" in word else []
+        elif word.startswith("-mmacosx-version-min="):
+            linked += ["-platform_version", "macos", word.split("=")[1], "15.0"]
+        elif word.startswith("-Wl,"):
+            linked += word[4:].split(",")
+        elif word == "-framework":
+            name = next(words_in)
+            stub(stubs / "f" / f"{name}.framework" / f"{name}.tbd", f"/System/Library/Frameworks/{name}.framework/Versions/A/{name}")
+            linked += ["-framework", name]
+        elif word in ("-lSystem", "-lc", "-lm"):
+            system = True
+        elif word.startswith("-l"):
+            name = word[2:]
+            stub(stubs / f"lib{name}.tbd", f"/usr/lib/{RENAMED.get(name, 'lib' + name)}.dylib")
+            linked.append(word)
+        else:
+            linked.append(word)
+    stub(stubs / "libSystem.tbd", "/usr/lib/libSystem.B.dylib", "__tlv_bootstrap, dyld_stub_binder")
+    linked.append("-lSystem")
+    root = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, check=True).stdout.strip()
+    lld = Path(root) / "lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+    print("LINK", output.name, [w for w in linked if not w.endswith((".o", ".rlib"))], file=sys.stderr)
+    return subprocess.run([str(lld), "-flavor", "darwin", *linked]).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())
