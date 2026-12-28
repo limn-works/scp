@@ -1009,21 +1009,21 @@
       "severity": "critical",
       "status": "in-progress",
       "files": [
-        "crates/scp-runtime/src/context/manager/outlets.rs",
-        "crates/scp-runtime/src/context/manager/mod.rs"
+        "crates/scp-protocol/src/context/outlets/chain_hop.rs",
+        "crates/scp-runtime-saga/src/handler.rs"
       ],
-      "description": "Implement \u00a76.2.0.3 (amplification rule) and \u00a76.2.0.4 (chain depth split). The cross-context invocation path carries an `origin_kind: OutletKind` that is propagated from the outermost caller. At each hop, the runtime checks: (a) `origin_kind != Query OR hop_kind == Query` \u2014 else reject with `OutletErrorClass::Authorization::AmplificationViolation`; (b) the kind-appropriate counter: Query uses `max_chain_depth`, Action uses `max(1, max_chain_depth / 2)`. The counter decrement happens on each cross-context hop. A failed check produces a structured rejection event in both event logs.",
+      "description": "Implement the chain amplification rule and the per-kind chain-depth budget (spec 05 \u00a75.4.2; spec 06 \u00a76.2.4 \"Chain amplification\" and \"Chain-depth enforcement\"). A chain carries one `chain_depth` counter, incremented on each hop. At each hop's Prepare-B the target checks: (a) `origin_kind != Query OR hop_kind == Query`, with `origin_kind` read from the invoking UCAN chain after its full validation \u2014 else reject with `OutletErrorClass::Authorization::AmplificationViolation`; (b) the incoming depth is below the budget of the invoked outlet's kind: `max_chain_depth` for Query, `max(1, max_chain_depth / 2)` for Action. A rejection appends an Abort phase record in both contexts' chains (spec 05 \u00a75.16.3).",
       "acceptanceCriteria": [
-        "ContextParams does NOT carry a max_chain_depth_action field \u2014 the Action budget is derived from max_chain_depth at every enforcement call site via max(1, max_chain_depth / 2) per \u00a76.2.0.4 (grep -rn 'max_chain_depth_action' crates/scp-protocol/src/ returns 0)",
-        "Function cross_context_invoke(origin_kind, hop_kind, depth_remaining_query, depth_remaining_action) returns Err(AmplificationViolation) when origin_kind == Query AND hop_kind == Action; depth_remaining_action is derived at call time from ContextParams::max_chain_depth as max(1, max_chain_depth / 2) per \u00a76.2.0.4 (NOT stored as a second config field)",
-        "Function decrements the kind-appropriate counter on accept",
-        "Function returns Err(ChainDepthExceeded) when the relevant counter would go negative",
-        "When origin_kind == Action invokes a Query hop, the Query counter decrements (not Action counter \u2014 matches the invoked outlet, not the originator, for depth accounting)",
+        "ContextParams does NOT carry a max_chain_depth_action field \u2014 the Action budget is derived from max_chain_depth at every enforcement call site via max(1, max_chain_depth / 2) per spec 05 \u00a75.4.2 (grep -rn 'max_chain_depth_action' crates/scp-protocol/src/ returns 0)",
+        "Function admit_chain_hop(origin_kind, hop_kind, incoming_chain_depth, max_chain_depth) returns Err(AmplificationViolation) when origin_kind == Query AND hop_kind == Action; the Action budget is derived at call time from ContextParams::max_chain_depth as max(1, max_chain_depth / 2) per spec 05 \u00a75.4.2 (NOT stored as a second config field)",
+        "On accept the function returns the depth the target records, incoming_chain_depth + 1 (spec 06 \u00a76.2.4: one chain_depth counter, incremented on each hop)",
+        "Function returns Err(ChainDepthExceeded) when incoming_chain_depth is at or above the budget of the hop's kind",
+        "When origin_kind == Action invokes a Query hop, the Query budget applies (the budget matches the invoked outlet, not the originator)",
         "Integration test Query \u2192 Query \u2192 Query valid chain with max_chain_depth=8",
         "Integration test Query \u2192 Query \u2192 Action triggers AmplificationViolation with origin_kind == Query",
         "Integration test Action \u2192 Query \u2192 Action is valid (origin_kind is Action for the outer hop, Query amplification rule is not triggered)",
         "Integration test Action \u2192 Action at depth 5 with default budget triggers ChainDepthExceeded (Action budget = 4)",
-        "Rejection emits a failed OutletInvokedEvent in both contexts' event logs with an error code",
+        "A rejection appends an Abort phase record carrying the refusal reason in both contexts' chains (spec 05 \u00a75.16.3)",
         "cargo test --workspace succeeds",
         "origin_kind is bound to the outermost UCAN stem (outlet_query: or outlet_call:) on the signed delegation chain \u2014 NOT a runtime-only claim; forging origin_kind requires forging a signed UCAN with a different stem",
         "origin_kind is propagated inside every cross-context hop envelope as part of the transported UCAN delegation chain; the receiving hop re-verifies the stem and sets origin_kind from that, not from a trusted sidecar field",
@@ -1031,11 +1031,11 @@
         "Unit test: a UCAN chain whose outermost stem is outlet_query:* but whose inner hop presents outlet_call:* is rejected with AmplificationViolation before executor dispatch"
       ],
       "actionItems": [
-        "Do NOT add a max_chain_depth_action field \u2014 derive Action budget at enforcement time as max(1, max_chain_depth / 2) per \u00a76.2.0.4",
-        "Extend cross-context invocation call frame with origin_kind and the two counters",
+        "Do NOT add a max_chain_depth_action field \u2014 derive Action budget at enforcement time as max(1, max_chain_depth / 2) per spec 05 \u00a75.4.2",
+        "Read origin_kind from the validated UCAN chain at each hop, and check the incoming chain_depth against the budget of the hop's kind",
         "Implement the amplification check",
-        "Implement the per-kind depth decrement",
-        "Emit failure events",
+        "Implement the per-kind depth budget",
+        "Append the Abort phase record for a rejection",
         "Add the four integration tests",
         "Wire origin_kind derivation to run exclusively from full UCAN validation on each hop target (not from a cached call-frame field passed over the wire)",
         "Add the two adversarial unit tests above"
@@ -1055,7 +1055,7 @@
         }
       ],
       "details": {
-        "auditNote": "Partial (audit): the amplification rule (Query->Action forbidden) is enforced, but the per-kind chain-depth budget is unimplemented \u2014 cross_context_invoke(origin_kind, hop_kind, depth_remaining_query, depth_remaining_action) and the max(1, max_chain_depth/2) Action derivation do not exist, and the ACs cite the nonexistent spec section 6.2.0.4. Known gap tracked in #2221."
+        "auditNote": "Partial: admit_chain_hop (scp-protocol context/outlets/chain_hop.rs) applies the amplification rule and the per-kind depth budget, and Prepare-B applies it on every hop (SCP-SAGA-13022 for a Query-origin chain at an Action outlet, SCP-SAGA-13020 for the depth budget). Open: the multi-hop integration tests and origin_kind propagation across hops need an onward cross-context call that the target stamps with its recorded depth + 1 and with the delegated UCAN chain (spec 06 \u00a76.2.4 \"Onward calls are B-stamped\"); the runtime has none, since an outlet handler receives only its input. The Abort phase record a rejection appends (spec 05 \u00a75.16.3) has a codec and no runtime writer."
       }
     },
     {

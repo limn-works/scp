@@ -88,8 +88,9 @@ holds `13050-13099`, so the two layers never contend for the same number.
 | `SCP-SAGA-13017` | handler | Input schema specificity floor not met |
 | `SCP-SAGA-13018` | handler | Invocation timestamp outside §9.14 skew tolerance |
 | `SCP-SAGA-13019` | handler | Invocation nonce already seen in target dedup cache (replay) |
-| `SCP-SAGA-13020` | handler | Re-derived chain depth exceeds `max_chain_depth` |
+| `SCP-SAGA-13020` | handler | Incoming chain depth reaches the depth budget of the invoked outlet's kind (`max_chain_depth` for Query, `max(1, max_chain_depth / 2)` for Action) |
 | `SCP-SAGA-13021` | handler | Input does not conform to registered schema |
+| `SCP-SAGA-13022` | handler | Prepare-B — a Query-origin UCAN chain presented at an Action outlet (chain amplification, slug `amplification-violation`) |
 | `SCP-SAGA-13023` | handler | Per-interface §6.2.0.2 rate limit exceeded |
 | `SCP-SAGA-13024` | handler | Per-caller §6.2.0.2 rate limit exceeded |
 | `SCP-SAGA-13025` | handler | Caller role not in inbound `allowed_source_roles` |
