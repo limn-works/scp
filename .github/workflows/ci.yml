@@ -178,12 +178,14 @@ env:
 #                     and `wasm-pack test` use — typescript-wasm-check,
 #                     scaffold-typescript-web-check, wasm-protocol and wasm-test.
 #   apple-uniffi-ci-bridge
-#                     `target/aarch64-apple-darwin/ci-bridge` — xcframework, which runs
-#                     `bindings/swift/build-xcframework.sh --dev --profile ci-bridge`
+#                     `target/aarch64-apple-darwin/ci-bridge` on Linux, and the
+#                     uniffi-bindgen tool as in android-x86_64-testing — xcframework, which
+#                     runs `bindings/swift/build-xcframework.sh --dev --profile ci-bridge`
 #                     for both macOS jobs that read an XCFramework.
 #   apple-parity-ci-bridge
-#                     `target/ci-bridge` on macOS — pyo3-module-macos, which runs
-#                     `maturin develop --profile ci-bridge` for bridge-parity-swift.
+#                     `target/aarch64-apple-darwin/ci-bridge` on Linux — pyo3-module-macos,
+#                     which runs `scripts/macos-python-module.sh compile` for
+#                     bridge-parity-swift.
 #
 # xcframework and pyo3-module-macos read one group each, but each restores it only when
 # its bridge-artifact cache misses. On `main` that artifact cache hits on every push that
@@ -794,6 +796,12 @@ jobs:
               - '.github/workflows/ci.yml'
             swift:
               - 'bindings/swift/**'
+              # What compiles the bridge library and generates its bindings for them.
+              - 'scripts/apple-cross/**'
+              - 'scripts/uniffi-bindgen.sh'
+              - 'tools/uniffi-bindgen/**'
+              # What builds the Python module bridge-parity-swift compares against.
+              - 'scripts/macos-python-module.sh'
               # Jobs swift-build-test and bridge-parity-swift wait for their bridge
               # artifact with the first script, and date their sources with the second.
               - 'scripts/ci-await-artifact.py'
@@ -4473,19 +4481,21 @@ jobs:
   #     dependency version), every Cargo.toml (features, profiles, workspace
   #     inheritance), `.cargo/**` (rustflags), all of `crates/**` (the sources of
   #     every crate any bridge reaches, hashed whole so that no hand-kept crate list
-  #     can go stale), bindings/python/pyproject.toml for the two PyO3 jobs,
-  #     bindings/swift/build-xcframework.sh for job xcframework, and
-  #     scripts/generate-uniffi-kotlin.sh, scripts/uniffi-bindgen.sh and
-  #     tools/uniffi-bindgen/** for job uniffi-cdylib-linux;
+  #     can go stale), bindings/python/pyproject.toml for job pyo3-module,
+  #     scripts/macos-python-module.sh for job pyo3-module-macos,
+  #     bindings/swift/build-xcframework.sh for job xcframework, scripts/apple-cross/**
+  #     for those two, scripts/generate-uniffi-kotlin.sh for job uniffi-cdylib-linux, and
+  #     scripts/uniffi-bindgen.sh and tools/uniffi-bindgen/** for that one and
+  #     xcframework;
   #   * a digest the `artifact-inputs` step computes over the job's own definition in
   #     this file (its build command and feature list), the workflow-level `env:`
   #     block every build inherits, the list of tracked paths under crates/
   #     (`hashFiles` hashes contents alone, so a renamed file changes no file hash),
   #     the runner image name and build (`ImageVersion` changes whenever any
   #     preinstalled package on the image changes), and the versions of the tools
-  #     the build runs outside cargo: Python and maturin for the PyO3 jobs, glibc,
-  #     the C compiler and the libssl-dev package on Linux, and Xcode and its macOS
-  #     SDK on macOS.
+  #     the build runs outside cargo: Python and maturin where a job runs maturin,
+  #     glibc, the C compiler and the libssl-dev package. The two jobs that compile for
+  #     macOS list scripts/apple-cross, which holds their C compiler's version, instead.
   #
   #     The digest leaves out whole-line comments and blank lines in the job and in
   #     the `env:` block. The `env:` range runs to `jobs:` across the cache comments
@@ -4757,9 +4767,10 @@ jobs:
       - uses: ./.github/actions/crate-snapshot-save
         if: steps.artifact-cache.outputs.cache-hit != 'true'
 
-  # The four macOS bridge jobs (xcframework, pyo3-module-macos, swift-build-test and
-  # bridge-parity-swift) run on `rust` in a pull request as well as in the merge queue.
-  # The queue then skips them when the pull request's green run tested the same files, and
+  # The four jobs of the macOS bridges (xcframework and pyo3-module-macos, which compile on
+  # Linux, and swift-build-test and bridge-parity-swift, which run on a Mac) run on `rust`
+  # in a pull request as well as in the merge queue. The queue then skips them when the
+  # pull request's green run tested the same files, and
   # otherwise starts from the crates that run compiled. While they ran for a Rust change
   # in the queue alone, they were the last jobs of nearly every queue run: 4:00 in run
   # 52188393320, whose other jobs ended at 64 s. On a push to `main` the two producers
@@ -4771,18 +4782,20 @@ jobs:
       needs.changes.outputs.swift == 'true' ||
       needs.changes.outputs.rust == 'true'
     name: Bridge artifact / Swift XCFramework (macOS)
-    runs-on: macos-latest
-    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 60 || 9 }}
+    # Swift's tests link this library on a Mac, but nothing in it needs one to compile:
+    # scripts/apple-cross/ says how. Linux runners start at once, where macOS ones queue.
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 9 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
       actions: read
     steps:
+      - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      # `build-xcframework.sh` runs cargo, `xcodebuild -create-xcframework` and `lipo`,
-      # and compiles no Swift. No macOS job installs a Swift toolchain: the two
-      # consumers that run `swift build` use the one the runner image ships, and each
-      # prints `swift --version`.
+      # `build-xcframework.sh --dev` runs cargo and compiles no Swift. No job installs a
+      # Swift toolchain: the two consumers that run `swift build` use the one the macOS
+      # runner image ships, and each prints `swift --version`.
       - name: Hash the artifact inputs no file glob covers
         id: artifact-inputs
         run: |
@@ -4802,8 +4815,6 @@ jobs:
             printf '%s\n' "$workflow_env"
             git ls-files -- crates
             echo "image=${ImageOS:?ImageOS is unset}-${ImageVersion:?ImageVersion is unset}"
-            xcodebuild -version
-            xcrun --sdk macosx --show-sdk-version
           } > "$inputs"
           digest=$(shasum -a 256 < "$inputs" | cut -d ' ' -f 1)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
@@ -4815,7 +4826,7 @@ jobs:
             bindings/swift/ScpFFI.xcframework
             bindings/swift/Headers
             bindings/swift/Sources/SCP/Internal/ScpBindings.swift
-          key: bridge-artifact-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', 'crates/**', 'bindings/swift/build-xcframework.sh') }}-${{ steps.artifact-inputs.outputs.digest }}
+          key: bridge-artifact-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', 'crates/**', 'bindings/swift/build-xcframework.sh', 'scripts/apple-cross/**', 'scripts/uniffi-bindgen.sh', 'tools/uniffi-bindgen/**') }}-${{ steps.artifact-inputs.outputs.digest }}
       # crate-snapshot-save installs PyYAML, which the image's own Python refuses.
       - uses: ./.github/actions/toolcache-setup
         if: steps.artifact-cache.outputs.cache-hit != 'true'
@@ -4829,6 +4840,8 @@ jobs:
           artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
         if: steps.artifact-cache.outputs.cache-hit != 'true'
+        with:
+          targets: aarch64-apple-darwin
       - uses: ./.github/actions/crate-snapshot-finish
         if: steps.artifact-cache.outputs.cache-hit != 'true'
       - uses: ./.github/actions/rust-cache
@@ -4836,6 +4849,9 @@ jobs:
         with:
           shared-key: apple-uniffi-ci-bridge
           save-if: false
+          workspaces: |
+            . -> target
+            tools/uniffi-bindgen -> target
       - uses: ./.github/actions/cargo-fetch
         if: steps.artifact-cache.outputs.cache-hit != 'true'
       - name: Build XCFramework (dev mode — macOS arm64 only)
@@ -4863,8 +4879,6 @@ jobs:
             bindings/swift/ScpFFI.xcframework
             bindings/swift/Headers
             bindings/swift/Sources/SCP/Internal/ScpBindings.swift
-          # Without it, macOS tar adds a `._` file beside each file that has attributes.
-          COPYFILE_DISABLE: "1"
         run: |
           set -euo pipefail
           marker="$RUNNER_TEMP/xcframework-build-start"
@@ -4917,34 +4931,22 @@ jobs:
 
   pyo3-module-macos:
     needs: [changes, crate-snapshots]
-    # bridge-parity-swift is the only consumer.
-    # An Ubuntu build cannot serve it: a Python extension module is a native shared
-    # object, and the one job pyo3-module publishes is an ELF `.so` built against
-    # glibc for x86_64.
+    # bridge-parity-swift is the only consumer, and links the module from the static library
+    # this uploads. pyo3-module's cannot serve it: that one is an ELF `.so` for x86_64.
     if: >-
       needs.changes.outputs.python == 'true' ||
       needs.changes.outputs.swift == 'true' ||
       needs.changes.outputs.rust == 'true'
     name: Bridge artifact / PyO3 module (macOS)
-    runs-on: macos-latest
-    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 60 || 9 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 9 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
       actions: read
     steps:
+      - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      # Installed before the key is computed, because the maturin version is one of
-      # the key's inputs.
-      - name: Create virtualenv and install maturin
-        run: |
-          python -m venv .venv
-          source .venv/bin/activate
-          pip install --require-hashes -r .github/requirements/maturin.txt
       - name: Hash the artifact inputs no file glob covers
         id: artifact-inputs
         run: |
@@ -4958,26 +4960,27 @@ jobs:
           fi
           workflow_env=$(awk '$0 == "env:" {found = 1; print; next} found && /^[^ #]/ {exit} found && /^[[:space:]]*(#|$)/ {next} found {print}' \
             .github/workflows/ci.yml)
-          source .venv/bin/activate
           inputs="$RUNNER_TEMP/artifact-inputs"
           {
             printf '%s\n' "$job_definition"
             printf '%s\n' "$workflow_env"
             git ls-files -- crates
             echo "image=${ImageOS:?ImageOS is unset}-${ImageVersion:?ImageVersion is unset}"
-            python -VV
-            maturin --version
-            xcodebuild -version
-            xcrun --sdk macosx --show-sdk-version
           } > "$inputs"
           digest=$(shasum -a 256 < "$inputs" | cut -d ' ' -f 1)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-      - name: Restore the PyO3 module a run with the same inputs built
+      - name: Restore the library a run with the same inputs built
         id: artifact-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: bindings/python/scp_sdk/_scp_core*.so
-          key: bridge-artifact-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', 'crates/**', 'bindings/python/pyproject.toml') }}-${{ steps.artifact-inputs.outputs.digest }}
+          path: target/aarch64-apple-darwin/ci-bridge/lib_scp_core.a
+          key: bridge-artifact-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', 'crates/**', 'scripts/macos-python-module.sh', 'scripts/apple-cross/**') }}-${{ steps.artifact-inputs.outputs.digest }}
+      # crate-snapshot-save installs PyYAML, which the image's own Python refuses.
+      - uses: ./.github/actions/toolcache-setup
+        if: steps.artifact-cache.outputs.cache-hit != 'true'
+        with:
+          tool: python
+          version: "3.12"
       - uses: ./.github/actions/crate-snapshot
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         with:
@@ -4985,6 +4988,8 @@ jobs:
           artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
         if: steps.artifact-cache.outputs.cache-hit != 'true'
+        with:
+          targets: aarch64-apple-darwin
       - uses: ./.github/actions/crate-snapshot-finish
         if: steps.artifact-cache.outputs.cache-hit != 'true'
       - uses: ./.github/actions/rust-cache
@@ -4994,26 +4999,28 @@ jobs:
           save-if: false
       - uses: ./.github/actions/cargo-fetch
         if: steps.artifact-cache.outputs.cache-hit != 'true'
-      - name: Build PyO3 native module
+      - name: Compile the module's static library
         if: steps.artifact-cache.outputs.cache-hit != 'true'
-        working-directory: bindings/python
-        run: |
-          source ../../.venv/bin/activate
-          maturin develop --profile ci-bridge --features testing
-      - name: Upload PyO3 native module
+        run: bash scripts/macos-python-module.sh compile
+      # The upload's own compression takes 10 s for a library this size and zstd under 1 s.
+      # scripts/ci-await-artifact.py unpacks it.
+      - name: Pack the library
+        env:
+          PACKED_OUTPUTS: target/aarch64-apple-darwin/ci-bridge/lib_scp_core.a
+        run: tar --use-compress-program 'zstd -q -T0' -cf "$RUNNER_TEMP/pyo3-module-macos.tar.zst" "$PACKED_OUTPUTS"
+      - name: Upload the library
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pyo3-module-macos
-          path: bindings/python/scp_sdk/_scp_core*.so
-          # The upload takes 5 s at the default level, 6.
-          compression-level: 1
+          path: ${{ runner.temp }}/pyo3-module-macos.tar.zst
+          compression-level: 0
           retention-days: 30
           if-no-files-found: error
-      - name: Save the PyO3 module under its input key
+      - name: Save the library under its input key
         if: steps.artifact-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: bindings/python/scp_sdk/_scp_core*.so
+          path: target/aarch64-apple-darwin/ci-bridge/lib_scp_core.a
           key: ${{ steps.artifact-cache.outputs.cache-primary-key }}
       - uses: ./.github/actions/crate-snapshot-save
         if: steps.artifact-cache.outputs.cache-hit != 'true'
@@ -6724,7 +6731,7 @@ jobs:
       - name: Print Swift toolchain version
         run: swift --version
       # No entry has the key `none`, so this restores the newest entry job xcframework
-      # saved on `main`, whatever its inputs were.
+      # saved on `main`, whatever its inputs were. That job runs on Linux.
       - name: Restore the XCFramework of the last run on main
         id: previous
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -6733,8 +6740,8 @@ jobs:
             bindings/swift/ScpFFI.xcframework
             bindings/swift/Headers
             bindings/swift/Sources/SCP/Internal/ScpBindings.swift
-          key: bridge-artifact-v1-xcframework-${{ runner.os }}-${{ runner.arch }}-none
-          restore-keys: bridge-artifact-v1-xcframework-${{ runner.os }}-${{ runner.arch }}-
+          key: bridge-artifact-v1-xcframework-Linux-X64-none
+          restore-keys: bridge-artifact-v1-xcframework-Linux-X64-
       # swift-build-cache.yml compiles this package on `main` and saves what the compiler
       # wrote, without the bridge library or anything linked against it. The compiler skips
       # a source whose modification time is the one its last build recorded, and that
@@ -7433,8 +7440,7 @@ jobs:
     # Jobs pyo3-module-macos and xcframework build the two bridges this harness
     # drives. This job names only `changes` in `needs`, so it starts together with both
     # and compiles against the XCFramework the last run on `main` saved until they end;
-    # job swift-build-test's comment describes the arrangement. Both producers are macOS jobs: an ELF `.so` and an aarch64-apple-darwin
-    # static library are not interchangeable. This job runs no cargo command, so it
+    # job swift-build-test's comment describes the arrangement. This job runs no cargo command, so it
     # installs no Rust toolchain and reads no cargo cache.
     needs: changes
     if: >-
@@ -7465,7 +7471,7 @@ jobs:
       - name: Print Swift toolchain version
         run: swift --version
       # No entry has the key `none`, so this restores the newest entry job xcframework
-      # saved on `main`, whatever its inputs were.
+      # saved on `main`, whatever its inputs were. That job runs on Linux.
       - name: Restore the XCFramework of the last run on main
         id: previous
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -7474,8 +7480,8 @@ jobs:
             bindings/swift/ScpFFI.xcframework
             bindings/swift/Headers
             bindings/swift/Sources/SCP/Internal/ScpBindings.swift
-          key: bridge-artifact-v1-xcframework-${{ runner.os }}-${{ runner.arch }}-none
-          restore-keys: bridge-artifact-v1-xcframework-${{ runner.os }}-${{ runner.arch }}-
+          key: bridge-artifact-v1-xcframework-Linux-X64-none
+          restore-keys: bridge-artifact-v1-xcframework-Linux-X64-
       - name: Python deps
         run: |
           python -m venv .venv
@@ -7526,14 +7532,16 @@ jobs:
         run: |
           cd bindings/python/tests/bridge_parity/helpers/swift_bridge_runner
           swift build
-      - name: Wait for this run's PyO3 native module
+      - name: Wait for this run's PyO3 library, and link the native module
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
           ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
-        run: >-
-          python3 scripts/ci-await-artifact.py --name pyo3-module-macos
-          --producer "Bridge artifact / PyO3 module (macOS)" --into bindings/python/scp_sdk
+        run: |
+          python3 scripts/ci-await-artifact.py --name pyo3-module-macos \
+            --producer "Bridge artifact / PyO3 module (macOS)" --into .
+          source .venv/bin/activate
+          bash scripts/macos-python-module.sh link
       # See the step of this name in job python-test for the skip-on-absence defect it
       # closes.
       - name: Assert the downloaded extension imports, constructs, and carries the gated methods

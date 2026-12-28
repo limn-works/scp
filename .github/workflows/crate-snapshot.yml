@@ -158,8 +158,8 @@ jobs:
           - { name: rust-test-macos-transport-backends, group: apple-transport-platform, os: macos-latest }
           - { name: rust-test-macos-transport-network, group: apple-transport-platform, os: macos-latest }
           - { name: rust-test-macos-platform, group: apple-transport-platform, os: macos-latest }
-          - { name: xcframework, group: apple-uniffi-ci-bridge, os: macos-latest }
-          - { name: pyo3-module-macos, group: apple-parity-ci-bridge, os: macos-latest }
+          - { name: xcframework, group: apple-uniffi-ci-bridge, os: ubuntu-latest }
+          - { name: pyo3-module-macos, group: apple-parity-ci-bridge, os: ubuntu-latest }
           - { name: pyo3-module, group: workspace-ci-bridge, os: ubuntu-latest }
           - { name: typescript-wasm-check, group: wasm32, os: ubuntu-latest }
           - { name: scaffold-typescript-web-check, group: wasm32, os: ubuntu-latest }
@@ -236,7 +236,7 @@ jobs:
       # What the job of ci.yml named in each condition installs before it compiles.
       # These come before the cache, whose key holds the variables they set.
       - name: Create virtualenv and install maturin
-        if: matrix.name == 'pyo3-module' || matrix.name == 'pyo3-module-macos'
+        if: matrix.name == 'pyo3-module'
         run: |
           python -m venv .venv
           source .venv/bin/activate
@@ -273,17 +273,17 @@ jobs:
           toolchain-file: ${{ matrix.toolchain-file || 'rust-toolchain.toml' }}
           directory: .
           components: clippy
-          targets: ${{ matrix.group == 'wasm32' && 'wasm32-unknown-unknown' || matrix.group == 'android-x86_64-testing' && 'x86_64-linux-android' || '' }}
+          targets: ${{ matrix.group == 'wasm32' && 'wasm32-unknown-unknown' || matrix.group == 'android-x86_64-testing' && 'x86_64-linux-android' || (matrix.name == 'xcframework' || matrix.name == 'pyo3-module-macos') && 'aarch64-apple-darwin' || '' }}
       - uses: ./.github/actions/rust-cache
         # rust-test's legs restore no entry: none holds what their nightly compiled.
-        if: matrix.group != 'android-x86_64-testing' && !matrix.toolchain-file
+        if: matrix.group != 'android-x86_64-testing' && matrix.group != 'apple-uniffi-ci-bridge' && !matrix.toolchain-file
         with:
           shared-key: ${{ matrix.group }}
           save-if: false
       - uses: ./.github/actions/rust-cache
-        if: matrix.group == 'android-x86_64-testing'
+        if: matrix.group == 'android-x86_64-testing' || matrix.group == 'apple-uniffi-ci-bridge'
         with:
-          shared-key: android-x86_64-testing
+          shared-key: ${{ matrix.group }}
           save-if: false
           workspaces: |
             . -> target
