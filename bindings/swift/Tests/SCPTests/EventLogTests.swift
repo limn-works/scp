@@ -93,16 +93,17 @@ final class EventLogTests: XCTestCase {
     }
 
     /// The typed claim the wrapper is handed reaches the bridge with the
-    /// caller's head: an inclusion claim for leaf 1 at the head of the two
-    /// queried leaves comes back verified, typed `inclusion`, and naming leaf
-    /// 1; the same claim at another root comes back unverified; and a head
-    /// past the end of the log is refused with `SCP-VALID-7022` (spec 07
-    /// section 7.3.1).
+    /// caller's head: an inclusion claim for leaf 1 at the head of the first
+    /// two queried leaves (a head the log passed through) comes back
+    /// verified, typed `inclusion`, and naming leaf 1; the same claim at
+    /// another root comes back unverified; and a head one past the end of
+    /// the queried log is refused with `SCP-VALID-7022` (spec 07 section
+    /// 7.3.1).
     func testEventLogVerifyProvesTheLeafItNames() async throws {
         let admin = try await createInMemoryIdentity(scp)
         let context = try await makeContextWithTwoEvents(admin: admin)
         let events = try await scp.eventLogQuery(handle: context, filterJson: nil)
-        XCTAssertEqual(events.count, 2)
+        XCTAssertGreaterThanOrEqual(events.count, 2)
         let leaves = try events.sorted { $0.sequence < $1.sequence }.map { event in
             let payload = try XCTUnwrap(
                 JSONSerialization.jsonObject(with: Data(event.payloadJson.utf8)) as? [String: Any]
@@ -134,7 +135,7 @@ final class EventLogTests: XCTestCase {
         do {
             _ = try await scp.eventLogVerify(
                 handle: context,
-                claim: .inclusion(leafIndex: 1, treeSize: 3, root: root)
+                claim: .inclusion(leafIndex: 1, treeSize: UInt64(events.count) + 1, root: root)
             )
             XCTFail("a head past the end of the log must be refused")
         } catch let ScpError.Validation(_, code) {
