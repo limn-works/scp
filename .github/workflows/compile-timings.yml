@@ -64,6 +64,7 @@ permissions:
   contents: read
 
 env:
+  RUSTUP_AUTO_INSTALL: "0"
   # ci.yml's copy of these two says why.
   GIT_HTTP_LOW_SPEED_LIMIT: "1000"
   GIT_HTTP_LOW_SPEED_TIME: "15"
