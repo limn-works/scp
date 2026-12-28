@@ -21,6 +21,12 @@ permissions:
   actions: read
   packages: read
 
+concurrency:
+  # A newer push to a pull request cancels this run, whose result nobody can use. Every
+  # other run has a group of its own, so none cancels another.
+  group: codeql-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 env:
   # ci.yml's copy of these two says why.
   GIT_HTTP_LOW_SPEED_LIMIT: "1000"
