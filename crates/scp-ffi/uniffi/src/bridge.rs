@@ -22853,7 +22853,9 @@ mod tests {
                     name: "uniffi-chain-counter-probe".to_owned(),
                     description: "a chain-counter fixture outlet".to_owned(),
                     kind: OutletKind::Action,
-                    input_schema_json: r#"{"type":"object"}"#.to_owned(),
+                    input_schema_json:
+                        r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"number"}}}"#
+                            .to_owned(),
                     output_schema_json: r#"{"type":"object"}"#.to_owned(),
                     test_vectors_json: None,
                     implementation_hash: vec![0xAB; 32],
