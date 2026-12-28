@@ -2775,8 +2775,8 @@ impl ContextCryptoState {
     /// stays alive (the actor is NOT dropped), so nothing would otherwise free
     /// the material. Each [`ScpMlsGroup`] owns its OWN in-memory OpenMLS provider
     /// (`InMemoryMlsProvider`), so a bare drop zeroizes that storage's values, and the
-    /// Ed25519 signer zeroizes on drop (OpenMLS `SignatureKeyPair` holds its
-    /// private key in `SecretVLBytes`). [`scp_mls::group::destroy_group`] drops
+    /// leaf signer zeroizes on drop (`LeafSigner` holds its seed in
+    /// `Zeroizing`). [`scp_mls::group::destroy_group`] drops
     /// the signer eagerly, so it is zeroized NOW rather than when the state
     /// drops. This is NOT a shared persistent store. This method:
     ///

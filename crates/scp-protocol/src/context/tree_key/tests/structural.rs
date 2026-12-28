@@ -47,8 +47,9 @@ const DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/context/tree_k
 const FILES: [&str; 2] = ["mod.rs", "error.rs"];
 
 /// The items a verifier file may name, each a whole-segment prefix of a path.
-const ITEMS: [&str; 8] = [
+const ITEMS: [&str; 9] = [
     "std::collections::BTreeMap",
+    "scp_crypto::composite::PUBLIC_KEY_LEN",
     "scp_crypto::p256::P256PublicKey",
     "scp_crypto::p256::verify_prehash_strict",
     "scp_did::Identifier",

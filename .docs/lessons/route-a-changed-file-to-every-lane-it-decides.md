@@ -35,10 +35,11 @@ therefore merges with every job that reads it skipped.
   `pipeline_wiring.rs` asserts, because no filter of job `changes` selects `AGENTS.md`.
 - **Split a suite whose checks read both prose and code, and prove the split covers it.**
   `scripts/tests/ci-gate/ci_gate_selftest.py` assigns each check to `docs` (it opens a file
-  outside the `code` patterns, or lists tracked paths) or `rest`. Job
-  docs-checks runs `--group docs` on every pull request, and job
-  ci-workflow-selftest runs `--group rest` under `code`. The `group-partition` assertion fails
-  when a check is in neither group or in both, so a new check cannot run in no job.
+  outside the `code` patterns), `paths` (it lists tracked paths) or `rest`. Job
+  docs-checks runs `--group docs` on every pull request and `--group paths` on every one that
+  adds or deletes a file or changes code, and job ci-workflow-selftest runs `--group rest`
+  under `code`. The `group-partition` assertion fails when a check is in no group or in two,
+  so a new check cannot run in no job.
 - **A positive list needs a coverage check, or a new file falls between it and prose.**
   `scripts/tests/ci-gate/ci_gate_selftest.py` (`prose-route`) lists every `git ls-files` path
   and fails on each one that the `code` output does not select and that is not prose: under

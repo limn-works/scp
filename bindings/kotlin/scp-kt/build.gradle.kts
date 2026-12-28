@@ -144,7 +144,7 @@ tasks.test {
 }
 
 // Prints the `-Djna.library.path` argument `JnaLibraryPath` gives the test JVM. The
-// `kotlin-lint` job in `.github/workflows/ci.yml` runs it with a relative and an
+// `kotlin-build-properties` job in `.github/workflows/ci.yml` runs it with a relative and an
 // absolute `CARGO_TARGET_DIR` and compares the output with the expected path.
 tasks.register("printJnaLibraryPath") {
     group = "help"

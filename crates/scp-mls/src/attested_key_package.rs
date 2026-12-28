@@ -28,9 +28,9 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::crypto_provider::ScpMlsCrypto;
+use crate::leaf_key::LeafSigner;
 use openmls::prelude::*;
-use openmls_basic_credential::SignatureKeyPair;
-use openmls_rust_crypto::RustCrypto;
 use openmls_traits::OpenMlsProvider;
 use openmls_traits::crypto::OpenMlsCrypto;
 use openmls_traits::random::OpenMlsRand;
@@ -43,14 +43,32 @@ use crate::capabilities::scp_leaf_capabilities;
 use crate::credential::ScpCredential;
 use crate::error::MlsError;
 use crate::group::SCP_CIPHERSUITE;
-use crate::keypackage_attestation::{KeyPackageAttestation, leaf_facts, leaf_public_key};
+use crate::keypackage_attestation::{
+    HPKE_PUBLIC_KEY_SIZE, KeyPackageAttestation, leaf_facts, leaf_public_key,
+};
 use crate::lifetime::key_package_lifetime;
 use crate::provider::{InMemoryMlsProvider, InMemoryMlsStorage};
 use crate::wrapping_extension::make_wrapping_key_extension;
 
 /// Length of each HPKE input keying material: the SCP ciphersuite's
 /// `hash_length`, which is what `openmls` asks the random source for.
-const IKM_LEN: usize = 32;
+const IKM_LEN: usize = 48;
+
+const _: () = assert!(SCP_CIPHERSUITE.hash_length() == IKM_LEN);
+
+/// The largest encoding of one published `KeyPackage` (§9.18.16): one set
+/// frame of [`MAX_PUBLISHED_KEY_PACKAGES`] fits one blob.
+pub const MAX_KEY_PACKAGE_BYTES: usize = 25_726;
+
+/// The most `KeyPackage`s one set frame publishes (§9.18.16).
+pub const MAX_PUBLISHED_KEY_PACKAGES: usize = 10;
+
+// A blob's value holds 262,111 bytes; a set spends 4,808 on its own fields
+// and 4 per `KeyPackage` on a length prefix (§9.18.16).
+const _: () = assert!(
+    (262_111 - 4_808 - 4 * MAX_PUBLISHED_KEY_PACKAGES) / MAX_PUBLISHED_KEY_PACKAGES
+        == MAX_KEY_PACKAGE_BYTES
+);
 
 /// The number of draws one `KeyPackage` build makes: the init key, then the
 /// leaf encryption key.
@@ -114,13 +132,13 @@ impl OpenMlsRand for ReplayRand {
 /// The provider of the one attested `KeyPackage` build: default crypto, the
 /// replay random source, and the storage the built bundle is written to.
 struct MintProvider<'a> {
-    crypto: &'a RustCrypto,
+    crypto: &'a ScpMlsCrypto,
     rand: &'a ReplayRand,
     storage: &'a InMemoryMlsStorage,
 }
 
 impl OpenMlsProvider for MintProvider<'_> {
-    type CryptoProvider = RustCrypto;
+    type CryptoProvider = ScpMlsCrypto;
     type RandProvider = ReplayRand;
     type StorageProvider = InMemoryMlsStorage;
 
@@ -147,7 +165,7 @@ pub struct KeyPackageDraft {
     credential: ScpCredential,
     wrapping_pubkey: [u8; 65],
     lifetime: Lifetime,
-    signer: SignatureKeyPair,
+    signer: LeafSigner,
     ikm: Zeroizing<[[u8; IKM_LEN]; IKM_DRAWS]>,
     // Holds the three derived leaf public keys, the wrapping key and the
     // lifetime window; its signature is all zeros until `finish`.
@@ -196,7 +214,7 @@ impl KeyPackageDraft {
         self,
         signature: [u8; 64],
         attesting_key: &ed25519_dalek::VerifyingKey,
-    ) -> Result<(KeyPackageBundle, SignatureKeyPair, InMemoryMlsProvider), MlsError> {
+    ) -> Result<(KeyPackageBundle, LeafSigner, InMemoryMlsProvider), MlsError> {
         scp_crypto::verify_ed25519_signature(
             attesting_key.as_bytes(),
             &self.attestation.signing_hash(),
@@ -223,7 +241,7 @@ impl KeyPackageDraft {
             signature_key: signer.to_public_vec().into(),
         };
 
-        let crypto = RustCrypto::default();
+        let crypto = ScpMlsCrypto;
         let rand = ReplayRand::new(ikm);
         let storage = InMemoryMlsStorage::default();
         let provider = MintProvider {
@@ -257,7 +275,7 @@ impl KeyPackageDraft {
 /// The leaf credential names `owning_did` with `signing_key_id = #active`, and
 /// so does the attestation: §9.7.1 admits only the `#active` key as a
 /// `KeyPackage` attester, so no caller can choose another role. It draws the init-key and encryption-key IKM from the operating system,
-/// derives both DHKEM(P-256) public keys from them, makes a fresh ephemeral
+/// derives both MLKEM1024-P384 public keys from them, makes a fresh ephemeral
 /// leaf signer, computes the lifetime once from `clock`, and fills the
 /// unsigned attestation with `issued_at = not_before` and
 /// `expires_at = not_after` (§9.7.1). Sign [`KeyPackageDraft::signing_hash`]
@@ -271,7 +289,6 @@ impl KeyPackageDraft {
 ///   than a credential admits.
 /// - [`MlsError::KeyPackageGenerationFailed`] if the signer cannot be made,
 ///   the operating-system random source fails, or key derivation fails.
-/// - [`MlsError::InvalidSigner`] if the signer's public key is not 65 bytes.
 pub fn prepare_key_package(
     owning_did: &DID,
     wrapping_pubkey: &[u8; 65],
@@ -282,7 +299,7 @@ pub fn prepare_key_package(
     let credential = ScpCredential::new(owning_did.0.clone(), None, SigningKeyId::Active)?;
 
     let lifetime = key_package_lifetime(clock);
-    let signer = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm())
+    let signer = LeafSigner::new(SCP_CIPHERSUITE.signature_algorithm())
         .map_err(|e| MlsError::KeyPackageGenerationFailed(format!("signer generation: {e}")))?;
 
     let mut ikm = Zeroizing::new([[0u8; IKM_LEN]; IKM_DRAWS]);
@@ -297,24 +314,19 @@ pub fn prepare_key_package(
 
 /// Derives the draft's public keys from `ikm` and `signer` and fills the
 /// unsigned attestation. [`prepare_key_package`] supplies every input from the
-/// operating system and the injected clock; the byte-exact `KeyPackage` test
-/// supplies fixed ones, so both run this one derivation.
+/// operating system and the injected clock; the tests supply fixed ones, so
+/// both run this one derivation.
 fn plan_key_package(
     credential: ScpCredential,
     wrapping_pubkey: &[u8; 65],
     lifetime: Lifetime,
-    signer: SignatureKeyPair,
+    signer: LeafSigner,
     ikm: Zeroizing<[[u8; IKM_LEN]; IKM_DRAWS]>,
 ) -> Result<KeyPackageDraft, MlsError> {
-    let crypto = RustCrypto::default();
     let [init_ikm, encryption_ikm] = &*ikm;
-    let init_key = derive_public_key(&crypto, init_ikm)?;
-    let encryption_key = derive_public_key(&crypto, encryption_ikm)?;
-    let signature_key = leaf_public_key(&signer.to_public_vec()).map_err(|_| {
-        MlsError::InvalidSigner(crate::error::SignerDefect::PublicKeyLength(
-            signer.to_public_vec().len(),
-        ))
-    })?;
+    let init_key = derive_public_key(ScpMlsCrypto, init_ikm)?;
+    let encryption_key = derive_public_key(ScpMlsCrypto, encryption_ikm)?;
+    let signature_key = *signer.public();
 
     let attestation = KeyPackageAttestation {
         did: credential.did.clone(),
@@ -338,9 +350,12 @@ fn plan_key_package(
     })
 }
 
-/// Derives the DHKEM(P-256) public key `openmls` derives from `ikm`, and drops
-/// the private half (a zeroizing `HpkePrivateKey`) at once.
-fn derive_public_key(crypto: &RustCrypto, ikm: &[u8; IKM_LEN]) -> Result<[u8; 65], MlsError> {
+/// Derives the MLKEM1024-P384 public key `openmls` derives from `ikm`, and
+/// drops the private half (a zeroizing `HpkePrivateKey`) at once.
+fn derive_public_key(
+    crypto: ScpMlsCrypto,
+    ikm: &[u8; IKM_LEN],
+) -> Result<[u8; HPKE_PUBLIC_KEY_SIZE], MlsError> {
     let pair = crypto
         .derive_hpke_keypair(SCP_CIPHERSUITE.hpke_config(), ikm)
         .map_err(|e| MlsError::KeyPackageGenerationFailed(format!("HPKE key derivation: {e:?}")))?;
@@ -484,10 +499,10 @@ mod tests {
     /// A leaf key of any length but 65 bytes is a typed error, not a
     /// truncated or padded key.
     #[test]
-    fn leaf_public_key_rejects_a_non_65_byte_key() -> TestResult {
-        for len in [0, 33, 64, 66] {
+    fn leaf_public_key_rejects_a_key_of_another_length() -> TestResult {
+        for len in [0, 65, 1_664, 1_666] {
             assert!(matches!(
-                leaf_public_key(&vec![4; len]),
+                leaf_public_key::<HPKE_PUBLIC_KEY_SIZE>(&vec![4; len]),
                 Err(MlsError::ExtensionError(_))
             ));
         }
@@ -495,48 +510,28 @@ mod tests {
         Ok(())
     }
 
-    /// The `KeyPackage` bytes the attested mint builds from fixed inputs.
-    ///
-    /// Every input is fixed: the DID, the wrapping key, the leaf signer's
-    /// P-256 scalar, both IKM values, the lifetime and the attesting
-    /// Ed25519 key. P-256 leaf signing is RFC 6979 deterministic and Ed25519
-    /// is deterministic, so the TLS encoding is a function of those inputs and
-    /// of the encoders and signers `openmls` and its crypto provider run. The
-    /// fixture was captured on `openmls` 0.9.0 with `RustCrypto` 0.13, and a
-    /// dependency change that alters one byte of the published `KeyPackage`
-    /// (a capability list, an extension encoding, a signature) fails here.
+    /// A generated attested `KeyPackage` encodes in at most
+    /// [`MAX_KEY_PACKAGE_BYTES`], so [`MAX_PUBLISHED_KEY_PACKAGES`] fit one
+    /// set frame (`09-security-model.md` §9.18.16).
     #[test]
-    fn attested_key_package_bytes_match_the_golden() -> TestResult {
-        use scp_clock::TestClock;
+    fn attested_key_package_fits_the_set_frame_share() -> TestResult {
         use tls_codec::Serialize as _;
 
-        const GOLDEN_HEX: &str = include_str!("../tests/fixtures/attested_key_package_cs2.hex");
-
-        let did = DID("did:dht:z6MkGoldenAttestedKeyPackage".to_owned());
+        let did = DID("did:dht:z6MkKeyPackageSize".to_owned());
         let wrapping = scp_crypto::p256::testing::uncompressed_point_for(&did.0);
-        let credential = ScpCredential::new(did.0, None, SigningKeyId::Active)?;
-        let lifetime = key_package_lifetime(&TestClock::new(1_790_000_000));
-        let scalar = [0x42; 32];
-        let leaf_public = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&scalar)?
-            .public_key()
-            .to_uncompressed();
-        let signer = SignatureKeyPair::from_raw(
-            SCP_CIPHERSUITE.signature_algorithm(),
-            scalar.to_vec(),
-            leaf_public.to_vec(),
-        );
-        let ikm = Zeroizing::new([[0x11; IKM_LEN], [0x22; IKM_LEN]]);
-        let draft = plan_key_package(credential, &wrapping, lifetime, signer, ikm)?;
-
+        let draft = prepare_key_package(&did, &wrapping, &SystemClock)?;
         let identity = SigningKey::from_bytes(&[0x07; 32]);
         let signature = identity.sign(&draft.signing_hash()).to_bytes();
-        let (bundle, _signer, _provider) = draft.finish(signature, &identity.verifying_key())?;
-
-        let encoded = hex::encode(bundle.key_package().tls_serialize_detached()?);
-        assert_eq!(
-            encoded,
-            GOLDEN_HEX.trim(),
-            "KeyPackage bytes differ from the golden"
+        let (bundle, signer, _provider) = draft.finish(signature, &identity.verifying_key())?;
+        let leaf = bundle.key_package().leaf_node();
+        assert_eq!(leaf.signature_key().as_slice(), signer.public());
+        assert_eq!(leaf.signature_key().as_slice().len(), 2_689);
+        assert_eq!(bundle.key_package().hpke_init_key().as_slice().len(), 1_665);
+        let encoded = bundle.key_package().tls_serialize_detached()?;
+        assert!(
+            encoded.len() <= MAX_KEY_PACKAGE_BYTES,
+            "KeyPackage is {} bytes",
+            encoded.len()
         );
         Ok(())
     }
@@ -555,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_rand_rejects_a_non_32_byte_draw() -> TestResult {
+    fn replay_rand_rejects_a_draw_of_another_length() -> TestResult {
         let rand = ReplayRand::new(Zeroizing::new([[1; IKM_LEN], [2; IKM_LEN]]));
         assert_eq!(rand.random_vec(16), Err(ReplayRandError::WrongLength(16)));
         assert_eq!(rand.random_vec(64), Err(ReplayRandError::WrongLength(64)));

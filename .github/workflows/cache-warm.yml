@@ -134,7 +134,8 @@ jobs:
           PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           cargo test --doc -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-testing -p scp-core -p scp-mls -p scp-event-log -p scp-protocol -p scp-runtime -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-node -p scp-transport -p scp-mcp -p scp-media -p scp-client -p scp-relay-mock -p scp-client-wasm -p scp-relay --features scp-runtime-core/context-store,scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-node/cloud-blobs,scp-relay/cloud-blobs -- --list
-          cargo test --doc -p scp-ffi -p scp-ffi-common -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant -- --list
+          cargo test --doc -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,scp-ffi/outlet-capability-test-grant -- --list
+          cargo test --doc -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant -- --list
 
   workspace-check:
     name: Warm workspace-check
@@ -165,7 +166,8 @@ jobs:
         run: |
           PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          cargo clippy -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-testing -p scp-core -p scp-mls -p scp-event-log -p scp-protocol -p scp-runtime -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-node -p scp-transport -p scp-mcp -p scp-media -p scp-client -p scp-relay-mock -p scp-client-wasm -p scp-relay --features scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint --all-targets
+          cargo clippy -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-mls -p scp-event-log -p scp-protocol -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-transport -p scp-client -p scp-relay-mock -p scp-client-wasm --features scp-dht/production-dht,scp-identity/production-dht,scp-runtime-core/outlet-capability-test-grant,scp-runtime-core/saga-witness-test-mint,scp-runtime-messaging/outlet-capability-test-grant,scp-transport/push-store,scp-transport/redb-blob,scp-transport/sqlite-blob,scp-transport/startup,scp-transport/testing,scp-transport/webpush --all-targets
+          cargo clippy -p scp-testing -p scp-core -p scp-runtime -p scp-node -p scp-mcp -p scp-media -p scp-relay --features scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint --all-targets
           cargo clippy -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,scp-ffi/outlet-capability-test-grant --all-targets
           cargo clippy -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant --all-targets
           cargo doc --workspace --no-deps --document-private-items --features scp-runtime-core/context-store,scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant,scp-node/cloud-blobs,scp-relay/cloud-blobs
@@ -487,10 +489,11 @@ jobs:
             --language kotlin \
             --out-dir bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal
 
-  # The Gradle user home that kotlin-lint, kotlin-test, kotlin-release-jars,
-  # kotlin-android-instrumented and bridge-parity-kotlin restore read-only. Each of those sets the same
-  # GRADLE_BUILD_ACTION_CACHE_KEY_JOB, so setup-gradle keys all six on one job name and
-  # each restores the entry this job writes, one entry instead of one per job and leg.
+  # The Gradle user home that kotlin-lint, kotlin-build-properties, kotlin-test,
+  # kotlin-release-jars, kotlin-android-instrumented and bridge-parity-kotlin restore
+  # read-only. Each of those sets the same GRADLE_BUILD_ACTION_CACHE_KEY_JOB, so
+  # setup-gradle keys all of them on one job name and each restores the entry this job
+  # writes, one entry instead of one per job and leg.
   # setup-gradle saves only on the default branch.
   gradle:
     name: Warm gradle
@@ -546,6 +549,16 @@ jobs:
         with:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
           cache-cleanup: never
+          # The two android-all jars and the native runtime are 503 of the 1,065 MB that
+          # every Kotlin job restored, and kotlin-test alone reads them. The entry leaves
+          # them out, and the steps below keep them in one of their own.
+          gradle-home-cache-excludes: caches/modules-2/files-2.1/org.robolectric
+      - name: Restore the Robolectric jars
+        id: robolectric
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.gradle/caches/modules-2/files-2.1/org.robolectric
+          key: gradle-robolectric-v1-${{ hashFiles('bindings/kotlin/gradle/verification-metadata.xml', 'bindings/kotlin/scp-kt-android/build.gradle.kts') }}
       # Resolves every configuration of every project (the ktlint and detekt tool
       # classpaths among them), and compiles and packages what kotlin-test,
       # kotlin-release-jars, kotlin-android-instrumented and kotlin-lint build, so the
@@ -569,6 +582,13 @@ jobs:
           bindings/kotlin/gradlew -p bindings/python/tests/bridge_parity/helpers/kotlin_bridge_runner
           --init-script "$GITHUB_WORKSPACE/.github/gradle/warm-dependency-cache.gradle"
           warmDependencyCache installDist --no-daemon --build-cache -Pscp.uniffi.prebuiltBindings=true
+      # setup-gradle deletes the directory in its post step, after this one.
+      - name: Save the Robolectric jars
+        if: github.ref == 'refs/heads/main' && steps.robolectric.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.gradle/caches/modules-2/files-2.1/org.robolectric
+          key: ${{ steps.robolectric.outputs.cache-primary-key }}
 
   optional-features:
     name: Warm optional-features

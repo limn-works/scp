@@ -72,7 +72,8 @@ async function connect(params: { did: string; url: string; contextId: string }):
   // injected ports — the SDK never reaches for a hidden default. `did` is
   // pre-provisioned; the browser tier does not mint DIDs in-tab (ADR-057).
   const custody = WebCryptoCustody.create({ did: params.did });
-  const storage = await IndexedDbStorage.open();
+  // The store's Web Locks lock keeps every other tab and worker out of it.
+  const storage = await IndexedDbStorage.open({ locks: navigator.locks });
 
   // The managed transport wires the inbound pump + reconnect for you: on every
   // (re)open it re-drives SUBSCRIBEs; on every relay frame it feeds the driver.

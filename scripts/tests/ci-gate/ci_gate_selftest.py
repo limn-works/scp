@@ -462,10 +462,11 @@ nothing:
                runs the build command in its own step, before the first step
                that runs the suite.
   group-partition
-               CI runs `--group docs` on every pull request and `--group rest`
-               only under the `code` output, so a check missing from GROUPS
-               would run in no job and a check in both would run twice. The
-               assertion fails unless the two groups name every check in
+               CI runs `--group docs` on every pull request, `--group paths`
+               when it adds or deletes a file or touches code, and `--group
+               rest` only under the `code` output, so a check missing from
+               GROUPS would run in no job and a check in two would run twice.
+               The assertion fails unless the groups name every check in
                CHECKS exactly once.
 
 Assertions over an aggregate's verdict read which jobs a scenario selects out
@@ -474,7 +475,7 @@ that expectation by calling `evaluate` in scripts/ci-aggregate-result.py, the
 same function whose verdict they then judged, so each one agreed with that
 function however it behaved.
 
-Run: python3 scripts/tests/ci-gate/ci_gate_selftest.py [--group docs|rest|all]
+Run: python3 scripts/tests/ci-gate/ci_gate_selftest.py [--group docs|paths|rest|all]
 """
 
 from __future__ import annotations
@@ -992,6 +993,7 @@ NOT_ON_PUSH_FILTER_JOBS = (
     "fail-closed-pre-rotation",
     "fuzz-build",
     "kotlin-android-instrumented",
+    "kotlin-build-properties",
     "kotlin-lint",
     "kotlin-release-jars",
     "kotlin-test",
@@ -1075,6 +1077,7 @@ RUST_ONLY_RUNS = {
     "docker-image-cache": True,
     "fuzz-build": False,
     "kotlin-android-instrumented": False,
+    "kotlin-build-properties": False,
     "kotlin-lint": False,
     "kotlin-release-jars": True,
     "kotlin-test": True,
@@ -2228,44 +2231,65 @@ def no_cargo_gradle_calls(job: dict) -> list[str]:
     ]
 
 
-def passes_no_daemon(line: str) -> bool:
-    """Report whether one `./gradlew` command line passes --no-daemon."""
-    return "--no-daemon" in line.split()
+NO_CARGO_REGISTRY = "-Dorg.gradle.daemon.registry.base=$RUNNER_TEMP/no-cargo-daemons"
 
 
-def check_no_cargo_gradle_calls_skip_the_daemon(jobs: dict) -> None:
-    """kotlin-lint's cargo-free Gradle calls run without the shared daemon.
+def reads_no_cargo_registry(line: str) -> bool:
+    """Report whether one `./gradlew` command line names the cargo-free daemon registry."""
+    return NO_CARGO_REGISTRY in line.replace('"', "").split()
+
+
+def no_cargo_daemon_gaps(job: dict) -> list[str]:
+    """Name each way a call with cargo off PATH could reach a daemon started with cargo.
+
+    A Gradle client reuses only a daemon its registry lists, so the calls are safe while
+    each reads the cargo-free registry and no other line of the job touches it.
+    """
+    calls = no_cargo_gradle_calls(job)
+    gaps = [
+        f"{line[:58]} does not name {NO_CARGO_REGISTRY}"
+        for line in calls
+        if not reads_no_cargo_registry(line)
+    ]
+    for step in job.get("steps", []):
+        for line in logical_lines(step.get("run", "")):
+            if "no-cargo-daemons" in line and line not in calls:
+                gaps.append(f"{line[:58]} names the cargo-free registry with cargo on PATH")
+    return gaps
+
+
+def check_no_cargo_gradle_calls_use_their_own_daemon(jobs: dict) -> None:
+    """kotlin-build-properties' cargo-free Gradle calls reuse no daemon that has cargo.
 
     CRITERION: a Gradle daemon that an earlier step started can resolve `cargo`
     against the PATH it started with, so a call that reuses it can reach the
-    `cargo metadata` fallback whatever PATH the shell passes. Each call that
-    strips cargo from PATH passes --no-daemon, and stripping the flag from each
-    one fails the predicate.
+    `cargo metadata` fallback whatever PATH the shell passes. Each call that strips
+    cargo from PATH names a daemon registry that only such calls name. Dropping the
+    registry from a call, and naming it in a call that has cargo, each fail.
     """
-    calls = no_cargo_gradle_calls(jobs["kotlin-lint"])
+    job = jobs["kotlin-build-properties"]
+    calls = no_cargo_gradle_calls(job)
     check(
-        "kotlin-lint runs ./gradlew with cargo off PATH",
+        "kotlin-build-properties runs ./gradlew with cargo off PATH",
         len(calls) >= 2,
         f"found {len(calls)} such calls; the skip check and the "
         f"CARGO_TARGET_DIR loop each make one",
     )
-    for line in calls:
-        check(
-            f"kotlin-lint: {line[:58]} passes --no-daemon",
-            passes_no_daemon(line),
-            "a reused daemon can resolve cargo against the PATH it started with",
-        )
-        stripped = " ".join(t for t in line.split() if t != "--no-daemon")
-        check(
-            f"kotlin-lint: {line[:40]} with --no-daemon removed -> reported",
-            not passes_no_daemon(stripped),
-            "the predicate accepted a call that reuses the daemon",
-        )
+    gaps = no_cargo_daemon_gaps(job)
     check(
-        "passes_no_daemon rejects a token that only starts with --no-daemon",
-        not passes_no_daemon("./gradlew --no-daemon-x detekt"),
-        "the predicate matched a prefix rather than the whole flag",
+        "kotlin-build-properties' cargo-free Gradle calls share no daemon with the others",
+        not gaps,
+        "; ".join(gaps),
     )
+    for line in calls:
+        dropped = {"steps": [{"run": line.replace(f'"{NO_CARGO_REGISTRY}"', "")}]}
+        with_cargo = {"steps": [{"run": line.replace(NO_CARGO_PATH, "")}]}
+        for what, planted in (("its registry", dropped), ("PATH", with_cargo)):
+            check(
+                f"kotlin-build-properties: {line[:40]} without {what} -> reported",
+                planted["steps"][0]["run"] != line and bool(no_cargo_daemon_gaps(planted)),
+                "the check accepted a call that can reuse a daemon started with cargo",
+            )
 
 
 def check_workspace_and_rustdoc_readers(documents: list[tuple[Path, dict]]) -> None:
@@ -10123,7 +10147,14 @@ RUST_TEST_SHARDS = (
         "serde_json/unbounded_depth,scp-core/outlet-capability-test-grant,"
         "tokio/test-util,scp-runtime/outlet-capability-test-grant,"
         "scp-runtime/saga-witness-test-mint,scp-platform/filesystem,"
-        "scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing"
+        "scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing --partition count:1/2"
+    ),
+    (
+        f"{NEXTEST} -p scp-testing --features openmls_basic_credential/test-utils,"
+        "serde_json/unbounded_depth,scp-core/outlet-capability-test-grant,"
+        "tokio/test-util,scp-runtime/outlet-capability-test-grant,"
+        "scp-runtime/saga-witness-test-mint,scp-platform/filesystem,"
+        "scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing --partition count:2/2"
     ),
     (
         f"{NEXTEST} -p scp-platform --features scp-platform/file,scp-platform/filesystem,scp-platform/sqlite"
@@ -10142,7 +10173,15 @@ RUST_TEST_SHARDS = (
         "scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p "
         "scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,"
         "scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,"
-        "scp-sqlite-pools/testing"
+        "scp-sqlite-pools/testing --partition count:1/2"
+    ),
+    (
+        f"{NEXTEST} -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p "
+        "scp-kel -p scp-dht -p scp-identity -p scp-event-log -p "
+        "scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p "
+        "scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,"
+        "scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,"
+        "scp-sqlite-pools/testing --partition count:2/2"
     ),
     (
         f"{NEXTEST} -p scp-transport -p scp-media --features "
@@ -10200,7 +10239,8 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
         ("rust-clippy",),
         ("merge_group", "pull_request"),
         (
-            "cargo clippy -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-testing -p scp-core -p scp-mls -p scp-event-log -p scp-protocol -p scp-runtime -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-node -p scp-transport -p scp-mcp -p scp-media -p scp-client -p scp-relay-mock -p scp-client-wasm -p scp-relay --features scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint --all-targets -- -D warnings",
+            "cargo clippy -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-mls -p scp-event-log -p scp-protocol -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-transport -p scp-client -p scp-relay-mock -p scp-client-wasm --features scp-dht/production-dht,scp-identity/production-dht,scp-runtime-core/outlet-capability-test-grant,scp-runtime-core/saga-witness-test-mint,scp-runtime-messaging/outlet-capability-test-grant,scp-transport/push-store,scp-transport/redb-blob,scp-transport/sqlite-blob,scp-transport/startup,scp-transport/testing,scp-transport/webpush --all-targets -- -D warnings",
+            "cargo clippy -p scp-testing -p scp-core -p scp-runtime -p scp-node -p scp-mcp -p scp-media -p scp-relay --features scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint --all-targets -- -D warnings",
             "cargo clippy -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,scp-ffi/outlet-capability-test-grant --all-targets -- -D warnings",
             "cargo clippy -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant --all-targets -- -D warnings",
             "bash scripts/check-examples-compile.sh --part 1/3",
@@ -10304,7 +10344,8 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
         ("pull_request",),
         (
             "cargo test --doc -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-testing -p scp-core -p scp-mls -p scp-event-log -p scp-protocol -p scp-runtime -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-node -p scp-transport -p scp-mcp -p scp-media -p scp-client -p scp-relay-mock -p scp-client-wasm -p scp-relay --features scp-runtime-core/context-store,scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-node/cloud-blobs,scp-relay/cloud-blobs",
-            "cargo test --doc -p scp-ffi -p scp-ffi-common -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant",
+            "cargo test --doc -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,scp-ffi/outlet-capability-test-grant",
+            "cargo test --doc -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant",
             f"cargo doc --workspace --no-deps --document-private-items --features {DOC_FEATURES}",
         ),
     ),
@@ -12221,6 +12262,55 @@ def tracked_paths() -> list[str]:
     return [path for path in proc.stdout.decode().split("\0") if path]
 
 
+# CRITERION for the vendored-copy route: every Cargo root patches openmls_traits to
+# `vendor/openmls_traits`, so every lane that compiles the workspace compiles it. A
+# tracked path under `vendor/` is routed when each output that guards such a lane
+# (VENDOR_COMPILING_OUTPUTS) selects it, so a pull request that changes the copy alone
+# runs them.
+VENDOR_COMPILING_OUTPUTS = ("rust", "python", "typescript", "typescript-wasm", "kotlin", "swift")
+
+
+def vendor_unrouted(doc: dict, paths: list[str]) -> list[str]:
+    """Each `output: path` pair where a compiling output does not select a vendored path."""
+    gaps = []
+    vendored = [path for path in paths if path.startswith("vendor/")]
+    for output in VENDOR_COMPILING_OUTPUTS:
+        patterns = output_patterns(doc, output)
+        if isinstance(patterns, str):
+            gaps.append(patterns)
+            continue
+        gaps += [f"{output}: {path}" for path in vendored if not pattern_covers(patterns, path)]
+    return gaps
+
+
+def check_vendor_copy_routed(doc: dict, paths: list[str]) -> None:
+    check(
+        "git ls-files lists the vendored openmls_traits copy",
+        "vendor/openmls_traits/src/types.rs" in paths,
+    )
+    gaps = vendor_unrouted(doc, paths)
+    check(
+        "ci.yml: every compiling output selects every path under vendor/",
+        not gaps,
+        f"{len(gaps)} unrouted: {gaps[:20]}",
+    )
+    # Control: a toolchain filter without 'vendor/**' leaves the copy unrouted.
+    mutant = copy.deepcopy(doc)
+    step = next(
+        step
+        for step in mutant["jobs"]["changes"]["steps"]
+        if str(step.get("uses") or "").startswith("dorny/paths-filter")
+    )
+    filters = load_yaml(step["with"]["filters"])
+    check("filter toolchain lists 'vendor/**' for the mutant", "vendor/**" in filters["toolchain"])
+    filters["toolchain"] = [entry for entry in filters["toolchain"] if entry != "vendor/**"]
+    step["with"]["filters"] = yaml.safe_dump(filters)
+    check(
+        "a toolchain filter that drops vendor/** leaves vendor/openmls_traits/src/types.rs unrouted",
+        "rust: vendor/openmls_traits/src/types.rs" in vendor_unrouted(mutant, paths),
+    )
+
+
 def check_every_path_routed(doc: dict) -> None:
     paths = tracked_paths()
     check("git ls-files lists this checkout's own ci.yml", ".github/workflows/ci.yml" in paths)
@@ -12262,6 +12352,7 @@ def check_every_path_routed(doc: dict) -> None:
         "a `code` filter that drops .docs/migration/** reports .docs/migration/phase-4.md",
         ".docs/migration/phase-4.md" in unrouted_paths(mutant, paths),
     )
+    check_vendor_copy_routed(doc, paths)
     sources = crate_sources(paths)
     reads = rust_test_reads(sources, paths)
     # Controls for the scan: a read on one line, a read whose literal continues past a
@@ -12974,7 +13065,7 @@ SCRIPT_UNREAD = re.compile(
 SCRIPT_READS_ROUTED_ELSEWHERE = {
     "scripts/tests/ci-gate/ci_gate_selftest.py": (
         "names paths as data for its checks; its `docs` group, which job docs-checks runs on "
-        "every event, holds each check that reads prose"
+        "every event, holds each check that reads prose, and its `paths` group each that lists it"
     ),
 }
 # A (script, token) pair that names a path the script creates in a scratch repository, or
@@ -15227,6 +15318,7 @@ def check_android_sdk_keeps_only_the_pinned_revision() -> None:
             f"held_by_image returned {held_rc!r}",
         )
     check_android_sdk_main_against_a_planted_root()
+    check_android_sdk_extract()
 
 
 def run_android_sdk_main(
@@ -15335,6 +15427,67 @@ def run_android_sdk_main(
 
 
 PLANTED_REVISION = "3.1"
+
+
+def check_android_sdk_extract() -> None:
+    """install.py's extract keeps modes, links and bytes, and refuses a bad archive."""
+    import stat
+    import zipfile
+
+    installer = load_module("android_sdk_install_extract", ANDROID_SDK_INSTALLER)
+    chunk = installer.CHUNK
+    # A hole in the middle, at the end, and a tail shorter than one chunk.
+    image = b"a" * chunk + bytes(2 * chunk) + b"b" * 7 + bytes(chunk)
+    members = {
+        "pkg/": (stat.S_IFDIR | 0o755, b""),
+        "pkg/bin/tool": (stat.S_IFREG | 0o755, b"#!/bin/sh\n"),
+        "pkg/bin/alias": (stat.S_IFLNK | 0o777, b"tool"),
+        "pkg/system.img": (stat.S_IFREG | 0o644, image),
+        "pkg/zeros.img": (stat.S_IFREG | 0o644, bytes(3 * chunk)),
+        "pkg/empty": (stat.S_IFREG | 0o644, b""),
+    }
+
+    def write(path: Path, entries: dict) -> None:
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, (mode, data) in entries.items():
+                info = zipfile.ZipInfo(name)
+                info.external_attr = mode << 16
+                info.compress_type = zipfile.ZIP_DEFLATED
+                archive.writestr(info, data)
+
+    def refusal(archive: Path, into: Path) -> str:
+        into.mkdir()
+        try:
+            installer.extract(archive, into)
+        except Exception as raised:  # noqa: BLE001 - the type is the result compared
+            return type(raised).__name__
+        return "none"
+
+    with tempfile.TemporaryDirectory() as scratch:
+        good, out = Path(scratch, "good.zip"), Path(scratch, "out")
+        write(good, members)
+        error = refusal(good, out)
+        check("install.py extract unpacks a planted archive", error == "none", error)
+        for name, (mode, data) in members.items():
+            path = out / name
+            if stat.S_ISDIR(mode):
+                held = path.is_dir()
+            elif stat.S_ISLNK(mode):
+                held = path.is_symlink() and os.readlink(path) == data.decode()
+            else:
+                held = path.read_bytes() == data and path.stat().st_mode == mode
+            check(f"install.py extract keeps {name}'s bytes, mode and kind", held, f"{path}")
+        for index, name in enumerate(("../outside", "/outside", "pkg/../../outside")):
+            bad = Path(scratch, f"bad{index}.zip")
+            write(bad, {name: (stat.S_IFREG | 0o644, b"x")})
+            got = refusal(bad, Path(scratch, f"bad{index}"))
+            check(f"install.py extract refuses a member named {name}", got == "InstallError", got)
+        stored = Path(scratch, "corrupt.zip")
+        with zipfile.ZipFile(stored, "w") as archive:
+            archive.writestr("pkg/data", b"payload-bytes")
+        stored.write_bytes(stored.read_bytes().replace(b"payload-bytes", b"payl0ad-bytes"))
+        got = refusal(stored, Path(scratch, "corrupt"))
+        check("install.py extract refuses a member whose CRC-32 differs", got == "BadZipFile", got)
 
 
 def check_android_sdk_main_against_a_planted_root() -> None:
@@ -17718,8 +17871,8 @@ def run_private_items(inputs: Inputs) -> None:
 
 def run_no_cargo_gradle(inputs: Inputs) -> None:
     jobs = inputs.jobs
-    print("no-cargo-gradle — kotlin-lint's cargo-free Gradle calls skip the daemon")
-    check_no_cargo_gradle_calls_skip_the_daemon(jobs)
+    print("no-cargo-gradle — kotlin-build-properties' cargo-free Gradle calls use their own daemon")
+    check_no_cargo_gradle_calls_use_their_own_daemon(jobs)
 
 
 def run_merge_queue(inputs: Inputs) -> None:
@@ -18701,15 +18854,17 @@ CHECKS: dict[str, Callable[[Inputs], None]] = {
     "module-names": run_module_names,
 }
 
-# CRITERION for GROUPS: a check belongs to `docs` when a file outside the `code`
-# output's patterns can change its verdict — it opens such a file (any root-level
-# `*.md`, anything under `.docs/` or `.claude/`, a `*.md` under `docs/guides/`), or
-# it lists tracked paths, which a prose-only change adds to or removes from. Job
+# CRITERION for GROUPS: a check belongs to `docs` or `paths` when a file outside the `code`
+# output's patterns can change its verdict: to `docs` when it opens such a file (any
+# root-level `*.md`, anything under `.docs/` or `.claude/`, a `*.md` under `docs/guides/`),
+# and to `paths` when it only lists tracked paths, which a prose-only change adds to or
+# removes from. Job
 # ci-workflow-selftest runs `rest` under `needs.changes.outputs.code == 'true'`,
 # so a prose-only pull request skips it; a check in `rest` that read prose would
 # then let that pull request merge without the check ever reading the change.
-# Job docs-checks runs `docs` on every pull request. Every other
-# check opens only `.github/workflows/*`, `scripts/**`, `Cargo.toml` files and
+# Job docs-checks runs `docs` on every pull request, and `paths` on every one but a
+# prose-only change that adds and deletes no file; scripts/tests/ci-parallel fails when a
+# `paths` check opens prose. Every other check opens only `.github/workflows/*`, `scripts/**`, `Cargo.toml` files and
 # `crates/**`, which the `code` output selects. The docs checks:
 #   doc-command  `git ls-files '*.md'` and the text of every Markdown file it
 #                lists, to compare each documented `cargo doc` with job rust-doc.
@@ -18718,7 +18873,8 @@ CHECKS: dict[str, Callable[[Inputs], None]] = {
 #   binding-reads, script-reads
 #                the same listing, against what those tests read.
 GROUPS: dict[str, tuple[str, ...]] = {
-    "docs": ("doc-command", "prose-route", "binding-reads", "script-reads"),
+    "docs": ("doc-command",),
+    "paths": ("prose-route", "binding-reads", "script-reads"),
     "rest": (
         "timeout",
         "action-ref",
@@ -18774,15 +18930,15 @@ GROUPS: dict[str, tuple[str, ...]] = {
 def group_partition_gaps(
     checks: dict[str, Callable[[Inputs], None]], groups: dict[str, tuple[str, ...]]
 ) -> list[str]:
-    """Return each way `groups` fails to split `checks` into `docs` and `rest`.
+    """Return each way `groups` fails to split `checks`.
 
-    CRITERION: CI runs `--group docs` in one job and `--group rest` in another, so
-    a check in neither group runs in no job, and a check in both runs twice. The
-    two groups together must name every check, each exactly once.
+    CRITERION: CI runs `--group docs` and `--group paths` in one job and `--group rest`
+    in another, so a check in no group runs in no job, and a check in two runs twice. The
+    groups together must name every check, each exactly once.
     """
     gaps = []
-    if set(groups) != {"docs", "rest"}:
-        gaps.append(f"groups are {sorted(groups)}, not ['docs', 'rest']")
+    if set(groups) != {"docs", "paths", "rest"}:
+        gaps.append(f"groups are {sorted(groups)}, not ['docs', 'paths', 'rest']")
     assigned = [name for names in groups.values() for name in names]
     gaps += [f"{name} is in no group" for name in checks if name not in assigned]
     gaps += [f"{name} names no check" for name in sorted(set(assigned) - set(checks))]
@@ -18796,21 +18952,21 @@ def group_partition_gaps(
 def check_group_partition() -> None:
     gaps = group_partition_gaps(CHECKS, GROUPS)
     check(
-        "docs ∪ rest is every check, and docs ∩ rest is empty",
+        "the groups hold every check, and no check twice",
         not gaps,
         "; ".join(gaps),
     )
-    # Controls: a check registered in neither group, and one in both, each report.
+    # Controls: a check registered in no group, and one in two, each report.
     planted = {**CHECKS, "planted-unassigned": lambda _inputs: None}
     check(
-        "a check registered in neither group is reported",
+        "a check registered in no group is reported",
         "planted-unassigned is in no group" in group_partition_gaps(planted, GROUPS),
         f"{group_partition_gaps(planted, GROUPS)}",
     )
     shared = GROUPS["rest"][0]
-    overlap = {"docs": (*GROUPS["docs"], shared), "rest": GROUPS["rest"]}
+    overlap = {**GROUPS, "docs": (*GROUPS["docs"], shared)}
     check(
-        "a check registered in both groups is reported",
+        "a check registered in two groups is reported",
         f"{shared} is in more than one group" in group_partition_gaps(CHECKS, overlap),
         f"{group_partition_gaps(CHECKS, overlap)}",
     )
@@ -18846,12 +19002,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--group",
-        choices=("docs", "rest", "all"),
+        choices=("docs", "paths", "rest", "all"),
         default="all",
         help="run the checks GROUPS names under this group; `all` runs every check",
     )
     group = parser.parse_args(argv).group
-    print("group-partition — `--group docs` and `--group rest` run every check once")
+    print("group-partition — the groups together run every check once")
     check_group_partition()
     inputs = load_inputs()
     selected = [

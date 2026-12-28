@@ -5,18 +5,34 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   AttestationError,
+  type ClassifiedOutletError,
   ContextError,
   CryptoError,
   EconomyError,
   GovernanceError,
   IdentityError,
+  InvalidGrant,
   McpError,
   mapBridgeError,
   mapSagaError,
+  OutletAuthorizationError,
+  OutletEconomicError,
   OutletError,
+  OutletErrorClass,
+  OutletExecutionError,
+  OutletGovernanceError,
+  OutletInputError,
+  OutletOutputError,
+  OutletProtocolError,
+  OutletTransportError,
+  outletErrorDescriptor,
   PermissionError,
+  redactPii,
   SagaAbortedError,
   SagaBusyError,
   SagaNeedsRepairError,
@@ -27,6 +43,7 @@ import {
   ValidationError,
 } from "../src/errors";
 import { wrapBridgeErrors } from "../src/internal/bridge";
+import { type CatalogKey, Credit, catalogKey } from "../src/outlets";
 
 describe("ScpError hierarchy", () => {
   it("ScpError is the root error class", () => {
@@ -616,5 +633,550 @@ describe("mapSagaError", () => {
     const err = mapSagaError(new Error("[SCP-SAGA-13066] saga busy: no suffix"));
     expect(err).toBeInstanceOf(SagaBusyError);
     expect((err as SagaBusyError).contendedContext).toBe("");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Outlet error taxonomy (spec 05 §5.4.4): the eight class types, the bridge
+// mapping, the descriptor round-trip over the shared conformance fixtures, PII
+// redaction, InvalidGrant and CatalogKey.
+// ---------------------------------------------------------------------------
+
+/** The repository root, three levels above this file. */
+const REPO_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
+
+/** The cross-SDK outlet error fixtures every SDK round-trips. */
+const OUTLET_FIXTURES = join(REPO_ROOT, "tests/conformance/vectors/outlet_error_fixtures.json");
+
+type FixtureEntry = Record<string, unknown> & { code: string; slug: string; class: string };
+
+interface BridgeMessageEntry {
+  name: string;
+  message: string;
+  code: string;
+  class: string | null;
+  slug: string | null;
+}
+
+interface FixtureFile {
+  fixtures: FixtureEntry[];
+  malformed: FixtureEntry[];
+  supplementary: FixtureEntry[];
+  malformed_descriptor: (FixtureEntry & { rule: string })[];
+  bridge_messages: BridgeMessageEntry[];
+  bridge_envelopes: { napi: string; pyo3: string };
+  redaction: { text: string; redacted: string }[];
+}
+
+/**
+ * Parses `text` as JSON, turning each integer literal that a `number` cannot
+ * hold exactly into a `bigint`, so the fixture `u64` above 2^53 keeps its value.
+ * An integer that fits stays a `number`, as the SDK writes it back.
+ */
+function parseLossless(text: string): unknown {
+  const marked = text.replace(/([:[,]\s*)(\d{16,})(?=\s*[,}\]])/g, '$1"__u64:$2"');
+  return JSON.parse(marked, (_key, value: unknown) => {
+    if (typeof value !== "string" || !value.startsWith("__u64:")) {
+      return value;
+    }
+    const n = BigInt(value.slice("__u64:".length));
+    return n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n;
+  });
+}
+
+const FIXTURE_FILE = parseLossless(readFileSync(OUTLET_FIXTURES, "utf8")) as FixtureFile;
+
+/**
+ * The text the napi bridge raises for an outlet error with `code` and
+ * `message`: the fixture's `bridge_envelopes.napi`, which the napi bridge's
+ * Rust test asserts byte for byte.
+ */
+function napiRaised(code: string, message: string): Error {
+  return new Error(
+    FIXTURE_FILE.bridge_envelopes.napi.replace("{code}", code).replace("{message}", message),
+  );
+}
+
+/** The fixture keys that mark an entry and are not descriptor fields. */
+const MARKER_KEYS = new Set(["name", "malformed", "supplementary", "rule"]);
+
+function descriptorOf(entry: FixtureEntry): FixtureEntry {
+  return Object.fromEntries(
+    Object.entries(entry).filter(([key]) => !MARKER_KEYS.has(key)),
+  ) as FixtureEntry;
+}
+
+/** The class type each wire class name selects. */
+const CLASS_TYPES: Record<string, abstract new (...args: never[]) => OutletError> = {
+  protocol: OutletProtocolError,
+  authorization: OutletAuthorizationError,
+  input: OutletInputError,
+  execution: OutletExecutionError,
+  output: OutletOutputError,
+  economic: OutletEconomicError,
+  transport: OutletTransportError,
+  governance: OutletGovernanceError,
+};
+
+/** The static tag guard each wire class name selects. */
+const GUARDS: Record<string, (err: unknown) => boolean> = {
+  protocol: OutletError.isOutletProtocolError,
+  authorization: OutletError.isOutletAuthorizationError,
+  input: OutletError.isOutletInputError,
+  execution: OutletError.isOutletExecutionError,
+  output: OutletError.isOutletOutputError,
+  economic: OutletError.isOutletEconomicError,
+  transport: OutletError.isOutletTransportError,
+  governance: OutletError.isOutletGovernanceError,
+};
+
+/** Runs `f` and returns the `ValidationError` it throws; fails when it throws none or another type. */
+function refusal(f: () => unknown): ValidationError {
+  try {
+    f();
+  } catch (e) {
+    expect(e).toBeInstanceOf(ValidationError);
+    return e as ValidationError;
+  }
+  throw new Error("expected a ValidationError, none was thrown");
+}
+
+/** Asserts `err` is the class type and passes only the guard `wireClass` names. */
+function expectClass(err: unknown, wireClass: string): void {
+  const type = CLASS_TYPES[wireClass];
+  if (type === undefined) {
+    throw new Error(`fixture names unknown class ${wireClass}`);
+  }
+  expect(err).toBeInstanceOf(type);
+  expect(err).toBeInstanceOf(OutletError);
+  for (const [name, guard] of Object.entries(GUARDS)) {
+    expect([name, guard(err)]).toEqual([name, name === wireClass]);
+  }
+}
+
+function fixtureNamed(name: string): FixtureEntry {
+  const all = [...FIXTURE_FILE.fixtures, ...FIXTURE_FILE.supplementary];
+  const entry = all.find((e) => e.name === name);
+  if (entry === undefined) {
+    throw new Error(`no fixture named ${name}`);
+  }
+  return entry;
+}
+
+describe("outlet error descriptor round-trip (spec 05 §5.4.4)", () => {
+  it("loads every section of the fixture file", () => {
+    expect(FIXTURE_FILE.fixtures.length).toBeGreaterThanOrEqual(30);
+    expect(FIXTURE_FILE.malformed).toHaveLength(8);
+    expect(FIXTURE_FILE.supplementary.length).toBeGreaterThanOrEqual(2);
+    expect(FIXTURE_FILE.malformed_descriptor.length).toBeGreaterThan(0);
+    expect(FIXTURE_FILE.bridge_messages.length).toBeGreaterThan(0);
+    // The lossless loader kept the u64 above 2^53.
+    const timeout = fixtureNamed("supp--execution-timeout-large-u64").detail as {
+      elapsed_ms: unknown;
+    };
+    expect(timeout.elapsed_ms).toBe(9007199254740993n);
+  });
+
+  it("writes every fixture and supplementary descriptor back field for field", () => {
+    for (const entry of [...FIXTURE_FILE.fixtures, ...FIXTURE_FILE.supplementary]) {
+      const descriptor = descriptorOf(entry);
+      const err = OutletError.fromDescriptor(descriptor);
+      expect([entry.name, outletErrorDescriptor(err)]).toEqual([entry.name, descriptor]);
+      expectClass(err, entry.class);
+      expect(err.code).toBe(entry.code);
+      expect(err.slug).toBe(entry.slug);
+    }
+  });
+
+  it("round-trips every supplementary entry, its source chain included", () => {
+    const withChain = FIXTURE_FILE.supplementary.filter((e) => e.source_chain !== undefined);
+    // The one-, three- and sixteen-hop chains.
+    expect(
+      withChain.map((e) => (e.source_chain as unknown[]).length).sort((a, b) => a - b),
+    ).toEqual([1, 3, 16]);
+    for (const entry of FIXTURE_FILE.supplementary) {
+      const descriptor = descriptorOf(entry);
+      const err = OutletError.fromDescriptor(descriptor);
+      expect([entry.name, outletErrorDescriptor(err)]).toEqual([entry.name, descriptor]);
+      const chain = entry.source_chain as
+        | { context_id: string; hop_index: number; wrapped_code: string }[]
+        | undefined;
+      expect([entry.name, err.sourceChain]).toEqual([
+        entry.name,
+        chain?.map((h) => ({
+          contextId: h.context_id,
+          hopIndex: h.hop_index,
+          wrappedCode: h.wrapped_code,
+        })),
+      ]);
+    }
+  });
+
+  it("refuses every malformed_descriptor entry with SCP-VALID-7005", () => {
+    for (const entry of FIXTURE_FILE.malformed_descriptor) {
+      const err = refusal(() => OutletError.fromDescriptor(descriptorOf(entry)));
+      expect([entry.name, entry.rule, err.code]).toEqual([
+        entry.name,
+        entry.rule,
+        "SCP-VALID-7005",
+      ]);
+    }
+  });
+
+  it("keeps the supplementary panic hash bytes and the u64 above 2^53", () => {
+    const panic = OutletError.fromDescriptor(
+      descriptorOf(fixtureNamed("supp--execution-panic-hash-bytes")),
+    );
+    expect(panic.detail).toEqual({
+      shape: "ExecutionPanic",
+      panicLocationHash: Uint8Array.from({ length: 32 }, (_, i) => i),
+    });
+    const timeout = OutletError.fromDescriptor(
+      descriptorOf(fixtureNamed("supp--execution-timeout-large-u64")),
+    );
+    expect(timeout.detail).toEqual({ shape: "ExecutionTimeout", elapsedMs: 9007199254740993n });
+  });
+
+  it("refuses every malformed descriptor, one detail shape mismatch per class", () => {
+    const classes = new Set<string>();
+    for (const entry of FIXTURE_FILE.malformed) {
+      classes.add(entry.class);
+      const descriptor = descriptorOf(entry);
+      expect(refusal(() => OutletError.fromDescriptor(descriptor)).code).toBe("SCP-VALID-7005");
+      // The detail alone makes the descriptor malformed.
+      const { detail: _detail, ...withoutDetail } = descriptor;
+      expect(OutletError.fromDescriptor(withoutDetail)).toBeInstanceOf(CLASS_TYPES[entry.class]);
+    }
+    expect(classes.size).toBe(8);
+  });
+
+  it("refuses a class that does not own its code's range", () => {
+    const denied = descriptorOf(fixtureNamed("scp-outlet-6110--authorization.denied"));
+    expect(() => OutletError.fromDescriptor({ ...denied, code: "SCP-OUTLET-6120" })).toThrow(
+      ValidationError,
+    );
+    // 6180..6199 is reserved: no class owns it.
+    const governance = descriptorOf(
+      fixtureNamed("scp-outlet-6170--governance.outlet-deregistered"),
+    );
+    expect(() => OutletError.fromDescriptor({ ...governance, code: "SCP-OUTLET-6180" })).toThrow(
+      ValidationError,
+    );
+  });
+
+  it("refuses an unknown class, an unknown field, a lossy u64 and a malformed nonce", () => {
+    const denied = descriptorOf(fixtureNamed("scp-outlet-6110--authorization.denied"));
+    const timeout = descriptorOf(fixtureNamed("supp--execution-timeout-large-u64"));
+    const malformed: unknown[] = [
+      { ...denied, class: "network" },
+      { ...denied, extra: 1 },
+      { ...timeout, detail: { shape: "execution-timeout", elapsed_ms: 2 ** 53 + 2 } },
+      { ...denied, pad_nonce: "00" },
+      { ...denied, pad_nonce: "A".repeat(32) },
+      { ...denied, slug: "Authorization.Denied" },
+      { ...denied, retry: { policy: "sometimes" } },
+      null,
+      "SCP-OUTLET-6110",
+    ];
+    for (const descriptor of malformed) {
+      expect(refusal(() => OutletError.fromDescriptor(descriptor)).code).toBe("SCP-VALID-7005");
+    }
+  });
+});
+
+/** Asserts the fields a bridge message never carries are absent, not defaulted. */
+function expectFieldsAbsent(label: string, err: OutletError): void {
+  expect([
+    label,
+    err.retry,
+    err.detail,
+    err.sourceChain,
+    err.padNonce,
+    err.registrationEventId,
+  ]).toEqual([label, undefined, undefined, undefined, undefined, undefined]);
+}
+
+describe("outlet bridge errors map to their spec 05 §5.4.4 class", () => {
+  it("builds the class type for every fixture's code and slug", () => {
+    for (const entry of FIXTURE_FILE.fixtures) {
+      // The napi envelope around the Rust `ContextError::Outlet` display
+      // `[{code}] {class}: {slug}`.
+      const err = mapBridgeError(
+        napiRaised(entry.code, `[${entry.code}] ${entry.class}: ${entry.slug}`),
+      );
+      expectClass(err, entry.class);
+      const classified = err as ClassifiedOutletError;
+      expect([entry.name, classified.code, classified.slug]).toEqual([
+        entry.name,
+        entry.code,
+        entry.slug,
+      ]);
+      expectFieldsAbsent(String(entry.name), classified);
+    }
+  });
+
+  it("maps every bridge_messages entry as the napi bridge raises it", () => {
+    for (const entry of FIXTURE_FILE.bridge_messages) {
+      const err = mapBridgeError(napiRaised(entry.code, entry.message));
+      expect([entry.name, (err as ScpError).code]).toEqual([entry.name, entry.code]);
+      if (entry.class === null) {
+        expect([entry.name, err.constructor]).toEqual([entry.name, OutletError]);
+        expect([entry.name, (err as OutletError).class]).toEqual([entry.name, undefined]);
+        expect([entry.name, (err as OutletError).slug]).toEqual([entry.name, undefined]);
+      } else {
+        expectClass(err, entry.class);
+        expect([entry.name, (err as OutletError).slug ?? null]).toEqual([entry.name, entry.slug]);
+      }
+      expectFieldsAbsent(entry.name, err as OutletError);
+    }
+  });
+
+  it("keeps the stream-open rejection render generic, because it is not the outlet surface", () => {
+    const err = mapBridgeError(
+      new Error(
+        "[SCP-OUTLET-6110] outlet error: outlet stream open rejected (SCP-OUTLET-6110): authorization.denied",
+      ),
+    );
+    expect(err.constructor).toBe(OutletError);
+    expect([err.code, (err as OutletError).class, (err as OutletError).slug]).toEqual([
+      "SCP-OUTLET-6110",
+      undefined,
+      undefined,
+    ]);
+  });
+
+  it("keeps the generic OutletError for a code outside the class ranges or a message naming no slug", () => {
+    const generic = [
+      "[SCP-OUTLET-6036] outlet error: registration unavailable",
+      "[SCP-OUTLET-6180] outlet error: [SCP-OUTLET-6180] governance: governance.reserved",
+      // 6111 is unallocated inside the Authorization range: no default retry.
+      "[SCP-OUTLET-6111] outlet error: [SCP-OUTLET-6111] authorization: authorization.denied",
+      // No `{class}: {slug}` surface.
+      "[SCP-OUTLET-6110] outlet error: permission denied",
+      // The surface names another class than the code's range.
+      "[SCP-OUTLET-6110] outlet error: [SCP-OUTLET-6110] input: input.schema-violation",
+      // The surface names another code.
+      "[SCP-OUTLET-6110] outlet error: [SCP-OUTLET-6114] authorization: authorization.denied",
+    ];
+    for (const message of generic) {
+      const err = mapBridgeError(new Error(message));
+      expect([message, err.constructor]).toEqual([message, OutletError]);
+      expect([message, (err as OutletError).class]).toEqual([message, undefined]);
+      expectFieldsAbsent(message, err as OutletError);
+    }
+  });
+});
+
+describe("an outlet refusal that crossed the napi-rs bridge", () => {
+  // The napi-rs bridge throws a plain `Error` whose message is
+  // `ScpNapiError::Outlet`'s `[{code}] outlet error: {message}` around the Rust
+  // `ContextError::Outlet` display. No addon call in this repository reaches an
+  // `SCP-OUTLET-6110` refusal without an installed outlet, and every bridge
+  // refuses outlet installation with `SCP-OUTLET-6036` (SCP-342), so this test
+  // throws that exact `Error` through the production `wrapBridgeErrors` proxy
+  // every `SCP` bridge call goes through.
+  const NAPI_6110 =
+    "[SCP-OUTLET-6110] outlet error: [SCP-OUTLET-6110] authorization: authorization.denied";
+
+  async function crossBridge(): Promise<unknown> {
+    const stub = {
+      async outletInvoke(): Promise<never> {
+        throw new Error(NAPI_6110);
+      },
+    } as unknown as Parameters<typeof wrapBridgeErrors>[0];
+    const guarded = wrapBridgeErrors(stub) as unknown as { outletInvoke: () => Promise<never> };
+    return guarded.outletInvoke().catch((e: unknown) => e);
+  }
+
+  it("is an OutletAuthorizationError by instanceof and by the static guard", async () => {
+    const err = await crossBridge();
+    expect(err instanceof OutletAuthorizationError).toBe(true);
+    expect(OutletError.isOutletAuthorizationError(err)).toBe(true);
+    const typed = err as OutletAuthorizationError;
+    expect([typed.code, typed.slug, typed.class]).toEqual([
+      "SCP-OUTLET-6110",
+      "authorization.denied",
+      OutletErrorClass.Authorization,
+    ]);
+    expectFieldsAbsent("crossBridge", typed);
+  });
+
+  it("refuses descriptor export of a bridge-built error, which carries no retry policy", async () => {
+    const err = (await crossBridge()) as OutletAuthorizationError;
+    expect(refusal(() => outletErrorDescriptor(err)).code).toBe("SCP-VALID-7005");
+  });
+
+  it("the static guard reads the class tag of an error a second module copy built", () => {
+    // A second copy of this module (a dual package) builds classes this copy's
+    // `instanceof` does not recognize; the tag guard still classifies them.
+    const foreign = Object.assign(new Error("foreign"), {
+      class: OutletErrorClass.Authorization,
+      code: "SCP-OUTLET-6110",
+    });
+    expect(foreign instanceof OutletAuthorizationError).toBe(false);
+    expect(OutletError.isOutletAuthorizationError(foreign)).toBe(true);
+    expect(OutletError.isOutletInputError(foreign)).toBe(false);
+    // The tag must agree with the code's range.
+    expect(OutletError.isOutletAuthorizationError({ ...foreign, code: "SCP-OUTLET-6120" })).toBe(
+      false,
+    );
+  });
+});
+
+describe("outlet error PII redaction", () => {
+  const PII_FIXTURE = "scp-outlet-6110--authorization.denied";
+
+  it("redacts every fixture redaction text as the email and DID patterns do", () => {
+    expect(FIXTURE_FILE.redaction.length).toBeGreaterThan(20);
+    for (const { text, redacted } of FIXTURE_FILE.redaction) {
+      expect([text, redactPii(text)]).toEqual([text, redacted]);
+    }
+  });
+
+  it("parses and redacts a million repeated percent signs in linear time", () => {
+    // A backtracking email pattern tries every start in the run, which is
+    // quadratic: at this length the test would time out.
+    const percents = "%".repeat(1_000_000);
+    expect(redactPii(percents)).toBe(percents);
+    expect(redactPii(`${percents}@`)).toBe(`${percents}@`);
+    for (const message of [percents, `[SCP-OUTLET-6110] authorization: ${percents}`]) {
+      const err = mapBridgeError(napiRaised("SCP-OUTLET-6110", message));
+      expect(err.constructor).toBe(OutletError);
+      expect(err.code).toBe("SCP-OUTLET-6110");
+      expect(err.message.endsWith(percents)).toBe(true);
+    }
+  }, 5000);
+
+  it("redacts every email and every DID", () => {
+    expect(
+      redactPii("mail bob.smith+x@mail.example.org and did:web:example.com:user%20a, done"),
+    ).toBe("mail [redacted] and [redacted], done");
+  });
+
+  it("the error message and string form carry neither the email nor the DID", () => {
+    const entry = fixtureNamed(PII_FIXTURE);
+    const raw = entry.message as string;
+    expect(raw).toContain("alice@example.com");
+    expect(raw).toContain("did:key:");
+    const err = OutletError.fromDescriptor(descriptorOf(entry));
+    expect(err.message).toBe("Access denied for [redacted] acting as [redacted] on this outlet.");
+    for (const printed of [err.message, String(err), JSON.stringify(err)]) {
+      expect(printed).not.toContain("alice@example.com");
+      expect(printed).not.toContain("did:key:");
+    }
+    // No public property or method holds the raw text; the module-internal
+    // descriptor export writes back the message the error was built with.
+    expect("toDescriptor" in err).toBe(false);
+    for (const key of Object.getOwnPropertyNames(err)) {
+      expect([key, String((err as unknown as Record<string, unknown>)[key])]).not.toEqual([
+        key,
+        expect.stringContaining("alice@example.com"),
+      ]);
+    }
+    expect(outletErrorDescriptor(err).message).toBe(raw);
+  });
+
+  it("a saga terminal whose message holds a DID holds no DID on any public surface", () => {
+    const did = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+    const messages = [
+      `[SCP-SAGA-13013] saga aborted: caller ${did} re-bound to caller_did '${did}' (retry_after_ms=null)`,
+      `[SCP-SAGA-13065] saga needs repair: commit for ${did} diverged (saga_id=${did})`,
+      `[SCP-SAGA-13066] saga busy: ${did} holds the context (contended_context=${did})`,
+    ];
+    for (const message of messages) {
+      const err = mapSagaError(new Error(message));
+      expect(err).toBeInstanceOf(OutletError);
+      const surfaces = [
+        err.message,
+        String(err),
+        JSON.stringify(err),
+        err.stack ?? "",
+        ...Object.getOwnPropertyNames(err).map((key) =>
+          String((err as unknown as Record<string, unknown>)[key]),
+        ),
+      ];
+      for (const printed of surfaces) {
+        expect([message, printed]).not.toEqual([message, expect.stringContaining("did:key:")]);
+      }
+    }
+    // The base constructor redacts, so a saga terminal built directly does too.
+    const direct = new SagaAbortedError(`refused ${did}`, "SCP-SAGA-13013");
+    expect(direct.message).toBe("refused [redacted]");
+  });
+
+  it("redacts a bridge message too", () => {
+    const err = mapBridgeError(
+      new Error("[SCP-OUTLET-6001] outlet error: did:key:z6MkAbc failed for carol@example.net"),
+    );
+    expect(err.message).toBe("[SCP-OUTLET-6001] outlet error: [redacted] failed for [redacted]");
+  });
+});
+
+describe("InvalidGrant", () => {
+  it("Credit(0) raises an Input-class InvalidGrant with the registered slug", () => {
+    let caught: unknown;
+    try {
+      new Credit(0);
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(InvalidGrant);
+    expect(caught).toBeInstanceOf(OutletInputError);
+    expect(caught).toBeInstanceOf(OutletError);
+    expect(OutletError.isOutletInputError(caught)).toBe(true);
+    const grant = caught as InvalidGrant;
+    expect([grant.code, grant.slug]).toEqual(["SCP-OUTLET-6120", "input.invalid-grant"]);
+    expect([InvalidGrant.code, InvalidGrant.slug]).toEqual([
+      "SCP-OUTLET-6120",
+      "input.invalid-grant",
+    ]);
+  });
+
+  it("every out-of-range raw value raises InvalidGrant", () => {
+    for (const raw of [-1, 2 ** 32, 1.5, Number.NaN]) {
+      expect(() => new Credit(raw)).toThrow(InvalidGrant);
+    }
+  });
+});
+
+describe("CatalogKey", () => {
+  it("accepts what Rust CatalogKey::try_new accepts", () => {
+    const segment64 = `a${"b".repeat(63)}`;
+    // Four 63-byte segments and three dots: 255 bytes.
+    const key255 = Array.from({ length: 4 }, () => `a${"b".repeat(62)}`).join(".");
+    expect(key255).toHaveLength(255);
+    for (const raw of ["a", "outlet.denied", "a-1.b2-c", segment64, key255]) {
+      expect(catalogKey(raw) as string).toBe(raw);
+    }
+  });
+
+  it("refuses everything else with ValidationError", () => {
+    // Four 64-byte segments and three dots: 259 bytes.
+    const key259 = Array.from({ length: 4 }, () => `a${"b".repeat(63)}`).join(".");
+    const refused = [
+      "",
+      "A",
+      "1a",
+      "-a",
+      "a.",
+      ".a",
+      "a..b",
+      "a_b",
+      "a.1b",
+      "a\n",
+      `a${"b".repeat(64)}`,
+      key259,
+      "é",
+    ];
+    for (const raw of refused) {
+      expect(() => catalogKey(raw)).toThrow(ValidationError);
+    }
+  });
+
+  it("a raw string is not a CatalogKey", () => {
+    const takesKey = (key: CatalogKey): string => key;
+    // @ts-expect-error a raw string is not a CatalogKey; build one with catalogKey()
+    expect(takesKey("outlet.denied")).toBe("outlet.denied");
+    expect(takesKey(catalogKey("outlet.denied"))).toBe("outlet.denied");
   });
 });

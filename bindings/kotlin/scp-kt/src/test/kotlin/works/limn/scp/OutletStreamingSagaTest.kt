@@ -261,11 +261,11 @@ class StreamingSagaHandleTest {
         }
 
     @Test
-    fun `stream without End raises OutletProtocolException`() =
+    fun `stream without End raises OutletProtocolError`() =
         runTest {
             val native = FakeSagaNative(listOf(sagaDataChunk(0, sagaObj("n", 0))))
             val handle = sagaHandle(native)
-            assertFailsWith<OutletProtocolException> { handle.aggregate() }
+            assertFailsWith<OutletProtocolError> { handle.aggregate() }
         }
 
     @Test
@@ -303,7 +303,7 @@ class StreamingSagaHandleTest {
             native.firstPollStarted.await()
 
             // Second CONCURRENT driver: the shared drain is single-consumer.
-            assertFailsWith<OutletProtocolException> { handle.asFlow().first() }
+            assertFailsWith<OutletProtocolError> { handle.asFlow().first() }
 
             gate.complete(Unit)
             job.join()

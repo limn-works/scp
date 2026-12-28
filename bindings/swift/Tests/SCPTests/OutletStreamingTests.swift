@@ -28,8 +28,8 @@ final class OutletStreamingTests: XCTestCase {
 
     func testZeroThrowsInvalidGrant() {
         XCTAssertThrowsError(try Credit(0)) { error in
-            guard case OutletError.invalidGrant = error else {
-                return XCTFail("expected OutletError.invalidGrant, got \(error)")
+            guard case OutletError.outletInputError(.invalidGrant) = error else {
+                return XCTFail("expected OutletInputFailure.invalidGrant, got \(error)")
             }
         }
         // Negative / >= 2**32 are unrepresentable as UInt32 — the type rejects
@@ -182,6 +182,43 @@ final class OutletStreamingTests: XCTestCase {
         }
     }
 
+    /// A terminal `Error` chunk goes through the bridge translation: a chunk
+    /// whose whole message is `[<code>] <class>: <slug>` throws the
+    /// ``OutletError`` case, and any other chunk throws `ScpError.Outlet` with
+    /// the DID and email address redacted (`.docs/standards/sdk-common.md`,
+    /// outlet error contract).
+    func testErrorTerminalIsTranslatedAndRedacted() async throws {
+        let typed = try FakeNative(chunks: [
+            errorChunk(0, code: "SCP-OUTLET-6130", message: "[SCP-OUTLET-6130] execution: execution.handler-panic")
+        ])
+        do {
+            _ = try await invoke(typed).aggregate()
+            XCTFail("expected a terminal-error throw")
+        } catch let OutletError.outletExecutionError(info) {
+            XCTAssertEqual(info.code, "SCP-OUTLET-6130")
+            XCTAssertEqual(info.slug, "execution.handler-panic")
+            XCTAssertNil(info.retry)
+            XCTAssertNil(info.sourceChain)
+        }
+        let generic = try FakeNative(chunks: [
+            errorChunk(0, code: "SCP-OUTLET-6130", message: "handler for did:key:z6MkCaller failed; ask ops@example.com")
+        ])
+        do {
+            _ = try await invoke(generic).aggregate()
+            XCTFail("expected a terminal-error throw")
+        } catch let error as ScpError {
+            guard case let .Outlet(msg, code) = error else {
+                return XCTFail("expected ScpError.Outlet, got \(error)")
+            }
+            XCTAssertEqual(code, "SCP-OUTLET-6130")
+            XCTAssertEqual(msg, "handler for [redacted] failed; ask [redacted]")
+            for form in [String(describing: error), String(reflecting: error), error.localizedDescription] {
+                XCTAssertFalse(form.contains("did:key:"), form)
+                XCTAssertFalse(form.contains("ops@example.com"), form)
+            }
+        }
+    }
+
     func testStreamWithoutEndThrowsProtocolError() async throws {
         // Sender drops without a terminal chunk (pollNext -> nil).
         let native = try FakeNative(chunks: [dataChunk(0, ["n": 1])])
@@ -189,8 +226,9 @@ final class OutletStreamingTests: XCTestCase {
         do {
             _ = try await handle.aggregate()
             XCTFail("expected protocolViolation for a stream without End")
-        } catch let OutletError.protocolViolation(_, code) {
-            XCTAssertEqual(code, "SCP-OUTLET-6100")
+        } catch let OutletError.outletProtocolError(info) {
+            XCTAssertEqual(info.code, "SCP-OUTLET-6100")
+            XCTAssertEqual(info.slug, "protocol.violation")
         }
     }
 
@@ -292,8 +330,8 @@ extension OutletStreamingTests {
         do {
             try await handle.grantCredit(Credit(10))
             XCTFail("expected streamAlreadyClosed")
-        } catch let OutletError.streamAlreadyClosed(_, code) {
-            XCTAssertEqual(code, "SCP-OUTLET-6100")
+        } catch let OutletError.outletProtocolError(info) where info.slug == "protocol.stream-already-closed" {
+            XCTAssertEqual(info.code, "SCP-OUTLET-6101")
         }
         let grantCalls = await native.grantCalls
         XCTAssertTrue(grantCalls.isEmpty)
@@ -306,7 +344,7 @@ extension OutletStreamingTests {
         do {
             try await handle.cancel()
             XCTFail("expected streamAlreadyClosed")
-        } catch OutletError.streamAlreadyClosed {
+        } catch let OutletError.outletProtocolError(info) where info.slug == "protocol.stream-already-closed" {
             // ok
         }
         let cancelCalls = await native.cancelCalls
@@ -326,7 +364,7 @@ extension OutletStreamingTests {
         do {
             try await handle.grantCredit(Credit(10))
             XCTFail("expected streamAlreadyClosed")
-        } catch OutletError.streamAlreadyClosed {
+        } catch let OutletError.outletProtocolError(info) where info.slug == "protocol.stream-already-closed" {
             // ok
         }
     }
@@ -338,7 +376,7 @@ extension OutletStreamingTests {
         do {
             try await handle.cancel()
             XCTFail("expected streamAlreadyClosed")
-        } catch OutletError.streamAlreadyClosed {
+        } catch let OutletError.outletProtocolError(info) where info.slug == "protocol.stream-already-closed" {
             // ok
         }
     }
@@ -405,7 +443,7 @@ extension OutletStreamingTests {
         do {
             _ = try await secondIterator.next()
             XCTFail("expected protocolViolation from the second concurrent driver")
-        } catch OutletError.protocolViolation {
+        } catch let OutletError.outletProtocolError(info) where info.slug == "protocol.violation" {
             // ok
         }
 
@@ -431,11 +469,11 @@ extension OutletStreamingTests {
         do {
             try await handle.cancel()
             XCTFail("expected streamAlreadyClosed")
-        } catch OutletError.streamAlreadyClosed {}
+        } catch let OutletError.outletProtocolError(info) where info.slug == "protocol.stream-already-closed" {}
         do {
             try await handle.grantCredit(Credit(1))
             XCTFail("expected streamAlreadyClosed")
-        } catch OutletError.streamAlreadyClosed {}
+        } catch let OutletError.outletProtocolError(info) where info.slug == "protocol.stream-already-closed" {}
     }
 
     func testGrantCreditBeforeOpenOpensStream() async throws {
@@ -454,7 +492,7 @@ extension OutletStreamingTests {
 
     func testMalformedChunkThrowsProtocolViolation() {
         XCTAssertThrowsError(try OutletStreamChunk.parse(Data("not json".utf8))) { error in
-            guard case OutletError.protocolViolation = error else {
+            guard case let OutletError.outletProtocolError(info) = error, info.slug == "protocol.violation" else {
                 return XCTFail("expected protocolViolation, got \(error)")
             }
         }
@@ -630,8 +668,9 @@ extension OutletStreamingTests {
         do {
             _ = try await handle.aggregate()
             XCTFail("expected a streamGap throw")
-        } catch let OutletError.streamGap(_, code) {
-            XCTAssertEqual(code, "SCP-OUTLET-6131")
+        } catch let OutletError.outletExecutionError(info) {
+            XCTAssertEqual(info.code, "SCP-OUTLET-6131")
+            XCTAssertEqual(info.slug, "execution.stream-gap")
         }
         // The SDK ITSELF signed the receiver cancel (not fed by the mock).
         let cancelCalls = await native.cancelCalls
@@ -640,11 +679,11 @@ extension OutletStreamingTests {
         do {
             _ = try await handle.aggregate()
             XCTFail("expected cached streamGap")
-        } catch OutletError.streamGap {}
+        } catch let OutletError.outletExecutionError(info) where info.slug == "execution.stream-gap" {}
         do {
             try await handle.grantCredit(Credit(1))
             XCTFail("expected streamAlreadyClosed")
-        } catch OutletError.streamAlreadyClosed {}
+        } catch let OutletError.outletProtocolError(info) where info.slug == "protocol.stream-already-closed" {}
     }
 }
 

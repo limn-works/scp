@@ -1579,76 +1579,79 @@ def emit_pseudonym_announcement() -> None:
 # §25.23 KeyPackage attestation (§9.5.2, §9.18.7)
 # ---------------------------------------------------------------------------
 
-LEAF_ENCRYPTION_SEED = bytes.fromhex("33" * 32)
-INIT_KEY_SEED = bytes.fromhex("11" * 32)
-WRAPPING_KEY_SEED = bytes.fromhex("22" * 32)
+# The composite keys of Vector 37: the leaf `signature_key` and the `#active`
+# key that signs, each from a 32-byte seed under Vector 158's derivation.
+VECTOR_37_LEAF_SEED = bytes.fromhex("44" * 32)
+VECTOR_37_ACTIVE_SEED = bytes.fromhex("55" * 32)
+# The `active_key_algorithm` byte of the composite, §9.18.17.
+KEY_ALGORITHM_COMPOSITE_ATTESTATION = 0x01
+HPKE_PUBLIC_KEY_LEN = 1665
 
 
-KEY_ALGORITHM_ECDSA_P256_SHA256_ATTESTATION = 0x01  # §9.5.2 field 8, §9.18.17
+def composite_public_from_seed(seed: bytes) -> bytes:
+    """The 2,689-byte composite public key Vector 158's derivation gives."""
+    mldsa_seed = hkdf_sha384(seed, b"SCP-COMPOSITE-MLDSA87-SEED-V1", 32)
+    p384_input = hkdf_sha384(seed, b"SCP-COMPOSITE-P384-SCALAR-V1", 56)
+    d = (int.from_bytes(p384_input, "big") % (P384_N - 1)) + 1
+    key = mldsa87_public_key(mldsa_seed) + p384_public(d)
+    assert len(key) == 2689
+    return key
+
+
+def fixture_expand(name: str, length: int) -> bytes:
+    """`length` bytes of SHA-256(`SCP test vector <name>` ‖ BE32(i)), i = 0, 1, …"""
+    label = b"SCP test vector " + name.encode()
+    out = b"".join(sha256(label, i.to_bytes(4, "big")) for i in range((length + 31) // 32))
+    return out[:length]
 
 
 def emit_keypackage_attestation() -> None:
     section("§25.23 KeyPackage attestation")
-    leaf_signature_key = REF_KEY_2.uncompressed
-    leaf_encryption = keypair_from_seed(
-        LEAF_ENCRYPTION_SEED, TEST_VECTOR_KEY_LABEL, "leaf encryption key"
-    )
-    init = keypair_from_seed(INIT_KEY_SEED, TEST_VECTOR_KEY_LABEL, "init key")
-    wrapping = keypair_from_seed(
-        WRAPPING_KEY_SEED, TEST_VECTOR_KEY_LABEL, "wrapping key"
-    )
-    keys = [
-        leaf_signature_key,
-        leaf_encryption.uncompressed,
-        init.uncompressed,
-        wrapping.uncompressed,
-    ]
-    assert len(set(keys)) == 4, "the four bound leaf keys must be distinct"
+    leaf_signature_key = composite_public_from_seed(VECTOR_37_LEAF_SEED)
+    active_key = composite_public_from_seed(VECTOR_37_ACTIVE_SEED)
+    leaf_encryption_key = fixture_expand("leaf encryption key", HPKE_PUBLIC_KEY_LEN)
+    init_key = fixture_expand("init key", HPKE_PUBLIC_KEY_LEN)
+    wrapping_key = fixture_expand("wrapping key", HPKE_PUBLIC_KEY_LEN)
+    assert len({leaf_encryption_key, init_key, wrapping_key}) == 3
+    init_key_hash = sha256(init_key)
+    issued_at, expires_at = 1_700_000_000, 1_700_086_400
 
-    # §9.5.2's ten fields: `active_key` (field 7) is the key that signs the
-    # attestation, §25.2's reference key, compressed; field 8 is
-    # KEY_ALGORITHM_ECDSA_P256_SHA256 (ADR-066 decision 40).
-    body_fields = (
-        var_field(ID_LEAF_ATTESTER)
-        + b"".join(fixed_field(key) for key in keys)
+    # §9.5.2's ten fields of a `key_package` leaf: field 4 is SHA-256(init_key).
+    preimage = (
+        b"SCP-KEYPACKAGE-ATTESTATION-V1:"
+        + var_field(ID_LEAF_ATTESTER)
+        + leaf_signature_key
+        + leaf_encryption_key
+        + init_key_hash
+        + wrapping_key
         + var_field("#active")
-        + fixed_field(REF_KEY_1.compressed)
-        + u8(KEY_ALGORITHM_ECDSA_P256_SHA256_ATTESTATION)
-        + u64(1_700_000_000)
-        + u64(1_700_086_400)
+        + active_key
+        + u8(KEY_ALGORITHM_COMPOSITE_ATTESTATION)
+        + u64(issued_at)
+        + u64(expires_at)
     )
-    preimage = b"SCP-KEYPACKAGE-ATTESTATION-V1:" + body_fields
-    assert len(preimage) == 411, len(preimage)
-    emit_hex("vector_37.leaf_signature_key", leaf_signature_key)
-    emit_hex("vector_37.leaf_encryption_key", leaf_encryption.uncompressed)
-    emit_hex("vector_37.init_key", init.uncompressed)
-    emit_hex("vector_37.wrapping_key", wrapping.uncompressed)
-    digest = sign_and_emit("vector_37", preimage)
-    signature = ecdsa_sign(REF_KEY_1.d, digest)
-    extension_body = body_fields + signature
-    assert len(extension_body) == 445, len(extension_body)
-    emit_hex("vector_37.active_key", REF_KEY_1.compressed)
-    emit("vector_37.extension_body_len", len(extension_body))
-    emit_hex("vector_37.extension_body", extension_body)
-
-    # The eight-field bytes the shipped code asserts until SCP-315 lands the
-    # ten-field attestation of ADR-066 decision 40. This section carries no §25
-    # heading, so spec 25 does not print it; it keeps those Rust literals
-    # traceable to this generator meanwhile.
-    section("Pre-decision-40 Vector 37 bytes that current code asserts until SCP-315")
-    legacy_fields = (
-        var_field(ID_LEAF_ATTESTER)
-        + b"".join(fixed_field(key) for key in keys)
-        + var_field("#active")
-        + u64(1_700_000_000)
-        + u64(1_700_086_400)
+    assert len(preimage) == 30 + 60 + 2689 + 1665 + 32 + 1665 + 11 + 2689 + 1 + 16
+    # The `0xFF03` body: what the leaf does not carry, then the signature field.
+    body_head = (
+        var_field("#active")
+        + active_key
+        + u8(KEY_ALGORITHM_COMPOSITE_ATTESTATION)
+        + u64(issued_at)
+        + u64(expires_at)
+        + b"\x01"
+        + init_key_hash
     )
-    legacy_digest = sign_and_emit(
-        "legacy_vector_37", b"SCP-KEYPACKAGE-ATTESTATION-V1:" + legacy_fields
-    )
-    legacy_body = legacy_fields + ecdsa_sign(REF_KEY_1.d, legacy_digest)
-    emit("legacy_vector_37.extension_body_len", len(legacy_body))
-    emit_hex("legacy_vector_37.extension_body", legacy_body)
+    assert len(body_head) + 4732 == 7482
+    emit_hex("vector_37.leaf_signature_key_sha256", sha256(leaf_signature_key))
+    emit_hex("vector_37.active_key_sha256", sha256(active_key))
+    emit_hex("vector_37.leaf_encryption_key_sha256", sha256(leaf_encryption_key))
+    emit_hex("vector_37.wrapping_key_sha256", sha256(wrapping_key))
+    emit_hex("vector_37.init_key_hash", init_key_hash)
+    emit("vector_37.preimage_len", len(preimage))
+    emit_hex("vector_37.preimage_sha256", sha256(preimage))
+    emit("vector_37.body_head_len", len(body_head))
+    emit_hex("vector_37.body_head_sha256", sha256(body_head))
+    emit_hex("vector_37.body_head_tail", body_head[-60:])
 
 
 # ---------------------------------------------------------------------------
@@ -5306,7 +5309,8 @@ def emit_founding_region_and_close() -> dict:
     emit_hex("vector_112.group_id", group_id)
     epoch, sender_leaf_index = 1, 0
     block_aad = b"SCPG\x01" + u32(32) + group_id + u64(epoch) + u32(sender_leaf_index)
-    leaf_key = sha256(b"SCP test vector governance leaf key")[:16]
+    leaf_key = sha256(b"SCP test vector governance leaf key")
+    assert len(leaf_key) == 32
     nonce = sha256(b"SCP test vector governance leaf nonce")[:12]
     sealed_block = aes_gcm_encrypt(leaf_key, nonce, plaintext, block_aad)
     assert len(sealed_block) == 32784
@@ -5360,7 +5364,7 @@ def emit_founding_region_and_close() -> dict:
     # Check 11's replay: open the seal, parse the item, rebuild the block's
     # additional data from the clear fields, open the block under the notice's
     # key, check the zero padding and the canonical body, and find exactly one
-    # ContextExpired leaf. Any other 16-byte key fails the AEAD check.
+    # ContextExpired leaf. Any other 32-byte key fails the AEAD check.
     opened = aes_gcm_decrypt(seal_key, bytes(12), sealed[32:], genesis_hash)
     assert opened[:1] == b"\x00"
     opened = opened[1:]
@@ -5370,8 +5374,8 @@ def emit_founding_region_and_close() -> dict:
     rest = opened[4 + entry_len :]
     item_len = int.from_bytes(rest[:4], "big")
     read_item = rest[4 : 4 + item_len]
-    read_key = rest[4 + item_len : 20 + item_len]
-    read_index = int.from_bytes(rest[20 + item_len : 24 + item_len], "big")
+    read_key = rest[4 + item_len : 36 + item_len]
+    read_index = int.from_bytes(rest[36 + item_len : 40 + item_len], "big")
     assert read_item[0] == 3 and read_item[1:5] == u32(12)
     read_mls = read_item[21:]
     assert read_mls[:4] == b"\x00\x01\x00\x02" and read_mls[4] == 32
@@ -7177,6 +7181,40 @@ VECTOR_154_PUBLISHED = {
         "d5f6735bab1b42b3d29a6b131a91b180b04dbf6afc395bdc35f2b8558db9c62c"
         "e54c81872b42d222459a"
     ),
+    "exporter_secret": (
+        "5b92680d4c918985d6184e85b2696079047c2ecc21c19f58ed7bbbbed68a2037"
+        "20120ce34ae2dc8aac2e992b484f3738"
+    ),
+    "exports[0].exporter_context": (
+        "70736575646f72616e646f6d30"
+    ),
+    "exports[0].exported_value": (
+        "29c8d4342d91ac6b7be5167cd58db0d6f0db21356c4dda73964e0d1bcca575fb"
+    ),
+    "exports[1].exporter_context": (
+        "70736575646f72616e646f6d31"
+    ),
+    "exports[1].exported_value": (
+        "8218e9f4d94056911a6e0b46446ea36b02f16ed7b8f2d7333a153dd7d914c422"
+    ),
+    "exports[2].exporter_context": (
+        "70736575646f72616e646f6d32"
+    ),
+    "exports[2].exported_value": (
+        "9470d784dddfa4c994942dbbc6466d7bf557253f1055018a7c0e7c11d1f91b19"
+    ),
+    "exports[3].exporter_context": (
+        "70736575646f72616e646f6d33"
+    ),
+    "exports[3].exported_value": (
+        "d3e89c0a3ae9836c5de623e4470de1cafab694f2fa17ebb144aa2f93d9ad7491"
+    ),
+    "exports[4].exporter_context": (
+        "70736575646f72616e646f6d34"
+    ),
+    "exports[4].exported_value": (
+        "1909e2bc8d6d98ca41f88f000c0cb0722160a4263cee5e1bd5817f276248db54"
+    ),
 }
 
 
@@ -7375,6 +7413,18 @@ def emit_post_quantum() -> None:
     assert (len(pt), len(ct)) == (58, 74)
     emit_hex("vector_154.encryption_0.pt", pt)
     emit_hex("vector_154.encryption_0.ct", ct)
+    # The exporter (RFC 9180 §5.3): exporter_secret = LabeledExpand(secret,
+    # "exp", ks_context, Nh), and each export LabeledExpand(exporter_secret,
+    # "sec", exporter_context, L), every L 32 here.
+    exporter_secret = labeled_expand(secret, b"exp", ks_context, 48)
+    assert exporter_secret == hpke["exporter_secret"], "exporter_secret differs"
+    emit_hex("vector_154.exporter_secret", exporter_secret)
+    for i in range(5):
+        context = hpke[f"exports[{i}].exporter_context"]
+        value = labeled_expand(exporter_secret, b"sec", context, 32)
+        assert value == hpke[f"exports[{i}].exported_value"], f"export {i} differs"
+        emit_hex(f"vector_154.export_{i}.exporter_context", context)
+        emit_hex(f"vector_154.export_{i}.exported_value", value)
 
     section("§25.43 Vector 155 wrapping_key_id")
     preimage = b"SCP-WRAPPING-KEY-ID-V1:" + (0x0051).to_bytes(2, "big") + pk_rm

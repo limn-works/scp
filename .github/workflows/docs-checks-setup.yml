@@ -6,20 +6,13 @@ name: Docs checks setup
 #   docs-checks-*  the packages job docs-checks imports and the generated test vectors, named
 #                  by what decides them, which ./.github/actions/docs-checks-setup restores.
 #   job-start-*    the same two and a shallow copy of the repository, which a job restores
-#                  before its checkout. The checkout then fetches what changed since, which
-#                  takes 1 s against 3 to 4 s for all of it. The copy need not be recent.
+#                  and then fetches what changed since. That fetch took 0.2 s from a copy one
+#                  commit old and 2.3 s from one 45 commits old, so each push saves a new one.
+#                  scripts/prune-superseded-caches.py deletes the ones it replaces.
 
 on:
   push:
     branches: [main]
-    paths:
-      - scripts/gen-test-vectors-p256.py
-      - .github/requirements/docs-checks.txt
-      - .github/actions/docs-checks-setup/action.yml
-      - .github/workflows/docs-checks-setup.yml
-  schedule:
-    # The older the copy of the repository, the more a job still fetches.
-    - cron: "11 */6 * * *"
   workflow_dispatch:
 
 permissions:
@@ -35,7 +28,7 @@ jobs:
     name: Save what docs-checks restores
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # Two runs at once would save two copies.
+    # A push that waits here gives way to a newer one.
     concurrency:
       group: docs-checks-setup
     steps:

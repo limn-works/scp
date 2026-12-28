@@ -48,12 +48,15 @@ async fn member_leaf_p256_signer_round_trips() -> TestResult {
     let entry = LeafMapEntry {
         identifier: alice.identity.identifier,
         active_key: alice.active,
-        signature_key: scp_crypto::p256::P256PublicKey::from_sec1(&alice.active)?.to_uncompressed(),
+        signature_key: Box::new(*scp_mls::LeafSigner::generate()?.public()),
         status: LeafStatus::Current,
         closed: false,
     };
-    let event =
-        verify_member_leaf_in_group(ReceivedLeaf::decode(leaf.encode())?, &maps(entry)?, AT)?;
+    let event = verify_member_leaf_in_group(
+        ReceivedLeaf::decode(leaf.encode())?,
+        &maps(entry.clone())?,
+        AT,
+    )?;
     assert_eq!(
         event.actor_did(),
         Actor::Identity(alice.identity.identifier)

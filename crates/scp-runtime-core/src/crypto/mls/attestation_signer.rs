@@ -22,6 +22,10 @@ use crate::context::actor::signer::CommandSigner;
 use scp_runtime_types::crypto::mls::attestation_verification::resolve_active_key;
 use scp_runtime_types::crypto::mls::backend::{GeneratedKeyPackage, MlsBackend};
 
+// Stub — see PQ-014: the runtime mints the eight-field body under the
+// Ed25519 `#active` key; PQ-014 mints the ten-field composite body of
+// `scp_mls::keypackage_attestation::composite` under the composite `#active`
+// key.
 /// Signs `KeyPackage` attestations for one owner with the owner's `#active`
 /// key, through custody.
 ///

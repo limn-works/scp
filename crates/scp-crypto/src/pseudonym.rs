@@ -28,10 +28,8 @@
 //! private key bytes, never from a public key. A public-key-keyed derivation
 //! would be a membership enumeration oracle.
 
-use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::p256::{P256PublicKey, P256SecretKey, SeedLabel};
 
@@ -60,32 +58,30 @@ pub enum PseudonymVersion {
 }
 
 /// Derives the `pseudonym_secret` from 32 bytes of private key material via
-/// HKDF-SHA-256 (§9.10.4.A). The returned secret wipes on drop; the `hkdf`
-/// crate's PRK does not, so wiping is best effort.
+/// HKDF-SHA-256 (§9.10.4.A) through [`crate::kdf`]. The returned secret, the
+/// PRK and the HMAC states wipe on drop.
 #[must_use]
 pub fn derive_pseudonym_secret(ikm: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     let mut secret = Zeroizing::new([0u8; 32]);
     // 32 bytes is within 255 · HashLen, so the expansion cannot fail.
-    let Ok(()) = Hkdf::<Sha256>::new(Some(PSEUDONYM_SECRET_SALT), ikm).expand(b"", secret.as_mut())
-    else {
+    // HMAC takes any salt, a 32-byte PRK is HashLen, and 32 bytes is within
+    // 255 · HashLen, so neither call fails.
+    let Ok(prk) = crate::kdf::hkdf_sha256_extract(PSEUDONYM_SECRET_SALT, ikm) else {
+        unreachable!("HMAC-SHA256 accepts keys of any length")
+    };
+    let Ok(()) = crate::kdf::hkdf_sha256_expand(prk.as_slice(), &[], secret.as_mut()) else {
         unreachable!("32 bytes is within 255 * HashLen")
     };
     secret
 }
 
-/// `HMAC-SHA256(key, parts[0] || parts[1] || …)` into a wiping buffer. The
-/// keyed HMAC state is not wiped, so wiping is best effort.
+/// `HMAC-SHA256(key, parts[0] || parts[1] || …)` into a wiping buffer, through
+/// [`crate::kdf`].
 fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> Zeroizing<[u8; 32]> {
     // HMAC accepts a key of any length.
-    let Ok(mut mac) = <Hmac<Sha256> as Mac>::new_from_slice(key) else {
+    let Ok(out) = crate::kdf::hmac_sha256(key, parts) else {
         unreachable!("HMAC-SHA256 accepts keys of any length")
     };
-    for part in parts {
-        mac.update(part);
-    }
-    let mut bytes: [u8; 32] = mac.finalize().into_bytes().into();
-    let out = Zeroizing::new(bytes);
-    bytes.zeroize();
     out
 }
 

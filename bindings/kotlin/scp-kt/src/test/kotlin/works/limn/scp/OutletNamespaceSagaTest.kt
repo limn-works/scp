@@ -12,7 +12,6 @@ import kotlinx.coroutines.test.runTest
 import uniffi.scp.ContextHandle
 import uniffi.scp.NoPointer
 import uniffi.scp.OutletStreamAuthority
-import uniffi.scp.ScpException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -90,7 +89,7 @@ class OutletNamespaceSagaTest {
 
             // The engine's poll answers the terminal sentinel at once, so the
             // drain ends with no `End` chunk and `aggregate` refuses it.
-            assertFailsWith<OutletProtocolException> { handle.aggregate() }
+            assertFailsWith<OutletProtocolError> { handle.aggregate() }
 
             val open =
                 NativeCall(
@@ -126,7 +125,7 @@ class OutletNamespaceSagaTest {
 
     @Test
     fun `ContextHandle id refuses an empty bridge id with SCP-OUTLET-6100`() {
-        val error = assertFailsWith<ScpException.Outlet> { IdOnlyContextHandle("").id }
+        val error = assertFailsWith<OutletProtocolError> { IdOnlyContextHandle("").id }
         assertEquals("SCP-OUTLET-6100", error.code)
     }
 }

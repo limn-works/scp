@@ -60,10 +60,13 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
@@ -172,14 +175,64 @@ def held_by_image(target: Path, pin: Pin) -> bool:
     return at_pin(properties_revision(target), pin)
 
 
+CHUNK = 1 << 20
+ZEROS = bytes(CHUNK)
+
+
+def extract(archive: Path, staging: Path) -> None:
+    """Unpack archive into staging with its permission bits and symbolic links.
+
+    Not `unzip`: an emulator system image is one 4.3 GB member, and `unzip` inflated it
+    at a third of the speed Python's zlib does (24.2 s against 9.0 s for the whole API 33
+    archive on one machine). zipfile checks each member's CRC-32 as `unzip` did, and
+    refuses no member for its name, so the names are checked here. Members unpack on one
+    thread per processor; zlib releases the interpreter lock while it inflates. A
+    megabyte of zeros becomes a hole, which reads back as zeros: 2.9 of that image's
+    4.3 GB are such holes, so the runner's disk never writes them.
+    """
+    local = threading.local()
+
+    def unpack_member(member: zipfile.ZipInfo) -> None:
+        # One handle per thread, because threads sharing a ZipFile share its file offset.
+        if not hasattr(local, "opened"):
+            local.opened = zipfile.ZipFile(archive)
+        target = staging / member.filename
+        mode = member.external_attr >> 16
+        if stat.S_ISLNK(mode):
+            target.symlink_to(local.opened.read(member).decode())
+            return
+        with local.opened.open(member) as source, target.open("wb") as out:
+            while chunk := source.read(CHUNK):
+                if chunk == ZEROS:
+                    out.seek(CHUNK, os.SEEK_CUR)
+                else:
+                    out.write(chunk)
+            out.truncate(member.file_size)
+        if mode & 0o777:
+            target.chmod(mode & 0o777)
+
+    with zipfile.ZipFile(archive) as listing:
+        members = listing.infolist()
+    for member in members:
+        path = Path(member.filename)
+        if path.is_absolute() or ".." in path.parts:
+            raise InstallError(f"{archive.name} holds a member named {member.filename!r}")
+        directory = path if member.is_dir() else path.parent
+        (staging / directory).mkdir(parents=True, exist_ok=True)
+    # Links last, so no member is written through one.
+    files = [member for member in members if not member.is_dir()]
+    links = [member for member in files if stat.S_ISLNK(member.external_attr >> 16)]
+    with ThreadPoolExecutor(os.cpu_count() or 1) as pool:
+        list(pool.map(unpack_member, [member for member in files if member not in links]))
+        list(pool.map(unpack_member, links))
+
+
 def unpack(package: str, pin: Pin, archive: Path, target: Path, root: Path) -> None:
-    """Unzip archive under root and move its one top-level directory to target."""
+    """Unpack archive under root and move its one top-level directory to target."""
     # Staged under the SDK root, so the move below is a rename on one filesystem.
     staging = Path(tempfile.mkdtemp(prefix=".unpack-", dir=root))
     try:
-        # `unzip`, not zipfile: zipfile drops the executable bits every NDK and
-        # emulator binary needs.
-        subprocess.run(["unzip", "-q", str(archive), "-d", str(staging)], check=True)
+        extract(archive, staging)
         tops = list(staging.iterdir())
         if len(tops) != 1 or not tops[0].is_dir():
             raise InstallError(

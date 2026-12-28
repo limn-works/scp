@@ -69,7 +69,7 @@ impl Signer {
         LeafMapEntry {
             identifier: self.identifier,
             active_key: self.key.public_key().to_compressed(),
-            signature_key: self.key.public_key().to_uncompressed(),
+            signature_key: Box::new([0x5A; LEAF_SIGNATURE_KEY_LEN]),
             status,
             closed: false,
         }
@@ -281,7 +281,7 @@ fn entry_from_attested_copies_the_attested_key() -> TestResult {
         active_key_algorithm,
     };
     let entry =
-        LeafMapEntry::from_attested(key(0x01), x.key.public_key().to_uncompressed(), |_| {
+        LeafMapEntry::from_attested(key(0x01), Box::new([0x5A; LEAF_SIGNATURE_KEY_LEN]), |_| {
             LeafStanding::Stale(StaleCause::Presented)
         });
     assert_eq!(entry, Some(x.entry(LeafStatus::Stale)));
@@ -302,7 +302,7 @@ fn entry_from_attested_refuses_another_algorithm() -> TestResult {
             active_key_algorithm: algorithm,
         };
         assert_eq!(
-            LeafMapEntry::from_attested(key, x.key.public_key().to_uncompressed(), |_| {
+            LeafMapEntry::from_attested(key, Box::new([0x5A; LEAF_SIGNATURE_KEY_LEN]), |_| {
                 LeafStanding::Current
             }),
             None,
@@ -411,7 +411,7 @@ fn remove_alone_closes_no_entry() -> TestResult {
 }
 
 /// One entry encodes to the layout `BE32(count) ‖ BE32(index) ‖ identifier
-/// ‖ active_key ‖ status ‖ closed`, written out by hand here.
+/// ‖ active_key ‖ signature_key ‖ status ‖ closed`, written out by hand here.
 #[test]
 fn leaf_map_bytes_follow_the_layout() -> TestResult {
     let x = Signer::x()?;
@@ -421,7 +421,7 @@ fn leaf_map_bytes_follow_the_layout() -> TestResult {
     let mut expected = vec![0, 0, 0, 1, 1, 2, 3, 4];
     expected.extend_from_slice(&[0x11; 32]);
     expected.extend_from_slice(&x.key.public_key().to_compressed());
-    expected.extend_from_slice(&x.key.public_key().to_uncompressed());
+    expected.extend_from_slice(&[0x5A; LEAF_SIGNATURE_KEY_LEN]);
     expected.extend_from_slice(&[2, 1]);
     assert_eq!(map.to_bytes(), expected);
     assert_eq!(LeafMap::from_bytes(&expected)?, map);

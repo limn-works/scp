@@ -15,23 +15,20 @@ use openmls::prelude::{Capabilities, Ciphersuite, CredentialType, ExtensionType,
 use scp_protocol::context::SCP_CONTEXT_EXTENSION_TYPE_ID;
 use scp_protocol::context::key_positions::KEY_HISTORY_ADVANCE_PROPOSAL_TYPE;
 
+use crate::group::SCP_CIPHERSUITE;
 use crate::keypackage_attestation::SCP_KEYPACKAGE_ATTESTATION_EXTENSION_TYPE;
 use crate::wrapping_extension::SCP_WRAPPING_KEY_EXTENSION_TYPE;
 
-/// The ciphersuites every SCP leaf lists in its capabilities, in this order:
-/// `0x0001` (X25519, AES-128-GCM, Ed25519), `0x0002` (P-256, AES-128-GCM,
-/// P-256) and `0x0003` (X25519, ChaCha20-Poly1305, Ed25519).
+/// The one ciphersuite every SCP leaf lists in its capabilities, SCP's suite
+/// `0xF014` (`09-security-model.md` §9.5; ADR-073 decision 10).
 ///
-/// openmls 0.9.0 filled these in when the caller passed `None`. Later openmls
-/// fills in nothing (an unset list is empty, and building a leaf whose
-/// capabilities omit its own ciphersuite fails), so the constructor passes
-/// this list. A leaf's capabilities are signed into its `LeafNode`, so
+/// openmls 0.9.0 filled in its default list when the caller passed `None`;
+/// later openmls fills in nothing (an unset list is empty, and building a leaf
+/// whose capabilities omit its own ciphersuite fails), so the constructor
+/// passes this list. A leaf lists no suite SCP refuses, so no member
+/// advertises one. A leaf's capabilities are signed into its `LeafNode`, so
 /// changing it changes every published `KeyPackage`.
-const SCP_LEAF_CIPHERSUITES: [Ciphersuite; 3] = [
-    Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519,
-    Ciphersuite::MLS_128_DHKEMP256_AES128GCM_SHA256_P256,
-    Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519,
-];
+const SCP_LEAF_CIPHERSUITES: [Ciphersuite; 1] = [SCP_CIPHERSUITE];
 
 /// The credential types every SCP leaf lists: Basic alone, the type
 /// `ScpCredential` encodes to.
@@ -77,16 +74,13 @@ mod tests {
     use super::*;
 
     /// The constructor lists exactly the SCP extension types and the
-    /// `KeyHistoryAdvance` proposal type, beside MLS 1.0, the three
-    /// ciphersuites and the Basic credential.
+    /// `KeyHistoryAdvance` proposal type, beside MLS 1.0, the suite `0xF014`
+    /// alone and the Basic credential.
     #[test]
     fn one_constructor_lists_every_scp_type() {
         let caps = scp_leaf_capabilities();
         assert_eq!(caps.versions(), [ProtocolVersion::Mls10]);
-        assert_eq!(
-            caps.ciphersuites(),
-            [1, 2, 3].map(VerifiableCiphersuite::new)
-        );
+        assert_eq!(caps.ciphersuites(), [VerifiableCiphersuite::new(0xF014)]);
         assert_eq!(
             caps.extensions(),
             [0xFF01, 0xFF02, 0xFF03].map(ExtensionType::Unknown)

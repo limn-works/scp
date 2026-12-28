@@ -272,6 +272,9 @@
 # Usage: bash scripts/check-toolchain-wiring.sh
 set -euo pipefail
 
+# Its patterns are ASCII, and `git grep` reads the tree in half the time as bytes.
+export LC_ALL=C
+
 cd "$(dirname "$0")/.."
 
 WORKFLOW_DIR=".github/workflows"
@@ -390,7 +393,7 @@ else
             if docker_builds_by_name "$f"; then
                 require_assertion "$f"
             fi
-        done <<< "$tree_files"
+        done < <(grep -E '(Docker|Container)file' <<< "$tree_files")
     fi
 
     while IFS= read -r doc; do

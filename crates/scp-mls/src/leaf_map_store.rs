@@ -32,7 +32,7 @@ use scp_protocol::context::key_positions::{
     AttestedKey, EpochTree, KeyPositions, LeafRole, LeafStanding, MergedPositions,
 };
 use scp_protocol::context::tree_key::{
-    EpochAlreadyMapped, LeafMap, LeafMapDecodeError, LeafMapEntry, LeafMaps,
+    EpochAlreadyMapped, LEAF_SIGNATURE_KEY_LEN, LeafMap, LeafMapDecodeError, LeafMapEntry, LeafMaps,
 };
 
 use crate::context_extension::extract_context_params;
@@ -69,9 +69,10 @@ pub enum LeafMapError {
     },
     /// An occupied leaf's attested `active_key` is not under ECDSA P-256 with
     /// SHA-256, the only algorithm a leaf-map entry holds, or its
-    /// ratchet-tree `signature_key` is not a 65-byte uncompressed P-256
-    /// point.
-    #[error("leaf {leaf_index}'s attested active_key or signature_key is not a P-256 key")]
+    /// ratchet-tree `signature_key` is not a 2,689-byte composite key.
+    #[error(
+        "leaf {leaf_index}'s attested active_key is not P-256 or its signature_key is not composite"
+    )]
     LeafKeyNotP256 {
         /// The leaf's index.
         leaf_index: u32,
@@ -255,13 +256,17 @@ pub(crate) fn attested_leaves(
 fn leaf_signature_key(
     group: &ScpMlsGroup,
     leaf_index: u32,
-) -> Result<Option<[u8; 65]>, LeafMapError> {
+) -> Result<Option<Box<[u8; LEAF_SIGNATURE_KEY_LEN]>>, LeafMapError> {
     let inner = group.inner()?;
     let leaf = inner
         .public_group()
         .leaf(LeafNodeIndex::new(leaf_index))
         .ok_or(LeafMapError::LeafNotAttested { leaf_index })?;
-    Ok(leaf.signature_key().as_slice().try_into().ok())
+    Ok(
+        <[u8; LEAF_SIGNATURE_KEY_LEN]>::try_from(leaf.signature_key().as_slice())
+            .ok()
+            .map(Box::new),
+    )
 }
 
 /// The tree `leaves` form as the key positions read it: every leaf other

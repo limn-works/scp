@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -20,30 +21,33 @@ SPEC = importlib.util.spec_from_file_location("ci_parallel", SCRIPT)
 ci_parallel = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ci_parallel)
 
-# Programs a stated command may start: neither opens a prose file.
-CHILDREN = (["git", "ls-files"], [sys.executable, str(ROOT / "scripts/gen-test-vectors-p256.py")])
+# Programs a stated command may start. None opens a prose file, and the second one names
+# every tracked file, which ci.yml has to state with `+`.
+CHILDREN = (
+    ["git", "ls-files", "-z", "--", "*.rs"],
+    ["git", "-C", str(ROOT), "ls-files", "-z"],
+    [sys.executable, str(ROOT / "scripts/gen-test-vectors-p256.py")],
+)
 
 # Runs a Python program as `python PROGRAM ARGUMENT …` does and writes down each file it opens
-# and each program it starts, whose own reads the hook does not see.
+# and each program it starts, whose own reads the hook does not see. A process the program
+# forks keeps the hook, and each line is one write, so its reads land in the same file.
 RECORDER = """
 import json, os, runpy, sys
-opened, started = set(), []
+log = os.open(os.environ["OPENED"], os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+def write(kind, what):
+    os.write(log, (json.dumps([kind, what]) + "\\n").encode())
 def record(event, args):
     if event == "open" and isinstance(args[0], (str, bytes, os.PathLike)):
-        opened.add(os.fsdecode(args[0]))
+        write("opened", os.fsdecode(args[0]))
     elif event == "subprocess.Popen":
-        started.append([os.fsdecode(word) for word in args[1]])
+        write("started", [os.fsdecode(word) for word in args[1]])
     elif event in ("os.system", "os.exec", "os.posix_spawn"):
-        started.append([event])
+        write("started", [event])
 sys.addaudithook(record)
 sys.argv = sys.argv[2:]
 sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[0])))
-try:
-    runpy.run_path(sys.argv[0], run_name="__main__")
-finally:
-    names = sorted(opened)
-    with open(os.environ["OPENED"], "w") as out:
-        json.dump([names, started], out)
+runpy.run_path(sys.argv[0], run_name="__main__")
 """
 
 
@@ -110,6 +114,32 @@ class Parallel(unittest.TestCase):
                 self.assertEqual("stated" in ended.stdout.splitlines(), runs)
                 self.assertIn("always", ended.stdout.splitlines())
 
+    def test_a_command_that_lists_the_files_runs_when_a_prose_change_adds_or_deletes_one(self):
+        for label, edit, runs in (
+            ("an edit", lambda docs: (docs / "a.md").write_text("two"), False),
+            ("an added file", lambda docs: (docs / "b.md").write_text("one"), True),
+            ("a deleted file", lambda docs: (docs / "a.md").unlink(), True),
+            ("a renamed file", lambda docs: (docs / "a.md").rename(docs / "b.md"), True),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as scratch:
+                git = ["git", "-C", scratch, "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+                docs = Path(scratch, ".docs")
+                docs.mkdir()
+                (docs / "a.md").write_text("one")
+                (docs / "kept.md").write_text("one")
+                subprocess.run([*git, "init", "-q"], check=True)
+                for message in ("base", "change"):
+                    subprocess.run([*git, "add", "-A"], check=True)
+                    subprocess.run([*git, "commit", "-q", "-m", message], check=True)
+                    if message == "base":
+                        edit(docs)
+                ended = subprocess.run(
+                    [sys.executable, SCRIPT, "[+] echo listed"],
+                    cwd=scratch, capture_output=True, text=True, check=False, timeout=60,
+                )  # fmt: skip
+                self.assertEqual(ended.returncode, 0)
+                self.assertEqual("listed" in ended.stdout.splitlines(), runs)
+
     def test_a_directory_git_cannot_read_runs_every_command(self):
         with tempfile.TemporaryDirectory() as scratch:
             ended = subprocess.run(
@@ -124,9 +154,17 @@ class Parallel(unittest.TestCase):
         is_prose = ci_parallel.load_snapshot().is_prose
         for reads, command in commands:
             with self.subTest(command), tempfile.TemporaryDirectory() as scratch:
-                # One Python program, which the audit hook sees every read of.
-                python, *program = shlex.split(command)
-                self.assertRegex(python, r"^python3(\.12)?$")
+                # One Python program, which the audit hook sees every read of, or a suite's
+                # run-tests.sh, whose last line starts one.
+                interpreter, *program = shlex.split(command)
+                if interpreter == "bash":
+                    self.assertEqual(Path(program[0]).name, "run-tests.sh")
+                    last = (ROOT / program[0]).read_text().splitlines()[-1]
+                    started = re.fullmatch(r'exec "\$PYTHON" (\S+\.py) "\$@"', last)
+                    self.assertIsNotNone(started, last)
+                    program[0] = started[1]
+                else:
+                    self.assertRegex(interpreter, r"^python3(\.12)?$")
                 self.assertFalse(set(command) & set(";&|<>$`"), command)
                 listed = Path(scratch, "opened.json")
                 ended = subprocess.run(
@@ -135,11 +173,14 @@ class Parallel(unittest.TestCase):
                     capture_output=True, text=True, check=False, timeout=300,
                 )  # fmt: skip
                 self.assertEqual(ended.returncode, 0, ended.stdout + ended.stderr)
-                names, started = json.loads(listed.read_text())
-                self.assertEqual([child for child in started if child[:2] not in CHILDREN], [])
+                events = [json.loads(line) for line in listed.read_text().splitlines()]
+                started = [what for kind, what in events if kind == "started"]
+                self.assertEqual([child for child in started if child not in CHILDREN], [])
+                names = {what for kind, what in events if kind == "opened"}
                 opened = {Path(ROOT, name).resolve() for name in names}
                 inside = {path.relative_to(ROOT).as_posix() for path in opened if path.is_relative_to(ROOT)}
-                self.assertEqual({path for path in inside if is_prose(path)}, set(reads))
+                self.assertEqual({path for path in inside if is_prose(path)}, set(reads) - {ci_parallel.NAMES})
+                self.assertEqual(CHILDREN[1] in started, ci_parallel.NAMES in reads)
 
     def test_no_command_is_an_error(self):
         self.assertEqual(run().returncode, 2)

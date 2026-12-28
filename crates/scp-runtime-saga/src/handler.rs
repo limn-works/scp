@@ -1320,6 +1320,7 @@ async fn prepare_b(
     let PrepareBAdmitted {
         caveat_binding,
         staged_counters,
+        stem_holding,
     } = match run_prepare_b_checks(&*cell, deps, &req, PrepareBCharge::Unary) {
         Ok(admitted) => admitted,
         Err(rej) => {
@@ -1467,6 +1468,7 @@ async fn prepare_b(
         recorded_chain_depth,
         inbound_policy,
         caveat_binding,
+        stem_holding,
     }))));
     Outcome::ok_mutated(())
 }
@@ -1546,7 +1548,7 @@ fn run_prepare_b_checks(
     //     full §7 validation RE-BOUND to caller_did + outlet_registration_id
     //     (per-edge caveat attenuation, Step 7b; the time-box, Step 11b). A
     //     gated outlet refuses a null proof id.
-    let token = validate_ucan_rebind(state, deps, req, envelope)?;
+    let (token, stem_holding) = validate_ucan_rebind(state, deps, req, envelope)?;
 
     // (2) The invocation guard on the token B resolved: its caveat layers
     //     (time-box, value caveats against the real input, B's own context id
@@ -1557,7 +1559,7 @@ fn run_prepare_b_checks(
     //     RATE — is consumed LAST (step 7), because it is state-MUTATING: all
     //     the read-only rejections below must fire first so a rejected call
     //     never consumes (and durably persists) the inbound window.
-    let admitted = validate_inbound_policy(state, deps, req, token.as_ref(), charge)?;
+    let admitted = validate_inbound_policy(state, deps, req, token.as_ref(), stem_holding, charge)?;
 
     // (3) Input schema specificity floor (§9.2.1): degenerate broad-schema
     //     input is rejected at Prepare-B.
@@ -1610,6 +1612,10 @@ struct PrepareBAdmitted {
     /// this invocation's consume, computed on copies, keyed by each token's
     /// CID; empty when nothing is consumed at staging.
     staged_counters: Vec<(String, scp_protocol::trust::caveat_counters::CaveatCounters)>,
+    /// The caller's outlet stems on the target outlet, which the caller's
+    /// wrap of a returned outlet error reads (spec 05 §5.4.4 "Cross-context
+    /// wrapping").
+    stem_holding: scp_protocol::context::outlets::errors::OutletStemHolding,
 }
 
 /// The target outlet's registration in B's registry (`SCP-SAGA-13016` when
@@ -1647,7 +1653,10 @@ fn target_registration<'s>(
 /// capability (`declared_capabilities`, spec 06 §6.2.4 "`ucan_proof_id`
 /// nullability"), and a null proof id for it is refused with
 /// `SCP-SAGA-13012`. Returns the validated token, `None` for an ungated
-/// outlet.
+/// outlet, and the caller's stems on the outlet: the token holds the stem of
+/// the outlet's kind, and holds both when it also validates for the other
+/// stem; an ungated outlet's caller holds the stem of its kind through the
+/// accepted interface (spec 05 §5.4.4 "Cross-context wrapping").
 ///
 /// Step 9 does not run on the stored proof (spec 07 §7.2.1, "Cross-context
 /// outlet invocation"): `envelope` proves the §6.2.4 freshness and dedup check
@@ -1658,7 +1667,14 @@ fn validate_ucan_rebind(
     deps: &ActorDeps,
     req: &PrepareBRequest,
     envelope: CrossContextEnvelopeFresh,
-) -> Result<Option<UcanToken>, SagaReject> {
+) -> Result<
+    (
+        Option<UcanToken>,
+        scp_protocol::context::outlets::errors::OutletStemHolding,
+    ),
+    SagaReject,
+> {
+    use scp_protocol::context::outlets::errors::OutletStemHolding;
     use scp_protocol::crypto::ucan::capability::CapabilityUri;
     use scp_protocol::crypto::ucan::validate::{ProofResolver, validate_ucan};
 
@@ -1672,7 +1688,9 @@ fn validate_ucan_rebind(
                 req.outlet_registration_id
             ));
         }
-        return Ok(None); // ungated outlet — no proof to re-bind
+        // Ungated outlet: no proof to re-bind; the accepted interface grants
+        // the stem of the outlet's kind.
+        return Ok((None, OutletStemHolding::One));
     };
 
     // Resolve the proof from B's OWN store (the index, NOT proof bytes).
@@ -1694,33 +1712,7 @@ fn validate_ucan_rebind(
     // and every capability the registration declares (spec 06 §6.2.4
     // "`ucan_proof_id` nullability").
     let target_hex = hex_context_id(&req.target_context_id);
-    let stem = match registration.kind {
-        scp_protocol::context::outlets::OutletKind::Query => "outlet_query",
-        scp_protocol::context::outlets::OutletKind::Action => "outlet_call",
-    };
-    let mut required_caps = vec![CapabilityUri::new(
-        target_hex.clone(),
-        stem,
-        req.outlet_registration_id.clone(),
-    )];
-    for declared in &registration.declared_capabilities {
-        let capability =
-            scp_protocol::context::roles::Capability::new(declared).ok_or_else(|| {
-                saga_reject!(
-                    13013,
-                    PermissionDenied,
-                    "outlet '{}' declares a malformed capability '{}'",
-                    req.outlet_registration_id,
-                    declared
-                )
-            })?;
-        let (resource, action) = capability.ucan_resource_action();
-        required_caps.push(CapabilityUri::new(
-            target_hex.clone(),
-            resource.into_owned(),
-            action.into_owned(),
-        ));
-    }
+    let (required_caps, other_stem) = rebind_required_caps(registration, req, &target_hex)?;
 
     // The ceiling URI set + B's context-creator are taken from B's role state.
     let ceiling = state.role_state.ceiling().to_ucan_string_set();
@@ -1781,7 +1773,63 @@ fn validate_ucan_rebind(
             )
         })?;
     }
-    Ok(Some(token))
+    // The token holds the kind's stem (validated above); it holds both when it
+    // also validates for the other stem on the same outlet.
+    let other_cap = CapabilityUri::new(target_hex, other_stem, req.outlet_registration_id.clone());
+    let holding = if validate_ucan(&token, &other_cap, &mut ctx).is_ok() {
+        OutletStemHolding::Both
+    } else {
+        OutletStemHolding::One
+    };
+    Ok((Some(token), holding))
+}
+
+/// The capabilities Prepare-B's re-validation requires, bound to the target
+/// context `target_hex`: the outlet's stem by kind (`outlet_call:{id}` for an
+/// Action, `outlet_query:{id}` for a Query) and every capability the
+/// registration declares (spec 06 §6.2.4 "`ucan_proof_id` nullability"); and
+/// the other stem's name, which the stem holding reads (spec 05 §5.4.4
+/// "Cross-context wrapping").
+fn rebind_required_caps(
+    registration: &scp_protocol::context::outlets::registration::OutletRegistrationTerms,
+    req: &PrepareBRequest,
+    target_hex: &str,
+) -> Result<
+    (
+        Vec<scp_protocol::crypto::ucan::capability::CapabilityUri>,
+        &'static str,
+    ),
+    SagaReject,
+> {
+    use scp_protocol::crypto::ucan::capability::CapabilityUri;
+    let (stem, other_stem) = match registration.kind {
+        scp_protocol::context::outlets::OutletKind::Query => ("outlet_query", "outlet_call"),
+        scp_protocol::context::outlets::OutletKind::Action => ("outlet_call", "outlet_query"),
+    };
+    let mut required_caps = vec![CapabilityUri::new(
+        target_hex.to_owned(),
+        stem,
+        req.outlet_registration_id.clone(),
+    )];
+    for declared in &registration.declared_capabilities {
+        let capability =
+            scp_protocol::context::roles::Capability::new(declared).ok_or_else(|| {
+                saga_reject!(
+                    13013,
+                    PermissionDenied,
+                    "outlet '{}' declares a malformed capability '{}'",
+                    req.outlet_registration_id,
+                    declared
+                )
+            })?;
+        let (resource, action) = capability.ucan_resource_action();
+        required_caps.push(CapabilityUri::new(
+            target_hex.to_owned(),
+            resource.into_owned(),
+            action.into_owned(),
+        ));
+    }
+    Ok((required_caps, other_stem))
 }
 
 /// The invocation cost and economy layer Prepare-B evaluates: the outlet's
@@ -1844,6 +1892,7 @@ fn validate_inbound_policy(
     deps: &ActorDeps,
     req: &PrepareBRequest,
     token: Option<&UcanToken>,
+    stem_holding: scp_protocol::context::outlets::errors::OutletStemHolding,
     charge: PrepareBCharge,
 ) -> Result<PrepareBAdmitted, SagaReject> {
     use scp_protocol::context::outlets::guard::{
@@ -1914,6 +1963,7 @@ fn validate_inbound_policy(
     Ok(PrepareBAdmitted {
         caveat_binding,
         staged_counters,
+        stem_holding,
     })
 }
 
@@ -2762,7 +2812,11 @@ async fn prepare_b_streaming(
 ) -> Outcome<()> {
     // Identical read-only §6.2.4 validation gate as the unary Prepare-B, with
     // the per-chunk cost; the open reserves the caveat counters.
-    let PrepareBAdmitted { caveat_binding, .. } = match run_prepare_b_checks(
+    let PrepareBAdmitted {
+        caveat_binding,
+        stem_holding,
+        ..
+    } = match run_prepare_b_checks(
         &*cell,
         deps,
         &req,
@@ -2863,6 +2917,7 @@ async fn prepare_b_streaming(
         recorded_chain_depth,
         inbound_policy,
         caveat_binding,
+        stem_holding,
     }))));
     Outcome::ok_mutated(())
 }
@@ -6832,6 +6887,48 @@ mod tests {
             }
             assert!(cell.class_s().saga_pending.is_empty());
             assert!(cell.class_s().caveat_counters.is_empty());
+        }
+    }
+
+    /// Prepare-B reports the caller's stems on the outlet for the caller's
+    /// wrap of a returned outlet error (spec 05 §5.4.4 "Cross-context
+    /// wrapping"): a token holding only a Query outlet's `outlet_query:{id}`
+    /// and a token holding only an Action outlet's `outlet_call:{id}` each
+    /// hold one stem. No token Prepare-B admits holds both: the mint refuses a
+    /// root carrying both stem families, a delegation only narrows its
+    /// parent, and `validate_ucan` refuses a presented token whose
+    /// attestations span both families (`OriginKindMixedStem`), so the
+    /// re-validation for the other stem always fails.
+    #[tokio::test]
+    async fn prepare_b_reports_the_callers_stem_holding() {
+        use scp_protocol::context::outlets::OutletKind;
+        use scp_protocol::context::outlets::errors::OutletStemHolding;
+        let (custody, handle, creator_did, creator_key) = issuer_identity().await;
+        let deps = build_deps(creator_did.clone(), creator_key, Box::new(OkPersistence)).await;
+        let now_ms = deps.clock.now_millis();
+        for (ctx_byte, stem, kind) in [
+            (0x7A, "outlet_query", OutletKind::Query),
+            (0x7B, "outlet_call", OutletKind::Action),
+        ] {
+            let caps = vec![format!("{stem}:{OUTLET}")];
+            let token =
+                mint_ucan_for(ctx_byte, &creator_did, &handle, &custody, CALLER, &caps).await;
+            let (mut cell, req) =
+                caveated_target_with(ctx_byte, &creator_did, token, now_ms, |st| {
+                    st.role_state
+                        .set_ceiling(scp_protocol::context::roles::CapabilityCeiling::new([
+                            Capability::OutletInterface,
+                            Capability::OutletCallAll,
+                            Capability::OutletQueryAll,
+                        ]))
+                        .expect("well-formed built-in ceiling");
+                    st.governance_mut().registered_outlets[0].kind = kind;
+                })
+                .await;
+            let (tx, rx) = oneshot::channel();
+            let _ = prepare_b(&mut cell, &deps, req, tx).await;
+            let prepared = expect_prepared_b(rx.await.unwrap(), "the token covers the kind's stem");
+            assert_eq!(prepared.stem_holding, OutletStemHolding::One, "{caps:?}");
         }
     }
 

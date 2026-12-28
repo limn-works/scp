@@ -5,8 +5,8 @@
 //! `write_signature_key_pair` to a wrapped `MemoryStorage` through a
 //! hand-written body, and a body that drops the call or forwards it to the
 //! wrong method still compiles. This test drives one MLS sequence twice, once
-//! over `InMemoryMlsProvider` and once over `openmls_rust_crypto`'s
-//! `OpenMlsRustCrypto`, whose storage is `MemoryStorage` itself, and after each
+//! over `InMemoryMlsProvider` and once over [`ReferenceProvider`], whose
+//! storage is `MemoryStorage` itself, and after each
 //! step compares, for every member, how many storage keys each label holds. A
 //! no-op or misrouted forward leaves an entry the reference run deleted, or
 //! misses one it wrote, so a label count differs. Neither run stores a signer,
@@ -17,10 +17,11 @@
 use std::collections::BTreeMap;
 
 use openmls::prelude::*;
-use openmls_basic_credential::SignatureKeyPair;
-use openmls_rust_crypto::OpenMlsRustCrypto;
-use scp_mls::InMemoryMlsProvider;
+use openmls_memory_storage::MemoryStorage;
+use openmls_traits::OpenMlsProvider;
 use scp_mls::group::SCP_CIPHERSUITE;
+use scp_mls::provider::OsRand;
+use scp_mls::{InMemoryMlsProvider, LeafSigner, ScpMlsCrypto};
 use tls_codec::Serialize as TlsSerializeTrait;
 
 /// Every label `openmls_memory_storage` 0.6.0 (`src/lib.rs`) prefixes to a
@@ -30,7 +31,7 @@ const LABELS: [&str; 19] = [
     "KeyPackage",
     "Psk",
     "EncryptionKeyPair",
-    "SignatureKeyPair",
+    "LeafSigner",
     "EpochKeyPairs",
     "Tree",
     "GroupContext",
@@ -70,7 +71,32 @@ impl ListKeys for InMemoryMlsProvider {
     }
 }
 
-impl ListKeys for OpenMlsRustCrypto {
+/// The reference: SCP's crypto and random source over openmls's own
+/// `MemoryStorage`, unwrapped.
+#[derive(Default)]
+struct ReferenceProvider {
+    storage: MemoryStorage,
+}
+
+impl OpenMlsProvider for ReferenceProvider {
+    type CryptoProvider = ScpMlsCrypto;
+    type RandProvider = OsRand;
+    type StorageProvider = MemoryStorage;
+
+    fn storage(&self) -> &Self::StorageProvider {
+        &self.storage
+    }
+
+    fn crypto(&self) -> &Self::CryptoProvider {
+        &ScpMlsCrypto
+    }
+
+    fn rand(&self) -> &Self::RandProvider {
+        &OsRand
+    }
+}
+
+impl ListKeys for ReferenceProvider {
     fn storage_keys(&self) -> Vec<Vec<u8>> {
         self.storage()
             .values
@@ -110,13 +136,13 @@ fn received(message: &MlsMessageOut) -> MlsMessageIn {
 struct Member<P> {
     name: &'static str,
     provider: P,
-    signer: SignatureKeyPair,
+    signer: LeafSigner,
     group: Option<MlsGroup>,
 }
 
 impl<P: ListKeys> Member<P> {
     fn new(name: &'static str, provider: P) -> Self {
-        let signer = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm()).unwrap();
+        let signer = LeafSigner::new(SCP_CIPHERSUITE.signature_algorithm()).unwrap();
         Self {
             name,
             provider,
@@ -333,7 +359,7 @@ fn run<P: ListKeys>(new_provider: fn() -> P) -> Trace {
 #[test]
 fn storage_label_counts_match_memory_storage_after_every_step() {
     let scp = run(InMemoryMlsProvider::default);
-    let reference = run(OpenMlsRustCrypto::default);
+    let reference = run(ReferenceProvider::default);
 
     // Controls: the reference run observes the writes and deletes the
     // mutants target, so an equal trace is not equal by being empty.

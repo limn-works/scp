@@ -25,7 +25,7 @@ async function connect(did: string, relayUrl: string): Promise<ScpBrowserClientT
   // On-device key custody (WebCrypto) + durable storage (IndexedDB). Both are
   // explicit, injected ports — the SDK never reaches for a hidden default.
   const custody = WebCryptoCustody.create({ did });
-  const storage = await IndexedDbStorage.open();
+  const storage = await IndexedDbStorage.open({ locks: navigator.locks });
 
   // The managed transport wires the inbound pump + reconnect for you: on every
   // (re)open it re-drives SUBSCRIBEs (resubscribeAll); on every relay frame it

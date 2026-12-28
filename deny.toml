@@ -61,8 +61,8 @@ ignore = [
     # unmaintained). Build-time proc-macro support crate, transitive via
     # hax-lib-macros 0.3.7 <- hax-lib 0.3.7 <- core-models 0.0.7 <-
     # libcrux-intrinsics 0.0.11 <- libcrux-ml-kem (scp-crypto), libcrux-sha3
-    # (scp-crypto, hpke-rs-libcrux) and libcrux-aes (hpke-rs-libcrux <- hpke-rs
-    # <- openmls_rust_crypto): the hax/F* verification toolchain that libcrux's
+    # (scp-crypto, hpke-rs-libcrux) and libcrux-aes (hpke-rs-libcrux <- hpke-rs,
+    # scp-protocol's test oracle): the hax/F* verification toolchain that libcrux's
     # crates annotate themselves with.
     # It runs at compile time and links into no binary. No upstream fix available;
     # awaiting hax-lib migration off proc-macro-error2.
@@ -149,13 +149,11 @@ deny = [
         "scp-crypto",
         "hpke-rs-rust-crypto",
         "openmls_basic_credential",
-        "openmls_rust_crypto",
     ], reason = "P-256 arithmetic stays in scp-crypto" },
     { crate = "p384", wrappers = [
         "scp-crypto",
         "hpke-rs-rust-crypto",
         "openmls_basic_credential",
-        "openmls_rust_crypto",
     ], reason = "P-384 arithmetic stays in scp-crypto" },
     { crate = "ml-dsa", wrappers = ["scp-crypto"], reason = "ML-DSA arithmetic stays in scp-crypto (09-security-model.md §9.5, Composite signature)" },
     { crate = "slh-dsa", wrappers = ["scp-crypto"], reason = "SLH-DSA arithmetic stays in scp-crypto (09-security-model.md §9.5, Recovery signature)" },
