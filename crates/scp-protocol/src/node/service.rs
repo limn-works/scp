@@ -70,6 +70,14 @@ pub const SCP_NODE_TYPE: &str = "SCPNode";
 /// (§3.7, §3.10.13).
 pub const IDENTITY_PRIVATE_STATE_TYPE: &str = "IdentityPrivateState";
 
+/// The entry type naming one identity link attestation of the identity
+/// (§3.5.3).
+pub const IDENTITY_LINK_ATTESTATION_TYPE: &str = "ScpIdentityLinkAttestation";
+
+/// The most `ScpIdentityLinkAttestation` entries one record carries
+/// (§3.5.3), the bound a bridge's attestation store shares.
+pub const MAX_IDENTITY_LINK_ENTRIES: usize = 64;
+
 /// `identifier` (32), `sequence` (8) and the entry count (4).
 const RECORD_HEADER_LEN: usize = 44;
 
@@ -105,6 +113,68 @@ impl ServiceEntry {
             service_endpoint: url.as_str().to_owned(),
         }
     }
+}
+
+/// Why [`identity_link_entries`] builds no entries.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum IdentityLinkEntryError {
+    /// The attestation at this index names another issuer than the
+    /// identity whose record carries it (§3.5.2: issuer and subject are the
+    /// identity itself).
+    #[error("the attestation at {0} names another issuer")]
+    ForeignIssuer(usize),
+    /// More active attestations than [`MAX_IDENTITY_LINK_ENTRIES`]; it
+    /// carries the count.
+    #[error("{0} active identity link attestations, more than the cap")]
+    TooMany(usize),
+}
+
+/// One `ScpIdentityLinkAttestation` entry for each of `attestations` that
+/// is not revoked, in the order given (§3.5.3).
+///
+/// Each entry's `id` is
+/// `<identifier>#attestation-<platform>--<index>`, where `<index>` counts
+/// from zero the earlier attestations of that platform, and
+/// `serviceEndpoint` is the attestation's `id`. A revoked attestation gets
+/// no entry, because §3.5.3's lifecycle removes it from the record.
+///
+/// # Errors
+///
+/// [`IdentityLinkEntryError::ForeignIssuer`] for an attestation whose
+/// issuer is not `identifier`, and [`IdentityLinkEntryError::TooMany`] for
+/// more than [`MAX_IDENTITY_LINK_ENTRIES`] active attestations.
+pub fn identity_link_entries(
+    identifier: &Identifier,
+    attestations: &[crate::identity::attestation::IdentityLinkAttestation],
+) -> Result<Vec<ServiceEntry>, IdentityLinkEntryError> {
+    let text = identifier.to_string();
+    let mut per_platform: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    let mut entries = Vec::new();
+    for (index, attestation) in attestations.iter().enumerate() {
+        let issuer: &str = attestation.issuer.as_ref();
+        if issuer != text {
+            return Err(IdentityLinkEntryError::ForeignIssuer(index));
+        }
+        if !matches!(
+            attestation.revocation_status,
+            crate::trust::attestation::RevocationStatus::Active
+        ) {
+            continue;
+        }
+        let platform = attestation.claim.platform.as_str();
+        let seen = per_platform.entry(platform).or_insert(0);
+        entries.push(ServiceEntry {
+            id: format!("{text}#attestation-{platform}--{seen}"),
+            entry_type: IDENTITY_LINK_ATTESTATION_TYPE.to_owned(),
+            service_endpoint: attestation.id.clone(),
+        });
+        *seen += 1;
+    }
+    if entries.len() > MAX_IDENTITY_LINK_ENTRIES {
+        return Err(IdentityLinkEntryError::TooMany(entries.len()));
+    }
+    Ok(entries)
 }
 
 /// The record a writer encodes, `(identifier, sequence, entries)`

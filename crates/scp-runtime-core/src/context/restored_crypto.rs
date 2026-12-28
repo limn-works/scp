@@ -417,7 +417,7 @@ pub fn restore_crypto_state_with_floor_guard(
 /// structure), **rule 10** (`ttl_secs` and `promotion_policy` equal the `ttl`
 /// and promotion policy of the genesis `params`) and **rule 8** (the committed
 /// genesis `creator_did` MUST equal the presented `creator_did`) via
-/// [`ScpContextExtension::verify_against`](scp_protocol::context::ScpContextExtension::verify_against).
+/// [`ActorContextExtension::verify_against`](scp_protocol::context::ActorContextExtension::verify_against).
 /// The extension is folded into the MLS key schedule at group creation, so it
 /// is the group's cryptographic attestation of its own parameters: a malicious
 /// inviter (or a forged / internally-inconsistent snapshot) that presents
@@ -436,7 +436,7 @@ pub fn restore_crypto_state_with_floor_guard(
 /// `presented.params` are the genesis parameters `c` holds. Rule 10 also
 /// holds for `presented.governed_ttl`, the governed `ttl` the bundle or the snapshot carries beside
 /// `c`: a present value equals `ttl_secs`
-/// ([`ScpContextExtension::verify_governed_ttl`](scp_protocol::context::ScpContextExtension::verify_governed_ttl)),
+/// ([`ActorContextExtension::verify_governed_ttl`](scp_protocol::context::ActorContextExtension::verify_governed_ttl)),
 /// so the TTL-deadline base the member installs, `T0` plus the governed `ttl`,
 /// is `T0` plus `ttl_secs` or no deadline, and the promotion policy it installs
 /// is the committed one.
@@ -466,7 +466,7 @@ pub fn restore_crypto_state_with_floor_guard(
 /// and 10, of rule 9, or `RecordedCreationTimestampMismatch`; or
 /// [`ContextError::CryptoFailed`] when the group itself cannot be read.
 pub(in crate::context) fn verify_scp_context_binding(
-    read: Result<Option<scp_protocol::context::ScpContextExtension>, scp_mls::MlsError>,
+    read: Result<Option<scp_protocol::context::ActorContextExtension>, scp_mls::MlsError>,
     presented: PresentedContext<'_>,
     now_secs: u64,
     snapshot_creation_timestamp_secs: Option<u64>,

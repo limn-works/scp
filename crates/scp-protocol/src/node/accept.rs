@@ -30,6 +30,7 @@ use std::time::SystemTime;
 use scp_kel::ResolvedState;
 
 use super::list::{NodeListError, ReceivedNodeListRecord};
+use super::pointer::NodeListPointer;
 use crate::context::acceptance::counts;
 use crate::context::chain::RecordSigError;
 use crate::context::genesis::{CommitmentMismatch, CommittedGenesis};
@@ -44,46 +45,10 @@ mod walk;
 
 pub use persist::{DecodedListState, PersistedListError};
 pub use refresh::{
-    MAX_REPORTED_REFUSALS_PER_SOURCE, NoPendingPage, OperatorUnresolved, PageRequest, Refresh,
-    RefreshOutcome, RefreshRun, ShortRead,
+    MAX_REPORTED_REFUSALS_PER_SOURCE, NoPendingPage, OperatorUnresolved, PAGE_DEADLINE, PageRead,
+    PageRequest, ReadFailure, Refresh, RefreshOutcome, RefreshRun, ShortRead, WALK_DEADLINE,
 };
 pub use walk::{NodeListSource, PageBlob, PageQuery, PageWalk, SourceWalk};
-
-/// The pointer a release carries to the node-list context
-/// (`09-security-model.md` §9.6.4).
-///
-/// It names the context's `genesis_hash`, the
-/// bootstrap nodes a party with no list fetches from, and the lowest list
-/// sequence the release accepts. It carries no operator list: the record's
-/// own `operator_set` commits to `genesis_hash`.
-///
-/// ```compile_fail,E0560
-/// let _ = scp_protocol::node::NodeListPointer {
-///     genesis_hash: [0; 32],
-///     bootstrap: Vec::new(),
-///     min_list_sequence: 1,
-///     operators: Vec::new(),
-/// };
-/// ```
-///
-/// The positive control:
-///
-/// ```
-/// let _ = scp_protocol::node::NodeListPointer {
-///     genesis_hash: [0; 32],
-///     bootstrap: Vec::new(),
-///     min_list_sequence: 1,
-/// };
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NodeListPointer {
-    /// The node-list context's `genesis_hash`.
-    pub genesis_hash: [u8; 32],
-    /// The bootstrap nodes, each a canonical node URL.
-    pub bootstrap: Vec<NodeUrl>,
-    /// The lowest record sequence a party accepts.
-    pub min_list_sequence: u64,
-}
 
 /// Why a party refuses a node-list record (`09-security-model.md` §9.6.3).
 ///

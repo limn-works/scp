@@ -67,8 +67,6 @@ const SWIFT_CONTEXT: &str = include_str!("../../../../bindings/swift/Sources/SCP
 const SWIFT_OUTLETS: &str = include_str!("../../../../bindings/swift/Sources/SCP/Outlets.swift");
 const SWIFT_UCAN: &str = include_str!("../../../../bindings/swift/Sources/SCP/Ucan.swift");
 const SWIFT_EVENT_LOG: &str = include_str!("../../../../bindings/swift/Sources/SCP/EventLog.swift");
-const SWIFT_TRANSPORT: &str =
-    include_str!("../../../../bindings/swift/Sources/SCP/Transport.swift");
 const SWIFT_DISCOVERY: &str =
     include_str!("../../../../bindings/swift/Sources/SCP/Discovery.swift");
 const SWIFT_PROVENANCE: &str =
@@ -166,7 +164,6 @@ fn swift_all() -> String {
         SWIFT_OUTLETS,
         SWIFT_UCAN,
         SWIFT_EVENT_LOG,
-        SWIFT_TRANSPORT,
         SWIFT_DISCOVERY,
         SWIFT_PROVENANCE,
         SWIFT_TRUST,
@@ -1149,11 +1146,11 @@ fn swift_sdk_discovery_wrappers() {
 fn swift_sdk_transport_wrappers() {
     let src = swift_all();
     assert!(
-        src.contains("func connectTransport(") || src.contains("transportConnect"),
+        src.contains("func transportConnect("),
         "Swift SDK missing transport connect wrapper"
     );
     assert!(
-        src.contains("func queryTransportStatus(") || src.contains("transportStatus"),
+        src.contains("func transportStatus(") && src.contains("func transportManagerStatus("),
         "Swift SDK missing transport status wrapper"
     );
 }
@@ -1369,7 +1366,6 @@ fn all_sdk_source_files_are_non_empty() {
         ("Swift Outlets.swift", SWIFT_OUTLETS),
         ("Swift Ucan.swift", SWIFT_UCAN),
         ("Swift EventLog.swift", SWIFT_EVENT_LOG),
-        ("Swift Transport.swift", SWIFT_TRANSPORT),
         ("Swift Discovery.swift", SWIFT_DISCOVERY),
         ("Swift Provenance.swift", SWIFT_PROVENANCE),
         ("Swift Trust.swift", SWIFT_TRUST),

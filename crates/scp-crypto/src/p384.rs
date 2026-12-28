@@ -1,10 +1,13 @@
-//! P-384 verification for SCP (`09-security-model.md` §9.3.1).
+//! P-384 for SCP (`09-security-model.md` §9.3.1, §9.5).
 //!
-//! This module is the single home of SCP's P-384 arithmetic. SCP signs nothing
-//! with P-384; the one use is reading Apple's App Attest certificate chain,
-//! whose two issuers, the App Attestation Root CA and its intermediate, hold
-//! P-384 keys (§9.3.1 App Attest check 3). It is pure: no custody, no I/O, no
-//! async. Every function returns its result or a typed [`P384Error`].
+//! This module is the single home of SCP's P-384 arithmetic. It has three
+//! uses: reading Apple's App Attest certificate chain, whose two issuers, the
+//! App Attestation Root CA and its intermediate, hold P-384 keys (§9.3.1 App
+//! Attest check 3); the ECDSA part of the composite signature
+//! ([`crate::composite`], §9.5 "Composite signature"); and the ECDH part of the
+//! MLKEM1024-P384 KEM ([`crate::mlkem1024p384`], §9.5 "HPKE"). It is pure: no
+//! custody, no I/O, no async. Every function returns its result or a typed
+//! [`P384Error`].
 //!
 //! - [`P384PublicKey::from_sec1`] is the only parser of a P-384 point. It
 //!   accepts a 49-byte compressed or 97-byte uncompressed SEC1 point on the
@@ -12,7 +15,13 @@
 //! - [`verify_prehash_der_lenient`] verifies a strict-DER `ECDSA-Sig-Value`
 //!   over a 32-byte (SHA-256) or 48-byte (SHA-384) digest and accepts either
 //!   value of `s`: Apple's certificate signatures follow no low-`s` rule, and
-//!   §9.3.1 check 3 accepts both.
+//!   §9.3.1 check 3 accepts both. It is the one verifier that accepts a high
+//!   `s`, and nothing but the App Attest chain check calls it.
+//! - Crate-private, for the composite signature and the KEM: `P384Scalar`, a
+//!   secret scalar in `[1, n − 1]`; `ecdh_p384`; `sign_low_s_der`, which signs
+//!   a SHA-384 digest under RFC 6979 and returns the low-`s` strict DER; and
+//!   `verify_low_s_strict_der`, which refuses a high `s` (§9.5, ADR-073
+//!   decision 13).
 //!
 //! Test support, compiled only under `cfg(test)` or the `testing` feature that
 //! only dev-dependencies enable: [`P384SecretKey::from_seed`] and
@@ -73,6 +82,10 @@ pub enum P384Error {
     /// ECDSA signing failed (the RFC 6979 nonce yielded `r = 0` or `s = 0`).
     #[error("P-384 signing failed")]
     SigningFailed,
+    /// A signature's `s` is above n/2, which §9.5 refuses for every signature
+    /// but an App Attest issuer's.
+    #[error("P-384 signature s is above n/2")]
+    HighS,
 }
 
 /// A validated P-384 public key: on the curve and not the point at infinity.
@@ -133,6 +146,146 @@ impl P384PublicKey {
     fn verifying_key(&self) -> VerifyingKey {
         VerifyingKey::from(&self.0)
     }
+
+    /// The validated point, for the ECDH in [`ecdh_p384`].
+    pub(crate) const fn as_public_key(&self) -> &PublicKey {
+        &self.0
+    }
+}
+
+/// A P-384 private scalar in `[1, n − 1]`, for the composite signature's ECDSA
+/// part and the KEM's group part. Its one field, `p384`'s signing key, wipes
+/// the scalar in its own `Drop`; the type implements neither `Debug` nor
+/// `Clone`.
+pub(crate) struct P384Scalar(::p384::ecdsa::SigningKey);
+
+impl P384Scalar {
+    /// Reads a 48-byte big-endian scalar.
+    ///
+    /// # Errors
+    ///
+    /// [`P384Error::InvalidScalar`] when the scalar is zero or not below `n`.
+    pub(crate) fn from_bytes(bytes: &[u8; SCALAR_LEN]) -> Result<Self, P384Error> {
+        ::p384::ecdsa::SigningKey::from_slice(bytes)
+            .map(Self)
+            .map_err(|_| P384Error::InvalidScalar)
+    }
+
+    /// The public point `scalar · G`, which is never the point at infinity
+    /// because the scalar is not zero.
+    pub(crate) fn public_key(&self) -> P384PublicKey {
+        P384PublicKey(PublicKey::from(self.0.verifying_key()))
+    }
+}
+
+/// Length of the HKDF output the composite key's P-384 scalar reduces from
+/// (§9.5 "Keys from seeds": `p384_input`, 56 bytes).
+pub(crate) const WIDE_SCALAR_INPUT_LEN: usize = 56;
+
+/// The P-384 group order minus one, `n − 1`, as a 448-bit integer: the
+/// modulus of the FIPS 186-5 A.2.1 reduction in [`reduce_wide_scalar`].
+///
+/// `n = FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF
+/// 581A0DB248B0A77AECEC196ACCC52973` (SEC 2 §2.5.1).
+const N_MINUS_ONE_448: ::p384::elliptic_curve::bigint::NonZero<
+    ::p384::elliptic_curve::bigint::U448,
+> = ::p384::elliptic_curve::bigint::NonZero::<::p384::elliptic_curve::bigint::U448>::from_be_hex(
+    "0000000000000000\
+     FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF\
+     581A0DB248B0A77AECEC196ACCC52972",
+);
+
+/// The FIPS 186-5 A.2.1 reduction of §9.5 "Keys from seeds":
+/// `d = (int(p384_input) mod (n − 1)) + 1`, where `int` reads the 56 bytes
+/// big-endian. The input carries 64 bits more than `n`, so the bias from
+/// uniform is below 2^-64, and `d` lies in `[1, n − 1]` for every input.
+///
+/// Returns `d` as 48 big-endian bytes. Wiped: the `U448` and `U384`
+/// intermediates and the encoded result; the stack copies the bigint
+/// arithmetic makes are not.
+pub(crate) fn reduce_wide_scalar(
+    input: &zeroize::Zeroizing<[u8; WIDE_SCALAR_INPUT_LEN]>,
+) -> zeroize::Zeroizing<[u8; SCALAR_LEN]> {
+    use ::p384::elliptic_curve::bigint::{U384, U448};
+    use zeroize::Zeroize;
+
+    let mut wide = U448::from_be_slice(input.as_ref());
+    let mut reduced = wide.rem(&N_MINUS_ONE_448);
+    wide.zeroize();
+    // `reduced < n − 1 < 2^384`, so truncating to 384 bits is exact.
+    let mut narrow: U384 = reduced.resize();
+    reduced.zeroize();
+    let mut d = narrow.wrapping_add(&U384::ONE);
+    narrow.zeroize();
+    let mut encoded = d.to_be_bytes();
+    d.zeroize();
+    let mut out = zeroize::Zeroizing::new([0u8; SCALAR_LEN]);
+    out.copy_from_slice(encoded.as_ref());
+    encoded.zeroize();
+    out
+}
+
+/// `ECDH(scalar, peer)`: the 48-byte x-coordinate of `scalar · peer`
+/// (`ElementToSharedSecret` of draft-irtf-cfrg-concrete-hybrid-kems-04 §3.1.1).
+/// `peer` is a [`P384PublicKey`], so it passed point validation (§9.5 "Key
+/// validation") before this scalar multiplication.
+pub(crate) fn ecdh_p384(
+    scalar: &P384Scalar,
+    peer: &P384PublicKey,
+) -> zeroize::Zeroizing<[u8; SCALAR_LEN]> {
+    let shared = ::p384::ecdh::diffie_hellman(
+        scalar.0.as_nonzero_scalar(),
+        peer.as_public_key().as_affine(),
+    );
+    let mut out = zeroize::Zeroizing::new([0u8; SCALAR_LEN]);
+    out.copy_from_slice(shared.raw_secret_bytes());
+    out
+}
+
+/// Signs a SHA-384 digest with an RFC 6979 (SHA-384) nonce and returns the
+/// strict-DER `ECDSA-Sig-Value` of the low-`s` form: when `s > n/2` the
+/// signature carries `n − s` (§9.5, ADR-073 decision 13).
+///
+/// # Errors
+///
+/// [`P384Error::SigningFailed`] when the nonce yields `r = 0` or `s = 0`.
+pub(crate) fn sign_low_s_der(
+    scalar: &P384Scalar,
+    digest: &[u8; SCALAR_LEN],
+) -> Result<Vec<u8>, P384Error> {
+    use ::p384::ecdsa::signature::hazmat::PrehashSigner;
+
+    let signature: Signature = scalar
+        .0
+        .sign_prehash(digest)
+        .map_err(|_| P384Error::SigningFailed)?;
+    let (r, s) = signature.normalize_s().split_bytes();
+    encode_signature_der(r.as_slice(), s.as_slice())
+}
+
+/// Verifies a strict-DER `ECDSA-Sig-Value` over a SHA-384 digest and refuses a
+/// high `s` (§9.5: "the DER is the one DER encoding of its `(r, s)`, no byte
+/// follows it, and `s` is at most n/2").
+///
+/// # Errors
+///
+/// [`P384Error::MalformedDer`] or [`P384Error::SignatureScalarOutOfRange`]
+/// when the DER is not strict, [`P384Error::HighS`] when `s > n/2`, and
+/// [`P384Error::VerificationFailed`] when the signature does not verify.
+pub(crate) fn verify_low_s_strict_der(
+    key: &P384PublicKey,
+    digest: &[u8; SCALAR_LEN],
+    der_signature: &[u8],
+) -> Result<(), P384Error> {
+    use ::p384::elliptic_curve::scalar::IsHigh;
+
+    let signature = der_to_signature(der_signature)?;
+    if bool::from(signature.s().is_high()) {
+        return Err(P384Error::HighS);
+    }
+    key.verifying_key()
+        .verify_prehash(digest, &signature)
+        .map_err(|_| P384Error::VerificationFailed)
 }
 
 /// Verifies a strict-DER `ECDSA-Sig-Value` over a 32-byte or 48-byte digest
@@ -171,7 +324,7 @@ pub fn verify_prehash_der_lenient(
 /// bytes than two 48-byte INTEGERs fill, and an INTEGER then runs past the
 /// SEQUENCE or exceeds 48 bytes, so a long-form length fails without a check
 /// of its own.
-fn der_to_signature(der: &[u8]) -> Result<Signature, P384Error> {
+pub(crate) fn der_to_signature(der: &[u8]) -> Result<Signature, P384Error> {
     let [tag, len, body @ ..] = der else {
         return Err(P384Error::MalformedDer("truncated SEQUENCE header"));
     };
@@ -314,8 +467,7 @@ pub fn sign_prehash_der(
 
 /// The strict-DER `ECDSA-Sig-Value` of two big-endian scalars of at most
 /// [`SCALAR_LEN`] bytes each.
-#[cfg(any(test, feature = "testing"))]
-fn encode_signature_der(r: &[u8], s: &[u8]) -> Result<Vec<u8>, P384Error> {
+pub(crate) fn encode_signature_der(r: &[u8], s: &[u8]) -> Result<Vec<u8>, P384Error> {
     fn short_len(len: usize) -> Result<u8, P384Error> {
         u8::try_from(len)
             .ok()
@@ -562,6 +714,63 @@ mod tests {
                 Err(reason),
                 "{what}"
             );
+        }
+        Ok(())
+    }
+
+    /// `sign_low_s_der` returns the low `s` for every digest, its signatures
+    /// verify under `verify_low_s_strict_der`, and the high form of each is
+    /// refused there with the high-`s` error while the App Attest verifier
+    /// still takes it.
+    #[test]
+    fn low_s_signer_and_strict_verifier() -> TestResult {
+        let scalar = P384Scalar::from_bytes(&[0x42; SCALAR_LEN])?;
+        let public = scalar.public_key();
+        for i in 0..32u8 {
+            let mut digest = [0u8; SCALAR_LEN];
+            digest.copy_from_slice(&Sha384::digest([i]));
+            let der = sign_low_s_der(&scalar, &digest)?;
+            assert!(!s_is_high(&der)?);
+            assert_eq!(verify_low_s_strict_der(&public, &digest, &der), Ok(()));
+            let (r, s) = der_to_signature(&der)?.split_scalars();
+            let high = Signature::from_scalars(r.to_bytes(), (-*s).to_bytes())?;
+            let (r, s) = high.split_bytes();
+            let high_der = encode_signature_der(r.as_slice(), s.as_slice())?;
+            assert_eq!(
+                verify_low_s_strict_der(&public, &digest, &high_der),
+                Err(P384Error::HighS)
+            );
+            assert_eq!(
+                verify_prehash_der_lenient(&public, &digest, &high_der),
+                Ok(())
+            );
+            let mut other = digest;
+            other[0] ^= 1;
+            assert_eq!(
+                verify_low_s_strict_der(&public, &other, &der),
+                Err(P384Error::VerificationFailed)
+            );
+        }
+        Ok(())
+    }
+
+    /// `ecdh_p384` agrees in both directions and differs for another peer;
+    /// `P384Scalar` refuses zero and `n` or more.
+    #[test]
+    fn ecdh_agrees_and_scalars_validate() -> TestResult {
+        let a = P384Scalar::from_bytes(&[0x01; SCALAR_LEN])?;
+        let b = P384Scalar::from_bytes(&[0x02; SCALAR_LEN])?;
+        let c = P384Scalar::from_bytes(&[0x03; SCALAR_LEN])?;
+        let ab = ecdh_p384(&a, &b.public_key());
+        let ba = ecdh_p384(&b, &a.public_key());
+        let ac = ecdh_p384(&a, &c.public_key());
+        assert!(ab.as_ref() == ba.as_ref(), "ECDH disagrees");
+        assert!(ab.as_ref() != ac.as_ref(), "ECDH ignores the peer");
+        for bad in [[0x00; SCALAR_LEN], [0xff; SCALAR_LEN]] {
+            assert!(matches!(
+                P384Scalar::from_bytes(&bad),
+                Err(P384Error::InvalidScalar)
+            ));
         }
         Ok(())
     }

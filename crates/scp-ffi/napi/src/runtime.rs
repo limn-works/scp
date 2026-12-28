@@ -159,6 +159,10 @@ pub enum StorageInitError {
         /// The underlying `scp-platform` error rendered via `Display`.
         message: String,
     },
+    /// The build's `NODE_LIST_POINTER` breaks a rule its constructor
+    /// applies, so the SDK does not start (`09-security-model.md` §9.6.4):
+    /// `SCP-IDENT-1138`. Judged before any store opens.
+    ReleasePointerRefused(scp_ffi_common::release_pointer::ReleasePointerRefused),
 }
 
 impl StorageInitError {
@@ -183,6 +187,7 @@ impl StorageInitError {
         match self {
             Self::SqliteOpen { .. } => scp_ffi_common::error_codes::STORAGE_8004,
             Self::LockHeld { .. } => scp_ffi_common::error_codes::STORAGE_8005,
+            Self::ReleasePointerRefused(refusal) => refusal.code(),
         }
     }
 }
@@ -199,11 +204,30 @@ impl std::fmt::Display for StorageInitError {
                     "SQLCipher storage at {path} is held by another store: {message}"
                 )
             }
+            Self::ReleasePointerRefused(refusal) => write!(f, "{refusal}"),
         }
     }
 }
 
 impl std::error::Error for StorageInitError {}
+
+/// The class each construction failure raises: a store that did not open
+/// is a validation error carrying its `SCP-STORAGE-` code, and the build's
+/// refused release pointer is an identity error carrying `SCP-IDENT-1138`
+/// (`09-security-model.md` §9.6.4), the class the `UniFFI` bridge raises
+/// for the same failure.
+impl From<StorageInitError> for ScpNapiError {
+    fn from(err: StorageInitError) -> Self {
+        let message = err.to_string();
+        let code = err.code().to_owned();
+        match err {
+            StorageInitError::SqliteOpen { .. } | StorageInitError::LockHeld { .. } => {
+                Self::Validation { message, code }
+            }
+            StorageInitError::ReleasePointerRefused(_) => Self::Identity { message, code },
+        }
+    }
+}
 
 // `ProtocolRepoVariant` lives in `scp-ffi-common::bridge_runtime`. Re-exported
 // here so existing `crate::runtime::ProtocolRepoVariant` references across
@@ -500,6 +524,11 @@ impl NapiBridgeInstance {
     /// durable-backend open. The error is surfaced to the `SCP.withStorage`
     /// factory and thrown as a JS `ValidationError`.
     pub fn with_storage_napi(config: StorageConfig) -> Result<Self, StorageInitError> {
+        // The build's release pointer is judged before any store opens: a
+        // pointer the constructor refuses never starts an SDK (spec 09
+        // §9.6.4), and a build with no pointer starts.
+        scp_ffi_common::release_pointer::judge_build_release_pointer()
+            .map_err(StorageInitError::ReleasePointerRefused)?;
         match config {
             StorageConfig::InMemory => Ok(Self::new_napi()),
             StorageConfig::Sqlite { path, key } => {
@@ -2038,9 +2067,32 @@ pub fn ensure_registered(
     bi: &NapiBridgeInstance,
     handle: &NapiContextHandle,
 ) -> Result<(), ScpNapiError> {
+    ensure_registered_id(bi, &handle.context_id(), &handle.ceiling())
+}
+
+/// Ensures UCAN validation state is registered for `context_id` on the given
+/// bridge instance.
+///
+/// It checks each entry of `ceiling` against the ceiling-entry grammar when it
+/// builds the state; [`ensure_registered`] names the id and the ceiling by a
+/// handle.
+///
+/// A caller that holds no handle for the context (the target of a
+/// cross-context invocation) passes the ceiling of the role state the
+/// context's supervisor actor returned, so the state is built from the
+/// actor's ceiling, never a bridge copy.
+///
+/// # Errors
+///
+/// The errors of [`ensure_registered`].
+pub fn ensure_registered_id(
+    bi: &NapiBridgeInstance,
+    context_id: &str,
+    ceiling: &[String],
+) -> Result<(), ScpNapiError> {
     use dashmap::mapref::entry::Entry;
 
-    let context_id = handle.context_id();
+    let context_id = context_id.to_owned();
     let released = || ScpNapiError::Context {
         // The refusal withholds the lifecycle state: this call authorizes no
         // one, so its answer must not say whether the context closed.
@@ -2061,7 +2113,7 @@ pub fn ensure_registered(
     // that shard. The released-id check and the insert below still run under
     // that guard; a concurrent registration that wins the race keeps its own
     // state and this one is discarded.
-    let state = build_ucan_context_state(bi, &context_id, &handle.ceiling())?;
+    let state = build_ucan_context_state(bi, &context_id, ceiling)?;
     if let Entry::Vacant(vacant) = ucan_registry(bi).entry(context_id) {
         if lock_release_marks(bi).contains_key(vacant.key()) {
             return Err(released());
@@ -3139,6 +3191,69 @@ mod tests {
             bi.core.has_supervisor(),
             "an instance with its context persistence attached must get a supervisor"
         );
+    }
+
+    /// A refused release pointer raises the identity class with
+    /// `SCP-IDENT-1138` (spec 09 §9.6.4), the class its code's prefix
+    /// names and the one every other bridge raises, while a store that did
+    /// not open stays a validation error.
+    ///
+    /// Mutant: the construction maps every `StorageInitError` to the
+    /// validation class.
+    #[test]
+    fn a_refused_release_pointer_raises_the_identity_class() {
+        let refused = StorageInitError::ReleasePointerRefused(
+            scp_ffi_common::release_pointer::ReleasePointerRefused::min_list_sequence_zero(),
+        );
+        assert!(matches!(
+            ScpNapiError::from(refused),
+            ScpNapiError::Identity { ref code, .. } if code == scp_ffi_common::error_codes::IDENT_1138
+        ));
+        let unopened = StorageInitError::SqliteOpen {
+            path: "/unwritable".to_owned(),
+            message: "permission denied".to_owned(),
+        };
+        assert!(matches!(
+            ScpNapiError::from(unopened),
+            ScpNapiError::Validation { ref code, .. } if code == scp_ffi_common::error_codes::STORAGE_8004
+        ));
+    }
+
+    /// The client construction judges the build's release pointer before
+    /// any store opens (spec 09 §9.6.4): it starts exactly where the
+    /// judgement passes, and otherwise refuses with that refusal and
+    /// `SCP-IDENT-1138`. The refused literal itself is covered in
+    /// `scp_ffi_common::release_pointer`.
+    ///
+    /// Mutant: the construction skips the judgement, so a refused build
+    /// starts.
+    #[test]
+    fn construction_judges_the_release_pointer() -> Result<(), String> {
+        let judged = scp_ffi_common::release_pointer::judge_build_release_pointer();
+        match (
+            NapiBridgeInstance::with_storage_napi(StorageConfig::InMemory),
+            judged,
+        ) {
+            (Ok(_), Ok(())) => {}
+            (Err(StorageInitError::ReleasePointerRefused(got)), Err(want)) => {
+                assert_eq!(got, want);
+                assert_eq!(
+                    StorageInitError::ReleasePointerRefused(got).code(),
+                    scp_ffi_common::error_codes::IDENT_1138
+                );
+            }
+            (built, judged) => {
+                return Err(format!(
+                    "construction {} where the judgement gave {judged:?}",
+                    if built.is_ok() {
+                        "started"
+                    } else {
+                        "failed otherwise"
+                    }
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// `from_open_failure` keeps the lock-still-held condition apart from

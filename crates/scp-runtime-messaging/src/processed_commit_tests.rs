@@ -803,7 +803,7 @@ async fn the_removed_member_discards_its_rotation_state_and_records_no_rotation(
 /// A genesis field's name and the change of it a hostile proposal makes.
 type GenesisChange = (
     &'static str,
-    fn(&mut scp_protocol::context::ScpContextExtension),
+    fn(&mut scp_protocol::context::ActorContextExtension),
 );
 
 /// Spec 05 §5.13.3 rule 11, genesis half: Alice commits a `GroupContextExtensions`
@@ -853,7 +853,7 @@ async fn assert_bob_refuses_genesis_change(ctx: &str, change: Option<GenesisChan
 async fn assert_bob_refuses_hostile_commit(
     ctx: &str,
     build: impl FnOnce(
-        &scp_protocol::context::ScpContextExtension,
+        &scp_protocol::context::ActorContextExtension,
         &mut scp_mls::ScpMlsGroup,
         &scp_mls::GovernanceLeafBlockInput<'_>,
     ) -> Result<Vec<u8>, scp_mls::MlsError>,

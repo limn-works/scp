@@ -332,7 +332,7 @@ async def verify_payment_receipts(
             protocol error, including invalid receipts or an uninitialized
             supervisor.
     """
-    from scp_sdk.errors import _coded_bridge_error
+    from scp_sdk.errors import _bridge_cause, _coded_bridge_error
 
     instance = scp._native
     receipts_json = json.dumps(receipts)
@@ -342,7 +342,7 @@ async def verify_payment_receipts(
             receipts_json,
         )
     except Exception as exc:
-        raise _coded_bridge_error(exc) from exc
+        raise _coded_bridge_error(exc) from _bridge_cause(exc)
     if isinstance(result, str):
         return json.loads(result)
     return result

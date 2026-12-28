@@ -279,6 +279,12 @@ pub struct FoundingEvidenceFields {
 /// step 1; `05-contexts.md` §5.16.7, "Records larger than one blob").
 pub(crate) const FOUNDING_TAG: u8 = 0x04;
 
+/// The tag of drop evidence, the first byte of its `A` and its `R`.
+pub(crate) const DROP_TAG: u8 = 0x02;
+
+/// The tag of observation evidence, the first byte of its `A` and its `R`.
+pub(crate) const OBSERVATION_TAG: u8 = 0x03;
+
 /// Founding evidence, tag 0x04 (`09-security-model.md` §9.9.3 step 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundingEvidence {
@@ -562,6 +568,27 @@ impl DropEvidence {
     pub fn s(&self) -> &[u8] {
         &self.s
     }
+
+    /// `A` for the record carrier (`05-contexts.md` §5.16.7, "Records larger
+    /// than one blob"): `tag`, `r`, `e`, in that order.
+    #[must_use]
+    pub fn head_fields(&self) -> [&[u8]; 3] {
+        [&[DROP_TAG], &self.r, &self.e]
+    }
+
+    /// The tag-0x02 evidence bytes, tail included: `R` of the record carrier.
+    ///
+    /// # Errors
+    ///
+    /// [`EvidenceError::FieldTooLong`] when a field exceeds a `BE32` length.
+    pub fn encode(&self) -> Result<Vec<u8>, EvidenceError> {
+        let mut out = vec![DROP_TAG];
+        for field in [&self.r, &self.e, &self.s] {
+            push_field(&mut out, field)?;
+        }
+        self.assignments.write(&mut out)?;
+        Ok(out)
+    }
 }
 
 /// Tag 0x03: a chain entry `e` and its item `i`, which its holder observed
@@ -614,6 +641,25 @@ impl ObservationEvidence {
     #[must_use]
     pub fn i(&self) -> &[u8] {
         &self.i
+    }
+
+    /// `A` for the record carrier (`05-contexts.md` §5.16.7, "Records larger
+    /// than one blob"): `tag`, `e`, in that order.
+    #[must_use]
+    pub fn head_fields(&self) -> [&[u8]; 2] {
+        [&[OBSERVATION_TAG], &self.e]
+    }
+
+    /// The tag-0x03 evidence bytes: `R` of the record carrier.
+    ///
+    /// # Errors
+    ///
+    /// [`EvidenceError::FieldTooLong`] when a field exceeds a `BE32` length.
+    pub fn encode(&self) -> Result<Vec<u8>, EvidenceError> {
+        let mut out = vec![OBSERVATION_TAG];
+        push_field(&mut out, &self.e)?;
+        push_field(&mut out, &self.i)?;
+        Ok(out)
     }
 }
 
@@ -826,20 +872,55 @@ fn read_founding<'a>(reader: &mut Reader<'a>) -> Result<FoundingView<'a>, Eviden
     Ok(FoundingView { head, v })
 }
 
-/// `A`'s fields of founding evidence, `tag` first, borrowed from `evidence`
-/// after every rule [`Evidence::decode`] applies to tag 0x04, or `None` for
-/// evidence of tag 0x01, 0x02 or 0x03, whose fields it does not read. The
-/// record carrier compares `A` through this, so it holds no second copy of
-/// `R`.
-pub(crate) fn founding_head_fields(evidence: &[u8]) -> Result<Option<[&[u8]; 6]>, EvidenceError> {
-    match evidence.split_first() {
-        None => Err(EvidenceError::Empty),
-        Some((&FOUNDING_TAG, rest)) => {
-            let [g, c, si, se, bh] = read_founding(&mut Reader::new(rest))?.head;
-            Ok(Some([&evidence[..1], g, c, si, se, bh]))
+/// `A`'s fields of evidence `R`, `tag` first, borrowed from `R` after
+/// every rule [`Evidence::decode`] applies to its tag, so the record carrier
+/// compares `A` with `R` without a second copy of `R` (`05-contexts.md`
+/// §5.16.7, "Records larger than one blob").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EvidenceHead<'a> {
+    /// Tag 0x01, which the carrier does not chunk, so `A` is not read.
+    Equivocation,
+    /// Tag 0x02: `tag`, `r`, `e`.
+    Drop([&'a [u8]; 3]),
+    /// Tag 0x03: `tag`, `e`.
+    Observation([&'a [u8]; 2]),
+    /// Tag 0x04: `tag`, `g`, `c`, `si`, `se`, `bh`.
+    Founding([&'a [u8]; 6]),
+}
+
+/// Reads evidence `R` as [`EvidenceHead`].
+///
+/// # Errors
+///
+/// The [`EvidenceError`] of the first rule `R` breaks.
+pub(crate) fn evidence_head_fields(evidence: &[u8]) -> Result<EvidenceHead<'_>, EvidenceError> {
+    let (tag, rest) = evidence.split_first().ok_or(EvidenceError::Empty)?;
+    let tag_field = &evidence[..1];
+    let mut reader = Reader::new(rest);
+    match *tag {
+        0x01 => Ok(EvidenceHead::Equivocation),
+        DROP_TAG => {
+            let (r, e, s) = (
+                field(&mut reader)?,
+                field(&mut reader)?,
+                field(&mut reader)?,
+            );
+            ProofAssignments::read(&mut reader)?;
+            finish(&reader)?;
+            check_drop(r, e, s)?;
+            Ok(EvidenceHead::Drop([tag_field, r, e]))
         }
-        Some((0x01..=0x03, _)) => Ok(None),
-        Some((&other, _)) => Err(EvidenceError::UnknownTag(other)),
+        OBSERVATION_TAG => {
+            let (e, i) = (field(&mut reader)?, field(&mut reader)?);
+            finish(&reader)?;
+            check_observation(e, i)?;
+            Ok(EvidenceHead::Observation([tag_field, e]))
+        }
+        FOUNDING_TAG => {
+            let [g, c, si, se, bh] = read_founding(&mut reader)?.head;
+            Ok(EvidenceHead::Founding([tag_field, g, c, si, se, bh]))
+        }
+        other => Err(EvidenceError::UnknownTag(other)),
     }
 }
 

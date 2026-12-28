@@ -319,7 +319,10 @@
         "Confirm scp-node depends on scp-identity (it already does) and add no scp-ffi-common edge; verify no cycle",
         "Add tests: verifying_key_from_key_state_resolves_active_and_root_and_rejects_missing (scp-identity), bridge_keyresolver_resolves_via_hoisted_helper (scp-ffi-common)"
       ],
-      "blockedBy": [],
+      "blockedBy": [
+        "SCP-406",
+        "PQ-013"
+      ],
       "sources": [
         {
           "file": ".docs/specs/10-infrastructure-and-self-hosting.md",

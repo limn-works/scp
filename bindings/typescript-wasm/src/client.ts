@@ -10,7 +10,8 @@
  * full-capability NAPI tier (`@limn-works/scp-ts`), never in-browser.
  */
 
-import type { JsKeyCustody, JsSocket, JsStorage } from "./adapters/types";
+import type { JsKeyCustody, JsNodeSocketPort, JsSocket, JsStorage } from "./adapters/types";
+import { WebSocketNodeSocketPort } from "./adapters/websocket-node-socket-port";
 import {
   WebSocketRelaySocket,
   type WebSocketRelaySocketOptions,
@@ -19,6 +20,8 @@ import { InvalidGrant, mapBridgeError, type ScpError, ValidationError } from "./
 import type {
   AddMemberOutput,
   ContextStatus,
+  NodeList,
+  NodeListRefresh,
   ReceivedEvent,
   ReceiveOutput,
   SenderKeyDistribution,
@@ -28,6 +31,7 @@ import wasmInit, {
   scp_init,
   scp_version,
   type WasmAddMemberOutput,
+  type WasmNodeListRefresh,
   type WasmReceivedEvent,
   type WasmReceiveOutput,
   WasmScpClient,
@@ -168,6 +172,22 @@ function marshalEvent(e: WasmReceivedEvent): ReceivedEvent {
   }
 }
 
+function marshalNodeListRefresh(report: WasmNodeListRefresh): NodeListRefresh {
+  try {
+    const { sequence, dropped } = report;
+    return {
+      outcome: report.outcome as NodeListRefresh["outcome"],
+      ...(sequence === undefined ? {} : { sequence }),
+      ...(dropped === undefined ? {} : { dropped }),
+      rejected: report.rejected,
+      unexhausted: report.unexhausted,
+      unresolved: report.unresolved,
+    };
+  } finally {
+    report.free();
+  }
+}
+
 /** Runs a wasm call, re-throwing any thrown exception as a typed {@link ScpError}. */
 function call<T>(fn: () => T): T {
   try {
@@ -197,6 +217,14 @@ export interface ScpBrowserClientCreateOptions extends ScpBrowserClientCommonOpt
    * {@link ScpBrowserClient.resubscribeAll} on every socket (re)open.
    */
   readonly socket: JsSocket;
+  /**
+   * The node-socket port the node-list refresh opens (`09-security-model.md`
+   * §9.6.3). The embedder hands each node socket's frames to
+   * {@link ScpBrowserClient.handleNodeFrame} and its end to
+   * {@link ScpBrowserClient.nodeSocketEnded}. {@link WebSocketNodeSocketPort}
+   * is the browser default; {@link ScpBrowserClient.connect} builds one itself.
+   */
+  readonly nodeSockets: JsNodeSocketPort;
 }
 
 /** Options for {@link ScpBrowserClient.connect} (managed WebSocket transport). */
@@ -222,13 +250,19 @@ export interface ScpBrowserConnectOptions
  * a Deno / Workers / `ws` embedder). Every method throws a typed
  * {@link ScpError} subclass on failure.
  */
-export class ScpBrowserClient {
+export class ScpBrowserClient implements Disposable {
   readonly #inner: WasmScpClient;
   readonly #managedSocket: WebSocketRelaySocket | undefined;
+  readonly #managedNodeSockets: WebSocketNodeSocketPort | undefined;
 
-  private constructor(inner: WasmScpClient, managedSocket?: WebSocketRelaySocket) {
+  private constructor(
+    inner: WasmScpClient,
+    managedSocket?: WebSocketRelaySocket,
+    managedNodeSockets?: WebSocketNodeSocketPort,
+  ) {
     this.#inner = inner;
     this.#managedSocket = managedSocket;
+    this.#managedNodeSockets = managedNodeSockets;
   }
 
   /**
@@ -260,7 +294,12 @@ export class ScpBrowserClient {
         "SCP-VALID-7026",
       );
     }
-    const inner = new WasmScpClient(options.custody, options.storage, options.socket);
+    const inner = new WasmScpClient(
+      options.custody,
+      options.storage,
+      options.socket,
+      options.nodeSockets,
+    );
     return new ScpBrowserClient(inner);
   }
 
@@ -281,9 +320,34 @@ export class ScpBrowserClient {
     await initScp(options.wasmModule);
     // Phase 1: the socket (its `send` needs only the WebSocket, not the client).
     const socket = new WebSocketRelaySocket(options);
+    // The node-socket port, attached to the client before the client exists
+    // would call it: the client's first refresh runs on the task queue, after
+    // this function returns.
+    const nodeSockets = new WebSocketNodeSocketPort(
+      options.createWebSocket ? { createWebSocket: options.createWebSocket } : {},
+    );
     // Phase 2: the wasm client over the socket-as-JsSocket.
-    const inner = new WasmScpClient(options.custody, options.storage, socket);
-    const client = new ScpBrowserClient(inner, socket);
+    const inner = new WasmScpClient(options.custody, options.storage, socket, nodeSockets);
+    const client = new ScpBrowserClient(inner, socket, nodeSockets);
+    // The handlers hold the client weakly: an open node socket keeps its
+    // handlers alive, and they must not keep a dropped client alive.
+    const held = new WeakRef(client);
+    nodeSockets.attach({
+      onFrame: (id, frame) => {
+        try {
+          held.deref()?.handleNodeFrame(id, frame);
+        } catch (e) {
+          options.onError?.(mapBridgeError(e));
+        }
+      },
+      onEnded: (id) => {
+        try {
+          held.deref()?.nodeSocketEnded(id);
+        } catch (e) {
+          options.onError?.(mapBridgeError(e));
+        }
+      },
+    });
     // Phase 3: attach the pump now that the client exists. `onError` is spread
     // conditionally so an absent handler stays absent (exactOptionalPropertyTypes).
     socket.attach({
@@ -362,6 +426,62 @@ export class ScpBrowserClient {
    */
   handleRelayFrame(frame: Uint8Array): void {
     call(() => this.#inner.handleRelayFrame(frame));
+  }
+
+  /**
+   * Runs one node-list refresh now (`09-security-model.md` §9.6.3, "The
+   * fetch"), beside the refresh the client runs at launch and once per
+   * `SELF_OBSERVATION_INTERVAL`. Resolves to `null` in a build that carries no
+   * release pointer, which fetches nothing (§9.6.4).
+   *
+   * @throws {ContextError} `SCP-CTX-2158` while another refresh runs.
+   * @throws {ContextError} `SCP-CTX-2159` once the client is closed.
+   * @throws {StorageError} `SCP-STORAGE-8010` when the list cannot be persisted.
+   */
+  async refreshNodeList(): Promise<NodeListRefresh | null> {
+    let report: WasmNodeListRefresh | null;
+    try {
+      report = (await this.#inner.refreshNodeList()) as WasmNodeListRefresh | null;
+    } catch (e) {
+      throw mapBridgeError(e);
+    }
+    return report === null ? null : marshalNodeListRefresh(report);
+  }
+
+  /**
+   * The node list this client holds, or `undefined` where it holds none or the
+   * build carries no pointer.
+   */
+  get nodeList(): NodeList | undefined {
+    const list = this.#inner.nodeList;
+    if (list === undefined) {
+      return undefined;
+    }
+    try {
+      return { sequence: list.sequence, urls: list.urls };
+    } finally {
+      list.free();
+    }
+  }
+
+  /**
+   * Feeds one frame the node socket opened under `socket` received into the
+   * client. Only the node-list page in flight on that socket takes it; it never
+   * reaches the participant path. {@link connect} calls this for you.
+   *
+   * @throws {ValidationError} `SCP-VALID-7028` when the frame is not a node frame.
+   */
+  handleNodeFrame(socket: bigint, frame: Uint8Array): void {
+    call(() => this.#inner.handleNodeFrame(socket, frame));
+  }
+
+  /**
+   * Reports that the node socket opened under `socket` closed or failed. The
+   * client owns every page deadline, so an embedder reports no timeout.
+   * {@link connect} calls this for you.
+   */
+  nodeSocketEnded(socket: bigint): void {
+    call(() => this.#inner.nodeSocketEnded(socket));
   }
 
   /**
@@ -463,6 +583,26 @@ export class ScpBrowserClient {
    */
   disconnect(): void {
     this.#managedSocket?.close();
+  }
+
+  /**
+   * Closes the client (`09-security-model.md` §9.6.3, "The fetch"): the
+   * node-list cadence ends, a refresh in flight rejects with `SCP-CTX-2159`,
+   * every node socket is closed through the port, and every later refresh
+   * rejects with `SCP-CTX-2159`. A client built by {@link connect} also
+   * detaches its node-socket port's handlers and closes its managed relay
+   * transport. Does not destroy context state — use {@link closeContext} for
+   * that. Closing twice does nothing more; `using` calls it on scope exit.
+   */
+  close(): void {
+    this.#inner.close();
+    this.#managedNodeSockets?.closeAll();
+    this.#managedSocket?.close();
+  }
+
+  /** {@link close}, for `using`. */
+  [Symbol.dispose](): void {
+    this.close();
   }
 }
 

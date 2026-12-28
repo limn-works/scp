@@ -382,6 +382,28 @@ impl PushRole {
         Self::start_senders(providers, Some(PushSender::WebPush(webpush)))
     }
 
+    /// Starts the service on `senders` with a verifier the caller chose, for the
+    /// registrar tests in `scp-testing`. `scripts/check-shipped-feature-graph.sh` fails a
+    /// shipped build that resolves this crate's `testing` feature.
+    ///
+    /// # Errors
+    ///
+    /// [`PushRoleError::NoRuntime`] outside a tokio runtime.
+    #[cfg(feature = "testing")]
+    pub fn start_with_verifier_for_testing(
+        store: PushRegistrationStore,
+        verifier: Arc<dyn PushSignatureVerifier>,
+        senders: Vec<PushSender>,
+    ) -> Result<Self, PushRoleError> {
+        PushService::start(PushServiceConfig {
+            store,
+            verifier,
+            senders: Arc::from(senders),
+        })
+        .map(Self::Enabled)
+        .map_err(|_| PushRoleError::NoRuntime)
+    }
+
     /// Starts the service on the APNs and FCM senders of `providers` and on
     /// `webpush`, the `WebPush` sender when
     /// `start_with_webpush` calls it and `None` otherwise.

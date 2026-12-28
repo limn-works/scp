@@ -2345,6 +2345,68 @@ pub(crate) async fn context_member_dids_on(
         .map_err(|e| napi::Error::from_reason(e.to_string()))
 }
 
+/// A node list: its entries and bootstrap URLs (spec 05 §5.12.3.5). The
+/// TypeScript SDK's `NodeList`.
+#[napi(object)]
+pub struct NapiNodeList {
+    /// The entries, node URL strings in ascending byte order.
+    pub entries: Vec<String>,
+    /// The bootstrap URLs, node URL strings in ascending byte order.
+    pub bootstrap: Vec<String>,
+}
+
+impl From<scp_ffi_common::context_params::NodeListInput> for NapiNodeList {
+    fn from(list: scp_ffi_common::context_params::NodeListInput) -> Self {
+        Self {
+            entries: list.entries,
+            bootstrap: list.bootstrap,
+        }
+    }
+}
+
+/// What `contextNodeList` reads (`.docs/standards/sdk-common.md` §A node
+/// list in the create params).
+#[napi(object)]
+pub struct NapiContextNodeLists {
+    /// The genesis member `node_list` decoded from the context's `c`, or
+    /// `null` when it is `null`.
+    pub genesis: Option<NapiNodeList>,
+    /// The governance state's `node_list`, the list in force, or `null`.
+    pub in_force: Option<NapiNodeList>,
+    /// `params_hash`, SHA-256 of `c`, as lowercase hexadecimal.
+    pub params_hash: String,
+}
+
+impl From<scp_ffi_common::node_list::ContextNodeLists> for NapiContextNodeLists {
+    fn from(read: scp_ffi_common::node_list::ContextNodeLists) -> Self {
+        Self {
+            params_hash: read.params_hash_hex(),
+            genesis: read.genesis.map(NapiNodeList::from),
+            in_force: read.in_force.map(NapiNodeList::from),
+        }
+    }
+}
+
+/// Per-bridge-instance implementation of [`Scp::context_node_list`](crate::scp::Scp::context_node_list):
+/// the shared read
+/// [`read_context_node_lists`](scp_ffi_common::node_list::read_context_node_lists).
+///
+/// # Errors
+///
+/// The typed error of the `ContextError` the read returns: a context this
+/// instance does not serve is `ContextError::ContextNotRegistered`.
+pub(crate) async fn context_node_list_on(
+    bi: &NapiBridgeInstance,
+    handle: &NapiContextHandle,
+) -> napi::Result<NapiContextNodeLists> {
+    crate::napi_check_handle!(&bi.core, handle);
+    let supervisor = crate::runtime::supervisor(bi)?;
+    scp_ffi_common::node_list::read_context_node_lists(supervisor, &handle.context_id)
+        .await
+        .map(NapiContextNodeLists::from)
+        .map_err(|e| napi::Error::from(ScpNapiError::from(e)))
+}
+
 /// Per-bridge-instance implementation of [`Scp::context_member_role`](crate::scp::Scp::context_member_role).
 ///
 /// Routed through the ADR-049 query dispatch surface. Returns the role name
@@ -7919,6 +7981,144 @@ mod tests {
         );
     }
 
+    /// The create params of every node-list test, with `nodeList` set to
+    /// `node_list`.
+    #[cfg(feature = "testing")]
+    fn node_list_params(node_list: &serde_json::Value) -> String {
+        serde_json::json!({
+            "memoryScope": "ephemeral",
+            "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
+            "ceiling": ["messages:read"],
+            "nodeList": node_list,
+        })
+        .to_string()
+    }
+
+    /// A node list three entries and one bootstrap URL long.
+    #[cfg(feature = "testing")]
+    fn valid_node_list() -> scp_ffi_common::context_params::NodeListInput {
+        scp_ffi_common::context_params::NodeListInput {
+            entries: vec![
+                "wss://node00.example.com/scp/v1".to_owned(),
+                "wss://node01.example.com/scp/v1".to_owned(),
+                "wss://node02.example.com/scp/v1".to_owned(),
+            ],
+            bootstrap: vec!["ws://8.8.8.1/scp/v1".to_owned()],
+        }
+    }
+
+    /// The list a bridge read returned, in the common input form.
+    #[cfg(feature = "testing")]
+    fn read_back(list: &super::NapiNodeList) -> scp_ffi_common::context_params::NodeListInput {
+        scp_ffi_common::context_params::NodeListInput {
+            entries: list.entries.clone(),
+            bootstrap: list.bootstrap.clone(),
+        }
+    }
+
+    /// A create that supplies `nodeList` founds a context whose genesis
+    /// member, decoded from the stored `c`, and governance-state field hold
+    /// the list, and whose `params_hash` is SHA-256 of that `c`; a create
+    /// with `nodeList: null` holds `null` in both.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn context_create_commits_a_supplied_node_list() {
+        use sha2::Digest as _;
+        let scp = crate::scp::Scp::new_in_memory_for_test();
+        let bi = std::sync::Arc::clone(&scp.inner);
+        let owner = scp
+            .run_identity_create("in_memory".to_owned(), None)
+            .await
+            .expect("identity_create should succeed");
+        let supplied = valid_node_list();
+        let handle = super::context_create_on(&bi, &owner, node_list_params(&supplied.to_json()))
+            .await
+            .expect("a valid node list creates the context");
+        let read = super::context_node_list_on(&bi, &handle)
+            .await
+            .expect("the created context answers the read");
+        assert_eq!(read.genesis.as_ref().map(read_back), Some(supplied.clone()));
+        assert_eq!(
+            read.in_force.as_ref().map(read_back),
+            Some(supplied.clone())
+        );
+        let sup = std::sync::Arc::clone(crate::runtime::supervisor(&bi).unwrap());
+        let genesis = sup
+            .genesis_params(&handle.context_id)
+            .await
+            .expect("the supervisor serves the created context");
+        assert_eq!(
+            read.params_hash,
+            hex::encode(sha2::Sha256::digest(genesis.c()))
+        );
+        let from_c = scp_core::context::GenesisParams::from_wire(genesis.c().to_vec()).unwrap();
+        assert_eq!(
+            from_c
+                .params()
+                .node_list
+                .as_ref()
+                .map(scp_ffi_common::context_params::NodeListInput::from_list),
+            Some(supplied)
+        );
+
+        let none =
+            super::context_create_on(&bi, &owner, node_list_params(&serde_json::Value::Null))
+                .await
+                .expect("a create with no node list creates the context");
+        let read = super::context_node_list_on(&bi, &none).await.unwrap();
+        assert!(read.genesis.is_none() && read.in_force.is_none());
+    }
+
+    /// A node list that breaks a rule of spec 09 §9.6.3 is refused with the
+    /// rule's code before the create attaches a supervisor or spawns an
+    /// actor; a value of another shape is refused with `SCP-VALID-7000`.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn context_create_refuses_a_node_list_before_writing_state() {
+        let scp = crate::scp::Scp::new_in_memory_for_test();
+        let bi = std::sync::Arc::clone(&scp.inner);
+        let owner = scp
+            .run_identity_create("in_memory".to_owned(), None)
+            .await
+            .expect("identity_create should succeed");
+        let had_supervisor = bi.core.has_supervisor();
+        let mut two_entries = valid_node_list();
+        two_entries.entries.truncate(2);
+        let mut named_bootstrap = valid_node_list();
+        named_bootstrap.bootstrap = vec!["wss://boot.example.com/scp/v1".to_owned()];
+        for (list, code) in [
+            (two_entries.to_json(), codes::VALID_7160),
+            (named_bootstrap.to_json(), codes::VALID_7165),
+            (
+                serde_json::json!(["wss://node00.example.com/scp/v1"]),
+                codes::VALID_7000,
+            ),
+        ] {
+            let err = super::context_create_on(&bi, &owner, node_list_params(&list))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{list}: the node list must be refused"));
+            assert!(
+                err.reason.starts_with(&format!("[{code}] ")),
+                "{list}: expected {code}, got: {}",
+                err.reason
+            );
+        }
+        assert_eq!(
+            bi.core.has_supervisor(),
+            had_supervisor,
+            "a refused node list attaches no supervisor"
+        );
+        if let Ok(sup) = crate::runtime::supervisor(&bi) {
+            assert!(
+                sup.actor_ids_for_test().is_empty(),
+                "a refused node list spawns no actor"
+            );
+        }
+    }
+
     // -------------------------------------------------------------------
     // Ceiling: required and non-empty (construction.md M2)
     // -------------------------------------------------------------------
@@ -9630,6 +9830,7 @@ mod tests {
             &bi,
             &handle,
             outlet_fixture_definition("napi-no-actor-register-probe", creator),
+            scp_ffi_common::outlet_terms::RegistrationChange::Register,
         )
         .await
         .expect_err("registration must refuse a context no actor serves");
@@ -9645,9 +9846,14 @@ mod tests {
         let mut malformed_definition =
             outlet_fixture_definition("napi-no-actor-malformed-probe", creator);
         malformed_definition.input_schema_json = "not valid json{{{".to_owned();
-        let malformed = crate::outlets::outlet_register_on(&bi, &handle, malformed_definition)
-            .await
-            .expect_err("a malformed definition must be refused");
+        let malformed = crate::outlets::outlet_register_on(
+            &bi,
+            &handle,
+            malformed_definition,
+            scp_ffi_common::outlet_terms::RegistrationChange::Register,
+        )
+        .await
+        .expect_err("a malformed definition must be refused");
         assert!(
             malformed.to_string().contains(codes::VALID_7035)
                 && malformed.to_string().contains("invalid input_schema")
@@ -9836,6 +10042,7 @@ mod tests {
             &bi,
             &wide_ceiling_handle_for(&bi, &narrow, creator),
             outlet_fixture_definition("napi-narrow-ceiling-probe", creator),
+            scp_ffi_common::outlet_terms::RegistrationChange::Register,
         )
         .await
         .expect_err("a supervisor ceiling without outlet:register must refuse registration");
@@ -9859,6 +10066,7 @@ mod tests {
             &bi,
             &wide_ceiling_handle_for(&bi, &wide, creator),
             outlet_fixture_definition("napi-wide-ceiling-probe", creator),
+            scp_ffi_common::outlet_terms::RegistrationChange::Register,
         )
         .await
         .expect_err("registration refuses until the outlet Commit exists");
@@ -9867,6 +10075,67 @@ mod tests {
                 && !err.to_string().contains("OutletRegister"),
             "a supervisor ceiling carrying outlet:register must pass the capability check: {err}"
         );
+    }
+
+    /// `run_outlet_session_create` takes the TTL as a JS `bigint` over the whole
+    /// `u64` range (spec 06 §6.2.1 sets no bound): `u64::MAX` seconds reaches
+    /// the stored session unchanged, and a negative value or one past `u64`
+    /// refuses with `SCP-VALID-7002` and stores no session.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outlet_session_create_takes_a_bigint_ttl_over_the_whole_u64_range() {
+        use napi::bindgen_prelude::BigInt;
+
+        let scp = crate::scp::Scp::new_in_memory_for_test();
+        let (bi, handle, _token, _cap, _owner_did, _holder_did) =
+            active_context_with_token(&scp, &["messages:write"]).await;
+        let context_id = handle.context_id();
+        let source_id = format!("napi-session-ttl-source-{}", uuid::Uuid::new_v4());
+
+        let session_id = scp
+            .run_outlet_session_create(
+                &handle,
+                "napi-session-ttl-outlet".to_owned(),
+                source_id.clone(),
+                Some(BigInt::from(u64::MAX)),
+            )
+            .await
+            .expect("a u64::MAX TTL creates the session");
+        let stored_ttl = crate::runtime::with_context(&bi, &context_id, |rt| {
+            Ok(rt.session_store.get(&session_id).map(|s| s.ttl))
+        })
+        .expect("the context is registered");
+        assert_eq!(
+            stored_ttl,
+            Some(Some(std::time::Duration::from_secs(u64::MAX))),
+            "the session must hold the full u64 TTL"
+        );
+
+        let negative = BigInt::from(-1_i64);
+        let past_u64 = BigInt {
+            sign_bit: false,
+            words: vec![0, 1],
+        };
+        for (label, ttl) in [("negative", negative), ("past u64", past_u64)] {
+            let err = scp
+                .run_outlet_session_create(
+                    &handle,
+                    "napi-session-ttl-outlet".to_owned(),
+                    source_id.clone(),
+                    Some(ttl),
+                )
+                .await
+                .expect_err("an out-of-range TTL must refuse");
+            assert!(
+                err.to_string().contains(codes::VALID_7002),
+                "a {label} TTL must refuse with SCP-VALID-7002: {err}"
+            );
+        }
+        let stored = crate::runtime::with_context(&bi, &context_id, |rt| {
+            Ok(rt.session_store.count_by_source(&source_id))
+        })
+        .expect("the context is registered");
+        assert_eq!(stored, 1, "a refused TTL must store no session");
     }
 
     /// Outlet invocation, cross-context invocation, session invocation,
@@ -9953,7 +10222,7 @@ mod tests {
         crate::outlets::outlet_invoke_cross_context_on(
             &bi,
             &source,
-            &target,
+            target.context_id(),
             outlet_id.clone(),
             input.to_owned(),
             holder_did.clone(),
@@ -10049,6 +10318,7 @@ mod tests {
                     &bi,
                     &closing,
                     outlet_fixture_definition("napi-closing-register-probe", &owner_did),
+                    scp_ffi_common::outlet_terms::RegistrationChange::Register,
                 )
                 .await
                 .map(drop),
@@ -10148,7 +10418,7 @@ mod tests {
                 crate::outlets::outlet_invoke_cross_context_on(
                     &bi,
                     &closing,
-                    &active,
+                    active.context_id(),
                     outlet_id.clone(),
                     input.to_owned(),
                     owner_did.clone(),
@@ -10165,7 +10435,7 @@ mod tests {
                 crate::outlets::outlet_invoke_cross_context_on(
                     &bi,
                     &active,
-                    &closing,
+                    closing.context_id(),
                     outlet_id.clone(),
                     input.to_owned(),
                     owner_did.clone(),
@@ -10182,7 +10452,7 @@ mod tests {
                 crate::outlets::outlet_invoke_cross_context_saga_on(
                     &bi,
                     &closing,
-                    &active,
+                    active.context_id(),
                     owner_did.clone(),
                     outlet_id.clone(),
                     input.to_owned(),
@@ -10200,7 +10470,7 @@ mod tests {
                 crate::outlets::outlet_invoke_cross_context_saga_on(
                     &bi,
                     &active,
-                    &closing,
+                    closing.context_id(),
                     owner_did.clone(),
                     outlet_id.clone(),
                     input.to_owned(),
@@ -10227,6 +10497,84 @@ mod tests {
                 "{call} must name neither the lifecycle state nor the context id: {text}"
             );
         }
+    }
+
+    /// Both saga exports take the target as a context id and resolve it on the
+    /// instance that holds the source handle: an id only another instance
+    /// holds, and an id no instance holds, refuse with a context error
+    /// `SCP-OUTLET-6011`, the class and code the `PyO3` and `UniFFI` bridges
+    /// raise.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_context_sagas_refuse_a_target_id_this_instance_does_not_hold() {
+        let creator = "did:dht:z6MkNapiSagaUnheldTarget";
+        let scp = crate::scp::Scp::new_in_memory_for_test();
+        let bi = Arc::clone(&scp.inner);
+        let source_id = format!("napi-saga-source-{}", uuid::Uuid::new_v4());
+        crate::runtime::create_supervisor_context_for_test(&bi, &source_id, creator)
+            .await
+            .expect("test supervisor context creation must succeed");
+        let source = active_handle_for(&bi, &source_id, creator);
+
+        let other = crate::scp::Scp::new_in_memory_for_test();
+        let other_id = format!("napi-saga-other-instance-{}", uuid::Uuid::new_v4());
+        crate::runtime::create_supervisor_context_for_test(&other.inner, &other_id, creator)
+            .await
+            .expect("test supervisor context creation must succeed");
+        let unheld_id = format!("napi-saga-unheld-{}", uuid::Uuid::new_v4());
+
+        let outlet_id = scp_ffi_common::outlet_id::generate_outlet_id("napi-saga-unheld-probe");
+        let input = r#"{"a":"x","b":1}"#;
+        let nonce = "0123456789abcdef0123456789abcdef";
+        for target in [other_id, unheld_id] {
+            let unary = crate::outlets::outlet_invoke_cross_context_saga_on(
+                &bi,
+                &source,
+                target.clone(),
+                creator.to_owned(),
+                outlet_id.clone(),
+                input.to_owned(),
+                nonce.to_owned(),
+                1,
+                1,
+                None,
+            )
+            .await
+            .map(drop);
+            let streaming = Box::pin(crate::outlet_stream::outlet_streaming_saga_open_on(
+                &bi,
+                &source,
+                target.clone(),
+                creator.to_owned(),
+                outlet_id.clone(),
+                input.to_owned(),
+                nonce.to_owned(),
+                1,
+                1,
+                "eyJhbGciOiJFZERTQSJ9.eyJ0ZXN0Ijp0cnVlfQ.placeholder-not-validated".to_owned(),
+                None,
+                None,
+                None,
+                None,
+            ))
+            .await
+            .map(drop);
+            for (call, result) in [("unary saga", unary), ("streaming saga", streaming)] {
+                let Err(err) = result else {
+                    panic!("the {call} must refuse target '{target}'");
+                };
+                let text = err.to_string();
+                assert!(
+                    text.contains(&format!("[{}] context error", codes::OUTLET_6011)),
+                    "the {call} must refuse target '{target}' with a context error \
+                     SCP-OUTLET-6011: {text}"
+                );
+            }
+        }
+        assert!(
+            bi.outlet_streaming_saga_registry.is_empty(),
+            "a refused open must hand out no receiver"
+        );
     }
 
     /// `outlet_session_close_on` on a context with no `UcanContextState` on this

@@ -31,7 +31,7 @@ use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider;
 use scp_clock::Clock;
-use scp_protocol::context::ScpContextExtension;
+use scp_protocol::context::ActorContextExtension;
 use scp_protocol::crypto::canonical::PreimageDigest;
 use tls_codec::Serialize as TlsSerializeTrait;
 
@@ -673,7 +673,7 @@ pub fn create_group(
 pub fn create_group_with_context(
     credential: &ScpCredential,
     wrapping_pubkey: &[u8; 65],
-    context_extension: &ScpContextExtension,
+    context_extension: &ActorContextExtension,
     clock: &dyn Clock,
 ) -> Result<ScpMlsGroup, MlsError> {
     let group_context_extensions =

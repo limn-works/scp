@@ -46,6 +46,13 @@ units of every other leg that shares it: 1.2 GB where one leg needs a fraction o
 complete archive downloads and unpacks in the background while the job installs its
 compiler (`restore --background`, then `finish`).
 
+  save-toolchain, finish-toolchain
+           rustup spends 8 to 10 s of each job on the pinned toolchain, nearly all of it
+           unpacking xz on one core. crate-snapshot.yml archives the installed toolchain with
+           zstd, which unpacks in a second. `restore --background` fetches that archive too,
+           and ./.github/actions/rust-toolchain waits for it before it runs rustup, which then
+           finds the toolchain in place and adds only what it lacks.
+
 With `--tree`, `save` keeps every library under one target directory, third-party ones
 and their build scripts' output included. That is for a leg that restores no rust-cache
 group, whose entry would not fit under the 10 GB GitHub allows the repository's caches.
@@ -96,11 +103,18 @@ ARTIFACT_PREFIX = "crate-snapshot-"
 MANIFEST = "ci-crate-snapshot.json"
 # How many runs `locate` reads before it settles for what it found.
 # Up to five queue entries build at once, and each failure starts the later ones again.
-RUNS_SEARCHED = 25
+RUNS_SEARCHED = 12
 PULL_REQUEST_RUNS_SEARCHED = 4
+# Runs whose archives `locate` lists side by side. The first batch usually holds a complete one.
+RUNS_AT_ONCE = 6
+DOWNLOAD_CONNECTIONS = 8
+DOWNLOAD_PART = 8 * 1024 * 1024
 # The two sources of an archive, as `locate` names them.
 MAIN = "main"
 PULL_REQUEST = "pull request"
+# The third key of what `locate` prints: storage URLs by archive name.
+LINKS = "links"
+TOOLCHAIN_PREFIX = "toolchain-"
 # Archive members under this name belong in cargo's home, and every other in the target directory.
 CARGO_HOME = "cargo-home"
 # Members under this name belong in the repository, outside its target directory.
@@ -109,12 +123,18 @@ REPOSITORY = "repository"
 TOOL_TARGET = "tools/uniffi-bindgen/target"
 # Starts the last line a restore prints; what follows says whether the archive was complete.
 RESTORED = "restored-complete="
+# The line that ends the log of a toolchain restore.
+TOOLCHAIN_ENDED = "toolchain restore ended"
 # A restore prints this line when no package differs from main's build, so a pull request's job
 # compiles nothing that is worth keeping for its next run.
 CURRENT = "main compiled every crate of this checkout"
 # Any date before the archive's build serves; this one is recognizable in a listing.
 PAST = 978307200
 ROOT_INPUTS = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml")
+# Actions that neither compile C nor choose a program or variable a C build reads. rustc's
+# version and each crate's checksum are in cargo's own fingerprints. An edit to one of these
+# made the Windows wheel compile OpenSSL again, 5 to 7 minutes.
+NO_PART_IN_C = {f".github/actions/{name}" for name in ("crate-snapshot", "rust-toolchain", "cargo-fetch")}
 CLIPPY_CONFIGURATIONS = {"clippy.toml", ".clippy.toml"}
 # The cargo subcommands that compile and take `--message-format`.
 COMPILING = {"build", "b", "check", "c", "clippy", "doc", "run", "r", "rustc", "test", "t"}
@@ -262,10 +282,10 @@ def surroundings(workflow: Path, job: str, blobs: dict[str, str]) -> dict[str, o
     block = re.search(rf"^  {re.escape(job)}:\n(?:(?:   .*)?\n)*", text, re.MULTILINE)
     if not block:
         raise ValueError(f"{workflow} defines no job {job}")
-    # The restoring action compiles nothing, and an edit to it is no reason to compile everything.
-    used = set(re.findall(r"uses: \./(\.github/actions/[^/\s]+)", block[0])) - {ACTION.removeprefix("./")}
+    used = set(re.findall(r"uses: \./(\.github/actions/[^/\s]+)", block[0])) - NO_PART_IN_C
+    decides = [line for line in block[0].splitlines() if not re.match(r"\s*(#|timeout-minutes:|$)", line)]
     return {
-        "job": block[0],
+        "job": decides,
         "actions": {
             path: blob
             for path, blob in blobs.items()
@@ -409,9 +429,10 @@ def recording_cargo(directory: Path) -> tuple[dict[str, str], Path]:
     program.parent.mkdir()
     program.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{Path(__file__).resolve()}" cargo "$@"\n')
     program.chmod(0o755)
-    # wasm-pack runs it after cargo, for 40 s on a hosted runner, and no archive holds what it writes.
+    # A wasm build runs it after cargo, for 40 s on a hosted runner, and no archive holds what
+    # it writes. build-wasm.ts names one file as input and output, which cp refuses.
     optimizer = program.with_name("wasm-opt")
-    optimizer.write_text('#!/bin/sh\ninput=$1\nwhile [ "$1" != -o ]; do shift; done\nexec cp "$input" "$2"\n')
+    optimizer.write_text('#!/bin/sh\ninput=$1\nwhile [ "$1" != -o ]; do shift; done\n[ "$input" -ef "$2" ] || exec cp "$input" "$2"\n')
     optimizer.chmod(0o755)
     messages.touch()
     return {
@@ -577,8 +598,8 @@ def newest_archives(runs: list[dict], accept: Callable[[dict], bool]) -> dict[st
     The search ends at a run whose every leg uploaded, which a crate-snapshot.yml run did
     when it succeeded; a ci.yml run uploads for the legs its change reached.
     """
-    found = {}
-    for run in runs:
+
+    def archives(run: dict) -> dict[str, int]:
         # One failed request costs the legs of one run and not those already found.
         try:
             artifacts = {
@@ -590,10 +611,17 @@ def newest_archives(runs: list[dict], accept: Callable[[dict], bool]) -> dict[st
                 raise ValueError(f"it built {run['head_sha']}, which this run may not reuse")
         except (OSError, ValueError, KeyError) as error:
             print(f"::warning::skipped workflow run {run['id']}: {error}", file=sys.stderr)
-            continue
-        found = artifacts | found
-        if run["conclusion"] == "success" and run.get("event") == "merge_group":
-            break
+            return {}
+        return artifacts
+
+    found: dict[str, int] = {}
+    with concurrent.futures.ThreadPoolExecutor(RUNS_AT_ONCE) as pool:
+        for first in range(0, len(runs), RUNS_AT_ONCE):
+            batch = runs[first : first + RUNS_AT_ONCE]
+            for run, artifacts in zip(batch, pool.map(archives, batch), strict=True):
+                found = artifacts | found
+                if artifacts and run["conclusion"] == "success" and run.get("event") == "merge_group":
+                    return found
     return found
 
 
@@ -631,11 +659,9 @@ def pull_request_archives() -> dict[str, int]:
     branch = urllib.parse.quote(head["ref"], safe="")
     query = f"runs?branch={branch}&event=pull_request&per_page={PULL_REQUEST_RUNS_SEARCHED}"
     # crate-snapshot.yml compiles for a pull request what ci.yml compiles only in the queue.
-    runs = [
-        run
-        for workflow in ("ci.yml", "crate-snapshot.yml")
-        for run in get(f"/actions/workflows/{workflow}/{query}")["workflow_runs"]
-    ]
+    paths = [f"/actions/workflows/{workflow}/{query}" for workflow in ("ci.yml", "crate-snapshot.yml")]
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        runs = [run for listed in pool.map(get, paths) for run in listed["workflow_runs"]]
     return newest_archives(
         sorted(runs, key=lambda run: run["created_at"], reverse=True),
         lambda run: (run["head_repository"] or {}).get("full_name") == repository,
@@ -644,14 +670,36 @@ def pull_request_archives() -> dict[str, int]:
 
 def locate() -> dict[str, dict[str, int]]:
     """The artifact id of each leg's archive from `main`, and from the pull request being tested."""
-    found = {}
-    for source, search in {MAIN: main_archives, PULL_REQUEST: pull_request_archives}.items():
+
+    def search(source: str, archives: Callable[[], dict[str, int]]) -> dict[str, int]:
         try:
-            found[source] = search()
+            return archives()
         except (OSError, ValueError, KeyError) as error:
             print(f"::warning::cannot list the compiled crates of {source}: {error}", file=sys.stderr)
-            found[source] = {}
-    return found
+            return {}
+
+    # Every job that compiles waits for this. One request at a time took 12 to 23 s.
+    sources = {MAIN: main_archives, PULL_REQUEST: pull_request_archives}
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        found = dict(zip(sources, pool.map(search, sources, sources.values()), strict=True))
+    return found | {LINKS: toolchain_links(found[MAIN])}
+
+
+def toolchain_links(archives: dict[str, int]) -> dict[str, str]:
+    """The storage URL of each toolchain archive, which every compiling job of the run reads.
+
+    The repository's API requests are limited per hour across all its runs, and one run's
+    hundred jobs each asked for the same URL. GitHub signs one for ten minutes and the
+    artifact is public, so a later job asks for its own.
+    """
+    links = {}
+    for name, artifact in archives.items():
+        if name.startswith(TOOLCHAIN_PREFIX):
+            try:
+                links[name] = storage_url(artifact)
+            except OSError as error:
+                print(f"::warning::cannot link {name}: {error}", file=sys.stderr)
+    return links
 
 
 def unchanged_files(
@@ -675,23 +723,62 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def download(artifact: int, into: Path) -> Path:
-    """Fetch an artifact and extract the one archive it holds.
+def ranged(location: str, first: int, last: int) -> urllib.request.Request:
+    return urllib.request.Request(location, headers={"Range": f"bytes={first}-{last}"})
 
-    GitHub redirects to a storage URL that needs no token, so the token stays with GitHub.
-    zipfile compares the extracted bytes with the checksum the artifact records and raises
-    on a mismatch, so a cut transfer never reaches the target directory.
+
+def transfer(location: str, packed: Path) -> None:
+    """Write what a storage URL holds to `packed`, over DOWNLOAD_CONNECTIONS connections at once.
+
+    One connection carried 11 to 100 MB/s in the merge queue, and a leg waited up to 36 s for
+    its archives while the runner's network was mostly idle. A server that ignores the range
+    answers 200 with the whole file, and the first connection then writes it all.
     """
+    with urllib.request.urlopen(ranged(location, 0, DOWNLOAD_PART - 1), timeout=30) as response, packed.open("wb") as out:
+        shutil.copyfileobj(response, out, 1024 * 1024)
+        if response.status != 206:
+            return
+        size = int(response.headers["Content-Range"].rpartition("/")[2])
+        out.truncate(size)
+
+    def part(first: int) -> None:
+        last = min(first + DOWNLOAD_PART, size) - 1
+        with urllib.request.urlopen(ranged(location, first, last), timeout=30) as response, packed.open("r+b") as out:
+            if response.status != 206:
+                raise OSError("the storage server answered a range with the whole file")
+            out.seek(first)
+            shutil.copyfileobj(response, out, 1024 * 1024)
+
+    with concurrent.futures.ThreadPoolExecutor(DOWNLOAD_CONNECTIONS) as pool:
+        # Reading the results raises what a part raised.
+        list(pool.map(part, range(DOWNLOAD_PART, size, DOWNLOAD_PART)))
+
+
+def storage_url(artifact: int) -> str:
+    """Where GitHub redirects an artifact's download, a URL that needs no token."""
     try:
         urllib.request.build_opener(NoRedirect).open(api_request(f"/actions/artifacts/{artifact}/zip"), timeout=30)
         raise OSError("GitHub answered an artifact download without a redirect")
     except urllib.error.HTTPError as answer:
         if answer.code != 302:
             raise
-        location = answer.headers["Location"]
+        return answer.headers["Location"]
+
+
+def download(artifact: int, into: Path, link: str | None = None) -> Path:
+    """Fetch an artifact, from `link` while that still serves it, and extract the one archive it holds.
+
+    zipfile compares the extracted bytes with the checksum the artifact records and raises
+    on a mismatch, so a cut transfer never reaches the target directory.
+    """
     packed = into / "artifact.zip"
-    with urllib.request.urlopen(location, timeout=30) as response, packed.open("wb") as out:
-        shutil.copyfileobj(response, out, 1024 * 1024)
+    try:
+        transfer(link or storage_url(artifact), packed)
+    except OSError as error:
+        if link is None:
+            raise
+        print(f"asking GitHub for the artifact again: {error}")
+        transfer(storage_url(artifact), packed)
     with zipfile.ZipFile(packed) as listing:
         (entry,) = listing.namelist()
         return Path(listing.extract(entry, into))
@@ -848,7 +935,7 @@ def restore(root: Path, artifacts: str, name: str) -> bool:
     started = time.monotonic()
     try:
         located = json.loads(artifacts or "{}")
-        wanted = {source: int(ids[name]) for source, ids in located.items() if name in ids}
+        wanted = {source: int(ids[name]) for source, ids in located.items() if source != LINKS and name in ids}
         if not wanted:
             print(f"no archive named {name} exists")
             return False
@@ -890,18 +977,113 @@ def restore(root: Path, artifacts: str, name: str) -> bool:
     return bool(complete)
 
 
-def background_log() -> Path:
-    return Path(os.environ["RUNNER_TEMP"]) / "ci-crate-snapshot.log"
+def toolchain_name(root: Path, pinned_by: str) -> str:
+    """The archive of the toolchain the file `pinned_by` names, for this runner's system."""
+    pin = tomllib.loads((root / pinned_by).read_text(encoding="utf-8"))["toolchain"]["channel"]
+    return f"{TOOLCHAIN_PREFIX}{pin}-{os.environ['RUNNER_OS']}-{os.environ['RUNNER_ARCH']}"
 
 
-def start(root: Path, artifacts: str, name: str) -> int:
-    """Run `restore` in a process that outlives this step; `finish` waits for it."""
-    command = [sys.executable, __file__, "--root", str(root), "restore", "--name", name, "--artifacts", artifacts]
-    with background_log().open("w") as log:
+def save_toolchain(root: Path, archive: Path) -> int:
+    """Archive the directory rustup installed the pinned toolchain into."""
+    installed = Path(run("rustc", "--print", "sysroot", cwd=root).strip())
+    with archive.open("wb") as out:
+        tar = subprocess.Popen(["tar", "-C", installed.parent, "-cf", "-", installed.name], stdout=subprocess.PIPE)
+        subprocess.run(["zstd", "-q", "-T0", "-12", "-c"], stdin=tar.stdout, stdout=out, check=True)
+        if tar.wait():
+            raise OSError(f"tar exited {tar.returncode} reading {installed}")
+    return 0
+
+
+def restore_toolchain(root: Path, artifacts: str, pinned_by: str) -> None:
+    """Put main's archive of the pinned toolchain where rustup looks for it.
+
+    rustup installs whatever is missing afterwards, so any failure here costs only time. The
+    directory is renamed into place whole, because rustup takes one cut short for installed.
+    """
+    started = time.monotonic()
+    try:
+        name = toolchain_name(root, pinned_by)
+        located = json.loads(artifacts or "{}")
+        artifact = located.get(MAIN, {}).get(name)
+        if artifact is None:
+            print(f"no archive named {name} exists")
+            return
+        home = Path(os.environ.get("RUSTUP_HOME") or Path.home() / ".rustup")
+        (home / "toolchains").mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=home) as scratch:
+            archive = download(int(artifact), Path(scratch), located.get(LINKS, {}).get(name))
+            downloaded = time.monotonic()
+            unpacked = Path(scratch, "unpacked")
+            unpacked.mkdir()
+            with subprocess.Popen(["zstd", "-q", "-d", "-c", archive], stdout=subprocess.PIPE) as reader:
+                subprocess.run(["tar", "-C", unpacked, "-xf", "-"], stdin=reader.stdout, check=True)
+            if reader.returncode:
+                raise OSError(f"zstd exited {reader.returncode}")
+            (toolchain,) = unpacked.iterdir()
+            place = home / "toolchains" / toolchain.name
+            if place.exists():
+                print(f"{toolchain.name} is already installed")
+                return
+            toolchain.rename(place)
+    except Exception as error:  # noqa: BLE001
+        print(f"::warning::rustup installs the toolchain itself: {type(error).__name__}: {error}")
+        return
+    print(
+        f"{toolchain.name}: downloaded in {downloaded - started:.1f} s, unpacked in {time.monotonic() - downloaded:.1f} s"
+    )
+
+
+def background_log(task: str = "") -> Path:
+    return Path(os.environ["RUNNER_TEMP"]) / f"ci-crate-snapshot{task}.log"
+
+
+def detach(log: Path, *arguments: str) -> None:
+    """Run this script in a process that outlives the step; `wait_for` waits for it."""
+    with log.open("w") as out:
         process = subprocess.Popen(
-            command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
+            [sys.executable, __file__, *arguments],
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
-    background_log().with_suffix(".pid").write_text(str(process.pid))
+    log.with_suffix(".pid").write_text(str(process.pid))
+
+
+def start(root: Path, artifacts: str, name: str, pinned_by: str) -> int:
+    """Restore the leg's archive and the toolchain in the background, each in its own process."""
+    detach(background_log(), "--root", str(root), "restore", "--name", name, "--artifacts", artifacts)
+    detach(
+        background_log("-toolchain"),
+        *("--root", str(root), "restore-toolchain", "--artifacts", artifacts, "--toolchain-file", pinned_by),
+    )
+    with Path(os.environ["GITHUB_ENV"]).open("a") as variables:
+        variables.write(f"TOOLCHAIN_RESTORE_STARTED={pinned_by}\n")
+    return 0
+
+
+def wait_for(log: Path, marker: str, limit: float) -> tuple[str, bool]:
+    """What a background process printed, and whether it got as far as `marker`; stops one that did not."""
+    pid = int(log.with_suffix(".pid").read_text())
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline and marker not in log.read_text():
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    text = log.read_text()
+    ended = marker in text
+    if not ended:
+        print(f"::warning::the background restore did not finish within {limit:.0f} s, or died")
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, signal.SIGKILL)
+    return text, ended
+
+
+def finish_toolchain(limit: float) -> int:
+    text, _ = wait_for(background_log("-toolchain"), TOOLCHAIN_ENDED, limit)
+    print(text, end="")
     return 0
 
 
@@ -911,20 +1093,7 @@ def finish(limit: float) -> int:
     A restore that runs past the limit is stopped before anything compiles, because a file
     it dated or unpacked later could belong to a crate cargo already looked at.
     """
-    pid = int(background_log().with_suffix(".pid").read_text())
-    deadline = time.monotonic() + limit
-    while time.monotonic() < deadline and RESTORED not in background_log().read_text():
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.1)
-    text = background_log().read_text()
-    ended = RESTORED in text
-    if not ended:
-        print(f"::warning::the background restore did not finish within {limit:.0f} s, or died")
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(pid, signal.SIGKILL)
+    text, ended = wait_for(background_log(), RESTORED, limit)
     print(text.replace(RESTORED, "complete archive: "), end="")
     for name, holds in {"COMPLETE": f"{RESTORED}True" in text, "CURRENT": ended and CURRENT in text}.items():
         if holds:
@@ -957,14 +1126,35 @@ def main() -> int:
     restorer.add_argument("--background", action="store_true", help="return at once; `finish` waits")
     finisher = commands.add_parser("finish")
     finisher.add_argument("--limit", type=float, default=90, help="seconds to wait for a background restore")
+    toolchain_saver = commands.add_parser("save-toolchain")
+    toolchain_saver.add_argument("--archive", type=Path, required=True)
+    toolchain_namer = commands.add_parser("toolchain-name")
+    toolchain_restorer = commands.add_parser("restore-toolchain")
+    toolchain_restorer.add_argument("--artifacts", required=True)
+    for reader in (restorer, toolchain_namer, toolchain_restorer):
+        reader.add_argument("--toolchain-file", default="rust-toolchain.toml", help="names the toolchain")
+    # rustup's own install takes about 10 s, so a slower restore is not worth waiting for.
+    toolchain_finisher = commands.add_parser("finish-toolchain")
+    toolchain_finisher.add_argument("--limit", type=float, default=15)
     args = parser.parse_args()
     if args.command == "save" and args.compiled:
         return save_compiled(args.root, args.name, args.archive, ours_only=args.ours_only)
+    if args.command == "save-toolchain":
+        return save_toolchain(args.root, args.archive)
+    if args.command == "toolchain-name":
+        print(toolchain_name(args.root, args.toolchain_file))
+        return 0
+    if args.command == "restore-toolchain":
+        restore_toolchain(args.root, args.artifacts, args.toolchain_file)
+        print(TOOLCHAIN_ENDED)
+        return 0
+    if args.command == "finish-toolchain":
+        return finish_toolchain(args.limit)
     if args.command == "save":
         return save(args.root, args.workflow, args.name, args.archive, args.tree, ours_only=args.ours_only)
     if args.command == "restore":
         if args.background:
-            return start(args.root, args.artifacts, args.name)
+            return start(args.root, args.artifacts, args.name, args.toolchain_file)
         print(f"{RESTORED}{restore(args.root, args.artifacts, args.name)}")
         return 0
     if args.command == "finish":

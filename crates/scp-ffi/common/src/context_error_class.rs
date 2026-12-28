@@ -103,6 +103,7 @@ pub fn classify_context_error(e: &ContextError) -> ContextErrorClass<'_> {
         ContextError::ContextExtensionRemoved => K::Context(codes::CTX_2154),
         ContextError::CommitContextExtensionUndecodable(_) => K::Context(codes::CTX_2155),
         ContextError::GroupContextExtensionsRefused(_) => K::Context(codes::CTX_2156),
+        ContextError::CommitRunningFieldsRefused(_) => K::Context(codes::CTX_2157),
         ContextError::PermissionDenied(msg) => K::PermissionDenied(msg),
         ContextError::Outlet(surface) => K::Outlet(&surface.code),
         // The reserve-gate carrier renders no lifecycle state (it runs before
@@ -281,6 +282,14 @@ mod tests {
                     scp_protocol::context::GroupContextRefusal::NoKnownRuleSet,
                 ),
                 codes::CTX_2156,
+            ),
+            (
+                ContextError::CommitRunningFieldsRefused(
+                    scp_protocol::context::RunningFieldError {
+                        field: scp_protocol::context::RunningField::OperatorSetHash,
+                    },
+                ),
+                codes::CTX_2157,
             ),
         ] {
             assert!(

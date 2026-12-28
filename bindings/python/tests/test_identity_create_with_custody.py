@@ -35,7 +35,7 @@ from scp_sdk import (
     CustodyType,
     p256_software_pseudonym_point,
 )
-from scp_sdk.errors import KeyNotFoundError
+from scp_sdk.errors import KeyNotFoundError, ScpError, ValidationError
 from scp_sdk.outlets import OutletRegistrationPolicy
 from tests.conftest import open_sqlite_scp
 
@@ -337,17 +337,15 @@ async def test_identity_create_with_custody_produces_did(scp) -> None:
 async def test_identity_create_with_custody_rejects_incomplete_provider(scp) -> None:
     """A provider missing required methods is rejected before any crypto work.
 
-    The bridge raises the native ``_scp_core.ValidationError`` (``SCP-VALID-7005``)
-    up-front — identity creation siblings propagate native bridge exceptions
-    unchanged, so we assert against the native type plus the actionable message.
+    The bridge refuses it up-front with ``SCP-VALID-7005``, which reaches the
+    caller as the exported ``ValidationError`` with the actionable message.
     """
-    from scp_sdk import _scp_core
 
     class Incomplete:
         def sign(self, key_id: str, message: bytes) -> bytes:
             return b""
 
-    with pytest.raises(_scp_core.ValidationError, match="missing the required method"):
+    with pytest.raises(ValidationError, match="missing the required method"):
         await scp.identity_create_with_custody(Incomplete())
 
 
@@ -378,11 +376,9 @@ async def test_32_byte_host_pseudonym_fails_context_create_with_ident_1055(scp) 
     """§9.10.4: the bridge fails closed with ``SCP-IDENT-1055`` on host
     pseudonym bytes that are not a compressed P-256 point, such as the retired
     32-byte Ed25519 key."""
-    from scp_sdk import _scp_core
-
     provider = _FakeKeychain(fault="legacy32")
     identity = await scp.identity_create_with_custody(provider)
-    with pytest.raises(_scp_core.ScpError, match="got 32 bytes") as excinfo:
+    with pytest.raises(ScpError, match="got 32 bytes") as excinfo:
         await scp.context_create(identity.did, _ENCRYPTED_PARAMS)
     assert str(excinfo.value).startswith("[SCP-IDENT-1055]"), excinfo.value
 
@@ -391,13 +387,11 @@ async def test_32_byte_host_pseudonym_fails_context_create_with_ident_1055(scp) 
 async def test_tuple_pseudonym_result_fails_naming_the_expected_shape(scp) -> None:
     """A provider whose derive returns the retired ``(point, key_id)`` pair
     fails, and the error text names the expected bytes."""
-    from scp_sdk import _scp_core
-
     provider = _FakeKeychain(tuple_result=True)
     identity = await scp.identity_create_with_custody(provider)
 
     expected = r"expected bytes: the 33-byte compressed P-256 pseudonym point"
-    with pytest.raises(_scp_core.ScpError, match=expected) as excinfo:
+    with pytest.raises(ScpError, match=expected) as excinfo:
         await scp.context_create(identity.did, _ENCRYPTED_PARAMS)
     assert str(excinfo.value).startswith("[SCP-CRYPTO-4060]"), excinfo.value
 
@@ -407,7 +401,6 @@ async def test_coroutine_derive_fails_with_custody_error(scp) -> None:
     """A provider whose derive is an ``async def`` returns a coroutine, which is
     the wrong type: the operation fails with ``SCP-CRYPTO-4060``, not
     ``SCP-IDENT-1055``."""
-    from scp_sdk import _scp_core
 
     class _AsyncDerive(_FakeKeychain):
         async def derive_pseudonym(  # type: ignore[override]
@@ -417,7 +410,7 @@ async def test_coroutine_derive_fails_with_custody_error(scp) -> None:
 
     provider = _AsyncDerive()
     identity = await scp.identity_create_with_custody(provider)
-    with pytest.raises(_scp_core.ScpError, match="coroutine") as excinfo:
+    with pytest.raises(ScpError, match="coroutine") as excinfo:
         await scp.context_create(identity.did, _ENCRYPTED_PARAMS)
     assert str(excinfo.value).startswith("[SCP-CRYPTO-4060]"), excinfo.value
 
@@ -427,7 +420,6 @@ async def test_host_reporting_the_retired_x25519_key_type_fails_with_4060(scp) -
     """A host whose ``get_public_key`` reports the retired ``"x25519"`` key
     type fails the operation with the custody error ``SCP-CRYPTO-4060``: the
     bridge parses the type name and refuses one outside the host contract."""
-    from scp_sdk import _scp_core
 
     class _ReportsX25519(_FakeKeychain):
         def get_public_key(self, key_id: str) -> CustodyPublicKey:
@@ -438,7 +430,7 @@ async def test_host_reporting_the_retired_x25519_key_type_fails_with_4060(scp) -
                 role=real.role,
             )
 
-    with pytest.raises(_scp_core.ScpError) as excinfo:
+    with pytest.raises(ScpError) as excinfo:
         await scp.identity_create_with_custody(_ReportsX25519())
     message = str(excinfo.value)
     assert message.startswith("[SCP-CRYPTO-4060]"), message
@@ -464,7 +456,6 @@ async def test_host_reporting_its_identity_key_as_a_key_event_key_fails_with_406
     Ed25519 identity key it was asked to mint fails the operation with
     ``SCP-CRYPTO-4060``: the bridge parses the key-event type and refuses an
     answer whose type disagrees with the key it requested and recorded."""
-    from scp_sdk import _scp_core
 
     class _ReportsKeyEvent(_FakeKeychain):
         def get_public_key(self, key_id: str) -> CustodyPublicKey:
@@ -475,7 +466,7 @@ async def test_host_reporting_its_identity_key_as_a_key_event_key_fails_with_406
                 key_type="p256-key-event", public_key=real.public_key, role=real.role
             )
 
-    with pytest.raises(_scp_core.ScpError) as excinfo:
+    with pytest.raises(ScpError) as excinfo:
         await scp.identity_create_with_custody(_ReportsKeyEvent())
     message = str(excinfo.value)
     assert message.startswith("[SCP-CRYPTO-4060]"), message
@@ -487,13 +478,12 @@ async def test_key_not_found_error_from_the_host_reaches_the_caller_as_4006(scp)
     """A host that raises :class:`KeyNotFoundError` for a key id it does not
     hold fails the operation with key-not-found ``SCP-CRYPTO-4006``, not the
     custody error ``SCP-CRYPTO-4060``: the bridge reads the class's code."""
-    from scp_sdk import _scp_core
 
     class _ForgetsEveryKey(_FakeKeychain):
         def get_public_key(self, key_id: str) -> CustodyPublicKey:
             raise KeyNotFoundError(f"unseen key id: {key_id}")
 
-    with pytest.raises(_scp_core.ScpError) as excinfo:
+    with pytest.raises(ScpError) as excinfo:
         await scp.identity_create_with_custody(_ForgetsEveryKey())
     assert str(excinfo.value).startswith("[SCP-CRYPTO-4006]"), excinfo.value
 
@@ -509,7 +499,6 @@ async def test_a_new_instance_loads_the_identity_and_signs_with_its_earlier_key(
 ) -> None:
     """The identity's custody entry carries its namespace, so a new instance
     over the same directory reaches the keys the earlier one minted."""
-    from scp_sdk import _scp_core
 
     class _CountingKeychain(_FakeKeychain):
         def __init__(self) -> None:
@@ -529,7 +518,7 @@ async def test_a_new_instance_loads_the_identity_and_signs_with_its_earlier_key(
 
     second = open_sqlite_scp(tmp_path)
     try:
-        with pytest.raises(_scp_core.ScpError) as plain:
+        with pytest.raises(ScpError) as plain:
             await second.identity_load(did)
         assert "SCP-IDENT-1003" in str(plain.value), plain.value
 
@@ -560,7 +549,7 @@ async def test_a_new_instance_loads_the_identity_and_signs_with_its_earlier_key(
         assert status["status"] == "Approved", status
         assert provider.sign_calls > signs_before
 
-        with pytest.raises(_scp_core.ScpError) as again:
+        with pytest.raises(ScpError) as again:
             await second.identity_load_with_custody(did, provider)
         assert "SCP-IDENT-1008" in str(again.value), again.value
     finally:
@@ -616,14 +605,12 @@ async def test_a_reload_after_rotation_and_an_agent_key_carries_the_changed_keys
 async def test_in_memory_storage_refuses_a_callback_custody_create_and_load_with_storage_8000(
     in_memory_scp,  # type: ignore[no-untyped-def]
 ) -> None:
-    from scp_sdk import _scp_core
-
     provider = _FakeKeychain()
-    with pytest.raises(_scp_core.ScpError) as created:
+    with pytest.raises(ScpError) as created:
         await in_memory_scp.identity_create_with_custody(provider)
     assert "SCP-STORAGE-8000" in str(created.value), created.value
 
-    with pytest.raises(_scp_core.ScpError) as loaded:
+    with pytest.raises(ScpError) as loaded:
         await in_memory_scp.identity_load_with_custody(
             "did:dht:ab3ii3ef4mbcu5rmhkbf5yctwnodzx6a65ghazmtu1ydzhfzezby", provider
         )

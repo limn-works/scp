@@ -56,7 +56,7 @@ the URL it is given.
 | `identity.ts` | Create identity, resolve DID, inspect document, agent key management |
 | `context.ts` | Create a context, reserve a KeyPackage, invite a member, join from the sealed invitation |
 | `messaging.ts` | Two nodes on one relay: invite, join, subscribe, send a message, receive it, leave |
-| `tools.ts` | Define a query outlet, register and verify it, mint a scoped UCAN, invoke the outlet |
+| `tools.ts` | Define a query outlet, call `ctx.outlets.register` (it refuses with `SCP-OUTLET-6036` until SCP-342), and invoke each listed outlet under a scoped UCAN |
 
 
 ## Key Patterns

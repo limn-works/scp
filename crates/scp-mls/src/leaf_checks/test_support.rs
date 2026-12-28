@@ -77,7 +77,7 @@ use scp_protocol::context::leaf_owner::{LeafOwner, classify_leaf};
 use scp_protocol::context::outlets::OutletRegistrationPolicy;
 use scp_protocol::context::params::{CeilingPolicy, ContextMode, MemoryScope};
 use scp_protocol::context::roles::{Capability, CapabilityCeiling};
-use scp_protocol::context::{ScpContextExtension, ScpContextGenesis};
+use scp_protocol::context::{ActorContextExtension, ScpContextGenesis};
 use scp_protocol::node::key_events::{decode_key_event_frame, encode_key_event_frame};
 use scp_protocol::test_kel::{Identity, Inception, incept_from, key};
 
@@ -200,14 +200,14 @@ async fn minted(
 }
 
 /// The context extension the founder's group binds.
-fn context_extension() -> TestResult<ScpContextExtension> {
+fn context_extension() -> TestResult<ActorContextExtension> {
     let governance = GovernanceModelConfig::Threshold {
         signers: vec![DID::from("did:dht:z6MkAlice".to_owned())],
         threshold: 1,
         voting_window_secs: 86_400,
     };
     let ceiling = CapabilityCeiling::new([Capability::MessagesRead]);
-    Ok(ScpContextExtension::for_root(ScpContextGenesis {
+    Ok(ActorContextExtension::for_root(ScpContextGenesis {
         context_id: "ctx:leaf-checks".to_owned(),
         creator_did: DID::from("did:dht:z6MkAlice".to_owned()),
         creation_timestamp_secs: 1_700_000_000,

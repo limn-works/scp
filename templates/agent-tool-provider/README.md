@@ -27,10 +27,10 @@ Every call is a method on one `SCP` instance, which the `async with` block shuts
 
 1. **Identity creation** -- `identity_create(CustodyType.ENCRYPTED_FILE)` creates a `did:dht` identity whose keys live in `$HOME/.scp/keys.bin`, sealed under `SCP_KEY_PASSPHRASE`. A build without the bridge's `testing` feature has no independent next-set substrate and raises `SCP-IDENT-1100` for `CustodyType.ENCRYPTED_FILE`.
 2. **Context creation** -- `context_create` opens an encrypted context with `outlet:register` and `outlet:query:*` in the ceiling.
-3. **Outlet registration** -- `outlet_register` registers two outlets (`calculator`, `search`) with JSON Schema input and output definitions and test vectors, and returns each outlet's id.
-4. **Handler attachment** -- `mcp_register_outlet_handler(context_id, outlet_id, handler)` attaches a Python callable to each outlet. When the outlet is invoked, the handler receives the validated JSON input as a dict and returns a dict.
-5. **UCAN minting** -- `ucan_mint` mints a UCAN token carrying `outlet:query:<outlet id>` for both outlets, which are Query outlets. Every outlet invocation requires a valid UCAN.
-6. **Invocation** -- `outlet_invoke(context_id, outlet_id, input, identity_did, ucan_token)` validates the UCAN, checks the input against the outlet's JSON Schema, runs the handler, and returns the result.
+3. **Outlet registration** -- `ctx.outlets.register(definition)` submits two outlets (`calculator`, `search`) with JSON Schema input and output definitions and test vectors. The bridge validates each definition and then refuses with `SCP-OUTLET-6036`, because no code builds the outlet Commit until SCP-342; the agent logs the code and continues with the outlets `ctx.outlets.list()` returns.
+4. **Handler attachment** -- `mcp_register_outlet_handler(context_id, outlet_name, handler)` attaches a Python callable to each outlet the context holds. When the outlet is invoked, the handler receives the validated JSON input as a dict and returns a dict.
+5. **UCAN minting** -- `ucan_mint` mints a UCAN token carrying `outlet:query:<outlet id>` for each of those outlets, which are Query outlets. Every outlet invocation requires a valid UCAN.
+6. **Invocation** -- `ctx.outlets.invoke(outlet_id, input_json, ucan_token=...)` validates the UCAN, checks the input against the outlet's JSON Schema, runs the handler, and returns an `InvocationHandle`; awaiting it returns the aggregated result.
 7. **MCP serving** (optional) -- `mcp_serve(identity_did, [context_id], "stdio", ucan_token)` exposes the context's outlets to an MCP client over stdin and stdout, and `mcp_server_wait` returns when the client closes stdin.
 
 ### Included Outlets
@@ -50,7 +50,13 @@ An outlet is an `OutletDefinition` with JSON Schema for input and output validat
 import hashlib
 from pathlib import Path
 
-from scp_sdk import OutletDefinition, OutletKind, OutletReadArea, TestVector
+from scp_sdk import (
+    OutletDefinition,
+    OutletError,
+    OutletKind,
+    OutletReadArea,
+    TestVector,
+)
 
 definition = OutletDefinition(
     name="my_tool",
@@ -87,34 +93,43 @@ definition = OutletDefinition(
         ),
     ],
 )
-outlet_id = await scp.outlet_register(ctx.context_id, definition)
+try:
+    outlet_id = await ctx.outlets.register(definition)
+except OutletError as refused:
+    # Until SCP-342 the bridge validates the definition, then refuses with
+    # SCP-OUTLET-6036: no outlet Commit can be built yet.
+    print(refused.code)
 ```
+
+`ctx.outlets.list()` returns a `RegisteredOutlet` for each outlet the context holds; its `outlet_id` is the `OutletId` every later call names.
 
 ### Handler Attachment
 
-After registering the outlet, attach a Python callable that processes invocations:
+Attach a Python callable that processes the outlet's invocations:
 
 ```python
 def my_handler(input_data: dict) -> dict:
     return {"result": input_data["param"].upper()}
 
 
-await scp.mcp_register_outlet_handler(ctx.context_id, outlet_id, my_handler)
+await scp.mcp_register_outlet_handler(ctx.context_id, "my_tool", my_handler)
 ```
 
 The handler receives the validated input dict and must return a dict matching the output schema.
 
 ### Invocation
 
-Outlets are invoked through the instance with UCAN authorization:
+Outlets are invoked through the context's outlet namespace with UCAN authorization:
 
 ```python
-token = await scp.ucan_mint(ctx.context_id, identity.did, [Capability.outlet_query(outlet_id)])
-
-result = await scp.outlet_invoke(
-    ctx.context_id, outlet_id, {"param": "hello"}, identity.did, token.encoded
+token = await scp.ucan_mint(
+    ctx.context_id, identity.did, [Capability.outlet_query(outlet_id.raw)]
 )
-# result == {"result": "HELLO"}
+
+aggregate = await ctx.outlets.invoke(
+    outlet_id, '{"param": "hello"}', ucan_token=token.encoded
+)
+# aggregate.value == {"result": "HELLO"}
 ```
 
 ### Stateful Sessions
@@ -122,19 +137,20 @@ result = await scp.outlet_invoke(
 For multi-turn outlet workflows, use stateful sessions:
 
 ```python
-session_id = await scp.outlet_session_create(
-    ctx.context_id,
+session_id = await ctx.outlets.sessions.open(
     outlet_id,
-    ctx.context_id,  # source context
+    ctx.id,  # source context, a ContextId
     ttl_seconds=300,  # 5-minute session
 )
 
-result = await scp.outlet_session_invoke(
-    ctx.context_id, session_id, {"param": "hello"}, identity.did, token.encoded
+output_json = await ctx.outlets.sessions.invoke(
+    session_id, '{"param": "hello"}', ucan_token=token.encoded
 )
 
-await scp.outlet_session_close(ctx.context_id, session_id)
+await ctx.outlets.sessions.close(session_id)
 ```
+
+Omit `ttl_seconds` and the session persists for the lifetime of the context; set it and the outlet's context garbage-collects the session once it expires (spec 06 §6.2.1).
 
 ## How the MCP Server Works
 

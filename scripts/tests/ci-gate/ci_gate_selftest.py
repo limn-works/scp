@@ -484,6 +484,7 @@ import ast
 import copy
 import functools
 import hashlib
+import importlib.util
 import itertools
 import json
 import os
@@ -499,6 +500,7 @@ import tomllib
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import ModuleType
 from typing import NamedTuple
 
 import yaml
@@ -531,6 +533,23 @@ def parse_toml(text: str) -> dict:
 # compiling a workspace takes about twenty. A ceiling exists so that a hang
 # costs minutes rather than six hours, which GitHub allows by default.
 MAX_TIMEOUT_MINUTES = 90
+
+# A ci.yml job stops this soon unless the change makes it compile its dependencies
+# again. The jobs named compile for macOS or Windows from a cache that is often cold, or
+# wait for a job that does.
+MAX_WARM_TIMEOUT_MINUTES = 15
+SLOW_WARM_JOBS = frozenset(
+    (
+        "bridge-parity-swift",
+        "native-c-universal2",
+        "native-c-windows",
+        "swift-build-test",
+        "xcframework",
+    )
+)
+COLD_BUDGET = re.compile(
+    r"\$\{\{ needs\.changes\.outputs\.cold == 'true' && (\d+) \|\| (\d+) \}\}"
+)
 
 # Scheduled fuzz and release workflows run longer by design: fuzz-weekly passes
 # `-max_total_time=7200` to libFuzzer, and a release builds every target.
@@ -884,18 +903,39 @@ RUST_ONLY = {
     "native-c": "false",
     "sqlite-exit": "false",
     "toolchain": "false",
+    "cold": "false",
 }
 DOCS_ONLY = dict.fromkeys(RUST_ONLY, "false")
 
 # Jobs the `code` output selects: true for every change outside prose, so every
-# scenario below but docs-only runs them. fix-round-check-selftest is in
-# PULL_REQUEST_ONLY_FILTER_JOBS; the rest are in NOT_ON_PUSH_FILTER_JOBS.
+# scenario below but docs-only runs them. cross-layer and fix-round-check-selftest are
+# in PULL_REQUEST_ONLY_FILTER_JOBS; the rest are in NOT_ON_PUSH_FILTER_JOBS.
 CODE_JOBS = (
+    "block-in-place",
+    "bridge-globals",
+    "bridge-instance-lifecycle",
+    "bridge-symmetry",
     "ci-workflow-selftest",
+    "construction-pattern",
+    "cross-layer",
+    "deleted-primitives",
+    "error-codes",
     "examples-typecheck",
     "fail-closed-pre-rotation",
+    "fallback-registry",
     "fix-round-check-selftest",
+    "handle-affinity",
+    "handler-no-panic",
+    "no-mutable-globals-kotlin",
+    "no-mutable-globals-python",
+    "no-mutable-globals-rust",
+    "no-mutable-globals-ts",
+    "no-panic-abort",
     "protocol-deps",
+    "protocol-sync",
+    "pyi-generated",
+    "saga-gating-granularity",
+    "sdk-coverage-selftest",
     "shipped-feature-graph",
     "toolchain-wiring-cases",
     "vendored-openssl-scope",
@@ -904,20 +944,12 @@ CODE_JOBS = (
     "wiping-allocator",
 )
 
-# Jobs whose `if:` reads `github.event_name` rather than a `changes` filter
-# output, so a filter scenario decides nothing about them and each scenario
-# below states them for itself. It carries
-# `if: github.event_name == 'pull_request'`, and check-cross-layer.sh is why:
-# it reads a declared exemption out of a pull request's body, which a
-# merge_group event does not publish.
-EVENT_ONLY_JOBS = ("cross-layer",)
-
 # Jobs a `changes` filter output selects whose `if:` also reads
-# `github.event_name == 'pull_request' && …`. Job fix-round-check-selftest runs
-# check-cross-layer.sh as one of the gates scripts/fix-round-check.sh names, so
-# it carries cross-layer's event condition, and the `code` output skips it on a
-# prose-only change.
-PULL_REQUEST_ONLY_FILTER_JOBS = ("fix-round-check-selftest",)
+# `github.event_name == 'pull_request' && …`. check-cross-layer.sh is why: it reads a
+# declared exemption out of a pull request's body, which a merge_group event does not
+# publish. Job fix-round-check-selftest runs it as one of the gates
+# scripts/fix-round-check.sh names.
+PULL_REQUEST_ONLY_FILTER_JOBS = ("cross-layer", "fix-round-check-selftest")
 
 # Jobs the `native-c` output selects, each with `if: github.event_name ==
 # 'pull_request' && needs.changes.outputs.native-c == 'true'`: they compile the
@@ -946,28 +978,10 @@ PUSH_ONLY_FILTER_JOBS = ("docker-image-cache",)
 # skips on every push.
 NOT_ON_PUSH_JOBS = (
     "agent-verdict-criterion",
-    "block-in-place",
-    "bridge-globals",
-    "bridge-instance-lifecycle",
-    "bridge-symmetry",
     "ci-workflow-selftest-docs",
-    "construction-pattern",
-    "deleted-primitives",
     "doc-citations",
     "doc-includes",
-    "error-codes",
-    "fallback-registry",
-    "handle-affinity",
-    "handler-no-panic",
-    "no-mutable-globals-kotlin",
-    "no-mutable-globals-python",
-    "no-mutable-globals-rust",
-    "no-mutable-globals-ts",
-    "no-panic-abort",
     "noop-spelling",
-    "pyi-generated",
-    "protocol-sync",
-    "saga-gating-granularity",
     "sdk-coverage",
     "test-vectors",
     "toolchain-wiring",
@@ -1027,6 +1041,25 @@ NOT_ON_PUSH_FILTER_JOBS = (
     "wasm-protocol",
     "wasm-test",
     "wiping-allocator",
+    "block-in-place",
+    "bridge-globals",
+    "bridge-instance-lifecycle",
+    "bridge-symmetry",
+    "construction-pattern",
+    "deleted-primitives",
+    "error-codes",
+    "fallback-registry",
+    "handle-affinity",
+    "handler-no-panic",
+    "no-mutable-globals-kotlin",
+    "no-mutable-globals-python",
+    "no-mutable-globals-rust",
+    "no-mutable-globals-ts",
+    "no-panic-abort",
+    "protocol-sync",
+    "pyi-generated",
+    "saga-gating-granularity",
+    "sdk-coverage-selftest",
 )
 
 
@@ -1039,7 +1072,6 @@ def on_event(filter_runs: dict[str, bool], event: str) -> dict[str, bool]:
         runs |= dict.fromkeys(PULL_REQUEST_ONLY_FILTER_JOBS, False)
     return (
         runs
-        | dict.fromkeys(EVENT_ONLY_JOBS, event == "pull_request")
         | dict.fromkeys(NOT_ON_PUSH_JOBS, not push)
     )
 
@@ -5205,15 +5237,15 @@ def check_dependency_conditions_detect_a_narrowed_producer(doc: dict) -> None:
 def check_dependency_conditions_detect_a_conditionless_consumer(doc: dict) -> None:
     """A job with no `if:` whose dependency carries one is compared, not exempted."""
     mutated = copy.deepcopy(doc)
-    # Job error-codes carries `needs: [check-draft]`. Removing its `if:` makes it run on
+    # Job doc-citations carries `needs: [check-draft]`. Removing its `if:` makes it run on
     # every run, and pointing it at a producer selected by one filter output gives the
     # shape a later change would create by having a gate job download a built artifact.
-    del mutated["jobs"]["error-codes"]["if"]
-    mutated["jobs"]["error-codes"]["needs"] = ["check-draft", "pyo3-module"]
+    del mutated["jobs"]["doc-citations"]["if"]
+    mutated["jobs"]["doc-citations"]["needs"] = ["check-draft", "pyo3-module"]
     gaps = dependency_condition_gaps(mutated)
     check(
         "a conditionless job whose dependency can skip is reported",
-        any("error-codes runs and pyo3-module skips" in gap for gap in gaps),
+        any("doc-citations runs and pyo3-module skips" in gap for gap in gaps),
         f"a job with no `if:` was exempted from the comparison: {gaps}",
     )
 
@@ -5226,7 +5258,7 @@ def check_dependency_conditions_read_a_status_guarded_consumer(doc: dict) -> Non
     a skipped dependency. Exempting such a consumer would let the gap through to a
     later pull request's red aggregate exactly as an unexempted gap would, and would
     let it through silently, since the exemption runs before the branch that reports an expression this grammar
-    cannot read. Job `error-codes` carries `needs: [check-draft]`; replacing its `if:`
+    cannot read. Job `doc-citations` carries `needs: [check-draft]`; replacing its `if:`
     and adding a producer selected by one filter output gives each mutant a pair to
     compare.
     """
@@ -5238,10 +5270,10 @@ def check_dependency_conditions_read_a_status_guarded_consumer(doc: dict) -> Non
         ("!cancelled()", True),
     ):
         mutated = copy.deepcopy(doc)
-        mutated["jobs"]["error-codes"]["needs"] = ["check-draft", "pyo3-module"]
-        mutated["jobs"]["error-codes"]["if"] = expression
+        mutated["jobs"]["doc-citations"]["needs"] = ["check-draft", "pyo3-module"]
+        mutated["jobs"]["doc-citations"]["if"] = expression
         gaps = dependency_condition_gaps(mutated)
-        named = [gap for gap in gaps if "error-codes" in gap]
+        named = [gap for gap in gaps if "doc-citations" in gap]
         if exempt:
             check(
                 f"a consumer written `if: {expression}` is exempted",
@@ -8290,7 +8322,7 @@ def check_pinned_python(documents: list[tuple[Path, dict]]) -> None:
     mutated = copy.deepcopy(ci)
     mutated["env"].pop("PYO3_PYTHON", None)
     reported("ci.yml without its workflow-level PYO3_PYTHON", "ci.yml", mutated,
-             "ci.yml:rust-clippy, Run clippy over the workspace: compiles pyo3 with "
+             "ci.yml:rust-clippy, Run clippy over the PyO3 bridge and the code the bridges share: compiles pyo3 with "
              "PYO3_PYTHON unset")
 
     mutated = copy.deepcopy(ci)
@@ -10042,18 +10074,28 @@ RUST_TEST_SHARDS = (
         "scp-testing/testing"
     ),
     (
-        f"{NEXTEST} -p scp-runtime -p scp-runtime-types -p scp-runtime-core -p "
-        "scp-runtime-broadcast -p scp-runtime-economy -p scp-runtime-governance -p "
-        "scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p "
-        "scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p "
-        "scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p "
-        "scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-core --features "
-        "scp-core/testing,scp-core/allow_unencrypted_storage,scp-runtime/testing,"
+        f"{NEXTEST} -p scp-runtime -p scp-core --features scp-core/testing,"
+        "scp-core/allow_unencrypted_storage,scp-runtime/testing,"
         "scp-runtime/saga-witness-test-mint,scp-core/outlet-capability-test-grant,"
         "serde_json/raw_value,serde_json/unbounded_depth,tracing/log,"
         "scp-runtime/outlet-capability-test-grant,scp-dht/production-dht,"
         "scp-identity/production-dht,scp-platform/file,scp-platform/sqlite,"
         "scp-runtime-core/context-store,tokio-util/codec,tokio-util/io"
+    ),
+    (
+        f"{NEXTEST} -p scp-runtime-types -p scp-runtime-core -p "
+        "scp-runtime-broadcast -p scp-runtime-economy -p scp-runtime-governance -p "
+        "scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p "
+        "scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p "
+        "scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p "
+        "scp-runtime-trust-recovery -p scp-runtime-ttl-close --features "
+        "serde_json/raw_value,serde_json/unbounded_depth,tracing/log,"
+        "scp-dht/production-dht,scp-identity/production-dht,scp-platform/file,"
+        "scp-platform/sqlite,tokio-util/codec,tokio-util/io,"
+        "scp-runtime-core/testing,scp-runtime-core/context-store,"
+        "scp-runtime-core/outlet-capability-test-grant,"
+        "scp-runtime-core/saga-witness-test-mint,"
+        "scp-runtime-messaging/outlet-capability-test-grant"
     ),
     (
         f"{NEXTEST} -p scp-testing --features openmls_basic_credential/test-utils,"
@@ -10063,10 +10105,15 @@ RUST_TEST_SHARDS = (
         "scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing"
     ),
     (
-        f"{NEXTEST} -p scp-platform --features scp-platform/filesystem,scp-platform/sqlite"
+        f"{NEXTEST} -p scp-platform --features scp-platform/file,scp-platform/filesystem,scp-platform/sqlite"
     ),
     (
-        f"{NEXTEST} -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth"
+        f"{NEXTEST} -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth "
+        "--partition count:1/2"
+    ),
+    (
+        f"{NEXTEST} -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth "
+        "--partition count:2/2"
     ),
     (
         f"{NEXTEST} -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p "
@@ -10077,8 +10124,14 @@ RUST_TEST_SHARDS = (
         "scp-sqlite-pools/testing"
     ),
     (
-        f"{NEXTEST} -p scp-transport -p scp-mcp -p scp-media -p scp-node -p scp-relay "
-        "--features serde_json/unbounded_depth,rustix/net,scp-testing/testing,"
+        f"{NEXTEST} -p scp-transport -p scp-media --features "
+        "serde_json/unbounded_depth,scp-testing/testing,scp-transport/push-store,"
+        "scp-transport/redb-blob,scp-transport/sqlite-blob,scp-transport/startup,"
+        "scp-transport/testing,scp-transport/webpush"
+    ),
+    (
+        f"{NEXTEST} -p scp-mcp -p scp-node -p scp-relay --features "
+        "serde_json/unbounded_depth,rustix/net,"
         "scp-core/outlet-capability-test-grant,scp-mcp/testing,"
         "scp-node/allow_unencrypted_storage,scp-node/testing"
     ),
@@ -10126,11 +10179,12 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
         ("rust-clippy",),
         ("merge_group", "pull_request"),
         (
-            (
-                f"cargo clippy --workspace --all-targets --features {CLIPPY_WORKSPACE_FEATURES} "
-                "-- -D warnings"
-            ),
-            "bash scripts/check-examples-compile.sh",
+            "cargo clippy -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-testing -p scp-core -p scp-mls -p scp-event-log -p scp-protocol -p scp-runtime -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-node -p scp-transport -p scp-mcp -p scp-media -p scp-client -p scp-relay-mock -p scp-client-wasm -p scp-relay --features scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint --all-targets -- -D warnings",
+            "cargo clippy -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,scp-ffi/outlet-capability-test-grant --all-targets -- -D warnings",
+            "cargo clippy -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant --all-targets -- -D warnings",
+            "bash scripts/check-examples-compile.sh --part 1/3",
+            "bash scripts/check-examples-compile.sh --part 2/3",
+            "bash scripts/check-examples-compile.sh --part 3/3",
             "bash scripts/tests/examples-compile/run-tests.sh",
             (
                 f"cargo clippy -p scp-transport --features {TRANSPORT_FEATURES},push-store "
@@ -10228,7 +10282,8 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
         ("rust-doc", "rust-doctest"),
         ("pull_request",),
         (
-            f"cargo test --workspace --doc --features {DOC_FEATURES}",
+            "cargo test --doc -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-testing -p scp-core -p scp-mls -p scp-event-log -p scp-protocol -p scp-runtime -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-node -p scp-transport -p scp-mcp -p scp-media -p scp-client -p scp-relay-mock -p scp-client-wasm -p scp-relay --features scp-runtime-core/context-store,scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-node/cloud-blobs,scp-relay/cloud-blobs",
+            "cargo test --doc -p scp-ffi -p scp-ffi-common -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant",
             f"cargo doc --workspace --no-deps --document-private-items --features {DOC_FEATURES}",
         ),
     ),
@@ -10402,7 +10457,7 @@ def check_leg_commands(doc: dict) -> None:
     gaps = leg_command_gaps(split)
     check(
         "a rust-doctest that a pull request skips is reported",
-        any("rust-doc + rust-doctest on pull_request: 'cargo test --workspace --doc" in gap and "runs on 0 legs" in gap for gap in gaps),
+        any("rust-doc + rust-doctest on pull_request: 'cargo test --doc" in gap and "runs on 0 legs" in gap for gap in gaps),
         f"{gaps}",
     )
 
@@ -10622,12 +10677,15 @@ def push_writer_shape(source: dict) -> dict:
         if rest.startswith("(") and rest.endswith(")"):
             rest = rest[1:-1]
         job["if"] = rest
+        # A group has one writer, so a second step that reads it stays a reader.
+        unwritten = set(groups)
         for step in job["steps"]:
             if (
                 isinstance(step, dict)
                 and str(step.get("uses", "")) == RUST_CACHE_ACTION
-                and (step.get("with") or {}).get("shared-key") in groups
+                and (step.get("with") or {}).get("shared-key") in unwritten
             ):
+                unwritten.remove(step["with"]["shared-key"])
                 step["with"]["save-if"] = "${{ github.ref == 'refs/heads/main' }}"
     return rebuilt
 
@@ -10682,7 +10740,13 @@ def check_push_writer_mutants(live: dict) -> None:
                 )
         return rebuilt
 
-    test_writer = with_push_leg(doc, "rust-test", "all")
+    # rust-test itself restores no cargo cache, because nothing writes one its nightly
+    # reads, so its controls run against a copy with the step its Linux legs once had.
+    cached_test = copy.deepcopy(doc)
+    cached_test["jobs"]["rust-test"]["steps"].append(
+        {"uses": RUST_CACHE_ACTION, "with": {"shared-key": "workspace-debug", "save-if": False}}
+    )
+    test_writer = with_push_leg(cached_test, "rust-test", "all")
     macos_writer = with_push_leg(doc, "rust-test-macos", "all")
     clippy_writer = with_push_leg(
         doc,
@@ -10815,7 +10879,7 @@ def check_push_writer_mutants(live: dict) -> None:
 
     # An actions/cache key splits by `runs-on` only when it names the platform.
     for key, split in (("deps-${{ runner.os }}-v1", True), ("deps-v1", False)):
-        cached = with_os_axis(doc, "rust-test")
+        cached = with_os_axis(cached_test, "rust-test")
         job = cached["jobs"]["rust-test"]
         job["strategy"]["matrix"]["os"] = (
             "${{ fromJSON(github.event_name == 'push' && '[\"ubuntu-latest\"]' "
@@ -11224,17 +11288,17 @@ def check_push_writer_mutants(live: dict) -> None:
         )
 
     writing = copy.deepcopy(doc)
-    writing["jobs"]["error-codes"].setdefault("steps", []).append(
+    writing["jobs"]["doc-citations"].setdefault("steps", []).append(
         {"uses": "actions/cache@v4", "with": {"key": "k", "path": "p"}}
     )
     check(
         "a cache write in a job NOT_ON_PUSH_JOBS lists is reported",
-        any(found.startswith("error-codes writes") for found in skipped_writers(writing)),
+        any(found.startswith("doc-citations writes") for found in skipped_writers(writing)),
         f"{skipped_writers(writing)}",
     )
 
     bun = copy.deepcopy(live)
-    bun["jobs"]["error-codes"].setdefault("steps", []).append(
+    bun["jobs"]["doc-citations"].setdefault("steps", []).append(
         {"uses": "oven-sh/setup-bun@v2"}
     )
     # The workflows install bun through .github/actions/pinned-tool, so no live job
@@ -11294,7 +11358,7 @@ def check_push_writer_mutants(live: dict) -> None:
 
     for job_id, event, scenario in (
         ("rust-fmt", "merge_group", "rust-only, merge_group"),
-        ("error-codes", "pull_request", "docs-only, pull_request"),
+        ("doc-citations", "pull_request", "docs-only, pull_request"),
         ("swift-lint", "merge_group", "swift-and-typescript, merge_group"),
         ("scaffold-typescript-web-check", "pull_request", "typescript-wasm-only, pull_request"),
     ):
@@ -11487,11 +11551,12 @@ TESTED_EXCEPTIONS = {
 UNCLEARED_OUTPUTS = {
     "rust-changed": "${{ steps.filter.outputs.rust == 'true' || steps.filter.outputs.toolchain == 'true' }}",
     "toolchain": "${{ steps.filter.outputs.toolchain }}",
+    "cold": "${{ steps.filter.outputs.toolchain == 'true' || steps.filter.outputs.lock == 'true' }}",
     "native-c": "${{ steps.native-c.outputs.changed == 'true' || steps.filter.outputs.toolchain == 'true' }}",
 }
 FILTER_BASES = {
-    "filter": "${{ github.event.merge_group.base_sha }}",
-    "untested": "${{ steps.tested.outputs.commit || github.event.merge_group.base_sha }}",
+    "filter": "${{ github.event.merge_group.base_sha || inputs.base_sha }}",
+    "untested": "${{ steps.tested.outputs.commit || github.event.merge_group.base_sha || inputs.base_sha }}",
 }
 
 
@@ -11926,6 +11991,29 @@ def _rust_read_sites(text: str) -> list[tuple[int, str]]:
     return sites
 
 
+def _prose_tests_script() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("ci_prose_tests", REPO / "scripts" / "ci-prose-tests.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+PROSE_TESTS = _prose_tests_script()
+
+
+# A docs-only change runs test programs compiled on `main` (scripts/ci-prose-tests.py), and
+# text a program includes at compile time is `main`'s, not the change's.
+def baked_prose(sources: dict[str, str], routed: set[str]) -> list[str]:
+    """Each source that includes a `routed` path with `include_str!` or its like."""
+    return [
+        f"{source}: {literal}"
+        for source, raw in sorted(sources.items())
+        for literal in RUST_INCLUDE_LITERAL.findall(_rust_code(raw))
+        if posixpath.normpath(posixpath.join(posixpath.dirname(source), literal)) in routed
+    ]
+
+
 def rust_prose_reader_targets(
     sources: dict[str, str], paths: list[str], routed: set[str]
 ) -> tuple[set[tuple[str, str]], list[str]]:
@@ -12037,6 +12125,10 @@ def check_rust_prose_readers(doc: dict, paths: list[str], sources: dict[str, str
             listed and all(is_prose(path) for path in listed),
             f"{sorted(p for p in listed if not is_prose(p))[:10]}",
         )
+        outside = sorted(path for path in listed if not path.startswith(f"{PROSE_TESTS.PROSE_ROOT}/"))
+        check(f"`{output}` selects only paths scripts/ci-prose-tests.py hides to find their readers", not outside, f"{outside}")
+        baked = baked_prose(sources, listed)
+        check(f"no Rust source includes a `{output}` file at compile time", not baked, f"{baked}")
         derived, found = rust_prose_reader_targets(sources, paths, listed)
         check(f"every Rust reader of `{output}` files is test code", not found, f"{found[:10]}")
         runs = rust_prose_job_targets(doc, name)
@@ -12047,6 +12139,8 @@ def check_rust_prose_readers(doc: dict, paths: list[str], sources: dict[str, str
         )
         for target in sorted(expected[output]):
             check(f"the reader scan derives {target[0]} {target[1]} from `{output}`", target in derived)
+    differ = [path for path in paths if PROSE_TESTS.is_prose(path) != is_prose(path)]
+    check("scripts/ci-prose-tests.py calls the same paths prose", not differ, f"{differ[:10]}")
     # Must fail: a file listed under the output whose job does not run its readers.
     moved, _ = rust_prose_reader_targets(sources, paths, files["rust-prose-testing"] | files["rust-prose-protocol"])
     check(
@@ -12065,6 +12159,7 @@ def check_rust_prose_readers(doc: dict, paths: list[str], sources: dict[str, str
         "crates/scp-kel/src/planted.rs": f'const S: &str = include_str!("{climb}");\n',
         "crates/scp-kel/tests/kel/planted.rs": f'const S: &str = include_str!("../{climb}");\n',
     }
+    check("a compile-time include of routed prose is reported", len(baked_prose(planted, routed)) == 2)
     _, reported = rust_prose_reader_targets(planted, paths, routed)
     check(
         "a library read outside #[cfg(test)] and a test-target submodule read are each reported",
@@ -12837,7 +12932,8 @@ def check_binding_test_reads(doc: dict, paths: list[str]) -> None:
 # which `code` never selects, so for those scripts the token rule reports a prose read.
 #
 # Indicators, not the criterion: the scan reads code with comments and Python
-# docstrings removed, and does not follow a path a script assembles in a variable from
+# docstrings removed, and without what a shell script only prints or tells grep to skip
+# (SCRIPT_UNREAD). It does not follow a path a script assembles in a variable from
 # parts; for the Python scripts a narrowly gated job runs, binding_test_scan's Python
 # form reads the root joins as it does for tests.
 SCRIPT_NAME = re.compile(r"(?<![\w./$}-])(?:\./)?((?:scripts|bindings)/[\w./-]+\.(?:sh|py))")
@@ -12849,6 +12945,13 @@ SCRIPT_TREE_WALK = re.compile(
     r"|\bfind\s+(?:-L\s+)?(?:\.|\"?\$\{?(?:REPO_ROOT|ROOT|repo_root)\}?\"?)(?:\s|$)"
     r"|\bos\.walk\(\s*(?:REPO_ROOT|ROOT)\b|\b(?:REPO_ROOT|ROOT)\.rglob\("
 )
+# Text of a shell script that names a path without reading it: a line that is one `echo`
+# or `printf` of one constant string to standard output or error, and the argument of
+# grep's `--exclude`. A line with an expansion, a pipe, a second command or a redirection
+# to a file matches neither, so a path it names still counts as read.
+SCRIPT_UNREAD = re.compile(
+    r"""(?m)^[ \t]*(?:echo|printf)[ \t]+(?:'[^'\n]*'|"[^"$`\\\n]*")(?:[ \t]*>&2)?[ \t]*$|--exclude=(?:'[^'\n]*'|"[^"$`\n]*")"""
+)
 # A script the token scan does not read, mapped to the reason its reads are routed.
 SCRIPT_READS_ROUTED_ELSEWHERE = {
     "scripts/tests/ci-gate/ci_gate_selftest.py": (
@@ -12859,6 +12962,7 @@ SCRIPT_READS_ROUTED_ELSEWHERE = {
 # A (script, token) pair that names a path the script creates in a scratch repository.
 SCRIPT_FIXTURE_TOKENS = {
     ("scripts/tests/toolchain-wiring/run-tests.sh", "README.md"): "the extra root file of a scratch repository",
+    ("scripts/tests/ci-prose-tests/test_ci_prose_tests.py", "AGENTS.md"): "a prose edit in a scratch repository",
 }
 
 
@@ -12894,6 +12998,8 @@ def gated_scripts(doc: dict, paths: set[str], texts: Callable[[str], str]) -> di
 def script_reads(script: str, text: str, paths: set[str], dirs: set[str]) -> tuple[set[str], list[str]]:
     """The tracked paths and globs a script names, and each tree walk it makes without a pathspec."""
     code = _script_code(script, text)
+    if script.endswith(".sh"):
+        code = SCRIPT_UNREAD.sub("", code)
     reads = set()
     for token in SCRIPT_PATH_TOKEN.findall(code):
         token = token.rstrip("/")
@@ -12970,6 +13076,21 @@ def check_script_reads(doc: dict, paths: list[str]) -> None:
         == ["s: .docs/standards/rust.md", "s: AGENTS.md"],
         f"{planted_reads}",
     )
+    message = "printf 'See .docs/standards/rust.md\\n' >&2\necho \"See AGENTS.md\"\ngrep -rn --exclude='AGENTS.md' x crates\n"
+    check(
+        "a prose path a script only prints or excludes is no read",
+        not any(is_prose(path) for path in script_reads("scripts/x.sh", message, tracked, dirs)[0]),
+    )
+    for text in (
+        "echo AGENTS.md | xargs cat",
+        "printf 'AGENTS.md\\n' > list",
+        'echo "$(cat AGENTS.md)"',
+        "echo 'x'; cat AGENTS.md",
+    ):
+        check(
+            f"script_reads still reads the path in {text!r}",
+            "AGENTS.md" in script_reads("scripts/x.sh", text, tracked, dirs)[0],
+        )
     for label, text in (
         ("git ls-files with no pathspec", "files=$(git ls-files)"),
         ("git grep with no pathspec", "git grep -n foo"),
@@ -16751,6 +16872,19 @@ def run_timeout(inputs: Inputs) -> None:
     documents = inputs.documents
     print("timeout — every job in every workflow bounds its own runtime")
     for path, doc in documents:
+        # .github/actions/rust-cache digests cache-warm.yml into every cargo cache key, so
+        # adding the two lines there would make every cache compile again.
+        if path.name != "cache-warm.yml" and "actions/checkout@" in json.dumps(doc["jobs"]):
+            environment = doc.get("env") or {}
+            check(
+                f"{path.name} ends a stalled git fetch",
+                all(
+                    str(environment.get(name, "")).isdigit()
+                    for name in ("GIT_HTTP_LOW_SPEED_LIMIT", "GIT_HTTP_LOW_SPEED_TIME")
+                ),
+                "its top-level env sets no GIT_HTTP_LOW_SPEED_LIMIT and "
+                "GIT_HTTP_LOW_SPEED_TIME, so a checkout can wait minutes on a dead transfer",
+            )
         ceiling = (
             MAX_TIMEOUT_MINUTES
             if path == WORKFLOW
@@ -16764,7 +16898,29 @@ def run_timeout(inputs: Inputs) -> None:
                 continue
             budget = job.get("timeout-minutes")
             label = f"{path.name}:{job_id}"
-            if isinstance(budget, str) and "${{" in budget:
+            if path == WORKFLOW and job_id == "ci":
+                # In the merge queue it waits for the second run of a hung one.
+                check(
+                    f"{label} stops a hung job within 5 minutes outside the merge queue",
+                    budget == "${{ github.event_name == 'merge_group' && 25 || 5 }}",
+                    f"got {budget!r}",
+                )
+            elif path == WORKFLOW:
+                selected = COLD_BUDGET.fullmatch(str(budget))
+                cold, warm = map(int, selected.groups()) if selected else (budget, budget)
+                needs = job.get("needs", [])
+                limit = ceiling if job_id in SLOW_WARM_JOBS else MAX_WARM_TIMEOUT_MINUTES
+                check(
+                    f"{label} stops a hung job within {limit} minutes",
+                    isinstance(warm, int)
+                    and 0 < warm <= limit
+                    and warm <= cold <= ceiling
+                    and (not selected or needs == "changes" or "changes" in needs),
+                    f"got {budget!r}, want an integer in 1..{limit}, or a `cold` "
+                    f"expression whose first budget is at most {ceiling}, in a job that "
+                    "needs `changes`",
+                )
+            elif isinstance(budget, str) and "${{" in budget:
                 check_selected_budget(label, budget, dispatch_inputs, ceiling)
             else:
                 check(
@@ -16832,9 +16988,8 @@ def run_matrix_axis(inputs: Inputs) -> None:
 
 STANDALONE_COMMANDS = {
     "bash scripts/tests/standalone-crates/run-tests.sh",
-    "bash scripts/check-standalone-crates.sh --only lint",
-    "bash scripts/check-standalone-crates.sh --only test --part 1/2",
-    "bash scripts/check-standalone-crates.sh --only test --part 2/2",
+    *(f"bash scripts/check-standalone-crates.sh --only lint --part {part}/2" for part in (1, 2)),
+    *(f"bash scripts/check-standalone-crates.sh --only test --part {part}/4" for part in (1, 2, 3, 4)),
 }
 
 
@@ -16854,13 +17009,13 @@ def standalone_leg_gaps(doc: dict) -> list[str]:
 
 def check_standalone_legs(doc: dict) -> None:
     gaps = standalone_leg_gaps(doc)
-    check("the standalone-crates legs lint every root and test both parts", not gaps, f"{gaps}")
+    check("the standalone-crates legs lint every root and test every part", not gaps, f"{gaps}")
     mutant = copy.deepcopy(doc)
-    mutant["jobs"]["standalone-crates"]["strategy"]["matrix"]["half"].remove("test-2-of-2")
+    mutant["jobs"]["standalone-crates"]["strategy"]["matrix"]["half"].remove("test-2-of-4")
     gaps = standalone_leg_gaps(mutant)
     check(
         "a standalone-crates job without its second test leg is reported",
-        gaps == ["bash scripts/check-standalone-crates.sh --only test --part 2/2"],
+        gaps == ["bash scripts/check-standalone-crates.sh --only test --part 2/4"],
         f"{gaps}",
     )
 
@@ -17709,7 +17864,7 @@ def run_skip(inputs: Inputs) -> None:
     check("docs-only change, filtered jobs skipped -> exit 0", code == 0, out)
 
     needs = build_needs(jobs, docs_pr)
-    needs["error-codes"]["result"] = "skipped"
+    needs["doc-citations"]["result"] = "skipped"
     code, out = run_aggregate(needs, docs_pr.event)
     check("a job every pull request selects skipped -> exit 1", code == 1, out)
 
@@ -17819,9 +17974,9 @@ def run_push_skips(inputs: Inputs) -> None:
         f"exit {code}: {out}",
     )
 
-    needs = build_needs(jobs, docs_pr)
+    needs = build_needs(jobs, rust_pr)
     needs["cross-layer"]["result"] = "skipped"
-    code, out = run_aggregate(needs, docs_pr.event)
+    code, out = run_aggregate(needs, rust_pr.event)
     check(
         "pull_request event, a pull-request-only job skipped -> exit 1",
         code == 1,
@@ -17862,12 +18017,12 @@ def run_push_skips(inputs: Inputs) -> None:
     code, out = run_aggregate(needs, docs_pr.event)
     check("a job missing from a dependency list -> exit 1", code == 1, out)
 
-    # Job cross-layer carries `if: github.event_name == 'pull_request'`, so an
+    # Job cross-layer's `if:` starts `github.event_name == 'pull_request' &&`, so an
     # aggregate that read an absent GITHUB_EVENT_NAME as "" would judge that
     # condition false and accept a skipped cross-layer on a pull request. This
     # scenario reports exactly that skip, so exit 0 here would be a gate reading
     # a coverage gap as a pass.
-    needs = build_needs(jobs, docs_pr)
+    needs = build_needs(jobs, rust_pr)
     needs["cross-layer"]["result"] = "skipped"
     code, out = run_aggregate(needs, None)
     check(
@@ -17940,19 +18095,15 @@ def command_feature_set(tokens: list[str]) -> set[str]:
     return features
 
 
-WORKSPACE_CLIPPY_PREFIX = "cargo clippy --workspace --all-targets"
+def workspace_clippy_features(ci: dict) -> set[str]:
+    """Return the features rust-clippy lints the whole workspace with.
 
-
-def workspace_clippy_features(ci: dict) -> list[set[str]]:
-    """Return the `--features` set of each workspace clippy command in rust-clippy."""
-    found = []
-    for step in ci["jobs"]["rust-clippy"].get("steps") or []:
-        if not isinstance(step, dict):
-            continue
-        for line in logical_lines(str(step.get("run") or "")):
-            if line.startswith(WORKSPACE_CLIPPY_PREFIX):
-                found.append(command_feature_set(split_command(line)))
-    return found
+    The job's `workspace` legs each lint some of the packages. check-test-shard-features.py
+    fails unless they lint every package once, with the features that `--workspace` and this
+    `env:` value resolve it to.
+    """
+    declared = (ci["jobs"]["rust-clippy"].get("env") or {}).get("WORKSPACE_CLIPPY_FEATURES")
+    return set(filter(None, str(declared or "").split(",")))
 
 
 def release_test_feature_gaps(
@@ -17963,7 +18114,7 @@ def release_test_feature_gaps(
     CRITERION: a `cargo test --release` step in any workflow compiles every
     workspace test target in the release profile, and build-matrix.yml and
     release.yml run theirs under `RUSTFLAGS=-D warnings` at tag time. The
-    `workspace` leg of job rust-clippy in ci.yml is the only pull-request build
+    `workspace` legs of job rust-clippy in ci.yml are the only pull-request build
     that denies warnings across every workspace test target. A
     `#[cfg(feature = ...)]` test or helper is compiled by both exactly when both
     name the same feature set. A feature only one of them names lets a helper be
@@ -17971,18 +18122,18 @@ def release_test_feature_gaps(
     `documents` is (file name, parsed workflow) for every workflow file.
     """
     linted = workspace_clippy_features(ci)
-    if len(linted) != 1:
-        return [f"ci.yml rust-clippy runs {len(linted)} `{WORKSPACE_CLIPPY_PREFIX}` commands, not 1"]
+    if not linted:
+        return ["ci.yml rust-clippy sets no `env.WORKSPACE_CLIPPY_FEATURES`"]
     gaps = []
     for name, doc in documents:
         for job, released in release_test_features(doc):
             gaps += [
                 f"{name}:{job}: only the release test names {f}"
-                for f in sorted(released - linted[0])
+                for f in sorted(released - linted)
             ]
             gaps += [
                 f"{name}:{job}: only the workspace clippy names {f}"
-                for f in sorted(linted[0] - released)
+                for f in sorted(linted - released)
             ]
     return gaps
 

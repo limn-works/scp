@@ -2,10 +2,13 @@
 
 Demonstrates the outlet lifecycle:
   1. Create an identity and a context with outlet capabilities.
-  2. Register outlet definitions (calculator, search) with JSON schemas.
-  3. Attach Python handler functions to the registered outlets.
-  4. Mint a UCAN token that authorizes invoking both Query outlets.
-  5. Invoke the outlets programmatically within the context.
+  2. Register outlet definitions (calculator, search) with JSON schemas through
+     ``ctx.outlets.register``. No outlet Commit can be built until SCP-342, so
+     each registration refuses with ``SCP-OUTLET-6036`` and the agent logs the
+     code.
+  3. Attach Python handler functions to each outlet the context holds.
+  4. Mint a UCAN token that authorizes invoking those Query outlets.
+  5. Invoke the outlets programmatically through ``ctx.outlets.invoke``.
   6. Optionally serve the context's outlets to an MCP client over stdio.
 
 Usage:
@@ -20,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import math
 import os
@@ -30,9 +34,11 @@ from typing import Any
 from scp_sdk import (
     SCP,
     Capability,
+    Context,
     CustodyType,
     MemoryScope,
     OutletDefinition,
+    OutletError,
     OutletKind,
     TestVector,
 )
@@ -309,69 +315,47 @@ async def run_agent(*, enable_mcp: bool = False) -> None:
         )
         logger.info("Created context: %s (state=%s)", ctx.context_id, ctx.state)
 
-        # 3. Register both outlets. Each call returns the outlet id that every
-        #    later call names.
-        calculator_id = await scp.outlet_register(
-            ctx.context_id, calculator_outlet(identity.did)
-        )
-        search_id = await scp.outlet_register(
-            ctx.context_id, search_outlet(identity.did)
-        )
-        logger.info(
-            "Registered outlets: calculator=%s search=%s", calculator_id, search_id
-        )
+        # 3. Register both outlets. The bridge validates each definition, then
+        #    refuses with SCP-OUTLET-6036: no outlet Commit can be built until
+        #    SCP-342.
+        for definition in (
+            calculator_outlet(identity.did),
+            search_outlet(identity.did),
+        ):
+            await register_or_report(ctx, definition)
+        outlets = await ctx.outlets.list()
+        logger.info("Context holds %d outlet(s)", len(outlets))
+        if not outlets:
+            logger.info("No outlet to invoke or serve; agent complete.")
+            return
 
-        # 4. Attach the handler functions that run when an outlet is invoked.
-        await scp.mcp_register_outlet_handler(
-            ctx.context_id, calculator_id, handle_calculator
-        )
-        await scp.mcp_register_outlet_handler(ctx.context_id, search_id, handle_search)
+        # 4. Attach the handler function that runs when each outlet is invoked.
+        for outlet in outlets:
+            await scp.mcp_register_outlet_handler(
+                ctx.context_id, outlet.name, OUTLET_HANDLERS[outlet.name]
+            )
         logger.info("Outlet handlers attached")
 
-        # 5. Mint a UCAN token that authorizes invoking these two Query outlets.
+        # 5. Mint a UCAN token that authorizes invoking these Query outlets.
         token = await scp.ucan_mint(
             ctx.context_id,
             identity.did,
-            [
-                Capability.outlet_query(calculator_id),
-                Capability.outlet_query(search_id),
-            ],
+            [Capability.outlet_query(outlet.outlet_id.raw) for outlet in outlets],
         )
         logger.info("Minted UCAN token: %s", token.token_id)
 
-        # 6. Invoke the outlets programmatically.
-        logger.info("--- Calculator invocations ---")
-        for a, b, op, label in (
-            (7, 3, "mul", "7 * 3"),
-            (100, 37, "sub", "100 - 37"),
-            (2, 10, "pow", "2 ^ 10"),
-        ):
-            calc_result = await scp.outlet_invoke(
-                ctx.context_id,
-                calculator_id,
-                {"a": a, "b": b, "op": op},
-                identity.did,
-                token.encoded,
-            )
-            logger.info("  %s = %s", label, calc_result.get("result"))
-
-        logger.info("--- Search invocations ---")
-        for search_input in (
-            {"query": "encryption MLS"},
-            {"query": "UCAN capability authorization", "max_results": 3},
-        ):
-            search_result = await scp.outlet_invoke(
-                ctx.context_id,
-                search_id,
-                search_input,
-                identity.did,
-                token.encoded,
-            )
-            logger.info(
-                "  %r: %d results", search_input["query"], search_result.get("total", 0)
-            )
-            for hit in search_result.get("results", []):
-                logger.info("    %.2f  %s", hit["score"], hit["title"])
+        # 6. Invoke each outlet with its example inputs. Awaiting the handle
+        #    drains the stream to its aggregated result.
+        for outlet in outlets:
+            logger.info("--- %s invocations ---", outlet.name)
+            for example_input in EXAMPLE_INPUTS[outlet.name]:
+                handle = ctx.outlets.invoke(
+                    outlet.outlet_id,
+                    json.dumps(example_input),
+                    ucan_token=token.encoded,
+                )
+                aggregate = await handle
+                logger.info("  %r -> %r", example_input, aggregate.value)
 
         # 7. Optionally serve the context's outlets to an MCP client over stdio.
         if enable_mcp:
@@ -390,6 +374,35 @@ async def run_agent(*, enable_mcp: bool = False) -> None:
             )
 
     logger.info("Agent complete.")
+
+
+#: The handler each outlet name runs.
+OUTLET_HANDLERS: dict[str, Any] = {
+    "calculator": handle_calculator,
+    "search": handle_search,
+}
+
+#: The inputs the agent invokes each outlet with.
+EXAMPLE_INPUTS: dict[str, list[dict[str, Any]]] = {
+    "calculator": [
+        {"a": 7, "b": 3, "op": "mul"},
+        {"a": 100, "b": 37, "op": "sub"},
+        {"a": 2, "b": 10, "op": "pow"},
+    ],
+    "search": [
+        {"query": "encryption MLS"},
+        {"query": "UCAN capability authorization", "max_results": 3},
+    ],
+}
+
+
+async def register_or_report(ctx: Context, definition: OutletDefinition) -> None:
+    """Register ``definition`` in ``ctx``, or log the code it was refused with."""
+    try:
+        outlet_id = await ctx.outlets.register(definition)
+        logger.info("Registered outlet %s: %s", definition.name, outlet_id.raw)
+    except OutletError as refused:
+        logger.info("Registration of %s refused: %s", definition.name, refused.code)
 
 
 # ---------------------------------------------------------------------------

@@ -218,13 +218,11 @@ impl PyScp {
         };
         // FAIL CLOSED (spec §17.6): a failed durable-backend open raises
         // `ValidationError` carrying `SCP-STORAGE-8004`, or `SCP-STORAGE-8005`
-        // when another store still holds the directory's lock — the codes the
-        // NAPI and `UniFFI` bridges raise for the same failures.
-        let bi =
-            PyBridgeInstance::with_storage_py(cfg).map_err(|e| ScpPyError::ValidationError {
-                message: e.to_string(),
-                code: e.code().to_owned(),
-            })?;
+        // when another store still holds the directory's lock, and a refused
+        // release pointer raises `IdentityError` carrying `SCP-IDENT-1138`
+        // (spec 09 §9.6.4) — the classes and codes the NAPI and `UniFFI`
+        // bridges raise for the same failures.
+        let bi = PyBridgeInstance::with_storage_py(cfg).map_err(ScpPyError::from)?;
         Ok(Self {
             inner: Arc::new(bi),
         })

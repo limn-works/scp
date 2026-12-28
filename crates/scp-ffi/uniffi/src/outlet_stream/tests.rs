@@ -290,6 +290,7 @@ fn streaming_context_params(ceiling: &[&str]) -> crate::bridge::ContextParams {
         pseudonym_rotation: None,
         epoch_retention: 1,
         outlet_registration_policy: crate::bridge::OutletRegistrationPolicy { rules: Vec::new() },
+        node_list_json: None,
     }
 }
 
@@ -931,7 +932,7 @@ mod xctx_streaming_saga_tests {
         let err = outlet_streaming_saga_open_impl(
             &bi,
             &handle_a,
-            &handle_b,
+            handle_b.context_id(),
             unhosted_caller,
             outlet_id,
             r#"{"a":"x","b":"y"}"#.to_owned(),
@@ -1163,7 +1164,7 @@ mod xctx_streaming_saga_tests {
         let err = outlet_streaming_saga_open_impl(
             &bi,
             &handle_a,
-            &handle_b,
+            handle_b.context_id(),
             caller,
             outlet,
             input,
@@ -1211,7 +1212,7 @@ mod xctx_streaming_saga_tests {
         let err = outlet_streaming_saga_open_impl(
             &bi,
             &handle_c,
-            &handle_d,
+            handle_d.context_id(),
             caller,
             outlet,
             input,

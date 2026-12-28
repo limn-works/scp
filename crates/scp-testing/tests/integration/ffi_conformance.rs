@@ -3154,9 +3154,6 @@ const CAPABILITY_MATRIX_REF: &str = "sdk-capability-matrix.json";
 // (it must be registered or pending-registration instead) → fail.
 // ---------------------------------------------------------------------------
 
-const CAPABILITY_MATRIX_JSON: &str =
-    include_str!("../../../../.docs/standards/sdk-capability-matrix.json");
-
 #[derive(Debug, Deserialize)]
 struct CapabilityMatrixFile {
     capabilities: Vec<CapabilityDomain>,
@@ -3206,7 +3203,13 @@ fn capability_matrix_ops() -> &'static std::collections::BTreeMap<String, BTreeS
     static CELL: OnceLock<std::collections::BTreeMap<String, BTreeSet<&'static str>>> =
         OnceLock::new();
     CELL.get_or_init(|| {
-        let file: CapabilityMatrixFile = serde_json::from_str(CAPABILITY_MATRIX_JSON)
+        // Read when the test runs, because CI runs `main`'s compiled tests on a
+        // change that edits only this file.
+        let json = std::fs::read_to_string(
+            workspace_root().join(".docs/standards/sdk-capability-matrix.json"),
+        )
+        .expect(".docs/standards/sdk-capability-matrix.json is readable");
+        let file: CapabilityMatrixFile = serde_json::from_str(&json)
             .expect(".docs/standards/sdk-capability-matrix.json is valid JSON");
         let mut map: std::collections::BTreeMap<String, BTreeSet<&'static str>> =
             std::collections::BTreeMap::new();

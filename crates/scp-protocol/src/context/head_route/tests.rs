@@ -9,7 +9,7 @@ use super::*;
 use crate::context::chain::{ChainEntry, ChainEntryFields, RECORD_SIG_LEN, RecordSig};
 use crate::context::join_key::JoinKeySeal;
 use crate::context::record_carrier::{
-    CarrierRead, CarrierRecord, MAX_RECORD_CHUNK_BYTES, PostedRecord, ReadPost,
+    CarrierRead, CarrierRecord, MAX_RECORD_CHUNK_BYTES, OpenedLabel, PostedRecord, ReadPost,
 };
 use crate::context::submission::MAX_ITEM_BYTES;
 use crate::context::test_fixtures::{
@@ -1177,7 +1177,7 @@ fn head_route_blob_opens_under_its_one_label() -> TestResult {
     assert_eq!(read_reattest, &reattest);
     assert_eq!(read_resubmission, b"resubmission");
     assert_eq!(read_misconduct, b"attestation");
-    assert_eq!(read_evidence.kind(), CarrierKind::FoundingEvidence);
+    assert_eq!(read_evidence.label(), OpenedLabel::Evidence);
     Ok(())
 }
 
@@ -1505,15 +1505,18 @@ fn close_notice_chunk_opens_under_no_head_route_label() -> TestResult {
     let HeadRouteRecord::CloseFirst(post) = seal.open_head_route_blob(&first_blob)? else {
         return Err("a close notice's first blob read as another kind".into());
     };
-    let evidence_read = CarrierRead::FoundingEvidence {
-        check: &crate::context::record_carrier::testing::PassingCheck,
+    let passing = crate::context::record_carrier::testing::PassingCheck;
+    let evidence_read = CarrierRead::Evidence {
+        founding: &passing,
+        drop: &passing,
+        observation: &passing,
         seal: &seal,
     };
     assert_eq!(
         evidence_read.read_opened_post(post).err(),
-        Some(CarrierError::OtherKind {
-            posted: CarrierKind::CloseNotice,
-            read: CarrierKind::FoundingEvidence,
+        Some(CarrierError::OtherLabel {
+            posted: OpenedLabel::Close,
+            read: OpenedLabel::Evidence,
         })
     );
     Ok(())

@@ -673,13 +673,26 @@ fn standards_table_rows_fails_without_heading_or_rows() {
     );
 }
 
+/// The repository root.
+fn workspace_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("scp-testing sits at crates/scp-testing")
+        .to_path_buf()
+}
+
 /// Every protocol capability row of spec 07 §7.3.4.3's standards table states
 /// the minimum the compiled-in constant enforces.
 #[test]
 fn protocol_capability_minimums_match_spec_07_table() {
-    const SPEC_07: &str =
-        include_str!("../../../../.docs/specs/07-trust-validation-and-capabilities.md");
-    let rows = standards_table_rows(SPEC_07).unwrap();
+    // Read when the test runs, because CI runs `main`'s compiled tests on a
+    // change that edits only specs.
+    let spec_07 = std::fs::read_to_string(
+        workspace_root().join(".docs/specs/07-trust-validation-and-capabilities.md"),
+    )
+    .unwrap();
+    let rows = standards_table_rows(&spec_07).unwrap();
     for (name, min_column) in &rows {
         let digits: String = min_column
             .chars()

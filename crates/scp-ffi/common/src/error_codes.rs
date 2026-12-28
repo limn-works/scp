@@ -409,6 +409,16 @@ pub const IDENT_1100: &str = "SCP-IDENT-1100";
 /// format), at the number the key-event-log workstream allocated for it.
 pub const IDENT_1116: &str = "SCP-IDENT-1116";
 
+/// The build's `NODE_LIST_POINTER` breaks a bootstrap rule of
+/// `09-security-model.md` §9.6.3 "The record", or its `min_list_sequence` is
+/// 0, so the SDK does not start (§9.6.4).
+///
+/// Raised by every native bridge's client construction (`PyO3`, napi-rs,
+/// `UniFFI`) through [`crate::release_pointer::judge_build_release_pointer`],
+/// with the meaning `scp_identity::IdentityError::ReleasePointerRefused` and
+/// the browser client give it.
+pub const IDENT_1138: &str = "SCP-IDENT-1138";
+
 // -------------------------------------------------------------------------
 // Context (SCP-CTX- 2000--2999)
 // -------------------------------------------------------------------------
@@ -811,6 +821,11 @@ pub const CTX_2155: &str = "SCP-CTX-2155";
 ///
 /// Maps from `ContextError::GroupContextExtensionsRefused`.
 pub const CTX_2156: &str = "SCP-CTX-2156";
+/// A received Commit commits a running-context member of the `0xFF02`
+/// extension other than rule 11 derives (spec 05 §5.13.3 rule 11, §5.16.3).
+///
+/// Maps from `ContextError::CommitRunningFieldsRefused`.
+pub const CTX_2157: &str = "SCP-CTX-2157";
 /// Media context error.
 pub const CTX_2500: &str = "SCP-CTX-2500";
 /// Media context key export error.
@@ -1704,6 +1719,39 @@ pub const VALID_7151: &str = "SCP-VALID-7151";
 /// Resubmit it at `created_at + 1`
 /// ([`TrustError::ChallengeNotYetGradable`](scp_protocol::trust::TrustError::ChallengeNotYetGradable)).
 pub const VALID_7153: &str = "SCP-VALID-7153";
+/// A node list's `entries` or `bootstrap` count is out of range.
+///
+/// `09-security-model.md` §9.6.3 "The record" sets the range
+/// ([`NodeListRuleError::Count`](scp_protocol::node::governed_list::NodeListRuleError::Count)).
+pub const VALID_7160: &str = "SCP-VALID-7160";
+/// A node list URL is longer than `MAX_NODE_URL_BYTES`
+/// ([`NodeListRuleError::TooLong`](scp_protocol::node::governed_list::NodeListRuleError::TooLong)).
+pub const VALID_7161: &str = "SCP-VALID-7161";
+/// A node list URL is not a node URL
+/// ([`NodeListRuleError::NotNodeUrl`](scp_protocol::node::governed_list::NodeListRuleError::NotNodeUrl)).
+pub const VALID_7162: &str = "SCP-VALID-7162";
+/// A node list URL is not written in its canonical form
+/// ([`NodeListRuleError::NotCanonical`](scp_protocol::node::governed_list::NodeListRuleError::NotCanonical)).
+pub const VALID_7163: &str = "SCP-VALID-7163";
+/// A node list entry's host is an address literal `check_global` refuses
+/// ([`NodeListRuleError::LocalEntry`](scp_protocol::node::governed_list::NodeListRuleError::LocalEntry)).
+pub const VALID_7164: &str = "SCP-VALID-7164";
+/// A node list bootstrap URL's host is a host name, not an address literal
+/// ([`NodeListRuleError::BootstrapHostName`](scp_protocol::node::governed_list::NodeListRuleError::BootstrapHostName)).
+pub const VALID_7165: &str = "SCP-VALID-7165";
+/// A node list bootstrap URL's host is an address literal `check_global`
+/// refuses
+/// ([`NodeListRuleError::LocalBootstrap`](scp_protocol::node::governed_list::NodeListRuleError::LocalBootstrap)).
+pub const VALID_7166: &str = "SCP-VALID-7166";
+/// A node list names one URL twice
+/// ([`NodeListRuleError::Repeated`](scp_protocol::node::governed_list::NodeListRuleError::Repeated)).
+pub const VALID_7167: &str = "SCP-VALID-7167";
+/// A node list lists a URL out of strictly ascending byte order
+/// ([`NodeListRuleError::Order`](scp_protocol::node::governed_list::NodeListRuleError::Order)).
+pub const VALID_7168: &str = "SCP-VALID-7168";
+/// Two URLs of one node list name one node
+/// ([`NodeListRuleError::SameNode`](scp_protocol::node::governed_list::NodeListRuleError::SameNode)).
+pub const VALID_7169: &str = "SCP-VALID-7169";
 /// Governance vote validation error.
 pub const VALID_7216: &str = "SCP-VALID-7216";
 /// Media validation error.
@@ -2183,6 +2231,30 @@ pub const fn trust_error_code(e: &scp_protocol::trust::TrustError) -> &'static s
     }
 }
 
+/// The bridge error code for a node-list rule error.
+///
+/// One code per rule of `09-security-model.md` §9.6.3 "The record" for a
+/// [`NodeListRuleError`](scp_protocol::node::governed_list::NodeListRuleError),
+/// the same on the `PyO3`, napi-rs and `UniFFI` bridges.
+#[must_use]
+pub const fn node_list_rule_code(
+    e: &scp_protocol::node::governed_list::NodeListRuleError,
+) -> &'static str {
+    use scp_protocol::node::governed_list::NodeListRuleError as E;
+    match e {
+        E::Count { .. } => VALID_7160,
+        E::TooLong { .. } => VALID_7161,
+        E::NotNodeUrl { .. } => VALID_7162,
+        E::NotCanonical { .. } => VALID_7163,
+        E::LocalEntry { .. } => VALID_7164,
+        E::BootstrapHostName { .. } => VALID_7165,
+        E::LocalBootstrap { .. } => VALID_7166,
+        E::Repeated { .. } => VALID_7167,
+        E::Order { .. } => VALID_7168,
+        E::SameNode { .. } => VALID_7169,
+    }
+}
+
 /// The bridge error code and class for an
 /// [`AdmissionError`](scp_protocol::trust::AdmissionError), one mapping for
 /// the `PyO3`, napi-rs and `UniFFI` bridges.
@@ -2453,5 +2525,6 @@ mod identity_error_code_tests {
         use scp_identity::IdentityError as I;
         assert_eq!(IDENT_1100, I::NoIndependentSubstrate.code());
         assert_eq!(IDENT_1116, I::CustodyRequired.code());
+        assert_eq!(IDENT_1138, I::ReleasePointerRefused.code());
     }
 }

@@ -366,37 +366,11 @@ class CoroutineBridgeTest {
     }
 
     // -------------------------------------------------------------------
-    // Dispatcher assignment tests — outlet session + cross-context operations
+    // Dispatcher assignment tests — outlet session operations
     // -------------------------------------------------------------------
 
     @Nested
     inner class OutletSessionDispatcherTests {
-        @Test
-        fun `invokeCrossContext dispatches on IO and forwards all arguments`() =
-            runTest(ioDispatcher) {
-                stubBindings.outletInvokeCrossContextResult = """{"output":"xctx"}"""
-                val result =
-                    bridge.outlets.invokeCrossContext(
-                        1L,
-                        2L,
-                        "outlet-001",
-                        """{"query":"test"}""",
-                        42L,
-                        "ucan.tok.sig",
-                        1,
-                        listOf("proof1"),
-                    )
-                assertEquals("""{"output":"xctx"}""", result)
-                assertEquals(1L, stubBindings.lastCrossContextSourceHandle)
-                assertEquals(2L, stubBindings.lastCrossContextTargetHandle)
-                assertEquals("outlet-001", stubBindings.lastCrossContextOutletId)
-                assertEquals("""{"query":"test"}""", stubBindings.lastCrossContextInputJson)
-                assertEquals(42L, stubBindings.lastCrossContextIdentityHandle)
-                assertEquals("ucan.tok.sig", stubBindings.lastCrossContextUcanToken)
-                assertEquals(1, stubBindings.lastCrossContextChainDepth)
-                assertEquals(listOf("proof1"), stubBindings.lastCrossContextProofTokens)
-            }
-
         @Test
         fun `sessionCreate dispatches on IO and forwards arguments`() =
             runTest(ioDispatcher) {
@@ -1372,16 +1346,6 @@ class StubNativeBindings : NativeBindings {
     }
 
     // Outlet session argument captures
-    var lastCrossContextSourceHandle: Long? = null
-    var lastCrossContextTargetHandle: Long? = null
-    var lastCrossContextOutletId: String? = null
-    var lastCrossContextInputJson: String? = null
-    var lastCrossContextIdentityHandle: Long? = null
-    var lastCrossContextUcanToken: String? = null
-    var lastCrossContextChainDepth: Int? = null
-    var lastCrossContextProofTokens: List<String>? = null
-    var outletInvokeCrossContextResult = """{"output":"cross"}"""
-
     var lastSessionCreateOutletId: String? = null
     var lastSessionCreateSourceContextId: String? = null
     var lastSessionCreateTtlSeconds: Long? = null
@@ -1436,34 +1400,12 @@ class StubNativeBindings : NativeBindings {
         interfaceIdHex: String,
     ): String = """{"revoked":true}"""
 
-    @Suppress("LongParameterList")
-    override fun outletInvokeCrossContext(
-        sourceContextHandle: Long,
-        targetContextHandle: Long,
-        outletId: String,
-        inputJson: String,
-        identityHandle: Long,
-        ucanToken: String,
-        chainDepth: Int,
-        proofTokens: List<String>?,
-    ): String {
-        lastCrossContextSourceHandle = sourceContextHandle
-        lastCrossContextTargetHandle = targetContextHandle
-        lastCrossContextOutletId = outletId
-        lastCrossContextInputJson = inputJson
-        lastCrossContextIdentityHandle = identityHandle
-        lastCrossContextUcanToken = ucanToken
-        lastCrossContextChainDepth = chainDepth
-        lastCrossContextProofTokens = proofTokens
-        return outletInvokeCrossContextResult
-    }
-
     var outletInvokeCrossContextSagaResult = """{"saga_id":"saga-stub"}"""
 
     @Suppress("LongParameterList")
     override fun outletInvokeCrossContextSaga(
         sourceContextHandle: Long,
-        targetContextHandle: Long,
+        targetContextId: String,
         callerDid: String,
         outletRegistrationId: String,
         inputJson: String,

@@ -1,8 +1,8 @@
 @testable import SCP
 import XCTest
 
-/// Tests for the §6.2.4 cross-context outlet-invocation saga SDK wrapper
-/// (`Context.invokeOutletCrossContextSaga`, PR-6c slice 3/4).
+/// Tests for the §6.2.4 cross-context outlet-invocation sagas behind
+/// `ctx.outlets` (`invokeCrossContextSaga`, `invokeCrossContextStreamingSaga`).
 ///
 /// The Swift SDK surfaces the generated UniFFI types directly: the saga
 /// terminal is the generated `SagaResult` (faithful nullable), and the
@@ -13,9 +13,9 @@ import XCTest
 /// exercise:
 ///   - the public type surface (SagaResult faithful pass-through incl. nil;
 ///     the three typed ScpError.Saga* cases carrying their fields), and
-///   - the wrapper-layer guards that mirror the sibling
-///     `invokeOutletCrossContext` (source-active + UTF-8 input), and
-///   - end-to-end argument forwarding through the real UniFFI bridge.
+///   - the source-active guard,
+///   - end-to-end argument forwarding through the real UniFFI bridge, and
+///   - the bridge's refusal of a target context another instance holds.
 ///
 /// The suite links the Rust binary built with `testing`, so
 /// contexts and outlet registration run against the real engine.
@@ -162,7 +162,19 @@ final class OutletSagaTests: XCTestCase {
         XCTAssertEqual(contendedContext, "ctx-shared-42")
     }
 
-    // MARK: - Wrapper guards (mirror the sibling invokeOutletCrossContext)
+    // MARK: - Wrapper guards
+
+    /// The saga's options for an outlet of `target`.
+    private func sagaOptions(target: Context, outletId: String = "outlet-weather") throws -> InvokeCrossContextSagaOptions {
+        try InvokeCrossContextSagaOptions(
+            target: target.id,
+            outletId: OutletId(raw: outletId),
+            inputJson: #"{"city":"Berlin","unit":"C"}"#,
+            assertedNonceHex: nonceHex,
+            timestampMs: nowMs(),
+            chainDepth: 0
+        )
+    }
 
     /// A non-active source context is rejected before any bridge call with
     /// `ScpError.Context` `SCP-CTX-2001`.
@@ -174,99 +186,80 @@ final class OutletSagaTests: XCTestCase {
         try await source.close()
 
         do {
-            // The source-active guard fires before the registration id is ever
-            // used, so a placeholder id is sufficient to exercise it.
-            _ = try await source.invokeOutletCrossContextSaga(
-                targetContext: target,
-                callerDid: identity.did(),
-                outletRegistrationId: "placeholder-registration-id",
-                input: Data(#"{"city":"Berlin"}"#.utf8),
-                assertedNonceHex: nonceHex,
-                timestampMs: nowMs(),
-                chainDepth: 0
-            )
+            _ = try await source.outlets.invokeCrossContextSaga(options: sagaOptions(target: target))
             XCTFail("expected ScpError.Context for an inactive source context")
         } catch let ScpError.Context(_, code) {
             XCTAssertEqual(code, "SCP-CTX-2001")
         }
     }
 
-    /// Non-UTF-8 input is rejected at the wrapper boundary with
-    /// `ScpError.Outlet` `SCP-OUTLET-6001` (mirrors the sibling's UTF-8 guard).
-    func testSagaRejectsNonUtf8Input() async throws {
-        let identity = try await createInMemoryIdentity(scp)
-        let source = try await makeContext(identity: identity)
-        let target = try await makeContext(identity: identity)
-
-        // 0xFF is never a valid UTF-8 byte.
-        let badInput = Data([0xFF, 0xFE, 0xFD])
-
-        do {
-            // The UTF-8 guard fires before the registration id is used.
-            _ = try await source.invokeOutletCrossContextSaga(
-                targetContext: target,
-                callerDid: identity.did(),
-                outletRegistrationId: "placeholder-registration-id",
-                input: badInput,
-                assertedNonceHex: nonceHex,
-                timestampMs: nowMs(),
-                chainDepth: 0
-            )
-            XCTFail("expected ScpError.Outlet for non-UTF-8 input")
-        } catch let ScpError.Outlet(_, code) {
-            XCTAssertEqual(code, "SCP-OUTLET-6001")
-        }
-    }
-
     // MARK: - End-to-end argument forwarding
 
-    /// With an active source and target, the wrapper forwards all arguments
-    /// past both guards into the real saga. Without bidirectional consent the
-    /// supervisor reaches a non-committed terminal, so the call surfaces a
-    /// typed `ScpError` — never the wrapper-layer guard codes. That proves the
-    /// nine arguments (both handles, `callerDid`, `outletRegistrationId`,
-    /// `inputJson`, nonce, timestamp, depth, optional proof) reach the bridge.
+    /// With an active source and target, the namespace forwards every option
+    /// past the source-active guard into the real saga. Without bidirectional
+    /// consent the supervisor reaches a non-committed terminal, so the call
+    /// surfaces a typed `ScpError`, never the guard's code.
     ///
-    /// This is a bridge-linkage smoke test: it confirms the call reaches the
-    /// real bridge past both wrapper guards, but does not assert per-argument
-    /// positional fidelity (a same-typed swap, e.g. `callerDid` ↔
-    /// `outletRegistrationId`, would not be caught here — that assurance lives in
-    /// the Rust/integration tests, since asserting it at this wrapper unit
-    /// layer would require committed-saga bidirectional-consent setup).
+    /// This is a bridge-linkage smoke test: per-argument fidelity is the
+    /// recording tests' job (`ContextOutletBridgeTests`).
     func testSagaForwardsArgumentsToBridge() async throws {
         try scp.configureLocalTransport(localDid: "did:key:z6MkSwiftSagaForwardTest")
         let identity = try await createInMemoryIdentity(scp)
         let source = try await makeContext(identity: identity)
         let target = try await makeContext(identity: identity)
-        // `registerOutlet` throws `SCP-OUTLET-6036` until SCP-342 builds the
+        // `outlets.register` throws `SCP-OUTLET-6036` until SCP-342 builds the
         // outlet Commit, so the saga names an outlet the target never
         // installed; the bridge still answers with a typed error.
-        let outletId = "outlet-weather"
-
         do {
-            let result = try await source.invokeOutletCrossContextSaga(
-                targetContext: target,
-                callerDid: identity.did(),
-                outletRegistrationId: outletId,
-                input: Data(#"{"city":"Berlin","unit":"C"}"#.utf8),
-                assertedNonceHex: nonceHex,
-                timestampMs: nowMs(),
-                chainDepth: 0,
-                ucanProofId: nil
-            )
+            let result = try await source.outlets.invokeCrossContextSaga(options: sagaOptions(target: target))
             // A committed terminal (unlikely without consent setup) is still a
             // valid forwarding outcome: the bridge produced a SagaResult.
             XCTAssertFalse(result.sagaId.isEmpty, "committed saga must carry a sagaId")
         } catch let ScpError.Context(_, code) {
             XCTAssertNotEqual(code, "SCP-CTX-2001", "must forward past the source-active guard")
-        } catch let ScpError.Outlet(_, code) {
-            XCTAssertNotEqual(code, "SCP-OUTLET-6001", "must forward past the UTF-8 guard")
         } catch {
-            // Any other ScpError (e.g. a typed Saga* terminal or a
-            // supervisor-side rejection) means the call reached the real
-            // bridge — the wrapper forwarded successfully.
+            // Any other ScpError (a typed Saga* terminal or a supervisor-side
+            // rejection) means the call reached the real bridge.
             XCTAssertTrue(error is ScpError, "expected a typed ScpError from the bridge, got \(error)")
         }
+    }
+
+    // MARK: - A target another instance holds
+
+    /// The target crosses the bridge as its context id, and the bridge
+    /// resolves it on the source's instance: a context that only another
+    /// `SCP` instance holds is refused with `SCP-OUTLET-6011`, so an id never
+    /// reaches a context outside the source's instance.
+    func testSagaRefusesATargetAnotherInstanceHolds() async throws {
+        let other = try SCP(storage: .inMemory)
+        let identity = try await createInMemoryIdentity(scp)
+        let source = try await makeContext(identity: identity)
+        let foreignIdentity = try await createInMemoryIdentity(other)
+        let foreign = try await Context.create(scp: other, identity: foreignIdentity, params: makeParams())
+
+        do {
+            _ = try await source.outlets.invokeCrossContextSaga(options: sagaOptions(target: foreign))
+            XCTFail("a target another instance holds must be refused")
+        } catch let ScpError.Context(_, code) {
+            XCTAssertEqual(code, "SCP-OUTLET-6011")
+        }
+
+        let stream = try source.outlets.invokeCrossContextStreamingSaga(options: InvokeCrossContextStreamingSagaOptions(
+            target: foreign.id,
+            outletId: OutletId(raw: "outlet-weather"),
+            inputJson: "{}",
+            assertedNonceHex: nonceHex,
+            timestampMs: nowMs(),
+            chainDepth: 0,
+            ucanToken: "ucan-1"
+        ))
+        do {
+            _ = try await stream.aggregate()
+            XCTFail("a streaming saga into a target another instance holds must be refused")
+        } catch let ScpError.Context(_, code) {
+            XCTAssertEqual(code, "SCP-OUTLET-6011")
+        }
+        try await other.shutdown(timeoutMillis: 1000)
     }
 
     /// The real bridge refuses a definition missing a signed term (spec
@@ -277,8 +270,8 @@ final class OutletSagaTests: XCTestCase {
         let identity = try await createInMemoryIdentity(scp)
         let context = try await makeContext(identity: identity)
         do {
-            _ = try await context.registerOutlet(
-                OutletDefinition(
+            _ = try await context.outlets.register(
+                definition: OutletDefinition(
                     name: "summarizer",
                     description: "Summarizes recent messages",
                     kind: .query,
@@ -297,7 +290,7 @@ final class OutletSagaTests: XCTestCase {
                     ]
                 )
             )
-            XCTFail("registerOutlet must throw SCP-OUTLET-6036 until SCP-342")
+            XCTFail("outlets.register must throw SCP-OUTLET-6036 until SCP-342")
         } catch let ScpError.Outlet(_, code) {
             XCTAssertEqual(code, "SCP-OUTLET-6036")
         }

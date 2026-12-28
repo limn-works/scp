@@ -7,22 +7,46 @@
 //!   rejects small-order points).
 //! - [`p256`]: the P-256 primitives (§9.5).
 //! - [`p384`]: P-384 verification of Apple's App Attest issuer signatures
-//!   (§9.3.1).
+//!   (§9.3.1), and the P-384 arithmetic of the two modules below.
+//! - [`composite`]: the composite signature `id-MLDSA87-ECDSA-P384-SHA512` of
+//!   RFC 10073 (§9.5 "Composite signature").
+//! - [`mlkem1024p384`]: the MLKEM1024-P384 KEM of draft-ietf-hpke-pq-05
+//!   (§9.5 "HPKE").
+//! - [`slh_dsa`]: SLH-DSA-SHA2-192s (FIPS 205), the recovery-key signature
+//!   (§9.5 "Recovery signature").
+//! - [`signature_context`]: the [`SignatureContext`] every signing function
+//!   takes, one per kind of signing key (§9.5).
+//! - [`seed`]: the 32-byte seeds identity keys derive from (§9.5 "Keys from
+//!   seeds").
+//! - [`key_id`]: the `key_id` that names a signing key (§9.5 "`key_id`").
+//! - [`signature_field`]: the 4,732-byte signature field (§9.5 "The
+//!   signature field").
 //! - [`pseudonym`]: the software-custody pseudonym derivation (§9.10.4).
 //! - [`custody`]: the typed [`CustodyFailure`] a failed custody call carries.
 //! - [`signer`]: the curve-neutral [`ScpSigner`] trait and its object-safe
 //!   form [`DynScpSigner`].
+//! - [`mlkem768`]: ML-KEM-768, the post-quantum half of the TLS key exchange
+//!   X25519MLKEM768 that every node connection uses (§9.13).
 //! - [`webpush`]: the RFC 8291 `WebPush` message encryption the relay's `WebPush`
 //!   sender seals every wake body with.
 
+pub mod composite;
 pub mod custody;
+pub mod key_id;
+pub mod mlkem1024p384;
+pub mod mlkem768;
 pub mod p256;
 pub mod p384;
 pub mod pseudonym;
+pub mod seed;
+pub mod signature_context;
+pub mod signature_field;
 pub mod signer;
+pub mod slh_dsa;
 pub mod webpush;
 
 pub use custody::{CustodyFailure, CustodyFailureKind};
+pub use signature_context::SignatureContext;
 #[cfg(any(test, feature = "testing"))]
 pub use signer::LocalEd25519Signer;
 pub use signer::{DynScpSigner, ScpSigner, SigAlg, SignError, SignFuture};

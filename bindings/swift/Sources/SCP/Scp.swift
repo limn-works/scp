@@ -572,6 +572,23 @@ public extension SCP {
         await inner.contextMemberRole(handle: handle, did: did)
     }
 
+    /// Reads the genesis member `node_list` `context` committed (spec 05
+    /// §5.12.3.5), the governance state's `node_list` in force (§5.13.3),
+    /// and `params_hash`.
+    ///
+    /// - Throws: ``ScpError`` when this instance does not serve the context.
+    func contextNodeList(context: Context) async throws -> ContextNodeLists {
+        try await contextNodeList(handle: context.handle)
+    }
+
+    /// Forwards to ``Scp/contextNodeList`` on ``inner`` and decodes the JSON
+    /// text it returns into ``ContextNodeLists``.
+    ///
+    /// - Throws: ``ScpError`` when this instance does not serve the context.
+    func contextNodeList(handle: ContextHandle) async throws -> ContextNodeLists {
+        try ContextNodeLists.fromBridge(await inner.contextNodeList(handle: handle))
+    }
+
     /// Forwards to ``Scp/contextSend`` on ``inner``.
     func contextSend(handle: ContextHandle, identity: Identity, payload: Data, spendingUcanJwt: String?) async throws {
         try await inner.contextSend(handle: handle, identity: identity, payload: payload, spendingUcanJwt: spendingUcanJwt)
@@ -1300,117 +1317,6 @@ public extension SCP {
         try await inner.tombstoneMigratedContext(handle: handle)
     }
 
-    /// Forwards to ``Scp/outletInterfaceAccept`` on ``inner``.
-    func outletInterfaceAccept(handle: ContextHandle, interfaceJson: String) async throws -> String {
-        try await inner.outletInterfaceAccept(handle: handle, interfaceJson: interfaceJson)
-    }
-
-    /// Forwards to ``Scp/outletInterfaceExpose`` on ``inner``.
-    func outletInterfaceExpose(handle: ContextHandle, outletId: String, targetContextId: String, rateLimitJson: String?) async throws -> String {
-        try await inner.outletInterfaceExpose(handle: handle, outletId: outletId, targetContextId: targetContextId, rateLimitJson: rateLimitJson)
-    }
-
-    /// Forwards to ``Scp/outletInterfaceRevoke`` on ``inner``.
-    func outletInterfaceRevoke(handle: ContextHandle, interfaceIdHex: String) async throws -> String {
-        try await inner.outletInterfaceRevoke(handle: handle, interfaceIdHex: interfaceIdHex)
-    }
-
-    /// Forwards to ``Scp/outletInvoke`` on ``inner``.
-    func outletInvoke(handle: ContextHandle, outletId: String, inputJson: String, identity: Identity, ucanToken: String?, proofTokens: [String]?, spendingUcanJwt: String?) async throws -> String {
-        try await inner.outletInvoke(handle: handle, outletId: outletId, inputJson: inputJson, identity: identity, ucanToken: ucanToken, proofTokens: proofTokens, spendingUcanJwt: spendingUcanJwt)
-    }
-
-    /// Forwards to ``Scp/outletInvokeCrossContext`` on ``inner``.
-    func outletInvokeCrossContext(sourceHandle: ContextHandle, targetHandle: ContextHandle, outletId: String, inputJson: String, identity: Identity, ucanToken: String, chainDepth: UInt8, proofTokens: [String]?) async throws -> String {
-        try await inner.outletInvokeCrossContext(sourceHandle: sourceHandle, targetHandle: targetHandle, outletId: outletId, inputJson: inputJson, identity: identity, ucanToken: ucanToken, chainDepth: chainDepth, proofTokens: proofTokens)
-    }
-
-    // swiftlint:disable function_parameter_count
-    /// Forwards to ``Scp/outletInvokeCrossContextSaga`` on ``inner``.
-    func outletInvokeCrossContextSaga(sourceHandle: ContextHandle, targetHandle: ContextHandle, callerDid: String, outletRegistrationId: String, inputJson: String, assertedNonceHex: String, timestampMs: UInt64, chainDepth: UInt8, ucanProofId: String?) async throws -> SagaResult {
-        try await inner.outletInvokeCrossContextSaga(sourceHandle: sourceHandle, targetHandle: targetHandle, callerDid: callerDid, outletRegistrationId: outletRegistrationId, inputJson: inputJson, assertedNonceHex: assertedNonceHex, timestampMs: timestampMs, chainDepth: chainDepth, ucanProofId: ucanProofId)
-    }
-
-    // swiftlint:enable function_parameter_count
-
-    // swiftlint:disable function_parameter_count
-    /// Forwards to ``Scp/outletStreamingSagaOpen`` on ``inner`` (§6.2.4 / §5.4.5
-    /// cross-context streaming saga, SCP-OUT-047). Returns the durable `sagaId`
-    /// promptly at the Commit-transition.
-    func outletStreamingSagaOpen(
-        sourceHandle: ContextHandle,
-        targetHandle: ContextHandle,
-        callerDid: String,
-        outletRegistrationId: String,
-        inputJson: String,
-        assertedNonceHex: String,
-        timestampMs: UInt64,
-        chainDepth: UInt8,
-        ucanToken: String,
-        proofTokens: [String]?,
-        ucanProofId: String?,
-        timeoutMs: UInt32?,
-        estimatedChunkCount: UInt32?
-    ) async throws -> String {
-        try await inner.outletStreamingSagaOpen(
-            sourceHandle: sourceHandle,
-            targetHandle: targetHandle,
-            callerDid: callerDid,
-            outletRegistrationId: outletRegistrationId,
-            inputJson: inputJson,
-            assertedNonceHex: assertedNonceHex,
-            timestampMs: timestampMs,
-            chainDepth: chainDepth,
-            authority: OutletStreamAuthority(
-                ucanToken: ucanToken,
-                proofTokens: proofTokens,
-                ucanProofId: ucanProofId
-            ),
-            timeoutMs: timeoutMs,
-            estimatedChunkCount: estimatedChunkCount
-        )
-    }
-
-    // swiftlint:enable function_parameter_count
-
-    /// Forwards to ``Scp/outletStreamingSagaPollNext`` on ``inner``. Returns the
-    /// JSON-serialized `OutletStreamChunk` bytes, or `nil` at the terminal.
-    func outletStreamingSagaPollNext(sagaId: String) async throws -> Data? {
-        try await inner.outletStreamingSagaPollNext(sagaId: sagaId)
-    }
-
-    /// Forwards to ``Scp/outletStreamingSagaRecoverTruncatedClose`` on ``inner``.
-    /// Seals a witness-absent durable prefix and resolves the saga `Committed`.
-    func outletStreamingSagaRecoverTruncatedClose(sagaId: String, callerDid: String) async throws {
-        try await inner.outletStreamingSagaRecoverTruncatedClose(sagaId: sagaId, callerDid: callerDid)
-    }
-
-    /// Forwards to ``Scp/outletRegister`` on ``inner``, which throws
-    /// `SCP-OUTLET-6036` after validating until SCP-342 builds the outlet Commit.
-    func outletRegister(handle: ContextHandle, definition: OutletDefinition) async throws -> String {
-        try await inner.outletRegister(handle: handle, definition: definition)
-    }
-
-    /// Forwards to ``Scp/outletSessionClose`` on ``inner``.
-    func outletSessionClose(handle: ContextHandle, sessionId: String) async throws {
-        try await inner.outletSessionClose(handle: handle, sessionId: sessionId)
-    }
-
-    /// Forwards to ``Scp/outletSessionCreate`` on ``inner``.
-    func outletSessionCreate(handle: ContextHandle, outletId: String, sourceContextId: String, ttlSeconds: UInt64?) async throws -> String {
-        try await inner.outletSessionCreate(handle: handle, outletId: outletId, sourceContextId: sourceContextId, ttlSeconds: ttlSeconds)
-    }
-
-    /// Forwards to ``Scp/outletSessionInvoke`` on ``inner``.
-    func outletSessionInvoke(handle: ContextHandle, sessionId: String, inputJson: String, identity: Identity, ucanToken: String, proofTokens: [String]?) async throws -> String {
-        try await inner.outletSessionInvoke(handle: handle, sessionId: sessionId, inputJson: inputJson, identity: identity, ucanToken: ucanToken, proofTokens: proofTokens)
-    }
-
-    /// Forwards to ``Scp/outletVerify`` on ``inner``.
-    func outletVerify(handle: ContextHandle, outletId: String) async throws -> OutletVerificationResult {
-        try await inner.outletVerify(handle: handle, outletId: outletId)
-    }
-
     /// Forwards to ``Scp/transportConnect`` on ``inner``.
     func transportConnect(relayUrl: String) async throws -> TransportManager {
         try await inner.transportConnect(relayUrl: relayUrl)
@@ -1424,6 +1330,14 @@ public extension SCP {
     /// Forwards to ``Scp/transportStatus`` on ``inner``.
     func transportStatus(manager: TransportManager) async throws -> TransportStatus {
         try await inner.transportStatus(manager: manager)
+    }
+
+    /// Forwards to ``Scp/transportManagerStatus`` on ``inner``: the status
+    /// with no ``TransportManager`` handle, which reports `connected` as
+    /// whether this instance has a transport attached and leaves `relayUrl`
+    /// and `latencyMs` nil (ADR-048 section 7a).
+    func transportManagerStatus() async throws -> TransportStatus {
+        try await inner.transportManagerStatus()
     }
 
     // `trustQueryScore` moved to a UniFFI-generated free top-level function
@@ -1517,4 +1431,162 @@ public extension SCP {
     // genuine profile minted for another subject cannot admit this agent). See
     // that wrapper's doc-comment for the full authenticity-is-not-authorization
     // caveat.
+}
+
+/// The forwarders behind `ctx.outlets` (``OutletNamespace``,
+/// ``SessionsNamespace``, ``OffersNamespace``, ``StreamingSagaHandle``) and
+/// behind ``Context/recoverStreamingSagaTruncatedClose(sagaId:callerDid:)``.
+/// They are internal: the namespace method, or that `Context` method, is each
+/// operation's one public shape.
+extension SCP {
+    /// Forwards to ``Scp/outletRegister`` on ``inner``, which throws
+    /// `SCP-OUTLET-6036` after validating until SCP-342 builds the outlet Commit.
+    func outletRegister(handle: ContextHandle, definition: OutletDefinition) async throws -> String {
+        try await inner.outletRegister(handle: handle, definition: definition)
+    }
+
+    /// Forwards to ``Scp/outletUpdate`` on ``inner``, which throws
+    /// `SCP-OUTLET-6036` after validating, before any name lookup, until
+    /// SCP-342 builds the outlet Commit.
+    func outletUpdate(handle: ContextHandle, definition: OutletDefinition) async throws -> String {
+        try await inner.outletUpdate(handle: handle, definition: definition)
+    }
+
+    /// Forwards to ``Scp/outletDeregister`` on ``inner``, which throws
+    /// `SCP-OUTLET-6036` after validating the identifier, before any lookup,
+    /// until SCP-342 builds the outlet Commit.
+    func outletDeregister(handle: ContextHandle, outletId: String) async throws {
+        try await inner.outletDeregister(handle: handle, outletId: outletId)
+    }
+
+    /// Forwards to ``Scp/outletGet`` on ``inner``: the registration terms
+    /// JSON of one outlet the context holds, or `SCP-OUTLET-6002`.
+    func outletGet(handle: ContextHandle, outletId: String) async throws -> String {
+        try await inner.outletGet(handle: handle, outletId: outletId)
+    }
+
+    /// Forwards to ``Scp/outletList`` on ``inner``: one registration terms
+    /// JSON per outlet the context holds.
+    func outletList(handle: ContextHandle) async throws -> [String] {
+        try await inner.outletList(handle: handle)
+    }
+
+    /// Forwards to ``Scp/outletVerify`` on ``inner``.
+    func outletVerify(handle: ContextHandle, outletId: String) async throws -> OutletVerificationResult {
+        try await inner.outletVerify(handle: handle, outletId: outletId)
+    }
+
+    // swiftlint:disable function_parameter_count
+    /// Forwards to ``Scp/outletInvokeCrossContextSaga`` on ``inner``.
+    func outletInvokeCrossContextSaga(
+        sourceHandle: ContextHandle,
+        targetContextId: String,
+        callerDid: String,
+        outletRegistrationId: String,
+        inputJson: String,
+        assertedNonceHex: String,
+        timestampMs: UInt64,
+        chainDepth: UInt8,
+        ucanProofId: String?
+    ) async throws -> SagaResult {
+        try await inner.outletInvokeCrossContextSaga(
+            sourceHandle: sourceHandle,
+            targetContextId: targetContextId,
+            callerDid: callerDid,
+            outletRegistrationId: outletRegistrationId,
+            inputJson: inputJson,
+            assertedNonceHex: assertedNonceHex,
+            timestampMs: timestampMs,
+            chainDepth: chainDepth,
+            ucanProofId: ucanProofId
+        )
+    }
+
+    /// Forwards to ``Scp/outletStreamingSagaOpen`` on ``inner`` (§6.2.4 / §5.4.5
+    /// cross-context streaming saga, SCP-OUT-047). Returns the durable `sagaId`
+    /// promptly at the Commit-transition.
+    func outletStreamingSagaOpen(
+        sourceHandle: ContextHandle,
+        targetContextId: String,
+        callerDid: String,
+        outletRegistrationId: String,
+        inputJson: String,
+        assertedNonceHex: String,
+        timestampMs: UInt64,
+        chainDepth: UInt8,
+        ucanToken: String,
+        proofTokens: [String]?,
+        ucanProofId: String?,
+        timeoutMs: UInt32?,
+        estimatedChunkCount: UInt32?
+    ) async throws -> String {
+        try await inner.outletStreamingSagaOpen(
+            sourceHandle: sourceHandle,
+            targetContextId: targetContextId,
+            callerDid: callerDid,
+            outletRegistrationId: outletRegistrationId,
+            inputJson: inputJson,
+            assertedNonceHex: assertedNonceHex,
+            timestampMs: timestampMs,
+            chainDepth: chainDepth,
+            authority: OutletStreamAuthority(
+                ucanToken: ucanToken,
+                proofTokens: proofTokens,
+                ucanProofId: ucanProofId
+            ),
+            timeoutMs: timeoutMs,
+            estimatedChunkCount: estimatedChunkCount
+        )
+    }
+
+    // swiftlint:enable function_parameter_count
+
+    /// Forwards to ``Scp/outletStreamingSagaPollNext`` on ``inner``. Returns the
+    /// JSON-serialized `OutletStreamChunk` bytes, or `nil` at the terminal.
+    func outletStreamingSagaPollNext(sagaId: String) async throws -> Data? {
+        try await inner.outletStreamingSagaPollNext(sagaId: sagaId)
+    }
+
+    /// Forwards to ``Scp/outletStreamingSagaRecoverTruncatedClose`` on
+    /// ``inner``. ``Context/recoverStreamingSagaTruncatedClose(sagaId:callerDid:)``
+    /// is the operation's one public shape.
+    func outletStreamingSagaRecoverTruncatedClose(sagaId: String, callerDid: String) async throws {
+        try await inner.outletStreamingSagaRecoverTruncatedClose(sagaId: sagaId, callerDid: callerDid)
+    }
+
+    /// Forwards to ``Scp/outletSessionCreate`` on ``inner``.
+    func outletSessionCreate(handle: ContextHandle, outletId: String, sourceContextId: String, ttlSeconds: UInt64?) async throws -> String {
+        try await inner.outletSessionCreate(handle: handle, outletId: outletId, sourceContextId: sourceContextId, ttlSeconds: ttlSeconds)
+    }
+
+    /// Forwards to ``Scp/outletSessionInvoke`` on ``inner``.
+    func outletSessionInvoke(handle: ContextHandle, sessionId: String, inputJson: String, identity: Identity, ucanToken: String, proofTokens: [String]?) async throws -> String {
+        try await inner.outletSessionInvoke(handle: handle, sessionId: sessionId, inputJson: inputJson, identity: identity, ucanToken: ucanToken, proofTokens: proofTokens)
+    }
+
+    /// Forwards to ``Scp/outletSessionClose`` on ``inner``.
+    func outletSessionClose(handle: ContextHandle, sessionId: String) async throws {
+        try await inner.outletSessionClose(handle: handle, sessionId: sessionId)
+    }
+
+    /// Forwards to ``Scp/outletInterfaceExpose`` on ``inner``.
+    func outletInterfaceExpose(handle: ContextHandle, outletId: String, targetContextId: String, rateLimitJson: String?) async throws -> String {
+        try await inner.outletInterfaceExpose(handle: handle, outletId: outletId, targetContextId: targetContextId, rateLimitJson: rateLimitJson)
+    }
+
+    /// Forwards to ``Scp/outletInterfaceAccept`` on ``inner``.
+    func outletInterfaceAccept(handle: ContextHandle, interfaceJson: String) async throws -> String {
+        try await inner.outletInterfaceAccept(handle: handle, interfaceJson: interfaceJson)
+    }
+
+    /// Forwards to ``Scp/outletInterfaceRevoke`` on ``inner``.
+    func outletInterfaceRevoke(handle: ContextHandle, interfaceIdHex: String) async throws -> String {
+        try await inner.outletInterfaceRevoke(handle: handle, interfaceIdHex: interfaceIdHex)
+    }
+
+    /// Forwards to ``Scp/outletInterfaceList`` on ``inner``: one
+    /// `OutletInterface` JSON per interface the context holds.
+    func outletInterfaceList(handle: ContextHandle) async throws -> [String] {
+        try await inner.outletInterfaceList(handle: handle)
+    }
 }

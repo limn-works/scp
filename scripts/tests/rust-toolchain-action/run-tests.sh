@@ -20,7 +20,8 @@
 # override rustup rejected and a `rustc -V` that does not report the installed toolchain.
 # After installing, it uninstalls every toolchain it did not install in this job (a
 # second call shares the job's RUNNER_TEMP record), makes the first one the default, and
-# fails the step when rustup refuses an uninstall.
+# fails the step when rustup refuses an uninstall. The cases at the end cover
+# `rustc-threads.pl` and `use-rustc-threads.sh` beside install.sh.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -126,7 +127,7 @@ run_install() {
         printf '%s\n' "$toolchain_body" > "$CHECKOUT/rust-toolchain.toml"
     fi
     OUT=$(cd "$CHECKOUT" && env -u RUSTUP_TOOLCHAIN RUSTUP_AUTO_INSTALL=0 PATH="$STUB_BIN:$PATH" STUB_STATE="$STATE" RUNNER_TEMP="$STATE" "$@" \
-        bash "$INSTALL" rust-toolchain.toml "$components" "$targets" 2>&1)
+        bash "$INSTALL" rust-toolchain.toml "$components" "$targets" ${DIRECTORY+"$DIRECTORY"} 2>&1)
     RC=$?
 }
 
@@ -150,6 +151,10 @@ override_call=$(command grep -m1 '^override set ' "$STATE/calls")
 want_override="override set 1.98.0 --path $(cd "$CHECKOUT" && pwd -P)"
 [[ $override_call == "$want_override" ]]
 report "the override is set on the toolchain file's own directory" $? "called: '$override_call', wanted: '$want_override'"
+mkdir "$TMP_PARENT/other"
+DIRECTORY=$TMP_PARENT/other run_install "$PIN" "" ""
+[[ $(command grep -m1 '^override set ' "$STATE/calls") == "override set 1.98.0 --path $(cd "$TMP_PARENT/other" && pwd -P)" ]]
+report "a named directory gets the override instead" $? "calls: $(tr '\n' ';' < "$STATE/calls")"
 [[ ! -f $STATE/sleeps ]]
 report "a first attempt that succeeds waits for nothing" $? "slept: $(cat "$STATE/sleeps" 2>/dev/null | tr '\n' ' ')"
 
@@ -263,6 +268,82 @@ report "the first toolchain installed in the job stays the default" $? "calls: $
 run_install "$PIN" "" "" STUB_UNINSTALL_STATUS=1
 [[ $RC -ne 0 && $OUT == *"::error"*"rustup toolchain uninstall stable-x86_64-unknown-linux-gnu failed"* ]]
 report "an uninstall rustup refuses fails the step" $? "rc=$RC out: $OUT"
+
+# rustc-threads.pl, run by a real cargo configuration but a stub compiler.
+THREADS="$REPO_ROOT/.github/actions/rust-toolchain/rustc-threads.pl"
+COMPILER="$TMP_PARENT/compiler"
+printf '#!/bin/sh\necho "${RUSTC_BOOTSTRAP:-unset} $*"\nexit 3\n' > "$COMPILER"
+chmod +x "$COMPILER"
+compile() { env -u RUSTC_BOOTSTRAP GITHUB_WORKSPACE=/w CI_RUSTC_THREADS=4 "$@" "$THREADS" "$COMPILER" --crate-name 'a b'; }
+OUT=$(compile CARGO_MANIFEST_DIR=/w/crates/a); RC=$?
+[[ $RC -eq 3 && $OUT == "1 --crate-name a b -Zallow-features= -Zthreads=4" ]]
+report "a crate of the checkout compiles with the threads and no unstable feature" $? "rc=$RC out: $OUT"
+for directory in /home/r/.cargo/registry/src/x /wide/crates/a ""; do
+    OUT=$(compile CARGO_MANIFEST_DIR="$directory"); RC=$?
+    [[ $RC -eq 3 && $OUT == "unset --crate-name a b" ]]
+    report "a compile for '$directory' passes through unchanged" $? "rc=$RC out: $OUT"
+done
+
+# A compiler that breaks on threads and works without them.
+broken() {
+    printf '#!/usr/bin/env bash\necho run >> "%s"\n[[ $* == *-Zthreads=4* ]] || { echo "one thread, $RUSTC_BOOTSTRAP, ${*: -2}"; exit 0; }\n%s\n' "$TMP_PARENT/runs" "$1" > "$COMPILER"
+    rm -f "$TMP_PARENT/runs"
+}
+while IFS='|' read -r name body runs; do
+    broken "$body"
+    OUT=$(compile CARGO_MANIFEST_DIR=/w/crates/a CARGO_CRATE_NAME=a CI_RUSTC_THREADS_LIMIT=1 2>&1); RC=$?
+    [[ $(wc -l < "$TMP_PARENT/runs" | tr -d ' ') == "$runs" ]] &&
+        if [[ $runs == 2 ]]; then [[ $RC -eq 0 && $OUT == "::warning title=rustc-threads::rustc "*" on a with 4 threads"*"one thread, 1, -Zallow-features= -Zthreads=1" ]]; else [[ $RC -eq 1 && -z $OUT ]]; fi
+    report "$name" $? "rc=$RC out: $OUT"
+done <<'CASES'
+a compiler that hangs on threads is stopped and runs again on one|exec sleep 30|2
+a compiler that panics on threads runs again on one|exit 101|2
+a compiler that a signal ends on threads runs again on one|kill -SEGV $$|2
+an ordinary compile error is reported once|exit 1|1
+CASES
+# A real cargo and rustc: the compiler crashes on threads once cargo has started a dependent
+# on the crate's metadata, and `top` then links both crates.
+PIPELINE="$TMP_PARENT/pipeline"
+for crate in lower middle top; do
+    mkdir -p "$PIPELINE/$crate/src"
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\n' "$crate" > "$PIPELINE/$crate/Cargo.toml"
+done
+printf '[workspace]\nmembers = ["lower", "middle", "top"]\nresolver = "2"\n' > "$PIPELINE/Cargo.toml"
+printf 'lower = { path = "../lower" }\n' | tee -a "$PIPELINE/top/Cargo.toml" >> "$PIPELINE/middle/Cargo.toml"
+printf 'middle = { path = "../middle" }\n' >> "$PIPELINE/top/Cargo.toml"
+echo 'pub struct Low; pub fn low() -> Low { Low }' > "$PIPELINE/lower/src/lib.rs"
+echo 'pub fn take(_: lower::Low) {}' > "$PIPELINE/middle/src/lib.rs"
+echo 'fn main() { middle::take(lower::low()); }' > "$PIPELINE/top/src/main.rs"
+printf '#!/usr/bin/env bash\n"$@" || exit\n[[ $* != *"--crate-name lower"*-Zthreads=4* ]] || { sleep 2; kill -SEGV $$; }\n' > "$TMP_PARENT/crashing"
+printf '#!/usr/bin/env bash\nexec "%s" "%s" "$@"\n' "$THREADS" "$TMP_PARENT/crashing" > "$TMP_PARENT/wrapper"
+chmod +x "$TMP_PARENT/crashing" "$TMP_PARENT/wrapper"
+OUT=$(cd "$PIPELINE" && RUSTC_WRAPPER="$TMP_PARENT/wrapper" GITHUB_WORKSPACE="$PIPELINE" CI_RUSTC_THREADS=4 cargo run --offline 2>&1); RC=$?
+[[ $RC -eq 0 && $OUT == *"rustc crashed on lower with 4 threads"* ]]
+report "a crash after cargo read the crate's metadata is repaired by the second run" $? "rc=$RC out: $OUT"
+
+# The stub is a program and not a shell script, because a shell can drop the variable itself.
+printf '#!/usr/bin/env python3\nimport os\nprint(os.environ.get("CARGO_BIN_EXE_a-b"))\n' > "$COMPILER"
+OUT=$(compile CARGO_MANIFEST_DIR=/w/crates/a CARGO_BIN_EXE_a-b=/w/target/a-b); RC=$?
+[[ $RC -eq 0 && $OUT == /w/target/a-b ]]
+report "a variable whose name no shell can assign reaches the compiler" $? "rc=$RC out: $OUT"
+
+USE="$REPO_ROOT/.github/actions/rust-toolchain/use-rustc-threads.sh"
+CARGO_DIR="$TMP_PARENT/cargo-home"
+OUT=$(CARGO_HOME="$CARGO_DIR" CI_RUSTC_THREADS=4 bash "$USE" 2>&1 && CARGO_HOME="$CARGO_DIR" CI_RUSTC_THREADS=4 bash "$USE" 2>&1); RC=$?
+[[ $RC -eq 0 && $(cat "$CARGO_DIR/config.toml") == "[build]"$'\n'"rustc-wrapper = \"$THREADS\"" ]]
+report "cargo's home configuration names the program, also after a second call" $? "rc=$RC out: $OUT"
+echo '[net]' > "$CARGO_DIR/config.toml"
+OUT=$(CARGO_HOME="$CARGO_DIR" CI_RUSTC_THREADS=4 bash "$USE" 2>&1); RC=$?
+[[ $RC -ne 0 && $OUT == *"::error::"* && $(cat "$CARGO_DIR/config.toml") == "[net]" ]]
+report "a configuration this step did not write is refused and kept" $? "rc=$RC out: $OUT"
+OUT=$(CARGO_HOME="$TMP_PARENT/other-home" CI_RUSTC_THREADS=many bash "$USE" 2>&1); RC=$?
+[[ $RC -ne 0 && $OUT == *"::error::"* && ! -e "$TMP_PARENT/other-home" ]]
+report "a thread count that is no number is refused" $? "rc=$RC out: $OUT"
+
+# A published artifact comes out of an unmodified stable compiler.
+OUT=$(cd "$REPO_ROOT" && command grep -lE '^\s*CI_RUSTC_THREADS:' .github/workflows/*.yml | tr '\n' ' ')
+[[ $OUT == ".github/workflows/cache-warm.yml .github/workflows/ci.yml .github/workflows/crate-snapshot.yml " ]]
+report "only the workflows that publish nothing set CI_RUSTC_THREADS" $? "set in: $OUT"
 
 echo ""
 echo "rust-toolchain-action cases: $passed passed, $failed failed"

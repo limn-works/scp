@@ -57,18 +57,22 @@
 //!   cargo test -p scp-testing
 //!
 //! # A specific integration test suite
-//! cargo test --test identity
-//! cargo test --test governance
-//! cargo test --test attacks
+//! cargo test -p scp-testing --test suite identity::
+//! cargo test -p scp-testing --test suite governance::
+//! cargo test -p scp-testing --test suite attacks::
 //! ```
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "harness")]
 pub mod assertions;
+#[cfg(feature = "relay-conformance")]
 mod blob_store_tests;
+#[cfg(feature = "harness")]
 pub mod builder;
 pub mod clock;
 pub mod conformance;
+#[cfg(feature = "harness")]
 pub mod fullstack;
 // `helpers` is the only module in this crate that names `scp_identity`, `scp_dht` or
 // `scp_node` — the `testing` feature turns on all three optional dependency edges — and
@@ -90,10 +94,16 @@ pub mod helpers;
 // (SCP-367); no shipped build may reach it, so it compiles only under `testing`.
 #[cfg(feature = "testing")]
 pub mod nodes;
+#[cfg(feature = "harness")]
 pub mod presets;
+#[cfg(feature = "harness")]
 pub mod relay;
+#[cfg(feature = "harness")]
 pub mod simulator;
+#[cfg(feature = "harness")]
 pub mod test_adapter;
+#[cfg(feature = "harness")]
 pub mod transport;
 
+#[cfg(feature = "harness")]
 pub use test_adapter::TestAdapter;

@@ -14,7 +14,7 @@
 //! Run with:
 //! ```bash
 //! DYLD_LIBRARY_PATH=$(python3.12 -c "import sysconfig; print(sysconfig.get_config_var('LIBDIR'))") \
-//!   cargo test -p scp-testing --test sdk_usability --features scp-core/testing -- --nocapture
+//!   cargo test -p scp-testing --test suite --features scp-core/testing sdk_usability:: -- --nocapture
 //! ```
 
 use std::net::SocketAddr;

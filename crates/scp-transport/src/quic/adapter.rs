@@ -21,7 +21,7 @@
 use std::pin::Pin;
 
 use futures::Stream;
-use scp_core::envelope::OuterEnvelope;
+use scp_protocol::envelope::OuterEnvelope;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
@@ -102,7 +102,9 @@ impl QuicAdapter {
     ///
     /// * `relay_addr` -- Socket address of the QUIC relay.
     /// * `server_name` -- TLS server name (SNI) for the connection.
-    /// * `client_config` -- Pre-configured quinn `ClientConfig` with TLS and ALPN.
+    /// * `client_config` -- A node QUIC client config, which only
+    ///   [`NodeQuicClientConfig::new`] makes: TLS 1.3 with X25519MLKEM768 only
+    ///   (`09-security-model.md` §9.13), and the SCP ALPN.
     /// * `lifecycle` -- Lifecycle manager for keepalive, backoff, and session
     ///   resumption.
     ///
@@ -113,7 +115,7 @@ impl QuicAdapter {
     pub async fn connect(
         relay_addr: std::net::SocketAddr,
         server_name: &str,
-        client_config: quinn::ClientConfig,
+        client_config: NodeQuicClientConfig,
         lifecycle: QuicLifecycleManager,
     ) -> Result<Self, TransportError> {
         // Bind the client UDP socket to the address family of the resolved
@@ -132,7 +134,7 @@ impl QuicAdapter {
         };
         let mut endpoint = quinn::Endpoint::client(bind_addr)
             .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
-        endpoint.set_default_client_config(client_config);
+        endpoint.set_default_client_config(client_config.config);
 
         let connection = endpoint
             .connect(relay_addr, server_name)
@@ -155,9 +157,9 @@ impl QuicAdapter {
     /// This is the URL-based counterpart to [`connect`](Self::connect): it
     /// performs DNS resolution of the relay's host:port, constructs a
     /// non-permissive `rustls::ClientConfig` (see security note below), wires
-    /// the lifecycle's [`SessionTicketStore`] for 1-RTT resumption, applies
+    /// the lifecycle's [`SessionTicketStore`](super::lifecycle::SessionTicketStore) for 1-RTT resumption, applies
     /// the lifecycle keepalive, and then delegates to the same connection
-    /// path as [`connect`].
+    /// path as [`connect`](Self::connect).
     ///
     /// The accepted URL schemes mirror the WebSocket adapter's relay URLs:
     /// `wss://` / `https://` (TLS, Web PKI roots) connect over QUIC normally.
@@ -173,7 +175,7 @@ impl QuicAdapter {
     /// `Connecting::into_0rtt`. No application data is sent as 0-RTT early
     /// data, so non-idempotent operations (PUBLISH, DELETE, UNSUBSCRIBE) are
     /// inherently safe from 0-RTT replay — every operation runs only after the
-    /// handshake completes. The wired [`SessionTicketStore`] accelerates the
+    /// handshake completes. The wired [`SessionTicketStore`](super::lifecycle::SessionTicketStore) accelerates the
     /// *handshake* (session resumption) but does not enable early data.
     ///
     /// # Security
@@ -181,8 +183,9 @@ impl QuicAdapter {
     /// quinn's `platform-verifier` feature is intentionally disabled (it pulls
     /// in a second crypto provider — see the crate `Cargo.toml`). The client
     /// config therefore supplies its **own** root store, built from the
-    /// Mozilla Web PKI trust anchors (`webpki-roots`) via
-    /// `rustls::ClientConfig::builder_with_provider(ring::default_provider())`.
+    /// Mozilla Web PKI trust anchors (`webpki-roots`), on the node client
+    /// builder [`crate::tls::node_client_builder`] (TLS 1.3, X25519MLKEM768
+    /// the only group offered, `09-security-model.md` §9.13).
     /// No accept-all / empty / permissive verifier is ever wired: an untrusted
     /// server certificate fails the handshake closed. If no trust anchors are
     /// available the config build fails rather than connecting insecurely.
@@ -210,9 +213,13 @@ impl QuicAdapter {
 
     /// Creates a `QuicAdapter` wrapping an existing QUIC connection.
     ///
-    /// Useful for testing or when the connection is established externally.
+    /// For the test harness, which drives the endpoint itself. Crate-private,
+    /// so no caller wraps a connection opened under a TLS policy of its own.
     #[must_use]
-    pub fn from_connection(connection: quinn::Connection, lifecycle: QuicLifecycleManager) -> Self {
+    pub(crate) fn from_connection(
+        connection: quinn::Connection,
+        lifecycle: QuicLifecycleManager,
+    ) -> Self {
         Self {
             connection: RwLock::new(Some(connection)),
             lifecycle: RwLock::new(lifecycle),
@@ -738,11 +745,10 @@ fn parse_host_port(authority: &str) -> Result<(String, u16), TransportError> {
     }
 }
 
-/// Builds a quinn `ClientConfig` for connecting to a TLS QUIC relay.
+/// Builds the node QUIC client config for connecting to a TLS QUIC relay.
 ///
-/// The TLS config is built via
-/// `rustls::ClientConfig::builder_with_provider(ring::default_provider())`
-/// with a root store populated from the Mozilla Web PKI trust anchors
+/// The TLS config comes from [`crate::tls::node_client_builder`] (TLS 1.3,
+/// X25519MLKEM768 the only group offered, §9.13) with a root store populated from the Mozilla Web PKI trust anchors
 /// (`webpki-roots`). This is a **non-permissive** verifier: untrusted server
 /// certificates fail the handshake. quinn's `platform-verifier` is disabled
 /// (see crate `Cargo.toml`), so this explicit root store is the trust anchor.
@@ -759,48 +765,111 @@ fn parse_host_port(authority: &str) -> Result<(String, u16), TransportError> {
 fn build_quic_client_config(
     ticket_store: &crate::quic::lifecycle::SessionTicketStore,
     lifecycle: &QuicLifecycleManager,
-) -> Result<quinn::ClientConfig, TransportError> {
-    use std::sync::Arc;
-
+) -> Result<NodeQuicClientConfig, TransportError> {
     // WebPKI (Mozilla) root trust anchors. This is the same trust set a
     // browser/OS would use for HTTPS — no custom or permissive verifier.
     let root_store = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
+    NodeQuicClientConfig::with_ticket_store(root_store, ticket_store, lifecycle)
+}
 
-    // Build the rustls client config on the ring provider (quinn is ring-only;
-    // see crate Cargo.toml). builder_with_provider keeps the process-default
-    // crypto provider unambiguous.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls_config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| {
-            TransportError::ProtocolError(format!("failed to set TLS protocol versions: {e}"))
-        })?
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+/// A node QUIC client's config: TLS 1.3 with the key exchange
+/// X25519MLKEM768 and no other group (`09-security-model.md` §9.13), the
+/// SCP ALPN, session-ticket resumption and the lifecycle's keepalive.
+///
+/// Only [`NodeQuicClientConfig::new`] makes one, so [`QuicAdapter::connect`]
+/// cannot dial under a TLS policy of the caller's own:
+///
+/// ```compile_fail,E0451
+/// fn wrap(config: quinn::ClientConfig) -> scp_transport::quic::adapter::NodeQuicClientConfig {
+///     scp_transport::quic::adapter::NodeQuicClientConfig { config, groups: Vec::new() }
+/// }
+/// ```
+pub struct NodeQuicClientConfig {
+    config: quinn::ClientConfig,
+    groups: Vec<rustls::NamedGroup>,
+}
 
-    // SCP ALPN — the relay negotiates the SCP application protocol.
-    tls_config.alpn_protocols = vec![crate::quic::listener::SCP_ALPN.to_vec()];
+impl std::fmt::Debug for NodeQuicClientConfig {
+    /// Prints the type name only: the config holds the session-ticket store,
+    /// whose tickets carry resumption secrets.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NodeQuicClientConfig")
+    }
+}
 
-    // Wire the session ticket store for 1-RTT resumption. The store is
-    // Arc-backed internally, so cloning shares the same ticket state used by
-    // the lifecycle manager.
-    tls_config.resumption =
-        rustls::client::Resumption::store(Arc::new(ticket_store.clone()) as Arc<_>);
+impl NodeQuicClientConfig {
+    /// Builds the config from [`crate::tls::node_client_builder`], trusting
+    /// `roots`, resuming through `lifecycle`'s session-ticket store and
+    /// applying its keepalive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::ProtocolError`] if the rustls or QUIC config
+    /// cannot be built.
+    pub fn new(
+        roots: rustls::RootCertStore,
+        lifecycle: &QuicLifecycleManager,
+    ) -> Result<Self, TransportError> {
+        Self::with_ticket_store(roots, lifecycle.ticket_store(), lifecycle)
+    }
 
-    let quic_client_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
-        .map_err(|e| {
+    /// The quinn config, for the test harness that drives its own endpoint.
+    pub(crate) fn into_quinn(self) -> quinn::ClientConfig {
+        self.config
+    }
+
+    fn with_ticket_store(
+        roots: rustls::RootCertStore,
+        ticket_store: &crate::quic::lifecycle::SessionTicketStore,
+        lifecycle: &QuicLifecycleManager,
+    ) -> Result<Self, TransportError> {
+        use std::sync::Arc;
+
+        let mut tls_config = crate::tls::node_client_builder()
+            .map_err(|e| {
+                TransportError::ProtocolError(format!("failed to set TLS protocol versions: {e}"))
+            })?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        // SCP ALPN — the relay negotiates the SCP application protocol.
+        tls_config.alpn_protocols = vec![crate::quic::listener::SCP_ALPN.to_vec()];
+
+        // Wire the session ticket store for 1-RTT resumption. The store is
+        // Arc-backed internally, so cloning shares the same ticket state used by
+        // the lifecycle manager.
+        tls_config.resumption =
+            rustls::client::Resumption::store(Arc::new(ticket_store.clone()) as Arc<_>);
+
+        // The groups the config offers, read from the provider quinn gets.
+        let groups = tls_config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        let mut client_config = crate::tls::quinn_client_config(tls_config).map_err(|e| {
             TransportError::ProtocolError(format!("failed to build QUIC client config: {e}"))
         })?;
-    let mut client_config = quinn::ClientConfig::new(Arc::new(quic_client_config));
 
-    // Apply lifecycle keepalive (QUIC-native PING frames replace WS PING/PONG).
-    let mut transport_config = quinn::TransportConfig::default();
-    lifecycle.configure_transport(&mut transport_config);
-    client_config.transport_config(Arc::new(transport_config));
+        // Apply lifecycle keepalive (QUIC-native PING frames replace WS PING/PONG).
+        let mut transport_config = quinn::TransportConfig::default();
+        lifecycle.configure_transport(&mut transport_config);
+        client_config.transport_config(Arc::new(transport_config));
 
-    Ok(client_config)
+        Ok(Self {
+            config: client_config,
+            groups,
+        })
+    }
+
+    /// The key-exchange groups the config offers, in its order.
+    #[must_use]
+    pub fn group_names(&self) -> &[rustls::NamedGroup] {
+        &self.groups
+    }
 }
 
 /// Stream adapter that converts QUIC subscription messages (received via a
@@ -924,7 +993,7 @@ mod tests {
     use std::time::Duration;
 
     use futures::StreamExt;
-    use scp_core::envelope::create_outer_envelope;
+    use scp_protocol::envelope::create_outer_envelope;
 
     use super::*;
     use crate::profile::TransportProfile;
@@ -932,6 +1001,22 @@ mod tests {
     // out-of-crate conformance/migration integration tests; see
     // `crate::quic::test_support` for why it lives in `src/`.
     use crate::quic::test_support::{connect_adapter, start_test_listener, test_lifecycle};
+
+    /// §9.13's client half: a node QUIC client offers X25519MLKEM768 and no
+    /// other group.
+    #[test]
+    fn node_quic_client_config_offers_only_x25519mlkem768() {
+        let config =
+            NodeQuicClientConfig::new(rustls::RootCertStore::empty(), &test_lifecycle()).unwrap();
+        assert_eq!(config.group_names(), [rustls::NamedGroup::X25519MLKEM768]);
+    }
+
+    #[test]
+    fn node_quic_client_config_debug_prints_no_ticket_byte() {
+        let config =
+            NodeQuicClientConfig::new(rustls::RootCertStore::empty(), &test_lifecycle()).unwrap();
+        assert_eq!(format!("{config:?}"), "NodeQuicClientConfig");
+    }
 
     fn test_envelope() -> OuterEnvelope {
         create_outer_envelope(&[0xAA; 32], None, 3600, vec![0x01, 0x02, 0x03]).unwrap()

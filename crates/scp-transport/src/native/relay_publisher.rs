@@ -225,7 +225,7 @@ mod tests {
     impl TransportAdapter for RecordingPublishAdapter {
         fn send(
             &self,
-            _envelope: &scp_core::envelope::OuterEnvelope,
+            _envelope: &scp_protocol::envelope::OuterEnvelope,
         ) -> BoxFut<'_, Result<BlobId, TransportError>> {
             Box::pin(async { Err(TransportError::NotConnected) })
         }
@@ -246,7 +246,8 @@ mod tests {
             &self,
             _routing_id: &RoutingId,
             _since: Option<u64>,
-        ) -> BoxFut<'_, Result<Vec<scp_core::envelope::OuterEnvelope>, TransportError>> {
+        ) -> BoxFut<'_, Result<Vec<scp_protocol::envelope::OuterEnvelope>, TransportError>>
+        {
             Box::pin(async { Ok(Vec::new()) })
         }
 

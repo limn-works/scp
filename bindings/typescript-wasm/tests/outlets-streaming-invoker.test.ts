@@ -41,7 +41,7 @@ import {
   ValidationError,
 } from "../src/index";
 import { loadRealWasm } from "./support/load-wasm";
-import { stubCustody } from "./support/stubs";
+import { stubCustody, stubNodeSockets } from "./support/stubs";
 import { TestRelay } from "./support/test-relay";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -243,6 +243,7 @@ async function buildPair(): Promise<{
     custody: stubCustody(FIX.invokerDid),
     storage: new InMemoryStorage(),
     socket: invokerSocket,
+    nodeSockets: stubNodeSockets(),
   });
 
   // Drive the setup mesh: pump the relay, then feed captured frames into the

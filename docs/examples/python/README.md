@@ -45,7 +45,7 @@ python identity.py
 # Context creation, invitation, and join
 python context.py
 
-# Outlet registration, verification, and UCAN minting
+# Outlet registration, listing, and invocation
 python tools.py
 
 # Two-node messaging over a relay
@@ -59,7 +59,7 @@ SCP_RELAY_URL=wss://relay.example.com python messaging.py
 | `identity.py` | Create identity, resolve DID, inspect document, agent key management |
 | `context.py` | Create a context, reserve a KeyPackage, invite a member, join from the sealed invitation |
 | `messaging.py` | Two nodes on one relay: invite, join, send, receive, leave. The send does not complete yet; see below |
-| `tools.py` | Define an outlet with JSON schemas and test vectors, register it, verify it, mint a UCAN |
+| `tools.py` | Define an outlet with JSON schemas and test vectors, call `ctx.outlets.register` (it refuses with `SCP-OUTLET-6036` until SCP-342), and invoke each listed outlet under a scoped UCAN |
 
 `messaging.py` needs a relay both nodes reach, named in `SCP_RELAY_URL`. The
 Python SDK does not yet subscribe a context to the relay, so the receiving node

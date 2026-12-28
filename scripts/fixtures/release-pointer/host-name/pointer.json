@@ -1,0 +1,7 @@
+{
+  "genesis_hash": "4747474747474747474747474747474747474747474747474747474747474747",
+  "bootstrap": [
+    "wss://node.example/scp/v1"
+  ],
+  "min_list_sequence": 1
+}

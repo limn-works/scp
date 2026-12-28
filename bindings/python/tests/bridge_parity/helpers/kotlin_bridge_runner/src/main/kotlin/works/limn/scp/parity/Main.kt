@@ -197,7 +197,8 @@ private fun extractScpCode(message: String): String =
 // ---------------------------------------------------------------------------
 
 private fun buildContextParams(
-    ceiling: List<String> = listOf("messages:read", "messages:write")
+    ceiling: List<String> = listOf("messages:read", "messages:write"),
+    nodeListJson: String? = null
 ): uniffi.scp.ContextParams =
     uniffi.scp.ContextParams(
         mode = uniffi.scp.ContextMode.ENCRYPTED,
@@ -217,8 +218,48 @@ private fun buildContextParams(
         consequenceRulesJson = null,
         allowAutomaticAccessRevocation = false,
         capabilityRequirementsJson = null,
-        pseudonymRotation = null
+        pseudonymRotation = null,
+        nodeListJson = nodeListJson
     )
+
+/**
+ * The `nodeList` a node-list op carries (spec 05 §5.12.3.5), as the JSON text
+ * the UniFFI member `nodeListJson` takes.
+ */
+private fun nodeListJsonFromArgs(args: JsonObject): String =
+    (args["nodeList"] ?: kotlinx.serialization.json.JsonNull).toString()
+
+private suspend fun opContextCreateWithNodeList(args: JsonObject): JsonObject =
+    uniffi.scp.Scp.withStorage(uniffi.scp.StorageConfig.InMemory).use { scp ->
+        val identity = scp.identityCreate("in_memory", null)
+        val handle = scp.contextCreate(identity, buildContextParams(nodeListJson = nodeListJsonFromArgs(args)))
+        kotlinx.serialization.json.Json.parseToJsonElement(scp.contextNodeList(handle)).jsonObject
+    }
+
+private suspend fun opContextCreateNodeListRefused(args: JsonObject): JsonObject =
+    uniffi.scp.Scp.withStorage(uniffi.scp.StorageConfig.InMemory).use { scp ->
+        val identity = scp.identityCreate("in_memory", null)
+        val (type, code, message) =
+            try {
+                scp.contextCreate(identity, buildContextParams(nodeListJson = nodeListJsonFromArgs(args)))
+                Triple("none", "NONE", "no error raised")
+            } catch (e: uniffi.scp.ScpException.Validation) {
+                Triple("Validation", e.code, e.msg)
+            } catch (e: Throwable) {
+                val text = e.message ?: e.toString()
+                Triple(e::class.simpleName ?: "Exception", extractScpCode(text), text)
+            }
+        buildJsonObject {
+            put(
+                "error",
+                buildJsonObject {
+                    put("type", JsonPrimitive(type))
+                    put("code", JsonPrimitive(code))
+                    put("message", JsonPrimitive(message))
+                }
+            )
+        }
+    }
 
 private fun ceilingFromArgs(
     args: JsonObject,
@@ -667,6 +708,55 @@ private suspend fun opEventLogVerify(args: JsonObject): JsonObject =
         }
     }
 
+/**
+ * Lists the outlets and outlet interfaces of a new context and reads an
+ * outlet it does not hold, through the UniFFI `outletList`,
+ * `outletInterfaceList` and `outletGet` exports; then closes the context
+ * through `contextClose` and makes the same three reads again, each of which
+ * must refuse because the context is not active. Mirrors
+ * `seed_operations.py::_py_outlet_registry_read`.
+ */
+private suspend fun opOutletRegistryRead(args: JsonObject): JsonObject =
+    uniffi.scp.Scp.withStorage(uniffi.scp.StorageConfig.InMemory).use { scp ->
+        val outletId = args.getValue("outlet_id").jsonPrimitive.content
+        val identity = scp.identityCreate("in_memory", null)
+        val handle = scp.contextCreate(identity, buildContextParams(ceiling = listOf("messages:read", "messages:write", "context:close")))
+        val outlets = scp.outletList(handle)
+        val interfaces = scp.outletInterfaceList(handle)
+        val absent = refusalOf { scp.outletGet(handle, outletId) }
+        scp.contextClose(handle, identity)
+        val closedList = refusalOf { scp.outletList(handle) }
+        val closedGet = refusalOf { scp.outletGet(handle, outletId) }
+        val closedInterfaces = refusalOf { scp.outletInterfaceList(handle) }
+        buildJsonObject {
+            put("outlet_count", JsonPrimitive(outlets.size))
+            put("interface_count", JsonPrimitive(interfaces.size))
+            put("absent_get", buildJsonObject { put("error", absent) })
+            put("closed_list", buildJsonObject { put("error", closedList) })
+            put("closed_get", buildJsonObject { put("error", closedGet) })
+            put("closed_interfaces", buildJsonObject { put("error", closedInterfaces) })
+        }
+    }
+
+/**
+ * Runs [call] and returns its refusal as `{"type": <class name>, "code":
+ * <SCP code>}`, or `{"type": "none", "code": "NONE"}` when it returns, so a
+ * read that should refuse and does not fails the parity comparison.
+ */
+private suspend fun refusalOf(call: suspend () -> Any?): JsonObject =
+    try {
+        call()
+        buildJsonObject {
+            put("type", JsonPrimitive("none"))
+            put("code", JsonPrimitive("NONE"))
+        }
+    } catch (e: Throwable) {
+        buildJsonObject {
+            put("type", JsonPrimitive(e::class.simpleName ?: "Exception"))
+            put("code", JsonPrimitive(extractScpCode(e.message ?: e.toString())))
+        }
+    }
+
 // Fixed 32-byte nonce used when `signed_at_override` pins the SCPID
 // response. Must match
 // `bindings/python/tests/bridge_parity/seed_operations.py::PARITY_NONCE_HEX`.
@@ -764,6 +854,8 @@ private suspend fun dispatch(req: RawRequest): String {
         val result = when (req.op) {
             "identity_create" -> opIdentityCreate(req.args)
             "context_create" -> opContextCreate(req.args)
+            "context_create_with_node_list" -> opContextCreateWithNodeList(req.args)
+            "context_create_node_list_refused" -> opContextCreateNodeListRefused(req.args)
             "invalid_capability_rejected" -> opInvalidCapability(req.args)
             "event_log_append" -> opEventLogAppend(req.args)
             "sign_message" -> opSignMessage(req.args)
@@ -775,6 +867,7 @@ private suspend fun dispatch(req: RawRequest): String {
             "transport_status" -> opTransportStatus(req.args)
             "event_log_query_filtered" -> opEventLogQueryFiltered(req.args)
             "event_log_verify" -> opEventLogVerify(req.args)
+            "outlet_registry_read" -> opOutletRegistryRead(req.args)
             "unregistered_did_rejected" -> opUnregisteredDidRejected(req.args)
             "outlet_capability_parse" -> opOutletCapabilityParse(req.args)
             else -> return errResponse(

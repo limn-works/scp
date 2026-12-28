@@ -57,6 +57,11 @@ fn rejection_case(mutate: fn(&mut Fixture), check: AppAttestCheck, cause: R) -> 
     let mut fixture = Fixture::valid();
     require_verified(&fixture.run_all()?, "unmutated fixture")?;
     mutate(&mut fixture);
+    refused_by(&fixture, check, cause)
+}
+
+/// `fixture` is refused for `cause` by `check`, and by no other check.
+fn refused_by(fixture: &Fixture, check: AppAttestCheck, cause: R) -> TestResult {
     let full = fixture.run_all()?;
     assert_eq!(full.result, Err(Stop::Reject(cause)), "ran {:?}", full.ran);
     assert_eq!(
@@ -695,23 +700,27 @@ fn intermediate_public_key(fixture: &Fixture) -> BoxResult<p384::P384PublicKey> 
 }
 
 fn chain_of(fixture: &Fixture) -> BoxResult<Result<(), ChainFault>> {
-    let built = fixture.build()?;
-    Ok(verify_chain(
+    Ok(chain_of_built(fixture, &fixture.build()?))
+}
+
+fn chain_of_built(fixture: &Fixture, built: &Built) -> Result<(), ChainFault> {
+    verify_chain(
         &built.anchor,
         &built.intermediate,
         &built.leaf,
         fixture.now_secs,
-    ))
+    )
 }
 
 #[test]
 fn every_chain_rule_refuses_its_own_input() -> TestResult {
     assert_eq!(chain_of(&Fixture::valid())?, Ok(()), "unmutated chain");
+    require_verified(&Fixture::valid().run_all()?, "unmutated fixture")?;
     for (what, mutate, fault, signature_verifies) in CHAIN_FAULTS {
         let mut fixture = Fixture::valid();
         mutate(&mut fixture);
-        assert_eq!(chain_of(&fixture)?, Err(fault), "{what}");
         let built = fixture.build()?;
+        assert_eq!(chain_of_built(&fixture, &built), Err(fault), "{what}");
         let verifies = p384::verify_prehash_der_lenient(
             &intermediate_public_key(&fixture)?,
             &built.leaf_issued.digest,
@@ -722,8 +731,8 @@ fn every_chain_rule_refuses_its_own_input() -> TestResult {
         )
         .is_ok();
         assert_eq!(verifies, signature_verifies, "{what}: leaf signature");
-        rejection_case(
-            mutate,
+        refused_by(
+            &fixture,
             AppAttestCheck::CertificateChain,
             R::CertificateChainInvalid,
         )

@@ -865,8 +865,22 @@ mod tests {
         ]
     }
 
-    /// Spec 25 Vector 32, which carries the normative `EventType` tag table.
-    const SPEC_25: &str = include_str!("../../../.docs/specs/25-test-vectors.md");
+    /// The repository root.
+    fn workspace_root() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("scp-event-log sits at crates/scp-event-log")
+            .to_path_buf()
+    }
+
+    /// Spec 25, whose Vector 32 carries the normative `EventType` tag table. Read
+    /// when the test runs, because CI runs `main`'s compiled tests on a change
+    /// that edits only specs.
+    fn spec_25() -> String {
+        std::fs::read_to_string(workspace_root().join(".docs/specs/25-test-vectors.md"))
+            .expect("spec 25 is readable")
+    }
 
     /// Parses the rows of Vector 32's `EventType` tag table into
     /// `(tag, variant name)` pairs; a retired tag maps to `None`.
@@ -923,13 +937,13 @@ mod tests {
 
     #[test]
     fn spec_25_tag_table_matches_event_type_tag() {
-        let table = spec_tag_table(SPEC_25);
+        let table = spec_tag_table(&spec_25());
         assert_eq!(check_tag_table(&table), Ok(()));
     }
 
     #[test]
     fn spec_25_tag_table_check_rejects_a_missing_or_wrong_row() {
-        let table = spec_tag_table(SPEC_25);
+        let table = spec_tag_table(&spec_25());
         let mut missing_last = table.clone();
         missing_last.pop();
         assert!(check_tag_table(&missing_last).is_err());

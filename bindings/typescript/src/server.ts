@@ -64,7 +64,10 @@ export type BlobBackend =
  * TLS selection. `acme`'s `email` is the ACME account contact; an absent or
  * `null` email selects headless ACME. The bridge rejects `plaintext` with a
  * `domain` reach. The core's `Custom` arm carries a trait object and is not
- * exposed.
+ * exposed. With `terminated`, TLS terminates upstream at a tunnel or reverse
+ * proxy, and the terminator's operator configures it to require
+ * X25519MLKEM768 (`09-security-model.md` §9.13), because the node takes no
+ * part in the client's handshake.
  */
 export type TlsMode =
   | { readonly kind: "self_signed" }

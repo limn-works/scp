@@ -1376,6 +1376,208 @@ OP_EVENT_LOG_VERIFY = OpSpec(
 
 
 # ---------------------------------------------------------------------------
+# ops 16-17: context_create_with_node_list, context_create_node_list_refused
+#
+# The create params member `node_list` (spec 05 §5.12.3.5): every bridge
+# founds a context with the same list and reads back, through its
+# `context_node_list` export, the genesis member, the governance-state list
+# in force and `params_hash`. `params_hash` differs per bridge (the creator
+# and the drawn metadata key differ), so only its form is compared. A list of
+# two entries breaks the count rule of spec 09 §9.6.3, and every bridge
+# refuses it with the same code (`.docs/standards/sdk-common.md` §A node list
+# in the create params).
+# ---------------------------------------------------------------------------
+
+PARITY_NODE_LIST: dict[str, list[str]] = {
+    "entries": [
+        "wss://node00.example.com/scp/v1",
+        "wss://node01.example.com/scp/v1",
+        "wss://node02.example.com/scp/v1",
+    ],
+    "bootstrap": ["ws://8.8.8.1/scp/v1"],
+}
+
+PARITY_SHORT_NODE_LIST: dict[str, list[str]] = {
+    "entries": PARITY_NODE_LIST["entries"][:2],
+    "bootstrap": PARITY_NODE_LIST["bootstrap"],
+}
+
+EXPECTED_NODE_LIST_COUNT_CODE = "SCP-VALID-7160"
+
+
+def _py_node_list_params(node_list: dict[str, list[str]]) -> dict[str, Any]:
+    return {
+        "governance": {"model": "single_admin"},
+        "epoch_retention": 8,
+        "outlet_registration_policy": {"rules": []},
+        "mode": "encrypted",
+        "ceiling": _PARITY_CEILING,
+        "node_list": node_list,
+    }
+
+
+def _py_list_form(raw: Any) -> dict[str, list[str]] | None:
+    if raw is None:
+        return None
+    return {"entries": list(raw.entries), "bootstrap": list(raw.bootstrap)}
+
+
+def _py_context_create_with_node_list(ctx: OpContext) -> dict[str, Any]:
+    scp, identity = ctx.attached_scp()
+    handle = scp.context_create(identity.did, _py_node_list_params(PARITY_NODE_LIST))
+    read = scp.context_node_list(handle)
+    return {
+        "genesis": _py_list_form(read.genesis),
+        "in_force": _py_list_form(read.in_force),
+        "params_hash": read.params_hash,
+    }
+
+
+OP_CONTEXT_CREATE_WITH_NODE_LIST = OpSpec(
+    name="context_create_with_node_list",
+    py_call=_py_context_create_with_node_list,
+    node_call={"op": "context_create_with_node_list", "args": {"nodeList": PARITY_NODE_LIST}},
+    schema=OpSchema(
+        fields=(
+            FieldSpec("genesis", "exact"),
+            FieldSpec("in_force", "exact"),
+            FieldSpec("params_hash", "regex", pattern=r"[0-9a-f]{64}"),
+        )
+    ),
+    expected_values=(
+        ("genesis", PARITY_NODE_LIST),
+        ("in_force", PARITY_NODE_LIST),
+    ),
+)
+
+
+def _py_context_create_node_list_refused(ctx: OpContext) -> dict[str, Any]:
+    scp, identity = ctx.attached_scp()
+    try:
+        scp.context_create(identity.did, _py_node_list_params(PARITY_SHORT_NODE_LIST))
+    except Exception as err:  # the error shape is the surface under test
+        code = getattr(err, "code", None) or _extract_code(str(err))
+        return {
+            "error": {"type": type(err).__name__, "code": code or "UNKNOWN", "message": str(err)}
+        }
+    return {"error": {"type": "none", "code": "NONE", "message": "no error raised"}}
+
+
+OP_CONTEXT_CREATE_NODE_LIST_REFUSED = OpSpec(
+    name="context_create_node_list_refused",
+    py_call=_py_context_create_node_list_refused,
+    node_call={
+        "op": "context_create_node_list_refused",
+        "args": {"nodeList": PARITY_SHORT_NODE_LIST},
+    },
+    schema=OpSchema(
+        fields=(
+            FieldSpec("error.type", "ignore"),
+            FieldSpec("error.code", "exact"),
+            FieldSpec("error.message", "ignore"),
+        )
+    ),
+    expected_values=(("error.code", EXPECTED_NODE_LIST_COUNT_CODE),),
+)
+
+
+# ---------------------------------------------------------------------------
+# op 14: outlet_registry_read_parity_new_context
+#
+# Every bridge creates a context and reads its outlet registry and its
+# cross-context outlet interfaces through the `outlet_list`,
+# `outlet_interface_list` and `outlet_get` exports: PyO3 `SCP.outlet_list`,
+# NAPI `outletList`, UniFFI `outletList` from Kotlin and Swift. Each read
+# reaches the context actor through `Supervisor::registered_outlets` and
+# `Supervisor::outlet_interfaces`.
+#
+# A new context holds no outlet (05-contexts.md §5.4 "Registration and its
+# policy": only an outlet Commit adds one) and no interface (06 §6.2.0.1:
+# only an established offer adds one), so every bridge must list none of
+# either and refuse `outlet_get` of an id with SCP-OUTLET-6002, the code the
+# native registry (`OUTLET_6002`) defines as outlet not found.
+#
+# Each runner then closes the context through its bridge's close export and
+# reads all three again. The context actor refuses a read of a context that
+# is not Active (`state::require_active`, the check close, send and register
+# use), so every bridge must refuse each read with SCP-CTX-2001. A bridge
+# that answered the reads from a constant instead of the actor would return
+# its empty lists here too, so these three fields fail it.
+# ---------------------------------------------------------------------------
+
+
+EXPECTED_OUTLET_NOT_FOUND_CODE = "SCP-OUTLET-6002"
+EXPECTED_CONTEXT_NOT_ACTIVE_CODE = "SCP-CTX-2001"
+PARITY_ABSENT_OUTLET_ID = "parity-absent-outlet"
+
+
+def _py_refusal(read: Callable[[], Any]) -> dict[str, Any]:
+    """Run one bridge read that must refuse, in the `absent_get` form."""
+    try:
+        read()
+    except Exception as err:
+        code = getattr(err, "code", None) or _extract_code(str(err))
+        return {"error": {"type": type(err).__name__, "code": code or "UNKNOWN"}}
+    return {"error": {"type": "none", "code": "NONE"}}
+
+
+def _py_outlet_registry_read(ctx: OpContext) -> dict[str, Any]:
+    scp, identity = ctx.attached_scp()
+    handle = scp.context_create(
+        identity.did,
+        {
+            "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": {"rules": []},
+            "mode": "encrypted",
+            "ceiling": [*_PARITY_CEILING, "context:close"],
+        },
+    )
+    context_id = handle.context_id
+    outlets = scp.outlet_list(context_id)
+    interfaces = scp.outlet_interface_list(context_id)
+    absent = _py_refusal(lambda: scp.outlet_get(context_id, PARITY_ABSENT_OUTLET_ID))
+    scp.context_close(handle, identity.did)
+    return {
+        "outlet_count": len(outlets),
+        "interface_count": len(interfaces),
+        "absent_get": absent,
+        "closed_list": _py_refusal(lambda: scp.outlet_list(context_id)),
+        "closed_get": _py_refusal(lambda: scp.outlet_get(context_id, PARITY_ABSENT_OUTLET_ID)),
+        "closed_interfaces": _py_refusal(lambda: scp.outlet_interface_list(context_id)),
+    }
+
+
+OP_OUTLET_REGISTRY_READ = OpSpec(
+    name="outlet_registry_read_parity_new_context",
+    py_call=_py_outlet_registry_read,
+    node_call={"op": "outlet_registry_read", "args": {"outlet_id": PARITY_ABSENT_OUTLET_ID}},
+    schema=OpSchema(
+        fields=(
+            FieldSpec("outlet_count", "exact"),
+            FieldSpec("interface_count", "exact"),
+            FieldSpec("absent_get.error.type", "ignore"),
+            FieldSpec("absent_get.error.code", "exact"),
+            FieldSpec("closed_list.error.type", "ignore"),
+            FieldSpec("closed_list.error.code", "exact"),
+            FieldSpec("closed_get.error.type", "ignore"),
+            FieldSpec("closed_get.error.code", "exact"),
+            FieldSpec("closed_interfaces.error.type", "ignore"),
+            FieldSpec("closed_interfaces.error.code", "exact"),
+        )
+    ),
+    expected_values=(
+        ("outlet_count", 0),
+        ("interface_count", 0),
+        ("absent_get.error.code", EXPECTED_OUTLET_NOT_FOUND_CODE),
+        ("closed_list.error.code", EXPECTED_CONTEXT_NOT_ACTIVE_CODE),
+        ("closed_get.error.code", EXPECTED_CONTEXT_NOT_ACTIVE_CODE),
+        ("closed_interfaces.error.code", EXPECTED_CONTEXT_NOT_ACTIVE_CODE),
+    ),
+)
+
+
+# ---------------------------------------------------------------------------
 # Why there is NO missing-signing-custody parity op here.
 #
 # The missing-signing-custody condition (a sign operation invoked for an
@@ -1413,4 +1615,7 @@ SEED_OPS: tuple[OpSpec, ...] = (
     OP_UNREGISTERED_DID_REJECTED,
     OP_OUTLET_CAPABILITY_PARSE,
     OP_EVENT_LOG_VERIFY,
+    OP_CONTEXT_CREATE_WITH_NODE_LIST,
+    OP_CONTEXT_CREATE_NODE_LIST_REFUSED,
+    OP_OUTLET_REGISTRY_READ,
 )

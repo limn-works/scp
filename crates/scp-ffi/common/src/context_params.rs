@@ -25,9 +25,12 @@ use scp_core::trust::ConsequenceRule;
 use scp_core::trust::admission::CapabilityRequirements;
 use scp_did::DID;
 use scp_protocol::context::outlets::{OutletRegistrationHeader, OutletRegistrationPolicy};
+use scp_protocol::node::governed_list::{NodeList, NodeListRuleError};
 use scp_protocol::trust::{AdmissionError, CapabilityRequirement, RawCapabilityRequirement};
 
-use crate::error_codes::{VALID_7000, VALID_7004, VALID_7005, admission_error_code};
+use crate::error_codes::{
+    VALID_7000, VALID_7004, VALID_7005, admission_error_code, node_list_rule_code,
+};
 
 /// Why [`build_context_params`] refused a bridge's parameters.
 #[derive(Debug, thiserror::Error)]
@@ -54,6 +57,11 @@ pub enum ContextParamsError {
     /// [`ContextError::CeilingRequired`]: scp_core::context::ContextError::CeilingRequired
     #[error("context creation requires a non-empty capability ceiling: {0}")]
     CeilingRequired(scp_core::context::CeilingDeclaration),
+    /// The node list breaks a rule of `09-security-model.md` §9.6.3 "The
+    /// record". The bridge reports the code [`node_list_rule_code`] gives the
+    /// rule.
+    #[error("invalid node_list: {0}")]
+    NodeList(#[from] NodeListRuleError),
 }
 
 impl From<String> for ContextParamsError {
@@ -75,6 +83,7 @@ impl ContextParamsError {
                 | scp_core::context::CeilingDeclaration::Null,
             ) => VALID_7004,
             Self::CeilingRequired(scp_core::context::CeilingDeclaration::Empty) => VALID_7005,
+            Self::NodeList(e) => node_list_rule_code(e),
         }
     }
 }
@@ -307,6 +316,120 @@ pub const fn governance_model_name(config: &GovernanceModelConfig) -> &'static s
 }
 
 // ---------------------------------------------------------------------------
+// Node list input
+// ---------------------------------------------------------------------------
+
+/// The node list a create call names, as the caller wrote it: the genesis
+/// `ContextParams` member `node_list` (spec 05 §5.12.3.5).
+///
+/// [`build_context_params`] checks it with [`NodeList::new`], the one check
+/// of `09-security-model.md` §9.6.3 "The record", and no bridge sorts,
+/// deduplicates or rewrites a URL before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeListInput {
+    /// The list's entries, node URL strings.
+    pub entries: Vec<String>,
+    /// The list's bootstrap URLs, node URL strings.
+    pub bootstrap: Vec<String>,
+}
+
+impl NodeListInput {
+    /// Parses the JSON form every bridge exchanges: `null` for no list, or
+    /// an object of exactly `entries` and `bootstrap`, each an array of
+    /// strings. A params object that omits `member` passes `null` here.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextParamsError::Invalid`] (`SCP-VALID-7000`) naming `member`
+    /// for any other value.
+    pub fn from_json(
+        value: &serde_json::Value,
+        member: &str,
+    ) -> Result<Option<Self>, ContextParamsError> {
+        let invalid = |detail: &str| {
+            ContextParamsError::Invalid(format!(
+                "{member} must be null or an object of exactly entries and bootstrap, each a \
+                 list of node URL strings: {detail}"
+            ))
+        };
+        if value.is_null() {
+            return Ok(None);
+        }
+        let object = value.as_object().ok_or_else(|| invalid("not an object"))?;
+        if let Some(extra) = object
+            .keys()
+            .find(|key| !matches!(key.as_str(), "entries" | "bootstrap"))
+        {
+            return Err(invalid(&format!("unknown member {extra:?}")));
+        }
+        let list = |key: &str| {
+            object
+                .get(key)
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| invalid(&format!("{key} is not a list")))?
+                .iter()
+                .map(|url| {
+                    url.as_str().map(str::to_owned).ok_or_else(|| {
+                        invalid(&format!("{key} holds a value that is not a string"))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        Ok(Some(Self {
+            entries: list("entries")?,
+            bootstrap: list("bootstrap")?,
+        }))
+    }
+
+    /// Parses `text`, the JSON text of the form [`Self::from_json`] reads,
+    /// for a bridge whose create params carry the list as a JSON string.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextParamsError::Invalid`] (`SCP-VALID-7000`) naming `member`
+    /// when `text` is not JSON (an escaped lone surrogate among such text),
+    /// and every error of [`Self::from_json`].
+    pub fn from_json_text(text: &str, member: &str) -> Result<Option<Self>, ContextParamsError> {
+        let value: serde_json::Value = serde_json::from_str(text).map_err(|e| {
+            ContextParamsError::Invalid(format!(
+                "{member} must be the JSON text of null or of an object of exactly entries and \
+                 bootstrap: {e}"
+            ))
+        })?;
+        Self::from_json(&value, member)
+    }
+
+    /// The [`NodeList`] this input names, under every rule of
+    /// `09-security-model.md` §9.6.3 "The record".
+    ///
+    /// # Errors
+    ///
+    /// The [`NodeListRuleError`] of the first rule the input breaks.
+    pub fn to_list(&self) -> Result<NodeList, NodeListRuleError> {
+        NodeList::new(&self.entries, &self.bootstrap)
+    }
+
+    /// The input that names `list`, for a bridge that reports a joined
+    /// context's params in its own create-input form.
+    #[must_use]
+    pub fn from_list(list: &NodeList) -> Self {
+        let strings =
+            |urls: &[scp_did::NodeUrl]| urls.iter().map(|u| u.as_str().to_owned()).collect();
+        Self {
+            entries: strings(list.entries()),
+            bootstrap: strings(list.bootstrap()),
+        }
+    }
+
+    /// The JSON form [`Self::from_json`] reads, with the members in byte
+    /// order.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({ "bootstrap": self.bootstrap, "entries": self.entries })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Bridge-agnostic intermediate type
 // ---------------------------------------------------------------------------
 
@@ -411,6 +534,11 @@ pub struct CommonContextParams {
     /// bridge parses it with [`parse_outlet_registration_policy`] or builds
     /// it from typed records, and no bridge supplies a default.
     pub outlet_registration_policy: OutletRegistrationPolicy,
+
+    /// The genesis member `node_list` (spec 05 §5.12.3.5), as the caller
+    /// wrote it; `None` founds a context whose member is `null`.
+    /// [`build_context_params`] checks it before any other member.
+    pub node_list: Option<NodeListInput>,
 }
 
 /// Parses a bridge's `epoch_retention` (spec 05 §5.16.2 item 11): an integer
@@ -545,7 +673,12 @@ fn parse_choices(
 /// `creator` is the create call's creator, whom a `SingleAdmin` policy names
 /// as `admin_did` (spec 05 §5.13.3).
 ///
-/// Returns [`ContextParamsError::Requirement`] for a capability requirement
+/// Returns [`ContextParamsError::NodeList`] for a node list that breaks a
+/// rule of `09-security-model.md` §9.6.3 "The record", checked before any
+/// other member and before the context metadata key is drawn, so a refused
+/// list leaves nothing derived; [`ContextParamsError::Invalid`]
+/// (`SCP-VALID-7000`) for a list in a create that names a `template_id`;
+/// [`ContextParamsError::Requirement`] for a capability requirement
 /// the validating type refuses, [`ContextParamsError::EmptySignerList`]
 /// for a `threshold` policy with no signer, and
 /// [`ContextParamsError::Invalid`] on:
@@ -557,6 +690,23 @@ pub fn build_context_params(
     params: &CommonContextParams,
     creator: &DID,
 ) -> Result<ContextParams, ContextParamsError> {
+    // The list the caller wrote is the list `NodeList::new` checks and `c`
+    // commits (spec 05 §5.12.3.5); it is checked first.
+    let node_list = params
+        .node_list
+        .as_ref()
+        .map(|list| NodeList::new(&list.entries, &list.bootstrap))
+        .transpose()?;
+    // Every template fixes `node_list` to `null`, so the supervisor's template
+    // check refuses this create; refusing it here gives it one code on every
+    // bridge, before any state is registered.
+    if node_list.is_some() && params.template_id.is_some() {
+        return Err(ContextParamsError::Invalid(
+            "node_list must be null in a create that names a template_id: every template fixes \
+             node_list to null"
+                .to_owned(),
+        ));
+    }
     let (mode, ceiling_policy, promotion_policy, memory_scope) = parse_choices(params)?;
     // Strict §5.4.2.1 parser — malformed outlet stems (e.g. `outlet:invoke:foo`,
     // `outlet_query:` empty suffix, `outlet_query:FOO` uppercase, suffix > 128
@@ -625,9 +775,7 @@ pub fn build_context_params(
         // A bridge creates a root context with no predecessor; migration and
         // child creation build their own params.
         predecessor_root: None,
-        // The bridge surface carries no node list, so a bridge-created
-        // context is not a node-list context (spec 05 §5.12.3.5).
-        node_list: None,
+        node_list,
         parents: Vec::new(),
         // §9.18.B streaming ContextParams members (SCP-OUT-034) are not
         // projected onto the FFI `CommonContextParams` surface; a context
@@ -905,6 +1053,7 @@ mod tests {
             pseudonym_rotation: None,
             epoch_retention: NonZeroU32::MIN,
             outlet_registration_policy: OutletRegistrationPolicy::empty(),
+            node_list: None,
         }
     }
 
@@ -1516,5 +1665,211 @@ mod tests {
         assert_eq!(ctx.max_chain_depth, Some(4));
         assert_eq!(ctx.max_nesting_depth, Some(10));
         assert_eq!(ctx.session_cap, Some(500));
+    }
+
+    /// Three entries whose hosts are names and one bootstrap URL whose host
+    /// is a public IPv4 literal, each list in ascending byte order: a list
+    /// §9.6.3 "The record" accepts.
+    fn node_list_input() -> NodeListInput {
+        NodeListInput {
+            entries: (0..3)
+                .map(|i| format!("wss://node{i:02}.example.com/scp/v1"))
+                .collect(),
+            bootstrap: vec!["ws://8.8.8.1/scp/v1".to_owned()],
+        }
+    }
+
+    /// The list a caller supplies is the list the built params hold, as
+    /// `NodeList::new` checks it.
+    #[test]
+    fn a_supplied_node_list_reaches_context_params() {
+        let input = node_list_input();
+        let built = build_ok(&CommonContextParams {
+            node_list: Some(input.clone()),
+            ..base()
+        });
+        let expected = NodeList::new(&input.entries, &input.bootstrap).unwrap();
+        assert_eq!(built.node_list, Some(expected));
+        assert_eq!(
+            built.node_list.as_ref().map(NodeListInput::from_list),
+            Some(input)
+        );
+    }
+
+    /// A create that names no list builds params whose member is `null`.
+    #[test]
+    fn a_create_without_a_node_list_holds_null() {
+        assert_eq!(build_ok(&base()).node_list, None);
+    }
+
+    /// Each rule of §9.6.3 "The record" refuses with its `NodeListRuleError`
+    /// and the code `node_list_rule_code` gives it.
+    #[test]
+    fn each_node_list_rule_refuses_with_its_code() {
+        use scp_protocol::node::governed_list::NodeListPart;
+        let e = |i: usize| format!("wss://node{i:02}.example.com/scp/v1");
+        let boot = || vec!["ws://8.8.8.1/scp/v1".to_owned()];
+        let long = format!("wss://zz.example.com/{}/scp/v1", "a".repeat(101));
+        assert_eq!(long.len(), 129);
+        let cases: [(&str, Vec<String>, Vec<String>, &str); 10] = [
+            ("count", vec![e(0), e(1)], boot(), "SCP-VALID-7160"),
+            ("too long", vec![e(0), e(1), long], boot(), "SCP-VALID-7161"),
+            (
+                "not a node URL",
+                vec![e(0), e(1), "https://node02.example.com/scp/v1".to_owned()],
+                boot(),
+                "SCP-VALID-7162",
+            ),
+            (
+                "not canonical",
+                vec![e(0), e(1), "wss://Zz.example.com/scp/v1".to_owned()],
+                boot(),
+                "SCP-VALID-7163",
+            ),
+            (
+                "local entry",
+                vec!["wss://10.0.0.1/scp/v1".to_owned(), e(1), e(2)],
+                boot(),
+                "SCP-VALID-7164",
+            ),
+            (
+                "bootstrap host name",
+                vec![e(0), e(1), e(2)],
+                vec!["wss://boot.example.com/scp/v1".to_owned()],
+                "SCP-VALID-7165",
+            ),
+            (
+                "local bootstrap",
+                vec![e(0), e(1), e(2)],
+                vec!["ws://127.0.0.1/scp/v1".to_owned()],
+                "SCP-VALID-7166",
+            ),
+            ("repeated", vec![e(0), e(0), e(1)], boot(), "SCP-VALID-7167"),
+            ("order", vec![e(1), e(0), e(2)], boot(), "SCP-VALID-7168"),
+            (
+                "same node",
+                vec![
+                    "wss://8.8.8.8/scp/v1".to_owned(),
+                    "wss://[64:ff9b::808:808]/scp/v1".to_owned(),
+                    e(0),
+                ],
+                boot(),
+                "SCP-VALID-7169",
+            ),
+        ];
+        for (name, entries, bootstrap, code) in cases {
+            let rule = NodeList::new(&entries, &bootstrap).unwrap_err();
+            let err = build_context_params(
+                &CommonContextParams {
+                    node_list: Some(NodeListInput { entries, bootstrap }),
+                    ..base()
+                },
+                &creator(),
+            )
+            .unwrap_err();
+            assert_eq!(err.code(), code, "{name}: {err}");
+            match err {
+                ContextParamsError::NodeList(carried) => assert_eq!(carried, rule, "{name}"),
+                other => panic!("{name}: expected the node-list refusal, got {other:?}"),
+            }
+        }
+        // The same-node case names the two URLs, as SCP-411's record decoder
+        // will.
+        let same = NodeList::new(
+            &[
+                "wss://8.8.8.8/scp/v1",
+                "wss://[64:ff9b::808:808]/scp/v1",
+                "wss://node00.example.com/scp/v1",
+            ],
+            &["ws://8.8.8.1/scp/v1"],
+        )
+        .unwrap_err();
+        assert_eq!(
+            same,
+            NodeListRuleError::SameNode {
+                part: NodeListPart::Entries,
+                earlier: 0,
+                index: 1,
+            }
+        );
+    }
+
+    /// The list is checked before every other member: params whose list and
+    /// whose `mode` are both refused report the list.
+    #[test]
+    fn a_node_list_is_checked_before_any_other_parameter() {
+        let mut input = node_list_input();
+        input.entries.truncate(2);
+        let err = build_context_params(
+            &CommonContextParams {
+                mode: "neither".to_owned(),
+                node_list: Some(input),
+                ..base()
+            },
+            &creator(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "SCP-VALID-7160", "{err}");
+    }
+
+    /// A create that names a template and carries a list is refused with
+    /// `SCP-VALID-7000` naming `node_list`; the same create with no list
+    /// builds.
+    #[test]
+    fn a_template_create_refuses_a_node_list() {
+        let template = || CommonContextParams {
+            template_id: Some("GroupDiscussion".to_owned()),
+            ..base()
+        };
+        let err = build_context_params(
+            &CommonContextParams {
+                node_list: Some(node_list_input()),
+                ..template()
+            },
+            &creator(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "SCP-VALID-7000", "{err}");
+        assert!(err.to_string().contains("node_list"), "{err}");
+        assert!(build_context_params(&template(), &creator()).is_ok());
+    }
+
+    /// The JSON text form reads as the JSON form does, and text that is not
+    /// JSON, an escaped lone surrogate among it, is `SCP-VALID-7000`.
+    #[test]
+    fn node_list_input_reads_its_json_text() {
+        let input = node_list_input();
+        assert_eq!(
+            NodeListInput::from_json_text(&input.to_json().to_string(), "nodeListJson").unwrap(),
+            Some(input)
+        );
+        assert_eq!(
+            NodeListInput::from_json_text("null", "nodeListJson").unwrap(),
+            None
+        );
+        for text in [
+            "{",
+            r#"{"entries":["\ud800"],"bootstrap":[]}"#,
+            r#"{"entries":[],"bootstrap":[],"extra":1}"#,
+        ] {
+            let err = NodeListInput::from_json_text(text, "nodeListJson").unwrap_err();
+            assert_eq!(err.code(), "SCP-VALID-7000", "{text}: {err}");
+            assert!(err.to_string().contains("nodeListJson"), "{err}");
+        }
+    }
+
+    /// The JSON form reads `null` as no list and an object of exactly
+    /// `entries` and `bootstrap` as the list, and writes the object back.
+    #[test]
+    fn node_list_input_reads_its_json_form() {
+        let input = node_list_input();
+        assert_eq!(
+            NodeListInput::from_json(&input.to_json(), "nodeList").unwrap(),
+            Some(input)
+        );
+        assert_eq!(
+            NodeListInput::from_json(&serde_json::Value::Null, "nodeList").unwrap(),
+            None
+        );
     }
 }

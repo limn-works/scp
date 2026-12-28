@@ -41,6 +41,8 @@ WHERE EACH DIGEST COMES FROM.
            the same GitHub-recorded digest for the nicklockwood/SwiftFormat and
            realm/SwiftLint release assets, which the archives fetched on 2026-12-19
            matched.
+  cargo-shear
+           the SHA-256 of the Boshen/cargo-shear release asset as fetched on 2026-12-27.
   codeql   the same GitHub-recorded digest for each asset of the bundle release the
            pinned init action links (codeql-bundle-v2.27.4 for init v4.39.2).
   crates   the checksum crates.io records for the version, which the downloaded
@@ -169,6 +171,12 @@ PINS: dict[tuple[str, str, str], Archive] = {
         "3dc677006555b355ea2da5e82602065a161d5e83eaefd3f759afa00b96e83212",
         (f"binaryen-{BINARYEN_VERSION}/bin/wasm-opt",),
     ),
+    ("cargo-shear", "Linux", "X64"): Archive(
+        "https://github.com/Boshen/cargo-shear/releases/download/v1.14.0/cargo-shear-x86_64-unknown-linux-gnu.tar.gz",
+        1514719,
+        "1d7d860fdbd0d95857ff1f2643cc70d20c5d31236159ad51be7ce436eb3e5bf4",
+        ("cargo-shear",),
+    ),
     # Universal macOS binaries.
     ("swiftformat", "macOS", "ARM64"): Archive(
         "https://github.com/nicklockwood/SwiftFormat/releases/download/"
@@ -251,11 +259,6 @@ CRATES: dict[str, Archive] = {
         "https://static.crates.io/crates/cargo-llvm-lines/cargo-llvm-lines-0.4.48.crate",
         17472,
         "9e55b5486943f5842313e04e3a22ee51c301784dec1101087a88cc5c145930eb",
-    ),
-    "cargo-shear": Archive(
-        "https://static.crates.io/crates/cargo-shear/cargo-shear-1.14.0.crate",
-        81689,
-        "6a9bcb4b513e82026b1e0fedc0a7622654cd726d80559d194ca8c424596b21a8",
     ),
 }
 

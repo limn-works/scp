@@ -30,6 +30,7 @@ const PACKAGE_ROOT = fileURLToPath(new URL("../", import.meta.url));
 const README = join(PACKAGE_ROOT, "README.md");
 const QUICK_START = "Quick Start";
 const ERROR_HANDLING = "Error Handling";
+const NODE_LIST = "Founding a Context with a Node List";
 const FENCE_OPEN = "```typescript\n";
 const FENCE_CLOSE = "\n```\n";
 const SPECIFIER = '"@limn-works/scp-ts"';
@@ -117,5 +118,14 @@ suite.describe("README examples", () => {
     const { stderr, exitCode } = await runReadmeBlock(ERROR_HANDLING);
     expect(exitCode, `the README error example failed:\n${stderr}`).toBe(0);
     expect(stderr).toMatch(/^contextCreate rejected the params: SCP-VALID-7000$/m);
+  }, 60_000);
+
+  // The block rethrows anything that is not a ValidationError, so exit 0 plus
+  // the printed code proves the two-entry list was refused with the count rule.
+  it("the node-list block founds a context and catches the count refusal", async () => {
+    const { stdout, stderr, exitCode } = await runReadmeBlock(NODE_LIST);
+    expect(exitCode, `the README node-list example failed:\n${stderr}`).toBe(0);
+    expect(stdout).toMatch(/^Genesis entries: 3$/m);
+    expect(stdout).toMatch(/^Refused: SCP-VALID-7160$/m);
   }, 60_000);
 });

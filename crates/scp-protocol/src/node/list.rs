@@ -177,7 +177,7 @@ pub struct NodeListConfig {
     /// The current host assignments of the operators that sign, at most one
     /// per operator, each of an operator the set lists.
     pub assignments: Vec<HostAssignment>,
-    /// The bootstrap nodes' URLs, in strictly ascending byte order.
+    /// The list's entry URLs, in strictly ascending byte order.
     pub urls: Vec<NodeUrl>,
 }
 
@@ -548,7 +548,7 @@ impl ReceivedNodeListRecord {
         &self.fields.assignments
     }
 
-    /// The bootstrap nodes' URLs, in ascending byte order.
+    /// The list's entry URLs, in ascending byte order.
     #[must_use]
     pub fn urls(&self) -> &[NodeUrl] {
         &self.fields.urls

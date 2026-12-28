@@ -18,8 +18,10 @@ crate-type = ["cdylib", "rlib"]
 default = []
 # Enables non-production DID formats (did:key:, did:test:) in the underlying
 # driver, mirroring scp-client/scp-mls `testing`. Used by the native-surface
-# integration test, which builds did:key fixtures.
-testing = ["scp-client/testing"]
+# integration test, which builds did:key fixtures, and compiles
+# `WasmScpClient.fromJsUnderTestPointer`, whose pointer comes from the test
+# constructor `NodeListPointer::with_any_address`.
+testing = ["scp-client/testing", "scp-protocol/testing"]
 
 [dependencies]
 # The browser surface is a THIN translation layer over scp-client; it
@@ -84,6 +86,9 @@ wasm-bindgen = { workspace = true }
 js-sys = { workspace = true }
 web-sys = { workspace = true, features = ["console"] }
 serde-wasm-bindgen = { workspace = true }
+# The node-list refresh export resolves a `Promise` (`future_to_promise`),
+# and the cadence runs on `spawn_local` (09-security-model.md §9.6.3).
+wasm-bindgen-futures = { workspace = true }
 # wasm32 randomness + uuid backends, mirroring scp-client/scp-mls so the
 # transitive openmls stack has a getrandom backend under wasm32.
 getrandom = { version = "0.2", features = ["js"] }

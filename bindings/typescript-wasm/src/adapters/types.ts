@@ -35,6 +35,27 @@ export interface JsSocket {
 }
 
 /**
+ * The embedder's port to the browser's node sockets, which the node-list
+ * refresh opens (`09-security-model.md` §9.6.3, "The fetch";
+ * `crates/scp-client-wasm/src/node_list.rs`, `JsNodeSocketPort`).
+ *
+ * The embedder hands every frame the socket opened under `socket` receives
+ * to `handleNodeFrame(socket, frame)` — never to `handleRelayFrame` — and
+ * reports its end through `nodeSocketEnded(socket)`. The browser default
+ * is {@link WebSocketNodeSocketPort}.
+ */
+export interface JsNodeSocketPort {
+  /**
+   * Opens a socket to `url` under the id `socket` and returns its send half,
+   * which MAY buffer frames sent before the socket opens. Throws when it
+   * opens no socket.
+   */
+  open(url: string, socket: bigint): JsSocket;
+  /** Closes the socket opened under `socket`; no end is reported for it. */
+  close(socket: bigint): void;
+}
+
+/**
  * The type of a custody key: `"ed25519"`, `"p256"` (ECDSA P-256 signing) or
  * `"hpke-p256"` (P-256 ECDH for HPKE). The same three strings as the native
  * SDK's `CustodyKeyType`.

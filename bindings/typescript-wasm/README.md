@@ -64,7 +64,7 @@ the first-class `JsSocket` / `JsKeyCustody` / `JsStorage` interfaces:
 
 ### Bring your own socket (`create`)
 
-`ScpBrowserClient.create({ custody, storage, socket })` is the bring-your-own-`JsSocket`
+`ScpBrowserClient.create({ custody, storage, socket, nodeSockets })` is the bring-your-own-`JsSocket`
 path — for a Deno / Workers / `ws` embedder. You own the inbound pump. Do NOT pass the
 managed `WebSocketRelaySocket` here (it would never get attached — `create()` throws
 `SCP-VALID-7026` telling you to use `connect()`); instead wire your own socket's
@@ -83,11 +83,28 @@ const socket = {
   },
 };
 
-const client = ScpBrowserClient.create({ custody, storage, socket });
+// The node-list refresh opens its own sockets through this port. The client
+// owns every page deadline, so the port takes no timer.
+const nodeSockets = new WebSocketNodeSocketPort();
+
+const client = ScpBrowserClient.create({ custody, storage, socket, nodeSockets });
+// Hold the client weakly: an open node socket keeps its handlers alive.
+const held = new WeakRef(client);
+nodeSockets.attach({
+  onFrame: (id, frame) => held.deref()?.handleNodeFrame(id, frame),
+  onEnded: (id) => held.deref()?.nodeSocketEnded(id),
+});
 
 // You own the pump:
 ws.onopen = () => client.resubscribeAll();                  // on EVERY (re)open
 ws.onmessage = (evt) => client.handleRelayFrame(new Uint8Array(evt.data as ArrayBuffer));
+
+// When you are done: the node-list cadence ends, a refresh in flight rejects
+// with SCP-CTX-2159, and the client's node sockets close. Then close the port
+// and your own socket.
+client.close();
+nodeSockets.closeAll();
+ws.close();
 ```
 
 ## Caveats (as-built)

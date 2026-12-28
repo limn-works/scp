@@ -3,7 +3,7 @@
 //! Every SCP context binds its parameters into the MLS group's `group_context`
 //! via a custom extension (IANA private-use type ID `0xFF02`, RFC 9420 §17.3)
 //! whose `ExtensionData` is the RFC 8785 (JCS) canonical-JSON encoding of an
-//! [`ScpContextExtension`]. Because the `group_context` is folded into the MLS
+//! [`ActorContextExtension`]. Because the `group_context` is folded into the MLS
 //! key schedule and the confirmation tag, the committed parameters are
 //! cryptographically bound to the group: they cannot be silently altered after
 //! creation, and any member — including a Welcome-based joiner — reads the same
@@ -11,20 +11,20 @@
 //!
 //! This closes finding **FFI-02**: a joiner must not build authority from
 //! parameters it merely received out-of-band from the (untrusted) caller. It
-//! reads [`ScpContextExtension`] out of `group_context` here and verifies it
+//! reads [`ActorContextExtension`] out of `group_context` here and verifies it
 //! against the context's declared parameters via
-//! [`ScpContextExtension::verify_against`].
+//! [`ActorContextExtension::verify_against`].
 //!
 //! # Layering
 //!
-//! [`ScpContextExtension`] and its canonical encoding / verification predicate
+//! [`ActorContextExtension`] and its canonical encoding / verification predicate
 //! are the pure protocol layer (`scp_protocol::context`). This module is the MLS
 //! glue: it wraps the canonical bytes in an `Extension::Unknown`, attaches it to
 //! a group's `group_context` at creation (via
 //! [`create_group_with_context`](crate::group::create_group_with_context)), and
 //! reads it back off any member's replicated `group_context`
 //! ([`ScpMlsGroup::group_context_extension`]). The creator/joiner orchestration
-//! (deciding *which* [`ScpContextExtension`] to commit and calling
+//! (deciding *which* [`ActorContextExtension`] to commit and calling
 //! `verify_against`) lives in `scp-runtime`.
 //!
 //! # Extension type ID
@@ -60,23 +60,26 @@
 use openmls::group::GroupContext;
 use openmls::prelude::*;
 
-use scp_protocol::context::{SCP_CONTEXT_EXTENSION_TYPE_ID, ScpContextExtension};
+use scp_protocol::context::{
+    ActorContextExtension, RunningFields, SCP_CONTEXT_EXTENSION_TYPE_ID, ScpContextExtension,
+    check_running_fields,
+};
 
 use crate::error::MlsError;
 use crate::group::ScpMlsGroup;
 
 /// Builds an `Extension::Unknown` for the `scp_context_params` `group_context`
-/// extension from an [`ScpContextExtension`].
+/// extension from an [`ActorContextExtension`].
 ///
 /// The extension's `ExtensionData` is the RFC 8785 (JCS) canonical-JSON encoding
-/// of `ext`, produced by [`ScpContextExtension::to_canonical_bytes`]. The type ID
+/// of `ext`, produced by [`ActorContextExtension::to_canonical_bytes`]. The type ID
 /// is [`SCP_CONTEXT_EXTENSION_TYPE_ID`] (`0xFF02`).
 ///
 /// # Errors
 ///
 /// Returns [`MlsError::ExtensionError`] if the extension cannot be canonically
 /// serialized.
-pub fn make_context_params_extension(ext: &ScpContextExtension) -> Result<Extension, MlsError> {
+pub fn make_context_params_extension(ext: &ActorContextExtension) -> Result<Extension, MlsError> {
     let bytes = ext.to_canonical_bytes().map_err(|e| {
         MlsError::ExtensionError(format!("encoding scp_context_params extension: {e}"))
     })?;
@@ -96,20 +99,20 @@ pub fn make_context_params_extension(ext: &ScpContextExtension) -> Result<Extens
 /// serialized, or if the single-element extension set cannot be constructed
 /// (e.g. `0xFF02` is somehow not valid in a `group_context`).
 pub fn group_context_extensions(
-    ext: &ScpContextExtension,
+    ext: &ActorContextExtension,
 ) -> Result<Extensions<GroupContext>, MlsError> {
     let extension = make_context_params_extension(ext)?;
     Extensions::<GroupContext>::single(extension)
         .map_err(|e| MlsError::ExtensionError(format!("building group_context extension set: {e}")))
 }
 
-/// Extracts the [`ScpContextExtension`] from a group's `group_context` extension
+/// Extracts the [`ActorContextExtension`] from a group's `group_context` extension
 /// set, if the `scp_context_params` (`0xFF02`) extension is present.
 ///
 /// Returns `Ok(None)` when the extension is absent (e.g. a wrapping-key-only
 /// group created before context binding was wired). Returns an error only when
 /// the `0xFF02` extension *is* present but its `ExtensionData` is not the
-/// canonical encoding of an [`ScpContextExtension`].
+/// canonical encoding of an [`ActorContextExtension`].
 ///
 /// # Errors
 ///
@@ -119,26 +122,59 @@ pub fn group_context_extensions(
 /// decoding.
 pub fn extract_context_params(
     exts: &Extensions<GroupContext>,
-) -> Result<Option<ScpContextExtension>, MlsError> {
+) -> Result<Option<ActorContextExtension>, MlsError> {
     match exts.unknown(SCP_CONTEXT_EXTENSION_TYPE_ID) {
         None => Ok(None),
         Some(unknown) => {
-            let ext = ScpContextExtension::from_canonical_bytes(&unknown.0)
+            let ext = ActorContextExtension::from_canonical_bytes(&unknown.0)
                 .map_err(crate::ContextExtensionRefusal::Undecodable)?;
             Ok(Some(ext))
         }
     }
 }
 
+/// Rule 11's running-context check of a received Commit, before merge
+/// (`05-contexts.md` §5.13.3 rule 11, §5.16.3 "Reserved fields").
+///
+/// The `0xFF02` extension of `proposed`, the extensions the Commit's
+/// `GroupContextExtensions` proposal carries, decodes as the spec
+/// [`ScpContextExtension`] and commits the running-context members
+/// `expected` holds, which
+/// [`expected_running_fields`](scp_protocol::context::expected_running_fields)
+/// derives for that Commit. The member client and the running context call
+/// it before they merge or order a Commit.
+///
+/// # Errors
+///
+/// [`MlsError::ContextExtensionRefused`] with
+/// [`ContextExtensionRefusal::Removed`](crate::ContextExtensionRefusal::Removed)
+/// when `proposed` carries no `0xFF02` extension,
+/// [`ContextExtensionRefusal::Undecodable`](crate::ContextExtensionRefusal::Undecodable)
+/// when it does not decode, or
+/// [`ContextExtensionRefusal::RunningFields`](crate::ContextExtensionRefusal::RunningFields)
+/// naming the first member that differs.
+pub fn check_commit_running_fields(
+    expected: &RunningFields,
+    proposed: &Extensions<GroupContext>,
+) -> Result<(), MlsError> {
+    let data = proposed
+        .unknown(SCP_CONTEXT_EXTENSION_TYPE_ID)
+        .ok_or(crate::ContextExtensionRefusal::Removed)?;
+    let extension = ScpContextExtension::from_canonical_bytes(&data.0)
+        .map_err(crate::ContextExtensionRefusal::Undecodable)?;
+    check_running_fields(expected, &extension.running_fields())
+        .map_err(|error| crate::ContextExtensionRefusal::RunningFields(error).into())
+}
+
 impl ScpMlsGroup {
-    /// Reads the [`ScpContextExtension`] committed into this group's
+    /// Reads the [`ActorContextExtension`] committed into this group's
     /// `group_context`, if present.
     ///
     /// This is the joiner's (and any member's) read path: it inspects the
     /// replicated `group_context` extensions — the same bytes the creator
     /// committed and that every member's key schedule is bound to — and decodes
     /// the `scp_context_params` (`0xFF02`) extension. The `scp-runtime` layer
-    /// then calls [`ScpContextExtension::verify_against`] to check the committed
+    /// then calls [`ActorContextExtension::verify_against`] to check the committed
     /// parameters against the context's declared identity and parameters
     /// (spec §5.13.3, finding FFI-02).
     ///
@@ -152,7 +188,7 @@ impl ScpMlsGroup {
     /// [`ContextExtensionRefusal::Undecodable`](crate::ContextExtensionRefusal::Undecodable)
     /// if the `0xFF02` extension is present but its payload fails canonical
     /// decoding.
-    pub fn group_context_extension(&self) -> Result<Option<ScpContextExtension>, MlsError> {
+    pub fn group_context_extension(&self) -> Result<Option<ActorContextExtension>, MlsError> {
         let exts = self.inner()?.extensions();
         extract_context_params(exts)
     }
@@ -172,7 +208,7 @@ mod tests {
     use scp_did::DID;
     use scp_protocol::context::params::{CeilingPolicy, ContextMode};
     use scp_protocol::context::roles::{Capability, CapabilityCeiling};
-    use scp_protocol::context::{GovernanceModelConfig, ScpContextExtension};
+    use scp_protocol::context::{ActorContextExtension, GovernanceModelConfig};
 
     /// The empty governance leaf block every test Commit here carries.
     const EMPTY_BLOCK: crate::GovernanceLeafBlockInput<'static> =
@@ -191,7 +227,7 @@ mod tests {
         .unwrap()
     }
 
-    fn sample_context_extension(context_id: &str) -> ScpContextExtension {
+    fn sample_context_extension(context_id: &str) -> ActorContextExtension {
         let governance = GovernanceModelConfig::Threshold {
             signers: vec![
                 DID::from("did:dht:z6MkAlice".to_owned()),
@@ -201,7 +237,7 @@ mod tests {
             voting_window_secs: 86_400,
         };
         let ceiling = CapabilityCeiling::new([Capability::MessagesRead, Capability::MessagesWrite]);
-        ScpContextExtension::for_root(scp_protocol::context::ScpContextGenesis {
+        ActorContextExtension::for_root(scp_protocol::context::ScpContextGenesis {
             context_id: context_id.to_owned(),
             creator_did: DID::from("did:dht:z6MkAlice".to_owned()),
             creation_timestamp_secs: 1_700_000_000,
@@ -284,7 +320,7 @@ mod tests {
         assert_eq!(
             read_back,
             Some(ctx_ext),
-            "creator's group_context must contain the committed ScpContextExtension"
+            "creator's group_context must contain the committed ActorContextExtension"
         );
     }
 
@@ -397,7 +433,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// AC (rules 1/2 substrate): a Welcome-based joiner reads the *same*
-    /// [`ScpContextExtension`] the creator committed into `group_context`,
+    /// [`ActorContextExtension`] the creator committed into `group_context`,
     /// byte-identical.
     #[test]
     fn context_extension_survives_welcome_join() {
@@ -438,7 +474,7 @@ mod tests {
         assert_eq!(
             bob_read,
             Some(ctx_ext.clone()),
-            "joiner must read the creator's committed ScpContextExtension"
+            "joiner must read the creator's committed ActorContextExtension"
         );
 
         // And it is byte-identical to the creator's own view.
@@ -579,7 +615,7 @@ mod tests {
     #[test]
     fn a_group_whose_creation_timestamp_exceeds_two_to_the_53_minus_one_does_not_read() {
         let over = scp_protocol::context::MAX_CREATION_TIMESTAMP_SECS + 1;
-        let ext = ScpContextExtension {
+        let ext = ActorContextExtension {
             creation_timestamp_secs: over,
             ..sample_context_extension("ctx:big-t0")
         };
@@ -647,7 +683,7 @@ mod tests {
     /// keeps his epoch and his group context's extension.
     fn assert_bob_refuses(
         context_id: &str,
-        change: Option<fn(&mut ScpContextExtension)>,
+        change: Option<fn(&mut ActorContextExtension)>,
         expected: &str,
     ) {
         let (mut alice, mut bob) = rule_11_pair(context_id);
@@ -833,5 +869,119 @@ mod tests {
         crate::encrypt::decrypt_with_sender_did(&mut bob, &commit).unwrap();
         assert_eq!(bob.epoch().unwrap(), 2);
         assert_eq!(bob.group_context_extension().unwrap(), Some(proposed));
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 11's running-context check
+    // -----------------------------------------------------------------------
+
+    /// A spec extension whose running-context members are `fields`.
+    fn spec_extension(fields: &RunningFields) -> ScpContextExtension {
+        ScpContextExtension {
+            context_id: scp_protocol::context::genesis::context_id(&fields.genesis_hash),
+            genesis_hash: fields.genesis_hash,
+            context_leaf_index: fields.context_leaf_index,
+            context_leaf_key: fields.context_leaf_key,
+            join_key_hash: fields.join_key_hash,
+            operator_set_hash: fields.operator_set_hash,
+            creator_did: scp_did::Identifier::from_bytes([0x21; 32]),
+            creation_timestamp_secs: 1_700_000_000,
+            ttl_secs: Some(3600),
+            promotion_policy: 0,
+            context_mode: 0,
+            governance_policy_hash: [0x01; 32],
+            ceiling_policy: 0,
+            ceiling_hash: [0x02; 32],
+            economic_policy_hash: [0x03; 32],
+            governance_state_hash: [0x04; 32],
+            log_head_hash: [0x05; 32],
+            binding_epoch: 0,
+            governance_epoch: fields.governance_epoch,
+            governance_actor: fields.governance_actor,
+            context_update_run: fields.context_update_run,
+            key_positions_hash: [0x06; 32],
+            parent_context_ids: Vec::new(),
+            parent_governance_hash: None,
+        }
+    }
+
+    fn running_fields() -> RunningFields {
+        RunningFields {
+            genesis_hash: [0x61; 32],
+            context_leaf_index: 0,
+            context_leaf_key: scp_protocol::context::ContextLeafKey::from(
+                &scp_crypto::p256::P256PublicKey::from_sec1(
+                    &scp_crypto::p256::testing::valid_uncompressed_point(0xAB),
+                )
+                .unwrap(),
+            ),
+            join_key_hash: [0x4a; 32],
+            operator_set_hash: [0x51; 32],
+            governance_epoch: 2,
+            governance_actor: Some(scp_did::Identifier::from_bytes([0x22; 32])),
+            context_update_run: 0,
+        }
+    }
+
+    fn proposal(extension: &ScpContextExtension) -> Extensions<GroupContext> {
+        Extensions::<GroupContext>::single(Extension::Unknown(
+            SCP_CONTEXT_EXTENSION_TYPE_ID,
+            UnknownExtension(extension.to_canonical_bytes().unwrap()),
+        ))
+        .unwrap()
+    }
+
+    /// A proposal whose running-context members are the expected ones
+    /// passes; one that changes `operator_set_hash`, a reserved field, is
+    /// refused with a typed rejection naming it.
+    #[test]
+    fn the_running_context_check_refuses_a_changed_reserved_field() {
+        let expected = running_fields();
+        assert!(
+            check_commit_running_fields(&expected, &proposal(&spec_extension(&expected))).is_ok()
+        );
+        let changed = RunningFields {
+            operator_set_hash: [0x52; 32],
+            ..expected
+        };
+        let refused = check_commit_running_fields(&expected, &proposal(&spec_extension(&changed)));
+        assert!(
+            matches!(
+                refused,
+                Err(MlsError::ContextExtensionRefused(
+                    crate::ContextExtensionRefusal::RunningFields(
+                        scp_protocol::context::RunningFieldError {
+                            field: scp_protocol::context::RunningField::OperatorSetHash
+                        }
+                    )
+                ))
+            ),
+            "{refused:?}"
+        );
+    }
+
+    /// A proposal with no `0xFF02` extension, or one that does not decode as
+    /// the spec extension, is refused.
+    #[test]
+    fn the_running_context_check_refuses_an_absent_or_undecodable_extension() {
+        let expected = running_fields();
+        assert!(matches!(
+            check_commit_running_fields(&expected, &Extensions::<GroupContext>::default()),
+            Err(MlsError::ContextExtensionRefused(
+                crate::ContextExtensionRefusal::Removed
+            ))
+        ));
+        let shipped = Extensions::<GroupContext>::single(
+            make_context_params_extension(&sample_context_extension("ctx:shipped")).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            check_commit_running_fields(&expected, &shipped),
+            Err(MlsError::ContextExtensionRefused(
+                crate::ContextExtensionRefusal::Undecodable(
+                    scp_protocol::context::ScpContextBindingError::DeserializationFailed(_)
+                )
+            ))
+        ));
     }
 }

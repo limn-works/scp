@@ -15,15 +15,32 @@
 # with `CARGO_NET_RETRY=10`, and a failed attempt is retried with backoff, four attempts in
 # all.
 #
-# WHY OFFLINE FIRST. When rust-cache restored every package the lockfile names, an offline
-# `cargo fetch` unpacks them and exits 0, and the step makes no network request at all. When
-# one is missing it fails in under a second, and the attempts above follow.
+# WHY NOTHING IS UNPACKED WHEN EVERYTHING IS THERE. A restored cargo home usually holds the
+# `.crate` archive of every package the lockfile names. `cargo fetch` then unpacks them all,
+# other platforms' included, before the job compiles anything: 12 to 14 s on a macOS runner.
+# So this script first checks that each archive is on disk, and that cargo resolves the
+# lockfile offline from the index and the git dependencies (`cargo update --workspace
+# --locked`, which unpacks nothing and fails when the lockfile is out of date; with
+# `--dry-run` it would exit 0 there). When both hold it stops
+# there, and each later cargo command unpacks only the packages it uses. A job whose later
+# commands cannot write the cargo home sets CARGO_FETCH_UNPACK=all and gets every package
+# unpacked. When something is missing, an offline `cargo fetch` and then the attempts above
+# follow.
 #
 # WHY AN ATTEMPT HAS A TIME LIMIT. A connection that opens and then sends nothing ends no
 # request, so cargo's own retries never start: on 2026-12-27 the clone of openmls held job
 # `Rust / fmt` for 311 s. The first attempt is stopped after 90 s, the second after 180 s
 # and the third after 360 s. The last has no limit, so a slow network still finishes. A
 # stopped attempt keeps the packages it downloaded.
+#
+# WHY GIT DEPENDENCIES COME FIRST, ONE COMMIT EACH. For a `git` dependency cargo clones the
+# whole repository, every branch and tag: 317 MB for openmls, 27 s on a quick connection and
+# more than 280 s in job `Docker / relay and node image (scp-node)` of run 52182469916, whose
+# first two attempts were stopped part way. Cargo clones nothing when its git database already
+# holds the locked commit, so before the first attempt `git` fetches that commit alone, 2 s.
+# Cargo names the database directory with a hash of its own, so a cargo whose git can reach
+# no server creates the empty directory first. When any of this fails, or the machine has no
+# git, cargo clones as before.
 #
 # WHY OFFLINE AFTERWARDS. After the fetch, every package the lockfile names is on disk, and
 # `CARGO_NET_OFFLINE=true` makes cargo read only that copy. The variable goes to
@@ -73,6 +90,8 @@
 #                                       each later one (default 10, so 10, 20, 40).
 #   CARGO_FETCH_ATTEMPT_SECONDS         seconds the first attempt may take, doubling for the
 #                                       second and third (default 90, so 90, 180, 360).
+#   CARGO_FETCH_UNPACK                  `all` unpacks every package in this step; empty (the
+#                                       default) leaves it to the commands that use them.
 set -euo pipefail
 
 ATTEMPTS=4
@@ -151,6 +170,26 @@ run_for() {
     fi
 }
 
+unpack=${CARGO_FETCH_UNPACK:-}
+if [[ -n $unpack && $unpack != all ]]; then
+    error "CARGO_FETCH_UNPACK=$unpack is neither empty nor 'all', so this step fetched nothing."
+    exit 2
+fi
+
+# Succeeds when the cargo home holds a non-empty archive of every registry package that
+# the Cargo.lock in the current directory names.
+archives_present() {
+    local archive caches=("$cargo_home"/registry/cache/*/)
+    # One registry, so one directory of archives; a second would need each package's own.
+    [[ ${#caches[@]} -eq 1 && -d ${caches[0]} ]] || return 1
+    while IFS= read -r archive; do
+        [[ -s ${caches[0]}$archive ]] || return 1
+    done < <(tr -d '\r' < Cargo.lock | awk -F'"' '
+        /^name = / {name = $2}
+        /^version = / {version = $2}
+        /^source = "registry\+/ {print name "-" version ".crate"}')
+}
+
 cargo_cmd=(cargo)
 if [[ -n $toolchain ]]; then cargo_cmd+=("+$toolchain"); fi
 
@@ -162,14 +201,51 @@ $version"
     exit 1
 fi
 
+# Puts the one commit Cargo.lock names for each git dependency into cargo's git database.
+# Returns nonzero as soon as a step fails; the caller ignores that, because the fetch after
+# it downloads whatever is missing.
+seed_git_commits() {
+    local source url commit name database directories
+    command -v git >/dev/null || return 1
+    while read -r source; do
+        url=${source%%[?#]*}
+        commit=${source##*#}
+        name=$(basename "$url" .git)
+        # A pattern that matches nothing stays as written, which -d rejects.
+        directories=("$cargo_home/git/db/$name"-*)
+        if [[ ! -d ${directories[0]} ]]; then
+            # Every https URL becomes a path that does not exist, so git fails at once and
+            # cargo, having created the database, stops there.
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.file:///nonexistent/.insteadOf GIT_CONFIG_VALUE_0=https:// \
+                CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_NET_RETRY=0 \
+                run_for 20 "${cargo_cmd[@]}" fetch --locked >/dev/null 2>&1 || true
+            directories=("$cargo_home/git/db/$name"-*)
+        fi
+        # Two directories of one name are two repositories, and nothing here tells them apart.
+        [[ ${#directories[@]} -eq 1 && -d ${directories[0]} ]] || return 1
+        database=${directories[0]}
+        git -C "$database" cat-file -e "$commit^{commit}" 2>/dev/null && continue
+        GIT_TERMINAL_PROMPT=0 run_for 20 git -C "$database" fetch --quiet --no-tags --depth 1 \
+            "$url" "+$commit:refs/commit/$commit" || return 1
+        printf 'cargo-fetch: fetched commit %s of %s without the rest of its history\n' "$commit" "$url"
+    done < <(sed -n 's/^source = "git+\(https:.*#[0-9a-f]\{40\}\)"$/\1/p' Cargo.lock | sort -u)
+}
+
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 
 attempt=1
 status=0
 fetched="attempt"
-if CARGO_NET_OFFLINE=true "${cargo_cmd[@]}" fetch --locked >"$log" 2>&1; then
+proven=""
+if [[ -z $unpack ]] && archives_present &&
+    CARGO_NET_OFFLINE=true "${cargo_cmd[@]}" update --workspace --locked >"$log" 2>&1; then
     fetched=""
+    proven="yes"
+elif CARGO_NET_OFFLINE=true "${cargo_cmd[@]}" fetch --locked >"$log" 2>&1; then
+    fetched=""
+else
+    seed_git_commits || echo "cargo-fetch: not every git dependency's commit could be fetched alone; cargo clones what is missing"
 fi
 while [[ -n $fetched ]]; do
     printf 'cargo-fetch: attempt %d of %d: %s fetch --locked in %s (%s)\n' \
@@ -197,7 +273,7 @@ $chain"
     attempt=$(( attempt + 1 ))
 done
 
-if ! CARGO_NET_OFFLINE=true "${cargo_cmd[@]}" metadata --locked --all-features --format-version 1 >/dev/null 2>"$log"; then
+if [[ -z $proven ]] && ! CARGO_NET_OFFLINE=true "${cargo_cmd[@]}" metadata --locked --all-features --format-version 1 >/dev/null 2>"$log"; then
     error "${cargo_cmd[*]} fetch --locked succeeded in $directory, but an offline \`cargo metadata --locked --all-features\` there failed, so a later cargo command would reach for the network. cargo's error:
 $(cat "$log")"
     exit 1
@@ -207,6 +283,8 @@ printf 'cargo-home=%s\n' "$cargo_home" >> "$GITHUB_OUTPUT"
 printf 'CARGO_NET_OFFLINE=true\n' >> "$GITHUB_ENV"
 if [[ -n $fetched ]]; then
     source="fetched on attempt $attempt of $ATTEMPTS"
+elif [[ -n $proven ]]; then
+    source="is complete in the restored cargo home, with no network request and nothing unpacked yet"
 else
     source="unpacked from the restored cargo home, with no network request"
 fi

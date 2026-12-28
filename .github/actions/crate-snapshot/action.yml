@@ -23,6 +23,10 @@ inputs:
     description: Set to `true` to return at once and leave ./.github/actions/crate-snapshot-finish to wait.
     required: false
     default: "false"
+  toolchain-file:
+    description: The file that names the toolchain ./.github/actions/rust-toolchain installs next.
+    required: false
+    default: rust-toolchain.toml
 runs:
   using: composite
   steps:
@@ -33,7 +37,8 @@ runs:
         SNAPSHOT_LEG: ${{ inputs.leg || join(matrix.*, '-') }}
         SNAPSHOT_ARTIFACTS: ${{ inputs.artifacts }}
         SNAPSHOT_BACKGROUND: ${{ inputs.background }}
+        SNAPSHOT_TOOLCHAIN: ${{ inputs.toolchain-file }}
       run: |
         options=()
         if [ "$SNAPSHOT_BACKGROUND" = true ]; then options+=(--background); fi
-        python3 scripts/ci-crate-snapshot.py restore ${options[@]+"${options[@]}"} --name "$GITHUB_JOB${SNAPSHOT_LEG:+-$SNAPSHOT_LEG}" --artifacts "$SNAPSHOT_ARTIFACTS"
+        python3 scripts/ci-crate-snapshot.py restore ${options[@]+"${options[@]}"} --name "$GITHUB_JOB${SNAPSHOT_LEG:+-$SNAPSHOT_LEG}" --artifacts "$SNAPSHOT_ARTIFACTS" --toolchain-file "$SNAPSHOT_TOOLCHAIN"

@@ -318,6 +318,8 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
                     ("read_policy", OK),
                     ("node_list", Accepts::Answer("Some(..)")),
                     ("observe", OK),
+                    ("publish", OK),
+                    ("publish_service_record", OK),
                 ],
             },
             RegisteredTrait {

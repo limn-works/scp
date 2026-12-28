@@ -53,8 +53,10 @@ WORKDIR /app
 # Build-script dependencies of `scp-relay` and `scp-node` that the slim image omits:
 # `aws-lc-sys` runs cmake, `ring` runs perl, and `libsqlite3-sys` compiles SQLCipher,
 # whose amalgamation includes <openssl/crypto.h> and links against libcrypto.
+# cargo-fetch.sh downloads one commit of openmls with git; without git, cargo clones the
+# whole repository.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends cmake perl pkg-config libssl-dev \
+    && apt-get install -y --no-install-recommends cmake git perl pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 # Copy the pin before the first cargo command, so rustup installs the pinned compiler
 # here and every stage inheriting from `toolchain` finds it already present. This layer

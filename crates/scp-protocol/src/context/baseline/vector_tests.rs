@@ -8,11 +8,11 @@ use super::*;
 use crate::context::chain::{ChainItem, item_hash};
 use crate::context::context_record::ContextRecord;
 use crate::context::submission::{ItemBytes, ItemKind};
+use crate::context::test_fixtures::specs::SPEC_25;
 use crate::context::test_fixtures::{
     fixture, spec_block, spec_bytes, vector_101_genesis_hash, vector_111_signers,
 };
 use crate::test_kel::TestResult;
-use spec_25::section;
 
 /// The header of the frame Vector 122 prints.
 const FRAME: &str = "baseline frame, position 2 (3061 bytes):";
@@ -30,27 +30,16 @@ const NAMES: [&str; 9] = [
     "operator_set",
 ];
 
-/// Spec 25's sections, for a value printed under a header other vectors
-/// repeat. The module carries its own `#[cfg(test)]`, so the spec read sits
-/// in a test module the CI's prose routing finds by reading this file.
-#[cfg(test)]
-mod spec_25 {
-    use crate::test_kel::TestResult;
-
-    /// Spec 25, read for the sections of Vectors 101, 102 and 111.
-    const SPEC_25: &str = include_str!("../../../../../.docs/specs/25-test-vectors.md");
-
-    /// The text of the spec 25 section headed `### {title}`, up to the next
-    /// heading.
-    pub(super) fn section(title: &str) -> TestResult<&'static str> {
-        let heading = format!("\n### {title}\n");
-        let start = SPEC_25
-            .find(&heading)
-            .ok_or_else(|| format!("spec 25 has no section {title:?}"))?
-            + heading.len();
-        let rest = &SPEC_25[start..];
-        Ok(&rest[..rest.find("\n#").unwrap_or(rest.len())])
-    }
+/// The text of the spec 25 section headed `### {title}`, up to the next
+/// heading, for a value printed under a header other vectors repeat.
+fn section(title: &str) -> TestResult<&'static str> {
+    let heading = format!("\n### {title}\n");
+    let start = SPEC_25
+        .find(&heading)
+        .ok_or_else(|| format!("spec 25 has no section {title:?}"))?
+        + heading.len();
+    let rest = &SPEC_25[start..];
+    Ok(&rest[..rest.find("\n#").unwrap_or(rest.len())])
 }
 
 /// The hexadecimal bytes under the first line `header` of `text`, each

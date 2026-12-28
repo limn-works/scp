@@ -214,6 +214,42 @@
       "reason": "Getter for the pseudonym rotation policy on the PyContextParams value type (spec 09 \u00a79.10.4.1)."
     },
     {
+      "name": "node_list",
+      "path": "crates/scp-ffi/src/context.rs",
+      "kind": "getter",
+      "reason": "Getter for the genesis member node_list on the PyContextParams value type (spec 05 \u00a75.12.3.5)."
+    },
+    {
+      "name": "entries",
+      "path": "crates/scp-ffi/src/context.rs",
+      "kind": "getter",
+      "reason": "Getter for the entries of a node list on the PyNodeList value type (spec 05 \u00a75.12.3.5)."
+    },
+    {
+      "name": "bootstrap",
+      "path": "crates/scp-ffi/src/context.rs",
+      "kind": "getter",
+      "reason": "Getter for the bootstrap URLs of a node list on the PyNodeList value type (spec 05 \u00a75.12.3.5)."
+    },
+    {
+      "name": "genesis",
+      "path": "crates/scp-ffi/src/context.rs",
+      "kind": "getter",
+      "reason": "Getter for the genesis node list on the PyContextNodeLists result type that context_node_list returns."
+    },
+    {
+      "name": "in_force",
+      "path": "crates/scp-ffi/src/context.rs",
+      "kind": "getter",
+      "reason": "Getter for the governance-state node list in force on the PyContextNodeLists result type that context_node_list returns (spec 05 \u00a75.13.3)."
+    },
+    {
+      "name": "params_hash",
+      "path": "crates/scp-ffi/src/context.rs",
+      "kind": "getter",
+      "reason": "Getter for params_hash on the PyContextNodeLists result type that context_node_list returns (spec 05 \u00a75.12.3.5)."
+    },
+    {
       "name": "roles",
       "path": "crates/scp-ffi/src/context.rs",
       "kind": "getter",

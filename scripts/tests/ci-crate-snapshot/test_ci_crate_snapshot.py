@@ -15,6 +15,7 @@ import tempfile
 import threading
 import unittest
 import unittest.mock
+import urllib.error
 import zipfile
 
 import yaml
@@ -157,8 +158,11 @@ class GitHub(http.server.ThreadingHTTPServer):
         self.head = {"ref": "topic/x", "repo": {"full_name": "o/r"}}
         self.tokens_at_storage = []
         self.requests = []
+        self.ranges = True
+        self.parts = []
         self.position = "ahead"
         self.unreadable = "/none"
+        self.newest = "crate-snapshot-test-app"
         if archive:
             self.hold(5, archive)
         threading.Thread(target=self.serve_forever, daemon=True).start()
@@ -189,7 +193,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.answer(500)
         elif self.path.startswith("/storage/"):
             self.server.tokens_at_storage.append(self.headers.get("Authorization"))
-            self.answer(200, self.server.zips[int(self.path.removeprefix("/storage/"))])
+            held = self.server.zips[int(self.path.removeprefix("/storage/"))]
+            asked = re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
+            if asked is None or not self.server.ranges:
+                self.answer(200, held)
+                return
+            first, last = int(asked[1]), min(int(asked[2]), len(held) - 1)
+            self.server.parts.append((first, last))
+            self.answer(206, held[first : last + 1], **{"Content-Range": f"bytes {first}-{last}/{len(held)}"})
         elif match := re.fullmatch(r"/repos/o/r/actions/artifacts/(\d+)/zip", self.path):
             self.answer(302, Location=f"{self.server.url}/storage/{match[1]}")
         elif self.path == "/repos/o/r/pulls/12":
@@ -212,7 +223,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 {"id": 5, "head_sha": "def", "conclusion": "cancelled"},
                 {"id": 4, "head_sha": "abc", "conclusion": None},
                 {"id": 3, "head_sha": "abc", "conclusion": "success", "event": "merge_group"},
-                {"id": 2, "head_sha": "old", "conclusion": "success"},
+                *({"id": older, "head_sha": "abc", "conclusion": "success"} for older in (2, *range(100, 110))),
             ]
             self.answer(200, json.dumps({"workflow_runs": runs}).encode())
         elif self.path.startswith("/repos/o/r/compare/abc...refs/heads/main?"):
@@ -220,7 +231,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path.startswith("/repos/o/r/actions/runs/5/artifacts?"):
             self.answer(200, json.dumps({"artifacts": []}).encode())
         elif self.path.startswith("/repos/o/r/actions/runs/4/artifacts?"):
-            uploaded = {"name": "crate-snapshot-test-app", "id": 5, "expired": False}
+            uploaded = {"name": self.server.newest, "id": 5, "expired": False}
+            self.answer(200, json.dumps({"artifacts": [uploaded]}).encode())
+        elif self.path.startswith("/repos/o/r/actions/runs/2/artifacts?"):
+            uploaded = {"name": "crate-snapshot-retired", "id": 2, "expired": False}
             self.answer(200, json.dumps({"artifacts": [uploaded]}).encode())
         elif self.path.startswith("/repos/o/r/actions/runs/3/artifacts?"):
             artifacts = [
@@ -241,15 +255,55 @@ def run_script(server: GitHub, root: pathlib.Path, *arguments: str, ref: str = "
     )
 
 
-EMPTY_MAP = {"main": {}, "pull request": {}}
+# What `restore --background` tells ./.github/actions/rust-toolchain.
+STARTED = "TOOLCHAIN_RESTORE_STARTED=rust-toolchain.toml\n"
+EMPTY_MAP = {"main": {}, "pull request": {}, "links": {}}
+
+
+class Transfer(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(unittest.mock.patch.object(snapshot, "DOWNLOAD_PART", 100))
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.packed = pathlib.Path(scratch.name, "artifact.zip")
+        self.server = GitHub(None)
+        self.location = f"{self.server.url}/storage/5"
+
+    def test_parts_of_any_size_make_the_whole_file(self):
+        for size in (1, 99, 100, 101, 2050):
+            with self.subTest(size=size):
+                self.server.parts.clear()
+                self.server.zips[5] = os.urandom(size)
+                snapshot.transfer(self.location, self.packed)
+                self.assertEqual(self.packed.read_bytes(), self.server.zips[5])
+                self.assertEqual(len(self.server.parts), -(-size // 100))
+
+    def test_a_server_without_ranges_sends_the_whole_file_once(self):
+        self.server.ranges = False
+        self.server.zips[5] = os.urandom(2050)
+        snapshot.transfer(self.location, self.packed)
+        self.assertEqual(self.packed.read_bytes(), self.server.zips[5])
+        self.assertEqual(self.server.requests, ["/storage/5"])
+
+    def test_a_part_that_fails_fails_the_download(self):
+        self.server.zips[5] = os.urandom(2050)
+        whole = snapshot.ranged
+
+        def one_missing(location, first, last):
+            return whole(location.replace("/storage/5", "/absent") if first == 1000 else location, first, last)
+
+        with unittest.mock.patch.object(snapshot, "ranged", one_missing), self.assertRaises(urllib.error.HTTPError):
+            snapshot.transfer(self.location, self.packed)
 
 
 class Locate(unittest.TestCase):
     def test_it_maps_each_leg_to_its_newest_live_archive(self):
         server = GitHub(None)
         answer = run_script(server, ROOT, "locate")
-        self.assertEqual(json.loads(answer.stdout), {"main": {"test-app": 5, "slow": 9}, "pull request": {}})
-        self.assertFalse([path for path in server.requests if "/runs/2/" in path])
+        self.assertEqual(json.loads(answer.stdout), EMPTY_MAP | {"main": {"test-app": 5, "slow": 9}})
+        # Run 3 uploaded every leg, so run 2 beside it gives nothing and no later batch is read.
+        self.assertIn("/repos/o/r/actions/runs/2/artifacts?per_page=100", server.requests)
+        self.assertFalse([path for path in server.requests if "/runs/109/" in path])
         self.assertIn("event=merge_group", server.requests[0])
 
     def test_a_run_of_a_commit_outside_main_is_refused(self):
@@ -271,7 +325,7 @@ class Locate(unittest.TestCase):
         server = GitHub(None)
         server.unreadable = "/repos/o/r/actions/runs/3/artifacts?"
         answer = run_script(server, ROOT, "locate")
-        self.assertEqual(json.loads(answer.stdout), EMPTY_MAP | {"main": {"test-app": 5}})
+        self.assertEqual(json.loads(answer.stdout), EMPTY_MAP | {"main": {"test-app": 5, "retired": 2}})
 
     def test_a_pull_request_and_its_queue_run_find_its_own_runs_archives(self):
         for ref in ("refs/pull/12/merge", "refs/heads/gh-readonly-queue/main/pr-12-0123abcd"):
@@ -280,12 +334,18 @@ class Locate(unittest.TestCase):
                 self.assertEqual(json.loads(answer.stdout)["pull request"], {"test-app": 221, "slow": 212, "mac": 241})
                 self.assertIn("skipped workflow run 23", answer.stderr)
 
+    def test_a_toolchain_archive_comes_with_its_storage_url(self):
+        server = GitHub(None)
+        server.newest = "crate-snapshot-toolchain-1.2.3-Linux-X64"
+        answer = json.loads(run_script(server, ROOT, "locate").stdout)
+        self.assertEqual(answer["links"], {"toolchain-1.2.3-Linux-X64": f"{server.url}/storage/5"})
+
     def test_a_forks_pull_request_finds_only_mains(self):
         for repository in ({"full_name": "fork/r"}, None):
             server = GitHub(None)
             server.head = {"ref": "topic/x", "repo": repository}
             answer = run_script(server, ROOT, "locate", ref="refs/pull/12/merge")
-            self.assertEqual(json.loads(answer.stdout), {"main": {"test-app": 5, "slow": 9}, "pull request": {}})
+            self.assertEqual(json.loads(answer.stdout), EMPTY_MAP | {"main": {"test-app": 5, "slow": 9}})
 
 
 class SaveAndRestore(unittest.TestCase):
@@ -369,6 +429,18 @@ class SaveAndRestore(unittest.TestCase):
         workflow.write_text(workflow.read_text().replace("echo ready", "echo changed"))
         self.assertIn("the archive of main stays packed, because its build had another job", self.restore(server=self.tree_server))
         self.assertEqual(self.rebuilt() - ALWAYS_BUILT, {"base", "middle"})
+
+    def test_a_comment_or_a_time_limit_in_the_job_leaves_a_whole_target_directory_usable(self):
+        workflow = self.checkout / "ci.yml"
+        workflow.write_text(workflow.read_text().replace("    steps:", "    # Why.\n    timeout-minutes: 7\n    steps:"))
+        self.assertIn("package(s) differ", self.restore(server=self.tree_server))
+
+    def test_only_an_action_that_can_change_a_c_build_counts(self):
+        steps = "".join(f"      - uses: ./.github/actions/{name}\n" for name in ("rust-toolchain", "cargo-fetch", "pinned-tool"))
+        workflow = self.checkout / "job.yml"
+        workflow.write_text(f"jobs:\n  test:\n    steps:\n{steps}")
+        blobs = {f".github/actions/{name}/action.yml": name for name in ("rust-toolchain", "cargo-fetch", "pinned-tool", "unused")}
+        self.assertEqual(set(snapshot.surroundings(workflow, "test", blobs)["actions"].values()), {"pinned-tool"})
 
     def test_an_edit_to_another_job_leaves_a_whole_target_directory_usable(self):
         with (self.checkout / "ci.yml").open("a") as workflow:
@@ -624,7 +696,7 @@ class CompleteArchive(unittest.TestCase):
     def test_a_background_restore_leaves_no_third_party_crate_to_compile(self):
         self.script("restore", "--background", "--name", "test-app", "--artifacts", '{"main": {"test-app": 5}}')
         self.assertIn("0 package(s) differ", self.script("finish"))
-        self.assertEqual(self.variables.read_text(), f"CRATE_SNAPSHOT_COMPLETE=true\n{MAIN_HAS_ALL}")
+        self.assertEqual(self.variables.read_text(), f"{STARTED}CRATE_SNAPSHOT_COMPLETE=true\n{MAIN_HAS_ALL}")
         messages = self.cargo("test", "--offline", "-p", "app", "--message-format=json", cwd=self.checkout).stdout
         artifacts = [json.loads(line) for line in messages.splitlines() if '"compiler-artifact"' in line]
         self.assertEqual({a["target"]["name"] for a in artifacts if not a["fresh"]}, {"app"})
@@ -675,12 +747,12 @@ class CompleteArchive(unittest.TestCase):
 
     def edited_library(self) -> list[bool]:
         """Whether each compiled library of `app` holds the text only the edit has."""
-        return [b"edited text" in path.read_bytes() for path in (self.checkout / "target").rglob("libapp-*.rlib")]
+        return [b"edited text" in path.read_bytes() for path in (self.checkout / "target").rglob("libapp-*.rmeta")]
 
     def test_an_absent_snapshot_is_not_complete(self):
         self.script("restore", "--background", "--name", "test-app", "--artifacts", "{}")
         self.assertIn("no archive named test-app exists", self.script("finish"))
-        self.assertFalse(self.variables.exists())
+        self.assertEqual(self.variables.read_text(), STARTED)
 
     def test_a_restore_that_never_ends_is_stopped(self):
         sleeper = subprocess.Popen(["sleep", "60"], start_new_session=True)
@@ -711,7 +783,7 @@ class ScriptedLeg(unittest.TestCase):
                 "scripts/check-examples-compile.sh": "set -e\ncargo run --offline > printed\n"
                 "cargo build --offline --message-format=json > messages\n"
                 "cargo --version > version\n"
-                "wasm-opt version -o copied -O3\n",
+                "wasm-opt version -o copied -O3\nwasm-opt version -o version -O1\n",
                 "scripts/uniffi-bindgen.sh": "#!/bin/sh\nset -e\ncd tools/uniffi-bindgen\ncargo build --offline --quiet\n",
                 "ci.yml": WORKFLOW.replace("crate-snapshot\n", 'crate-snapshot\n        with: {background: "true"}\n').replace(
                     "echo ready", "cargo test --doc --offline\n          bash scripts/check-examples-compile.sh\n          ./scripts/uniffi-bindgen.sh --version"
@@ -752,6 +824,89 @@ class ScriptedLeg(unittest.TestCase):
             self.assertEqual(fresh, {"lib": True, "bin": False})
 
 
+class Toolchain(unittest.TestCase):
+    """A toolchain of one file, archived by a runner and restored by another."""
+
+    NAME = "1.2.3-x86_64-unknown-linux-gnu"
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.base = pathlib.Path(scratch.name).resolve()
+        (self.base / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.2.3"\n')
+        built = self.base / "builder/toolchains" / self.NAME
+        (built / "bin").mkdir(parents=True)
+        (built / "bin/rustc").write_text(f"#!/bin/sh\necho {built}\n")
+        (built / "bin/rustc").chmod(0o755)
+        self.home = self.base / "home"
+        self.archive = self.base / "toolchain.tar.zst"
+        self.variables = self.base / "github_env"
+        self.variables.touch()
+        environment = {
+            "PATH": f"{built / 'bin'}:{os.environ['PATH']}",
+            "RUSTUP_HOME": str(self.home),
+            "RUNNER_OS": "Linux",
+            "RUNNER_ARCH": "X64",
+            "RUNNER_TEMP": str(self.base),
+            "GITHUB_ENV": str(self.variables),
+        }
+        self.enterContext(unittest.mock.patch.dict(os.environ, environment))
+        saved = run_script(GitHub(None), self.base, "save-toolchain", "--archive", str(self.archive))
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.server = GitHub(self.archive)
+
+    def restore(self, artifacts: str) -> str:
+        run_script(self.server, self.base, "restore", "--background", "--name", "leg", "--artifacts", artifacts)
+        return run_script(self.server, self.base, "finish-toolchain").stdout
+
+    def installed(self) -> list[str]:
+        return sorted(path.relative_to(self.home).as_posix() for path in self.home.rglob("*") if path.is_file())
+
+    def test_the_archive_of_the_pin_becomes_an_installed_toolchain(self):
+        self.assertIn(f"{self.NAME}: downloaded in", self.restore('{"main": {"toolchain-1.2.3-Linux-X64": 5}}'))
+        self.assertEqual(self.installed(), [f"toolchains/{self.NAME}/bin/rustc"])
+        self.assertTrue(os.access(self.home / self.installed()[0], os.X_OK))
+        self.assertIn(STARTED, self.variables.read_text())
+
+    def test_no_archive_but_mains_own_of_the_same_pin_and_system_is_used(self):
+        for artifacts in (
+            '{"main": {"toolchain-1.2.4-Linux-X64": 5}}',
+            '{"main": {"toolchain-1.2.3-macOS-ARM64": 5}}',
+            '{"pull request": {"toolchain-1.2.3-Linux-X64": 5}}',
+        ):
+            with self.subTest(artifacts=artifacts):
+                self.assertIn("no archive named toolchain-1.2.3-Linux-X64", self.restore(artifacts))
+                self.assertFalse(self.home.exists())
+
+    def test_a_storage_url_in_the_map_spares_the_api_request(self):
+        artifacts = {"main": {"toolchain-1.2.3-Linux-X64": 5}, "links": {"toolchain-1.2.3-Linux-X64": f"{self.server.url}/storage/5"}}
+        self.assertIn(f"{self.NAME}: downloaded in", self.restore(json.dumps(artifacts)))
+        self.assertFalse([path for path in self.server.requests if path.startswith("/repos/")])
+
+    def test_a_storage_url_that_expired_is_asked_for_again(self):
+        artifacts = {"main": {"toolchain-1.2.3-Linux-X64": 5}, "links": {"toolchain-1.2.3-Linux-X64": f"{self.server.url}/expired"}}
+        self.assertIn(f"{self.NAME}: downloaded in", self.restore(json.dumps(artifacts)))
+
+    def test_a_job_on_another_toolchain_waits_for_that_ones_archive(self):
+        (self.base / "nightly.toml").write_text('[toolchain]\nchannel = "nightly-2000-01-01"\n')
+        artifacts = '{"main": {"toolchain-1.2.3-Linux-X64": 5}}'
+        run_script(
+            self.server,
+            self.base,
+            *("restore", "--background", "--name", "leg", "--artifacts", artifacts, "--toolchain-file", "nightly.toml"),
+        )
+        finished = run_script(self.server, self.base, "finish-toolchain").stdout
+        self.assertIn("no archive named toolchain-nightly-2000-01-01-Linux-X64", finished)
+        self.assertIn("TOOLCHAIN_RESTORE_STARTED=nightly.toml\n", self.variables.read_text())
+
+    def test_a_cut_archive_leaves_no_toolchain(self):
+        whole = self.archive.read_bytes()
+        self.archive.write_bytes(whole[: len(whole) // 2])
+        self.server.hold(5, self.archive)
+        self.assertIn("::warning::rustup installs", self.restore('{"main": {"toolchain-1.2.3-Linux-X64": 5}}'))
+        self.assertEqual(self.installed(), [])
+
+
 # Its commands run inside `docker build`, so no plain cargo line names them.
 IMAGE_JOB = "docker-image"
 
@@ -766,7 +921,7 @@ class Workflows(unittest.TestCase):
         cls.rows = [
             {"os": job["runs-on"], "group": None, "name": job_id} | row
             for job_id, job in cls.writer["jobs"].items()
-            if job_id != IMAGE_JOB
+            if job_id not in {"toolchain", IMAGE_JOB}
             for row in job.get("strategy", {"matrix": {"include": [{}]}})["matrix"]["include"]
         ]
 
@@ -801,7 +956,26 @@ class Workflows(unittest.TestCase):
                 found["-".join([job_id, *map(str, leg.values())])] = (job["runs-on"], groups)
         for row in self.rows:
             with self.subTest(name=row["name"]):
-                self.assertEqual(found[row["name"]], (row["os"], [row["group"]] if row["group"] else []))
+                # No cache entry holds what a compiler other than the pinned one built.
+                groups = [row["group"]] if row["group"] and "toolchain-file" not in row else []
+                self.assertEqual(found[row["name"]], (row["os"], groups))
+
+    def test_every_leg_compiles_on_the_toolchain_its_snapshot_does(self):
+        def pinned_by(steps, action="./.github/actions/rust-toolchain"):
+            return next(step for step in steps if step.get("uses") == action).get("with", {}).get("toolchain-file")
+
+        found = {}
+        for job_id, job in self.ci["jobs"].items():
+            if any(step.get("uses") == snapshot.ACTION for step in job.get("steps", ())):
+                found[job_id] = pinned_by(job["steps"])
+                with self.subTest(job=job_id):
+                    self.assertEqual(found[job_id], pinned_by(job["steps"], snapshot.ACTION))
+        expression = pinned_by(self.writer["jobs"]["snapshot"]["steps"])
+        self.assertEqual(expression, "${{ matrix.toolchain-file || 'rust-toolchain.toml' }}")
+        for row in self.writer["jobs"]["snapshot"]["strategy"]["matrix"]["include"]:
+            with self.subTest(name=row["name"]):
+                job_id = snapshot.leg_commands(CI, row["name"]).job
+                self.assertEqual(row.get("toolchain-file"), found[job_id])
 
     def test_a_background_restore_comes_before_the_fetch_and_any_other_after(self):
         for job_id, job in self.ci["jobs"].items():

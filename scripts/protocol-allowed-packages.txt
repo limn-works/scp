@@ -14,19 +14,43 @@ async-trait
 autocfg
 base16ct
 base64
+# bindgen 0.73.2, clang-sys, libloading and their parsers (cexpr, nom,
+# minimal-lexical, prettyplease, regex): build tools of crabgrind (below),
+# which never builds in SCP. They do no network I/O.
+bindgen
 bit-set
 bit-vec
+# bitflags, cc, find-msvc-tools, glob, log, pkg-config, rustc-hash, shlex and
+# windows-link: build tools of crabgrind and of bindgen and clang-sys under it,
+# reached only through the cfg(valgrind_ct_test) edge described at crabgrind
+# below. Only a build script would run them, and SCP never sets that cfg.
+bitflags
 block-buffer
 borrow-or-share
 bs58
 bumpalo
 bytecount
+cc
+cexpr
 cfg-if
+chacha20
 cipher
+clang-sys
 cmov
 const-oid
+# core-models 0.0.7, and hax-lib, hax-lib-macros, hax-lib-macros-types,
+# pastey, proc-macro-error2 and proc-macro-error-attr2 under it: reached only
+# through libcrux-intrinsics 0.0.11's [target."cfg(hax)"] dependency table,
+# which applies only when the hax verification toolchain sets cfg(hax). No
+# SCP build sets it; the gate lists them because `--target all` takes every
+# cfg table. They are proof annotations and macros and do no I/O.
+core-models
 cpubits
 cpufeatures
+# crabgrind 0.4.0, through libcrux-secrets (scp-crypto's libcrux-ml-kem) only
+# under cfg(valgrind_ct_test), a constant-time test configuration SCP never
+# sets. It wraps Valgrind client requests and does no network I/O.
+crabgrind
 crypto-bigint
 crypto-common
 ctr
@@ -45,12 +69,17 @@ email_address
 fancy-regex
 ff
 fiat-crypto
+find-msvc-tools
 fluent-uri
 fraction
 generic-array
 getrandom
 ghash
+glob
 group
+hax-lib
+hax-lib-macros
+hax-lib-macros-types
 hex
 hkdf
 hmac
@@ -68,11 +97,24 @@ inout
 itoa
 js-sys
 jsonschema
+keccak
 lazy_static
 libc
+libcrux-intrinsics
+libcrux-ml-kem
+libcrux-platform
+libcrux-secrets
+libcrux-sha3
+libcrux-traits
+libloading
 litemap
+log
 memchr
 metrics
+minimal-lexical
+ml-dsa
+module-lattice
+nom
 num
 num-bigint
 num-cmp
@@ -86,14 +128,23 @@ opaque-debug
 outref
 p256
 p384
+pastey
 percent-encoding
 pin-project-lite
+# pkcs8 0.11.0, through slh-dsa (scp-crypto's SLH-DSA-SHA2-192s, 09-security-model.md
+# §9.5 "Recovery signature"), whose `alloc` encoders import it: DER key encoding
+# over der and spki, which this list already holds. It does no I/O.
+pkcs8
+pkg-config
 polyval
 portable-atomic
 potential_utf
 ppv-lite86
+prettyplease
 primefield
 primeorder
+proc-macro-error-attr2
+proc-macro-error2
 proc-macro2
 # psl 2.1.245, through scp-did: #![no_std] and #![forbid(unsafe_code)] in
 # src/lib.rs, `build = false` in Cargo.toml, and src/list.rs is a generated
@@ -111,12 +162,14 @@ rand_core
 ref-cast
 ref-cast-impl
 referencing
+regex
 regex-automata
 regex-syntax
 rfc6979
 rmp
 rmp-serde
 rmpv
+rustc-hash
 rustc_version
 rustversion
 ryu-js
@@ -135,9 +188,16 @@ serde_derive
 serde_json
 serde_json_canonicalizer
 sha2
+shake
+shlex
 signature
+# slh-dsa 0.2.0, the edge scp-protocol -> scp-crypto -> slh-dsa: the RustCrypto
+# FIPS 205 SLH-DSA-SHA2-192s of the recovery-key signature (09-security-model.md
+# §9.5, ADR-073 decision 2). #![no_std]; hashing and tree arithmetic, no I/O.
+slh-dsa
 smallvec
 spki
+sponge-cursor
 stable_deref_trait
 subtle
 syn
@@ -165,6 +225,7 @@ wasm-bindgen
 wasm-bindgen-macro
 wasm-bindgen-macro-support
 wasm-bindgen-shared
+windows-link
 wit-bindgen
 wnaf
 writeable

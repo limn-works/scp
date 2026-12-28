@@ -31,7 +31,8 @@ push-store = ["dep:scp-sqlite-pools"]
 # sender without it.
 webpush = ["push-store"]
 # Compiles test-only arms: the push store's in-memory arm, which is
-# durability-only (spec §17.17.2) and absent from every build without it, and
+# durability-only (spec §17.17.2) and absent from every build without it,
+# `PushRole::start_with_verifier_for_testing`, and
 # `NodeClient::with_request_deadline`, which the node-reader tests in
 # `scp-testing` shorten the request deadline with.
 testing = []
@@ -58,11 +59,14 @@ upnp = ["dep:igd-next", "dep:natpmp"]
 startup = ["dep:tracing-subscriber", "push-store"]
 
 [dependencies]
-scp-core = { path = "../scp-core", version = "=0.1.0-beta.2" }
+# The traits the runtime calls a transport through, and the well-known document types.
+# Not `scp-core`: that edge made this crate wait for the whole runtime to compile
+# (ADR-070, amendment of 2026-12-28).
+scp-runtime-types = { workspace = true }
 scp-identity = { path = "../scp-identity", version = "=0.1.0-beta.2" }
 # The wasm-safe leaf that owns the DID-record relay frame (DidRecordV1,
 # §9.10.12), which TransportRelayPublisher encodes, and the node-list record.
-# Depending on the leaf directly (rather than only via scp-core) is acyclic —
+# Depending on the leaf directly is acyclic —
 # scp-protocol has no scp-transport edge.
 scp-protocol = { path = "../scp-protocol", version = "=0.1.0-beta.2" }
 # `MaybeSend`, the bound the node-list port's futures carry, which
@@ -219,13 +223,13 @@ tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter
 
 [dev-dependencies]
 scp-clock = { workspace = true, features = ["testing"] }
-# `testing` compiles `scp_core::push::PushSigningKey::for_testing` and
-# `scp_platform::testing::InMemoryKeyCustody`, which the push publisher tests
-# (PUSH-014) sign with. Dev-only, so no shipped build contains either.
-scp-core = { path = "../scp-core", features = ["testing"] }
+# `testing` compiles `ContextParams::for_test`, which the provider tests build with. No
+# dev-dependency here may reach `scp-core` or `scp-runtime-core`: these tests run in ten CI
+# jobs, and each would wait for the runtime to compile.
+scp-protocol = { path = "../scp-protocol", features = ["testing"] }
 ed25519-dalek = { workspace = true }
 scp-platform = { path = "../scp-platform", features = ["testing"] }
-scp-testing = { path = "../scp-testing" }
+scp-testing = { path = "../scp-testing", default-features = false, features = ["relay-conformance"] }
 # `testing` compiles `scp_sqlite_pools::fence_for_testing`, which the
 # post-fence tests use to reach a store whose fence has fenced (spec §17.6,
 # Connections at Process Exit). Dev-only, so no shipped build contains it.

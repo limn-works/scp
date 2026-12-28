@@ -23,7 +23,7 @@ use scp_kel::{
 };
 use scp_platform::EncryptedStorage;
 use scp_protocol::node::{
-    FrameEvent, NodeListSource, PageWalk, SourceWalk, decode_key_event_frame,
+    EntryResult, FrameEvent, NodeListSource, PageWalk, SourceWalk, decode_key_event_frame,
 };
 
 pub use scp_kel::{ChainRelation, ExtendingAct};
@@ -31,44 +31,6 @@ pub use scp_kel::{ChainRelation, ExtendingAct};
 use super::NodeNetwork;
 use super::resolve::{distinct, drive, fallback_excluding};
 use crate::kel::IdentityError;
-
-/// What one entry answered. Every SDK binding carries the type name and all
-/// six variant names verbatim (`03-identity.md` §3.10.10).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum EntryResult {
-    /// The entry stored the write.
-    Accepted,
-    /// The entry answered ADR-004's `4020` `RATE_LIMITED`. The publisher fills
-    /// the figures from what it holds: the ceiling is the
-    /// `rate_limit_publish` term the entry declared, and the retry interval
-    /// is the wait the publisher's own counter measured.
-    Refused {
-        /// The entry's declared publishes per minute.
-        ceiling_per_minute: u64,
-        /// The wait the publisher's counter measured.
-        retry_after_seconds: u64,
-    },
-    /// The entry answered and named no declared term, carrying the wire
-    /// code it sent (`4040`, `4044`, `4010`, `5001`, `5000`, `5002`).
-    Failed {
-        /// The ADR-004 code.
-        code: u16,
-    },
-    /// The entry answered nothing.
-    Unreachable,
-    /// The publisher sent the entry nothing (§3.10.5).
-    NotSent {
-        /// Why.
-        reason: NotSentReason,
-    },
-}
-
-/// Why the publisher sent an entry nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NotSentReason {
-    /// The entry's declared `max_blob_size` admits no segment of the chain.
-    SegmentTooLarge,
-}
 
 /// What one pass of the self-observation cadence observed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,7 +208,7 @@ pub(super) fn decode_log(bytes: &[u8]) -> Option<(HeldHeadMarker, Vec<Vec<u8>>)>
 }
 
 /// The own event `discarded` names, as R10 reports it.
-fn discarded_own(units: &[&[u8]], discarded: &Discarded) -> DiscardedOwnEvent {
+pub(super) fn discarded_own(units: &[&[u8]], discarded: &Discarded) -> DiscardedOwnEvent {
     let header = units
         .get(discarded.served_index())
         .and_then(|unit| match decode_event(unit, 0) {

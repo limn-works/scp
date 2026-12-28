@@ -45,7 +45,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::future::BoxFuture;
 use scp_clock::{Clock, MonotonicClock};
 use scp_crypto::p256::{COMPRESSED_POINT_LEN, P256PublicKey, SIGNATURE_LEN, verify_prehash_strict};
 use scp_did::DID;
@@ -351,52 +350,7 @@ impl From<PushPublishError> for PushError {
 // Publisher
 // ---------------------------------------------------------------------------
 
-/// Why a [`PushRelayPublisher`] did not deliver a push message.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum PushPublishError {
-    /// The relay answered `ERR` with an ADR-004 code.
-    #[error("relay error {code}: {msg}")]
-    Rejected {
-        /// The relay's code.
-        code: u16,
-        /// The relay's text.
-        msg: String,
-    },
-    /// The relay is not connected, or the publish failed before an answer.
-    #[error("relay unreachable: {reason}")]
-    Unreachable {
-        /// Why the publish did not reach the relay.
-        reason: String,
-    },
-    /// The publisher has no path that carries a push message, so no later
-    /// attempt can succeed.
-    #[error("publisher cannot send push messages: {reason}")]
-    Unsupported {
-        /// Why the publisher cannot send.
-        reason: String,
-    },
-}
-
-/// Publishes one push message to one relay: a PUBLISH of `blob` at
-/// `routing_id` on the connection to the relay whose canonical URL is
-/// `relay_url`, returning once the relay answers.
-pub trait PushRelayPublisher: Send + Sync {
-    /// Publishes `blob` at `routing_id` on `relay_url`.
-    ///
-    /// # Errors
-    ///
-    /// [`PushPublishError::Rejected`] with the relay's code when the relay
-    /// answers `ERR`; [`PushPublishError::Unreachable`] when no connection to
-    /// the relay exists or the publish gets no answer;
-    /// [`PushPublishError::Unsupported`] when the connection has no path for
-    /// a push message.
-    fn publish<'a>(
-        &'a self,
-        relay_url: &'a str,
-        routing_id: [u8; 32],
-        blob: Vec<u8>,
-    ) -> BoxFuture<'a, Result<(), PushPublishError>>;
-}
+pub use scp_runtime_types::push::{PushPublishError, PushRelayPublisher};
 
 // ---------------------------------------------------------------------------
 // Signing key
