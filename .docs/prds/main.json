@@ -3505,7 +3505,7 @@
       "gate": "gate-3",
       "priority": "P0",
       "severity": "critical",
-      "status": "done",
+      "status": "in-progress",
       "files": [
         "crates/scp-core/crypto/ucan/validate.rs"
       ],
@@ -3522,7 +3522,9 @@
         "Step 9 — Nonce: Validate nonce format (`{unix_millis}-{hex16}`). Validate nonce freshness (timestamp within +/- 5 minutes of now). Verify `nnc` has not been seen before in this context. Record the nonce with the token's `exp` in the context's nonce tracker.",
         "Step 10 — Revocation: Verify the token's CID is not in the context's revocation list.",
         "Step 11 — Expiry: Verify `exp > now` and `nbf <= now` (if present).",
-        "Returns `Ok(())` if all 11 checks pass. Returns a specific `UcanError` variant indicating which check failed."
+        "Returns `Ok(())` if all 11 checks pass. Returns a specific `UcanError` variant indicating which check failed.",
+        "`ValidationContext` takes a required `replay: ReplayDefense` field with exactly two arms: `Tracked`, which runs step 9 and records the nonce, and `CrossContextStoredProof`, which runs no step 9 and is built only by `CrossContextEnvelopeFresh::check` (§7.2.1, §6.2.4). No production `NonceTracker` impl returns `Ok` without reading its tracker; the capability-nullifier detector registers `NonceTracker`.",
+        "`evaluate_ucan` under `CrossContextStoredProof` reports `nonce_valid: false` and every later field `false` (§7.2.4)."
       ],
       "actionItems": [
         "Create `crates/scp-core/crypto/ucan/validate.rs` with `validate_ucan(context, token, required_capability) -> Result<(), UcanError>`.",
@@ -3548,6 +3550,10 @@
         {
           "file": ".docs/adrs/phase-3.md",
           "section": "## ADR-016: UCAN Validation"
+        },
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "### 7.2.1 Tier 1: Full UCAN Chain Validation"
         }
       ],
       "details": {},
@@ -10441,7 +10447,8 @@
         "Broadcast capabilities enforce MessagesWrite restricted to authors, MessagesRead open to subscribers per §5.14.9",
         "Integration test: author publishes message, 3 subscribers receive and decrypt successfully",
         "Integration test: blocked author's subsequent messages are undecryptable by subscribers",
-        "No role named `subscriber` exists (ADR-066 decision 38; spec 05 §5.6.1): no code assigns, defines or reserves a role named `subscriber`, and a `ContextParams` whose `roles` holds a custom role named `subscriber` passes `from_wire`; the sites are the membership-roster add with role `subscriber` and the unsubscribe `MemberLeft` leaf in `crates/scp-runtime-broadcast/src/helpers.rs`, `builtin_subscriber`, its place in `builtin_broadcast_roles` and the name in `RESERVED_ROLE_NAMES` in `crates/scp-protocol/src/context/roles.rs`, the `Subscriber` role members in `bindings/python/scp_sdk/types.py`, `bindings/swift/Sources/SCP/Governance.swift` and `bindings/typescript/src/types.ts`, and the `subscriber` entry of `crates/scp-testing/tests/governance_outcome_parity.rs`, with their tests in `bindings/python/tests/test_types.py`, `bindings/swift/Tests/SCPTests/TypesTests.swift` and `bindings/typescript/tests/types.test.ts`; one test shows a broadcast subscribe and unsubscribe assign no role, and one shows `from_wire` accepts a custom `subscriber` role."
+        "No role named `subscriber` exists (ADR-066 decision 38; spec 05 §5.6.1): no code assigns, defines or reserves a role named `subscriber`, and a `ContextParams` whose `roles` holds a custom role named `subscriber` passes `from_wire`; the sites are the membership-roster add with role `subscriber` and the unsubscribe `MemberLeft` leaf in `crates/scp-runtime-broadcast/src/helpers.rs`, `builtin_subscriber`, its place in `builtin_broadcast_roles` and the name in `RESERVED_ROLE_NAMES` in `crates/scp-protocol/src/context/roles.rs`, the `Subscriber` role members in `bindings/python/scp_sdk/types.py`, `bindings/swift/Sources/SCP/Governance.swift` and `bindings/typescript/src/types.ts`, and the `subscriber` entry of `crates/scp-testing/tests/governance_outcome_parity.rs`, with their tests in `bindings/python/tests/test_types.py`, `bindings/swift/Tests/SCPTests/TypesTests.swift` and `bindings/typescript/tests/types.test.ts`; one test shows a broadcast subscribe and unsubscribe assign no role, and one shows `from_wire` accepts a custom `subscriber` role.",
+        "Gated admission records the `messages:read` UCAN's nonce in the context's Class-S UCAN nonce tracker, and the record rides the fail-closed Class-S persist and is kept on persist failure (§7.2.1 \"Broadcast admission\"). A second subscribe with the same token fails with `PermissionDenied` naming `NonceReused`; a token whose nonce timestamp is more than 300 seconds old fails naming `NonceTooOld`."
       ],
       "sources": [
         {

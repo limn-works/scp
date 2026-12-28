@@ -2274,7 +2274,7 @@ The distinction between open and gated broadcast is expressed through the existi
 
 **Key request validation:**
 - Open: author checks block list only. Not blocked → respond with key.
-- Gated: author checks (1) valid `messages:read` UCAN, (2) block list. Both pass → respond with key.
+- Gated: author checks (1) the `messages:read` UCAN it verified at the subscriber's admission (`07-trust-validation-and-capabilities.md` §7.2.1, "Broadcast admission"), with the check this section states for a push, and (2) block list. Both pass → respond with key.
 
 In a gated context an author runs the UCAN check again before each push (§9.16.9). It pushes a key on a chain with a gated subscriber only while the UCAN it last verified for that subscriber verifies with every proof in its delegation chain, no proof's CID is in the authors group's `ucan_revocations` (`07-trust-validation-and-capabilities.md` §7.3.1.1), and the UCAN's `exp` has not passed by the author's clock. When the check fails, the author drops its chains with the subscriber, so the subscriber's next key arrives only through a key request, which the same check denies. A revoked or expired `messages:read` UCAN therefore cuts off key delivery through each author's own check, and no author keeps a set of subscribers shared with the others. The architect agent designed this check (ADR-066 decision 39).
 
