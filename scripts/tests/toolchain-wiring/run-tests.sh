@@ -278,8 +278,8 @@ emit_pin() {
     printf 'components = ["clippy", "rustfmt"]\n'
 }
 
-# Every output the canned `changes` job declares. `fuzz` is last and is the one output the
-# gate exempts, because `fuzz-build` compiles from `fuzz/` on a different toolchain file.
+# Every output the canned `changes` job declares. Two outputs the gate exempts
+# follow them: `found`, which guards no job, and `fuzz`, because `fuzz-build` compiles from `fuzz/` on a different toolchain file.
 CANNED_OUTPUTS=(rust python typescript typescript-wasm scaffold-typescript-web kotlin swift)
 
 emit_outputs() {
@@ -295,6 +295,8 @@ emit_outputs() {
     done
     printf '      # The exempt lane: it compiles from `fuzz/` on `fuzz/rust-toolchain.toml`.\n'
     printf '      fuzz: ${{ steps.filter.outputs.fuzz }}\n'
+    printf '      # The map of compiled crates, which guards no job.\n'
+    printf '      found: ${{ steps.located.outputs.found }}\n'
 }
 
 # emit_filter <name> <entry>...

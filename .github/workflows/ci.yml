@@ -7,7 +7,7 @@ on:
     branches: [main]
   merge_group:
   # Job `ci` starts this when a hang is all that failed a merge-queue run, on that run's
-  # own branch, and reports the result. Job check-draft fails it on any other branch.
+  # own branch, and reports the result. Job `changes` fails it on any other branch.
   workflow_dispatch:
     inputs:
       base_sha:
@@ -309,31 +309,16 @@ env:
 # rust-deny downloads it in a step of its own and runs its check with `--offline`.
 
 jobs:
-  check-draft:
-    if: >-
-      github.event_name == 'push' ||
-      github.event_name == 'merge_group' ||
-      github.event.pull_request.draft == false
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - run: echo "Not a draft PR, proceeding"
-      # The changed paths of a run started by hand come from its input, so such a run
-      # must not report a green `ci` for a pull request's commit.
-      - if: github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/heads/gh-readonly-queue/')
-        run: |
-          echo "::error::only a merge-queue branch can start this workflow by dispatch"
-          exit 1
-
   # Detect which language areas changed. Jobs skip when their paths
   # haven't been touched, but still report "success" to branch protection.
   #
-  # This job carries check-draft's `if:` instead of `needs: check-draft`, so it starts
-  # when the run is created rather than after check-draft finishes. On a draft pull
-  # request it skips, and every job that needs it skips with it, exactly as when it
-  # needed check-draft. scripts/tests/ci-gate/ci_gate_selftest.py fails when this
-  # `if:` differs from check-draft's, and scripts/ci-aggregate-result.py fails a run
-  # in which one of the two skipped and the other did not.
+  # Every other job that waits for a job waits for this one, so its `if:` is the gate that
+  # keeps a draft pull request from running them: it skips there, and they skip with it.
+  # scripts/tests/ci-gate/ci_gate_selftest.py holds the text of this `if:`, and
+  # scripts/ci-aggregate-result.py accepts a skip of this job on a pull_request event alone.
+  #
+  # One job does what three did. A run cannot end before its last machine has started, which
+  # takes 6 to 8 s and at times 14 s, so each job that a docs-only run needs delays some runs.
   changes:
     if: >-
       github.event_name == 'push' ||
@@ -342,7 +327,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      # Step `tested` lists the pull request's CI runs and reads its head commit.
+      # Step `tested` lists the pull request's CI runs and reads its head commit, and
+      # scripts/ci-crate-snapshot.py the runs and artifacts of crate-snapshot.yml and of the
+      # pull request's branch.
       actions: read
       pull-requests: read
     # `rust-toolchain.toml` selects the compiler for every lane below, not only the Rust
@@ -405,7 +392,16 @@ jobs:
       # scp-sqlite-pools crate and its dependency closure, which the `sqlite-exit` filter
       # below lists.
       sqlite-exit: ${{ (steps.filter.outputs.sqlite-exit == 'true' || steps.filter.outputs.toolchain == 'true') && steps.untested.outputs.changes != '[]' }}
+      # Where each snapshot of compiled crates is, as JSON by snapshot name and where it was
+      # built. It guards no job.
+      found: ${{ steps.located.outputs.found }}
     steps:
+      # The changed paths of a run started by hand come from its input, so such a run
+      # must not report a green `ci` for a pull request's commit.
+      - if: github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/heads/gh-readonly-queue/')
+        run: |
+          echo "::error::only a merge-queue branch can start this workflow by dispatch"
+          exit 1
       - &bounded-git
         name: Bound the checkout's git fetch
         shell: bash
@@ -465,6 +461,15 @@ jobs:
         with:
           fetch-depth: 2
           sparse-checkout: scripts
+      # One lookup for every job, because each is an API request and GitHub limits those per
+      # hour across every run of the repository. It runs while the steps below do. On a change
+      # to prose alone it prints `null` at once, and a job that compiles after all looks up its
+      # own snapshot. The steps of the lookup may fail without failing this job, because every
+      # job would then skip, and each compiles every crate when it is given no snapshot.
+      - continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci-crate-snapshot.py locate --background
       # The paths filters below compare with this commit. Given a token they ask GitHub for a
       # pull request's files instead, and this job failed whenever the repository's runs had
       # spent the API requests they share for the hour. The action warns that it ignores `base`
@@ -955,45 +960,11 @@ jobs:
           token: ""
           base: ${{ steps.tested.outputs.commit || github.event.merge_group.base_sha || inputs.base_sha || steps.base.outputs.commit }}
           filters: *filters
-
-  # ── Compiled crates of main ───────────────────────────────────────
-  crate-snapshots:
-    # Runs beside `changes`, so no job waits longer for it. It looks the snapshots up once
-    # for every job, because each lookup is an API request and GitHub limits those per
-    # hour across every run of the repository.
-    name: Find the crates earlier runs compiled
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      # scripts/ci-crate-snapshot.py lists the runs and artifacts of crate-snapshot.yml and
-      # of the pull request's branch, which it reads from the pull request.
-      actions: read
-      pull-requests: read
-    outputs:
-      # Where each snapshot is, as JSON by snapshot name and where it was built.
-      found: ${{ steps.locate.outputs.found }}
-    # Both steps may fail without failing the job, because GitHub would then skip every job
-    # that needs it, and those compile every crate when they are given no snapshot.
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - id: located
         continue-on-error: true
-        with:
-          fetch-depth: 2 # `locate` compares the commit with its parent
-          sparse-checkout: scripts
-      # `locate` warns and prints `{}` when the lookup fails, and each job then compiles
-      # every crate. The lookup takes 5 to 25 s, so on a change to prose alone it prints
-      # `null` at once, and a job that compiles after all looks up its own snapshot.
-      - id: locate
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          echo "found=$(scripts/ci-crate-snapshot.py locate)" >> "$GITHUB_OUTPUT"
-          if [ -f "$RUNNER_TEMP/crate-archive-links.json" ]; then echo "asked=true" >> "$GITHUB_OUTPUT"; fi
+        run: python3 scripts/ci-crate-snapshot.py finish-locate
       # About one run in ten asks for the storage URLs, and the others take them from here.
-      - if: steps.locate.outputs.asked == 'true'
+      - if: steps.located.outputs.asked == 'true'
         continue-on-error: true
         timeout-minutes: 1
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -1203,7 +1174,7 @@ jobs:
   # standing regression guard: if the fail-closed lowering ever regresses to a
   # silent nullifier fallback, `Ok(_)` trips the assertion.
   fail-closed-pre-rotation:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: Fail-closed pre-rotation (SCP-IDENT-1059, ${{ matrix.leg }})
     runs-on: ubuntu-latest
@@ -1233,7 +1204,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/crate-snapshot-finish
       - uses: ./.github/actions/rust-cache
@@ -1689,7 +1660,7 @@ jobs:
           retention-days: 7
 
   wasm-protocol:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: WASM / protocol
     runs-on: ubuntu-latest
@@ -1709,7 +1680,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
         with:
           targets: wasm32-unknown-unknown
@@ -1833,7 +1804,7 @@ jobs:
   # runs it. Check `leg-commands` in scripts/tests/ci-gate/ci_gate_selftest.py fails when
   # the commands the legs run differ from the pinned list, or when two legs run one.
   rust-clippy:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / clippy (${{ matrix.leg }})
     runs-on: ubuntu-latest
@@ -1879,7 +1850,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
         with:
           components: clippy
@@ -2164,7 +2135,7 @@ jobs:
   # entry and write nothing; job workspace-debug of .github/workflows/cache-warm.yml
   # writes it with each leg's dependency builds.
   rust-test:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / test (${{ matrix.leg }})
     runs-on: ubuntu-latest
@@ -2215,7 +2186,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
           # Both halves of a pair compile the same crates, so the second restores the first's.
           pairs: '{"runtime-2":"runtime","runtime-parts-2":"runtime-parts","testing-2":"testing","protocol-2":"protocol","identity-2":"identity"}'
           toolchain-file: .github/ci-nightly/rust-toolchain.toml
@@ -2328,7 +2299,7 @@ jobs:
   # ── Checks that read prose ──────────────────────────────────────────
   # Every check a prose file can turn red, on every change, in one job. No paths filter
   # selects it, because the `ci` aggregator counts a skipped job as a pass. A docs-only
-  # change runs no other job but check-draft, `changes` and crate-snapshots, so this one
+  # change runs no other job but `changes`, so this one
   # decides how long such a change takes. One job each, these checks waited for nine
   # runners instead of one, and every one of them spends less time than a runner takes to
   # start. It starts with the run instead of after `changes`, whose outputs it does not read.
@@ -2487,7 +2458,7 @@ jobs:
   # there whenever `rust` selects the push, and the merge_group run already ran
   # them before the change merged.
   rust-test-prose-testing:
-    needs: [changes, crate-snapshots, docs-checks]
+    needs: [changes, docs-checks]
     if: >-
       github.event_name != 'push' && needs.docs-checks.outputs.passed != 'true' &&
       needs.changes.outputs.rust-prose-testing == 'true' &&
@@ -2513,7 +2484,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/crate-snapshot-finish
       - uses: ./.github/actions/rust-cache
@@ -2531,7 +2502,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot-save
 
   rust-test-prose-protocol:
-    needs: [changes, crate-snapshots, docs-checks]
+    needs: [changes, docs-checks]
     if: >-
       github.event_name != 'push' && needs.docs-checks.outputs.passed != 'true' &&
       needs.changes.outputs.rust-prose-protocol == 'true' &&
@@ -2557,7 +2528,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/crate-snapshot-finish
       - uses: ./.github/actions/rust-cache
@@ -2664,7 +2635,7 @@ jobs:
   # event's legs run differ from the commands the one `transport` leg ran, or
   # when a command runs on two legs of one event.
   rust-test-optional-features:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / test (optional features, ${{ matrix.group }})
     runs-on: ubuntu-latest
@@ -2687,7 +2658,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/crate-snapshot-finish
       # The key is literal: every leg shares one entry, which a
@@ -3000,7 +2971,7 @@ jobs:
   # event's legs run differ from the commands this job ran as one leg, or when
   # a command runs on two legs of one event.
   rust-test-macos:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / test (macos-latest, ${{ matrix.leg }})
     runs-on: macos-latest
@@ -3022,7 +2993,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/crate-snapshot-finish
       - uses: ./.github/actions/rust-cache
@@ -3100,7 +3071,7 @@ jobs:
   # Without this lane the production/bare napi test target could silently
   # regress (stop compiling, or stop running the export tests) unnoticed.
   rust-test-napi-production:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / test (napi production config, ${{ matrix.leg }})
     runs-on: ubuntu-latest
@@ -3141,7 +3112,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/crate-snapshot-finish
       - uses: ./.github/actions/rust-cache
@@ -3239,7 +3210,7 @@ jobs:
   # the addon build and the test builds of rust-test-napi-production share only their
   # dependencies, which both restore, so one job ran the two compiles in a row.
   rust-shipped-napi-addon:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / shipped napi addon
     runs-on: ubuntu-latest
@@ -3272,7 +3243,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/crate-snapshot-finish
       - uses: ./.github/actions/rust-cache
@@ -3339,7 +3310,7 @@ jobs:
   # shipped-build fail-closed assertions this crate documents at
   # crates/scp-ffi/src/scp.rs:536.
   rust-build-pyo3-production:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / build (pyo3 production config)
     runs-on: ubuntu-latest
@@ -3372,7 +3343,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/crate-snapshot-finish
       - uses: ./.github/actions/rust-cache
@@ -3457,7 +3428,7 @@ jobs:
   # resolves scp-ffi's dev-dependencies, so it reuses few of the SCP crates that
   # rust-build-pyo3-production compiles, and one job ran the two compiles in a row.
   rust-test-pyo3-production:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / fail-closed test (pyo3 production config)
     runs-on: ubuntu-latest
@@ -3494,7 +3465,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/crate-snapshot-finish
       - uses: ./.github/actions/rust-cache
@@ -3604,7 +3575,7 @@ jobs:
   # rust-test enables `scp-ffi-uniffi/testing` and runs each of them there,
   # exactly as it did before.
   rust-build-uniffi-production:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / build + fail-closed test (uniffi production config, ${{ matrix.leg }})
     runs-on: ubuntu-latest
@@ -3646,7 +3617,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
         with:
           components: clippy
@@ -3755,7 +3726,7 @@ jobs:
   # build. A job of its own because rust-build-uniffi-production's clippy and test
   # commands do resolve dev-dependencies and reuse none of its SCP crates.
   rust-build-uniffi-library:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / build (uniffi production library)
     runs-on: ubuntu-latest
@@ -3789,7 +3760,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/crate-snapshot-finish
       - uses: ./.github/actions/rust-cache
@@ -3825,7 +3796,7 @@ jobs:
   # none of their intra-doc links and `cargo test --doc` compiles none of their
   # doctests.
   rust-doctest:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / doctest (${{ matrix.leg }})
     runs-on: ubuntu-latest
@@ -3866,7 +3837,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/crate-snapshot-finish
       # Restores the build-mode artifacts rust-test writes to the `workspace-debug`
@@ -3897,7 +3868,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot-save
 
   rust-doc:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / doc (${{ matrix.half }})
     runs-on: ubuntu-latest
@@ -3935,7 +3906,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/crate-snapshot-finish
       # Restores the check-mode artifacts rust-clippy's `workspace` leg writes to the
@@ -4107,7 +4078,7 @@ jobs:
   # RUSTFLAGS sits in the job's `env:`, where the cache-key rule in the header wants
   # an artifact-changing variable, although this job restores no cache.
   standalone-crates:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / standalone template and scaffold crates (${{ matrix.half }})
     runs-on: ubuntu-latest
@@ -4136,7 +4107,7 @@ jobs:
       - uses: ./.github/actions/cargo-fetch
       - uses: ./.github/actions/crate-snapshot
         with:
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - name: Self-test the standalone-crate gate
         if: matrix.half == 'lint-1-of-2'
         run: bash scripts/tests/standalone-crates/run-tests.sh
@@ -4208,7 +4179,7 @@ jobs:
   # in this file deletes those versions: deleting one needs `delete:packages`, which the
   # token does not hold.
   docker-image:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Docker / relay and node image (${{ matrix.binary }})
     runs-on: ubuntu-latest
@@ -4270,7 +4241,7 @@ jobs:
           background: "true"
           leg: ${{ matrix.binary }}
           toolchain-file: ""
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       # setup-buildx-action's docker-container driver pulls the buildkit image once and,
       # when that pull fails, starts buildkit from the copy already in the runner's image
       # store (driver/docker-container/driver.go in docker/buildx). This step puts that
@@ -4498,7 +4469,7 @@ jobs:
   # scripts/tests/ci-gate/ci_gate_selftest.py
   # reports a producer whose key drops one of the file inputs above.
   pyo3-module:
-    needs: [changes, crate-snapshots]
+    needs: changes
     # GitHub skips a job whose `needs` holds a skipped job, so a producer selected by
     # anything narrower than the union of its consumers' conditions would turn a
     # consumer that was supposed to run into a skip. The `ci` aggregator evaluates
@@ -4585,7 +4556,7 @@ jobs:
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
         if: steps.artifact-cache.outputs.cache-hit != 'true'
       - uses: ./.github/actions/crate-snapshot-finish
@@ -4637,7 +4608,7 @@ jobs:
         if: steps.artifact-cache.outputs.cache-hit != 'true'
 
   napi-addon:
-    needs: [changes, crate-snapshots]
+    needs: changes
     # Dropping the `python` clause would skip this
     # job on a change confined to bindings/python and skip bridge-parity with it, so
     # the `ci` aggregator, which reads bridge-parity's own `if:` as true, would fail
@@ -4711,7 +4682,7 @@ jobs:
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
         if: steps.artifact-cache.outputs.cache-hit != 'true'
       - uses: ./.github/actions/crate-snapshot-finish
@@ -4762,7 +4733,7 @@ jobs:
   # 52188393320, whose other jobs ended at 64 s. On a push to `main` the two producers
   # among them run, because each writes a cache.
   xcframework:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: >-
       needs.changes.outputs.python == 'true' ||
       needs.changes.outputs.swift == 'true' ||
@@ -4823,7 +4794,7 @@ jobs:
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         with:
@@ -4916,7 +4887,7 @@ jobs:
         if: steps.artifact-cache.outputs.cache-hit != 'true'
 
   pyo3-module-macos:
-    needs: [changes, crate-snapshots]
+    needs: changes
     # bridge-parity-swift is the only consumer, and links the module from the static library
     # this uploads. pyo3-module's cannot serve it: that one is an ELF `.so` for x86_64.
     if: >-
@@ -4971,7 +4942,7 @@ jobs:
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         with:
@@ -5189,7 +5160,7 @@ jobs:
   # compiled every dependency on every run, 270 to 309 s. A push to `main` runs
   # it and writes the `python-wheel` entry; every other run restores it.
   python-wheel-build:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: >-
       github.event_name != 'push' &&
       (needs.changes.outputs.rust == 'true' ||
@@ -5226,7 +5197,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/crate-snapshot-finish
       - uses: ./.github/actions/rust-cache
@@ -5429,7 +5400,7 @@ jobs:
     # The suite and the type check read `src/wasm`, the glue of the release build, which
     # job scaffold-typescript-web-check builds on every change that selects this job. This
     # job builds the test wasm meanwhile; it built both in a row, about 75 s each.
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.typescript-wasm == 'true'
     name: TypeScript-wasm / check + lint + test
     runs-on: ubuntu-latest
@@ -5461,7 +5432,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
         with:
           targets: wasm32-unknown-unknown
@@ -5537,7 +5508,7 @@ jobs:
   # and is verified against `cargo tree -p scp-client-wasm -e no-dev`, so ORing
   # on it reuses one enumeration instead of copying it into a second place.
   scaffold-typescript-web-check:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: >-
       github.event_name != 'push' &&
       (needs.changes.outputs.scaffold-typescript-web == 'true' ||
@@ -5572,7 +5543,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
         with:
           targets: wasm32-unknown-unknown
@@ -5918,7 +5889,7 @@ jobs:
   # whose `needs` holds a skipped job, so a narrower condition here would skip a
   # consumer on a change it reads and fail the `ci` aggregator on that skip.
   uniffi-cdylib-linux:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: >-
       needs.changes.outputs.python == 'true' ||
       needs.changes.outputs.kotlin == 'true' ||
@@ -5990,7 +5961,7 @@ jobs:
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
         if: steps.artifact-cache.outputs.cache-hit != 'true'
       - uses: ./.github/actions/crate-snapshot-finish
@@ -6392,7 +6363,7 @@ jobs:
   # scripts/uniffi-bindgen.sh builds uniffi-bindgen from tools/uniffi-bindgen, which
   # compiles the `uniffi` crate alone, not scp-ffi-uniffi for the host.
   uniffi-cdylib-android:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.kotlin == 'true'
     name: Bridge artifact / UniFFI cdylib + Kotlin bindings (android x86_64)
     runs-on: ubuntu-latest
@@ -6439,7 +6410,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
         with:
           targets: x86_64-linux-android
@@ -6918,7 +6889,7 @@ jobs:
   # true; a skipped job passes the `ci` aggregate, which evaluates this `if:`. They
   # read no secret and upload nothing, and no signing or publishing job needs them.
   native-c-windows:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: github.event_name == 'pull_request' && needs.changes.outputs.native-c == 'true'
     name: Native C / Python wheel (x86_64-pc-windows-msvc)
     runs-on: windows-latest
@@ -6946,7 +6917,7 @@ jobs:
       - uses: ./.github/actions/cargo-fetch
       - uses: ./.github/actions/crate-snapshot
         with:
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       # pwsh for the reason build-matrix.yml's Build wheel step states: under Git
       # Bash, MSYS perl comes first on PATH and openssl-src's Configure exits 2.
       # native-c-manylinux-aarch64's comment on its own build says why the C sources
@@ -6963,7 +6934,7 @@ jobs:
           --config profile.release.package.ring.opt-level=1
 
   native-c-universal2:
-    needs: [changes, crate-snapshots]
+    needs: changes
     if: github.event_name == 'pull_request' && needs.changes.outputs.native-c == 'true'
     name: Native C / Python wheel (universal2-apple-darwin)
     runs-on: macos-latest
@@ -6990,7 +6961,7 @@ jobs:
       - uses: ./.github/actions/cargo-fetch
       - uses: ./.github/actions/crate-snapshot
         with:
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          artifacts: ${{ needs.changes.outputs.found }}
       # The optimization levels are native-c-windows's, for the same reason.
       - name: Build wheel
         working-directory: bindings/python
@@ -7803,17 +7774,13 @@ jobs:
       always() && github.event_name != 'push' && !(
         needs.changes.outputs.code == 'false' &&
         needs.docs-checks.outputs.passed == 'true' &&
-        needs.check-draft.result == 'success' &&
         needs.changes.result == 'success' &&
-        needs.crate-snapshots.result == 'success' &&
         needs.docs-checks.result == 'success' &&
         !contains(needs.*.result, 'failure') &&
         !contains(needs.*.result, 'cancelled')
       )
     needs:
-      - check-draft
       - changes
-      - crate-snapshots
       - source-checks
       - shipped-feature-graph
       - vendored-openssl-scope

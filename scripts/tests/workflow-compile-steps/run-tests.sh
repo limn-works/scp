@@ -58,9 +58,8 @@
 #     `wasm-pack test` without `-- --list`, `swift test`, a Gradle `test` task), one that lints with
 #     `-- -D warnings`, one that runs a repository gate script, one that uses an action
 #     outside setup, cache, upload and build (a remote one, and a local one the check
-#     does not know), and a companion job whose `if:` differs from the job it
-#     accompanies. It passes a push that runs only a producer, the job it needs,
-#     check-draft beside `changes`, and a cache-warm workflow that compiles every
+#     does not know). It passes a push that runs only a producer, the job it needs,
+#     and a cache-warm workflow that compiles every
 #     reader's command, and the same push with a `./.github/actions/pull-image` step.
 #
 # Each case is a directory under ./fixtures/ that the check reads through
@@ -122,7 +121,6 @@ FIXTURES=(
     "bad-push-runs-gate-script"
     "bad-push-runs-gradle-test"
     "bad-push-runs-unknown-action"
-    "bad-push-runs-companion-if"
     "bad-cache-writer-main-or-failure"
     "bad-bindgen-script-wrong-profile"
     "bad-bindgen-script-before-build"
@@ -182,7 +180,6 @@ EXPECTED_EXITS=(
     "1"
     "1"
     "1"
-    "1"
     "0"
     "0"
     "1"
@@ -217,7 +214,7 @@ EXPECTED_SUBSTRINGS=(
     "no leg writes it on a push to refs/heads/main"
     "cache group 'release': no leg writes it on a run of refs/heads/main"
     "stands in for scripts/check-examples-compile.sh in every cache-group writer"
-    "OK: 6 job(s) a push to refs/heads/main can run"
+    "OK: 5 job(s) a push to refs/heads/main can run"
     "job lint can run on a push to refs/heads/main, writes no cache"
     "\`cargo nextest run -p a --features x\` is a cargo command that runs tests or lints"
     "\`cargo clippy -p a -- -D warnings\` is a cargo command that runs tests or lints"
@@ -226,7 +223,6 @@ EXPECTED_SUBSTRINGS=(
     "\`bash scripts/check-examples-compile.sh\` runs \`bash\`, which this check does not know"
     "runs Gradle task(s) :a:test that are not compile"
     "uses actions/download-artifact@v4 on a push"
-    "job check-draft runs on a push as the companion of job changes"
     "does not name refs/heads/main"
     "reads the \`--library\` target/x86_64-linux-android/debug/libscp_ffi_uniffi.so, and no earlier \`cargo build\` in this job writes its directory (they write: target/aarch64-linux-android/release/, target/x86_64-linux-android/release/)"
     "reads the \`--library\` target/x86_64-linux-android/debug/libscp_ffi_uniffi.so, and no earlier \`cargo build\` in this job writes its directory (they write: nothing)"
@@ -236,7 +232,7 @@ EXPECTED_SUBSTRINGS=(
     "\`cargo build -p scp-ffi-uniffi\` runs under CARGO_BUILD_TARGET"
     "ci.yml: reader runs scripts/uniffi-bindgen.sh, which builds into tools/uniffi-bindgen/target, and its rust-cache \`workspaces\` ('. -> target') names no such target directory"
     "OK: 1 cache-group reader(s)"
-    "OK: 5 job(s) a push to refs/heads/main can run"
+    "OK: 4 job(s) a push to refs/heads/main can run"
     "uses ./.github/actions/unknown-setup on a push, an action this check does not know as setup, cache, upload or build"
 )
 

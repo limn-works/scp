@@ -49,7 +49,6 @@ import sys
 import yaml
 
 AGGREGATE_JOB = "ci"
-DRAFT_GATE_JOB = "check-draft"
 FILTER_JOB = "changes"
 # The one operand an `if:` reads from a job other than `changes`. The jobs that compile the
 # tests docs-checks runs skip when it is 'true'. A docs-checks that published nothing leaves
@@ -87,7 +86,7 @@ def resolve_operand(token: str, outputs: dict[str, str], event_name: str) -> str
             )
         return str(outputs[key])
     if token == "github.event.pull_request.draft":
-        # `main` returns on a draft before it reads a condition: check-draft skipped there.
+        # `main` returns on a draft before it reads a condition: `changes` skipped there.
         return "false"
     if token == PROSE_PASSED:
         return outputs[PROSE_PASSED]
@@ -230,32 +229,16 @@ def main() -> int:
             print(f"::error::{line}")
         return 1
 
-    draft_result = needs[DRAFT_GATE_JOB]["result"]
     filter_result = needs[FILTER_JOB]["result"]
-    if draft_result == "skipped":
-        # `changes` carries check-draft's `if:` rather than needing check-draft, so
-        # both skip on a draft pull request. A `changes` that did not skip here means
-        # the two conditions diverged, and a check-draft skip no longer proves the
-        # run is a draft whose skipped jobs a merge cannot ride.
-        if filter_result != "skipped":
-            print(
-                f"::error::{DRAFT_GATE_JOB} skipped but {FILTER_JOB} reported "
-                f"{filter_result}: the two jobs carry one draft condition, so a "
-                "skip of one without the other means their `if:` conditions diverged"
-            )
-            return 1
+    # `changes` runs on every event but one: its `if:` skips it on a draft pull request, and
+    # each job that needs it skips with it. A skip on another event has no such excuse.
+    if filter_result == "skipped" and event_name == "pull_request":
         print(
-            f"`{DRAFT_GATE_JOB}` skipped: this pull request is a draft, so no CI job ran. "
+            f"`{FILTER_JOB}` skipped: this pull request is a draft, so no job that needs it ran. "
             "GitHub blocks merging a draft, and a merge queue re-runs this workflow on "
             "a merge_group event, where this gate does apply."
         )
         return 0
-    if draft_result != "success":
-        print(
-            f"::error::{DRAFT_GATE_JOB}: {draft_result} (this gate cannot trust any other result)"
-        )
-        return 1
-
     if filter_result != "success":
         print(
             f"::error::{FILTER_JOB}: {filter_result} — every path-filtered job skips when "
@@ -265,7 +248,7 @@ def main() -> int:
     outputs = dict(needs[FILTER_JOB].get("outputs") or {})
     outputs[PROSE_PASSED] = ((needs.get("docs-checks") or {}).get("outputs") or {}).get("passed", "")
 
-    for job_id in sorted(defined - {DRAFT_GATE_JOB, FILTER_JOB}):
+    for job_id in sorted(defined - {FILTER_JOB}):
         result = needs[job_id]["result"]
         condition = jobs[job_id].get("if")
         try:

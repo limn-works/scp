@@ -6,6 +6,7 @@ import contextlib
 import importlib.util
 import io
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -158,7 +159,8 @@ class TestedCommit(unittest.TestCase):
 class Workflow(unittest.TestCase):
     def test_ci_yml_names_the_commit_where_the_script_looks(self):
         text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        job = text.partition(f"\n  {script.JOB}:\n")[2].partition("\n  crate-snapshots:\n")[0]
+        job = text.partition(f"\n  {script.JOB}:\n")[2]
+        job = re.split(r"\n  [a-z]", job)[0]
         self.assertIn(f'- name: "{script.STEP_PREFIX}${{{{ github.sha }}}}"\n', job)
 
 
