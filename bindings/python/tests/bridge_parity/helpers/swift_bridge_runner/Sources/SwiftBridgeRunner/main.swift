@@ -25,6 +25,7 @@
 // free-function façade and the DEFAULT_BRIDGE_INSTANCE it delegated
 // to were both deleted.
 
+import CryptoKit
 import Foundation
 import SCP
 
@@ -759,9 +760,62 @@ func opEventLogQueryFiltered(_ req: BridgeRequest) async throws -> [String: JSON
     ]
 }
 
-/// Claims inclusion of the `ContextCreated` leaf, then absence of that same
-/// leaf hash, through the UniFFI `eventLogVerify` export. Mirrors
-/// `seed_operations.py::_py_event_log_verify`.
+/// The most compact MessagePack encoding of a non-negative integer.
+func mpUint(_ value: UInt64) -> [UInt8] {
+    if value < 0x80 { return [UInt8(value)] }
+    if value < 0x100 { return [0xCC, UInt8(value)] }
+    if value < 0x10000 { return [0xCD] + (0..<2).reversed().map { UInt8((value >> (8 * $0)) & 0xFF) } }
+    if value < 0x1_0000_0000 { return [0xCE] + (0..<4).reversed().map { UInt8((value >> (8 * $0)) & 0xFF) } }
+    return [0xCF] + (0..<8).reversed().map { UInt8((value >> (8 * $0)) & 0xFF) }
+}
+
+func mpStr(_ text: String) -> [UInt8] {
+    let raw = Array(text.utf8)
+    if raw.count < 32 { return [0xA0 | UInt8(raw.count)] + raw }
+    if raw.count < 0x100 { return [0xD9, UInt8(raw.count)] + raw }
+    return [0xDA, UInt8(raw.count >> 8), UInt8(raw.count & 0xFF)] + raw
+}
+
+/// `rmp_serde(Event)` of a `ContextCreated` event at `sequence` 0: an empty
+/// payload, a zero `prev_hash`, an empty signature. Mirrors
+/// `seed_operations.py::_context_created_bytes`.
+func contextCreatedBytes(actorDid: String, timestamp: UInt64, sequence: [UInt8] = [0x00]) -> [UInt8] {
+    [0x97] + mpStr("ContextCreated") + mpStr(actorDid) + mpUint(timestamp) + sequence
+        + [0x91, 0xC4, 0x00, 0xDC, 0x00, 0x20] + [UInt8](repeating: 0, count: 32) + [0xC4, 0x00]
+}
+
+func sha256(_ bytes: [UInt8]) -> [UInt8] {
+    Array(SHA256.hash(data: Data(bytes)))
+}
+
+func hexEncode(_ bytes: [UInt8]) -> String {
+    bytes.map { String(format: "%02x", $0) }.joined()
+}
+
+func hexDecode(_ hex: String) -> [UInt8] {
+    var out: [UInt8] = []
+    var index = hex.startIndex
+    while index < hex.endIndex {
+        let next = hex.index(index, offsetBy: 2)
+        out.append(UInt8(hex[index..<next], radix: 16) ?? 0)
+        index = next
+    }
+    return out
+}
+
+/// The RFC 6962 Merkle tree hash of `leaves` (leaf hashes).
+func rfc6962Root(_ leaves: ArraySlice<[UInt8]>) -> [UInt8] {
+    if leaves.isEmpty { return sha256([]) }
+    if leaves.count == 1, let only = leaves.first { return only }
+    var split = 1
+    while split * 2 < leaves.count { split *= 2 }
+    let mid = leaves.startIndex + split
+    return sha256([0x01] + rfc6962Root(leaves[leaves.startIndex..<mid]) + rfc6962Root(leaves[mid...]))
+}
+
+/// Answers the seven claims of `seed_operations.py::_py_event_log_verify`
+/// through the UniFFI `eventLogVerify` export, at a head this runner computes
+/// from the bridge's own event-log query.
 func opEventLogVerify(_ req: BridgeRequest) async throws -> [String: JSONValue] {
     _ = req
     func runnerError(_ message: String) -> NSError {
@@ -771,54 +825,112 @@ func opEventLogVerify(_ req: BridgeRequest) async throws -> [String: JSONValue] 
             userInfo: [NSLocalizedDescriptionKey: "event_log_verify: \(message)"]
         )
     }
+    let foreignRoot = String(repeating: "ab", count: 32)
     let scp = try Scp.withStorage(config: .inMemory)
     let identity = try await scp.identityCreate(custody: "in_memory", testingSeed: nil)
     let handle = try await scp.contextCreate(
         identity: identity, params: buildContextParams()
     )
-    let created = try await scp.eventLogQuery(
-        handle: handle, filterJson: "{\"event_type\":\"ContextCreated\"}"
-    )
+    let events = try await scp.eventLogQuery(handle: handle, filterJson: nil)
+        .sorted { $0.sequence < $1.sequence }
+    let created = events.filter { $0.eventType == "ContextCreated" }
     guard created.count == 1, let first = created.first else {
         throw runnerError("expected one ContextCreated event, got \(created.count)")
     }
+    func leafHash(_ payloadJson: String) throws -> String {
+        guard let data = payloadJson.data(using: .utf8),
+              let payload = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let hash = payload["hash"] as? String else {
+            throw runnerError("event payload lacks its leaf hash")
+        }
+        return hash
+    }
+    let treeSize = Int64(events.count)
+    let leafHashes = try events.map { hexDecode(try leafHash($0.payloadJson)) }
+    let root = hexEncode(rfc6962Root(ArraySlice(leafHashes)))
+    let createdLeafHash = try leafHash(first.payloadJson)
     let leafIndex = Int64(first.sequence)
-    let proof = try await scp.eventLogVerify(
-        handle: handle,
-        claimJson: "{\"type\":\"inclusion\",\"leaf_index\":\(leafIndex)}"
+    let present = contextCreatedBytes(actorDid: first.actorDid, timestamp: first.timestamp)
+    func inclusionClaim(_ size: Int64, _ claimRoot: String) -> String {
+        "{\"type\":\"inclusion\",\"leaf_index\":\(leafIndex),\"tree_size\":\(size),\"root\":\"\(claimRoot)\"}"
+    }
+    func absenceClaim(_ event: [UInt8], _ claimRoot: String) -> String {
+        "{\"type\":\"absence\",\"event\":\"\(hexEncode(event))\",\"tree_size\":\(treeSize),\"root\":\"\(claimRoot)\"}"
+    }
+    func verify(_ claim: String) async throws -> (Proof, [String: Any]) {
+        let proof = try await scp.eventLogVerify(handle: handle, claimJson: claim)
+        guard let data = proof.detailsJson.data(using: .utf8),
+              let details = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw runnerError("proof details are not a JSON object")
+        }
+        return (proof, details)
+    }
+    func verifyError(_ claim: String) async -> JSONValue {
+        do {
+            _ = try await scp.eventLogVerify(handle: handle, claimJson: claim)
+            return .object(["error": .object(["type": .string("none"), "code": .string("NONE")])])
+        } catch {
+            return .object(["error": .object([
+                "type": .string(String(describing: type(of: error))),
+                "code": .string(extractScpCode(String(describing: error)))
+            ])])
+        }
+    }
+    func integer(_ details: [String: Any], _ key: String) throws -> Int64 {
+        guard let number = details[key] as? NSNumber else {
+            throw runnerError("proof details lack \(key)")
+        }
+        return number.int64Value
+    }
+
+    let (proof, details) = try await verify(inclusionClaim(treeSize, root))
+    guard let path = details["path"] as? [Any], let proofLeafHash = details["leaf_hash"] as? String else {
+        throw runnerError("inclusion proof details lack path or leaf_hash")
+    }
+    let (foreign, _) = try await verify(inclusionClaim(treeSize, foreignRoot))
+    let absent = contextCreatedBytes(actorDid: first.actorDid, timestamp: first.timestamp + 1)
+    let (honest, honestDetails) = try await verify(absenceClaim(absent, root))
+    guard let occupant = honestDetails["occupant"] as? [String: Any] else {
+        throw runnerError("absence proof details lack an occupant")
+    }
+    let (absenceForeign, _) = try await verify(absenceClaim(absent, foreignRoot))
+    let nonCanonical = contextCreatedBytes(
+        actorDid: first.actorDid, timestamp: first.timestamp, sequence: [0xCC, 0x00]
     )
-    guard let data = proof.detailsJson.data(using: .utf8),
-          let details = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let leafHash = details["leaf_hash"] as? String,
-          let root = details["root"] as? String,
-          let proofLeafIndex = details["leaf_index"] as? NSNumber,
-          let pathLength = details["path_length"] as? NSNumber else {
-        throw runnerError("inclusion proof details lack leaf_hash, root, leaf_index or path_length")
-    }
-    let absence: JSONValue
-    do {
-        _ = try await scp.eventLogVerify(
-            handle: handle,
-            claimJson: "{\"type\":\"absence\",\"event_hash\":\"\(leafHash)\"}"
-        )
-        absence = .object(["type": .string("none"), "code": .string("NONE")])
-    } catch {
-        absence = .object([
-            "type": .string(String(describing: type(of: error))),
-            "code": .string(extractScpCode(String(describing: error)))
-        ])
-    }
+    let inclusionLeafIndex = try integer(details, "leaf_index")
+    let inclusionTreeSize = try integer(details, "tree_size")
+    let honestSequence = try integer(honestDetails, "sequence")
+    let honestTreeSize = try integer(honestDetails, "tree_size")
+    let occupantLeafIndex = try integer(occupant, "leaf_index")
+    let beyondLog = await verifyError(inclusionClaim(treeSize + 1, root))
+    let absencePresent = await verifyError(absenceClaim(present, root))
+    let absenceNonCanonical = await verifyError(absenceClaim(nonCanonical, root))
     return [
         "leaf_index_claimed": .integer(leafIndex),
+        "tree_size": .integer(treeSize),
+        "event_bytes_match_leaf": .bool(hexEncode(sha256([0x00] + present)) == createdLeafHash),
         "inclusion": .object([
             "proof_type": .string(proof.proofType),
             "verified": .bool(proof.verified),
-            "leaf_index": .integer(proofLeafIndex.int64Value),
-            "path_length": .integer(pathLength.int64Value),
-            "leaf_hash_hex_length": .integer(Int64(leafHash.count)),
-            "root_hex_length": .integer(Int64(root.count))
+            "leaf_index": .integer(inclusionLeafIndex),
+            "tree_size": .integer(inclusionTreeSize),
+            "path_length": .integer(Int64(path.count)),
+            "leaf_hash_hex_length": .integer(Int64(proofLeafHash.count)),
+            "detail_keys": .array(details.keys.sorted().map { .string($0) })
         ]),
-        "absence": .object(["error": absence])
+        "inclusion_foreign_root_verified": .bool(foreign.verified),
+        "inclusion_beyond_log": beyondLog,
+        "absence_present": absencePresent,
+        "absence_honest": .object([
+            "proof_type": .string(honest.proofType),
+            "verified": .bool(honest.verified),
+            "sequence": .integer(honestSequence),
+            "tree_size": .integer(honestTreeSize),
+            "occupant_leaf_index": .integer(occupantLeafIndex),
+            "detail_keys": .array(honestDetails.keys.sorted().map { .string($0) })
+        ]),
+        "absence_foreign_root_verified": .bool(absenceForeign.verified),
+        "absence_non_canonical": absenceNonCanonical
     ]
 }
 

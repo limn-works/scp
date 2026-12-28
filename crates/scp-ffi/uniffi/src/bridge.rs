@@ -15814,6 +15814,14 @@ impl Scp {
     ///
     /// Routes through `&*self.inner`. Rejects any `ContextHandle` whose
     /// `instance_id` does not match this `SCP`'s.
+    ///
+    /// The claim JSON carries the head the caller trusts, every field required:
+    /// `{"type":"inclusion","leaf_index":u64,"tree_size":u64,"root":hex}` or
+    /// `{"type":"absence","event":hex of rmp_serde(Event),"tree_size":u64,"root":hex}`.
+    /// The bridge proves from its synced log at `tree_size` and verifies against
+    /// `root` (`scp_ffi_common::event_log::verify_claim`; spec 07 §7.3.1;
+    /// ADR-011 criteria 3 to 5). A missing or malformed field, a `tree_size`
+    /// past the log, or non-canonical event bytes fail with `SCP-VALID-7022`.
     pub async fn event_log_verify(
         &self,
         handle: Arc<ContextHandle>,
@@ -15833,13 +15841,13 @@ impl Scp {
                         code: codes::VALID_7022.to_owned(),
                     })?;
 
-                let claim_type = claim.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
-                    ScpError::Validation {
-                        msg: "claim must include 'type' field ('inclusion' or 'absence')"
-                            .to_owned(),
-                        code: codes::VALID_7022.to_owned(),
-                    }
-                })?;
+                let claim =
+                    scp_ffi_common::event_log::parse_verify_claim(&claim).map_err(|msg| {
+                        ScpError::Validation {
+                            msg,
+                            code: codes::VALID_7022.to_owned(),
+                        }
+                    })?;
 
                 // Ensure UCAN state (which contains the event log) is registered
                 // on this instance while the supervisor reports the context
@@ -15867,10 +15875,21 @@ impl Scp {
                             )
                         })?;
                     if let Some(entries) = entries {
+                        // Read after the entries (`Supervisor::event_log_numbering`).
+                        let numbering = bi
+                            .context_manager_or_error()?
+                            .event_log_numbering(&ctx_id_bytes)
+                            .map_err(|e| {
+                                ScpError::from_context_error(
+                                    format!("reading the event log failed: {e}"),
+                                    &e,
+                                )
+                            })?;
                         bi.with_ucan_state(&handle.context_id, |ucan_state| {
                             scp_ffi_common::event_log::sync_leaves_from_entries(
                                 &mut ucan_state.event_log,
                                 &entries,
+                                numbering,
                             )
                         })
                         .ok_or_else(|| ScpError::Context {
@@ -15886,152 +15905,21 @@ impl Scp {
                     }
                 }
 
-                match claim_type {
-                    "inclusion" => {
-                        let leaf_index = claim
-                            .get("leaf_index")
-                            .and_then(serde_json::Value::as_u64)
-                            .ok_or_else(|| ScpError::Validation {
-                                msg: "inclusion claim must include 'leaf_index' (integer)"
-                                    .to_owned(),
-                                code: codes::VALID_7022.to_owned(),
-                            })?;
-
-                        bi.with_ucan_state(&handle.context_id, |ucan_state| {
-                            let proof = scp_event_log::proof::prove_inclusion(
-                                &ucan_state.event_log,
-                                leaf_index,
-                            )
-                            .map_err(|e| {
-                                ScpError::event_log_failure(
-                                    format!("inclusion proof failed: {e}"),
-                                    &e,
-                                )
-                            })?;
-                            let verified = scp_event_log::proof::verify_inclusion(&proof);
-
-                            let path_steps: Vec<serde_json::Value> = proof
-                                .path
-                                .iter()
-                                .map(|step| {
-                                    let direction = match step.direction {
-                                        scp_event_log::proof::Direction::Left => "left",
-                                        scp_event_log::proof::Direction::Right => "right",
-                                    };
-                                    serde_json::json!({
-                                        "sibling_hash": hex::encode(step.sibling_hash),
-                                        "direction": direction,
-                                    })
-                                })
-                                .collect();
-
-                            let details = serde_json::json!({
-                                "leaf_index": proof.leaf_index,
-                                "leaf_hash": hex::encode(proof.leaf_hash),
-                                "root": hex::encode(proof.root),
-                                "path": path_steps,
-                                "path_length": proof.path.len(),
-                            });
-
-                            Ok(Proof {
-                                verified,
-                                proof_type: "inclusion".to_owned(),
-                                details_json: details.to_string(),
-                            })
+                bi.with_ucan_state(&handle.context_id, |ucan_state| {
+                    scp_ffi_common::event_log::verify_claim(&ucan_state.event_log, &claim)
+                        .map(|outcome| Proof {
+                            verified: outcome.verified,
+                            proof_type: outcome.proof_type.to_owned(),
+                            details_json: outcome.details.to_string(),
                         })
-                        .ok_or_else(|| ScpError::Context {
-                            msg: format!(
-                                "context '{}' not found in UCAN registry",
-                                handle.context_id
-                            ),
-                            code: codes::CTX_2002.to_owned(),
-                        })?
-                    }
-                    "absence" => {
-                        let event_hash_hex = claim
-                            .get("event_hash")
-                            .and_then(|v| v.as_str())
-                            .ok_or_else(|| ScpError::Validation {
-                                msg: "absence claim must include 'event_hash' (hex string)"
-                                    .to_owned(),
-                                code: codes::VALID_7022.to_owned(),
-                            })?;
-
-                        let event_hash_bytes =
-                            hex::decode(event_hash_hex).map_err(|e| ScpError::Validation {
-                                msg: format!("invalid event_hash hex: {e}"),
-                                code: codes::VALID_7022.to_owned(),
-                            })?;
-                        let event_hash: [u8; 32] =
-                            event_hash_bytes.try_into().map_err(|v: Vec<u8>| {
-                                ScpError::Validation {
-                                    msg: format!("event_hash must be 32 bytes, got {}", v.len()),
-                                    code: codes::VALID_7022.to_owned(),
-                                }
-                            })?;
-
-                        bi.with_ucan_state(&handle.context_id, |ucan_state| {
-                            let proof = scp_event_log::proof::prove_absence(
-                                &ucan_state.event_log,
-                                &event_hash,
-                            )
-                            .map_err(|e| {
-                                ScpError::event_log_failure(
-                                    format!("absence proof failed: {e}"),
-                                    &e,
-                                )
-                            })?;
-
-                            let lower = proof.lower.as_ref().map(|lwp| {
-                                serde_json::json!({
-                                    "leaf_hash": hex::encode(lwp.leaf_hash),
-                                    "leaf_index": lwp.leaf_index,
-                                })
-                            });
-                            let upper = proof.upper.as_ref().map(|uwp| {
-                                serde_json::json!({
-                                    "leaf_hash": hex::encode(uwp.leaf_hash),
-                                    "leaf_index": uwp.leaf_index,
-                                })
-                            });
-
-                            let lower_verified = proof.lower.as_ref().is_none_or(|lwp| {
-                                scp_event_log::proof::verify_inclusion(&lwp.inclusion_proof)
-                            });
-                            let upper_verified = proof.upper.as_ref().is_none_or(|uwp| {
-                                scp_event_log::proof::verify_inclusion(&uwp.inclusion_proof)
-                            });
-                            let verified = lower_verified && upper_verified;
-
-                            let details = serde_json::json!({
-                                "query_hash": hex::encode(proof.query_hash),
-                                "root": hex::encode(proof.root),
-                                "leaf_count": proof.leaf_count,
-                                "lower": lower,
-                                "upper": upper,
-                            });
-
-                            Ok(Proof {
-                                verified,
-                                proof_type: "absence".to_owned(),
-                                details_json: details.to_string(),
-                            })
+                        .map_err(|e| {
+                            ScpError::event_log_failure(format!("event log proof failed: {e}"), &e)
                         })
-                        .ok_or_else(|| ScpError::Context {
-                            msg: format!(
-                                "context '{}' not found in UCAN registry",
-                                handle.context_id
-                            ),
-                            code: codes::CTX_2002.to_owned(),
-                        })?
-                    }
-                    other => Err(ScpError::Validation {
-                        msg: format!(
-                            "unsupported claim type '{other}': expected 'inclusion' or 'absence'"
-                        ),
-                        code: codes::VALID_7022.to_owned(),
-                    }),
-                }
+                })
+                .ok_or_else(|| ScpError::Context {
+                    msg: format!("context '{}' not found in UCAN registry", handle.context_id),
+                    code: codes::CTX_2002.to_owned(),
+                })?
             })
             .await
             .map_err(|e| ScpError::Context {
@@ -22916,6 +22804,137 @@ mod tests {
         );
     }
 
+    /// Spec 07 §7.3.8 "Caveat counters": a counter-bearing cap bounds every
+    /// token delegated beneath the token that carries it, end to end through
+    /// this bridge.
+    ///
+    /// The creator mints `outlet_call:*` with `max_calls: 2` to `mid`; `mid`
+    /// delegates to `agent`, and `agent` delegates one leaf per call back to
+    /// the creator, the member whose role holds `outlet_call:*` (the invoke's
+    /// role check), each leaf a fresh token with its own counter (the nonce
+    /// makes a token single-use). Every token is produced by `ucan_mint` and
+    /// `ucan_delegate`, and every call is `outlet_invoke` with a leaf and its
+    /// two proofs, so the ancestors come from the bridge's own chain walk.
+    ///
+    /// Two leaves exhaust the root's two calls. A third and a fourth leaf have
+    /// never been presented, so a reserve that counted only the presented
+    /// token would admit them; both refuse with the authorization code. A
+    /// leaf of a second root admits afterwards, so the refusals are the
+    /// first root's counter and not a per-caller limit.
+    #[test]
+    #[cfg(feature = "testing")]
+    fn outlet_invoke_counts_every_leaf_against_its_capped_root() {
+        use scp_core::context::outlets::error_codes::CODE_AUTHORIZATION_DENIED;
+        let rt = runtime();
+        let scp = scp_test();
+        let identity = || {
+            rt.block_on(scp.identity_create("in_memory".to_owned(), None))
+                .expect("identity_create failed")
+        };
+        let creator = identity();
+        let mid = identity();
+        let agent = identity();
+        let mut params = closable_test_params();
+        params
+            .ceiling
+            .extend(["outlet_call:*".to_owned(), "outlet:register".to_owned()]);
+        let handle = rt
+            .block_on(scp.context_create(Arc::clone(&creator), params))
+            .expect("context_create should succeed");
+        let outlet_id = rt
+            .block_on(crate::bridge::outlet_register_for_test(
+                &scp,
+                Arc::clone(&handle),
+                OutletDefinition {
+                    reads_context: Vec::new(),
+                    declared_capabilities: Vec::new(),
+                    aggregate_schema_json: None,
+                    message_catalog: Vec::new(),
+                    name: "uniffi-chain-counter-probe".to_owned(),
+                    description: "a chain-counter fixture outlet".to_owned(),
+                    kind: OutletKind::Action,
+                    input_schema_json:
+                        r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"number"}}}"#
+                            .to_owned(),
+                    output_schema_json: r#"{"type":"object"}"#.to_owned(),
+                    test_vectors_json: None,
+                    implementation_hash: vec![0xAB; 32],
+                    operator_did: creator.did(),
+                    cost: None,
+                },
+            ))
+            .expect("the fixture outlet registers");
+        // Root (creator -> mid, capped) and its one delegation (mid -> agent).
+        let chain = || {
+            let root = rt
+                .block_on(scp.ucan_mint(
+                    Arc::clone(&handle),
+                    mid.did(),
+                    vec!["outlet_call:*".to_owned()],
+                    None,
+                    Some(InvocationCaveats {
+                        max_calls: Some(2),
+                        ..no_caveats()
+                    }),
+                ))
+                .expect("capped root mint");
+            let interior = rt
+                .block_on(scp.ucan_delegate(
+                    Arc::clone(&handle),
+                    mid.did(),
+                    agent.did(),
+                    root.encoded.clone(),
+                    root.data.capabilities.clone(),
+                    None,
+                ))
+                .expect("interior delegation");
+            (root, interior)
+        };
+        let invoke_with_a_fresh_leaf = |root: &UcanToken, interior: &UcanToken| {
+            let leaf = rt
+                .block_on(scp.ucan_delegate(
+                    Arc::clone(&handle),
+                    agent.did(),
+                    creator.did(),
+                    interior.encoded.clone(),
+                    interior.data.capabilities.clone(),
+                    None,
+                ))
+                .expect("leaf delegation");
+            assert_eq!(
+                signed_nb(&leaf.encoded).and_then(|nb| nb.max_calls),
+                Some(2),
+                "the leaf inherits the root's cap, so its own counter allows two calls"
+            );
+            rt.block_on(scp.outlet_invoke(
+                Arc::clone(&handle),
+                outlet_id.clone(),
+                "{}".to_owned(),
+                Arc::clone(&creator),
+                Some(leaf.encoded.clone()),
+                Some(vec![root.encoded.clone(), interior.encoded.clone()]),
+                None,
+            ))
+        };
+
+        let (root, interior) = chain();
+        for call in 1..=2 {
+            invoke_with_a_fresh_leaf(&root, &interior)
+                .unwrap_or_else(|e| panic!("call {call} fits the root's two calls: {e:?}"));
+        }
+        for leaf in ["third", "fourth"] {
+            let err = invoke_with_a_fresh_leaf(&root, &interior)
+                .expect_err("the root's two calls are spent, whichever leaf presents");
+            assert!(
+                matches!(&err, ScpError::Outlet { code, .. } if code == CODE_AUTHORIZATION_DENIED),
+                "the {leaf} leaf must refuse with the authorization code: {err:?}"
+            );
+        }
+        let (other_root, other_interior) = chain();
+        invoke_with_a_fresh_leaf(&other_root, &other_interior)
+            .expect("a leaf of a second root has its own root's two calls");
+    }
+
     /// §7.3.8 rules 3 and 4: a mask bit outside its width and too many
     /// populated fields refuse with `SCP-OUTLET-6114`, and caveats on a
     /// non-outlet token with `SCP-PERM-3001`.
@@ -26948,7 +26967,31 @@ mod tests {
             .context_create(Arc::clone(&identity), encrypted_join_test_params())
             .await
             .expect("context_create attaches the supervisor");
-        let claim = r#"{"type":"inclusion","leaf_index":0}"#.to_owned();
+        // The head of record: the supervisor log's count and root (ADR-011
+        // criterion 5, a caller-supplied head).
+        let entries = scp
+            .inner
+            .context_manager_or_error()
+            .expect("supervisor attached")
+            .event_log_entries(&scp_core::context::state::context_id_to_bytes(
+                &handle.context_id,
+            ))
+            .expect("the supervisor log reads")
+            .expect("the supervisor log is loaded");
+        let mut head = scp_event_log::EventLog::new(handle.context_id.clone());
+        scp_ffi_common::event_log::sync_leaves_from_entries(
+            &mut head,
+            &entries,
+            scp_event_log::LogNumbering::Original,
+        )
+        .expect("the supervisor leaves hash");
+        let claim = serde_json::json!({
+            "type": "inclusion",
+            "leaf_index": 0,
+            "tree_size": scp_event_log::tree::event_count(&head),
+            "root": hex::encode(scp_event_log::tree::root(&head)),
+        })
+        .to_string();
         let running = scp
             .event_log_verify(Arc::clone(&handle), claim.clone())
             .await;

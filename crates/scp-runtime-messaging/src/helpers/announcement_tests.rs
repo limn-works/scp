@@ -73,6 +73,14 @@ impl scp_runtime_core::context::builder::ContextEventLogProvider for TestEventLo
     ) -> Result<Option<Vec<scp_event_log::Event>>, scp_protocol::context::ContextError> {
         Ok(Some(vec![ttl_seed_created_leaf()]))
     }
+
+    fn event_log_numbering(
+        &self,
+        _context_id: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+        // This log is never pruned, so no prune renumbered it.
+        Ok(scp_event_log::LogNumbering::Original)
+    }
 }
 
 /// Minimal persistence stub for the `ContextActor::new` test.

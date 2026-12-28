@@ -446,6 +446,14 @@ impl ContextEventLogProvider for EventsButNoRootProvider {
         }]))
     }
 
+    fn event_log_numbering(
+        &self,
+        _context_id: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+        // This log is never pruned, so no prune renumbered it.
+        Ok(scp_event_log::LogNumbering::Original)
+    }
+
     fn event_log_merkle_root(
         &self,
         _context_id: &[u8; 32],

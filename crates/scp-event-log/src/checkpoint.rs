@@ -38,7 +38,7 @@ use subtle::ConstantTimeEq;
 use scp_clock::Clock;
 
 use super::{ContextId, DID, Ed25519Signature, EventLog, EventLogError, EventLogSigner};
-use crate::proof::{self, Direction, InclusionProof, ProofStep};
+use crate::proof::{self, InclusionProof, TreeNodes};
 use crate::tree;
 
 // ---------------------------------------------------------------------------
@@ -462,8 +462,9 @@ pub struct PrunedInclusionProof {
     pub leaf_hash: [u8; 32],
     /// The leaf index in the log.
     pub leaf_index: u64,
-    /// Merkle proof path (sibling hashes + directions).
-    pub path: Vec<ProofStep>,
+    /// The RFC 6962 audit path of the leaf in the tree of
+    /// `checkpoint_event_count` leaves (ADR-011 criterion 3).
+    pub path: Vec<[u8; 32]>,
     /// The checkpoint Merkle root this proof verifies against.
     pub checkpoint_root: [u8; 32],
     /// The checkpoint event count (number of events at checkpoint time).
@@ -532,12 +533,20 @@ impl TruncatedEventLog {
     ///
     /// # Errors
     ///
+    /// Returns [`EventLogError::LogRenumberedByPrune`] if a renumbering prune
+    /// produced `log`, because every proof the truncated log gives would then
+    /// rest on renumbered leaves (`07-trust-validation-and-capabilities.md`
+    /// §7.3.1, "A log a renumbering prune produced").
     /// Returns [`EventLogError::EmptyLog`] if the log has fewer events than
     /// the checkpoint claims.
     pub fn from_log_and_checkpoint(
         log: &EventLog,
         checkpoint: ConsistencyCheckpoint,
     ) -> Result<Self, EventLogError> {
+        // Stub — see SCP-337
+        if log.renumbered_by_prune() {
+            return Err(EventLogError::LogRenumberedByPrune);
+        }
         let total_events = tree::event_count(log);
         let checkpoint_count = checkpoint.event_count;
 
@@ -630,13 +639,14 @@ impl TruncatedEventLog {
                 count: self.pruned_event_count,
             });
         }
-        // leaf_index validated against pruned_leaf_hashes.len().
-        #[allow(clippy::cast_possible_truncation)]
-        let idx = leaf_index as usize;
+        let out_of_bounds = EventLogError::LeafIndexOutOfBounds {
+            index: leaf_index,
+            count: self.pruned_event_count,
+        };
+        let idx = usize::try_from(leaf_index).map_err(|_| out_of_bounds)?;
         let leaf_hash = self.pruned_leaf_hashes[idx];
-
-        // Build proof path from the pruned tree.
-        let path = build_proof_path(idx, &self.pruned_leaf_hashes, &self.pruned_tree_layers);
+        let path = TreeNodes::new(&self.pruned_leaf_hashes, &self.pruned_tree_layers)
+            .audit_path(idx, self.pruned_leaf_hashes.len());
 
         Ok(PrunedInclusionProof {
             leaf_hash,
@@ -657,7 +667,11 @@ impl TruncatedEventLog {
     /// Returns [`EventLogError::LeafIndexOutOfBounds`] if the index is out
     /// of range for the tail log.
     pub fn prove_tail_inclusion(&self, tail_index: u64) -> Result<InclusionProof, EventLogError> {
-        proof::prove_inclusion(&self.tail_log, tail_index)
+        proof::prove_inclusion(
+            &self.tail_log,
+            tail_index,
+            tree::event_count(&self.tail_log),
+        )
     }
 
     /// Generates a [`CheckpointedProof`] for an event in the pruned region.
@@ -682,55 +696,37 @@ impl TruncatedEventLog {
 // Verification functions
 // ---------------------------------------------------------------------------
 
-/// Verifies a pruned inclusion proof against a checkpoint Merkle root.
+/// Verifies a pruned inclusion proof against the caller's checkpoint head:
+/// `event_count` leaves and Merkle root `merkle_root`, which the caller takes
+/// from a checkpoint it trusts, never from the proof.
 ///
-/// Recomputes the root from the leaf hash and proof path, then checks that
-/// the computed root matches the proof's `checkpoint_root`.
+/// Refuses a proof whose carried size or root differs from the head, then
+/// verifies the path under RFC 9162 §2.1.3.2 at the proof's leaf index and
+/// `event_count` against `merkle_root`, so each step's side comes from the
+/// index and the caller's size (ADR-011 criterion 5;
+/// `07-trust-validation-and-capabilities.md` §7.3.1).
 ///
 /// This is a **pure function** -- no access to the event log is needed.
 ///
 /// See ADR-030 §4b in `.docs/adrs/phase-6.md`.
 #[must_use]
-pub fn verify_pruned_inclusion(proof: &PrunedInclusionProof) -> bool {
-    let mut current_hash = proof.leaf_hash;
-
-    for step in &proof.path {
-        current_hash = match step.direction {
-            Direction::Left => hash_pair(&step.sibling_hash, &current_hash),
-            Direction::Right => hash_pair(&current_hash, &step.sibling_hash),
-        };
-    }
-
-    // Constant-time comparison to prevent timing side-channels.
-    current_hash.ct_eq(&proof.checkpoint_root).into()
-}
-
-/// Verifies a checkpointed proof (pruned proof + checkpoint).
-///
-/// Steps:
-/// 1. Verify the pruned inclusion proof recomputes to the checkpoint root.
-/// 2. Verify the checkpoint root matches the one in the proof.
-///
-/// Note: Checkpoint *signature* verification requires the signer's public
-/// key, which is a separate concern. This function verifies structural
-/// consistency only.
-///
-/// See ADR-030 §4c in `.docs/adrs/phase-6.md`.
-#[must_use]
-pub fn verify_checkpointed_proof(proof: &CheckpointedProof) -> bool {
-    // Verify the pruned proof's checkpoint_root matches the checkpoint.
-    // Constant-time comparison to prevent timing side-channels.
-    if !bool::from(
-        proof
-            .pruned_proof
-            .checkpoint_root
-            .ct_eq(&proof.checkpoint.merkle_root),
-    ) {
-        return false;
-    }
-
-    // Verify the pruned proof path recomputes to the root.
-    verify_pruned_inclusion(&proof.pruned_proof)
+pub fn verify_pruned_inclusion(
+    proof: &PrunedInclusionProof,
+    event_count: u64,
+    merkle_root: &[u8; 32],
+) -> bool {
+    proof.checkpoint_event_count == event_count
+        && bool::from(proof.checkpoint_root.ct_eq(merkle_root))
+        && proof::verify_inclusion(
+            &InclusionProof {
+                leaf_index: proof.leaf_index,
+                tree_size: proof.checkpoint_event_count,
+                leaf_hash: proof.leaf_hash,
+                path: proof.path.clone(),
+            },
+            event_count,
+            merkle_root,
+        )
 }
 
 /// Verifies the Ed25519 signature on a consistency checkpoint (M17).
@@ -1057,59 +1053,6 @@ async fn sign_checkpoint_snapshot(
         timestamp,
         signature,
     })
-}
-
-/// Builds a Merkle proof path from a leaf to the root using pre-computed
-/// leaf hashes and tree layers.
-fn build_proof_path(
-    leaf_idx: usize,
-    leaves: &[[u8; 32]],
-    tree_layers: &[Vec<[u8; 32]>],
-) -> Vec<ProofStep> {
-    if leaves.len() <= 1 {
-        return Vec::new();
-    }
-
-    let mut path = Vec::new();
-    let mut idx = leaf_idx;
-
-    // First level: siblings are in the leaf layer.
-    let sibling_idx = idx ^ 1;
-    if sibling_idx < leaves.len() {
-        let direction = if idx.is_multiple_of(2) {
-            Direction::Right
-        } else {
-            Direction::Left
-        };
-        path.push(ProofStep {
-            sibling_hash: leaves[sibling_idx],
-            direction,
-        });
-    }
-    // Odd node at the end: no proof step needed -- node is promoted
-    // directly to the next level per RFC 6962.
-
-    idx /= 2;
-
-    // Remaining levels: siblings are in tree_layers.
-    for layer in tree_layers.iter().take(tree_layers.len().saturating_sub(1)) {
-        let sibling_idx = idx ^ 1;
-        if sibling_idx < layer.len() {
-            let direction = if idx.is_multiple_of(2) {
-                Direction::Right
-            } else {
-                Direction::Left
-            };
-            path.push(ProofStep {
-                sibling_hash: layer[sibling_idx],
-                direction,
-            });
-        }
-        // Odd node: no proof step needed -- promoted directly per RFC 6962.
-        idx /= 2;
-    }
-
-    path
 }
 
 /// Recomputes the interior tree layers from a set of leaf hashes.
@@ -2108,7 +2051,11 @@ mod tests {
         for i in 0..10 {
             let proof = truncated.prove_pruned_inclusion(i).unwrap();
             assert!(
-                verify_pruned_inclusion(&proof),
+                verify_pruned_inclusion(
+                    &proof,
+                    proof.checkpoint_event_count,
+                    &proof.checkpoint_root
+                ),
                 "pruned proof failed for leaf {i}",
             );
         }
@@ -2129,7 +2076,35 @@ mod tests {
 
         let mut proof = truncated.prove_pruned_inclusion(3).unwrap();
         proof.leaf_hash = [0xFF; 32]; // Tamper.
-        assert!(!verify_pruned_inclusion(&proof));
+        assert!(!verify_pruned_inclusion(
+            &proof,
+            proof.checkpoint_event_count,
+            &proof.checkpoint_root
+        ));
+    }
+
+    /// A pruned proof's path is index-bound: the path of leaf 3 presented
+    /// as leaf 2 fails (ADR-011 criterion 5, amended 2026-12-27).
+    #[tokio::test]
+    async fn pruned_proof_relabelled_to_another_index_fails()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (log, _, did) = build_log(7);
+        let signer = TestSigner::new();
+        let checkpoint = generate_checkpoint(&log, &did, 1, &signer).await?;
+        let truncated = TruncatedEventLog::from_log_and_checkpoint(&log, checkpoint)?;
+        let mut proof = truncated.prove_pruned_inclusion(3)?;
+        assert!(verify_pruned_inclusion(
+            &proof,
+            proof.checkpoint_event_count,
+            &proof.checkpoint_root
+        ));
+        proof.leaf_index = 2;
+        assert!(!verify_pruned_inclusion(
+            &proof,
+            proof.checkpoint_event_count,
+            &proof.checkpoint_root
+        ));
+        Ok(())
     }
 
     // -------------------------------------------------------------------
@@ -2154,44 +2129,76 @@ mod tests {
     // ===================================================================
 
     // -------------------------------------------------------------------
-    // 14. Checkpointed proof verifies correctly
+    // 14a. A proof relabelled to a smaller tree fails at the caller's head
     // -------------------------------------------------------------------
 
+    /// Leaf 6's path in the tree of 7 leaves recomputes root(7) when it is
+    /// presented as index 3 of a 4-leaf tree, because RFC 6962 roots do not
+    /// commit the size. Each verifier takes the head from the caller (the
+    /// checkpoint's `event_count` 7 and `merkle_root`) and refuses the
+    /// relabelled proof (`07-trust-validation-and-capabilities.md` §7.3.1;
+    /// ADR-011 criterion 5).
     #[tokio::test]
-    async fn checkpointed_proof_verifies_correctly() {
-        let (log, _, did) = build_log(8);
+    async fn checkpointed_proof_relabelled_to_a_smaller_tree_is_refused() {
+        let (log, _, did) = build_log(7);
         let signer = TestSigner::new();
-
         let checkpoint = generate_checkpoint(&log, &did, 1, &signer).await.unwrap();
-
+        let root = checkpoint.merkle_root;
         let truncated = TruncatedEventLog::from_log_and_checkpoint(&log, checkpoint).unwrap();
 
-        let proof = truncated.prove_checkpointed(4).unwrap();
-        assert!(verify_checkpointed_proof(&proof));
-    }
+        let honest = truncated.prove_checkpointed(6).unwrap();
+        assert!(
+            verify_pruned_inclusion(&honest.pruned_proof, 7, &root),
+            "control: leaf 6 at (7, root)"
+        );
+        let mut forged = honest;
+        forged.pruned_proof.leaf_index = 3;
+        forged.pruned_proof.checkpoint_event_count = 4;
+        let relabelled = InclusionProof {
+            leaf_index: 3,
+            tree_size: 4,
+            leaf_hash: forged.pruned_proof.leaf_hash,
+            path: forged.pruned_proof.path.clone(),
+        };
+        assert!(
+            proof::verify_inclusion(&relabelled, 4, &root),
+            "the relabelled path recomputes root(7), so only the size refuses it"
+        );
 
-    // -------------------------------------------------------------------
-    // 15. Checkpointed proof fails with mismatched checkpoint root
-    // -------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn checkpointed_proof_fails_with_mismatched_root() {
-        let (log, _, did) = build_log(8);
-        let signer = TestSigner::new();
-
-        let checkpoint = generate_checkpoint(&log, &did, 1, &signer).await.unwrap();
-
-        let truncated = TruncatedEventLog::from_log_and_checkpoint(&log, checkpoint).unwrap();
-
-        let mut proof = truncated.prove_checkpointed(4).unwrap();
-        // Tamper with the checkpoint's Merkle root.
-        proof.checkpoint.merkle_root = [0xBB; 32];
-        assert!(!verify_checkpointed_proof(&proof));
+        assert!(!proof::verify_inclusion(&relabelled, 7, &root));
+        assert!(!verify_pruned_inclusion(&forged.pruned_proof, 7, &root));
+        let compact = crate::pruning::CompactProof {
+            leaf_hash: forged.pruned_proof.leaf_hash,
+            leaf_index: 3,
+            path: forged.pruned_proof.path,
+            checkpoint_merkle_root: root,
+            checkpoint_seq: 4,
+        };
+        assert!(!crate::pruning::verify_compact_proof(&compact, 7, &root));
     }
 
     // ===================================================================
     // Phase 6 tests — TruncatedEventLog
     // ===================================================================
+
+    /// A truncated log is never built over a log a renumbering prune
+    /// produced, so neither its pruned nor its tail proofs answer there
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1).
+    #[tokio::test]
+    async fn truncated_log_refuses_a_renumbered_log() {
+        let (mut log, _, did) = build_log(8);
+        let signer = TestSigner::new();
+        let checkpoint = generate_checkpoint(&log, &did, 1, &signer).await.unwrap();
+        assert!(
+            TruncatedEventLog::from_log_and_checkpoint(&log, checkpoint.clone()).is_ok(),
+            "control"
+        );
+        log.mark_renumbered_by_prune();
+        assert!(matches!(
+            TruncatedEventLog::from_log_and_checkpoint(&log, checkpoint),
+            Err(EventLogError::LogRenumberedByPrune)
+        ));
+    }
 
     // -------------------------------------------------------------------
     // 16. Truncated log counts are correct
@@ -2247,7 +2254,7 @@ mod tests {
         for i in 0..7 {
             let proof = truncated.prove_tail_inclusion(i).unwrap();
             assert!(
-                proof::verify_inclusion(&proof),
+                proof::verify_inclusion(&proof, proof.tree_size, &tree::root(truncated.tail_log())),
                 "tail proof failed for index {i}",
             );
         }
@@ -2472,7 +2479,11 @@ mod tests {
             for i in 0..size {
                 let proof = truncated.prove_pruned_inclusion(i).unwrap();
                 assert!(
-                    verify_pruned_inclusion(&proof),
+                    verify_pruned_inclusion(
+                        &proof,
+                        proof.checkpoint_event_count,
+                        &proof.checkpoint_root
+                    ),
                     "pruned proof failed for size={size}, leaf={i}",
                 );
             }

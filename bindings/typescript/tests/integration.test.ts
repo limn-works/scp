@@ -37,6 +37,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -94,6 +95,19 @@ async function generateP256WrappingKeyPair(): Promise<{
 // tests pin the accept/reject surface so schema drift is caught at
 // the SDK layer instead of silently landing in the bridge.
 // ---------------------------------------------------------------------------
+
+/** The RFC 6962 Merkle tree hash of `leaves` (leaf hashes). */
+function rfc6962Root(leaves: readonly Buffer[]): Buffer {
+  if (leaves.length === 0) return createHash("sha256").digest();
+  if (leaves.length === 1) return leaves[0] as Buffer;
+  let split = 1;
+  while (split * 2 < leaves.length) split *= 2;
+  return createHash("sha256")
+    .update(Buffer.from([0x01]))
+    .update(rfc6962Root(leaves.slice(0, split)))
+    .update(rfc6962Root(leaves.slice(split)))
+    .digest();
+}
 
 describe("EconomicPolicy schema validation (_validateEconomicPolicyJson)", () => {
   it("accepts valid policy JSON", () => {
@@ -1870,7 +1884,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       expect(durable.length).toBe(0);
     });
 
-    it("scp.eventLogVerify confirms an inclusion proof against leaf 0 (snake_case key)", async () => {
+    it("scp.eventLogVerify confirms an inclusion proof against leaf 0 at the log's own head", async () => {
       const identity = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(identity, {
         governance: { model: "single_admin" },
@@ -1878,15 +1892,28 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
         outletRegistrationPolicy: { rules: [] },
         ceiling: ["messages:read"],
       });
-      // Rust serde expects snake_case on the claim JSON. The SCP surface
-      // does not transform the argument, so the caller must pass
-      // `leaf_index` directly.
-      const proof = (await scp.eventLogVerify(
-        ctx,
-        JSON.stringify({ type: "inclusion", leaf_index: 0 }),
-      )) as { verified: boolean; proofType: string };
+      // The head the caller trusts: the queried log's event count and the
+      // RFC 6962 root this test computes over its leaf hashes (ADR-011
+      // criterion 5, a caller-supplied head).
+      const events = (await scp.eventLogQuery(ctx)) as { payloadJson: string }[];
+      const leaves = events.map((e) =>
+        Buffer.from(String((JSON.parse(e.payloadJson) as { hash: string }).hash), "hex"),
+      );
+      const proof = (await scp.eventLogVerify(ctx, {
+        type: "inclusion",
+        leafIndex: 0,
+        treeSize: leaves.length,
+        root: rfc6962Root(leaves).toString("hex"),
+      })) as { verified: boolean; proofType: string };
       expect(proof.verified).toBe(true);
       expect(proof.proofType).toBe("inclusion");
+      const foreign = (await scp.eventLogVerify(ctx, {
+        type: "inclusion",
+        leafIndex: 0,
+        treeSize: leaves.length,
+        root: "ab".repeat(32),
+      })) as { verified: boolean };
+      expect(foreign.verified).toBe(false);
     });
 
     it("scp.eventLogCheckpoint returns a merkleRoot + event count", async () => {

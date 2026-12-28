@@ -452,10 +452,9 @@ pub fn deserialize_export(bytes: &[u8]) -> Result<ContextExport, ContextError> {
 /// replays cleanly — it is a valid prefix — but yields a *different* root than
 /// the full log, so the caller's constant-time compare against the signed
 /// `snapshot.event_log_merkle_root` (in `import_context` /
-/// `validate_export_for_import`) rejects it. A legitimately pruned log is
-/// accepted because [`MerkleEventLogProvider::prune_before_checkpoint`](crate::context::providers::event_log::MerkleEventLogProvider::prune_before_checkpoint)
-/// re-anchors the retained tail to genesis and renumbers sequences from 0, so
-/// the exported pruned log is itself a valid genesis-rooted prefix.
+/// `validate_export_for_import`) rejects it. A log a renumbering prune
+/// produced is never exported (`07-trust-validation-and-capabilities.md`
+/// §7.3.1, "A log a renumbering prune produced").
 ///
 /// # Errors
 ///
@@ -1191,8 +1190,7 @@ mod tests {
     }
 
     /// Appends a test event to the provider, carrying the human-readable
-    /// label in the [`scp_event_log::EventPayload`] data so post-prune /
-    /// post-import identity assertions can recover it via [`event_label`].
+    /// label in the [`scp_event_log::EventPayload`] data.
     ///
     /// All test events use [`scp_event_log::EventType::MessageSent`]; their
     /// leaf hashes still differ because the per-event `sequence`, `timestamp`,
@@ -1214,11 +1212,6 @@ mod tests {
             )
             .await
             .unwrap();
-    }
-
-    /// Recovers the human-readable label embedded in a test event's payload.
-    fn event_label(event: &scp_event_log::Event) -> String {
-        String::from_utf8(event.payload.data.clone()).unwrap()
     }
 
     /// Helper to create event log entries via the provider.
@@ -2415,6 +2408,16 @@ mod tests {
         let ctx_id_bytes = scp_protocol::context::context_id_bytes("ctx-el-roundtrip");
         let provider = MerkleEventLogProvider::new();
         provider.init_event_log(&ctx_id_bytes).await.unwrap();
+        provider
+            .append_event(
+                &ctx_id_bytes,
+                scp_event_log::EventType::ContextCreated,
+                "",
+                scp_event_log::EventPayload::default(),
+                1_700_000_000,
+            )
+            .await
+            .unwrap();
         append_test_event(&provider, &ctx_id_bytes, "Event1").await;
         append_test_event(&provider, &ctx_id_bytes, "Event2").await;
         append_test_event(&provider, &ctx_id_bytes, "Event3").await;
@@ -2466,18 +2469,26 @@ mod tests {
     // Pruned event log round-trip (#705)
     // -------------------------------------------------------------------
 
+    /// A log a renumbering prune produced is not exported: an export
+    /// carries no numbering, so an importer could not keep the refusal of
+    /// proofs on it (`07-trust-validation-and-capabilities.md` §7.3.1, "A log
+    /// a renumbering prune produced"). The trait export keeps the typed
+    /// refusal, which every bridge reports as `SCP-CTX-2160`.
+    // Stub — see SCP-337
     #[tokio::test]
-    async fn pruned_event_log_export_import_roundtrip() {
+    async fn pruned_event_log_export_is_refused() {
+        use crate::context::builder::ContextEventLogProvider;
         let ctx_id_bytes = scp_protocol::context::context_id_bytes("ctx-prune-roundtrip");
         let provider = MerkleEventLogProvider::new();
         provider.init_event_log(&ctx_id_bytes).await.unwrap();
         for i in 0..10 {
             append_test_event(&provider, &ctx_id_bytes, &format!("Event{i}")).await;
         }
+        assert!(
+            provider.export_event_log_entries(&ctx_id_bytes).is_ok(),
+            "control: an unpruned log exports"
+        );
 
-        // Prune, keeping only the last 3 entries via a size-based policy.
-        // The checkpoint boundary is the full event count, so all but the
-        // most-recent `max_event_count` events are prunable.
         let policy = scp_protocol::context::governance::PruningPolicy {
             size_based: Some(scp_protocol::context::governance::SizeBasedPolicy {
                 max_event_count: 3,
@@ -2491,79 +2502,13 @@ mod tests {
             .unwrap();
         assert_eq!(removed, Some(7));
 
-        let entries = provider.entries(&ctx_id_bytes).unwrap();
-        assert_eq!(entries.len(), 3);
-        // The retained tail re-anchors its first entry to the genesis sentinel
-        // (its real predecessor was pruned), matching the substrate
-        // `TruncatedEventLog` re-chaining semantics.
-        assert_eq!(entries[0].prev_hash, scp_event_log::tree::GENESIS_PREV_HASH);
-
-        // Export the pruned event log.
-        let data = provider.export_event_log_entries(&ctx_id_bytes).unwrap();
-        let merkle_root = provider.merkle_root(&ctx_id_bytes).unwrap();
-
-        // recompute_event_log_root must accept the pruned log.
-        let computed_root = recompute_event_log_root(&data).unwrap();
-        assert_eq!(computed_root, merkle_root);
-
-        // Full export/import pipeline with pruned data.
-        let snapshot = test_snapshot("ctx-prune-roundtrip");
-        let export = create_export(
-            snapshot,
-            data.clone(),
-            DID::from(TEST_CREATOR_DID),
-            ExportScope::Full,
-            &scp_clock::SystemClock,
-            sign_with_test_key,
-        )
-        .unwrap();
-
-        let bytes = serialize_export(&export).unwrap();
-        let decoded = deserialize_export(&bytes).unwrap();
-        validate_export_for_import(&decoded, &test_verifying_key()).unwrap();
-
-        // Import into a fresh provider and verify chain integrity.
-        let new_provider = MerkleEventLogProvider::new();
-        new_provider
-            .import_event_log_entries(&ctx_id_bytes, &data)
-            .await
-            .unwrap();
-
-        let imported_entries = new_provider.entries(&ctx_id_bytes).unwrap();
-        assert_eq!(imported_entries.len(), 3);
-        // The first retained event is the 8th appended ("Event7"); its payload
-        // label survives the prune + re-import.
-        assert_eq!(event_label(&imported_entries[0]), "Event7");
-        // The imported log's chain verified on import; re-exporting recomputes
-        // to the same root as the source provider.
-        assert_eq!(
-            recompute_event_log_root(
-                &new_provider
-                    .export_event_log_entries(&ctx_id_bytes)
-                    .unwrap()
-            )
-            .unwrap(),
-            merkle_root
-        );
-
-        // Appending after import should chain correctly: the new event's
-        // prev_hash equals the canonical leaf hash of the prior tail entry.
-        append_test_event(&new_provider, &ctx_id_bytes, "Event10").await;
-        let final_entries = new_provider.entries(&ctx_id_bytes).unwrap();
-        assert_eq!(final_entries.len(), 4);
-        assert_eq!(
-            final_entries[3].prev_hash,
-            scp_event_log::tree::leaf_hash(&final_entries[2]).unwrap()
-        );
-        // Re-export still recomputes to a valid (non-error) root.
-        assert!(
-            recompute_event_log_root(
-                &new_provider
-                    .export_event_log_entries(&ctx_id_bytes)
-                    .unwrap()
-            )
-            .is_ok()
-        );
+        assert!(provider.export_event_log_entries(&ctx_id_bytes).is_err());
+        assert!(matches!(
+            ContextEventLogProvider::export_event_log_data(&provider, &ctx_id_bytes),
+            Err(ContextError::EventLog(
+                scp_event_log::EventLogError::LogRenumberedByPrune
+            ))
+        ));
     }
 
     // -------------------------------------------------------------------

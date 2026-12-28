@@ -113,7 +113,9 @@ class EventLogConformanceTest {
                         "event_log_verify",
                         mapOf(
                             "context_handle" to "1",
-                            "claim" to """{"type":"inclusion","leaf_index":0}""",
+                            "claim" to
+                                """{"type":"inclusion","leaf_index":0,"tree_size":1,""" +
+                                """"root":"${"ab".repeat(32)}"}""",
                         ),
                     )
                 assertEquals("true", result["is_valid"])
@@ -128,7 +130,9 @@ class EventLogConformanceTest {
                         "event_log_verify",
                         mapOf(
                             "context_handle" to "1",
-                            "claim" to """{"type":"inclusion","leaf_index":0}""",
+                            "claim" to
+                                """{"type":"inclusion","leaf_index":0,"tree_size":1,""" +
+                                """"root":"${"ab".repeat(32)}"}""",
                         ),
                     )
                 assertEquals("false", result["is_valid"])

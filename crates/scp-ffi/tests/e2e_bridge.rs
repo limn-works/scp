@@ -1383,15 +1383,53 @@ fn event_log_verify_inclusion_proof_after_append() {
         })
         .unwrap();
 
+        // A head whose root is not the log's: the bridge's proof does not
+        // verify against it (ADR-011 criterion 5, a caller-supplied head).
         let claim = PyDict::new(py);
         claim.set_item("type", "inclusion").unwrap();
         claim.set_item("leaf_index", 0).unwrap();
+        claim.set_item("tree_size", 1).unwrap();
+        claim.set_item("root", "ab".repeat(32)).unwrap();
+        let proof = scp
+            .event_log_verify(py, &ctx_id, &claim.as_borrowed())
+            .unwrap();
+        assert!(
+            !proof.verified,
+            "a proof never verifies against a foreign root"
+        );
+        assert_eq!(proof.proof_type, "inclusion");
 
+        // The log's own head, read after the verify synced the supervisor's
+        // log into the bridge tree: the proof verifies.
+        let (tree_size, root) = runtime::with_context(scp.bridge_instance(), &ctx_id, |rt| {
+            Ok((
+                scp_event_log::tree::event_count(&rt.event_log),
+                hex::encode(scp_event_log::tree::root(&rt.event_log)),
+            ))
+        })
+        .unwrap();
+        claim.set_item("tree_size", tree_size).unwrap();
+        claim.set_item("root", root).unwrap();
         let proof = scp
             .event_log_verify(py, &ctx_id, &claim.as_borrowed())
             .unwrap();
         assert!(proof.verified);
         assert_eq!(proof.proof_type, "inclusion");
+
+        // A claim with no head is refused as malformed.
+        let headless = PyDict::new(py);
+        headless.set_item("type", "inclusion").unwrap();
+        headless.set_item("leaf_index", 0).unwrap();
+        let refusal = scp
+            .event_log_verify(py, &ctx_id, &headless.as_borrowed())
+            .map(|proof| proof.verified)
+            .map_err(|err| err.to_string());
+        assert!(
+            refusal
+                .as_ref()
+                .is_err_and(|message| message.contains("tree_size")),
+            "a claim without tree_size and root is refused naming the field, got {refusal:?}"
+        );
     });
 }
 

@@ -171,6 +171,14 @@ impl scp_runtime_core::context::builder::ContextEventLogProvider for TestEventLo
     ) -> Result<Option<Vec<scp_event_log::Event>>, scp_protocol::context::ContextError> {
         Ok(Some(vec![ttl_seed_created_leaf()]))
     }
+
+    fn event_log_numbering(
+        &self,
+        _context_id: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+        // This log is never pruned, so no prune renumbered it.
+        Ok(scp_event_log::LogNumbering::Original)
+    }
 }
 
 /// Minimal persistence stub for the `ContextActor::new` test.
@@ -1050,6 +1058,14 @@ impl scp_runtime_core::context::builder::ContextEventLogProvider for StallingEve
     ) -> Result<Option<Vec<scp_event_log::Event>>, scp_protocol::context::ContextError> {
         Ok(Some(vec![ttl_seed_created_leaf()]))
     }
+
+    fn event_log_numbering(
+        &self,
+        _context_id: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+        // This log is never pruned, so no prune renumbered it.
+        Ok(scp_event_log::LogNumbering::Original)
+    }
 }
 
 /// Event log whose `append_event` FAILS on the first attempt then succeeds —
@@ -1109,6 +1125,14 @@ impl scp_runtime_core::context::builder::ContextEventLogProvider for FlakyEventL
         _id: &[u8; 32],
     ) -> Result<Option<Vec<scp_event_log::Event>>, scp_protocol::context::ContextError> {
         Ok(Some(vec![ttl_seed_created_leaf()]))
+    }
+
+    fn event_log_numbering(
+        &self,
+        _context_id: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+        // This log is never pruned, so no prune renumbered it.
+        Ok(scp_event_log::LogNumbering::Original)
     }
 }
 
@@ -1487,6 +1511,14 @@ impl scp_runtime_core::context::builder::ContextEventLogProvider for ContextExpi
         _id: &[u8; 32],
     ) -> Result<Option<Vec<scp_event_log::Event>>, scp_protocol::context::ContextError> {
         Ok(Some(vec![ttl_seed_created_leaf()]))
+    }
+
+    fn event_log_numbering(
+        &self,
+        _context_id: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+        // This log is never pruned, so no prune renumbered it.
+        Ok(scp_event_log::LogNumbering::Original)
     }
 }
 

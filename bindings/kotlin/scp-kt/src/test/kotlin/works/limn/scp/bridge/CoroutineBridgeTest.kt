@@ -325,7 +325,8 @@ class CoroutineBridgeTest {
         fun `eventLogVerify dispatches on IO`() =
             runTest(ioDispatcher) {
                 stubBindings.eventLogVerifyResult = true
-                val result = bridge.infra.eventLogVerify(1L, """{"type":"inclusion","leaf_index":0}""")
+                val claim = """{"type":"inclusion","leaf_index":0,"tree_size":1,"root":"${"ab".repeat(32)}"}"""
+                val result = bridge.infra.eventLogVerify(1L, claim)
                 assertTrue(result)
             }
 

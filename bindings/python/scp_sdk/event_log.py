@@ -8,7 +8,8 @@ checkpoint — lives on :class:`scp_sdk.SCP` as
 :meth:`~scp_sdk.SCP.event_log_checkpoint`.
 
 Only the data classes (:class:`Event`, :class:`Proof`, :class:`Checkpoint`,
-:class:`SignedCheckpoint`) remain. They hold no :class:`SCP` reference
+:class:`SignedCheckpoint`) and the claim shapes (:class:`InclusionClaim`,
+:class:`AbsenceClaim`) remain. They hold no :class:`SCP` reference
 and can be safely passed across API boundaries.
 
 See ``.docs/adrs/phase-3.md`` ADR-014 acceptance criterion 8 for the
@@ -19,7 +20,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal, TypedDict
 
 logger = logging.getLogger("scp_sdk")
 
@@ -115,6 +116,51 @@ class Event:
     sequence: int
 
 
+class InclusionClaim(TypedDict):
+    """An ``event_log_verify`` claim that a leaf is in the log at a head.
+
+    The head (``tree_size`` and ``root``) comes from the caller, from a
+    checkpoint or a member it trusts, never from the prover; every key is
+    required (``07-trust-validation-and-capabilities.md`` §7.3.1; ADR-011
+    criteria 3 to 5).
+    """
+
+    #: ``"inclusion"``.
+    type: Literal["inclusion"]
+
+    #: The claimed leaf's index in the append-order log.
+    leaf_index: int
+
+    #: The head's leaf count.
+    tree_size: int
+
+    #: The head's Merkle root, 32 bytes as lowercase hex.
+    root: str
+
+
+class AbsenceClaim(TypedDict):
+    """An ``event_log_verify`` claim that an event is not in the log at a head.
+
+    ``event`` is the hex of the event's exact bytes ``rmp_serde(Event)``;
+    bytes that are not canonical are refused with ``SCP-VALID-7022``. The
+    head (``tree_size`` and ``root``) comes from the caller; every key is
+    required (``07-trust-validation-and-capabilities.md`` §7.3.1, "Proof of
+    absence").
+    """
+
+    #: ``"absence"``.
+    type: Literal["absence"]
+
+    #: The claimed-absent event's bytes ``rmp_serde(Event)``, as hex.
+    event: str
+
+    #: The head's leaf count.
+    tree_size: int
+
+    #: The head's Merkle root, 32 bytes as lowercase hex.
+    root: str
+
+
 @dataclass
 class Proof:
     """A verification proof from the event log.
@@ -131,7 +177,11 @@ class Proof:
     #: The proof type: ``"inclusion"`` or ``"absence"``.
     proof_type: str
 
-    #: Proof details (Merkle path for inclusion, sorted neighbors for absence).
+    #: Proof details. Inclusion: ``{leaf_index, tree_size, leaf_hash, path}``,
+    #: where ``path`` is the RFC 6962 audit path as hex, nearest sibling
+    #: first. Absence: ``{sequence, tree_size, occupant}``, where
+    #: ``occupant`` is ``None`` when ``sequence`` is ``tree_size`` or more and
+    #: otherwise ``{leaf_index, leaf_hash, path}`` of the leaf at ``sequence``.
     details: Any
 
 

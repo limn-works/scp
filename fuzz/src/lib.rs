@@ -12,7 +12,7 @@
 //! - Never place invariant assertions here; keep them in individual targets.
 
 use arbitrary::Arbitrary;
-use scp_event_log::proof::{Direction, InclusionProof, ProofStep};
+use scp_event_log::proof::InclusionProof;
 use scp_clock::Clock;
 use scp_protocol::envelope::MessageType;
 
@@ -40,63 +40,39 @@ impl Clock for FixedClock {
 // Merkle proof types (Tier 3 — T15)
 // ---------------------------------------------------------------------------
 
-/// Bounded direction for use in `Arbitrary` proof steps.
-#[derive(Debug, Clone, Arbitrary)]
-pub enum ArbDirection {
-    Left,
-    Right,
-}
-
-impl From<ArbDirection> for Direction {
-    fn from(d: ArbDirection) -> Self {
-        match d {
-            ArbDirection::Left => Direction::Left,
-            ArbDirection::Right => Direction::Right,
-        }
-    }
-}
-
-/// A single step in a fuzz-generated Merkle proof path.
-#[derive(Debug, Clone, Arbitrary)]
-pub struct ArbProofStep {
-    pub sibling_hash: [u8; 32],
-    pub direction: ArbDirection,
-}
-
-impl From<ArbProofStep> for ProofStep {
-    fn from(s: ArbProofStep) -> Self {
-        ProofStep {
-            sibling_hash: s.sibling_hash,
-            direction: s.direction.into(),
-        }
-    }
-}
-
 /// A fuzz-generated Merkle inclusion proof.
 ///
-/// Path is a fixed-size array of 8 steps. Real Merkle trees in SCP rarely
-/// exceed depth 40, and 8 steps is more than sufficient to exercise all
-/// proof-verification invariants. Using a fixed array bounds memory at
-/// `Arbitrary` generation time, avoiding the previous pattern of generating
-/// an unbounded `Vec<ArbProofStep>` before truncating in `into_proof`.
+/// Path is a fixed-size array of 8 hashes, of which the first `path_len % 9`
+/// are used, so a proof of every length from 0 to 8 is reachable. Real Merkle
+/// trees in SCP rarely exceed depth 40, and 8 steps is more than sufficient to
+/// exercise all proof-verification invariants. Using a fixed array bounds
+/// memory at `Arbitrary` generation time.
 #[derive(Debug, Clone, Arbitrary)]
 pub struct ArbInclusionProof {
     pub leaf_index: u64,
+    pub tree_size: u64,
     pub leaf_hash: [u8; 32],
-    /// Fixed-size path: 8 steps, sufficient for all invariant tests.
-    pub path: [ArbProofStep; 8],
+    /// Fixed-size path: 8 hashes, sufficient for all invariant tests.
+    pub path: [[u8; 32]; 8],
+    pub path_len: u8,
+    /// The root the proof is checked against.
     pub root: [u8; 32],
 }
 
 impl ArbInclusionProof {
-    /// Converts to the production [`InclusionProof`] type.
-    pub fn into_proof(self) -> InclusionProof {
-        InclusionProof {
-            leaf_index: self.leaf_index,
-            leaf_hash: self.leaf_hash,
-            path: self.path.into_iter().map(ProofStep::from).collect(),
-            root: self.root,
-        }
+    /// Converts to the production [`InclusionProof`] type and the root to
+    /// check it against.
+    pub fn into_proof(self) -> (InclusionProof, [u8; 32]) {
+        let len = usize::from(self.path_len % 9);
+        (
+            InclusionProof {
+                leaf_index: self.leaf_index,
+                tree_size: self.tree_size,
+                leaf_hash: self.leaf_hash,
+                path: self.path[..len].to_vec(),
+            },
+            self.root,
+        )
     }
 }
 

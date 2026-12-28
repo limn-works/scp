@@ -695,14 +695,20 @@ def is_prose(path: str) -> bool:
     return path.endswith(".md") and ("/" not in path or path.startswith("docs/guides/"))
 
 
-def prose_only(root: Path) -> bool:
-    """Whether HEAD differs from its first parent in prose alone."""
+def changed_paths(root: Path) -> list[str] | None:
+    """The paths HEAD changes from its first parent, or None when git cannot tell."""
     try:
         changed = run("git", "diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD", cwd=root).split("\0")
     except (OSError, subprocess.CalledProcessError) as error:
         print(f"::warning::cannot compare HEAD with its parent: {error}", file=sys.stderr)
-        return False
-    return all(is_prose(path) for path in changed if path)
+        return None
+    return [path for path in changed if path]
+
+
+def prose_only(root: Path) -> bool:
+    """Whether HEAD differs from its first parent in prose alone."""
+    changed = changed_paths(root)
+    return changed is not None and all(map(is_prose, changed))
 
 
 def seconds_left(link: str) -> float:

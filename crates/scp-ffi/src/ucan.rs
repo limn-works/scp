@@ -99,8 +99,9 @@ pub struct PyUcanToken {
     #[pyo3(get)]
     pub expires_at: Option<f64>,
 
-    /// Proof chain -- CIDs of parent UCAN tokens forming the delegation
-    /// chain. Empty for root tokens issued by the context creator.
+    /// The CID of this token's direct parent; each ancestor is named only by
+    /// its own child (spec 07 §7.3.8 "Nested `prf`"). Empty for root tokens
+    /// issued by the context creator.
     #[pyo3(get)]
     pub proofs: Vec<String>,
 
