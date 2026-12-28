@@ -2428,7 +2428,7 @@ pub enum OutletsCommand {
     /// reservation to the counters it charged at close-time settlement (SCP R4
     /// HIGH-1).
     ///
-    /// The handler runs [`scp_protocol::trust::caveat_counters::release_chain`] (infallible /
+    /// The handler runs [`scp_protocol::trust::caveat_counters::CaveatCounterLedger::release_chain`] (infallible /
     /// saturating at `0`) against the owned record keyed by `ucan_cid` and the
     /// record of every ancestor its reservation charged, under a fail-closed
     /// `commit_class_s_keep`. The reply carries only the persist /

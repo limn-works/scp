@@ -158,7 +158,7 @@ pub struct CaveatCounters {
     /// The revocation CIDs of the ancestors whose counters this token's
     /// invocations also charge (spec 07 §7.3.8 "Caveat counters"), set by
     /// [`CounterVerdict::consume_on`](crate::context::outlets::guard::CounterVerdict::consume_on)
-    /// and read by [`release_chain`]. A token's
+    /// and read by [`CaveatCounterLedger::release_chain`]. A token's
     /// ancestors are fixed by its signed `prf`, so the set never changes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chain_ancestors: Vec<String>,
