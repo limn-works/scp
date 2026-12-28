@@ -206,11 +206,9 @@ struct CapabilityTraits {
 }
 
 /// The production-capability traits. Membership is a human decision recorded
-/// here; the module docs state the criterion. `NonceTracker` is not
-/// registered yet: spec 07 §7.2.1 step 9 requires nonce tracking at every
-/// gate call, while the broadcast-subscribe and saga-rebind paths construct a
-/// tracker that checks nothing for re-presented grants, and the change that
-/// makes those trackers real registers the trait.
+/// here; the module docs state the criterion. `NonceTracker` is the step-9
+/// slot; the one boundary §7.2.1 exempts uses
+/// `ReplayDefense::CrossContextStoredProof` and passes no tracker.
 const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
     CapabilityTraits {
         capability: "client storage (§17.6)",
@@ -585,6 +583,14 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             RegisteredTrait {
                 name: "ProofResolver",
                 methods: &[("resolve_proof", OK)],
+            },
+            RegisteredTrait {
+                name: "NonceTracker",
+                methods: &[
+                    ("check_replay", OK),
+                    ("record", OK),
+                    ("check_and_record", OK),
+                ],
             },
         ],
     },
@@ -3334,6 +3340,19 @@ fn detector_flags_constant_success_with_self_in_the_signature() -> Result<(), St
             -> impl Future<Output = Result<(), Self::WriteFailure>> + MaybeSend { async { Ok(()) } }
     }";
     assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
+/// A nonce tracker whose two methods answer `Ok(())` and read neither the
+/// nonce nor their own state checks and records nothing (spec 07 §7.2.1 step
+/// 9): both methods are findings.
+#[test]
+fn nonce_tracker_that_reads_nothing_is_flagged() -> Result<(), String> {
+    let src = "impl NonceTracker for X {
+        fn check_replay(&self, _: &str, _: u64) -> Result<(), UcanError> { Ok(()) }
+        fn record(&mut self, _: &str, _: u64) -> Result<(), UcanError> { Ok(()) }
+    }";
+    assert_eq!(fixture_findings(src)?, 2);
     Ok(())
 }
 
