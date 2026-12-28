@@ -1194,16 +1194,6 @@ class SCP:
         data = json.loads(result_json) if isinstance(result_json, str) else result_json
         return IdentityAttestation._from_dict(data)
 
-    async def identity_add_agent_key(self, identity: Identity) -> Identity:
-        """Delegate to ``_scp_core.SCP.identity_add_agent_key`` (returns :class:`Identity`)."""
-        native_handle = _unwrap_handle(identity, Identity, "identity_add_agent_key", "identity")
-
-        try:
-            raw = await asyncio.to_thread(self._native.identity_add_agent_key, native_handle)
-        except Exception as exc:
-            raise _coded_bridge_error(exc) from _bridge_cause(exc)
-        return Identity(raw)
-
     async def identity_attest_device(self, identity_did: str) -> Any:
         """Delegate to ``_scp_core.SCP.identity_attest_device``.
 
@@ -1248,26 +1238,6 @@ class SCP:
 
         custody_str = _custody_string("identity_create", custody)
         raw = await asyncio.to_thread(self._native.identity_create, custody_str)
-        return Identity(raw)
-
-    @_requires_custody(_CUSTODY_VALUE_REMEDY)
-    async def identity_create_with_agent_key(self, custody: CustodyArg) -> Identity:
-        """Delegate to ``_scp_core.SCP.identity_create_with_agent_key``.
-
-        Returns an :class:`Identity` wrapper. ``custody`` is required and
-        carries no default, as for :meth:`identity_create`.
-
-        :raises IdentityError: ``SCP-IDENT-1116`` when ``custody`` is absent
-            or ``None``, before any bridge call.
-        :raises ValidationError: ``SCP-VALID-7005`` when ``custody`` is not a
-            :class:`~scp_sdk.types.CustodyType` or string.
-
-        The bridge's own exceptions reach the caller unchanged;
-        :class:`~scp_sdk.types.CustodyType` lists them for each build.
-        """
-
-        custody_str = _custody_string("identity_create_with_agent_key", custody)
-        raw = await asyncio.to_thread(self._native.identity_create_with_agent_key, custody_str)
         return Identity(raw)
 
     @_requires_custody(_CUSTODY_PROVIDER_REMEDY)
@@ -1350,7 +1320,7 @@ class SCP:
             that was only resolved via :meth:`identity_load` is not
             registered for recovery. DIDs absent from the instance's
             registry are rejected with ``SCP-IDENT-1020``.
-        :param tier: Compromise tier: ``"agent"``, ``"active_signing"``, or
+        :param tier: Compromise tier: ``"active_signing"`` or
             ``"identity_key"``. An unknown tier is rejected with
             ``SCP-IDENT-1021`` (distinct from the ``SCP-IDENT-1020`` ownership
             rejection above).
@@ -1456,16 +1426,6 @@ class SCP:
             raise _coded_bridge_error(exc) from _bridge_cause(exc)
         return Identity(raw_handle, rotation_event_json=rotation_event_json)
 
-    async def identity_remove_agent_key(self, identity: Identity) -> Identity:
-        """Delegate to ``_scp_core.SCP.identity_remove_agent_key`` (returns :class:`Identity`)."""
-        native_handle = _unwrap_handle(identity, Identity, "identity_remove_agent_key", "identity")
-
-        try:
-            raw = await asyncio.to_thread(self._native.identity_remove_agent_key, native_handle)
-        except Exception as exc:
-            raise _coded_bridge_error(exc) from _bridge_cause(exc)
-        return Identity(raw)
-
     async def identity_remove(self, did: str) -> None:
         """Remove a DID from this instance's SCP-side identity registry.
 
@@ -1522,16 +1482,6 @@ class SCP:
 
         raw = await asyncio.to_thread(self._native.identity_resolve, did)
         return _bridge_doc_to_dataclass(raw)
-
-    async def identity_rotate_agent_key(self, identity: Identity) -> Identity:
-        """Delegate to ``_scp_core.SCP.identity_rotate_agent_key`` (returns :class:`Identity`)."""
-        native_handle = _unwrap_handle(identity, Identity, "identity_rotate_agent_key", "identity")
-
-        try:
-            raw = await asyncio.to_thread(self._native.identity_rotate_agent_key, native_handle)
-        except Exception as exc:
-            raise _coded_bridge_error(exc) from _bridge_cause(exc)
-        return Identity(raw)
 
     async def identity_rotate_key(self, identity: Identity) -> Identity:
         """Delegate to ``_scp_core.SCP.identity_rotate_key`` (returns :class:`Identity`)."""
@@ -1595,7 +1545,7 @@ class SCP:
         per-instance method. It resolves an issuer's DID document through this
         instance's resolver (§3.5.4 step 1), then checks structure, a binding
         between that document and an issuer, a signature under a key that
-        document publishes at ``#active`` or ``#agent`` (steps 1 and 2),
+        document publishes at ``#active`` (steps 1 and 2),
         revocation status (step 3), expiry (step 4), and evidence freshness
         (step 5, which lowers trust weight rather than rejecting).
 

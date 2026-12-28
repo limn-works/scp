@@ -101,7 +101,7 @@ class ScpIdResponse:
     #: The signer's DID (e.g. ``"did:dht:z6Mk..."``).
     did: str
 
-    #: Which verification method signed: ``"#active"`` or ``"#agent"``.
+    #: Which verification method signed: ``"#active"``.
     signing_key_id: str
 
     #: Echo of the challenge nonce (hex-encoded string).

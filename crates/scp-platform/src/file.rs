@@ -76,7 +76,7 @@
 //! one position, and the other object's handles still name the positions those
 //! entries left. A stale handle bound to a position therefore reads whichever
 //! key slid into that position. The stored `key_type` byte reports nothing when
-//! both keys hold one key type, which is what `#0`, `#active`, and `#agent` are.
+//! both keys hold one key type, which is what `#0` and `#active` are.
 //! Associated data over a position matches as well, once the rewrite
 //! re-encrypts the moved entry there. An identifier the file draws once per
 //! entry closes that path, because no entry the file ever held carries another

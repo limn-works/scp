@@ -59,8 +59,7 @@ pub const fn ucan_error_code(err: &UcanError) -> &'static str {
         UcanError::InvalidIssuer { .. }
         | UcanError::AudienceMismatch { .. }
         | UcanError::KeyScopeMismatch { .. }
-        | UcanError::SelfDelegationWithoutKeyScope
-        | UcanError::CategoryAViolation { .. } => codes::PERM_3001,
+        | UcanError::SelfDelegationWithoutKeyScope => codes::PERM_3001,
 
         // Expiry / validity window. Natural `PERM_3007` candidates —
         // held back pending test_trust.py update (see fn doc).
@@ -148,14 +147,10 @@ mod tests {
                 actual: "did:dht:actual".to_owned(),
             },
             UcanError::KeyScopeMismatch {
-                expected_scope: "#agent".to_owned(),
+                expected_scope: "#scoped".to_owned(),
                 actual_kid: "#active".to_owned(),
             },
             UcanError::SelfDelegationWithoutKeyScope,
-            UcanError::CategoryAViolation {
-                action: "did_document:update".to_owned(),
-                kid: "#agent".to_owned(),
-            },
             // Expiry / validity window
             UcanError::ExpiryTooFar(90_000_u64),
             UcanError::TokenExpired,

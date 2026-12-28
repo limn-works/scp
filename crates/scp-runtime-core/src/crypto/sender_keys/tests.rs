@@ -194,23 +194,6 @@ async fn inner_envelope_p256_signer_round_trips() -> TestResult {
     Ok(())
 }
 
-/// An inner envelope naming a role other than `#active` is refused before
-/// custody is asked, since the tree-key arm accepts only `#active`.
-#[tokio::test]
-async fn inner_envelope_p256_refuses_a_role_other_than_active() -> TestResult {
-    let sender = sender().await?;
-    let result = create_inner_envelope_signed_p256(
-        &envelope_params(&sender.name, SigningKeyId::Agent),
-        &sender.signer,
-    )
-    .await;
-    assert!(
-        matches!(&result, Err(ContextError::CryptoFailed(detail)) if detail.contains("#active")),
-        "{result:?}"
-    );
-    Ok(())
-}
-
 /// The envelope carries the version its signature covers: signed at a minor
 /// version other than the default, it carries that version and verifies.
 #[tokio::test]

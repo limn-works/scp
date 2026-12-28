@@ -218,8 +218,7 @@ pub struct BlockInContextParams<'a> {
     pub context_id: &'a str,
     /// The blocker's current sender key epoch in this context.
     pub current_epoch: u64,
-    /// Which DID verification method produced the signature
-    /// (`#active` or `#agent`).
+    /// Which DID verification method produced the signature (`#active`).
     pub signer_key_ref: SigningKeyId,
 }
 
@@ -255,8 +254,7 @@ pub struct BlockInContextParams<'a> {
 /// # Arguments
 ///
 /// * `key_custody` — Key custody provider for signing operations.
-/// * `signing_key` — The blocker's Active Signing Key or Agent Signing
-///   Key handle (either is valid per ADR-039).
+/// * `signing_key` — The blocker's Active Signing Key handle.
 /// * `params` — Block parameters (blocker DID, target DID, context ID,
 ///   current epoch, signer key ref).
 /// * `block_list` — The blocker's sender key block list for this context.
@@ -351,8 +349,7 @@ pub async fn block_did_in_context<S: BuildHasher + Send + Sync>(
 /// # Arguments
 ///
 /// * `key_custody` — Key custody provider for signing operations.
-/// * `signing_key` — The blocker's Active Signing Key or Agent Signing
-///   Key handle.
+/// * `signing_key` — The blocker's Active Signing Key handle.
 /// * `params` — Global block parameters (blocker DID, target DID,
 ///   shared context IDs, signer key ref).
 /// * `block_list_state` — The blocker's current block list state (for
@@ -479,8 +476,7 @@ pub struct ReceivedBlockParams<'a> {
 /// # Arguments
 ///
 /// * `key_custody` — Key custody provider for signing operations.
-/// * `signing_key` — The target's Active Signing Key or Agent Signing
-///   Key handle.
+/// * `signing_key` — The target's Active Signing Key handle.
 /// * `params` — Block notification parameters (target DID, blocker DID,
 ///   context ID, current epoch, signer key ref).
 /// * `block_list` — The target's sender key block list for this context.
@@ -664,25 +660,6 @@ mod tests {
 
         assert_eq!(result.context_id, "ctx-special");
         assert_eq!(result.rotation_result.new_epoch, 6);
-    }
-
-    #[tokio::test]
-    async fn tier1_block_with_agent_key_ref() {
-        let (custody, key) = make_custody_and_key().await;
-        let mut block_list = HashSet::new();
-
-        // Both Active and Agent signing key refs are valid per ADR-039.
-        let params = BlockInContextParams {
-            blocker_did: "did:dht:alice",
-            target_did: "did:dht:dave",
-            context_id: "ctx-1",
-            current_epoch: 0,
-            signer_key_ref: SigningKeyId::Agent,
-        };
-        let clock = scp_clock::SystemClock;
-        let result = block_did_in_context(&custody, &key, &params, &mut block_list, &clock).await;
-
-        assert!(result.is_ok());
     }
 
     // -----------------------------------------------------------------------

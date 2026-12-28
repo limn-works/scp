@@ -97,7 +97,6 @@ mod tests {
         ObservedKeys {
             identity_key: [1u8; 32],
             active_key: [2u8; 32],
-            agent_key: Some([3u8; 32]),
         }
     }
 
@@ -148,7 +147,6 @@ mod tests {
         let new_keys = ObservedKeys {
             identity_key: [10u8; 32],
             active_key: [20u8; 32],
-            agent_key: None,
         };
         let record_v2 = create_tofu_record(&new_keys, 2000);
         store

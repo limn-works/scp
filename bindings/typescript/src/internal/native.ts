@@ -313,8 +313,6 @@ export function createNativeBridge(scp: SCP): Bridge {
           assertionMethods: string[];
           alsoKnownAs: string[];
           serviceEndpoints: string[];
-          hasAgentKey: boolean;
-          agentPublicKey: string | null;
         }>
       )(did);
 
@@ -330,8 +328,6 @@ export function createNativeBridge(scp: SCP): Bridge {
         assertionMethods: doc.assertionMethods,
         alsoKnownAs: doc.alsoKnownAs,
         serviceEndpoints: doc.serviceEndpoints,
-        hasAgentKey: doc.hasAgentKey,
-        ...(doc.agentPublicKey != null ? { agentPublicKey: doc.agentPublicKey } : {}),
       };
       return result;
     },
@@ -1600,36 +1596,12 @@ export function createNativeBridge(scp: SCP): Bridge {
     },
 
     // Identity Advanced
-    async identityCreateWithAgentKey(custody: string): Promise<BridgeIdentityHandle> {
-      return await (
-        native.identityCreateWithAgentKey as (c: string) => Promise<BridgeIdentityHandle>
-      )(custody);
-    },
-
-    async identityAddAgentKey(handle: BridgeIdentityHandle): Promise<BridgeIdentityHandle> {
-      return await (
-        handle as unknown as { addAgentKey(): Promise<BridgeIdentityHandle> }
-      ).addAgentKey();
-    },
-
-    async identityRotateAgentKey(handle: BridgeIdentityHandle): Promise<BridgeIdentityHandle> {
-      return await (
-        handle as unknown as { rotateAgentKey(): Promise<BridgeIdentityHandle> }
-      ).rotateAgentKey();
-    },
-
-    async identityRemoveAgentKey(handle: BridgeIdentityHandle): Promise<BridgeIdentityHandle> {
-      return await (
-        handle as unknown as { removeAgentKey(): Promise<BridgeIdentityHandle> }
-      ).removeAgentKey();
-    },
-
     async identityMigrate(handle: BridgeIdentityHandle): Promise<BridgeIdentityHandle> {
       // The NAPI bridge returns a `NapiIdentity` class instance whose
       // `rotationEventJson` getter exposes the JSON-serialized
       // `DidRotationEvent` (spec §9.12, ADR-003 §4b/4c). Returning the
       // live class instance preserves the handle for downstream
-      // operations (rotateKey, addAgentKey, etc.) AND satisfies the
+      // operations (rotateKey, etc.) AND satisfies the
       // `BridgeIdentityHandle.rotationEventJson` field via the NAPI
       // getter — no own-property mutation needed (NAPI class
       // properties are readonly, so `Object.assign` would throw

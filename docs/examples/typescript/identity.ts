@@ -43,20 +43,8 @@ export async function identityExample(
     console.log(JSON.stringify(doc, null, 2));
     console.log();
 
-    // 3. Add an agent key to the identity.
-    const withAgent = await scp.identityAddAgentKey(alice);
-    console.log(`Added agent key to: ${withAgent.did}`);
-
-    // 4. Rotate the agent key.
-    const rotated = await scp.identityRotateAgentKey(withAgent);
-    console.log(`Rotated agent key for: ${rotated.did}`);
-
-    // 5. Remove the agent key.
-    const cleaned = await scp.identityRemoveAgentKey(rotated);
-    console.log(`Removed agent key from: ${cleaned.did}`);
-
-    // 7. Rotate the active signing key (Layer 1 rotation).
-    const rotatedKey = await scp.identityRotateKey(cleaned);
+    // 3. Rotate the active signing key (Layer 1 rotation).
+    const rotatedKey = await scp.identityRotateKey(alice);
     console.log(`Rotated signing key: ${rotatedKey.did}`);
 
     console.log();

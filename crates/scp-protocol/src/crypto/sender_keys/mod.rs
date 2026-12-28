@@ -270,14 +270,6 @@ pub enum SenderKeyError {
         did: String,
     },
 
-    /// An agent key (`#agent`) attempted a Category A action (DID document
-    /// modification) via the sender key protocol. The action was rejected
-    /// and a custody violation attestation was generated.
-    ///
-    /// See ADR-039 and SCP-AB-020.
-    #[error("Category A violation: {0}")]
-    CategoryAViolation(String),
-
     /// The message exceeds the maximum allowed size.
     #[error("message too large: {size} bytes (max {max})")]
     MessageTooLarge {

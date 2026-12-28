@@ -77,14 +77,14 @@ pub fn scpid_challenge(audience: String, ttl_seconds: u64) -> PyResult<String> {
 impl crate::scp::PyScp {
     /// Signs an SCPID challenge with a registered identity's key (§3.11.3).
     ///
-    /// Looks up the identity by DID in this bridge's registry, selects the
-    /// appropriate signing key (`#active` or `#agent`), and produces a
+    /// Looks up the identity by DID in this bridge's registry, selects its
+    /// `#active` signing key, and produces a
     /// signed SCPID response as a JSON string.
     ///
     /// # Arguments
     ///
     /// * `did` — The signer's DID (must be registered via `identity_create`).
-    /// * `signing_key_id` — `"#active"` or `"#agent"`.
+    /// * `signing_key_id` — `"#active"`.
     /// * `challenge_json` — JSON string of the challenge (from `PyScp::scpid_challenge`).
     /// * `signed_at_override` — Optional Unix-millisecond timestamp used in
     ///   place of the current wall clock. **Only accepted when scp-core is
@@ -135,19 +135,9 @@ impl crate::scp::PyScp {
         // registry shard lock would deadlock against a Python thread that
         // blocks on that shard while holding the GIL.
         let (custody, key_handle) = with_identity(bi, &did, |entry| {
-            let key_handle =
-                match key_id {
-                    SigningKeyId::Active => entry.identity.active_signing_key,
-                    SigningKeyId::Agent => entry.identity.agent_signing_key.ok_or_else(|| {
-                        ScpPyError::IdentityError {
-                            message: format!(
-                                "identity '{did}' has no agent signing key — \
-                             create one with identity_add_agent_key first"
-                            ),
-                            code: codes::IDENT_1034.to_string(),
-                        }
-                    })?,
-                };
+            let key_handle = match key_id {
+                SigningKeyId::Active => entry.identity.active_signing_key,
+            };
             Ok((std::sync::Arc::clone(&entry.custody), key_handle))
         })?;
 
@@ -244,14 +234,13 @@ impl crate::scp::PyScp {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Parses a signing key ID string (`"#active"` or `"#agent"`) into a
+/// Parses a signing key ID string (`"#active"`) into a
 /// [`SigningKeyId`] enum.
 fn parse_signing_key_id(s: &str) -> PyResult<SigningKeyId> {
     match s {
         "#active" => Ok(SigningKeyId::Active),
-        "#agent" => Ok(SigningKeyId::Agent),
         other => Err(ScpPyError::ValidationError {
-            message: format!("invalid signing_key_id '{other}': expected '#active' or '#agent'"),
+            message: format!("invalid signing_key_id '{other}': expected '#active'"),
             code: codes::IDENT_1034.to_string(),
         }
         .into()),
@@ -351,13 +340,13 @@ mod tests {
             parse_signing_key_id("#active").unwrap(),
             SigningKeyId::Active
         );
-        assert_eq!(parse_signing_key_id("#agent").unwrap(), SigningKeyId::Agent);
     }
 
     #[test]
     fn parse_signing_key_id_invalid() {
         assert!(parse_signing_key_id("active").is_err());
         assert!(parse_signing_key_id("#owner").is_err());
+        assert!(parse_signing_key_id("#agent").is_err());
         assert!(parse_signing_key_id("").is_err());
     }
 

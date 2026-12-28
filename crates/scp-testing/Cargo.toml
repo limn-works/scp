@@ -174,7 +174,7 @@ scp-mls = { path = "../scp-mls" }
 # node-reader tests build operators and node-list records from.
 scp-protocol = { path = "../scp-protocol", features = ["testing"] }
 scp-clock = { path = "../scp-clock", features = ["testing"] }
-# The integration tests `tests/integration/identity.rs`, `discovery.rs`, `agent_binding.rs`
+# The integration tests `tests/integration/identity.rs`, `discovery.rs`
 # and `encrypted_relay_roundtrip.rs` name `InMemoryDhtClient` or the in-memory `DidDht`
 # constructors themselves, so this crate's test build declares both nullifier features on
 # its own dev-dependency edges as well as through the `testing` feature above. ADR-062

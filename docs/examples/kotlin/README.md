@@ -61,7 +61,7 @@ no `NativeBindings` implementation to build one with.
 
 | File | Description |
 |------|-------------|
-| `Identity.kt` | Create identity, resolve DID, agent key management |
+| `Identity.kt` | Create identity, resolve DID |
 | `Context.kt` | Create a context, reserve a KeyPackage, invite a member, join from the sealed invitation, read members, close |
 | `Messaging.kt` | Two-party message exchange over a relay, received through a `MessageListener`. The receive does not work yet; see below |
 | `Tools.kt` | Define an outlet with JSON schemas and test vectors, call `register` on `scp.outlets(handle, identity)` (it refuses with `SCP-OUTLET-6036` until SCP-342), and invoke each listed outlet under a scoped UCAN |

@@ -54,7 +54,7 @@ pub(crate) fn scpid_challenge_on(
 ///
 /// Signs an SCPID challenge with a registered identity's key (§3.11.3).
 /// Looks up the identity by DID in this bridge's identity registry, selects
-/// the appropriate signing key (`#active` or `#agent`), and produces a
+/// its `#active` signing key, and produces a
 /// signed SCPID response as a JSON string.
 ///
 /// The optional `signed_at_override` argument substitutes the Unix
@@ -110,18 +110,6 @@ pub(crate) fn scpid_sign_on(
     Ok(crate::runtime::with_identity(bi, &did, |entry| {
         let key_handle = match key_id {
             SigningKeyId::Active => entry.identity.active_signing_key,
-            SigningKeyId::Agent => {
-                entry
-                    .identity
-                    .agent_signing_key
-                    .ok_or_else(|| ScpNapiError::Identity {
-                        message: format!(
-                            "identity '{did}' has no agent signing key — \
-                         create one with identityAddAgentKey first"
-                        ),
-                        code: codes::IDENT_1034.to_owned(),
-                    })?
-            }
         };
 
         // Waits on no context actor; signs through custody on the JS thread,
@@ -193,14 +181,13 @@ pub(crate) fn scpid_verify_on(
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Parses a signing key ID string (`"#active"` or `"#agent"`) into a
+/// Parses a signing key ID string (`"#active"`) into a
 /// [`SigningKeyId`] enum.
 fn parse_signing_key_id(s: &str) -> napi::Result<SigningKeyId> {
     match s {
         "#active" => Ok(SigningKeyId::Active),
-        "#agent" => Ok(SigningKeyId::Agent),
         other => Err(napi::Error::from(ScpNapiError::Validation {
-            message: format!("invalid signing_key_id '{other}': expected '#active' or '#agent'"),
+            message: format!("invalid signing_key_id '{other}': expected '#active'"),
             code: codes::IDENT_1034.to_owned(),
         })),
     }
@@ -288,7 +275,6 @@ mod tests {
             parse_signing_key_id("#active").unwrap(),
             SigningKeyId::Active
         );
-        assert_eq!(parse_signing_key_id("#agent").unwrap(), SigningKeyId::Agent);
     }
 
     #[test]
@@ -296,6 +282,7 @@ mod tests {
     fn parse_signing_key_id_invalid() {
         assert!(parse_signing_key_id("active").is_err());
         assert!(parse_signing_key_id("#owner").is_err());
+        assert!(parse_signing_key_id("#agent").is_err());
         assert!(parse_signing_key_id("").is_err());
     }
 

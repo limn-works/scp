@@ -54,7 +54,7 @@ use scp_protocol::context::ContextError;
 ///   canonical-JSON serialization of the *entire* [`ContextSnapshot`], per
 ///   spec §23.16.8). Produced by the exporter's custody key and verified on
 ///   import against the snapshot `creator_did`'s resolved verification-method
-///   key (`#active`/`#agent`, ADR-039). Signing the whole snapshot is total
+///   key (`#active`). Signing the whole snapshot is total
 ///   by construction: every field the importer trusts is in the preimage, so
 ///   no field is forgeable.
 /// - `4`: signed export over the **full canonical snapshot** with the export
@@ -228,8 +228,8 @@ pub struct ContextExport {
     /// the importer restores verbatim (membership, roles, ceiling, governance,
     /// economic policy, access-key store, consequence rules, …) is in the
     /// signed preimage and a tampered export is rejected on import. Verified
-    /// against the snapshot `creator_did`'s resolved `#active`/`#agent`
-    /// verification-method key (ADR-039).
+    /// against the snapshot `creator_did`'s resolved `#active`
+    /// verification-method key.
     ///
     /// For [`ExportScope::Public`] exports the signature is computed over the
     /// stripped snapshot (after `strip_snapshot_for_public`); a verifier must
@@ -525,7 +525,7 @@ pub(crate) fn recompute_event_log_root(event_log_data: &[u8]) -> Result<[u8; 32]
 ///    `SHA-256(domain || scope-tag-byte || JCS(snapshot))` must verify
 ///    (`verify_strict`) against
 ///    `verifying_key` — the snapshot `creator_did`'s resolved
-///    `#active`/`#agent` key (resolved by the caller, never from an
+///    `#active` key (resolved by the caller, never from an
 ///    unauthenticated envelope field). Failure yields the distinct
 ///    [`ContextError::SnapshotSignatureInvalid`].
 /// 4. Merkle chain integrity of event log entries.

@@ -14,7 +14,6 @@ mod actor_saga_crash_recovery;
 mod actor_state_shape;
 mod actor_state_tests;
 mod actor_tests;
-mod agent_binding_integration;
 mod cancel_safety;
 mod class_s_tests;
 mod content_access_governance_integration;

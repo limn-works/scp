@@ -1733,19 +1733,6 @@
       ]
     },
     {
-      "canonical": "identity_create_with_agent_key",
-      "category": "identity",
-      "pyo3": [
-        "identity_create_with_agent_key"
-      ],
-      "uniffi": [
-        "identity_create_with_agent_key"
-      ],
-      "napi": [
-        "identity_create_with_agent_key"
-      ]
-    },
-    {
       "canonical": "identity_create_with_custody",
       "category": "identity",
       "pyo3": [
@@ -1795,45 +1782,6 @@
       ],
       "napi": [
         "identity_execute_custody_migration"
-      ]
-    },
-    {
-      "canonical": "identity_add_agent_key",
-      "category": "identity",
-      "pyo3": [
-        "identity_add_agent_key"
-      ],
-      "uniffi": [
-        "add_agent_key"
-      ],
-      "napi": [
-        "add_agent_key"
-      ]
-    },
-    {
-      "canonical": "identity_remove_agent_key",
-      "category": "identity",
-      "pyo3": [
-        "identity_remove_agent_key"
-      ],
-      "uniffi": [
-        "remove_agent_key"
-      ],
-      "napi": [
-        "remove_agent_key"
-      ]
-    },
-    {
-      "canonical": "identity_rotate_agent_key",
-      "category": "identity",
-      "pyo3": [
-        "identity_rotate_agent_key"
-      ],
-      "uniffi": [
-        "rotate_agent_key"
-      ],
-      "napi": [
-        "rotate_agent_key"
       ]
     },
     {

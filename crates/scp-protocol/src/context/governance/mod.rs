@@ -77,13 +77,9 @@ use scp_event_log::{ContextId, Ed25519Signature};
 
 /// Resolves a `(DID, verification method)` pair to its Ed25519 verifying key.
 ///
-/// The second argument selects which verification method to resolve per
-/// ADR-039's shared-DID model: [`SigningKeyId::Active`] (`#active`, the human
-/// signing key) or [`SigningKeyId::Agent`] (`#agent`, the agent signing key).
-/// A single DID document carries distinct keys for each, so resolvers must
-/// return the key matching the requested verification method — not a single
-/// collapsed key. This lets the receive path verify `#agent`-signed messages
-/// against the agent key and `#active`-signed messages against the human key.
+/// The second argument names the verification method to resolve:
+/// [`SigningKeyId::Active`] (`#active`), the one operational role ADR-063
+/// leaves an identity. Resolvers return the key of that verification method.
 ///
 /// Governance engines use this to verify vote signatures against the voter's
 /// actual public key (derived from their DID), rather than trusting the
@@ -91,8 +87,7 @@ use scp_event_log::{ContextId, Ed25519Signature};
 /// attacker supplies a valid DID but signs with a different key.
 ///
 /// Returns `None` if the DID or the requested verification method cannot be
-/// resolved (e.g., non-did:dht method with no fallback, unknown DID, or a DID
-/// document that carries no `#agent` key when one is requested).
+/// resolved (e.g., non-did:dht method with no fallback, or unknown DID).
 pub type KeyResolver =
     Arc<dyn Fn(&DID, SigningKeyId) -> Option<ed25519_dalek::VerifyingKey> + Send + Sync>;
 
@@ -280,9 +275,8 @@ pub fn sign_vote(
 
 /// Resolves `did`'s `#active` key, the key every vote verifies against.
 ///
-/// Votes resolve `#active` (the human signing key): governance is a
-/// human-accountability surface, and ADR-039 scopes one-DID-one-vote to the
-/// person, not the agent key.
+/// Votes resolve `#active`, the one operational role ADR-063 leaves an
+/// identity.
 fn resolve_voter_key(
     key_resolver: &KeyResolver,
     did: &DID,

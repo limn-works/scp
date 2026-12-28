@@ -1678,10 +1678,9 @@ pub(crate) fn identity_registry_contains(bi: &NapiBridgeInstance, did: &str) -> 
 
 /// Registers an identity in the bridge instance's identity registry.
 ///
-/// Called by `identity_create`, `identity_create_with_agent_key`, and
-/// `identity_create_with_custody` after successfully creating an identity, and
-/// by the key-rotation and migration paths (`rotate_key`, `rotate_agent_key`,
-/// `migrate`) which re-register under the same or new DID. Bridge functions
+/// Called by `identity_create` and `identity_create_with_custody` after
+/// successfully creating an identity, and by the key-rotation and migration
+/// paths (`rotate_key`, `migrate`) which re-register under the same or new DID. Bridge functions
 /// (`ucan_delegate`) look up the retained custody — the
 /// [`NapiKeyCustody`](crate::custody::NapiKeyCustody) enum (in-memory test
 /// variant or callback production variant) — and `KeyHandle`s via

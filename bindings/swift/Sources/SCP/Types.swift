@@ -7,11 +7,10 @@ import Foundation
 // MARK: - CustodyType
 
 /// The custody choice a caller passes to
-/// ``SCP/identityCreate(custody:)`` and
-/// ``SCP/identityCreateWithAgentKey(custody:)``: the custody request
-/// vocabulary of spec section 3.2.2.
+/// ``SCP/identityCreate(custody:)``: the custody request vocabulary of spec
+/// section 3.2.2.
 ///
-/// Neither method gives the parameter a default: which key store holds a
+/// The method gives the parameter no default: which key store holds a
 /// private key decides who can reach that key, so the caller states it. The
 /// UniFFI bridge answers every value through one parser
 /// (`scp_ffi_common::custody_request`), so each case gets the same answer on
@@ -55,9 +54,8 @@ public nonisolated enum CustodyType: String, Sendable, CaseIterable {
     /// The host operating system's key store, reached only through a
     /// `KeyCustodyProvider`.
     ///
-    /// ``SCP/identityCreate(custody:)`` and
-    /// ``SCP/identityCreateWithAgentKey(custody:)`` take no provider, so they
-    /// answer this case with `SCP-IDENT-1003`; pass the provider to
+    /// ``SCP/identityCreate(custody:)`` takes no provider, so it
+    /// answers this case with `SCP-IDENT-1003`; pass the provider to
     /// ``SCP/identityCreateWithCustody(provider:)``. The value promises that
     /// the keys sit in the host's store and that every use of them goes
     /// through the provider. It promises no hardware backing: the Secure

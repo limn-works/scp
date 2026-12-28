@@ -117,8 +117,7 @@ pub fn pair_resolver_for_test(alice_did: &str, bob_did: &str) -> KeyResolver {
 
 /// The shared test resolver over `alice_did` / `bob_did`.
 ///
-/// `#active` resolves to their fixed keys, `#agent` to other keys, all else
-/// `None`. The joiner verifies the creator (`alice`) signature; the seal
+/// `#active` resolves to their fixed keys, all else `None`. The joiner verifies the creator (`alice`) signature; the seal
 /// addresses the invitee (`bob`) #active key. Seam-level e2e tests hand it to a
 /// production `ActorDeps` as a real DID→key resolver (e.g. to verify a §9.16.2
 /// sender-key request signature).

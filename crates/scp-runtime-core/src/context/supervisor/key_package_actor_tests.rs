@@ -70,7 +70,7 @@ fn alice_identity_key() -> SigningKey {
 }
 
 /// The shared test resolver over Alice alone: `#active` resolves to
-/// [`alice_identity_key`], `#agent` to another key.
+/// [`alice_identity_key`].
 fn alice_resolver() -> KeyResolver {
     role_resolver(&[(alice(), alice_identity_key())])
 }

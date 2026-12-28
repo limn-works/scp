@@ -2,11 +2,9 @@
 //
 // Wraps advanced identity UniFFI bridge functions as suspend functions
 // with proper dispatcher assignment per ADR-028. Extends the base
-// IdentityBridge with agent key management, DID migration, and device
-// attestation operations.
+// IdentityBridge with DID migration and device attestation operations.
 //
-// Provenance: §3.2 (Key Custody), §3.4 (Linking Identities),
-//   ADR-039 (Shared-DID Agent Binding)
+// Provenance: §3.2 (Key Custody), §3.4 (Linking Identities)
 
 package works.limn.scp
 
@@ -33,46 +31,6 @@ import works.limn.scp.bridge.CoroutineBridge
  */
 interface IdentityAdvancedBindings {
     /**
-     * Creates a new identity with an agent signing key (ADR-039).
-     *
-     * Combines identity creation with immediate agent key generation
-     * in a single operation.
-     *
-     * @param custody A [CustodyType.rawValue]; [IdentityAdvancedBridge.createWithAgentKey]
-     *   is the typed entry point.
-     * @return Opaque identity handle with agent key.
-     * @throws BridgeException if the bridge refuses the custody string or creation fails.
-     */
-    fun identityCreateWithAgentKey(custody: String): Long
-
-    /**
-     * Adds an agent signing key to an existing identity (ADR-039).
-     *
-     * @param identityHandle Handle from identity create or load.
-     * @return Updated opaque identity handle with agent key.
-     * @throws BridgeException if identity already has an agent key.
-     */
-    fun identityAddAgentKey(identityHandle: Long): Long
-
-    /**
-     * Rotates the agent signing key for an identity (ADR-039).
-     *
-     * @param identityHandle Handle from identity create or load.
-     * @return Updated opaque identity handle with new agent key.
-     * @throws BridgeException if identity has no agent key to rotate.
-     */
-    fun identityRotateAgentKey(identityHandle: Long): Long
-
-    /**
-     * Removes the agent signing key from an identity (ADR-039).
-     *
-     * @param identityHandle Handle from identity create or load.
-     * @return Updated opaque identity handle without agent key.
-     * @throws BridgeException if identity has no agent key to remove.
-     */
-    fun identityRemoveAgentKey(identityHandle: Long): Long
-
-    /**
      * Migrates an identity to a new DID.
      *
      * @param identityHandle Handle from identity create or load.
@@ -86,7 +44,7 @@ interface IdentityAdvancedBindings {
      * given handle was minted by [identityMigrate]. SDK callers MUST
      * distribute the event to active context members per spec
      * spec §9.12, ADR-003 §4b. Returns `null` for handles that did not change
-     * the DID (e.g., create, rotate-key, agent-key ops, load).
+     * the DID (e.g., create, rotate-key, load).
      *
      * Mirrors the UniFFI-generated `Identity.rotationEventJson()`
      * accessor on the auto-generated Kotlin binding (and the
@@ -126,7 +84,7 @@ interface IdentityAdvancedBindings {
      * Executes the compromise recovery protocol for a DID.
      *
      * @param did DID string to recover.
-     * @param tier Compromise tier: "agent", "active_signing", or "identity_key".
+     * @param tier Compromise tier: "active_signing" or "identity_key".
      *   An unknown tier is rejected with `SCP-IDENT-1021`.
      * @param contextIds Context IDs where the DID is a member.
      * @return JSON string with the recovery result.
@@ -200,8 +158,8 @@ interface IdentityAdvancedBindings {
      * Verifies an identity link attestation per spec §3.5.4.
      *
      * A verifier resolves an issuer's DID document and takes a signing key
-     * from it (§3.5.4 step 1), because attestations are signed with `#active`
-     * or `#agent` keys (spec section 3.5.2), not the `#0` identity key
+     * from it (§3.5.4 step 1), because attestations are signed with the
+     * `#active` key (spec section 3.5.2), not the `#0` identity key
      * embedded in a DID. [issuerPublicKeyHex] states which key a caller
      * believes belongs to this issuer, and a verifier checks that statement
      * against an issuer's resolved document rather than trusting it.
@@ -224,11 +182,9 @@ interface IdentityAdvancedBindings {
 
 /**
  * Advanced identity operations bridge. Wraps identity FFI calls for
- * agent key management, DID migration, and device attestation.
+ * DID migration and device attestation.
  *
  * These operations extend the base identity lifecycle with:
- * - **Agent keys** (ADR-039): Add, rotate, remove agent signing keys
- *   for human-agent shared DID patterns.
  * - **Migration**: Move an identity to a new DID while preserving
  *   attestation chains.
  * - **Device attestation** (§9.3): Prove device possession for
@@ -241,47 +197,6 @@ class IdentityAdvancedBridge internal constructor(
     private val bindings: IdentityAdvancedBindings,
     private val bridge: CoroutineBridge,
 ) {
-    /**
-     * Creates a new identity with an agent signing key (ADR-039).
-     *
-     * @param custody Required key custody choice; it has no default, so the
-     *   caller names the key store (see [CustodyType]).
-     * @return Opaque identity handle with agent key.
-     */
-    suspend fun createWithAgentKey(custody: CustodyType): Long {
-        return bridge.ffiCall { bindings.identityCreateWithAgentKey(custody.rawValue) }
-    }
-
-    /**
-     * Adds an agent signing key to an existing identity (ADR-039).
-     *
-     * @param identityHandle Handle from identity create or load.
-     * @return Updated opaque identity handle with agent key.
-     */
-    suspend fun addAgentKey(identityHandle: Long): Long {
-        return bridge.ffiCall { bindings.identityAddAgentKey(identityHandle) }
-    }
-
-    /**
-     * Rotates the agent signing key for an identity (ADR-039).
-     *
-     * @param identityHandle Handle from identity create or load.
-     * @return Updated opaque identity handle with new agent key.
-     */
-    suspend fun rotateAgentKey(identityHandle: Long): Long {
-        return bridge.ffiCall { bindings.identityRotateAgentKey(identityHandle) }
-    }
-
-    /**
-     * Removes the agent signing key from an identity (ADR-039).
-     *
-     * @param identityHandle Handle from identity create or load.
-     * @return Updated opaque identity handle without agent key.
-     */
-    suspend fun removeAgentKey(identityHandle: Long): Long {
-        return bridge.ffiCall { bindings.identityRemoveAgentKey(identityHandle) }
-    }
-
     /**
      * Migrates an identity to a new DID.
      *
@@ -374,7 +289,7 @@ class IdentityAdvancedBridge internal constructor(
      *
      * @param did The DID string to recover. A DID this instance does not host
      *   is rejected with `SCP-IDENT-1020`.
-     * @param tier Compromise tier: "agent", "active_signing", or "identity_key".
+     * @param tier Compromise tier: "active_signing" or "identity_key".
      *   An unknown tier is rejected with `SCP-IDENT-1021` (distinct from the
      *   `SCP-IDENT-1020` ownership rejection).
      * @param contextIds Context IDs where this DID is a member.
@@ -467,8 +382,8 @@ class IdentityAdvancedBridge internal constructor(
      * Verifies an identity link attestation per spec §3.5.4.
      *
      * A verifier resolves an issuer's DID document and takes a signing key
-     * from it (§3.5.4 step 1), because attestations are signed with `#active`
-     * or `#agent` keys (spec section 3.5.2), not the `#0` identity key
+     * from it (§3.5.4 step 1), because attestations are signed with the
+     * `#active` key (spec section 3.5.2), not the `#0` identity key
      * embedded in a DID. [issuerPublicKeyHex] states which key a caller
      * believes belongs to this issuer, and a verifier checks that statement
      * against an issuer's resolved document rather than trusting it.

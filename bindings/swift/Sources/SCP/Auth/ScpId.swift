@@ -58,7 +58,7 @@ public nonisolated struct ScpIdResponse: Sendable {
     /// The signer's DID.
     public let did: String
 
-    /// Which verification method signed: `"#active"` or `"#agent"`.
+    /// Which verification method signed: `"#active"`.
     public let signingKeyId: String
 
     /// Echo of the challenge nonce (hex-encoded).
@@ -257,13 +257,13 @@ public enum ScpId {
 
     /// Signs an SCPID challenge with the identity's key (spec section 3.11.3).
     ///
-    /// Selects the appropriate signing key (`#active` or `#agent`) from the
-    /// identity, and produces a signed SCPID response.
+    /// Selects the identity's `#active` signing key and produces a signed
+    /// SCPID response.
     ///
     /// - Parameters:
     ///   - scp: The SDK-level ``SCP`` instance that minted ``identity``.
     ///   - identity: The identity to sign with.
-    ///   - signingKeyId: Which key to sign with: `"#active"` or `"#agent"`.
+    ///   - signingKeyId: Which key to sign with: `"#active"`.
     ///   - challenge: The challenge to sign (from ``challenge(audience:ttl:)``).
     /// - Returns: An ``ScpIdResponse`` with the signed response fields.
     /// - Throws: ``ScpError`` if the identity lacks the requested key or signing fails.

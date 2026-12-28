@@ -57,7 +57,7 @@ class TestIdentityAttestationDataclass:
             id="def456",
             platform="x.com",
             platform_handle="bob",
-            verification_method="did:dht:z6Mk...#agent",
+            verification_method="did:dht:z6Mk...#active",
             verified_at=1700000000,
             revocation_status=RevocationStatus(status="revoked", revoked_at=1700000000),
             platform_id="12345",

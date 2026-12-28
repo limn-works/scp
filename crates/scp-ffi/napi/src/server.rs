@@ -1085,7 +1085,6 @@ mod tests {
                 custody_type: "external".to_owned(),
                 scp_identity: None,
                 custody: None,
-                document: None,
                 bi: Arc::clone(&scp.inner),
                 verifying_key_hex: None,
                 instance_id: scp.inner.instance_id(),

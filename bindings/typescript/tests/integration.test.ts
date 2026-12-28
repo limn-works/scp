@@ -61,11 +61,7 @@ import type {
   GovernancePolicy,
   OutletDefinition,
 } from "../src/types";
-import {
-  createInMemoryIdentity,
-  createInMemoryIdentityWithAgentKey,
-  HARNESS_IN_MEMORY_CUSTODY,
-} from "./harness-custody";
+import { createInMemoryIdentity, HARNESS_IN_MEMORY_CUSTODY } from "./harness-custody";
 import { createMockNativeScp, mockContext, mountMockScp } from "./mock-bridge";
 import { napiSuite } from "./napi-guard";
 
@@ -853,23 +849,11 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
         id: string;
         verificationMethods: Array<{ publicKeyMultibase?: string }>;
         authentication: unknown[];
-        hasAgentKey?: boolean;
       };
       expect(doc.id).toBe(identity.did);
       expect(doc.verificationMethods.length).toBeGreaterThanOrEqual(1);
       expect(doc.verificationMethods[0]?.publicKeyMultibase).toMatch(/^z/);
       expect(doc.authentication.length).toBeGreaterThanOrEqual(1);
-      expect(doc.hasAgentKey).toBe(false);
-    });
-
-    it("agent-key variant flags hasAgentKey=true on the resolved document", async () => {
-      const identity = await createInMemoryIdentityWithAgentKey(scp);
-      const doc = (await scp.identityResolve(identity.did)) as {
-        hasAgentKey?: boolean;
-        agentPublicKey?: string;
-      };
-      expect(doc.hasAgentKey).toBe(true);
-      expect(doc.agentPublicKey).toMatch(/^z/);
     });
 
     it("scp.identityAttestDevice + verify round-trips a valid token", async () => {
@@ -919,7 +903,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       // the bridge fails closed with SCP-IDENT-1022 instead of fabricating a
       // success. Mirrors the custody-migration NotConfigured assertion below.
       const identity = await createInMemoryIdentity(scp);
-      expect(() => scp.identityExecuteRecovery(identity.did, "agent", [])).toThrow(
+      expect(() => scp.identityExecuteRecovery(identity.did, "active_signing", [])).toThrow(
         /SCP-IDENT-1022|not configured/i,
       );
     });

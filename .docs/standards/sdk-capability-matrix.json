@@ -37,13 +37,6 @@
           }
         },
         {
-          "name": "create_with_agent_key",
-          "python": true,
-          "typescript": true,
-          "kotlin": true,
-          "swift": true
-        },
-        {
           "name": "create_with_custody",
           "python": true,
           "typescript": true,
@@ -52,27 +45,6 @@
         },
         {
           "name": "load_with_custody",
-          "python": true,
-          "typescript": true,
-          "kotlin": true,
-          "swift": true
-        },
-        {
-          "name": "add_agent_key",
-          "python": true,
-          "typescript": true,
-          "kotlin": true,
-          "swift": true
-        },
-        {
-          "name": "rotate_agent_key",
-          "python": true,
-          "typescript": true,
-          "kotlin": true,
-          "swift": true
-        },
-        {
-          "name": "remove_agent_key",
           "python": true,
           "typescript": true,
           "kotlin": true,
@@ -458,7 +430,7 @@
           "typescript": false,
           "kotlin": false,
           "swift": false,
-          "notes": "Internal (spec §23.16.8): lifecycle_helpers::import_context takes the exporter VerifyingKey and runs validate_export_for_import, which verify_strict's the snapshot signature (fail SCP-CTX-2093) before the Merkle check. Each FFI bridge resolves the exporter's #active key through the `IdentityBackend` seam, reading the log-anchored arm of `09-security-model.md` §9.7.4.2 R8, and fails closed when no key resolves [superseded 2026-08-30: the shipped code resolves a DID's #active or #agent key via IdentityBackedDidResolver, and an identity's key state names one operational role and no agent key]. Legacy/unsigned exports rejected at the version gate. No direct SDK call site — invoked transitively from context_import.",
+          "notes": "Internal (spec §23.16.8): lifecycle_helpers::import_context takes the exporter VerifyingKey and runs validate_export_for_import, which verify_strict's the snapshot signature (fail SCP-CTX-2093) before the Merkle check. Each FFI bridge resolves the exporter's #active key through the `IdentityBackend` seam, reading the log-anchored arm of `09-security-model.md` §9.7.4.2 R8, and fails closed when no key resolves [superseded 2026-08-30: the shipped code resolves a DID's #active key via IdentityBackedDidResolver, and an identity's key state names one operational role and no agent key]. Legacy/unsigned exports rejected at the version gate. No direct SDK call site — invoked transitively from context_import.",
           "exemptions": {
             "python": "internal wiring inside context_import, not a separate SDK operation",
             "typescript": "internal wiring inside context_import, not a separate SDK operation",
@@ -2843,12 +2815,12 @@
     },
     {
       "rule_id": "callback-custody-entry-rewritten-on-change-pyo3",
-      "description": "Every PyO3 operation that changes a registered identity's key handles or document must rewrite its callback custody entry through `rewrite_callback_entry` before it installs the change in the registry; the rotation and agent-key operations reach it through `republish_identity`. A restart loads the identity from that entry (spec 17 section 17.3 callback custody identity entry, SCP-345), so an operation that skipped the rewrite would reload the identity with its pre-change keys and republish its pre-change document.",
+      "description": "Every PyO3 operation that changes a registered identity's key handles or document must rewrite its callback custody entry through `rewrite_callback_entry` before it installs the change in the registry; the rotation operation reaches it through `republish_identity`. A restart loads the identity from that entry (spec 17 section 17.3 callback custody identity entry, SCP-345), so an operation that skipped the rewrite would reload the identity with its pre-change keys and republish its pre-change document.",
       "applies_to": [
         "pyo3"
       ],
       "pattern": {
-        "caller_matches": "^identity_(rotate_key|add_agent_key|rotate_agent_key|remove_agent_key|migrate|attest_device)$",
+        "caller_matches": "^identity_(rotate_key|migrate|attest_device)$",
         "required_callee": "rewrite_callback_entry",
         "scope": "same-function-or-direct-callee",
         "min_occurrences": 1
@@ -2868,14 +2840,14 @@
         "napi"
       ],
       "pattern": {
-        "caller_matches": "^(rotate_key|add_agent_key|rotate_agent_key|remove_agent_key|migrate)$",
+        "caller_matches": "^(rotate_key|migrate)$",
         "required_callee": "rewrite_callback_entry",
         "scope": "same-function-or-direct-callee",
         "min_occurrences": 1
       },
       "evidence": {
         "code_sites": [
-          "crates/scp-ffi/napi/src/identity.rs NapiIdentity::{rotate_key, add_agent_key, rotate_agent_key, remove_agent_key, migrate} → rewrite_callback_entry"
+          "crates/scp-ffi/napi/src/identity.rs NapiIdentity::{rotate_key, migrate} → rewrite_callback_entry"
         ]
       }
     },
@@ -2886,14 +2858,14 @@
         "uniffi"
       ],
       "pattern": {
-        "caller_matches": "^(rotate_key|add_agent_key|rotate_agent_key|remove_agent_key|identity_migrate)$",
+        "caller_matches": "^(rotate_key|identity_migrate)$",
         "required_callee": "rewrite_callback_entry",
         "scope": "same-function",
         "min_occurrences": 1
       },
       "evidence": {
         "code_sites": [
-          "crates/scp-ffi/uniffi/src/bridge.rs Identity::{rotate_key, add_agent_key, rotate_agent_key, remove_agent_key} → rewrite_callback_entry",
+          "crates/scp-ffi/uniffi/src/bridge.rs Identity::rotate_key → rewrite_callback_entry",
           "crates/scp-ffi/uniffi/src/bridge.rs Scp::identity_migrate → rewrite_callback_entry"
         ]
       }

@@ -107,7 +107,7 @@ fn mallory_signing_key() -> SigningKey {
 }
 
 /// The shared test resolver over `ALICE_DID` / `BOB_DID`: `#active` resolves
-/// to their fixed keys, `#agent` to other keys, all else `None`. The joiner verifies the creator (`ALICE`) signature; the
+/// to their fixed keys, all else `None`. The joiner verifies the creator (`ALICE`) signature; the
 /// inviter (`invite_member`) verifies the invitee (`BOB`) KeyPackage's `0xFF03`
 /// attestation against Bob's #active key. One resolver serves both roles —
 /// resolving the extra DID is inert on the joiner path (only
@@ -5716,42 +5716,6 @@ async fn invite_member_rejects_a_substituted_key_package_before_any_seal() {
         };
         assert!(msg.contains(reason), "{case}: {msg}");
     }
-}
-
-/// A `KeyPackage` in Bob's name whose `0xFF03` Bob's `#agent` key signed is
-/// refused before any add, seal or delivery: §9.7.1 admits only the `#active`
-/// key as the attester, and the resolver here names a distinct, valid key for
-/// Bob at `#agent`, so a verifier that resolved `#agent` would accept it.
-#[tokio::test]
-async fn invite_member_rejects_a_key_package_attested_by_the_invitee_agent_key() {
-    use scp_runtime_types::crypto::mls::test_support::MintAttestedForTest as _;
-    let mallory_wrap = mallory_wrapping_public_key().await;
-    let agent_key =
-        scp_runtime_types::crypto::mls::test_support::test_agent_key_for_test(&bob_signing_key());
-    let key_package =
-        scp_runtime_types::crypto::mls::production_backend::ProductionMlsBackend::new(Arc::new(
-            scp_clock::SystemClock,
-        ))
-        .mint_attested_with_key_for_test(&bob_credential(), &mallory_wrap, &agent_key)
-        .await
-        .expect("bob's #agent key attests a KeyPackage")
-        .key_package_bytes;
-    let resolver = pair_resolver();
-    assert_eq!(
-        resolver(&DID::from(BOB_DID), SigningKeyId::Agent),
-        Some(agent_key.verifying_key()),
-        "the resolver names the attesting key at bob's #agent"
-    );
-
-    let (alice_sup, deliveries) = alice_supervisor_counting_bob_deliveries(resolver);
-    let err = invite_bob_expecting_rejection(&alice_sup, &deliveries, 0xf6, key_package).await;
-    assert!(
-        matches!(
-            err,
-            scp_protocol::context::ContextError::InvalidKeyPackage(_)
-        ),
-        "expected InvalidKeyPackage, got {err:?}"
-    );
 }
 
 /// Mallory's valid `KeyPackage`, attested by her own `#active` key, offered as

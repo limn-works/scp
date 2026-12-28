@@ -24,7 +24,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::EnvelopeError;
-use crate::trust::category_a::CategoryARejection;
 
 pub mod in_group;
 use scp_did::SigningKeyId;
@@ -253,9 +252,8 @@ pub struct InnerEnvelope {
     #[serde(with = "crate::serde_util::serde_hash_32")]
     pub provenance_hash: [u8; 32],
 
-    /// Identifies which DID verification method (`#active` or `#agent`)
-    /// produced the signature. Defaults to `Active` for backward compatibility
-    /// with envelopes created before agent binding (ADR-039).
+    /// Identifies which DID verification method (`#active`) produced the
+    /// signature. Defaults to `Active`.
     #[serde(default)]
     pub signing_key_id: SigningKeyId,
 
@@ -363,7 +361,6 @@ pub struct InnerEnvelopeParams<'a> {
 /// **Key resolution:** Callers must inspect `inner.signing_key_id` to
 /// determine which verification method public key to pass as
 /// `sender_public_key`. For [`SigningKeyId::Active`], use the `#active`
-/// verification method. For [`SigningKeyId::Agent`], use the `#agent`
 /// verification method from the sender's DID document.
 ///
 /// # Errors
@@ -417,52 +414,6 @@ pub fn verify_inner_signature(
                 Err(EnvelopeError::VerificationFailed(reason))
             }
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Category A enforcement (ADR-039, SCP-AB-020)
-// ---------------------------------------------------------------------------
-
-/// Enforces Category A restrictions on a verified inner envelope.
-///
-/// Call this **after** [`verify_inner_signature`] returns `Ok(true)`. If the
-/// envelope's `signing_key_id` is [`SigningKeyId::Agent`] and the
-/// `action_resource` is a Category A resource (DID document modification),
-/// returns `Err` with a [`CategoryARejection`] (ADR-039 enforcement-stack
-/// layer 3).
-///
-/// For Category B actions or Active-key signatures, returns `Ok(())`.
-///
-/// # Arguments
-///
-/// * `inner` — The verified inner envelope.
-/// * `action_resource` — The UCAN capability resource type of the action
-///   this envelope carries (e.g., `"messages"`, `"did_document"`). This is
-///   determined by the caller from the application-layer context.
-///
-/// # Errors
-///
-/// Returns [`CategoryARejection`] if an agent key attempted a DID document
-/// modification.
-pub fn enforce_inner_envelope_category_a(
-    inner: &InnerEnvelope,
-    action_resource: &str,
-) -> Result<(), CategoryARejection> {
-    use crate::trust::category_a::{classify_action, enforce_category_a};
-
-    enforce_category_a(
-        inner.signing_key_id,
-        classify_action(action_resource),
-        &inner.sender_did,
-        &format!("inner envelope action: {action_resource}"),
-    )
-}
-
-impl From<CategoryARejection> for EnvelopeError {
-    /// Keeps the rejection message.
-    fn from(rejection: CategoryARejection) -> Self {
-        Self::CategoryAViolation(rejection.to_string())
     }
 }
 
@@ -633,66 +584,6 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::*;
-
-    /// Builds an envelope whose `signing_key_id` is `#agent` and whose
-    /// `signature` carries the given byte, for Category A enforcement tests.
-    fn agent_signed_envelope(signature_byte: u8) -> InnerEnvelope {
-        InnerEnvelope {
-            version: SCP_INNER_ENVELOPE_VERSION,
-            context_id: "ctx-1".to_string(),
-            sender_did: "did:dht:alice".to_string(),
-            epoch: 1,
-            generation: 0,
-            sequence: 1,
-            timestamp: 1_700_000_000,
-            message_type: MessageType::Content,
-            payload_hash: [0u8; 32],
-            payload: Vec::new(),
-            provenance: None,
-            provenance_hash: [0u8; 32],
-            signing_key_id: SigningKeyId::Agent,
-            signature: [signature_byte; 64],
-            extensions: HashMap::new(),
-        }
-    }
-
-    /// The rejection names the envelope's sender, key and action.
-    #[test]
-    fn enforce_rejection_names_the_sender_key_and_action() {
-        let rejection =
-            enforce_inner_envelope_category_a(&agent_signed_envelope(0xAB), "did_document")
-                .expect_err("an agent key must be rejected for did_document");
-        assert_eq!(
-            rejection,
-            CategoryARejection {
-                violator_did: "did:dht:alice".to_owned(),
-                signing_key_id: SigningKeyId::Agent,
-                action: "inner envelope action: did_document".to_owned(),
-            }
-        );
-    }
-
-    /// A caller that only rejects the envelope converts the rejection into
-    /// [`EnvelopeError::CategoryAViolation`], which keeps the message.
-    #[test]
-    fn enforce_rejection_converts_into_an_envelope_error() {
-        let rejection = enforce_inner_envelope_category_a(&agent_signed_envelope(0xAB), "identity")
-            .expect_err("an agent key must be rejected for identity");
-        let message = rejection.to_string();
-
-        match EnvelopeError::from(rejection) {
-            EnvelopeError::CategoryAViolation(text) => assert_eq!(text, message),
-            other => panic!("expected CategoryAViolation, got {other:?}"),
-        }
-    }
-
-    /// A Category B action signed by `#agent` produces no rejection.
-    #[test]
-    fn enforce_accepts_agent_key_for_a_category_b_action() {
-        assert!(
-            enforce_inner_envelope_category_a(&agent_signed_envelope(0xAB), "messages").is_ok()
-        );
-    }
 
     #[test]
     fn message_type_discriminator_bytes_are_stable_and_distinct() {

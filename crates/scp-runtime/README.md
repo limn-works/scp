@@ -103,9 +103,9 @@ assert_eq!(handle.state(), ContextState::Active);
 ## Send a message
 
 `send_message` takes a `MessageSigner` that binds a `CommandSigner` to the
-persona stamped on the wire — `Active` for human-originated sends, `Agent`
-for agent-autonomous sends (ADR-039). The single enum prevents the key and
-the persona from ever diverging. A `CommandSigner` signs through the
+`#active` signing key id stamped on the wire, the one operational role an
+identity's key state names (ADR-063). An agent sends as its own delegated
+identity (ADR-064). A `CommandSigner` signs through the
 identity's key custody; the private key never leaves it (ADR-049 Decision 7a):
 
 ```rust,ignore
@@ -124,7 +124,7 @@ supervisor
         &handle,
         &"did:dht:z6Mk...sender".into(),
         b"hello world",
-        MessageSigner::Active(&signer),  // or MessageSigner::Agent(&agent_signer)
+        MessageSigner::Active(&signer),
         None,   // source provenance (cross-context attribution)
         None,   // spending UCAN (paid contexts)
     )

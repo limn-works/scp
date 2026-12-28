@@ -2016,8 +2016,8 @@ pub async fn import_context(
     //
     // Imports come from an UNTRUSTED source. The embedded snapshot's Ed25519
     // signature is verified against `verifying_key` — the snapshot
-    // `creator_did`'s resolved `#active`/`#agent` verification-method key
-    // (§23.16.8, ADR-039, ADR-050) — before any state is restored. The
+    // `creator_did`'s resolved `#active` verification-method key
+    // (§23.16.8, ADR-050) — before any state is restored. The
     // importer also enforces `exporter_did == creator_did`. A signature
     // failure (or signer-binding mismatch) rejects with
     // `ContextError::SnapshotSignatureInvalid`, distinct from the event-log
@@ -4822,11 +4822,11 @@ mod restore_reconcile_tests {
         );
         fct.insert(
             "scp_key_scope".to_owned(),
-            serde_json::Value::String("#agent".to_owned()),
+            serde_json::Value::String("#active".to_owned()),
         );
 
         let now = scp_clock::Clock::now_secs(&scp_clock::SystemClock);
-        let header = UcanHeader::with_kid("#agent".to_owned());
+        let header = UcanHeader::with_kid("#active".to_owned());
         let payload = UcanPayload {
             iss: joiner.as_ref().to_owned(),
             aud: joiner.as_ref().to_owned(),

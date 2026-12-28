@@ -481,12 +481,15 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import copy
 import functools
 import hashlib
 import importlib.util
+import io
 import itertools
 import json
+import multiprocessing
 import os
 import posixpath
 import re
@@ -497,8 +500,9 @@ import sys
 import tempfile
 import time
 import tomllib
+import traceback
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType
 from typing import NamedTuple
@@ -535,15 +539,13 @@ def parse_toml(text: str) -> dict:
 MAX_TIMEOUT_MINUTES = 90
 
 # A ci.yml job stops this soon unless the change makes it compile its dependencies
-# again. The jobs named compile for macOS or Windows from a cache that is often cold, or
-# wait for a job that does.
+# again. The jobs named compile a Python wheel for macOS or Windows, 8 and 13 minutes
+# with a warm cache.
 MAX_WARM_TIMEOUT_MINUTES = 15
 SLOW_WARM_JOBS = frozenset(
     (
-        "bridge-parity-swift",
         "native-c-universal2",
         "native-c-windows",
-        "swift-build-test",
     )
 )
 COLD_BUDGET = re.compile(
@@ -970,19 +972,10 @@ SQLITE_EXIT_JOBS = ("sqlite-exit-windows",)
 # `github.event_name == 'push' && …`.
 PUSH_ONLY_FILTER_JOBS = ("docker-image-cache",)
 
-# Jobs whose `if:` is `github.event_name != 'push'` alone. None of
+# Jobs whose `if:` reads the event and the draft state and no filter output. None of
 # these writes a cache, so each runs on every pull_request and merge_group run and
 # skips on every push.
-NOT_ON_PUSH_JOBS = (
-    "agent-verdict-criterion",
-    "ci-workflow-selftest-docs",
-    "doc-citations",
-    "doc-includes",
-    "noop-spelling",
-    "sdk-coverage",
-    "test-vectors",
-    "toolchain-wiring",
-)
+NOT_ON_PUSH_JOBS = ("docs-checks",)
 
 # Jobs a `changes` filter output selects whose `if:` also reads
 # `github.event_name != 'push' && …`. The filter jobs absent from this list (the five
@@ -4808,6 +4801,8 @@ def parse_condition(expression: str) -> tuple:
 
 
 CHANGES_OUTPUT_PREFIX = "needs.changes.outputs."
+# The one operand read from another job: whether job docs-checks ran the readers of prose.
+PROSE_PASSED = "needs.docs-checks.outputs.passed"
 
 
 @functools.lru_cache(maxsize=None)
@@ -4821,9 +4816,9 @@ def condition_outputs(expression: str) -> tuple[str, ...]:
 
     return tuple(
         dict.fromkeys(
-            token[len(CHANGES_OUTPUT_PREFIX) :]
+            token.removeprefix(CHANGES_OUTPUT_PREFIX)
             for token in operands(parse_condition(expression))
-            if token.startswith(CHANGES_OUTPUT_PREFIX)
+            if token.startswith(CHANGES_OUTPUT_PREFIX) or token == PROSE_PASSED
         )
     )
 
@@ -4844,9 +4839,9 @@ def selects(expression: str, outputs: dict[str, str], event_name: str) -> bool:
     """
     read = []
     for key in condition_outputs(expression):
-        if key not in outputs:
+        if key not in outputs and key != PROSE_PASSED:
             raise ValueError(f"filter output `changes` never published: {key!r}")
-        read.append((key, outputs[key]))
+        read.append((key, outputs.get(key, "false")))
     return evaluate_condition(expression, tuple(read), event_name)
 
 
@@ -4874,6 +4869,8 @@ def evaluate_condition(
             # draft run therefore has no job whose skip a merge could ride, which is
             # the state this check looks for.
             return "false"
+        if token == PROSE_PASSED:
+            return outputs[token]
         if token.startswith(CHANGES_OUTPUT_PREFIX):
             return outputs[token[len(CHANGES_OUTPUT_PREFIX) :]]
         raise ValueError(f"operand this check cannot read: {token!r}")
@@ -4894,7 +4891,7 @@ def condition_assignments(doc: dict, *conditions: str) -> list[tuple[dict[str, s
 
     An output none of the conditions reads changes no answer, so it stays "false".
     """
-    published = sorted((doc["jobs"].get("changes") or {}).get("outputs") or {})
+    published = [*sorted((doc["jobs"].get("changes") or {}).get("outputs") or {}), PROSE_PASSED]
     read = {key for condition in conditions for key in condition_outputs(condition)}
     keys = [key for key in published if key in read]
     unread = {key: "false" for key in published if key not in read}
@@ -5230,15 +5227,15 @@ def check_dependency_conditions_detect_a_narrowed_producer(doc: dict) -> None:
 def check_dependency_conditions_detect_a_conditionless_consumer(doc: dict) -> None:
     """A job with no `if:` whose dependency carries one is compared, not exempted."""
     mutated = copy.deepcopy(doc)
-    # Job doc-citations carries `needs: [check-draft]`. Removing its `if:` makes it run on
+    # Job docs-checks needs no job. Removing its `if:` makes it run on
     # every run, and pointing it at a producer selected by one filter output gives the
     # shape a later change would create by having a gate job download a built artifact.
-    del mutated["jobs"]["doc-citations"]["if"]
-    mutated["jobs"]["doc-citations"]["needs"] = ["check-draft", "pyo3-module"]
+    del mutated["jobs"]["docs-checks"]["if"]
+    mutated["jobs"]["docs-checks"]["needs"] = ["check-draft", "pyo3-module"]
     gaps = dependency_condition_gaps(mutated)
     check(
         "a conditionless job whose dependency can skip is reported",
-        any("doc-citations runs and pyo3-module skips" in gap for gap in gaps),
+        any("docs-checks runs and pyo3-module skips" in gap for gap in gaps),
         f"a job with no `if:` was exempted from the comparison: {gaps}",
     )
 
@@ -5251,7 +5248,7 @@ def check_dependency_conditions_read_a_status_guarded_consumer(doc: dict) -> Non
     a skipped dependency. Exempting such a consumer would let the gap through to a
     later pull request's red aggregate exactly as an unexempted gap would, and would
     let it through silently, since the exemption runs before the branch that reports an expression this grammar
-    cannot read. Job `doc-citations` carries `needs: [check-draft]`; replacing its `if:`
+    cannot read. Job `docs-checks` needs no job; replacing its `if:`
     and adding a producer selected by one filter output gives each mutant a pair to
     compare.
     """
@@ -5263,10 +5260,10 @@ def check_dependency_conditions_read_a_status_guarded_consumer(doc: dict) -> Non
         ("!cancelled()", True),
     ):
         mutated = copy.deepcopy(doc)
-        mutated["jobs"]["doc-citations"]["needs"] = ["check-draft", "pyo3-module"]
-        mutated["jobs"]["doc-citations"]["if"] = expression
+        mutated["jobs"]["docs-checks"]["needs"] = ["check-draft", "pyo3-module"]
+        mutated["jobs"]["docs-checks"]["if"] = expression
         gaps = dependency_condition_gaps(mutated)
-        named = [gap for gap in gaps if "doc-citations" in gap]
+        named = [gap for gap in gaps if gap.startswith("docs-checks ")]
         if exempt:
             check(
                 f"a consumer written `if: {expression}` is exempted",
@@ -11307,17 +11304,17 @@ def check_push_writer_mutants(live: dict) -> None:
         )
 
     writing = copy.deepcopy(doc)
-    writing["jobs"]["doc-citations"].setdefault("steps", []).append(
+    writing["jobs"]["docs-checks"].setdefault("steps", []).append(
         {"uses": "actions/cache@v4", "with": {"key": "k", "path": "p"}}
     )
     check(
         "a cache write in a job NOT_ON_PUSH_JOBS lists is reported",
-        any(found.startswith("doc-citations writes") for found in skipped_writers(writing)),
+        any(found.startswith("docs-checks writes") for found in skipped_writers(writing)),
         f"{skipped_writers(writing)}",
     )
 
     bun = copy.deepcopy(live)
-    bun["jobs"]["doc-citations"].setdefault("steps", []).append(
+    bun["jobs"]["docs-checks"].setdefault("steps", []).append(
         {"uses": "oven-sh/setup-bun@v2"}
     )
     # The workflows install bun through .github/actions/pinned-tool, so no live job
@@ -11377,7 +11374,7 @@ def check_push_writer_mutants(live: dict) -> None:
 
     for job_id, event, scenario in (
         ("rust-fmt", "merge_group", "rust-only, merge_group"),
-        ("doc-citations", "pull_request", "docs-only, pull_request"),
+        ("docs-checks", "pull_request", "docs-only, pull_request"),
         ("swift-lint", "merge_group", "swift-and-typescript, merge_group"),
         ("scaffold-typescript-web-check", "pull_request", "typescript-wasm-only, pull_request"),
     ):
@@ -11788,7 +11785,7 @@ def output_patterns(doc: dict, output: str) -> set[str] | str:
 # `#[path]` target onto `crates/`; the read sits under that directory, which the scan
 # reports, unless the data itself climbs out of it with `..`.
 # A rust-test input that no filter routes to rust-test, mapped to the name of the
-# always-on step in job `toolchain-wiring` that asserts what rust-test asserts of it.
+# always-on step in job `docs-checks` that asserts what rust-test asserts of it.
 RUST_TEST_MIRRORED = {"AGENTS.md": "AGENTS.md keeps its enforcement sections"}
 RUST_INCLUDE_LITERAL = re.compile(
     r'(?:include_(?:str|bytes)!\(\s*|#\[path\s*=\s*)"((?:[^"\\]|\\.)*)"', re.DOTALL
@@ -11810,21 +11807,23 @@ RUST_MANIFEST_JOIN = re.compile(
     r'|concat!\(\s*env!\("CARGO_MANIFEST_DIR"\),\s*"(/[^"]*)"\s*\)'
 )
 RUST_STRING_LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
+RUST_CLIMB = re.compile(r'["/]\.\.["/]')
 RUST_PARENT_SEGMENT = re.compile(r"(^|/)\.\.(/|$)")
 # Locating the repository by any of these is not an admitted form.
 RUST_OTHER_ROOTS = ("CARGO_WORKSPACE_DIR", "GITHUB_WORKSPACE", "file!()")
 
 
+@functools.lru_cache(maxsize=None)
 def _rust_code(text: str) -> str:
     """The source without its whole-line comments, which name paths in prose."""
-    return re.sub(r"(?m)^\s*//.*$", "", text)
+    return re.sub(r"(?m)^[ \t]*//.*$", "", text)
 
 
 def _tracked_dirs(paths: list[str]) -> set[str]:
     dirs = set()
     for path in paths:
         parent = posixpath.dirname(path)
-        while parent:
+        while parent and parent not in dirs:
             dirs.add(parent)
             parent = posixpath.dirname(parent)
     return dirs
@@ -11840,23 +11839,30 @@ def rust_test_reads(
     """
     if dirs is None:
         dirs = _tracked_dirs(paths) if paths is not None else set()
+    return {
+        f"{path}/" if path in dirs else path
+        for source, raw in sources.items()
+        for path in _rust_source_reads(source, raw)
+        if not f"{path}/".startswith("crates/")
+    }
+
+
+@functools.lru_cache(maxsize=None)
+def _rust_source_reads(source: str, raw: str) -> frozenset[str]:
+    """Each path one source reads through an include literal or a workspace_root join."""
     reads = set()
-    for source, raw in sources.items():
-        text = _rust_code(raw)
-        for match in RUST_INCLUDE_LITERAL.finditer(text):
-            # A backslash before a newline continues a Rust string literal past it.
-            literal = re.sub(r"\\\n\s*", "", match.group(1))
-            reads.add(posixpath.normpath(posixpath.join(posixpath.dirname(source), literal)))
+    text = _rust_code(raw)
+    for match in RUST_INCLUDE_LITERAL.finditer(text):
+        # A backslash before a newline continues a Rust string literal past it.
+        literal = re.sub(r"\\\n\s*", "", match.group(1))
+        reads.add(posixpath.normpath(posixpath.join(posixpath.dirname(source), literal)))
+    if "workspace_root" in text:
         consts = dict(RUST_STR_CONST.findall(text))
         for match in RUST_WORKSPACE_JOIN.finditer(text):
             literal = match.group(1) if match.group(1) is not None else consts.get(match.group(2))
             if literal is not None:
                 reads.add(posixpath.normpath(literal))
-    return {
-        f"{path}/" if path in dirs else path
-        for path in reads
-        if not f"{path}/".startswith("crates/")
-    }
+    return frozenset(reads)
 
 
 def rust_read_form_violations(sources: dict[str, str], paths: list[str]) -> list[str]:
@@ -11885,32 +11891,35 @@ def rust_read_form_violations(sources: dict[str, str], paths: list[str]) -> list
             found.append(f"{source}: no Cargo.toml above it under crates/")
             continue
         text = _rust_code(raw)
-        depth = crate.count("/") + 1
-        for match in RUST_WORKSPACE_ROOT_FN.finditer(text):
-            if int(match.group(1)) != depth:
-                found.append(f"{source}: workspace_root climbs {match.group(1)} levels from a crate {depth} deep")
-        rest = RUST_WORKSPACE_ROOT_FN.sub("", text)
-        for match in RUST_MANIFEST_JOIN.finditer(rest):
-            literal = match.group(1) if match.group(1) is not None else match.group(2)
-            if RUST_PARENT_SEGMENT.search(literal):
-                found.append(f"{source}: CARGO_MANIFEST_DIR joined with {literal!r}")
-        rest = RUST_MANIFEST_JOIN.sub("", rest)
-        if "CARGO_MANIFEST_DIR" in rest:
-            found.append(f"{source}: CARGO_MANIFEST_DIR outside workspace_root and a literal join")
-        if "fn workspace_root" in rest:
-            found.append(f"{source}: a workspace_root other than the one admitted definition")
-        consts = dict(RUST_STR_CONST.findall(text))
-        for match in RUST_WORKSPACE_JOIN.finditer(rest):
-            if match.group(2) is not None and match.group(2) not in consts:
-                found.append(f"{source}: workspace_root().join({match.group(2)}), no const bound to a literal")
-        loose = re.sub(r"strip_prefix\(\s*&?workspace_root\(\)\??\s*\)", "", RUST_WORKSPACE_JOIN.sub("", rest))
-        if "workspace_root()" in loose:
-            found.append(f"{source}: workspace_root() not followed by .join of a literal")
+        # Every form this block reads names one of the two.
+        if "workspace_root" in text or "CARGO_MANIFEST_DIR" in text:
+            depth = crate.count("/") + 1
+            for match in RUST_WORKSPACE_ROOT_FN.finditer(text):
+                if int(match.group(1)) != depth:
+                    found.append(f"{source}: workspace_root climbs {match.group(1)} levels from a crate {depth} deep")
+            rest = RUST_WORKSPACE_ROOT_FN.sub("", text)
+            for match in RUST_MANIFEST_JOIN.finditer(rest):
+                literal = match.group(1) if match.group(1) is not None else match.group(2)
+                if RUST_PARENT_SEGMENT.search(literal):
+                    found.append(f"{source}: CARGO_MANIFEST_DIR joined with {literal!r}")
+            rest = RUST_MANIFEST_JOIN.sub("", rest)
+            if "CARGO_MANIFEST_DIR" in rest:
+                found.append(f"{source}: CARGO_MANIFEST_DIR outside workspace_root and a literal join")
+            if "fn workspace_root" in rest:
+                found.append(f"{source}: a workspace_root other than the one admitted definition")
+            consts = dict(RUST_STR_CONST.findall(text))
+            for match in RUST_WORKSPACE_JOIN.finditer(rest):
+                if match.group(2) is not None and match.group(2) not in consts:
+                    found.append(f"{source}: workspace_root().join({match.group(2)}), no const bound to a literal")
+            loose = re.sub(r"strip_prefix\(\s*&?workspace_root\(\)\??\s*\)", "", RUST_WORKSPACE_JOIN.sub("", rest))
+            if "workspace_root()" in loose:
+                found.append(f"{source}: workspace_root() not followed by .join of a literal")
         for name in RUST_OTHER_ROOTS:
             if name in text:
                 found.append(f"{source}: locates the repository through {name}")
         literals = RUST_INCLUDE_LITERAL.sub("", text)
-        for match in RUST_STRING_LITERAL.finditer(literals):
+        # Reading every literal of every source is slow, and few sources hold one that climbs.
+        for match in RUST_STRING_LITERAL.finditer(literals) if RUST_CLIMB.search(literals) else ():
             literal = match.group(1)
             if not RUST_PARENT_SEGMENT.search(literal):
                 continue
@@ -12327,11 +12336,11 @@ def check_every_path_routed(doc: dict) -> None:
         rust_test_reads({"crates/scp-kel/tests/fallible.rs": fallible}) == {"fuzz/corpus/fuzz_kel_decode_event"},
     )
     wiring_runs = {
-        str(step.get("name")): str(step.get("run") or "") for step in doc["jobs"]["toolchain-wiring"].get("steps") or []
+        str(step.get("name")): str(step.get("run") or "") for step in doc["jobs"]["docs-checks"].get("steps") or []
     }
     for path, step_name in RUST_TEST_MIRRORED.items():
         check(f"rust-test reads mirrored input {path}", path in reads)
-        check(f"job toolchain-wiring runs step '{step_name}' over {path}", path in wiring_runs.get(step_name, ""))
+        check(f"job docs-checks runs step '{step_name}' over {path}", path in wiring_runs.get(step_name, ""))
     gaps = rust_test_inputs_unselected(doc, paths, reads)
     check("ci.yml: the `rust` output selects every file rust-test reads", not gaps, f"{gaps[:20]}")
     check(
@@ -12680,7 +12689,8 @@ def binding_test_jobs(source: str) -> tuple[tuple[str, str], ...] | None:
 def job_selecting_outputs(doc: dict, job_id: str) -> list[str] | None:
     """Each `changes` output that alone makes a job run on a merge_group event, or None for a job no output gates."""
     condition = str(doc["jobs"][job_id].get("if") or "")
-    if not FILTER_REFERENCE.search(condition):
+    # `ci` skips on an output only when every other job passed (prose_skip_gaps).
+    if not FILTER_REFERENCE.search(condition) or RUNS_OVER_A_SKIPPED_DEPENDENCY.search(condition):
         return None
     outputs = sorted((doc["jobs"]["changes"].get("outputs") or {}))
     return [
@@ -12955,14 +12965,20 @@ SCRIPT_UNREAD = re.compile(
 # A script the token scan does not read, mapped to the reason its reads are routed.
 SCRIPT_READS_ROUTED_ELSEWHERE = {
     "scripts/tests/ci-gate/ci_gate_selftest.py": (
-        "names paths as data for its checks; its `docs` group, which job ci-workflow-selftest-docs runs on "
+        "names paths as data for its checks; its `docs` group, which job docs-checks runs on "
         "every event, holds each check that reads prose"
     ),
 }
-# A (script, token) pair that names a path the script creates in a scratch repository.
+# A (script, token) pair that names a path the script creates in a scratch repository, or
+# compares the names of changed files with.
 SCRIPT_FIXTURE_TOKENS = {
     ("scripts/tests/toolchain-wiring/run-tests.sh", "README.md"): "the extra root file of a scratch repository",
     ("scripts/tests/ci-prose-tests/test_ci_prose_tests.py", "AGENTS.md"): "a prose edit in a scratch repository",
+    ("scripts/tests/ci-crate-snapshot/test_ci_crate_snapshot.py", "AGENTS.md"): "a prose edit in a scratch repository",
+    ("scripts/ci-crate-snapshot.py", ".docs"): "a prefix of the names `git diff` lists",
+    ("scripts/ci-crate-snapshot.py", ".docs/migration"): "a prefix of the names `git diff` lists",
+    ("scripts/ci-crate-snapshot.py", ".claude"): "a prefix of the names `git diff` lists",
+    ("scripts/ci-crate-snapshot.py", "docs/guides"): "a prefix of the names `git diff` lists",
 }
 
 
@@ -16919,50 +16935,61 @@ def check_bounded_git(documents: list[tuple[Path, dict]]) -> None:
     check("the workflows share one bounded-git script", len(scripts) == 1, str(len(scripts)))
     if len(scripts) != 1:
         return
-    # A stub git that hangs for its first $HANGS fetches, and a limit of 1 s for 15.
+    # A stub git that hangs for its first $HANGS fetches, writing nothing or, under
+    # $WRITES, the start of a pack; and limits of 0.5 s for 5 and 1 s for 10.
     install, wrapper_text = scripts.pop()
     stub = (
         "#!/bin/bash\n"
         '[ "$1" = version ] && exit 0\n'
         'echo "$*" >> "$CALLS"\n'
-        '[ "$(wc -l < "$CALLS")" -gt "$HANGS" ] || exec sleep 3\n'
+        '[ "$(wc -l < "$CALLS")" -gt "$HANGS" ] || { [ -z "$WRITES" ] || touch .git/objects/pack/tmp_pack_$$; exec sleep 3; }\n'
         'exit "$STATUS"\n'
     )
     shallow = ["fetch", "--no-recurse-submodules", "--depth=1", "origin"]
-    for label, hangs, status, arguments, calls, expected in (
-        ("runs a healthy fetch once", 0, 0, shallow, 1, 0),
-        ("starts a silent fetch again", 1, 0, shallow, 2, 0),
-        ("lets the third attempt run unbounded", 3, 0, shallow, 3, 0),
-        ("passes a failed fetch's status on", 0, 128, shallow, 1, 128),
-        ("leaves other git commands unbounded", 1, 0, ["fetch", "origin"], 1, 0),
+    for label, hangs, writes, status, arguments, calls, expected, warning in (
+        ("runs a healthy fetch once", 0, "", 0, shallow, 1, 0, ""),
+        ("starts a silent fetch again", 1, "", 0, shallow, 2, 0, "wrote nothing"),
+        ("starts a fetch that stalls midway again", 1, "x", 0, shallow, 2, 0, "did not finish"),
+        ("lets the fifth attempt run unbounded", 5, "", 0, shallow, 5, 0, "wrote nothing"),
+        ("passes a failed fetch's status on", 0, "", 128, shallow, 1, 128, ""),
+        ("leaves other git commands unbounded", 1, "", 0, ["fetch", "origin"], 1, 0, ""),
     ):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "bin").mkdir()
+            (root / ".git/objects/pack").mkdir(parents=True)
             (root / "bin/git").write_text(stub, encoding="utf-8")
             (root / "bin/git").chmod(0o755)
             environment = {
                 "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
-                "BOUNDED_GIT": wrapper_text.replace("limit=15", "limit=1"),
+                "BOUNDED_GIT": wrapper_text.replace("limit=10", "limit=1").replace(
+                    "silent=50", "silent=5"
+                ),
                 "RUNNER_OS": "Linux",
                 "RUNNER_TEMP": directory,
                 "GITHUB_PATH": str(root / "path"),
                 "CALLS": str(root / "calls"),
                 "HANGS": str(hangs),
+                "WRITES": writes,
                 "STATUS": str(status),
             }
             subprocess.run(["bash", "-e", "-c", install], env=environment, check=True)
             wrapper = Path((root / "path").read_text(encoding="utf-8").strip()) / "git"
             subprocess.run([wrapper, "version"], env=environment, check=True)
             result = subprocess.run(
-                [wrapper, *arguments], env=environment, capture_output=True, text=True
+                [wrapper, *arguments],
+                env=environment,
+                cwd=root,
+                capture_output=True,
+                text=True,
             )
             made = len((root / "calls").read_text(encoding="utf-8").splitlines())
             check(
                 f"bounded-git {label}",
                 (result.returncode, made) == (expected, calls)
+                and (warning in result.stdout if warning else not result.stdout)
                 and wrapper.is_symlink() == (arguments == shallow),
-                f"exit {result.returncode}, {made} fetches, {result.stderr!r}",
+                f"exit {result.returncode}, {made} fetches, {result.stdout!r}, {result.stderr!r}",
             )
 
 
@@ -17544,13 +17571,83 @@ def run_prose_route(inputs: Inputs) -> None:
     workflow = inputs.workflow
     print("prose-route — every tracked path is prose or reaches the `code` output")
     check_every_path_routed(workflow)
-    paths = tracked_paths()
-    check_binding_test_reads(workflow, paths)
-    check_script_reads(workflow, paths)
+
+
+def run_binding_reads(inputs: Inputs) -> None:
+    print("binding-reads — the filters select every file a binding test reads")
+    check_binding_test_reads(inputs.workflow, tracked_paths())
+
+
+def run_script_reads(inputs: Inputs) -> None:
+    print("script-reads — the filters select every file a script suite reads")
+    check_script_reads(inputs.workflow, tracked_paths())
+
+
+# CRITERION for prose_skip_gaps: job `ci` may skip, which GitHub reports as a pass, only on
+# a run whose every selected job succeeded. Its `if:` is therefore `always() &&
+# github.event_name != 'push' && !( … )` around one conjunction, which holds exactly: `code`
+# is false, so each job only a file outside prose selects skipped by its own `if:`; job
+# docs-checks passed, so the jobs that compile the same tests skipped too; each job that still
+# runs then succeeded, so a runner that never came or a skipped dependency cannot pass; and
+# no job failed or was cancelled, which covers a job some other output selected.
+PROSE_SKIP = re.compile(r"always\(\) && github\.event_name != 'push' && !\( (.+) \)")
+
+
+def prose_skip_gaps(doc: dict) -> list[str]:
+    """Return each way job `ci` could skip on a run the aggregate would fail."""
+    condition = " ".join(str(doc["jobs"]["ci"].get("if")).split())
+    read = PROSE_SKIP.fullmatch(condition)
+    if read is None:
+        return [f"`ci` carries `if: {condition}`, which this check cannot read"]
+    outputs = dict.fromkeys(doc["jobs"]["changes"]["outputs"], "false") | {
+        PROSE_PASSED: "true", "rust-prose-testing": "true", "rust-prose-protocol": "true"
+    }
+    runs = {
+        job_id
+        for job_id, job in doc["jobs"].items()
+        if job_id != "ci"
+        for event in ("pull_request", "merge_group")
+        if selects(str(job.get("if") or "true == 'true'"), outputs, event)
+    }
+    want = {f"needs.{job_id}.result == 'success'" for job_id in runs} | {
+        "needs.changes.outputs.code == 'false'",
+        f"{PROSE_PASSED} == 'true'",
+        "!contains(needs.*.result, 'failure')",
+        "!contains(needs.*.result, 'cancelled')",
+    }
+    terms = set(read.group(1).split(" && "))
+    return [f"`ci` skips without testing {term}" for term in sorted(want - terms)] + [
+        f"`ci` tests {term}, which no prose-only run needs" for term in sorted(terms - want)
+    ]
+
+
+def check_prose_skip(doc: dict) -> None:
+    gaps = prose_skip_gaps(doc)
+    check("ci.yml: `ci` skips only when every job a prose-only change runs succeeded", not gaps, "; ".join(gaps))
+    # Must fail: each term dropped, the terms joined by `||`, an unconditional job the
+    # condition does not name, and an aggregate that skips on every run.
+    condition = " ".join(str(doc["jobs"]["ci"]["if"]).split())
+    read = PROSE_SKIP.fullmatch(condition)
+    for term in read.group(1).split(" && ") if read else ():
+        mutant = copy.deepcopy(doc)
+        kept = [other for other in read.group(1).split(" && ") if other != term]
+        mutant["jobs"]["ci"]["if"] = f"always() && github.event_name != 'push' && !( {' && '.join(kept)} )"
+        check(f"a `ci` that skips without testing {term} is reported", len(prose_skip_gaps(mutant)) == 1)
+    for label, text in (
+        ("either term", condition.replace(" && needs.docs-checks.outputs", " || needs.docs-checks.outputs")),
+        ("code alone", "needs.changes.outputs.code == 'true'"),
+    ):
+        mutant = copy.deepcopy(doc)
+        mutant["jobs"]["ci"]["if"] = text
+        check(f"a `ci` that skips on {label} is reported", bool(prose_skip_gaps(mutant)))
+    mutant = copy.deepcopy(doc)
+    mutant["jobs"]["new-gate"] = {"runs-on": "ubuntu-latest"}
+    check("a new unconditional job `ci` does not wait for is reported", len(prose_skip_gaps(mutant)) == 1)
 
 
 def run_coverage(inputs: Inputs) -> None:
     jobs = inputs.jobs
+    check_prose_skip(inputs.workflow)
     print("coverage — every job reaches a required status check")
     defined = set(jobs) - {"ci"}
     declared = set(jobs["ci"]["needs"])
@@ -17973,7 +18070,7 @@ def run_skip(inputs: Inputs) -> None:
     check("docs-only change, filtered jobs skipped -> exit 0", code == 0, out)
 
     needs = build_needs(jobs, docs_pr)
-    needs["doc-citations"]["result"] = "skipped"
+    needs["docs-checks"]["result"] = "skipped"
     code, out = run_aggregate(needs, docs_pr.event)
     check("a job every pull request selects skipped -> exit 1", code == 1, out)
 
@@ -18120,6 +18217,15 @@ def run_push_skips(inputs: Inputs) -> None:
         code == 1 and "changes: skipped" in out,
         f"exit {code}: {out}",
     )
+
+    # The jobs that compile what docs-checks runs may skip only when it passed.
+    prose_pr = SCENARIOS["rust-prose-protocol-only, pull_request"]
+    for outputs, want in (({"passed": "true"}, 0), ({"passed": "false"}, 1), ({}, 1)):
+        needs = build_needs(jobs, prose_pr)
+        needs["docs-checks"]["outputs"] = outputs
+        needs["rust-test-prose-protocol"]["result"] = "skipped"
+        code, out = run_aggregate(needs, prose_pr.event)
+        check(f"rust-test-prose-protocol skipped, docs-checks published {outputs} -> exit {want}", code == want, out)
 
     needs = build_needs(jobs, docs_pr)
     needs.pop("wasm-test")
@@ -18554,6 +18660,8 @@ CHECKS: dict[str, Callable[[Inputs], None]] = {
     "main-only-writers": run_main_only_writers,
     "macos-bridges": run_macos_bridges,
     "prose-route": run_prose_route,
+    "binding-reads": run_binding_reads,
+    "script-reads": run_script_reads,
     "coverage": run_coverage,
     "path-closure": run_path_closure,
     "workspace-scope": run_workspace_scope,
@@ -18584,15 +18692,17 @@ CHECKS: dict[str, Callable[[Inputs], None]] = {
 # ci-workflow-selftest runs `rest` under `needs.changes.outputs.code == 'true'`,
 # so a prose-only pull request skips it; a check in `rest` that read prose would
 # then let that pull request merge without the check ever reading the change.
-# Job ci-workflow-selftest-docs runs `docs` on every pull request. Every other
+# Job docs-checks runs `docs` on every pull request. Every other
 # check opens only `.github/workflows/*`, `scripts/**`, `Cargo.toml` files and
-# `crates/**`, which the `code` output selects. The two docs checks:
+# `crates/**`, which the `code` output selects. The docs checks:
 #   doc-command  `git ls-files '*.md'` and the text of every Markdown file it
 #                lists, to compare each documented `cargo doc` with job rust-doc.
 #   prose-route  `git ls-files` over the whole tree, and whether `.docs/adrs/`,
 #                `.docs/prds/` and AGENTS.md are tracked, which rust-test reads.
+#   binding-reads, script-reads
+#                the same listing, against what those tests read.
 GROUPS: dict[str, tuple[str, ...]] = {
-    "docs": ("doc-command", "prose-route"),
+    "docs": ("doc-command", "prose-route", "binding-reads", "script-reads"),
     "rest": (
         "timeout",
         "action-ref",
@@ -18690,7 +18800,33 @@ def check_group_partition() -> None:
     )
 
 
+class Ran(NamedTuple):
+    """What one check of CHECKS did in its own process."""
+
+    name: str
+    seconds: float
+    output: str
+    checks: int
+    failures: list[str]
+
+
+def run_apart(inputs: Inputs, name: str) -> Ran:
+    """Run one check and return what it printed and counted. One that raises has failed."""
+    global checks
+    checks = 0
+    failures.clear()
+    started = time.perf_counter()
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        try:
+            CHECKS[name](inputs)
+        except Exception:  # noqa: BLE001
+            check(f"{name} ran to its end", False, traceback.format_exc())
+    return Ran(name, time.perf_counter() - started, output.getvalue(), checks, list(failures))
+
+
 def main(argv: list[str] | None = None) -> int:
+    global checks
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--group",
@@ -18706,10 +18842,13 @@ def main(argv: list[str] | None = None) -> int:
         name for name in CHECKS if group == "all" or name in GROUPS.get(group, ())
     ]
     timings: list[tuple[float, str]] = []
-    for name in selected:
-        started = time.perf_counter()
-        CHECKS[name](inputs)
-        timings.append((time.perf_counter() - started, name))
+    # `fork` hands each process the inputs as loaded, and CHECKS, which holds functions.
+    with ProcessPoolExecutor(mp_context=multiprocessing.get_context("fork")) as pool:
+        for ran in pool.map(functools.partial(run_apart, inputs), selected):
+            print(ran.output, end="")
+            checks += ran.checks
+            failures.extend(ran.failures)
+            timings.append((ran.seconds, ran.name))
 
     print(f"\ntiming — seconds per check, group {group}, slowest first")
     for seconds, name in sorted(timings, reverse=True):

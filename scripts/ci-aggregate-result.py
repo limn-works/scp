@@ -51,6 +51,10 @@ import yaml
 AGGREGATE_JOB = "ci"
 DRAFT_GATE_JOB = "check-draft"
 FILTER_JOB = "changes"
+# The one operand an `if:` reads from a job other than `changes`. The jobs that compile the
+# tests docs-checks runs skip when it is 'true'. A docs-checks that published nothing leaves
+# it empty, as in GitHub's own evaluation, and those jobs are then expected to run.
+PROSE_PASSED = "needs.docs-checks.outputs.passed"
 
 # A quoted literal operand.
 _QUOTED = re.compile(r"^'([^']*)'$")
@@ -82,6 +86,11 @@ def resolve_operand(token: str, outputs: dict[str, str], event_name: str) -> str
                 f"(it published {sorted(outputs)})"
             )
         return str(outputs[key])
+    if token == "github.event.pull_request.draft":
+        # `main` returns on a draft before it reads a condition: check-draft skipped there.
+        return "false"
+    if token == PROSE_PASSED:
+        return outputs[PROSE_PASSED]
     raise Unreadable(f"operand {token!r}")
 
 
@@ -253,7 +262,8 @@ def main() -> int:
             "a filter job does not publish its outputs, so no other result is trustworthy"
         )
         return 1
-    outputs = needs[FILTER_JOB].get("outputs") or {}
+    outputs = dict(needs[FILTER_JOB].get("outputs") or {})
+    outputs[PROSE_PASSED] = ((needs.get("docs-checks") or {}).get("outputs") or {}).get("passed", "")
 
     for job_id in sorted(defined - {DRAFT_GATE_JOB, FILTER_JOB}):
         result = needs[job_id]["result"]
