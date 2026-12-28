@@ -764,7 +764,7 @@ mod tests {
 mod absence_tests {
     //! Index-bound inclusion and absence by position
     //! (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of
-    //! absence"; `25-test-vectors.md` §25.8 Vectors 156 and 157).
+    //! absence"; `25-test-vectors.md` §25.8 Vectors 162 and 163).
 
     use sha2::{Digest, Sha256};
 
@@ -809,13 +809,13 @@ mod absence_tests {
         <[u8; 32]>::try_from(bytes.as_slice()).map_err(Into::into)
     }
 
-    /// Vector 157's actor identifier.
-    const V157_ACTOR: &str = "scp:gweyicxangesw4cafjfvafnt2cusxvt7nxked4z6356q4fzkmqoa";
+    /// Vector 163's actor identifier.
+    const V163_ACTOR: &str = "scp:gweyicxangesw4cafjfvafnt2cusxvt7nxked4z6356q4fzkmqoa";
 
-    fn v157_event(sequence: u64, timestamp: u64, prev_hash: [u8; 32]) -> Event {
+    fn v163_event(sequence: u64, timestamp: u64, prev_hash: [u8; 32]) -> Event {
         Event {
             event_type: EventType::MessageSent,
-            actor_did: crate::DID(V157_ACTOR.to_owned()),
+            actor_did: crate::DID(V163_ACTOR.to_owned()),
             timestamp,
             sequence,
             payload: EventPayload {
@@ -826,16 +826,16 @@ mod absence_tests {
         }
     }
 
-    /// Vector 157's 7-leaf log, its events' bytes, and its leaf hashes.
-    type V157Log = (EventLog, Vec<Vec<u8>>, Vec<[u8; 32]>);
+    /// Vector 163's 7-leaf log, its events' bytes, and its leaf hashes.
+    type V163Log = (EventLog, Vec<Vec<u8>>, Vec<[u8; 32]>);
 
-    fn v157_log() -> Result<V157Log, EventLogError> {
-        let mut log = EventLog::new("ctx-vector-157".to_owned());
+    fn v163_log() -> Result<V163Log, EventLogError> {
+        let mut log = EventLog::new("ctx-vector-163".to_owned());
         let mut events = Vec::new();
         let mut leaves = Vec::new();
         let mut prev = tree::GENESIS_PREV_HASH;
         for sequence in 0..7 {
-            let event = v157_event(sequence, 1_700_000_000 + sequence, prev);
+            let event = v163_event(sequence, 1_700_000_000 + sequence, prev);
             tree::append_unsigned_event(&mut log, &event)?;
             prev = tree::leaf_hash(&event)?;
             leaves.push(prev);
@@ -851,9 +851,9 @@ mod absence_tests {
         rmp_serde::to_vec(event).map_err(|e| EventLogError::SerializationFailed(e.to_string()))
     }
 
-    /// E1 of Vector 157: leaf 3 with `timestamp` + 1.
-    fn v157_e1(leaves: &[[u8; 32]]) -> Result<Vec<u8>, EventLogError> {
-        event_bytes(&v157_event(3, 1_700_000_004, leaves[2]))
+    /// E1 of Vector 163: leaf 3 with `timestamp` + 1.
+    fn v163_e1(leaves: &[[u8; 32]]) -> Result<Vec<u8>, EventLogError> {
+        event_bytes(&v163_event(3, 1_700_000_004, leaves[2]))
     }
 
     #[test]
@@ -973,9 +973,9 @@ mod absence_tests {
 
     #[test]
     fn absence_of_event_whose_slot_holds_another_leaf_verifies() -> TestResult {
-        let (log, _, leaves) = v157_log()?;
+        let (log, _, leaves) = v163_log()?;
         let root = tree::root(&log);
-        let e1 = v157_e1(&leaves)?;
+        let e1 = v163_e1(&leaves)?;
         let proof = prove_absence(&log, &e1, 7)?;
         let occupant = proof
             .occupant
@@ -989,14 +989,14 @@ mod absence_tests {
 
     #[test]
     fn absence_of_event_past_size_verifies_with_empty_proof() -> TestResult {
-        let (log, _, leaves) = v157_log()?;
+        let (log, _, leaves) = v163_log()?;
         let root = tree::root(&log);
-        let e2 = event_bytes(&v157_event(9, 1_700_000_009, leaves[6]))?;
+        let e2 = event_bytes(&v163_event(9, 1_700_000_009, leaves[6]))?;
         let proof = prove_absence(&log, &e2, 7)?;
         assert_eq!(proof, AbsenceProof { occupant: None });
         assert!(verify_absence(&e2, &proof, 7, &root));
         // E.sequence equal to the tree size also has the empty proof.
-        let at_n = event_bytes(&v157_event(7, 1_700_000_007, leaves[6]))?;
+        let at_n = event_bytes(&v163_event(7, 1_700_000_007, leaves[6]))?;
         assert_eq!(prove_absence(&log, &at_n, 7)?.occupant, None);
         assert!(verify_absence(&at_n, &proof, 7, &root));
         // The same claim with an occupant attached fails.
@@ -1010,7 +1010,7 @@ mod absence_tests {
     #[test]
     fn absence_in_empty_log_verifies() -> TestResult {
         let log = EventLog::new("ctx-empty".to_owned());
-        let event = event_bytes(&v157_event(0, 1_700_000_000, tree::GENESIS_PREV_HASH))?;
+        let event = event_bytes(&v163_event(0, 1_700_000_000, tree::GENESIS_PREV_HASH))?;
         let proof = prove_absence(&log, &event, 0)?;
         assert_eq!(proof.occupant, None);
         let empty_root: [u8; 32] = Sha256::digest(b"").into();
@@ -1020,7 +1020,7 @@ mod absence_tests {
 
     #[test]
     fn prove_absence_of_present_event_is_refused() -> TestResult {
-        let (log, events, _) = v157_log()?;
+        let (log, events, _) = v163_log()?;
         assert!(matches!(
             prove_absence(&log, &events[3], 7),
             Err(EventLogError::AbsenceProofForPresentEvent)
@@ -1039,7 +1039,7 @@ mod absence_tests {
     /// both neighbours are present and their inclusion proofs verify.
     #[test]
     fn absence_built_from_bracketing_neighbours_of_a_present_event_is_rejected() -> TestResult {
-        let (log, events, leaves) = v157_log()?;
+        let (log, events, leaves) = v163_log()?;
         let root = tree::root(&log);
         let target = leaves[3];
         let mut sorted: Vec<(usize, [u8; 32])> = leaves.iter().copied().enumerate().collect();
@@ -1067,7 +1067,7 @@ mod absence_tests {
 
     #[test]
     fn forged_absence_with_relabelled_neighbour_path_is_rejected() -> TestResult {
-        let (log, events, _) = v157_log()?;
+        let (log, events, _) = v163_log()?;
         let root = tree::root(&log);
         let mut relabelled = prove_inclusion(&log, 4, 7)?;
         relabelled.leaf_index = 3;
@@ -1080,7 +1080,7 @@ mod absence_tests {
 
     #[test]
     fn absence_rejects_non_canonical_event_bytes() -> TestResult {
-        let (log, events, _) = v157_log()?;
+        let (log, events, _) = v163_log()?;
         let root = tree::root(&log);
         // E3: leaf 3's timestamp in the 9-byte 0xcf form.
         let canonical_ts = [0xce, 0x65, 0x53, 0xf1, 0x03];
@@ -1123,8 +1123,8 @@ mod absence_tests {
 
     #[test]
     fn absence_rejects_occupant_against_other_root() -> TestResult {
-        let (log, _, leaves) = v157_log()?;
-        let e1 = v157_e1(&leaves)?;
+        let (log, _, leaves) = v163_log()?;
+        let e1 = v163_e1(&leaves)?;
         let proof = prove_absence(&log, &e1, 7)?;
         assert!(verify_absence(&e1, &proof, 7, &tree::root(&log)));
         assert!(!verify_absence(
@@ -1144,13 +1144,13 @@ mod absence_tests {
         Ok(())
     }
 
-    /// `25-test-vectors.md` §25.8 Vector 156 over the leaves `"A"` to `"H"`.
+    /// `25-test-vectors.md` §25.8 Vector 162 over the leaves `"A"` to `"H"`.
     #[test]
-    fn vector_156_inclusion_paths() -> TestResult {
+    fn vector_162_inclusion_paths() -> TestResult {
         let leaves: Vec<[u8; 32]> = (b'A'..=b'H')
             .map(|c| tree::rfc6962_leaf_hash(&[c]))
             .collect();
-        let mut log = EventLog::new("ctx-vector-156".to_owned());
+        let mut log = EventLog::new("ctx-vector-162".to_owned());
         for leaf in &leaves {
             log.push_leaf_raw(*leaf);
         }
@@ -1246,10 +1246,10 @@ mod absence_tests {
         Ok(())
     }
 
-    /// `25-test-vectors.md` §25.8 Vector 157.
+    /// `25-test-vectors.md` §25.8 Vector 163.
     #[test]
-    fn vector_157_absence() -> TestResult {
-        let (log, events, leaves) = v157_log()?;
+    fn vector_163_absence() -> TestResult {
+        let (log, events, leaves) = v163_log()?;
         let expected_leaves = [
             "679b53ea24f98bd20c819e46a71eb9dc400c336a9e2fffd992b11dd9402be9c4",
             "eecac56a0324bba13833b28f86574271d574d696440fec3ea63c6774ed1f8d20",
@@ -1269,7 +1269,7 @@ mod absence_tests {
             "97ab4d65737361676553656e74d9387363703a67776579696378616e67657377346361666a667661666e7432637573787674376e786b6564347a363335367134667a6b6d716f61ce6553f1030391c4096d6573736167652033dc0020cc924ccc92cce3cc91cc8407ccbccceacce4ccb9cccb310c3b6fcca0cc95cc97ccb6cc850044cc80ccf7ccd7cc8bccb9ccd3cc91cce7cccdc400"
         );
 
-        let e1 = v157_e1(&leaves)?;
+        let e1 = v163_e1(&leaves)?;
         assert_eq!(
             tree::rfc6962_leaf_hash(&e1),
             hash32("1de41c1f6e2e663713b6617ef964bc788f4dc79f6a9831ae6cf2ee26cbb64223")?
@@ -1295,7 +1295,7 @@ mod absence_tests {
         );
         assert!(verify_absence(&e1, &proof, 7, &root));
 
-        let e2 = event_bytes(&v157_event(9, 1_700_000_009, leaves[6]))?;
+        let e2 = event_bytes(&v163_event(9, 1_700_000_009, leaves[6]))?;
         assert_eq!(
             hex::encode(&e2),
             "97ab4d65737361676553656e74d9387363703a67776579696378616e67657377346361666a667661666e7432637573787674376e786b6564347a363335367134667a6b6d716f61ce6553f1090991c4096d6573736167652039dc00206b5eccdf64ccd5ccedccc0cc84180accfd030b471cccc1cca5047b665e33cca97acca3ccbf3bccf25bcc94cc941ec400"

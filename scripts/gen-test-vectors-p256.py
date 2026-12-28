@@ -980,7 +980,7 @@ def emit_compact_range() -> None:
 
 
 # ---------------------------------------------------------------------------
-# §25.8 Vector 156 — index-bound inclusion paths (RFC 9162 §2.1.3)
+# §25.8 Vector 162 — index-bound inclusion paths (RFC 9162 §2.1.3)
 #
 # The audit path of leaf m in the tree of n leaves is RFC 9162 §2.1.3.1's
 # PATH(m, D[n]). The reference verifier below is §2.1.3.2's: it derives each
@@ -1028,7 +1028,7 @@ def emit_inclusion_paths() -> None:
     leaves = [leaf_hash(bytes([c])) for c in b"ABCDEFGH"]
     for n in range(1, 9):
         root = merkle_root(leaves[:n])
-        emit_hex(f"vector_156.n{n}.root", root)
+        emit_hex(f"vector_162.n{n}.root", root)
         for i in range(n):
             path = audit_path(i, leaves[:n])
             assert verify_inclusion_rfc9162(i, n, leaves[i], path, root), (n, i)
@@ -1036,7 +1036,7 @@ def emit_inclusion_paths() -> None:
                 if j != i:
                     assert not verify_inclusion_rfc9162(j, n, leaves[i], path, root), (n, i, j)
             for k, node in enumerate(path):
-                emit_hex(f"vector_156.n{n}.i{i}.path[{k}]", node)
+                emit_hex(f"vector_162.n{n}.i{i}.path[{k}]", node)
 
 
 # ---------------------------------------------------------------------------
@@ -8528,7 +8528,7 @@ def emit_recovery_and_seed_vectors() -> None:
 
 
 # ---------------------------------------------------------------------------
-# §25.8 Vector 157 — proof of absence by position
+# §25.8 Vector 163 — proof of absence by position
 # (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of absence")
 #
 # A 7-leaf log of unsigned `MessageSent` events, sequences 0 to 6, each
@@ -8552,7 +8552,7 @@ def absence_log_event(sequence: int, timestamp: int, prev: bytes) -> bytes:
 
 
 def emit_absence_proof() -> None:
-    section("§25.8 Vector 157 — proof of absence")
+    section("§25.8 Vector 163 — proof of absence")
     events: list[bytes] = []
     leaves: list[bytes] = []
     prev = b"\x00" * 32
@@ -8562,30 +8562,30 @@ def emit_absence_proof() -> None:
         leaves.append(leaf_hash(raw))
         prev = leaves[-1]
     root = merkle_root(leaves)
-    emit("vector_157.actor_did", KAT_ACTOR_DID)
+    emit("vector_163.actor_did", KAT_ACTOR_DID)
     for seq, leaf in enumerate(leaves):
-        emit_hex(f"vector_157.leaf_{seq}", leaf)
-    emit_hex("vector_157.root_7", root)
-    emit_hex("vector_157.leaf_3_event", events[3])
+        emit_hex(f"vector_163.leaf_{seq}", leaf)
+    emit_hex("vector_163.root_7", root)
+    emit_hex("vector_163.leaf_3_event", events[3])
 
     e1 = absence_log_event(3, 1_700_000_004, leaves[2])
     path = audit_path(3, leaves)
     assert verify_inclusion_rfc9162(3, 7, leaves[3], path, root)
     assert leaf_hash(e1) != leaves[3]
-    emit_hex("vector_157.e1_event", e1)
-    emit_hex("vector_157.e1_leaf_hash", leaf_hash(e1))
+    emit_hex("vector_163.e1_event", e1)
+    emit_hex("vector_163.e1_leaf_hash", leaf_hash(e1))
     for k, node in enumerate(path):
-        emit_hex(f"vector_157.e1_occupant_path[{k}]", node)
+        emit_hex(f"vector_163.e1_occupant_path[{k}]", node)
 
     e2 = absence_log_event(9, 1_700_000_009, leaves[6])
-    emit_hex("vector_157.e2_event", e2)
+    emit_hex("vector_163.e2_event", e2)
 
     canonical_ts = mp_uint(1_700_000_003)
     wide_ts = b"\xcf" + (1_700_000_003).to_bytes(8, "big")
     assert events[3].count(canonical_ts) == 1
     e3 = events[3].replace(canonical_ts, wide_ts)
     assert e3 != events[3]
-    emit_hex("vector_157.e3_event", e3)
+    emit_hex("vector_163.e3_event", e3)
 
 
 def main() -> int:

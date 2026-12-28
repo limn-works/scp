@@ -463,7 +463,7 @@ Root: SHA-256(0x01 || interior_L || interior_R)
     = 0x5c8dc617d287a4297eb2bcb81b37644b5138e57ad461c657db152109e3fc9fca
 ```
 
-### Vector 156: Index-Bound Inclusion Paths (RFC 9162 §2.1.3)
+### Vector 162: Index-Bound Inclusion Paths (RFC 9162 §2.1.3)
 
 The leaves are those of Vectors 18 and 19 continued, `"A"` (0x41) to `"H"` (0x48), each `SHA-256(0x00 || byte)`. For every tree size n from 1 to 8 and every leaf index i < n, the audit path below is RFC 9162 §2.1.3.1's `PATH(i, D[n])`, nearest sibling first, and the root is the RFC 6962 root of the first n leaves. A verifier follows RFC 9162 §2.1.3.2: it derives each step's side from i and n, never from the path, and it accepts a path only when its length is the one i and n fix and the computed root equals the root it supplies (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of absence"). The path of index i presented as any other index j < n of the same tree fails. The §25.1 generator (`scripts/gen-test-vectors-p256.py`) prints each value as `vector_156.*`, and asserts that the reference verifier accepts every path and rejects every relabelled one. A tree of one leaf has an empty path.
 
@@ -602,9 +602,9 @@ n = 8: root = 0xb13f019bd17bf7371b2ac2427a7c3780cab6c4281ff23af529f2ab2e6030cfae
     0x5c8dc617d287a4297eb2bcb81b37644b5138e57ad461c657db152109e3fc9fca
 ```
 
-### Vector 157: Proof of Absence by Position (§7.3.1)
+### Vector 163: Proof of Absence by Position (§7.3.1)
 
-The log holds seven unsigned `MessageSent` events, sequences 0 to 6. Event s has `actor_did` the identifier below, `timestamp` 1700000000 + s, payload the ASCII bytes `"message s"`, `prev_hash` the leaf hash before it (zeros for event 0), and an empty signature; each leaf is `SHA-256(0x00 || rmp_serde(Event))` (Vector 32). The head is the leaf count 7 and the root below. E1 is event 3 with `timestamp` 1700000004: the leaf at index 3 is not E1, and E1's proof is the inclusion proof of leaf 3 at tree size 7, whose path is Vector 156's form. E2 is an event with `sequence` 9, `timestamp` 1700000009 and payload `"message 9"`: 9 is 7 or more, so its proof is empty, and a proof that carries an occupant fails. E3 is event 3's bytes with `timestamp` written in the 9-byte `0xcf` form: it decodes to event 3 but is not `rmp_serde` of it, so a verifier refuses it and a prover never reports it absent (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of absence"). A proof of absence of event 3 itself does not exist. The §25.1 generator prints each value as `vector_157.*`.
+The log holds seven unsigned `MessageSent` events, sequences 0 to 6. Event s has `actor_did` the identifier below, `timestamp` 1700000000 + s, payload the ASCII bytes `"message s"`, `prev_hash` the leaf hash before it (zeros for event 0), and an empty signature; each leaf is `SHA-256(0x00 || rmp_serde(Event))` (Vector 32). The head is the leaf count 7 and the root below. E1 is event 3 with `timestamp` 1700000004: the leaf at index 3 is not E1, and E1's proof is the inclusion proof of leaf 3 at tree size 7, whose path is Vector 162's form. E2 is an event with `sequence` 9, `timestamp` 1700000009 and payload `"message 9"`: 9 is 7 or more, so its proof is empty, and a proof that carries an occupant fails. E3 is event 3's bytes with `timestamp` written in the 9-byte `0xcf` form: it decodes to event 3 but is not `rmp_serde` of it, so a verifier refuses it and a prover never reports it absent (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of absence"). A proof of absence of event 3 itself does not exist. The §25.1 generator prints each value as `vector_157.*`.
 
 ```
 actor_did = scp:gweyicxangesw4cafjfvafnt2cusxvt7nxked4z6356q4fzkmqoa

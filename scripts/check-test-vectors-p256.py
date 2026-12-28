@@ -69,6 +69,11 @@ enforces two inclusions:
    a generator whose absent form is wrong, because the spec and the Rust
    tests copy its output.
 
+8. Each vector number heads one section of spec 25: two `### Vector N`
+   headings with one N fail, because a citation of "Vector N" then names two
+   sets of bytes and checks 1 to 3, which compare values, not numbers, pass
+   both.
+
 The check fails when either inclusion finds no candidate at all, so an empty
 generator run or a renamed test file cannot pass it.
 
@@ -293,6 +298,7 @@ RUST_CONTINUATION_RE = re.compile(r"\\\n\s*")
 SPEC_HEX_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{16,})\s*$")
 SPEC_HEX_TOKEN_RE = re.compile(r"(?<![0-9A-Za-z])([0-9a-fA-F]{32,})(?![0-9A-Za-z])")
 SPEC_HEADING_RE = re.compile(r"^#{2,} ")
+VECTOR_HEADING_RE = re.compile(r"^#{2,} Vector (\d+)\b", re.MULTILINE)
 # Vector headings whose bytes spec 25 says no script generates.
 NOT_GENERATED = ("### Vector 58:",)
 WHITESPACE_RE = re.compile(r"\s")
@@ -430,6 +436,18 @@ def problems(generated: str, spec: str, rust_tests: dict[str, str]) -> list[str]
 @functools.lru_cache(maxsize=None)
 def cites_spec_25(source: str) -> bool:
     return CITES_SPEC_25_RE.search(source) is not None
+
+
+def vector_number_problems(spec: str) -> list[str]:
+    """Refuses a vector number that heads more than one spec 25 section (check 8)."""
+    numbers = VECTOR_HEADING_RE.findall(spec)
+    if not numbers:
+        return ["spec 25 has no `### Vector N` heading"]
+    return [
+        f"spec 25 has {numbers.count(n)} headings for Vector {n}; give each vector its own number"
+        for n in sorted(set(numbers), key=int)
+        if numbers.count(n) > 1
+    ]
 
 
 def rust_vector_files(rust_tests: dict[str, str]) -> dict[str, str]:
@@ -696,6 +714,7 @@ def self_test(generated: str) -> int:
         or node_list_problems(generated)
         or required_label_problems(generated)
         or absent_form_problems(generated)
+        or vector_number_problems(spec)
     ):
         print("self-test: the unmodified tree must pass first", file=sys.stderr)
         return 1
@@ -741,6 +760,10 @@ def self_test(generated: str) -> int:
         "Vector 27's pseudonym_key moved or is now generated"
     )
     cases = {
+        "a second spec 25 heading for Vector 1": (
+            vector_number_problems(spec + "\n### Vector 1: a planted second section\n"),
+            "headings for Vector 1;",
+        ),
         f"the first digit of the spec 25 run at line {first_line}": (
             problems(
                 generated, plant_in_spec_line(spec, first_line, False), rust_tests
@@ -903,6 +926,7 @@ def main(argv: list[str]) -> int:
     found += node_list_problems(generated)
     found += required_label_problems(generated)
     found += absent_form_problems(generated)
+    found += vector_number_problems(SPEC.read_text(encoding="utf-8"))
     for line in found:
         print(line, file=sys.stderr)
     if found:
