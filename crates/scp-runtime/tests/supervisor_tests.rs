@@ -5564,7 +5564,7 @@ fn import_test_snapshot(
         message_pricing: None,
         hard_rate_limit_config: None,
         hard_rate_limit_state: HashMap::new(),
-        spending_nonce_tracker_state: HashMap::new(),
+        ucan_nonce_tracker_state: HashMap::new(),
         revoked_spending_ucan_cids: HashSet::new(),
         pending_commits: std::collections::VecDeque::new(),
         commit_fault: None,
@@ -16319,7 +16319,7 @@ fn security_critical_state_is_class_s_or_m_not_coalesced() {
     let mut nonce_entries = std::collections::HashMap::new();
     nonce_entries.insert(consumed_nonce.clone(), (1_700_000_000_u64, u64::MAX));
     let nonce_clock: Arc<dyn Clock> = Arc::new(TestClock::new(1_700_000_000));
-    state.governance_mut().class_s.spending_nonce_tracker =
+    state.governance_mut().class_s.ucan_nonce_tracker =
         scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot(
             hex::encode(ctx_id_bytes),
             nonce_clock,
@@ -16458,7 +16458,7 @@ fn security_critical_state_is_class_s_or_m_not_coalesced() {
     );
     assert!(
         restored
-            .spending_nonce_tracker_state
+            .ucan_nonce_tracker_state
             .contains_key(&consumed_nonce),
         "Class S: spending-nonce tracker must round-trip (replay protection)"
     );
@@ -16674,7 +16674,7 @@ async fn spending_nonce_consume_survives_crash_before_coalesce() {
     let mut seed_entries = std::collections::HashMap::new();
     seed_entries.insert(consumed_nonce.clone(), (1_700_000_000_u64, u64::MAX));
     let nonce_clock: Arc<dyn Clock> = Arc::new(TestClock::new(1_700_000_000));
-    state.governance_mut().class_s.spending_nonce_tracker =
+    state.governance_mut().class_s.ucan_nonce_tracker =
         scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot(
             ctx_key.clone(),
             nonce_clock,
@@ -16710,8 +16710,7 @@ async fn spending_nonce_consume_survives_crash_before_coalesce() {
         .expect("load")
         .expect("snapshot present after respawn");
     assert!(
-        snap.spending_nonce_tracker_state
-            .contains_key(&consumed_nonce),
+        snap.ucan_nonce_tracker_state.contains_key(&consumed_nonce),
         "crash+respawn must NOT drop the consumed spending-UCAN nonce"
     );
 }
@@ -17533,7 +17532,7 @@ async fn send_path_spending_nonce_consume_survives_crash_before_coalesce() {
     let mut seed_entries = std::collections::HashMap::new();
     seed_entries.insert(consumed_nonce.clone(), (1_700_000_000_u64, u64::MAX));
     let nonce_clock: Arc<dyn Clock> = Arc::new(TestClock::new(1_700_000_000));
-    state.governance_mut().class_s.spending_nonce_tracker =
+    state.governance_mut().class_s.ucan_nonce_tracker =
         scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot(
             ctx_key.clone(),
             nonce_clock,
@@ -17586,8 +17585,7 @@ async fn send_path_spending_nonce_consume_survives_crash_before_coalesce() {
         .expect("load")
         .expect("snapshot present after respawn");
     assert!(
-        snap.spending_nonce_tracker_state
-            .contains_key(&consumed_nonce),
+        snap.ucan_nonce_tracker_state.contains_key(&consumed_nonce),
         "crash+respawn must NOT drop the send-path consumed spending-UCAN nonce"
     );
 }

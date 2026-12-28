@@ -765,7 +765,7 @@ pub async fn reserve_outlet_economy(
                             spending,
                             invoker_did,
                             context_id,
-                            &mut governance.class_s.spending_nonce_tracker,
+                            &mut governance.class_s.ucan_nonce_tracker,
                             &governance.revoked_spending_ucan_cids,
                             key_resolver,
                             clock,
@@ -812,7 +812,7 @@ pub async fn reserve_outlet_economy(
                         if let Err(e) =
                             scp_protocol::crypto::ucan::spending::commit_spending_ucan_nonce(
                                 spending,
-                                &mut state.governance_mut().class_s.spending_nonce_tracker,
+                                &mut state.governance_mut().class_s.ucan_nonce_tracker,
                             )
                         {
                             if let Some(cost) = deducted_cost {

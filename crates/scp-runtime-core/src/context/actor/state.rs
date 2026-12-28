@@ -4859,7 +4859,7 @@ mod tests {
         let spend_nonce = "1700000000000-aabbccddeeff00112233445566778899".to_owned();
         let mut spend_entries = HashMap::new();
         spend_entries.insert(spend_nonce.clone(), (1_700_000_000_u64, u64::MAX));
-        state.governance.class_s.spending_nonce_tracker =
+        state.governance.class_s.ucan_nonce_tracker =
             scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot(
                 hex_encode_context_id(&[0xC5u8; 32]),
                 Arc::new(SystemClock) as Arc<dyn Clock>,
@@ -4879,7 +4879,7 @@ mod tests {
         state.class_s.xctx_caller_reservations.clear();
         state.governance.class_s.executed_proposals.clear();
         state.governance.class_s.threshold_value = 0;
-        state.governance.class_s.spending_nonce_tracker =
+        state.governance.class_s.ucan_nonce_tracker =
             scp_protocol::crypto::ucan::nonce::NonceTracker::new(
                 "wiped".to_owned(),
                 Arc::clone(&clock),
@@ -4994,7 +4994,7 @@ mod tests {
             state
                 .governance
                 .class_s
-                .spending_nonce_tracker
+                .ucan_nonce_tracker
                 .snapshot_entries()
                 .contains_key(&spend_nonce),
             "restored spending-nonce tracker retains the recorded nonce"

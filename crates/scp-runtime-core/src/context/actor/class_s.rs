@@ -379,10 +379,30 @@ impl<'a> ClassSMut<'a> {
 
     /// `&mut` access to the governance Class-S sub-struct ([`GovernanceClassS`]):
     /// `executed_proposals`, `threshold_value`, and the
-    /// `spending_nonce_tracker` (ADR-049 §9). Reached through the `governance`
+    /// `ucan_nonce_tracker` (ADR-049 §9). Reached through the `governance`
     /// field; the owning combinator persists fail-closed.
     pub const fn governance_class_s_mut(&mut self) -> &mut GovernanceClassS {
         &mut self.state.governance.class_s
+    }
+
+    /// Gated broadcast admission (spec 07 §7.2.1, "Broadcast admission"): the
+    /// broadcast registry's field-granular view and the context's UCAN nonce
+    /// tracker, borrowed together, so the gate records the presented
+    /// `messages:read` grant's nonce in the same step that adds the
+    /// subscriber. `None` when the actor is not a broadcast context. The
+    /// combinator that hands out this view persists the record fail-closed.
+    pub fn broadcast_admission_mut(
+        &mut self,
+    ) -> Option<(
+        BroadcastContextClassCMut<'_>,
+        &mut (dyn scp_protocol::crypto::ucan::validate::NonceTracker + Send),
+    )> {
+        let state = &mut *self.state;
+        let tracker = &mut state.governance.class_s.ucan_nonce_tracker;
+        state
+            .broadcast_context
+            .as_mut()
+            .map(|bc| (BroadcastContextClassCMut::new(bc), tracker as _))
     }
 
     /// `&mut` access to the rest of [`PerContextState`] (and, in principle, the
@@ -3094,7 +3114,7 @@ impl ClassSCell {
     }
 
     /// Restore both Class-S sub-structs from their snapshots. The governance
-    /// restore needs the clock from `deps` to rebuild the `spending_nonce_tracker`.
+    /// restore needs the clock from `deps` to rebuild the `ucan_nonce_tracker`.
     fn restore_class_s(
         &mut self,
         class_s_snap: super::state::ClassSStateSnapshot,

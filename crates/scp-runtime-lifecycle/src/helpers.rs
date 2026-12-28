@@ -1348,7 +1348,7 @@ pub async fn join_context(
     // ADR-049 §9 Class S (BLACK-001): a PAID join consumed a spending-UCAN
     // nonce in Phase 1 (`enforce_join_economy` → `enforce_economy` →
     // `commit_spending_ucan_nonce`, mutating the actor-owned
-    // `spending_nonce_tracker`) — the same Class-S monotonic state the
+    // `ucan_nonce_tracker`) — the same Class-S monotonic state the
     // message-send and outlet-invoke paths persist fail-closed. A best-effort
     // persist here would let an actor crash in the ≤50ms coalesce window roll
     // the nonce-consume back, freshening the spending UCAN's nonce after the
@@ -2506,7 +2506,7 @@ pub async fn import_context(
                 threshold_value: export.snapshot.threshold_value,
                 // IMPORT path (not restore): start with a FRESH spending-
                 // nonce tracker.
-                spending_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker::new(
+                ucan_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker::new(
                     context_id.clone(),
                     Arc::clone(&deps.clock),
                 ),
@@ -3226,11 +3226,11 @@ pub async fn restore_context(
                             .collect()
                     },
                     threshold_value: ctx_snapshot.threshold_value,
-                    spending_nonce_tracker:
+                    ucan_nonce_tracker:
                         scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot(
                             context_id.to_owned(),
                             Arc::clone(&deps.clock),
-                            ctx_snapshot.spending_nonce_tracker_state,
+                            ctx_snapshot.ucan_nonce_tracker_state,
                         ),
                 },
             },

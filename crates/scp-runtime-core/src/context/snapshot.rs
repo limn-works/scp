@@ -286,12 +286,12 @@ pub fn build_snapshot_from_state(
         // Class-S governance subset (ADR-049 §9): exhaustively destructured so a
         // NEW Class-S governance field forces a conscious persist decision here
         // too. `executed_proposals` / `threshold_value` /
-        // `spending_nonce_tracker` are all persisted into the snapshot below.
+        // `ucan_nonce_tracker` are all persisted into the snapshot below.
         class_s:
             crate::context::state::GovernanceClassS {
                 executed_proposals: _executed_proposals,
                 threshold_value: _threshold_value,
-                spending_nonce_tracker: _spending_nonce_tracker,
+                ucan_nonce_tracker: _ucan_nonce_tracker,
             },
         // --- Transient: deliberately NOT persisted (rebuilt at restore). ---
         // `deadlock`: per-context deadlock-detection scratch state, recomputed
@@ -359,10 +359,10 @@ pub fn build_snapshot_from_state(
         message_pricing: state.governance.message_pricing.clone(),
         hard_rate_limit_config: Some(state.governance.hard_rate_limit.config().clone()),
         hard_rate_limit_state: state.governance.hard_rate_limit.snapshot_entries(),
-        spending_nonce_tracker_state: state
+        ucan_nonce_tracker_state: state
             .governance
             .class_s
-            .spending_nonce_tracker
+            .ucan_nonce_tracker
             .snapshot_entries(),
         revoked_spending_ucan_cids: state.governance.revoked_spending_ucan_cids.clone(),
         pending_commits: state.pending_commits.clone(),

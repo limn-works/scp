@@ -29,13 +29,14 @@
 //! stalls its own context for up to `SIGN_TIMEOUT` while custody answers.
 
 use scp_protocol::context::ContextError;
+use scp_protocol::crypto::ucan::replay::ReplayDefense;
 use scp_protocol::crypto::ucan::validate::{
-    DEFAULT_CLOCK_SKEW_TOLERANCE_SECS, InMemoryProofResolver, TokenNbCaveatResolver,
+    DEFAULT_CLOCK_SKEW_TOLERANCE_SECS, InMemoryProofResolver, NonceTracker, TokenNbCaveatResolver,
     ValidationContext,
 };
 use tokio::sync::oneshot;
 
-use scp_runtime_core::context::actor::class_s::ClassSCell;
+use scp_runtime_core::context::actor::class_s::{BroadcastContextClassCMut, ClassSCell};
 use scp_runtime_core::context::actor::commands::{
     BlockBroadcastSubscriberReply, BroadcastAdmissionReply, BroadcastBlockPayload,
     BroadcastCommand, HandleBroadcastKeyRequestReply, PublishBroadcastReply,
@@ -185,68 +186,56 @@ async fn handle_subscribe_broadcast(
     let revocation_checker = ContextRevocationChecker {
         revoked_cids: &revoked,
     };
-    // Per-call fresh (no-op) nonce tracker — the RESOLVED nonce-tracker decision
-    // for gated subscribe. A gated `messages:read` grant is issued once by an
-    // admin/creator and presented on every (re)subscribe, so its `nnc` timestamp
-    // is legitimately stale relative to the §9.14 ±5-minute freshness window a
-    // stateful tracker enforces; a freshness/replay tracker would wrongly reject
-    // a valid long-lived READ grant (exactly the failure
-    // `saga::validate_ucan_rebind` documents for a re-presented delegation proof).
-    // The full pipeline (signature, root-issuer, audience, ceiling, revocation,
-    // expiry) still runs on the presented token. Replay of a READ grant is
-    // defended in DEPTH, not by the nonce tracker:
-    //   - a replay by a NON-audience DID is rejected by audience binding (step 5);
-    //   - a replay by the audience DID while STILL subscribed is rejected by the
-    //     duplicate-subscriber check ("subscriber already registered");
-    //   - a replay by a governance-BANNED audience DID (which the duplicate check
-    //     can no longer catch, because the ban removed it from the roster) is
-    //     rejected by the DURABLE `banned_subscribers` record on the broadcast
-    //     context — checked both at the runtime `subscribe_broadcast` admission
-    //     gate and structurally inside `BroadcastContext::subscribe`. That record
-    //     is authority-only-clearable (`RestoreAccess`) and survives the banned
-    //     subject's own self-leave AND a subsequent admin `RemoveMember`, so the
-    //     ban cannot be laundered by leaving to clear `read_exclusion_list` and
-    //     replaying the retained UCAN (#2088).
+    // Step 9 runs here (spec 07 §7.2.1, "Broadcast admission"): the grant's
+    // nonce is checked for freshness and recorded in the context's UCAN nonce
+    // tracker, so a grant is admitted once and a subscriber that subscribes
+    // again presents a new grant. The helper hands the tracker in under gated
+    // admission and commits the record with the registry add fail-closed.
     // Note: a read-access ban is enforced via the durable `banned_subscribers`
-    // record (and, for a still-present read-revoked member, `read_exclusion_list`
-    // as defense-in-depth) — NOT via `revoked_spending_ucan_cids`, which drives
-    // the separate spending-UCAN revocation path and is inert for read grants.
-    // Spec is silent on subscribe-nonce dedup; a fresh no-op tracker is the sound,
-    // documented choice.
-    let mut nonce_tracker = NoOpNonceTracker;
-
-    let mut validation_ctx = ValidationContext {
-        did_resolver: &did_resolver,
-        replay: scp_protocol::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_tracker),
-        revocation_checker: &revocation_checker,
-        proof_resolver: &proof_resolver,
-        ceiling: &ceiling,
-        context_creator_did: &creator_did,
-        // The `messages:read` grant is issued TO the subscriber, so the
-        // subscriber's DID is the audience the pipeline's step-5 check binds
-        // against.
-        presenting_agent_did: p.subscriber_did.as_ref(),
-        clock_skew_tolerance_secs: DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
-        clock: deps.clock.as_ref(),
-        // §7.3.8: Step 11b reads the presented token's own signed `nb`. A
-        // `messages:read` grant is non-outlet and mints with `nb = None`, so
-        // the caveat steps admit it unchanged; a token that does carry an `nb`
-        // has its time-box enforced rather than ignored.
-        caveat_resolver: &TokenNbCaveatResolver,
-    };
-
-    let subscribe_fut = async {
-        crate::helpers::subscribe_broadcast(
-            cell,
-            deps,
-            &p.context_id,
-            &p.subscriber_did,
+    // record (and, for a still-present read-revoked member,
+    // `read_exclusion_list` as defense-in-depth) — NOT via
+    // `revoked_spending_ucan_cids`, which drives the separate spending-UCAN
+    // revocation path and is inert for read grants.
+    let admit = |bc: &mut BroadcastContextClassCMut<'_>,
+                 tracker: Option<&mut (dyn NonceTracker + Send)>| {
+        let Some(tracker) = tracker else {
+            // Open admission validates no token, so no tracker is consulted.
+            return bc.subscribe::<KeyResolverDidResolver<'_>, ContextRevocationChecker<'_>, InMemoryProofResolver, std::collections::hash_map::RandomState>(
+                p.subscriber_did.as_ref(),
+                p.ucan.as_ref(),
+                p.timestamp,
+                None,
+            );
+        };
+        let mut validation_ctx = ValidationContext {
+            did_resolver: &did_resolver,
+            replay: ReplayDefense::Tracked(tracker),
+            revocation_checker: &revocation_checker,
+            proof_resolver: &proof_resolver,
+            ceiling: &ceiling,
+            context_creator_did: &creator_did,
+            // The `messages:read` grant is issued TO the subscriber, so the
+            // subscriber's DID is the audience the pipeline's step-5 check
+            // binds against.
+            presenting_agent_did: p.subscriber_did.as_ref(),
+            clock_skew_tolerance_secs: DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
+            clock: deps.clock.as_ref(),
+            // §7.3.8: Step 11b reads the presented token's own signed `nb`. A
+            // `messages:read` grant is non-outlet and mints with `nb = None`,
+            // so the caveat steps admit it unchanged; a token that does carry
+            // an `nb` has its time-box enforced rather than ignored.
+            caveat_resolver: &TokenNbCaveatResolver,
+        };
+        bc.subscribe(
+            p.subscriber_did.as_ref(),
             p.ucan.as_ref(),
             p.timestamp,
             Some(&mut validation_ctx),
         )
-        .await
     };
+
+    let subscribe_fut =
+        crate::helpers::subscribe_broadcast(cell, deps, &p.context_id, &p.subscriber_did, admit);
 
     let (outcome, reply_result) = match tokio::time::timeout(HANDLER_TIMEOUT, subscribe_fut).await {
         Ok(Ok(result)) => (Outcome::ok_mutated(()), Ok(result)),
@@ -545,49 +534,6 @@ async fn handle_publish_broadcast(
     outcome
 }
 
-// ---------------------------------------------------------------------------
-// Per-call no-op nonce tracker for the gated broadcast-subscribe validation
-// pipeline.
-//
-// The DID resolver and revocation checker slots of the gated-subscribe
-// [`ValidationContext`] are the REAL runtime adapters (`KeyResolverDidResolver`,
-// `ContextRevocationChecker`); the proof resolver is an empty
-// `InMemoryProofResolver` because gated `messages:read` grants are admin/creator
-// ROOT tokens with no intra-context delegation (see `handle_subscribe_broadcast`).
-// Only the nonce-tracker slot is deliberately a no-op: a gated `messages:read`
-// grant is a long-lived, admin/creator-issued token whose `nnc` is minted once
-// at issuance and re-presented on every (re)subscribe, so a stateful
-// freshness/replay tracker would wrongly reject it (`NonceTooOld`). Replay of a
-// READ grant is defended in DEPTH elsewhere, NOT by the nonce tracker: a
-// non-audience replay by audience binding, an audience replay while still
-// subscribed by the duplicate-subscriber reject, and a replay by a
-// governance-BANNED audience DID by the durable `banned_subscribers` record
-// (authority-only-clearable, survives self-leave and admin-remove; enforced at
-// the `subscribe_broadcast` gate and structurally in `BroadcastContext::subscribe`
-// — #2088). This is the SAME accepted production pattern
-// `saga::validate_ucan_rebind` uses for a re-presented delegation proof (and
-// which its comment cross-references by this name).
-// ---------------------------------------------------------------------------
-
-struct NoOpNonceTracker;
-impl scp_protocol::crypto::ucan::validate::NonceTracker for NoOpNonceTracker {
-    fn check_replay(
-        &self,
-        _nonce: &str,
-        _token_expiry: u64,
-    ) -> Result<(), scp_protocol::crypto::ucan::UcanError> {
-        Ok(())
-    }
-
-    fn record(
-        &mut self,
-        _nonce: &str,
-        _token_expiry: u64,
-    ) -> Result<(), scp_protocol::crypto::ucan::UcanError> {
-        Ok(())
-    }
-}
-
 /// Handle [`BroadcastCommand::SeedBroadcastAuthor`] (actor-shape, test-only).
 ///
 /// Test seam: registers an additional DID as a broadcast author on an existing
@@ -744,7 +690,11 @@ mod tests {
         }
     }
 
-    struct TestPersistence;
+    /// A context persistence whose writes fail while `fail_writes` is set.
+    #[derive(Default)]
+    struct TestPersistence {
+        fail_writes: Arc<std::sync::atomic::AtomicBool>,
+    }
     #[async_trait::async_trait]
     impl scp_runtime_core::context::persistence::ContextPersistence for TestPersistence {
         async fn persist_context(
@@ -752,6 +702,9 @@ mod tests {
             _: &str,
             _: &scp_runtime_core::context::state::ContextSnapshot,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err("injected context persist failure".into());
+            }
             Ok(())
         }
         async fn load_context(
@@ -802,6 +755,27 @@ mod tests {
         Arc<AtomicUsize>,
         RecordedLeaves,
     ) {
+        build_supervisor_and_deps_over(TestPersistence::default()).await
+    }
+
+    /// [`build_deps`] over a context persistence whose writes fail while the
+    /// returned switch is set.
+    async fn build_deps_with_persist_fault() -> (ActorDeps, Arc<std::sync::atomic::AtomicBool>) {
+        let persistence = TestPersistence::default();
+        let fail_writes = Arc::clone(&persistence.fail_writes);
+        let (_supervisor, deps, _appended, _recorded) =
+            build_supervisor_and_deps_over(persistence).await;
+        (deps, fail_writes)
+    }
+
+    async fn build_supervisor_and_deps_over(
+        persistence: TestPersistence,
+    ) -> (
+        Arc<scp_runtime_core::context::supervisor::supervisor::Supervisor>,
+        ActorDeps,
+        Arc<AtomicUsize>,
+        RecordedLeaves,
+    ) {
         use scp_platform::in_memory::InMemoryStorage;
         use scp_runtime_core::context::supervisor::supervisor::Supervisor;
 
@@ -843,7 +817,7 @@ mod tests {
             transport,
             event_log,
             key_resolver,
-            Some(Box::new(TestPersistence)),
+            Some(Box::new(persistence)),
             None,
             None,
             None,
@@ -944,15 +918,31 @@ mod tests {
         signing_key: &SigningKey,
     ) -> UcanToken {
         let now_secs = scp_clock::Clock::now_secs(&scp_clock::SystemClock);
-        let now_millis = scp_clock::Clock::now_millis(&scp_clock::SystemClock);
+        // A fresh nonce per grant: gated admission records each grant's nonce
+        // (spec 07 §7.2.1, "Broadcast admission"), so every admission presents
+        // its own grant.
+        let nnc = scp_protocol::crypto::ucan::nonce::generate_nonce(&scp_clock::SystemClock);
+        mint_read_ucan_with_nonce(ctx_hex, issuer_did, aud_did, signing_key, now_secs, nnc)
+    }
 
+    /// [`mint_read_ucan`] with the grant's `nnc` and the clock reading its
+    /// `exp` and `nbf` derive from given, for a test that presents a stale or
+    /// a repeated nonce.
+    fn mint_read_ucan_with_nonce(
+        ctx_hex: &str,
+        issuer_did: &str,
+        aud_did: &str,
+        signing_key: &SigningKey,
+        now_secs: u64,
+        nnc: String,
+    ) -> UcanToken {
         let header = UcanHeader::new();
         let payload = UcanPayload {
             iss: issuer_did.to_owned(),
             aud: aud_did.to_owned(),
             exp: now_secs + 3600,
             nbf: Some(now_secs - 60),
-            nnc: format!("{now_millis}-aabbccdd11223344aabbccdd11223344"),
+            nnc,
             att: vec![Attenuation {
                 with: format!("scp:ctx:{ctx_hex}/messages:read"),
                 can: "read".to_owned(),
@@ -1035,6 +1025,196 @@ mod tests {
             crate::helpers::is_broadcast_subscriber(&mut cell, SUBSCRIBER_DID),
             "the subscriber must be registered on the roster after a successful \
              gated subscribe"
+        );
+    }
+
+    /// The nonces the context's UCAN nonce tracker holds.
+    fn recorded_nonces(cell: &ClassSCell) -> std::collections::HashMap<String, (u64, u64)> {
+        cell.governance()
+            .class_s
+            .ucan_nonce_tracker
+            .snapshot_entries()
+    }
+
+    /// Gated admission records the grant's nonce in the context's UCAN nonce
+    /// tracker (spec 07 §7.2.1, "Broadcast admission").
+    #[tokio::test]
+    async fn gated_subscribe_records_the_nonce() {
+        let (deps, _appends) = build_deps().await;
+        let (mut cell, ctx_hex) = build_gated_cell();
+        let ucan = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
+        let nnc = ucan.payload.nnc.clone();
+        assert!(!recorded_nonces(&cell).contains_key(&nnc));
+
+        dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(ucan))
+            .await
+            .expect("gated subscribe with a valid grant");
+
+        assert!(
+            recorded_nonces(&cell).contains_key(&nnc),
+            "admission records the grant's nonce"
+        );
+    }
+
+    /// A subscriber that unsubscribes and presents its first grant again is
+    /// refused at step 9, and the registry does not list it.
+    #[tokio::test]
+    async fn gated_resubscribe_with_the_same_token_is_rejected() {
+        let (deps, _appends) = build_deps().await;
+        let (mut cell, ctx_hex) = build_gated_cell();
+        let ucan = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
+        dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(ucan.clone()))
+            .await
+            .expect("first admission");
+        crate::helpers::unsubscribe_broadcast(
+            &mut cell,
+            &deps,
+            &ctx_hex,
+            &DID(SUBSCRIBER_DID.to_owned()),
+            false,
+        )
+        .await
+        .expect("unsubscribe");
+
+        let result = dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(ucan)).await;
+
+        assert!(
+            matches!(&result, Err(ContextError::PermissionDenied(m)) if m.contains("nonce reused")),
+            "a re-presented grant is refused as a reused nonce, got: {result:?}"
+        );
+        assert!(!crate::helpers::is_broadcast_subscriber(
+            &mut cell,
+            SUBSCRIBER_DID
+        ));
+    }
+
+    /// A subscriber that unsubscribes and presents a new grant is admitted.
+    #[tokio::test]
+    async fn gated_resubscribe_with_a_new_token_succeeds() {
+        let (deps, _appends) = build_deps().await;
+        let (mut cell, ctx_hex) = build_gated_cell();
+        let first = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
+        dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(first))
+            .await
+            .expect("first admission");
+        crate::helpers::unsubscribe_broadcast(
+            &mut cell,
+            &deps,
+            &ctx_hex,
+            &DID(SUBSCRIBER_DID.to_owned()),
+            false,
+        )
+        .await
+        .expect("unsubscribe");
+
+        let second = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
+        let result = dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(second)).await;
+
+        assert!(result.is_ok(), "a new grant is admitted, got: {result:?}");
+        assert!(crate::helpers::is_broadcast_subscriber(
+            &mut cell,
+            SUBSCRIBER_DID
+        ));
+    }
+
+    /// A grant whose nonce timestamp is older than the 300-second freshness
+    /// window is refused, though its `exp` has not passed.
+    #[tokio::test]
+    async fn gated_subscribe_with_a_stale_nonce_is_rejected() {
+        let (deps, _appends) = build_deps().await;
+        let (mut cell, ctx_hex) = build_gated_cell();
+        let now_secs = scp_clock::Clock::now_secs(&scp_clock::SystemClock);
+        let stale_ms = (now_secs - 301) * 1000;
+        let ucan = mint_read_ucan_with_nonce(
+            &ctx_hex,
+            CREATOR_DID,
+            SUBSCRIBER_DID,
+            &creator_key(),
+            now_secs,
+            format!("{stale_ms}-0123456789abcdef0123456789abcdef"),
+        );
+
+        let result = dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(ucan)).await;
+
+        assert!(
+            matches!(&result, Err(ContextError::PermissionDenied(m)) if m.contains("nonce too old")),
+            "a stale nonce is refused, got: {result:?}"
+        );
+        assert!(!crate::helpers::is_broadcast_subscriber(
+            &mut cell,
+            SUBSCRIBER_DID
+        ));
+    }
+
+    /// A persist failure of the admission refuses it, removes the registry
+    /// entry, and keeps the nonce record, so the grant is not admitted after
+    /// the store recovers (ADR-049 §9 keep-direction).
+    #[tokio::test]
+    async fn gated_subscribe_keeps_the_nonce_when_persist_fails() {
+        let (deps, fail_writes) = build_deps_with_persist_fault().await;
+        let (mut cell, ctx_hex) = build_gated_cell();
+        let ucan = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
+        let nnc = ucan.payload.nnc.clone();
+
+        fail_writes.store(true, Ordering::SeqCst);
+        let result = dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(ucan.clone())).await;
+        assert!(
+            matches!(result, Err(ContextError::PersistenceFailed(_))),
+            "a persist failure refuses the admission, got: {result:?}"
+        );
+        assert!(
+            !crate::helpers::is_broadcast_subscriber(&mut cell, SUBSCRIBER_DID),
+            "the refused admission leaves no registry entry"
+        );
+        assert!(
+            recorded_nonces(&cell).contains_key(&nnc),
+            "the nonce record is kept"
+        );
+
+        fail_writes.store(false, Ordering::SeqCst);
+        let retry = dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(ucan)).await;
+        assert!(
+            matches!(&retry, Err(ContextError::PermissionDenied(m)) if m.contains("nonce reused")),
+            "the grant of the refused admission is not admitted again, got: {retry:?}"
+        );
+    }
+
+    /// The nonce record rides the persisted snapshot: a context restored from
+    /// it refuses the recorded grant.
+    #[tokio::test]
+    async fn gated_subscribe_nonce_survives_snapshot_restore() {
+        let (deps, _appends) = build_deps().await;
+        let (mut cell, ctx_hex) = build_gated_cell();
+        let ucan = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
+        dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(ucan.clone()))
+            .await
+            .expect("admission");
+
+        let snapshot = scp_runtime_core::context::snapshot::build_snapshot_from_state(&cell);
+        assert!(
+            snapshot
+                .ucan_nonce_tracker_state
+                .contains_key(&ucan.payload.nnc),
+            "the snapshot carries the nonce record"
+        );
+
+        // Rebuild the tracker the way a restore does, from the snapshot's
+        // record, into a context whose registry does not list the subscriber.
+        let (mut state, restored_hex) =
+            build_broadcast_state_with_authors(BroadcastAdmission::Gated, &[]);
+        state.governance_mut().class_s.ucan_nonce_tracker =
+            scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot(
+                restored_hex.clone(),
+                Arc::clone(&deps.clock),
+                snapshot.ucan_nonce_tracker_state,
+            );
+        let mut restored = ClassSCell::new_for_test(state);
+
+        let result = dispatch_subscribe(&mut restored, &deps, &restored_hex, Some(ucan)).await;
+
+        assert!(
+            matches!(&result, Err(ContextError::PermissionDenied(m)) if m.contains("nonce reused")),
+            "the restored context refuses the recorded grant, got: {result:?}"
         );
     }
 
@@ -4216,7 +4396,7 @@ mod tests {
                 absent_reads: Arc::clone(&absent_reads),
             }),
             two_member_resolver(),
-            Some(Box::new(TestPersistence)),
+            Some(Box::new(TestPersistence::default())),
             None,
             None,
             Some(Arc::clone(&clock) as Arc<dyn scp_clock::Clock>),
