@@ -2387,6 +2387,7 @@ mod tests {
         /// single admin, with `holder` a member holding `outlet_call:*`. Returns
         /// the bridge instance, the context handle, the owner DID and the
         /// holder's identity.
+        #[cfg(feature = "outlet-capability-test-grant")]
         async fn priced_context_with_member(
             scp: &crate::scp::Scp,
         ) -> (
