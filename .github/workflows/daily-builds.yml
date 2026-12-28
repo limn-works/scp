@@ -100,12 +100,16 @@ jobs:
           cd "$RUNNER_TEMP"
           venv/bin/python -c "import scp_sdk._scp_core as module; print(module.__file__)"
 
-  # ci.yml runs wasm-opt at `-O1`, and a release runs it at wasm-pack's `-O`. This job
-  # leaves SCP_WASM_OPT_LEVEL unset, so both builds and the suite run what a release ships.
+  # ci.yml runs wasm-opt at `-O1`, where a package to publish gets wasm-pack's `-O`, and its
+  # suite runs a wasm whose largest crates of ours rustc did not optimize. Here
+  # SCP_WASM_OPT_LEVEL is unset and the suite's wasm is optimized like the package. It differs
+  # from the package's in cargo feature `testing` alone, which accepts the suite's DIDs.
   wasm:
     name: Build and test the browser package at release optimization
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      SCP_WASM_TEST_OPTIMIZED: "1"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/pinned-tool
@@ -138,16 +142,17 @@ jobs:
       - name: Build the test wasm
         working-directory: bindings/typescript-wasm
         run: bun run build:wasm:test
-      - name: Run the suite against both builds
+      - name: Run the suite
         working-directory: bindings/typescript-wasm
         run: bun test
 
   report:
     name: Open an issue
     needs: [libraries, xcframework, wheel, wasm]
-    # A job stopped at its time limit ends in `cancelled`, for which failure() is false.
+    # A job stopped at its time limit ends in `cancelled`, for which failure() is false,
+    # and cancelled() is true only when a person stopped the run.
     if: >-
-      always() && github.ref == 'refs/heads/main' &&
+      !cancelled() && github.ref == 'refs/heads/main' &&
       (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
