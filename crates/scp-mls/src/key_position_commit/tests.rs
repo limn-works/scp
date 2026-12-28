@@ -983,7 +983,7 @@ fn a_founded_group_requires_exactly_the_scp_types() -> TestResult {
             scp_protocol::context::key_positions::KEY_HISTORY_ADVANCE_PROPOSAL_TYPE
         )]
     );
-    assert!(required.credential_types().is_empty());
+    assert_eq!(required.credential_types(), []);
     Ok(())
 }
 

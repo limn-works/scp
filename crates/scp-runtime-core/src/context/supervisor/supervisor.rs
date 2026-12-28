@@ -12118,8 +12118,7 @@ impl Supervisor {
     pub fn saga_repair_records_for(&self, saga_id: &SagaId) -> Vec<SagaDivergenceRepairRecord> {
         self.saga_repair_records
             .get(saga_id)
-            .map(|e| e.clone())
-            .unwrap_or_default()
+            .map_or_default(|e| e.clone())
     }
 
     /// TEST-ONLY: the latest journaled [`SagaState`] for `saga_id` while it is
@@ -18245,8 +18244,7 @@ impl Supervisor {
         let joiner_tokens = role_state.admit(admission, &*deps.clock);
         let creator_tokens = role_state
             .assignment(creator_did.as_ref())
-            .map(|a| a.tokens.clone())
-            .unwrap_or_default();
+            .map_or_default(|a| a.tokens.clone());
 
         // Membership tracking: the admin (creator) and this member (joiner).
         let mut membership = scp_protocol::context::membership::MembershipState::new();

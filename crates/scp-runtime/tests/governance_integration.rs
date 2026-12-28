@@ -2543,7 +2543,10 @@ async fn ac11_extend_ttl_requires_unanimity_in_threshold() {
         .await
         .unwrap();
     assert_eq!(status, ProposalStatus::Pending);
-    assert!(ttl_extended_payloads(&manager, ctx_id).is_empty());
+    assert_eq!(
+        ttl_extended_payloads(&manager, ctx_id),
+        [] as [scp_event_log::payload::TtlExtendedPayload; 0]
+    );
 
     // Carol's approval is accepted, and the extension executes.
     let sk_carol = signing_key_for_did(&carol());
@@ -3025,7 +3028,7 @@ fn ac15_single_admin_no_cosignatures_needed() {
     let (required, minimum) = engine.checkpoint_cosignature_requirements(
         &scp_protocol::context::governance::GovernanceRoster::default(),
     );
-    assert!(required.is_empty());
+    assert_eq!(required, [] as [DID; 0]);
     assert_eq!(minimum, 0);
 
     // Empty cosignatures should be FullyAttested.

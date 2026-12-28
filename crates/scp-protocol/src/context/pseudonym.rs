@@ -1113,14 +1113,14 @@ mod tests {
     fn classify_commit_membership_counts_a_new_did_as_one_add() {
         let change = classify_commit_membership(&leaf_dids(&["a", "b"], &["a", "b", "c"]));
         assert_eq!(change.added_dids, dids(&["c"]));
-        assert!(change.removed_dids.is_empty());
+        assert_eq!(change.removed_dids, [] as [String; 0]);
         assert!(!change.is_empty());
     }
 
     #[test]
     fn classify_commit_membership_counts_a_did_losing_its_last_leaf_as_one_remove() {
         let change = classify_commit_membership(&leaf_dids(&["a", "b", "c"], &["a", "b"]));
-        assert!(change.added_dids.is_empty());
+        assert_eq!(change.added_dids, [] as [String; 0]);
         assert_eq!(change.removed_dids, dids(&["c"]));
     }
 
@@ -1142,13 +1142,13 @@ mod tests {
     fn classify_commit_membership_counts_a_new_did_with_two_leaves_as_one_add() {
         let change = classify_commit_membership(&leaf_dids(&["a"], &["a", "c", "c"]));
         assert_eq!(change.added_dids, dids(&["c"]));
-        assert!(change.removed_dids.is_empty());
+        assert_eq!(change.removed_dids, [] as [String; 0]);
     }
 
     #[test]
     fn classify_commit_membership_counts_a_did_losing_both_leaves_as_one_remove() {
         let change = classify_commit_membership(&leaf_dids(&["a", "c", "c"], &["a"]));
-        assert!(change.added_dids.is_empty());
+        assert_eq!(change.added_dids, [] as [String; 0]);
         assert_eq!(change.removed_dids, dids(&["c"]));
     }
 

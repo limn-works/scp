@@ -1126,7 +1126,7 @@ fn invariant_7_authorization_serializable_for_envelope() {
 
     // Authorization can be serialized (for embedding in encrypted inner envelope).
     let serialized = serde_json::to_vec(&auth).unwrap();
-    assert!(!serialized.is_empty());
+    assert_ne!(serialized, [] as [u8; 0]);
 
     // Deserialize back.
     let deserialized: PaymentAuthorization = serde_json::from_slice(&serialized).unwrap();

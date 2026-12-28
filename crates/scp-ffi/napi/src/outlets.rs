@@ -2740,11 +2740,11 @@ mod tests {
             let handle = crate::context::context_create_on(&bi, &owner_identity, params)
                 .await
                 .expect("context_create should succeed");
-            assert!(
+            assert_eq!(
                 outlet_list_on(&bi, &handle)
                     .await
-                    .expect("an Active context answers its registry read")
-                    .is_empty()
+                    .expect("an Active context answers its registry read"),
+                [] as [String; 0]
             );
 
             crate::context::context_close_on(&bi, &handle, owner)

@@ -1837,8 +1837,8 @@ mod tests {
             .add_member_raw(&mut alice_grp, &bob_gen.key_package_bytes, &EMPTY_BLOCK)
             .await
             .unwrap();
-        assert!(!added.commit.is_empty());
-        assert!(!added.welcome.is_empty());
+        assert_ne!(added.commit, [] as [u8; 0]);
+        assert_ne!(added.welcome, [] as [u8; 0]);
         assert_eq!(alice_grp.epoch().unwrap(), 1);
         assert_eq!(alice_grp.members().unwrap().len(), 2);
 
@@ -1943,7 +1943,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(!removed.commit.is_empty());
+        assert_ne!(removed.commit, [] as [u8; 0]);
         assert_eq!(alice_grp.epoch().unwrap(), 2);
         assert_eq!(alice_grp.members().unwrap().len(), 1);
     }
@@ -1966,7 +1966,7 @@ mod tests {
             .advance_epoch(&mut alice_grp, &wrap_pub, &EMPTY_BLOCK)
             .await
             .unwrap();
-        assert!(!commit_bytes.is_empty());
+        assert_ne!(commit_bytes, [] as [u8; 0]);
         assert_eq!(alice_grp.epoch().unwrap(), 1);
 
         // Re-deserialize to confirm the commit is TLS-valid.

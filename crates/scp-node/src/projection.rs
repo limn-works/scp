@@ -1719,10 +1719,7 @@ pub async fn feed_handler(
     }
 
     // Determine author_did for the top-level response.
-    let author_did = messages
-        .first()
-        .map(|m| m.author_did.clone())
-        .unwrap_or_default();
+    let author_did = messages.first().map_or_default(|m| m.author_did.clone());
 
     let response = FeedResponse {
         context_id,
@@ -1733,9 +1730,7 @@ pub async fn feed_handler(
     // Build response with caching headers. Gated contexts use `private`
     // to prevent shared caches from serving authenticated content to
     // unauthorized clients.
-    let etag = latest_blob_id
-        .map(|id| format!("\"{}\"", hex_encode(&id)))
-        .unwrap_or_default();
+    let etag = latest_blob_id.map_or_default(|id| format!("\"{}\"", hex_encode(&id)));
 
     // If any per-author override exists, the response content varies based on
     // auth state — use `private` even if the default rule is Public.
@@ -3049,7 +3044,10 @@ mod tests {
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         // Empty messages is fine; the point is it didn't error.
-        assert!(json["messages"].as_array().unwrap().is_empty());
+        assert_eq!(
+            json["messages"].as_array().unwrap().as_slice(),
+            [] as [serde_json::Value; 0]
+        );
     }
 
     #[tokio::test]
@@ -3078,7 +3076,10 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["context_id"], "empty_ctx");
         assert_eq!(json["author_did"], "");
-        assert!(json["messages"].as_array().unwrap().is_empty());
+        assert_eq!(
+            json["messages"].as_array().unwrap().as_slice(),
+            [] as [serde_json::Value; 0]
+        );
 
         // No ETag when there are no messages.
         // (The resp was consumed, but we checked status above.)

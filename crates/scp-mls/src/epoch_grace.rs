@@ -543,7 +543,7 @@ mod tests {
     fn add_epoch_returns_empty_vec_when_nothing_expired() {
         let mut store = EpochGraceStore::new();
         let expired = store.add_epoch(1);
-        assert!(expired.is_empty());
+        assert_eq!(expired, [] as [u64; 0]);
     }
 
     #[test]
@@ -613,7 +613,7 @@ mod tests {
         let mut store = EpochGraceStore::new();
         store.add_epoch(1);
         let expired = store.expire_old_epochs();
-        assert!(expired.is_empty());
+        assert_eq!(expired, [] as [u64; 0]);
         assert_eq!(store.len(), 1);
     }
 
@@ -842,7 +842,7 @@ mod tests {
         store.add_epoch(2);
         let expired = store.expire_old_epochs();
 
-        assert!(expired.is_empty());
+        assert_eq!(expired, [] as [u64; 0]);
         assert!(notified.lock().unwrap().is_empty());
     }
 
@@ -1005,12 +1005,12 @@ mod tests {
         }];
 
         let expired1 = store.restore_from_entries(&entries);
-        assert!(expired1.is_empty());
+        assert_eq!(expired1, [] as [u64; 0]);
         assert_eq!(store.len(), 1);
 
         // Restoring again should not duplicate.
         let expired2 = store.restore_from_entries(&entries);
-        assert!(expired2.is_empty());
+        assert_eq!(expired2, [] as [u64; 0]);
         assert_eq!(store.len(), 1);
     }
 
@@ -1019,7 +1019,7 @@ mod tests {
     fn to_grace_entries_empty_store_returns_empty() {
         let store = EpochGraceStore::new();
         let entries = store.to_grace_entries();
-        assert!(entries.is_empty());
+        assert_eq!(entries, [] as [GraceEntry; 0]);
     }
 
     #[test]

@@ -595,7 +595,7 @@ mod tests {
 
         // Second dequeue should return empty.
         let entries = store.dequeue_messages("ctx-1").await.unwrap();
-        assert!(entries.is_empty());
+        assert_eq!(entries, [] as [QueueEntry; 0]);
     }
 
     #[tokio::test]
@@ -624,7 +624,7 @@ mod tests {
     async fn dequeue_empty_context_returns_empty() {
         let store = make_store();
         let entries = store.dequeue_messages("nonexistent").await.unwrap();
-        assert!(entries.is_empty());
+        assert_eq!(entries, [] as [QueueEntry; 0]);
     }
 
     // -------------------------------------------------------------------

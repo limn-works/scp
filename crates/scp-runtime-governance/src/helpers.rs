@@ -7819,8 +7819,7 @@ mod commit_broadcast_retry_tests {
         fn target_tokens(cell: &ClassSCell) -> Vec<scp_protocol::context::roles::UcanToken> {
             cell.membership
                 .get(&target())
-                .map(|m| m.tokens.clone())
-                .unwrap_or_default()
+                .map_or_default(|m| m.tokens.clone())
         }
 
         /// A `Threshold` context holds signers, so its ceiling cannot lose
@@ -8479,7 +8478,10 @@ mod commit_broadcast_retry_tests {
             );
             assert_eq!(signs.load(Ordering::SeqCst), 0, "no vote is signed");
             assert_eq!(persists.load(Ordering::SeqCst), 0, "nothing is persisted");
-            assert!(cell.governance().registered_outlets.is_empty());
+            assert_eq!(
+                cell.governance().registered_outlets,
+                [] as [scp_protocol::OutletRegistrationTerms; 0]
+            );
             propose(&mut cell, &deps, A, &local(A)).await;
         }
 

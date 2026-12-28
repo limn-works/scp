@@ -72,7 +72,10 @@ fn params_hash_0_matches_vector_111() -> TestResult {
 #[test]
 fn params_hash_0_equals_params_hash_without_outlets() -> TestResult {
     let genesis = GenesisParams::encode(&ContextParams::for_test())?;
-    assert!(genesis.params().outlets.is_empty());
+    assert_eq!(
+        genesis.params().outlets,
+        [] as [crate::context::outlets::header::OutletRegistrationHeader; 0]
+    );
     assert_eq!(genesis.params_hash_0(), genesis.params_hash());
     Ok(())
 }

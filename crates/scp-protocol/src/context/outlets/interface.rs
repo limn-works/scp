@@ -2381,7 +2381,7 @@ mod tests {
     #[test]
     fn outbound_policy_default_values() {
         let policy = OutboundPolicy::default();
-        assert!(policy.allowed_callers.is_empty());
+        assert_eq!(policy.allowed_callers, [] as [DID; 0]);
         assert_eq!(
             policy.max_calls_per_minute,
             DEFAULT_PER_INTERFACE_CALLS_PER_MINUTE
@@ -2393,7 +2393,7 @@ mod tests {
     #[test]
     fn inbound_policy_default_values() {
         let policy = InboundPolicy::default();
-        assert!(policy.allowed_source_roles.is_empty());
+        assert_eq!(policy.allowed_source_roles, [] as [String; 0]);
         assert_eq!(
             policy.max_calls_per_minute,
             DEFAULT_PER_INTERFACE_CALLS_PER_MINUTE
@@ -3363,7 +3363,7 @@ mod tests {
     fn outbound_policy_for_kind_query_uses_600() {
         let policy = OutboundPolicy::for_kind(OutletKind::Query);
         assert_eq!(policy.max_calls_per_minute, 600);
-        assert!(policy.allowed_callers.is_empty());
+        assert_eq!(policy.allowed_callers, [] as [DID; 0]);
         assert_eq!(policy.max_payload_bytes, 65_536);
         assert!(policy.require_provenance);
     }
@@ -3382,7 +3382,7 @@ mod tests {
     fn inbound_policy_for_kind_query_uses_600() {
         let policy = InboundPolicy::for_kind(OutletKind::Query);
         assert_eq!(policy.max_calls_per_minute, 600);
-        assert!(policy.allowed_source_roles.is_empty());
+        assert_eq!(policy.allowed_source_roles, [] as [String; 0]);
         assert_eq!(policy.max_response_bytes, 65_536);
         assert!(!policy.require_spending_ucan);
     }

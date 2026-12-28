@@ -517,7 +517,7 @@ mod tests {
             type_filter: None,
         });
 
-        assert!(lookup.results.is_empty());
+        assert_eq!(lookup.results, [] as [HandleEntry; 0]);
     }
 
     #[test]
@@ -541,7 +541,7 @@ mod tests {
         });
 
         // recipes is a context handle, identity filter should exclude it.
-        assert!(lookup.results.is_empty());
+        assert_eq!(lookup.results, [] as [HandleEntry; 0]);
     }
 
     #[test]

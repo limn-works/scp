@@ -2970,7 +2970,10 @@ mod tests {
             context_ids: vec![ctx.to_owned()],
         };
 
-        assert!(provider(revoked).active_context_ids().unwrap().is_empty());
+        assert_eq!(
+            provider(revoked).active_context_ids().unwrap(),
+            [] as [String; 0]
+        );
         for (kind, requirement) in [
             (ResourceKind::Events, "lacks messages:read"),
             (ResourceKind::Members, "lacks messages:read"),

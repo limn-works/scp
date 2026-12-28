@@ -5,7 +5,6 @@ description = "DHT transport layer (BEP44 signed mutable items) for SCP (Shared 
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
-homepage.workspace = true
 readme = "README.md"
 keywords = ["dht", "bep44", "mainline", "pkarr", "decentralized"]
 categories = ["network-programming"]

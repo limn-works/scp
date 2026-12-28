@@ -1982,10 +1982,16 @@ mod tests {
         assert_eq!(record.participation_count, 0);
         assert_eq!(record.participation_duration_seconds, 0);
         assert!(record.outlet_invocations.is_empty());
-        assert!(record.governance_actions_by.is_empty());
-        assert!(record.governance_actions_against.is_empty());
-        assert!(record.role_history.is_empty());
-        assert!(record.attestation_history.is_empty());
+        assert_eq!(
+            record.governance_actions_by,
+            [] as [GovernanceActionSummary; 0]
+        );
+        assert_eq!(
+            record.governance_actions_against,
+            [] as [GovernanceActionSummary; 0]
+        );
+        assert_eq!(record.role_history, [] as [RoleTransition; 0]);
+        assert_eq!(record.attestation_history, [] as [AttestationReference; 0]);
         assert_eq!(record.context_creation_count, 0);
     }
 

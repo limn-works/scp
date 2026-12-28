@@ -565,7 +565,7 @@ impl NodeListSource for Served {
             blobs.map(|blobs| {
                 blobs
                     .get(&(url.as_str().to_owned(), query.routing_id))
-                    .map(|held| {
+                    .map_or_default(|held| {
                         held.iter()
                             .filter(|blob| {
                                 self.stuck
@@ -577,7 +577,6 @@ impl NodeListSource for Served {
                             .cloned()
                             .collect()
                     })
-                    .unwrap_or_default()
             })
         };
         std::future::ready(page)
@@ -1661,8 +1660,8 @@ fn record_walk_stops_at_the_byte_bound_on_blobs_that_fail_step_one() -> TestResu
     }
     let walk = walk.finish();
     assert_eq!(walk.exhaustion, SourceExhaustion::StoppedAtFetchBound);
-    assert!(walk.blobs.is_empty());
-    assert!(passed.is_empty());
+    assert_eq!(walk.blobs, [] as [Vec<u8>; 0]);
+    assert_eq!(passed, [] as [(); 0]);
     Ok(())
 }
 

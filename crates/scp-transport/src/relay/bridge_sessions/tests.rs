@@ -416,8 +416,11 @@ fn data_crosses_in_order_on_its_own_session_only() {
         nsid.insert((peer, sid), n);
         // Each receiving end grants the bridge credit; nothing is queued, so
         // an accepted credit sends nothing.
-        assert!(table.credit(peer, sid, 10_000).unwrap().is_empty());
-        assert!(table.credit(node, n, 10_000).unwrap().is_empty());
+        assert_eq!(
+            table.credit(peer, sid, 10_000).unwrap(),
+            [] as [Outbound; 0]
+        );
+        assert_eq!(table.credit(node, n, 10_000).unwrap(), [] as [Outbound; 0]);
     }
     let raw = [0xC1, 0xFF, 0x00, 0x13];
     let sends: [(u64, u64, &[u8]); 6] = [
@@ -591,7 +594,10 @@ fn a_receiver_without_credit_stalls_only_its_own_session() {
 
     let mut sent = 0;
     while sent + 1_000 <= granted {
-        assert!(table.data(10, 1, vec![0; 1_000]).unwrap().is_empty());
+        assert_eq!(
+            table.data(10, 1, vec![0; 1_000]).unwrap(),
+            [] as [Outbound; 0]
+        );
         sent += 1_000;
     }
     assert!(table.held(10, 1, Dir::Up).unwrap() <= granted);
@@ -719,10 +725,16 @@ fn closes_reach_the_other_end_once_and_unknown_ids_get_4033() {
     );
     assert!(table.is_empty());
     // Frames that crossed the closes write nothing, including a second close.
-    assert!(table.data(10, 1, b"late".to_vec()).unwrap().is_empty());
-    assert!(table.data(1, n2, b"late".to_vec()).unwrap().is_empty());
-    assert!(table.credit(10, 2, 5).unwrap().is_empty());
-    assert!(table.close(1, n1, 0).unwrap().is_empty());
+    assert_eq!(
+        table.data(10, 1, b"late".to_vec()).unwrap(),
+        [] as [Outbound; 0]
+    );
+    assert_eq!(
+        table.data(1, n2, b"late".to_vec()).unwrap(),
+        [] as [Outbound; 0]
+    );
+    assert_eq!(table.credit(10, 2, 5).unwrap(), [] as [Outbound; 0]);
+    assert_eq!(table.close(1, n1, 0).unwrap(), [] as [Outbound; 0]);
     // IDs above every opened ID, on either leg.
     assert_eq!(
         table.data(10, 3, b"x".to_vec()).unwrap_err(),

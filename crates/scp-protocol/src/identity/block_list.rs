@@ -182,8 +182,7 @@ impl BlockListState {
     pub fn context_block_list(&self, context_id: &str) -> Vec<DID> {
         self.per_context
             .get(context_id)
-            .map(|set| set.iter().cloned().collect())
-            .unwrap_or_default()
+            .map_or_default(|set| set.iter().cloned().collect())
     }
 
     /// Returns whether a DID is blocked in a specific context (Tier 1).
@@ -491,7 +490,7 @@ mod tests {
     #[test]
     fn empty_event_log_produces_empty_state() {
         let state = BlockListState::from_events(&[]);
-        assert!(state.global_block_list().is_empty());
+        assert_eq!(state.global_block_list(), [] as [DID; 0]);
         assert!(!state.is_globally_blocked(&did("did:dht:anyone")));
     }
 
@@ -528,7 +527,7 @@ mod tests {
         ];
         let state = BlockListState::from_events(&events);
         assert!(!state.is_globally_blocked(&did("did:dht:z6MkDave")));
-        assert!(state.global_block_list().is_empty());
+        assert_eq!(state.global_block_list(), [] as [DID; 0]);
     }
 
     #[test]
@@ -684,7 +683,7 @@ mod tests {
         assert!(!state.is_blocked_in_context(&did("did:dht:z6MkDave"), "ctx-2"));
         assert!(!state.is_globally_blocked(&did("did:dht:z6MkDave")));
         assert_eq!(state.context_block_list("ctx-1").len(), 1);
-        assert!(state.context_block_list("ctx-2").is_empty());
+        assert_eq!(state.context_block_list("ctx-2"), [] as [DID; 0]);
     }
 
     #[test]
@@ -703,7 +702,7 @@ mod tests {
         ];
         let state = BlockListState::from_events(&events);
         assert!(!state.is_blocked_in_context(&did("did:dht:z6MkDave"), "ctx-1"));
-        assert!(state.context_block_list("ctx-1").is_empty());
+        assert_eq!(state.context_block_list("ctx-1"), [] as [DID; 0]);
     }
 
     // -----------------------------------------------------------------------
@@ -764,7 +763,7 @@ mod tests {
         assert_eq!(state.global_block_list(), vec![did("did:dht:z6MkDave")]);
 
         // ctx-1 is empty, ctx-2 has Eve.
-        assert!(state.context_block_list("ctx-1").is_empty());
+        assert_eq!(state.context_block_list("ctx-1"), [] as [DID; 0]);
         assert_eq!(
             state.context_block_list("ctx-2"),
             vec![did("did:dht:z6MkEve")]
@@ -796,7 +795,7 @@ mod tests {
         }];
         let state = BlockListState::from_events(&events);
         assert!(!state.is_globally_blocked(&did("did:dht:z6MkDave")));
-        assert!(state.global_block_list().is_empty());
+        assert_eq!(state.global_block_list(), [] as [DID; 0]);
     }
 
     #[test]
@@ -836,7 +835,7 @@ mod tests {
         let result =
             state.unblock_did_in_context(did("did:dht:z6MkDave"), "ctx-1".to_owned(), 1000);
         assert!(!result.was_blocked);
-        assert!(result.contexts_unblocked.is_empty());
+        assert_eq!(result.contexts_unblocked, [] as [String; 0]);
     }
 
     #[test]
@@ -866,7 +865,7 @@ mod tests {
         let mut state = BlockListState::new();
         let result = state.unblock_did_global(did("did:dht:z6MkDave"), 1000);
         assert!(!result.was_blocked);
-        assert!(result.contexts_unblocked.is_empty());
+        assert_eq!(result.contexts_unblocked, [] as [String; 0]);
     }
 
     #[test]

@@ -438,8 +438,7 @@ impl<S: Storage + 'static> AcmeProvider<S> {
         let contacts: Vec<String> = self
             .email
             .as_ref()
-            .map(|e| vec![format!("mailto:{e}")])
-            .unwrap_or_default();
+            .map_or_default(|e| vec![format!("mailto:{e}")]);
 
         let contact_refs: Vec<&str> = contacts.iter().map(String::as_str).collect();
 

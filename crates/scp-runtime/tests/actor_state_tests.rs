@@ -674,11 +674,11 @@ async fn golden_distribute_and_process_recover_identical_key() {
         .unwrap();
     assert_eq!(actor_msgs.len(), 1, "one queued distribution");
     // Drain again — the queue is now empty (verbatim `std::mem::take`).
-    assert!(
+    assert_eq!(
         alice_a
             .drain_pending_sender_key_messages_for_test()
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        [] as [(String, Vec<u8>); 0]
     );
 
     // Recover the key via the actor receive half. The recovered key material
@@ -790,12 +790,12 @@ fn golden_remove_member_parity() {
     let (_alice_p, mut alice_a, _bob_p, mut bob_from_actor, _ctx) = setup();
 
     // Self-removal is a no-op (empty output).
-    assert!(
+    assert_eq!(
         alice_a
             .remove_member(ALICE, ALICE, &SystemClock)
             .unwrap()
-            .commit_bytes
-            .is_empty()
+            .commit_bytes,
+        [] as [u8; 0]
     );
 
     // Removing Bob self-merges the remove-Commit, advancing Alice's epoch by
@@ -806,7 +806,7 @@ fn golden_remove_member_parity() {
         !out_a.commit_bytes.is_empty(),
         "actor remove_member produces a Commit"
     );
-    assert!(!out_a.group_info_bytes.is_empty());
+    assert_ne!(out_a.group_info_bytes, [] as [u8; 0]);
     assert_eq!(
         actor_mls_epoch(&alice_a),
         epoch_before + 1,
@@ -902,7 +902,7 @@ fn crypto_snapshot_reads_both_byte_forms() {
     let blob = alice_a.export_crypto_state(Vec::new(), Vec::new()).unwrap();
 
     let plain: Plain = rmp_serde::from_slice(&blob).unwrap();
-    assert!(!plain.mls_storage_entries.is_empty());
+    assert_ne!(plain.mls_storage_entries, [] as [(Vec<u8>, Vec<u8>); 0]);
     assert!(!plain.sender_key_entries.is_empty());
     assert_eq!(plain.pending_distributions.len(), 1);
     assert_eq!(plain.pending_distributions[0].message, [0xAB; 4]);

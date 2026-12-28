@@ -529,8 +529,7 @@ impl TestDeleteTokenStore {
     pub fn tokens(&self, node: &str, blob_id: &[u8; 32]) -> Vec<DeleteToken> {
         self.with_held(|held| {
             held.get(&(node.to_owned(), *blob_id))
-                .map(|tokens| tokens.iter().map(|(_, token)| token.clone()).collect())
-                .unwrap_or_default()
+                .map_or_default(|tokens| tokens.iter().map(|(_, token)| token.clone()).collect())
         })
     }
 

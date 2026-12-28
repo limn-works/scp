@@ -25,11 +25,10 @@ pub fn dispatch(state: &PerContextState, cmd: PushCommand) -> Outcome<()> {
     match cmd {
         PushCommand::Routes { reply } => {
             let _ = reply.send(scp_runtime_core::context::push_routes::push_routes(state));
-            Outcome::ok(())
         }
         PushCommand::WakeTarget { reply } => {
             let _ = reply.send(helpers::wake_target(state));
-            Outcome::ok(())
         }
     }
+    Outcome::ok(())
 }

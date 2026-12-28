@@ -139,8 +139,7 @@ fn every_fixture_gets_the_verdict_its_rule_gives() -> TestResult {
         let read = read_pointer(&dir.join("pointer.json"))?;
         let urls: Vec<&str> = read
             .as_ref()
-            .map(|(_, urls, _)| urls.iter().map(String::as_str).collect())
-            .unwrap_or_default();
+            .map_or_default(|(_, urls, _)| urls.iter().map(String::as_str).collect());
         let literal = read
             .as_ref()
             .map(|(genesis_hash, _, min_list_sequence)| ReleasePointer {

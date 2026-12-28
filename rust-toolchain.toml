@@ -49,7 +49,7 @@
 # file in this repository that names a Rust version; `.github/workflows/fuzz.yml` and the
 # fuzz check in `.github/workflows/ci.yml` read the channel out of it at run time.
 [toolchain]
-channel = "1.98.0"
+channel = "1.100.1"
 components = ["clippy", "rustfmt", "rust-analyzer"]
 targets = [
     "wasm32-unknown-unknown",

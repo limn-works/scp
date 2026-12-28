@@ -369,7 +369,7 @@ async fn floor_met_three_listed_exhausted() -> TestResult {
     );
     assert_eq!(outcome.sources.nodes_reached, urls(&refs));
     assert_eq!(outcome.sources.exhausted, urls(&refs));
-    assert!(outcome.sources.unexhausted.is_empty());
+    assert_eq!(outcome.sources.unexhausted, [] as [NodeUrl; 0]);
     assert_eq!(outcome.sources.head_provenance, HeadProvenance::FloorRead);
     Ok(())
 }
@@ -649,12 +649,9 @@ async fn kel_read_reports_fork_from_two_nodes() -> TestResult {
         }]
     );
     setup.net.resolve(&log.identifier).await?;
-    assert!(
-        setup
-            .net
-            .take_fork_reports(&log.identifier)
-            .await?
-            .is_empty()
+    assert_eq!(
+        setup.net.take_fork_reports(&log.identifier).await?,
+        [] as [IdentityForkObserved; 0]
     );
     let restarted = NodeNetwork::with_pointer(
         Arc::clone(&setup.store),
@@ -671,11 +668,9 @@ async fn kel_read_reports_fork_from_two_nodes() -> TestResult {
         .refresh_node_list()
         .await?;
     restarted.resolve(&log.identifier).await?;
-    assert!(
-        restarted
-            .take_fork_reports(&log.identifier)
-            .await?
-            .is_empty()
+    assert_eq!(
+        restarted.take_fork_reports(&log.identifier).await?,
+        [] as [IdentityForkObserved; 0]
     );
     Ok(())
 }
@@ -1246,7 +1241,10 @@ async fn observe_alerts_on_foreign_a26_without_discard() -> TestResult {
         .net
         .observe(&log.identifier, &[log.units()[0].clone()])
         .await?;
-    assert!(pass.discarded_own.is_empty());
+    assert_eq!(
+        pass.discarded_own,
+        [] as [scp_identity::network::DiscardedOwnEvent; 0]
+    );
     let EntryReach::Answered(chains) = &pass.entries[0].reach else {
         return Err("the entry was not read to exhaustion".into());
     };
@@ -1285,7 +1283,10 @@ async fn observe_adopts_higher_ranked_chain() -> TestResult {
     assert_eq!(chains[0].head, Some(rolled.head));
     assert!(chains[0].alerted);
     assert!(chains[0].republished.is_none());
-    assert!(pass.discarded_own.is_empty());
+    assert_eq!(
+        pass.discarded_own,
+        [] as [scp_identity::network::DiscardedOwnEvent; 0]
+    );
     let own_event = own.units().last().ok_or("no own event")?;
     let held = setup
         .net
@@ -1302,7 +1303,10 @@ async fn observe_adopts_higher_ranked_chain() -> TestResult {
     };
     assert_eq!(chains[0].relation, ChainRelation::Identical);
     assert!(chains[0].republished.is_none());
-    assert!(second.discarded_own.is_empty());
+    assert_eq!(
+        second.discarded_own,
+        [] as [scp_identity::network::DiscardedOwnEvent; 0]
+    );
     assert_eq!(serving.publishes_received(), before);
     Ok(())
 }

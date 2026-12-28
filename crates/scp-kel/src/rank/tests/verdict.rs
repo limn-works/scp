@@ -174,7 +174,7 @@ fn first_contact_adopts_over_three_listed_urls() -> TestResult {
     assert_eq!(key_state(&result)?.head_digest(), o.head());
     let set = retention(&result)?;
     assert_eq!(set.basis(), &RetentionBasis::Accepted(o.chain));
-    assert!(set.suffixes().is_empty());
+    assert_eq!(set.suffixes(), []);
     assert_eq!(result.residue, 0);
     Ok(())
 }

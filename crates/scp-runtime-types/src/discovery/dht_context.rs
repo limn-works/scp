@@ -314,7 +314,10 @@ mod tests {
 
         assert!(matches!(err, DiscoveryError::InvalidCapabilities(_)));
         assert!(err.to_string().contains("encrypted"));
-        assert!(doc.broadcast_context_entries().is_empty());
+        assert_eq!(
+            doc.broadcast_context_entries(),
+            [] as [(String, Vec<String>); 0]
+        );
     }
 
     #[test]
@@ -388,7 +391,10 @@ mod tests {
 
         let removed = unpublish_context_from_did_document(&mut doc, "a1b2c3d4");
         assert!(removed);
-        assert!(doc.broadcast_context_entries().is_empty());
+        assert_eq!(
+            doc.broadcast_context_entries(),
+            [] as [(String, Vec<String>); 0]
+        );
     }
 
     #[test]
@@ -409,7 +415,10 @@ mod tests {
 
         // Simulate: broadcast context with discoverable=false -> no publish call
         // (the caller is responsible for not calling publish when discoverable=false)
-        assert!(doc.broadcast_context_entries().is_empty());
+        assert_eq!(
+            doc.broadcast_context_entries(),
+            [] as [(String, Vec<String>); 0]
+        );
 
         // Simulate: broadcast context with discoverable=true -> publish
         publish_context_to_did_document(
@@ -481,7 +490,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(results.is_empty());
+        assert_eq!(results, [] as [ContextDiscoveryResult; 0]);
     }
 
     #[tokio::test]

@@ -503,15 +503,12 @@ impl crate::scp::PyScp {
                 message: format!("petname lock poisoned: {e}"),
                 code: codes::VALID_7112.to_owned(),
             })?;
-        let dids = guard
-            .get(owner_did)
-            .map(|map| {
-                map.resolve_did(name)
-                    .into_iter()
-                    .map(|d| d.to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let dids = guard.get(owner_did).map_or_default(|map| {
+            map.resolve_did(name)
+                .into_iter()
+                .map(|d| d.to_string())
+                .collect()
+        });
         Ok(dids)
     }
 
@@ -545,8 +542,7 @@ impl crate::scp::PyScp {
             })?;
         let ids = guard
             .get(owner_did)
-            .map(|map| map.resolve_context(name))
-            .unwrap_or_default();
+            .map_or_default(|map| map.resolve_context(name));
         Ok(ids)
     }
 
@@ -1524,7 +1520,10 @@ mod tests {
 
         let remove = r#"{"RemovePetname": {"did": "did:dht:zAlice"}}"#;
         scp.petname_apply_event(owner, remove).unwrap();
-        assert!(scp.petname_resolve_did(owner, "alice").unwrap().is_empty());
+        assert_eq!(
+            scp.petname_resolve_did(owner, "alice").unwrap(),
+            [] as [String; 0]
+        );
         assert_eq!(scp.petname_did_count(owner).unwrap(), 0);
     }
 
@@ -1641,7 +1640,10 @@ mod tests {
 
         let lookup = scp.handle_lookup(ctx, "charlie", None).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&lookup).unwrap();
-        assert!(parsed["results"].as_array().unwrap().is_empty());
+        assert_eq!(
+            parsed["results"].as_array().unwrap().as_slice(),
+            [] as [serde_json::Value; 0]
+        );
     }
 
     #[test]
@@ -1655,7 +1657,10 @@ mod tests {
 
         let identity_lookup = scp.handle_lookup(ctx, "recipes", Some("identity")).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&identity_lookup).unwrap();
-        assert!(parsed["results"].as_array().unwrap().is_empty());
+        assert_eq!(
+            parsed["results"].as_array().unwrap().as_slice(),
+            [] as [serde_json::Value; 0]
+        );
 
         let context_lookup = scp.handle_lookup(ctx, "recipes", Some("context")).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&context_lookup).unwrap();
@@ -1686,7 +1691,7 @@ mod tests {
             let result = scp.address_resolve(py, owner, "alice", None).unwrap();
             let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
             let resolutions = parsed["resolutions"].as_array().unwrap();
-            assert!(!resolutions.is_empty());
+            assert_ne!(resolutions.as_slice(), [] as [serde_json::Value; 0]);
             assert_eq!(resolutions[0]["type"], "Identity");
             assert_eq!(resolutions[0]["did"], "did:dht:zAlice");
             assert_eq!(resolutions[0]["trust_level"]["kind"], "LocalPetname");

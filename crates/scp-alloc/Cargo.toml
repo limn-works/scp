@@ -5,7 +5,6 @@ description = "Wiping global allocator for SCP (Shared Context Protocol) binarie
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
-homepage.workspace = true
 readme = "README.md"
 keywords = ["protocol", "allocator", "zeroize", "security"]
 categories = ["memory-management", "cryptography"]

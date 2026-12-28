@@ -2058,7 +2058,7 @@ mod outlet_fixture_bridge_tests {
             }))
             .map_err(|e| format!("bridge message {name}: {e}"))?;
             assert_eq!(
-                ScpPyError::from(ContextError::Outlet(Box::new(surface.clone()))).to_string(),
+                ScpPyError::from(ContextError::Outlet(Box::new(surface))).to_string(),
                 enveloped(&file, code, message)?,
                 "bridge message {name}"
             );

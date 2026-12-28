@@ -620,8 +620,7 @@ pub fn inception_base(
         root: preimage
             .installed_root_set
             .as_ref()
-            .map(|root| root.members.clone())
-            .unwrap_or_default(),
+            .map_or_default(|root| root.members.clone()),
     })
 }
 

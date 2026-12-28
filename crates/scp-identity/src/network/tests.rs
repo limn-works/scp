@@ -185,7 +185,7 @@ impl NodeListSource for Source {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             Ok(served
                 .get(&(url.as_str().to_owned(), query.routing_id))
-                .map(|blobs| {
+                .map_or_default(|blobs| {
                     blobs
                         .iter()
                         .enumerate()
@@ -201,8 +201,7 @@ impl NodeListSource for Source {
                         })
                         .take(2)
                         .collect()
-                })
-                .unwrap_or_default())
+                }))
         } else {
             Err("the node answered nothing")
         };

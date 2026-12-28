@@ -3618,7 +3618,7 @@ mod tests {
             manager.relay_urls(),
             vec!["wss://a.example".to_owned(), "wss://b.example".to_owned()]
         );
-        assert!(TransportManager::builder().relay_urls().is_empty());
+        assert_eq!(TransportManager::builder().relay_urls(), [] as [String; 0]);
     }
 
     #[test]
@@ -3671,7 +3671,7 @@ mod tests {
         assert_eq!(outcome.evicted_relay_url, "wss://old.example");
         assert_eq!(manager.relay_urls(), vec!["wss://new.example".to_owned()]);
         manager.evict_lru_connection().expect("one adapter is held");
-        assert!(manager.relay_urls().is_empty());
+        assert_eq!(manager.relay_urls(), [] as [String; 0]);
         assert!(manager.evict_lru_connection().is_none());
     }
 

@@ -2393,7 +2393,7 @@ mod tests {
             .collect();
         for event in all_events {
             let bytes = serde_json::to_vec(event).expect("event should serialize");
-            assert!(!bytes.is_empty());
+            assert_ne!(bytes, [] as [u8; 0]);
         }
     }
 

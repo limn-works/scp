@@ -312,8 +312,7 @@ mod tests {
         let wire = serde_json::to_value(invocation_caveats(every_field())?)?;
         let mut keys: Vec<&str> = wire
             .as_object()
-            .map(|object| object.keys().map(String::as_str).collect())
-            .unwrap_or_default();
+            .map_or_default(|object| object.keys().map(String::as_str).collect());
         keys.sort_unstable();
         let mut names = CAVEAT_FIELD_NAMES_CAMEL.to_vec();
         names.sort_unstable();

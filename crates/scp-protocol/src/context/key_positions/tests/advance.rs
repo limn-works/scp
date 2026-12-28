@@ -188,7 +188,7 @@ fn inception_creates_a_position_and_a_held_one_refuses_sequence_zero() -> TestRe
     assert_eq!(position.heads().pairs(), [head_of(&x)?]);
     assert_eq!(position.shape(), PositionShape::Linear);
     assert_eq!(position.contested_since(), None);
-    assert!(position.presented().is_empty());
+    assert_eq!(position.presented(), []);
     assert_eq!(position.pending_since(), Some(3));
     assert_eq!(position.staged_by(), Some(&committer()));
     assert_eq!(leaves, vec![position.payload()?]);

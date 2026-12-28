@@ -482,11 +482,7 @@ pub fn verify_consistency(proof: &ConsistencyProof) -> bool {
     // Reconstruct the new root from all new_size leaf hashes.
     let reconstructed_new = compute_root_from_leaves(&proof.leaf_hashes);
     // Constant-time comparison to prevent timing side-channels.
-    if !bool::from(reconstructed_new.ct_eq(&proof.new_root)) {
-        return false;
-    }
-
-    true
+    bool::from(reconstructed_new.ct_eq(&proof.new_root))
 }
 
 /// Queries events in the given range and returns them with inclusion proofs.

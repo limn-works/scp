@@ -503,8 +503,7 @@ where
         let own = self.own_nodes(identifier).await?;
         let fallback = self
             .adopted_list()
-            .map(|list| fallback_excluding(&list, &own))
-            .unwrap_or_default();
+            .map_or_default(|list| fallback_excluding(&list, &own));
         let names = fallback.iter().map(|url| url.as_str().to_owned()).collect();
         Ok((distinct(own.into_iter().chain(fallback)), names))
     }

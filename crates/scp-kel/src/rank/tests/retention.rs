@@ -1405,7 +1405,7 @@ fn admission_evicting_the_last_carrier_settles_the_tie_prefix() -> TestResult {
     t2.push(&mut keys, Kind::KeyState, 2)?;
     let mut set = bounded(&a, 2, u64::MAX);
     let report = set.after_contest(p.chain.clone(), [t1.chain.clone(), t2.chain.clone()])?;
-    assert!(report.refused.is_empty());
+    assert_eq!(report.refused, [] as [[u8; 32]; 0]);
     assert_eq!(set.tie_prefix(), Some(&p.chain));
     for owner in [3, 4] {
         let mut recovery = a.clone();
@@ -1693,7 +1693,7 @@ fn contested_basis_is_the_recorded_shared_prefix() -> TestResult {
     t2.push(&mut keys, Kind::CoSigns, 2)?;
     let mut set = registered(&a);
     let report = set.after_contest(p.chain.clone(), [t1.chain.clone(), t2.chain.clone()])?;
-    assert!(report.refused.is_empty());
+    assert_eq!(report.refused, [] as [[u8; 32]; 0]);
     assert_eq!(set.tie_prefix(), Some(&p.chain));
     let got = set
         .contested_basis()

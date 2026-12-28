@@ -314,8 +314,7 @@ impl ResolutionQuery {
         let unadopted_heads = classification
             .retention
             .as_ref()
-            .map(unadopted_heads)
-            .unwrap_or_default();
+            .map_or_default(unadopted_heads);
         Ok(Settled {
             outcome: ResolutionOutcome {
                 verdict: classification.verdict,

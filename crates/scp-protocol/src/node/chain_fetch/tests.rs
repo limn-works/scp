@@ -91,7 +91,10 @@ fn a_forged_event_costs_one_fetch() -> TestResult {
         FeedVerdict::Complete
     );
     assert!(fetch.is_complete());
-    assert!(fetch.routing_ids().is_empty());
+    assert_eq!(
+        fetch.routing_ids(),
+        [] as [(scp_did::Identifier, [u8; 32]); 0]
+    );
     Ok(())
 }
 

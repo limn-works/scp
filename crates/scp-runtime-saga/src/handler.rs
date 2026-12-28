@@ -1942,9 +1942,7 @@ fn validate_inbound_policy(
                     CounterVerdict::consume_on(value_of(binding), &state.class_s().caveat_counters);
                 // The records only: a cross-context call is not returned by
                 // a pre-run refusal.
-                staged_counters = staged
-                    .map(|staged| staged.into_parts().0)
-                    .unwrap_or_default();
+                staged_counters = staged.map_or_default(|staged| staged.into_parts().0);
                 presented
             });
             evaluate_all_layers(&GuardInput::prepare_b_unary(

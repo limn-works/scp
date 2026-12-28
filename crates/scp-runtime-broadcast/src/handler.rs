@@ -4931,8 +4931,7 @@ mod tests {
         cell.governance()
             .engine
             .get_proposal(proposal_id)
-            .map(|p| p.approvals.iter().map(|v| v.voter_did.0.clone()).collect())
-            .unwrap_or_default()
+            .map_or_default(|p| p.approvals.iter().map(|v| v.voter_did.0.clone()).collect())
     }
 
     /// A governance freeze holds back an extension its last vote approves

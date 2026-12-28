@@ -5,7 +5,6 @@ description = "Faithful in-memory relay mock for the ADR-057 transport-slice int
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
-homepage.workspace = true
 # Dev-only test-support crate. It is a workspace member (so it builds + lints
 # with the tree) but is referenced ONLY as a [dev-dependency] by scp-client /
 # scp-client-wasm, so it never ships and stays outside the ADR-057 wasm fence's

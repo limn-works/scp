@@ -146,11 +146,14 @@ async fn context_params_defaults() {
     let params = ContextParams::for_test();
 
     assert_eq!(params.mode, ContextMode::Encrypted);
-    assert!(params.ceiling.is_empty());
+    assert_eq!(params.ceiling, [] as [Capability; 0]);
     assert_eq!(params.ceiling_policy, CeilingPolicy::Immutable);
     assert_eq!(params.promotion_policy, PromotionPolicy::NoPromotion);
-    assert!(params.roles.is_empty());
-    assert!(params.outlets.is_empty());
+    assert_eq!(params.roles, [] as [scp_core::context::RoleDefinition; 0]);
+    assert_eq!(
+        params.outlets,
+        [] as [scp_core::context::outlets::OutletRegistrationHeader; 0]
+    );
     assert!(params.ttl.is_none());
     assert_eq!(params.memory_scope, MemoryScope::Ephemeral);
     assert_eq!(
@@ -164,7 +167,10 @@ async fn context_params_defaults() {
     assert!(params.projection_policy.is_none());
     assert!(!params.allow_automatic_access_revocation);
     assert!(params.max_chain_depth.is_none());
-    assert!(params.participation_requirements.is_empty());
+    assert_eq!(
+        params.participation_requirements,
+        [] as [scp_core::trust::RequireParticipation; 0]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -251,7 +257,10 @@ async fn context_params_backward_compat() {
     assert!(params.projection_policy.is_none());
     assert!(!params.allow_automatic_access_revocation);
     assert!(params.max_chain_depth.is_none());
-    assert!(params.participation_requirements.is_empty());
+    assert_eq!(
+        params.participation_requirements,
+        [] as [scp_core::trust::RequireParticipation; 0]
+    );
 }
 
 // ---------------------------------------------------------------------------

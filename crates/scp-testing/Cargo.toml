@@ -25,7 +25,6 @@ harness = [
     "dep:scp-protocol",
     "dep:async-trait",
     "dep:openmls",
-    "dep:openmls_basic_credential",
     "dep:rand",
     "dep:rmp-serde",
     "dep:rmpv",
@@ -110,7 +109,6 @@ scp-protocol = { path = "../scp-protocol", optional = true }
 ed25519-dalek = { workspace = true }
 hex = { workspace = true }
 openmls = { workspace = true, optional = true }
-openmls_basic_credential = { workspace = true, optional = true }
 sha2 = { workspace = true }
 subtle = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }

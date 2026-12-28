@@ -5,7 +5,6 @@ description = "Opens SQLCipher connections for SCP (Shared Context Protocol) wit
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
-homepage.workspace = true
 readme = "README.md"
 keywords = ["protocol", "sqlite", "sqlcipher", "security"]
 categories = ["database", "cryptography"]

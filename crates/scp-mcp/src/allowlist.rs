@@ -417,7 +417,7 @@ mod tests {
         match allowlist.validate_command("curl") {
             Err(AllowlistError::NotAllowed { command, allowed }) => {
                 assert_eq!(command, "curl");
-                assert!(!allowed.is_empty());
+                assert_ne!(allowed, [] as [String; 0]);
             }
             other => panic!("expected NotAllowed, got {other:?}"),
         }

@@ -61,8 +61,7 @@ impl TestStorage {
         let mut keys: Vec<String> = self
             .map
             .lock()
-            .map(|map| map.keys().cloned().collect())
-            .unwrap_or_default();
+            .map_or_default(|map| map.keys().cloned().collect());
         keys.sort();
         keys
     }
@@ -327,7 +326,7 @@ fn two_storage_instances_over_one_database_share_the_lease() -> TestResult {
         local_only(second_instance),
         leases_for_db.acquire(credential()?, identifier())?,
     ))?;
-    assert!(run(second.read_set())?.pending().is_empty());
+    assert_eq!(run(second.read_set())?.pending(), [] as [RecoveryHandle; 0]);
     Ok(())
 }
 

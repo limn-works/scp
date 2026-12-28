@@ -227,7 +227,7 @@ fn a_re_attached_identity_is_seated_by_its_add() -> TestResult {
     receivers.seat_by_context_leaf(&x.identifier)?;
     let position = receivers.position(&x.identifier)?;
     assert_eq!(position.heads(), &Heads::Linear(head_of(&x)?));
-    assert!(position.presented().is_empty());
+    assert_eq!(position.presented(), []);
     let adder = inviting()?;
     let current = points([12])[0];
     assert_eq!(
@@ -282,7 +282,7 @@ fn an_add_seats_a_presented_tip_below_the_head() -> TestResult {
         receivers.seat_by_context_leaf(&x)?;
         let position = receivers.position(&x)?;
         assert_eq!(position.heads(), &Heads::Linear(head_of(&b)?));
-        assert!(position.presented().is_empty());
+        assert_eq!(position.presented(), []);
         assert_eq!(position.staging(), None);
         let adder = AdderFixture::proposer(proposer, grant)?;
         let entry = active(
@@ -310,7 +310,7 @@ fn an_add_without_presented_tips_reads_no_capability() -> TestResult {
     for grant in [Grant::NoInvite, Grant::Suspended, Grant::Invite] {
         let mut receivers = Receivers::new()?;
         receivers.commit(&Commit::at(1, &[], vec![tail(&y, 0)?]))?;
-        assert!(receivers.position(&y.identifier)?.presented().is_empty());
+        assert_eq!(receivers.position(&y.identifier)?.presented(), []);
         receivers.seat_by_context_leaf(&y.identifier)?;
         let adder = AdderFixture::proposer(member(0x0B), grant)?;
         assert_eq!(

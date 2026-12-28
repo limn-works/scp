@@ -617,13 +617,13 @@ mod tests {
 
         // Layer 1: sender key rotated.
         assert_eq!(result.rotation_result.new_epoch, 1);
-        assert!(!result.rotation_result.epoch_advance_message.is_empty());
+        assert_ne!(result.rotation_result.epoch_advance_message, [] as [u8; 0]);
 
         // Layer 1: target added to block list.
         assert!(block_list.contains("did:dht:dave"));
 
         // Layer 2: block notification generated.
-        assert!(!result.block_notification.is_empty());
+        assert_ne!(result.block_notification, [] as [u8; 0]);
 
         // Layer 2: destruction event emitted.
         assert_eq!(result.destruction_event.context_id, "ctx-1");
@@ -876,7 +876,7 @@ mod tests {
 
         // Target's sender key was rotated.
         assert_eq!(result.rotation_result.new_epoch, 1);
-        assert!(!result.rotation_result.epoch_advance_message.is_empty());
+        assert_ne!(result.rotation_result.epoch_advance_message, [] as [u8; 0]);
 
         // Blocker was added to target's block list.
         assert!(block_list.contains("did:dht:alice"));

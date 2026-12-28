@@ -550,7 +550,7 @@ async fn did_refuses_an_inception_under_another_identifier_with_4040() {
         client.retain(other.did_routing(), frame).await,
         Reply::Err(code::DID_RECORD_REJECTED)
     );
-    assert!(client.query(other.did_routing()).await.is_empty());
+    assert_eq!(client.query(other.did_routing()).await, [] as [Vec<u8>; 0]);
 }
 
 /// An event of the frame that fails R3, here a `KeyState` signed by a key
@@ -572,7 +572,10 @@ async fn did_refuses_a_frame_with_an_r3_failure_with_4044() {
             .await,
         Reply::Err(code::KEY_EVENT_ILLEGAL)
     );
-    assert!(client.query(subject.did_routing()).await.is_empty());
+    assert_eq!(
+        client.query(subject.did_routing()).await,
+        [] as [Vec<u8>; 0]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -706,7 +709,10 @@ async fn a_retained_kind_without_retain_is_refused_with_4003() {
             .await,
         Reply::Err(code::INVALID_FIELD)
     );
-    assert!(client.query(subject.did_routing()).await.is_empty());
+    assert_eq!(
+        client.query(subject.did_routing()).await,
+        [] as [Vec<u8>; 0]
+    );
 }
 
 /// `retain` on a blob of no retained kind is refused with `4003`.
@@ -720,7 +726,7 @@ async fn retain_on_another_kind_is_refused_with_4003() {
             .await,
         Reply::Err(code::INVALID_FIELD)
     );
-    assert!(client.query([0x42; 32]).await.is_empty());
+    assert_eq!(client.query([0x42; 32]).await, [] as [Vec<u8>; 0]);
 }
 
 /// `retain` together with `blob_ttl` is refused with `4003` when the frame
@@ -737,7 +743,10 @@ async fn retain_with_blob_ttl_is_refused_with_4003() {
             .await,
         Reply::Err(code::INVALID_FIELD)
     );
-    assert!(client.query(subject.did_routing()).await.is_empty());
+    assert_eq!(
+        client.query(subject.did_routing()).await,
+        [] as [Vec<u8>; 0]
+    );
 }
 
 /// A QUERY carrying `after_blob` without `since` is refused with `4002`.
@@ -838,7 +847,7 @@ async fn node_refuses_retain_on_a_key_package_set() {
         client.retain(routing, blob).await,
         Reply::Err(code::INVALID_FIELD)
     );
-    assert!(client.query(routing).await.is_empty());
+    assert_eq!(client.query(routing).await, [] as [Vec<u8>; 0]);
 }
 
 /// `admit_publish`, the path every transport stores a PUBLISH through, over
@@ -1568,7 +1577,7 @@ impl NodeListWorld {
             self.retain(blob).await,
             Reply::Err(code::DID_RECORD_REJECTED)
         );
-        assert!(self.held().await.is_empty());
+        assert_eq!(self.held().await, [] as [Vec<u8>; 0]);
     }
 }
 
@@ -1696,7 +1705,7 @@ async fn nls_frame_at_another_genesis_routing_id_is_refused_with_4003() {
         client.retain(elsewhere, record).await,
         Reply::Err(code::INVALID_FIELD)
     );
-    assert!(client.query(elsewhere).await.is_empty());
+    assert_eq!(client.query(elsewhere).await, [] as [Vec<u8>; 0]);
 }
 
 /// A `0x06` frame of `value` at the `scp:nls:` routing id its field
@@ -1722,7 +1731,7 @@ async fn nls_refuses_an_operator_count_outside_one_to_sixteen_with_4040() {
             Reply::Err(code::DID_RECORD_REJECTED),
             "n = {n}"
         );
-        assert!(node.held(routing).await.is_empty());
+        assert_eq!(node.held(routing).await, [] as [Vec<u8>; 0]);
     }
 }
 
@@ -1840,7 +1849,7 @@ async fn nls_refuses_an_assignment_of_an_operator_with_no_held_log_with_4040() {
         node.retain(context.routing(), record).await,
         Reply::Err(code::DID_RECORD_REJECTED)
     );
-    assert!(node.held(context.routing()).await.is_empty());
+    assert_eq!(node.held(context.routing()).await, [] as [Vec<u8>; 0]);
 }
 
 /// Offset of the signature inside a one-signer record's one record
@@ -1940,7 +1949,7 @@ async fn nls_without_retain_is_refused_with_4003() {
         client.ttl(context.routing(), record).await,
         Reply::Err(code::INVALID_FIELD)
     );
-    assert!(client.query(context.routing()).await.is_empty());
+    assert_eq!(client.query(context.routing()).await, [] as [Vec<u8>; 0]);
 }
 
 /// N16: the admissible frame with `retain` and `blob_ttl` together is
@@ -1969,7 +1978,7 @@ async fn nls_with_retain_and_blob_ttl_is_refused_with_4003() {
             .await,
         Reply::Err(code::INVALID_FIELD)
     );
-    assert!(client.query(context.routing()).await.is_empty());
+    assert_eq!(client.query(context.routing()).await, [] as [Vec<u8>; 0]);
 }
 
 /// S1: per (`genesis_hash`, host key) the highest sequence is kept: A's
@@ -2482,7 +2491,7 @@ async fn nls_refuses_an_unsigned_or_unassigned_frame_before_reading_a_log() {
         );
     }
     assert_eq!(counting.reads(), before);
-    assert!(node.held(world.context.routing()).await.is_empty());
+    assert_eq!(node.held(world.context.routing()).await, [] as [Vec<u8>; 0]);
 }
 
 impl NodeListWorld {
@@ -2766,7 +2775,7 @@ async fn nls_refuses_sixteen_forged_assignments_after_one_log_read() {
         Reply::Err(code::DID_RECORD_REJECTED)
     );
     assert_eq!(counting.reads() - before, 1);
-    assert!(restarted.held(context.routing()).await.is_empty());
+    assert_eq!(restarted.held(context.routing()).await, [] as [Vec<u8>; 0]);
 }
 
 /// G4: in a two-of-three context, a copy at sequence 2 carrying one of its
@@ -2980,7 +2989,7 @@ async fn nls_refuses_copied_honest_and_forged_assignments_after_one_log_read() {
         Reply::Err(code::DID_RECORD_REJECTED)
     );
     assert_eq!(counting.reads() - before, 1);
-    assert!(restarted.held(context.routing()).await.is_empty());
+    assert_eq!(restarted.held(context.routing()).await, [] as [Vec<u8>; 0]);
 }
 
 /// Step 2 has one implementation: node admission runs

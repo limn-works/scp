@@ -576,7 +576,10 @@ fn synced_member_put_error_is_store_write_failure() -> TestResult {
     drop(set);
     device.platform.fail_puts.store(false, Ordering::SeqCst);
     let reopened = device.open()?;
-    assert!(run(reopened.read_set())?.pending().is_empty());
+    assert_eq!(
+        run(reopened.read_set())?.pending(),
+        [] as [RecoveryHandle; 0]
+    );
     Ok(())
 }
 
@@ -804,7 +807,7 @@ fn members_key_on_the_credential_of_the_sets_lease() -> TestResult {
     assert_eq!(device.platform.raw(&credential()?.entry_key()), None);
     let blob = device.blob.as_ref().ok_or("no blob slot")?;
     let seen = lock(&blob.credentials).clone();
-    assert!(!seen.is_empty());
+    assert_ne!(seen, [] as [scp_platform::CredentialId; 0]);
     assert!(seen.iter().all(|c| *c == other), "{seen:?}");
     Ok(())
 }

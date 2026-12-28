@@ -298,7 +298,7 @@ mod tests {
         let keys = result.unwrap();
         assert_eq!(keys.dtls_srtp_keys.len(), TEST_KEY_LENGTH);
         assert_eq!(keys.epoch, 0);
-        assert!(!keys.context_id.is_empty());
+        assert_ne!(keys.context_id, "");
     }
 
     #[test]

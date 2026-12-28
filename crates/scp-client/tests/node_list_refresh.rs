@@ -97,7 +97,7 @@ impl Scripted {
     ) -> Vec<PageBlob> {
         locked(&self.0.served)
             .get(&(url.to_owned(), routing))
-            .map(|blobs| {
+            .map_or_default(|blobs| {
                 blobs
                     .iter()
                     .enumerate()
@@ -110,7 +110,6 @@ impl Scripted {
                     .take(limit)
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     /// The URL of every socket opened, in order.
@@ -581,7 +580,7 @@ fn browser_refuses_literal_before_open() -> TestResult {
             "{url}"
         );
     }
-    assert!(nodes.opens().is_empty());
+    assert_eq!(nodes.opens(), [] as [String; 0]);
     assert!(locked(&nodes.0.queries).is_empty());
 
     // A refresh whose sources are those literals opens nothing either, and
@@ -609,7 +608,7 @@ fn browser_refuses_literal_before_open() -> TestResult {
         == Some(ReadFailure::Port(NodePageError::Refused(
             AddressRefusal::NotGloballyReachable
         )))));
-    assert!(nodes.opens().is_empty());
+    assert_eq!(nodes.opens(), [] as [String; 0]);
     Ok(())
 }
 
@@ -656,7 +655,7 @@ fn browser_passes_name_unjudged() -> TestResult {
         nodes.opens(),
         vec![name.as_str().to_owned(), loopback.as_str().to_owned()]
     );
-    assert!(nodes.closes().is_empty());
+    assert_eq!(nodes.closes(), [] as [NodeSocketId; 0]);
     reader.source().close();
     assert_eq!(nodes.closes().len(), 2);
     Ok(())
@@ -1409,7 +1408,7 @@ fn client_refreshes_at_launch() -> TestResult {
     assert!(list_queries(&nodes, &ctx) >= 1);
     assert_eq!(interval_sleeps(&timer), 1);
     assert_eq!(client.node_list().map(|list| list.sequence()), Some(1));
-    assert!(timer.failures().is_empty());
+    assert_eq!(timer.failures(), [] as [NodeListReadError; 0]);
     Ok(())
 }
 
@@ -1525,7 +1524,7 @@ fn absent_pointer_client_opens_no_socket() -> TestResult {
     let refreshed = drive(client.refresh_node_list(), &client, &nodes)??;
     assert!(refreshed.is_none());
     assert!(client.node_list().is_none());
-    assert!(nodes.opens().is_empty());
+    assert_eq!(nodes.opens(), [] as [String; 0]);
     client.close();
     assert!(matches!(
         drive(client.refresh_node_list(), &client, &nodes)?,
@@ -1565,7 +1564,7 @@ fn a_source_chattering_inside_the_deadline_is_dropped_at_it() -> TestResult {
     client.handle_node_frame(socket, &unrelated_frame()?)?;
     assert_eq!(settle(&timer, &client, &nodes)?, 1);
     assert_eq!(interval_sleeps(&timer), 1, "the page passed its deadline");
-    assert!(timer.failures().is_empty());
+    assert_eq!(timer.failures(), [] as [NodeListReadError; 0]);
     assert!(nodes.closes().contains(&socket));
     timer.advance(INTERVAL);
     settle(&timer, &client, &nodes)?;
@@ -1653,7 +1652,7 @@ fn closing_the_client_mid_refresh_ends_the_cadence() -> TestResult {
         client.handle_node_frame(socket, &frame)?;
     }
     assert_eq!(timer.run(), 0, "the cadence's task ended");
-    assert!(timer.failures().is_empty());
+    assert_eq!(timer.failures(), [] as [NodeListReadError; 0]);
     assert_eq!(interval_sleeps(&timer), 0);
     timer.advance(INTERVAL);
     assert_eq!(timer.run(), 0);

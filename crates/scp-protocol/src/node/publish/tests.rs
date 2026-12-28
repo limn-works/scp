@@ -88,7 +88,7 @@ fn segment_refuses_a_ceiling_below_one_event() -> TestResult {
     );
     let frames = segment(&log.identifier, &chain, 0, fits)?;
     assert!(frames.iter().all(|frame| frame.len() <= fits));
-    assert!(!frames.is_empty());
+    assert_ne!(frames, [] as [Vec<u8>; 0]);
     Ok(())
 }
 
@@ -286,8 +286,14 @@ fn a_served_frame_folds_into_chain_digests_only() -> TestResult {
     );
     let other = incept(0x51, 0x52, 0x53)?;
     let other_frame = encode_key_event_frame(&other.identifier, 0, &units(&other))?;
-    assert!(own_digests_in(&log.identifier, &other_frame, &set).is_empty());
-    assert!(own_digests_in(&log.identifier, b"not a frame", &set).is_empty());
+    assert_eq!(
+        own_digests_in(&log.identifier, &other_frame, &set),
+        [] as [[u8; 32]; 0]
+    );
+    assert_eq!(
+        own_digests_in(&log.identifier, b"not a frame", &set),
+        [] as [[u8; 32]; 0]
+    );
     Ok(())
 }
 

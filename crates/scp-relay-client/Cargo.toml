@@ -5,7 +5,6 @@ description = "SCP relay wire protocol (ClientMessage/RelayMessage + MessagePack
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
-homepage.workspace = true
 
 [dependencies]
 # scp-relay-client is a wasm-safe leaf: it depends ONLY on scp-protocol (for the

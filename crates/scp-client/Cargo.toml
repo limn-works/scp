@@ -5,7 +5,6 @@ description = "Single-threaded SCP participant driver over scp-mls — wasm32-sa
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
-homepage.workspace = true
 
 [features]
 default = []

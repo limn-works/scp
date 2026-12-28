@@ -113,14 +113,10 @@ pub async fn build_well_known_scp(state: &NodeState) -> WellKnownScp {
                     .values()
                     .map(|ctx| {
                         let encoded_relay = utf8_percent_encode(&relay_url, QUERY_VALUE);
-                        let name_param = ctx
-                            .name
-                            .as_ref()
-                            .map(|n| {
-                                let encoded = utf8_percent_encode(n, QUERY_VALUE);
-                                format!("&name={encoded}")
-                            })
-                            .unwrap_or_default();
+                        let name_param = ctx.name.as_ref().map_or_default(|n| {
+                            let encoded = utf8_percent_encode(n, QUERY_VALUE);
+                            format!("&name={encoded}")
+                        });
                         let uri = format!(
                             "scp://context/{}?relay={encoded_relay}&mode=broadcast{name_param}",
                             ctx.id,

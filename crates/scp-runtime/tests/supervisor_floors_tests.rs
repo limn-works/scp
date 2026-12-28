@@ -222,7 +222,10 @@ fn merge_is_monotone_max_and_seed_is_insert_if_absent() {
     let s = sup();
     // seed creates a default-empty entry (insert-if-absent).
     s.seed_context_floors_for_test(&CTX);
-    assert!(s.export_sender_key_epochs_for_test(&CTX).is_empty());
+    assert_eq!(
+        s.export_sender_key_epochs_for_test(&CTX),
+        [] as [(String, u64); 0]
+    );
 
     // Advance one sender, then merge a mix of lower + higher + new.
     s.check_and_advance_sender_epoch_for_test(&CTX, DID, 10, MAX_EPOCH_ADVANCE)
@@ -538,7 +541,10 @@ fn recv_merge_rejects_epoch_overshoot() {
         })
     );
     // Rejected atomically — no recv floor written for A.
-    assert!(s.export_recv_sequence_floors_for_test(&CTX).is_empty());
+    assert_eq!(
+        s.export_recv_sequence_floors_for_test(&CTX),
+        [] as [(String, ReceiveFloor); 0]
+    );
 }
 
 #[test]
@@ -745,7 +751,10 @@ fn remove_member_floors_drops_member_keeps_siblings() {
 
     // Absent ctx is a no-op — it does not create an entry.
     s.remove_member_floors_for_test(&OTHER_CTX, "A");
-    assert!(s.export_sender_key_epochs_for_test(&OTHER_CTX).is_empty());
+    assert_eq!(
+        s.export_sender_key_epochs_for_test(&OTHER_CTX),
+        [] as [(String, u64); 0]
+    );
     assert_eq!(
         s.floors_for_test().len(),
         1,
@@ -921,6 +930,12 @@ fn handle_accessors_forward_to_registry() {
     // The remove_member_floors fan-out reaches the registry: pruning DID via
     // the handle drops it from BOTH maps of the direct Supervisor view.
     h.remove_member_floors(&CTX, DID);
-    assert!(s.export_sender_key_epochs_for_test(&CTX).is_empty());
-    assert!(s.export_recv_sequence_floors_for_test(&CTX).is_empty());
+    assert_eq!(
+        s.export_sender_key_epochs_for_test(&CTX),
+        [] as [(String, u64); 0]
+    );
+    assert_eq!(
+        s.export_recv_sequence_floors_for_test(&CTX),
+        [] as [(String, ReceiveFloor); 0]
+    );
 }

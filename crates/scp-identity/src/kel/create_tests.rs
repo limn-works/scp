@@ -927,7 +927,7 @@ async fn create_groups_returns_awaiting_signatures() -> TestResult {
     assert_eq!(rec.live_keys(), 2, "#0 and #active");
     assert_eq!(rec.live_next(), 1, "one next-set member");
     assert_eq!(pending.identifier, *identity.identifier());
-    assert!(pending.chain.is_empty());
+    assert_eq!(pending.chain, [] as [Vec<u8>; 0]);
     assert_eq!(pending.event_digest, sha256(&[&pending.preimage]));
     Ok(())
 }
@@ -947,7 +947,7 @@ async fn a_root_generation_failure_destroys_the_next_set_member() -> TestResult 
     assert_eq!(error, IdentityError::CustodySigningFailed);
     assert_eq!(rec.count("destroy"), 1);
     assert_eq!(rec.live(), 0);
-    assert!(records(&store).await?.is_empty());
+    assert_eq!(records(&store).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -1041,11 +1041,11 @@ async fn the_inception_carries_the_snapshot() -> TestResult {
             forms: vec![SignatureForm::Raw],
         }]
     );
-    assert!(event.revealed_keys.is_empty());
+    assert_eq!(event.revealed_keys, [] as [[u8; 33]; 0]);
     let root_set = event.installed_root_set.as_ref().ok_or("no root set")?;
     assert_eq!(root_set.members, [root_point]);
     assert_eq!(root_set.threshold, 1);
-    assert!(event.seals.is_empty());
+    assert_eq!(event.seals, [] as [[u8; 32]; 0]);
     let state = event.key_state.as_ref().ok_or("no key state")?;
     assert_eq!(state.root_threshold, 1);
     assert_eq!(state.service_key_role, KeyRole::Active);
@@ -1567,7 +1567,7 @@ async fn a_probe_signed_by_another_key_gives_1111() -> TestResult {
     assert_eq!(rec.count("generate_key_event_keypair"), 0);
     assert_eq!(rec.count("generate_keypair"), 0);
     assert_eq!(rec.live_next(), 0, "the member is destroyed");
-    assert!(records(&store).await?.is_empty());
+    assert_eq!(records(&store).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -1597,7 +1597,7 @@ async fn create_persists_kept_composition_before_returning() -> TestResult {
             event_digest: pending.event_digest,
         }]
     );
-    assert!(record.pending.is_empty());
+    assert_eq!(record.pending, [] as [EventRef; 0]);
     Ok(())
 }
 
@@ -1669,7 +1669,7 @@ async fn device_record_written_by_create_is_read_by_a_second_writer() -> TestRes
 
     let c = sqlite(&dir)?;
     assert!(read_device_record(&c, &pending.identifier).await?.is_none());
-    assert!(records(&c).await?.is_empty());
+    assert_eq!(records(&c).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -1684,7 +1684,7 @@ async fn abandon_pending_destroys_every_key_then_refuses() -> TestResult {
     assert_eq!(rec.count("destroy"), 1);
     assert_eq!(rec.count("destroy_key"), 2);
     assert_eq!(rec.live(), 0);
-    assert!(records(&config.persistence).await?.is_empty());
+    assert_eq!(records(&config.persistence).await?, [] as [String; 0]);
     let again = Identity::abandon_pending(&config, &pending)
         .await
         .err()
@@ -1839,7 +1839,7 @@ async fn abandoning_a_signed_or_later_event_rewrites_the_record() -> TestResult 
     let left = read_device_record(&config.persistence, &id)
         .await?
         .ok_or("the record is gone")?;
-    assert!(left.pending.is_empty());
+    assert_eq!(left.pending, [] as [EventRef; 0]);
     assert_eq!(left.kept.len(), 1);
     assert_eq!(left.kept[0].event_digest, inception.event_digest);
     assert_eq!(rec.count("destroy") + rec.count("destroy_key"), 0);
@@ -2071,7 +2071,7 @@ async fn abandoning_a_running_creation_stops_it() -> TestResult {
     assert_eq!(error.error, IdentityError::PersistFailed);
     assert_eq!(error.cleanup, None);
     assert_eq!(rec.live(), 0);
-    assert!(records(&store).await?.is_empty());
+    assert_eq!(records(&store).await?, [] as [String; 0]);
     let again = Identity::abandon_unfinished(&config, creation)
         .await
         .err()
@@ -2129,8 +2129,8 @@ async fn a_failed_cleanup_is_listed_and_abandoned() -> TestResult {
     rec.fail_key_destroy.store(false, Ordering::SeqCst);
     Identity::abandon_unfinished(&config, &creation).await?;
     assert_eq!(rec.live(), 0);
-    assert!(records(&config.persistence).await?.is_empty());
-    assert!(Identity::unfinished(&config).await?.is_empty());
+    assert_eq!(records(&config.persistence).await?, [] as [String; 0]);
+    assert_eq!(Identity::unfinished(&config).await?, [] as [Unfinished; 0]);
     Ok(())
 }
 
@@ -2206,7 +2206,7 @@ async fn a_cancelled_create_reports_every_minted_key() -> TestResult {
     assert_eq!(Identity::unfinished(&config).await?, [listed]);
     Identity::abandon_unfinished(&config, &listed).await?;
     assert_eq!(rec.live(), 0);
-    assert!(records(&config.persistence).await?.is_empty());
+    assert_eq!(records(&config.persistence).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -2228,7 +2228,7 @@ async fn a_kept_composition_is_listed_and_abandoned() -> TestResult {
     rec.fail_key_destroy.store(false, Ordering::SeqCst);
     Identity::abandon_unfinished(&config, &kept).await?;
     assert_eq!(rec.live(), 0);
-    assert!(records(&config.persistence).await?.is_empty());
+    assert_eq!(records(&config.persistence).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -2247,7 +2247,7 @@ async fn a_panic_in_the_composition_destroys_every_key() -> TestResult {
     assert_eq!(rec.count("destroy"), 1);
     assert_eq!(rec.count("destroy_key"), 1);
     assert_eq!(rec.live(), 0);
-    assert!(records(&store).await?.is_empty());
+    assert_eq!(records(&store).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -2325,7 +2325,7 @@ async fn a_partial_destroy_failure_then_a_retry_destroys_every_key() -> TestResu
     rec.fail_next_destroy.store(false, Ordering::SeqCst);
     Identity::abandon_pending(&config, &pending).await?;
     assert_eq!(rec.live(), 0);
-    assert!(records(&config.persistence).await?.is_empty());
+    assert_eq!(records(&config.persistence).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -2341,7 +2341,7 @@ async fn a_key_destroyed_beforehand_counts_as_destroyed() -> TestResult {
         .await?;
     Identity::abandon_pending(&config, &pending).await?;
     assert_eq!(rec.live(), 0);
-    assert!(records(&config.persistence).await?.is_empty());
+    assert_eq!(records(&config.persistence).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -2361,7 +2361,7 @@ async fn an_interrupted_member_destroy_is_finished_by_the_retry() -> TestResult 
     config.next_set[0].destroy(&next).await?;
     Identity::abandon_pending(&config, &pending).await?;
     assert_eq!(first.live() + second.live() + keys.live(), 0);
-    assert!(records(&config.persistence).await?.is_empty());
+    assert_eq!(records(&config.persistence).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -2499,7 +2499,7 @@ async fn swapped_slots_destroy_nothing_and_give_1135() -> TestResult {
     assert_eq!(*lock(&first.next_destroyed), *lock(&first.next));
     assert_eq!(*lock(&second.next_destroyed), *lock(&second.next));
     assert_eq!(first.live() + second.live() + keys.live(), 0);
-    assert!(records(&config.persistence).await?.is_empty());
+    assert_eq!(records(&config.persistence).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -2528,7 +2528,7 @@ async fn a_failed_member_destroy_leaves_only_its_entry() -> TestResult {
     second.fail_next_destroy.store(false, Ordering::SeqCst);
     Identity::abandon_pending(&config, &pending).await?;
     assert_eq!(first.live() + second.live() + keys.live(), 0);
-    assert!(records(&config.persistence).await?.is_empty());
+    assert_eq!(records(&config.persistence).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -2568,7 +2568,7 @@ async fn abandoning_a_creation_without_its_member_slot_gives_1135() -> TestResul
     assert_eq!(records(&store).await?.len(), 1);
     Identity::abandon_unfinished(&config, &Unfinished::Creation(creation)).await?;
     assert_eq!(first.live_next() + second.live_next(), 0);
-    assert!(records(&store).await?.is_empty());
+    assert_eq!(records(&store).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -2612,7 +2612,7 @@ async fn a_reordered_config_over_a_creation_record_gives_1135() -> TestResult {
     Identity::abandon_unfinished(&config, &Unfinished::Creation(creation)).await?;
     assert_eq!(*lock(&first.next_destroyed), *lock(&first.next));
     assert_eq!(*lock(&second.next_destroyed), *lock(&second.next));
-    assert!(records(&store).await?.is_empty());
+    assert_eq!(records(&store).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -2642,7 +2642,7 @@ async fn an_interrupted_creation_abandonment_is_finished_by_the_retry() -> TestR
         .await?;
     Identity::abandon_unfinished(&config, &Unfinished::Creation(creation)).await?;
     assert_eq!(first.live_next() + second.live_next(), 0);
-    assert!(records(&store).await?.is_empty());
+    assert_eq!(records(&store).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -2739,7 +2739,7 @@ async fn a_creation_record_naming_an_unwritten_identifier_is_a_creation() -> Tes
     assert_eq!(listed, [Unfinished::Creation(creation)]);
     Identity::abandon_unfinished(&config, &listed[0]).await?;
     assert_eq!(first.live_next() + second.live_next(), 0);
-    assert!(records(&store).await?.is_empty());
+    assert_eq!(records(&store).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -3005,7 +3005,7 @@ async fn abandoning_the_inception_beside_another_entry_keeps_that_entry() -> Tes
     let left = read_device_record(&config.persistence, &id)
         .await?
         .ok_or("the record is gone")?;
-    assert!(left.kept.is_empty());
+    assert_eq!(left.kept, [] as [EventRef; 0]);
     assert_eq!(left.pending, [other]);
     assert_eq!(rec.count("destroy") + rec.count("destroy_key"), 0);
     assert_eq!(rec.live(), 3);
@@ -3549,7 +3549,7 @@ async fn copyable_refusal(
     assert_eq!(floor.live_next() + copy.live_next() + keys.live(), 0);
     assert_eq!(floor.count("generate"), 1);
     assert_eq!(keys.generate_calls(), 0);
-    assert!(records(&store).await?.is_empty());
+    assert_eq!(records(&store).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -3684,7 +3684,7 @@ async fn a_shared_custody_restoring_an_earlier_members_handle_gives_1134() -> Te
     assert!(error.cleanup.is_none(), "{:?}", error.cleanup);
     assert_eq!(copy.count("sign_probe"), 2, "both probes verified");
     assert_eq!(floor.live_next() + copy.live_next() + keys.live(), 0);
-    assert!(records(&store).await?.is_empty());
+    assert_eq!(records(&store).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -3707,7 +3707,7 @@ async fn a_custom_member_lost_before_the_preimage_gives_1111() -> TestResult {
     assert_eq!(error.error, IdentityError::CustodySigningFailed);
     assert!(error.cleanup.is_none(), "{:?}", error.cleanup);
     assert_eq!(first.live_next() + second.live_next() + keys.live(), 0);
-    assert!(records(&store).await?.is_empty());
+    assert_eq!(records(&store).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -3775,7 +3775,7 @@ async fn a_copyable_first_member_is_destroyed_when_a_later_member_fails() -> Tes
     );
     assert_eq!(copy.live_next() + floor.live_next() + keys.live(), 0);
     assert_eq!(keys.generate_calls(), 0);
-    assert!(records(&store).await?.is_empty());
+    assert_eq!(records(&store).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -4010,7 +4010,7 @@ async fn abandoning_a_running_creation_stops_it_two_members() -> TestResult {
     assert_eq!(error.error, IdentityError::PersistFailed);
     assert_eq!(error.cleanup, None);
     assert_eq!(set.live(), 0);
-    assert!(records(&store).await?.is_empty());
+    assert_eq!(records(&store).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -4077,7 +4077,7 @@ async fn a_failed_cleanup_is_listed_and_abandoned_two_members() -> TestResult {
     set.keys.fail_key_destroy.store(false, Ordering::SeqCst);
     Identity::abandon_unfinished(&config, &listed).await?;
     assert_eq!(set.live(), 0);
-    assert!(records(&config.persistence).await?.is_empty());
+    assert_eq!(records(&config.persistence).await?, [] as [String; 0]);
     Ok(())
 }
 
@@ -4133,7 +4133,7 @@ async fn a_cancelled_create_reports_every_minted_key_two_members() -> TestResult
         assert_eq!(Identity::unfinished(&config).await?, [listed]);
         Identity::abandon_unfinished(&config, &listed).await?;
         assert_eq!(set.live(), 0, "inside the probe: {inside_the_probe}");
-        assert!(records(&config.persistence).await?.is_empty());
+        assert_eq!(records(&config.persistence).await?, [] as [String; 0]);
     }
     Ok(())
 }

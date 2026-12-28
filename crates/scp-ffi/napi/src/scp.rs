@@ -1080,15 +1080,12 @@ impl Scp {
                 code: codes::VALID_7112.to_owned(),
             })
         })?;
-        let dids: Vec<String> = guard
-            .get(&owner_did)
-            .map(|map| {
-                map.resolve_did(&name)
-                    .into_iter()
-                    .map(|d| d.to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let dids: Vec<String> = guard.get(&owner_did).map_or_default(|map| {
+            map.resolve_did(&name)
+                .into_iter()
+                .map(|d| d.to_string())
+                .collect()
+        });
         serde_json::to_string(&dids).map_err(|e| {
             NapiError::from(ScpNapiError::Validation {
                 message: format!("failed to serialize petname resolve result: {e}"),
@@ -1110,8 +1107,7 @@ impl Scp {
         })?;
         let ids: Vec<String> = guard
             .get(&owner_did)
-            .map(|map| map.resolve_context(&name))
-            .unwrap_or_default();
+            .map_or_default(|map| map.resolve_context(&name));
         serde_json::to_string(&ids).map_err(|e| {
             NapiError::from(ScpNapiError::Validation {
                 message: format!("failed to serialize petname resolve result: {e}"),

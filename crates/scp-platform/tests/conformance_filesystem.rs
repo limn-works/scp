@@ -49,7 +49,7 @@ async fn leftover_temp_file_is_not_a_key() {
         vec!["ctx/a/unit".to_owned()]
     );
     assert_eq!(storage.delete_prefix("ctx/a/").await.unwrap(), 1);
-    assert!(storage.list_keys("ctx/").await.unwrap().is_empty());
+    assert_eq!(storage.list_keys("ctx/").await.unwrap(), [] as [String; 0]);
 }
 
 /// No key component may use the temp file prefix, so no stored key can be

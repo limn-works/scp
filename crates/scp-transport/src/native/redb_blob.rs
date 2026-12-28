@@ -350,8 +350,7 @@ impl BlobStorage for RedbBlobStore {
                 let mut claims = claims_table
                     .get(&key)
                     .map_err(|e| redb_error("get claims", e))?
-                    .map(|value| value.value().to_vec())
-                    .unwrap_or_default();
+                    .map_or_default(|value| value.value().to_vec());
                 let held_claims = split_delete_claims(&claims)?;
                 if held_claims.is_empty() {
                     return Ok(ClaimedStore::Unclaimable(row));

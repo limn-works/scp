@@ -145,7 +145,7 @@ async fn petname_map_crud() {
 
     // Initially empty.
     assert_eq!(map.did_petname_count(), 0);
-    assert!(map.resolve_did("alice").is_empty());
+    assert_eq!(map.resolve_did("alice"), [] as [DID; 0]);
 
     // Set a petname.
     let alice = DID::from("did:dht:zAlice");
@@ -163,7 +163,7 @@ async fn petname_map_crud() {
     // Remove the petname.
     map.remove_petname(&alice);
     assert_eq!(map.did_petname_count(), 0);
-    assert!(map.resolve_did("alice").is_empty());
+    assert_eq!(map.resolve_did("alice"), [] as [DID; 0]);
     assert!(map.petname_for_did(&alice).is_none());
 }
 
@@ -187,7 +187,7 @@ async fn petname_map_context_crud() {
 
     map.remove_context_petname(&ctx_id);
     assert_eq!(map.context_petname_count(), 0);
-    assert!(map.resolve_context("recipes").is_empty());
+    assert_eq!(map.resolve_context("recipes"), [] as [String; 0]);
 }
 
 // ---------------------------------------------------------------------------
@@ -202,7 +202,7 @@ async fn petname_map_overwrite() {
     map.set_petname(alice.clone(), "old-name".to_owned());
     map.set_petname(alice.clone(), "new-name".to_owned());
 
-    assert!(map.resolve_did("old-name").is_empty());
+    assert_eq!(map.resolve_did("old-name"), [] as [DID; 0]);
     assert_eq!(map.resolve_did("new-name").len(), 1);
     assert_eq!(map.petname_for_did(&alice), Some("new-name"));
 }
@@ -346,7 +346,7 @@ async fn did_document_relay_services() {
     let mut doc = create_test_document(&custody).await;
 
     // Initially no relay services.
-    assert!(doc.relay_service_urls().is_empty());
+    assert_eq!(doc.relay_service_urls(), [] as [String; 0]);
 
     let relay = |url: &str| scp_did::RelayService::direct(scp_did::NodeUrl::new(url).unwrap());
 
@@ -404,8 +404,14 @@ async fn did_routing_id_deterministic() {
 async fn bootstrap_config() {
     // Default config.
     let default_config = BootstrapConfig::default();
-    assert!(default_config.default_contexts.is_empty());
-    assert!(default_config.custom_contexts.is_empty());
+    assert_eq!(
+        default_config.default_contexts,
+        [] as [BootstrapContextEntry; 0]
+    );
+    assert_eq!(
+        default_config.custom_contexts,
+        [] as [BootstrapContextEntry; 0]
+    );
     assert!(default_config.should_auto_query());
     assert!(default_config.should_fallback());
 
@@ -416,7 +422,7 @@ async fn bootstrap_config() {
     ])
     .unwrap();
     assert_eq!(config.default_contexts.len(), 2);
-    assert!(config.custom_contexts.is_empty());
+    assert_eq!(config.custom_contexts, [] as [BootstrapContextEntry; 0]);
 
     // add_custom_context.
     let mut config = config;

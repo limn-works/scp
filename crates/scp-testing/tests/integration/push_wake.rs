@@ -1323,7 +1323,10 @@ async fn a_full_reconnect_sends_the_answer_a_wake_queued() {
         0,
         "the full reconnection sends the queued answer"
     );
-    assert!(!m.bob.take_sent_ciphertexts().is_empty());
+    assert_ne!(
+        m.bob.take_sent_ciphertexts(),
+        [] as [([u8; 32], Vec<u8>); 0]
+    );
     relay.shutdown();
 }
 
@@ -1425,7 +1428,7 @@ async fn a_deadline_that_stops_a_pull_mid_delivery_keeps_the_stored_contact() {
     .await;
     assert!(failures.is_empty(), "{failures:?}");
     let recorded = queries.lock().unwrap().clone();
-    assert!(!recorded.is_empty());
+    assert_ne!(recorded, [] as [(RoutingId, Option<u64>); 0]);
     assert!(
         recorded.iter().all(|(_, since)| *since == Some(0)),
         "{recorded:?}"

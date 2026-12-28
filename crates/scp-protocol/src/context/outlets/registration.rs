@@ -1735,7 +1735,7 @@ mod signed_tests {
     fn a_signed_registration_round_trips_through_jcs_with_a_stable_preimage() -> TestResult {
         let op = operator()?;
         let full = full_terms(&op)?;
-        assert!(!full.test_vectors.is_empty());
+        assert_ne!(full.test_vectors, [] as [OutletTestVector; 0]);
         assert!(full.schema.aggregate_schema.is_some());
         assert!(
             full.cost

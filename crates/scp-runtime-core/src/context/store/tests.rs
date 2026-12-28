@@ -325,7 +325,10 @@ async fn async_operations_reach_the_file() -> TestResult {
         store.delete_prefix(ObjectKind::MlsState, "group/").await?,
         2
     );
-    assert!(store.list_names(ObjectKind::MlsState, "").await?.is_empty());
+    assert_eq!(
+        store.list_names(ObjectKind::MlsState, "").await?,
+        [] as [String; 0]
+    );
     rotate_context_store(&mut store, &host).await?;
     assert_eq!((store.state_key_seq(), store.write_count()), (1, 1));
     // `end` returns once the connection closed; a dropped handle drops

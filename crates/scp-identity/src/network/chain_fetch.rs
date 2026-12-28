@@ -131,8 +131,7 @@ where
     pub async fn fetch_held_chains(&self, fetch: ChainFetch, deadline: Instant) -> FetchedChains {
         let urls = self
             .adopted_list()
-            .map(|list| list.urls().to_vec())
-            .unwrap_or_default();
+            .map_or_default(|list| list.urls().to_vec());
         fetch_held_chains(&self.client, &urls, fetch, deadline).await
     }
 }

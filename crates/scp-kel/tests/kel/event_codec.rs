@@ -314,7 +314,7 @@ fn assert_layout(
         .map(|(key, condition)| Ok((array::<33>(key)?, *condition)))
         .collect::<Result<_, Error>>()?;
     assert_eq!(keys, expected);
-    assert!(preimage.seals.is_empty());
+    assert_eq!(preimage.seals, [] as [[u8; 32]; 0]);
     let Some(Continuation::FixesCommitment(commitment)) = &preimage.continuation else {
         return Err("each vector fixes a commitment".into());
     };

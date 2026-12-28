@@ -569,7 +569,7 @@ mod tests {
     #[test]
     fn payment_history_returns_empty_for_no_receipts() {
         let history = payment_history(&[], None);
-        assert!(history.is_empty());
+        assert_eq!(history, [] as [PaymentReceipt; 0]);
     }
 
     // -------------------------------------------------------------------

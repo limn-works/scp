@@ -796,7 +796,7 @@ async fn device_attestation_roundtrip() {
     let device = InMemoryDeviceAttestation::new();
 
     let token = device.attest().await.unwrap();
-    assert!(!token.as_bytes().is_empty());
+    assert_ne!(token.as_bytes(), [] as [u8; 0]);
 
     // Own token should verify.
     assert!(device.verify(&token).await.unwrap());
@@ -1323,7 +1323,7 @@ async fn block_list_state_from_events() {
 
     // Empty event log produces empty state.
     let empty_state = BlockListState::from_events(&[]);
-    assert!(empty_state.global_block_list().is_empty());
+    assert_eq!(empty_state.global_block_list(), [] as [DID; 0]);
 
     // Unblock in context.
     let events_with_unblock = vec![
@@ -1396,8 +1396,7 @@ impl scp_core::trust::aggregate::TrustProtocolRepository for ScopingTestStore {
         let store = self.revocations.lock().unwrap();
         Ok(store
             .get(context_id)
-            .map(|keys| keys.iter().map(|k| (k.clone(), true)).collect())
-            .unwrap_or_default())
+            .map_or_default(|keys| keys.iter().map(|k| (k.clone(), true)).collect()))
     }
 
     fn add_revocations(

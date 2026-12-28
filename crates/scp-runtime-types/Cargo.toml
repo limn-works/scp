@@ -5,7 +5,6 @@ description = "Types, codecs and stateless services of the SCP (Shared Context P
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
-homepage.workspace = true
 keywords = ["protocol", "context", "governance", "encryption"]
 categories = ["cryptography", "network-programming"]
 

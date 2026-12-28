@@ -3309,7 +3309,7 @@ mod tests {
         );
         assert!(server.handle_request(&read).unwrap().error.is_none());
         let checks = std::mem::take(&mut *server.provider.checks.lock().unwrap());
-        assert!(!checks.is_empty());
+        assert_ne!(checks, [] as [CapabilityCheck; 0]);
         assert!(checks.iter().all(|c| *c == CapabilityCheck::Probe));
 
         let call = make_request(
@@ -3528,11 +3528,12 @@ mod tests {
             });
             let list = make_request(protocol::METHOD_TOOLS_LIST, None);
             let listed = server.handle_request(&list).unwrap();
-            assert!(
-                !listed.result.unwrap()["tools"]
+            assert_ne!(
+                listed.result.unwrap()["tools"]
                     .as_array()
                     .unwrap()
-                    .is_empty()
+                    .as_slice(),
+                [] as [Value; 0]
             );
             subscribe(&mut server, "scp://ctx_a/events");
             subscribe(&mut server, "scp://ctx_a/tools");
@@ -3664,7 +3665,7 @@ mod tests {
         let result = resp.result.unwrap();
         // Check content.
         let content = result["content"].as_array().unwrap();
-        assert!(!content.is_empty());
+        assert_ne!(content.as_slice(), [] as [Value; 0]);
 
         // Check provenance.
         let provenance = &result["_meta"]["provenance"];
@@ -5675,7 +5676,7 @@ mod tests {
         let resp = server.handle_request(&req).unwrap();
         let result = resp.result.unwrap();
         let tools = result["tools"].as_array().unwrap();
-        assert!(tools.is_empty());
+        assert_eq!(tools.as_slice(), [] as [Value; 0]);
     }
 
     #[test]
@@ -5689,7 +5690,7 @@ mod tests {
         let resp = server.handle_request(&req).unwrap();
         let result = resp.result.unwrap();
         let resources = result["resources"].as_array().unwrap();
-        assert!(resources.is_empty());
+        assert_eq!(resources.as_slice(), [] as [Value; 0]);
     }
 
     #[test]

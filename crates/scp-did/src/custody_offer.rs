@@ -948,7 +948,7 @@ mod tests {
                 "{custody}"
             );
             assert_eq!(disclosure.co_residence, CustodyCoResidence::Separate);
-            assert!(disclosure.separations.is_empty());
+            assert_eq!(disclosure.separations, [] as [CustodySeparation; 0]);
         }
         Ok(())
     }

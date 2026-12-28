@@ -473,7 +473,7 @@ mod tests {
             RETENTION,
         );
         assert_eq!(config.ttl, None);
-        assert!(config.outlets.is_empty());
+        assert_eq!(config.outlets, [] as [OutletRegistrationHeader; 0]);
         match config.creation {
             ContextCreation::Template { template, peer } => {
                 assert_eq!(template, TemplateId::Coordination);

@@ -114,8 +114,7 @@ impl TrustProtocolRepository for InMemoryFfiTrustStore {
         let store = self.revocations.lock().map_err(|_| lock_error())?;
         Ok(store
             .get(context_id)
-            .map(|records| records.keys().map(|k| (k.clone(), true)).collect())
-            .unwrap_or_default())
+            .map_or_default(|records| records.keys().map(|k| (k.clone(), true)).collect()))
     }
 
     fn add_revocations(
@@ -605,11 +604,11 @@ mod tests {
                 .is_empty()
         );
         assert!(store.get_revocation_state("ctx-1").unwrap().is_empty());
-        assert!(
+        assert_eq!(
             store
                 .get_challenge_results("ctx-1", "did:key:test")
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            [] as [ChallengeVerification; 0]
         );
     }
 

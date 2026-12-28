@@ -932,7 +932,7 @@ mod tests {
 
         let metadata = end_media_session(&mut session, TS_END).unwrap();
         let bytes = metadata.to_payload_bytes().unwrap();
-        assert!(!bytes.is_empty());
+        assert_ne!(bytes, [] as [u8; 0]);
 
         let restored: SessionMetadata = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(restored.session_id, metadata.session_id);

@@ -5594,7 +5594,7 @@ mod tests {
 
         // Serialize to MessagePack.
         let bytes = rmp_serde::to_vec(&snapshot).unwrap();
-        assert!(!bytes.is_empty());
+        assert_ne!(bytes, [] as [u8; 0]);
 
         // Deserialize from MessagePack.
         let decoded: BroadcastContextSnapshot = rmp_serde::from_slice(&bytes).unwrap();

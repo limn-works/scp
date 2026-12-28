@@ -576,7 +576,7 @@ mod tests {
         assert_eq!(header.outlet_id(), "kat-outlet");
         assert_eq!(header.kind(), OutletKind::Query);
         assert_eq!(header.reads_context(), ContextReadAreas::MESSAGES);
-        assert!(header.declared_capabilities().is_empty());
+        assert_eq!(header.declared_capabilities(), [] as [String; 0]);
         assert_eq!(header.name(), "KAT outlet");
         assert_eq!(header.description_hash, sha(b"KAT outlet description"));
         assert_eq!(

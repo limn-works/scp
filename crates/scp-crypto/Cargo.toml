@@ -5,7 +5,6 @@ description = "Low-level cryptographic anchor (Ed25519 verification, P-256 primi
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
-homepage.workspace = true
 readme = "README.md"
 keywords = ["protocol", "cryptography", "ed25519", "p256", "ml-kem"]
 categories = ["cryptography"]

@@ -36,7 +36,7 @@ pub fn host_failure(method: &str, code: Option<&str>, message: &str) -> Platform
     if code == Some(crate::error_codes::CRYPTO_4006) {
         return PlatformError::KeyNotFound;
     }
-    let code = code.map(|c| format!(" ({c})")).unwrap_or_default();
+    let code = code.map_or_default(|c| format!(" ({c})"));
     PlatformError::CustodyError(format!(
         "KeyCustodyProvider.{method} failed{code}: {message}"
     ))

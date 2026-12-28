@@ -31,7 +31,7 @@ fn the_field_round_trips_and_is_written_as_the_spec_states() -> TestResult {
         ContestedBranches::decode(&[])?,
         ContestedBranches::default()
     );
-    assert!(ContestedBranches::default().encode().is_empty());
+    assert_eq!(ContestedBranches::default().encode(), [] as [u8; 0]);
     let (a, b) = ordered();
     let heads = ascending_heads(4)?;
     let [f0, f1, f2, f3] = <[Vec<u8>; 4]>::try_from(heads).map_err(|_| "four frames")?;

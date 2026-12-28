@@ -919,7 +919,7 @@ mod tests {
     async fn run_stdio_skips_empty_lines() {
         let server = shared_server();
         let output = process_lines(&server, b"\n\n").await;
-        assert!(output.is_empty());
+        assert_eq!(output, [] as [u8; 0]);
     }
 
     #[tokio::test]

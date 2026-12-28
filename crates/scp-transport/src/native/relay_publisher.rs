@@ -458,6 +458,6 @@ mod tests {
             matches!(result, Err(IdentityError::NoRelayBound)),
             "after unbind, no relay remains → fail closed"
         );
-        assert!(adapter.recorded().is_empty());
+        assert_eq!(adapter.recorded(), [] as [(RoutingId, u64, Vec<u8>); 0]);
     }
 }

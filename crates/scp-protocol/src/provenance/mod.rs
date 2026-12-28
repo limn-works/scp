@@ -337,7 +337,7 @@ mod tests {
 
         assert_eq!(provenance.discovery_method, DiscoveryMethod::OutOfBand);
         assert_eq!(provenance.source_type, SourceType::Summary);
-        assert!(provenance.counterparties.is_empty());
+        assert_eq!(provenance.counterparties, [] as [DID; 0]);
     }
 
     #[test]
@@ -550,7 +550,7 @@ mod tests {
             payment_receipt_id: None,
         };
 
-        assert!(provenance.counterparties.is_empty());
+        assert_eq!(provenance.counterparties, [] as [DID; 0]);
         assert!(provenance.purpose.is_none());
         assert!(provenance.chain_path.is_none());
     }

@@ -895,7 +895,7 @@ mod tests {
         // Dave's own update keeping his key changes nothing recorded.
         let commit = self_update(&mut f.dave, LeafNodeParameters::builder().build());
         match decrypt_with_sender_did(&mut f.alice, &commit).unwrap() {
-            DecryptedContent::Commit { members, .. } => assert!(members.rotated().is_empty()),
+            DecryptedContent::Commit { members, .. } => assert_eq!(members.rotated(), []),
             other => panic!("expected a Commit, got {other:?}"),
         }
     }
@@ -1098,7 +1098,7 @@ mod tests {
             crate::group::remove_member(&mut f.alice, last, &EMPTY_BLOCK, &SystemClock).unwrap();
         let change = classify_commit_membership(&received(&mut f.dave, &remove.commit_bytes));
         assert_eq!(change.removed_dids, vec![did("bob")]);
-        assert!(change.added_dids.is_empty());
+        assert_eq!(change.added_dids, [] as [String; 0]);
 
         // A DID with no leaf before the Commit is one AddMember.
         let add = add_member(
@@ -1113,7 +1113,7 @@ mod tests {
             &add.commit.tls_serialize_detached().unwrap(),
         ));
         assert_eq!(change.added_dids, vec![did("erin")]);
-        assert!(change.removed_dids.is_empty());
+        assert_eq!(change.removed_dids, [] as [String; 0]);
         assert_eq!(f.dave.epoch().unwrap(), 6);
     }
 

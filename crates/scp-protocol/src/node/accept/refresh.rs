@@ -663,8 +663,7 @@ impl<E> RefreshRun<E> {
         self.reads = self
             .operator_set
             .as_ref()
-            .map(|set| vec![Vec::new(); set.operators().len()])
-            .unwrap_or_default();
+            .map_or_default(|set| vec![Vec::new(); set.operators().len()]);
     }
 
     /// The digests of the frames taken, for the test that names the set's

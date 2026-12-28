@@ -135,7 +135,7 @@ impl Net {
         Ok(self
             .blobs
             .get(&(url.as_str().to_owned(), query.routing_id))
-            .map(|held| {
+            .map_or_default(|held| {
                 held.iter()
                     .filter(|blob| {
                         query
@@ -145,8 +145,7 @@ impl Net {
                     .take(NODE_PAGE)
                     .cloned()
                     .collect()
-            })
-            .unwrap_or_default())
+            }))
     }
 }
 

@@ -1121,8 +1121,8 @@ async fn conf_024_ucan_delegation_chain() {
     assert_eq!(delegated_token.payload.prf[0], root_cid);
 
     print_step(4, "Verify both tokens have valid signatures");
-    assert!(!root_token.signature.is_empty());
-    assert!(!delegated_token.signature.is_empty());
+    assert_ne!(root_token.signature, [] as [u8; 0]);
+    assert_ne!(delegated_token.signature, [] as [u8; 0]);
 
     println!("  PASS: UCAN delegation chain verified via mint_ucan + compute_cid");
 }
@@ -1377,7 +1377,10 @@ fn conf_030_handle_registration_lookup() {
         handle: "alice".to_owned(),
         type_filter: None,
     });
-    assert!(lookup_after.results.is_empty());
+    assert_eq!(
+        lookup_after.results,
+        [] as [scp_core::discovery::handles::HandleEntry; 0]
+    );
 
     println!("  PASS: Handle registration and lookup verified");
 }
@@ -1404,7 +1407,10 @@ fn conf_031_agent_capability_search() {
         handle: "translator".to_owned(),
         type_filter: None,
     });
-    assert!(!result.results.is_empty());
+    assert_ne!(
+        result.results,
+        [] as [scp_core::discovery::handles::HandleEntry; 0]
+    );
 
     print_step(3, "Deregister removes from search");
     registry.deregister(&HandleDeregisterParams {
@@ -1415,7 +1421,10 @@ fn conf_031_agent_capability_search() {
         handle: "translator".to_owned(),
         type_filter: None,
     });
-    assert!(result_after.results.is_empty());
+    assert_eq!(
+        result_after.results,
+        [] as [scp_core::discovery::handles::HandleEntry; 0]
+    );
 
     println!("  PASS: Agent capability search verified");
 }

@@ -4035,7 +4035,7 @@ mod tests {
         );
         assert_eq!(of(node_sid[&(0, 2)]), vec![b"a2-first".to_vec()]);
         assert_eq!(of(node_sid[&(1, 9)]), vec![raw.clone()]);
-        assert!(of(node_sid[&(1, 5)]).is_empty());
+        assert_eq!(of(node_sid[&(1, 5)]), [] as [Vec<u8>; 0]);
 
         // Downstream: each frame reaches its own peer under the peer's ID.
         send_data(&mut node_sink, node_sid[&(1, 5)], b"to-b5").await;

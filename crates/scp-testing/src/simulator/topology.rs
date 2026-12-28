@@ -100,8 +100,7 @@ impl NetworkTopology {
         let neighbors: Vec<String> = self
             .adjacency
             .get(node)
-            .map(|s| s.iter().cloned().collect())
-            .unwrap_or_default();
+            .map_or_default(|s| s.iter().cloned().collect());
 
         // Remove node from each neighbor's adjacency set.
         for neighbor in &neighbors {
@@ -175,8 +174,7 @@ impl NetworkTopology {
     pub fn reachable_from(&self, node: &str) -> Vec<&str> {
         self.adjacency
             .get(node)
-            .map(|neighbors| neighbors.iter().map(String::as_str).collect())
-            .unwrap_or_default()
+            .map_or_default(|neighbors| neighbors.iter().map(String::as_str).collect())
     }
 
     /// Returns the link configuration for the `from -> to` direction, if the
@@ -306,7 +304,7 @@ mod tests {
     #[test]
     fn reachable_from_unknown_node_returns_empty() {
         let topo = NetworkTopology::new();
-        assert!(topo.reachable_from("ghost").is_empty());
+        assert_eq!(topo.reachable_from("ghost"), [] as [&str; 0]);
     }
 
     #[test]

@@ -403,12 +403,10 @@ pub(crate) async fn trust_create_challenge_on(
             test_cases_json,
             window_secs: u64::from(window_secs),
             context_id,
-            policy: policy
-                .map(|p| scp_core::trust::PolicyPick {
-                    max_retries: p.max_retries,
-                    cooldown_secs: p.cooldown_secs,
-                })
-                .unwrap_or_default(),
+            policy: policy.map_or_default(|p| scp_core::trust::PolicyPick {
+                max_retries: p.max_retries,
+                cooldown_secs: p.cooldown_secs,
+            }),
             evaluator_context_id,
         },
         &invoker,

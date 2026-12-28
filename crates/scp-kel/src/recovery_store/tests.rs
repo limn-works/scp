@@ -1012,7 +1012,10 @@ fn membership_is_read_afresh_on_every_operation() -> TestResult {
     let b = world.device_without_blob();
     let mut set_a = a.open()?;
     let set_b = b.open()?;
-    assert!(run(set_b.read_set())?.pending().is_empty());
+    assert_eq!(
+        run(set_b.read_set())?.pending(),
+        [] as [crate::recovery_store::RecoveryHandle; 0]
+    );
     ceremony(&mut set_a, D1, None, 1)?;
     assert_eq!(
         world.platform.record(),
@@ -2164,7 +2167,10 @@ fn a_stale_platform_read_is_merged_as_read() -> TestResult {
     let set_b = b.open()?;
     b.platform.freeze();
     compose(&mut a.open()?, D1, None)?;
-    assert!(run(set_b.read_set())?.pending().is_empty());
+    assert_eq!(
+        run(set_b.read_set())?.pending(),
+        [] as [crate::recovery_store::RecoveryHandle; 0]
+    );
     b.platform.thaw();
     assert_eq!(
         run(set_b.read_set()).err(),

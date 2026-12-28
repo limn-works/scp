@@ -5373,7 +5373,7 @@ mod tests {
             .sign(&handle, b"still stored")
             .await
             .expect("the second object's handle must still name a stored key");
-        assert!(handles_of(&first).await.is_empty());
+        assert_eq!(handles_of(&first).await, [] as [KeyHandle; 0]);
         let reopened = FileKeyCustody::open(&path, "pw", tokio::runtime::Handle::current())
             .await
             .unwrap();

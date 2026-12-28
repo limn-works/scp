@@ -2057,7 +2057,7 @@ impl CoreFields {
         if !serves_node {
             return;
         }
-        *pending = previous.as_deref().map(relay_url_set).unwrap_or_default();
+        *pending = previous.as_deref().map_or_default(relay_url_set);
         if slot.is_some() {
             *slot = previous;
         }
@@ -2291,8 +2291,7 @@ impl CoreFields {
         self.relay_urls
             .lock()
             .ok()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+            .map_or_default(|guard| guard.clone())
     }
 
     /// Returns the bridge's relay set, sorted, as the relay set of a context
@@ -2314,8 +2313,7 @@ impl CoreFields {
             .read()
             .map_err(|_| TransportLockError::Poisoned)?
             .as_ref()
-            .map(|manager| manager.relay_urls())
-            .unwrap_or_default())
+            .map_or_default(|manager| manager.relay_urls()))
     }
 
     /// Returns `true` if any relay URL is currently registered.

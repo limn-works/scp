@@ -4054,7 +4054,7 @@ fn walk_does_not_record_a_macro_emitting_only_an_unregistered_impl() -> Result<(
     }
     outcome!(Reply);";
     let scan = scan_fixture(src)?;
-    assert!(scan.impl_macros.is_empty());
+    assert_eq!(scan.impl_macros, [] as [UnparsedRegion; 0]);
     Ok(())
 }
 
@@ -4069,7 +4069,7 @@ fn walk_passes_a_test_only_macro_holding_a_registered_impl() -> Result<(), Strin
     let scan = scan_fixture(
         "#[cfg(test)] mod tests { macro_rules! fake_store { () => { impl Storage for Fake {} }; } }",
     )?;
-    assert!(scan.impl_macros.is_empty());
+    assert_eq!(scan.impl_macros, [] as [UnparsedRegion; 0]);
     Ok(())
 }
 
@@ -4083,7 +4083,7 @@ fn walk_passes_a_production_macro_holding_no_registered_impl() -> Result<(), Str
         };
     }";
     let scan = scan_fixture(src)?;
-    assert!(scan.impl_macros.is_empty());
+    assert_eq!(scan.impl_macros, [] as [UnparsedRegion; 0]);
     Ok(())
 }
 
@@ -4092,7 +4092,7 @@ fn walk_records_a_generated_include_as_unparsed() -> Result<(), String> {
     let scan = scan_fixture("include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));")?;
     let files: Vec<&str> = scan.unparsed.iter().map(|r| r.file.as_str()).collect();
     assert_eq!(files, vec!["fixture.rs"]);
-    assert!(scan.impls.is_empty());
+    assert_eq!(scan.impls, [] as [ImplRecord; 0]);
     Ok(())
 }
 

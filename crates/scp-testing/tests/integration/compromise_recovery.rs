@@ -447,7 +447,10 @@ async fn recovery_result_with_rejoin_context() {
     // ctx-rejoin goes to pending_rejoin but UCAN + KeyPackage still succeed,
     // so it also appears in completed_contexts.
     assert!(result.pending_rejoin.contains(&"ctx-rejoin".to_owned()));
-    assert!(result.failed_contexts.is_empty());
+    assert_eq!(
+        result.failed_contexts,
+        [] as [(String, RecoveryStepError); 0]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -706,9 +709,12 @@ async fn recovery_with_no_contexts() {
         .await
         .unwrap();
 
-    assert!(result.completed_contexts.is_empty());
-    assert!(result.failed_contexts.is_empty());
-    assert!(result.pending_rejoin.is_empty());
+    assert_eq!(result.completed_contexts, [] as [String; 0]);
+    assert_eq!(
+        result.failed_contexts,
+        [] as [(String, RecoveryStepError); 0]
+    );
+    assert_eq!(result.pending_rejoin, [] as [String; 0]);
     assert!(result.key_rotation_completed);
     assert!(result.contacts_notified);
     assert!(result.completed_at >= result.initiated_at);

@@ -1777,7 +1777,7 @@ mod tests {
     async fn load_grace_entries_empty_returns_empty() {
         let store = make_store();
         let loaded = store.load_grace_entries("ctx-1").await.unwrap();
-        assert!(loaded.is_empty());
+        assert_eq!(loaded, [] as [scp_mls::epoch_grace::GraceEntry; 0]);
     }
 
     #[tokio::test]
@@ -1816,7 +1816,7 @@ mod tests {
         assert_eq!(deleted, 5);
 
         let loaded = store.load_grace_entries("ctx-1").await.unwrap();
-        assert!(loaded.is_empty());
+        assert_eq!(loaded, [] as [scp_mls::epoch_grace::GraceEntry; 0]);
     }
 
     #[tokio::test]
@@ -1835,7 +1835,7 @@ mod tests {
         store.delete_context("ctx-1").await.unwrap();
 
         let loaded = store.load_grace_entries("ctx-1").await.unwrap();
-        assert!(loaded.is_empty());
+        assert_eq!(loaded, [] as [scp_mls::epoch_grace::GraceEntry; 0]);
     }
 
     #[tokio::test]

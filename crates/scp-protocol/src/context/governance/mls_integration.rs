@@ -910,7 +910,7 @@ mod tests {
         let coordinator = EpochCoordinator::new();
         assert_eq!(coordinator.record_count(), 0);
         assert!(coordinator.last_record().is_none());
-        assert!(coordinator.records().is_empty());
+        assert_eq!(coordinator.records(), []);
     }
 
     #[test]
@@ -929,7 +929,7 @@ mod tests {
         let mls_members = vec![alice(), bob(), carol()];
 
         let issues = check_consistency(&gov_members, &mls_members, Some(5), Some(5));
-        assert!(issues.is_empty());
+        assert_eq!(issues, [] as [ConsistencyCheck; 0]);
     }
 
     #[test]
@@ -990,7 +990,7 @@ mod tests {
 
         // No epoch info available -- should not report epoch issues.
         let issues = check_consistency(&gov_members, &mls_members, None, None);
-        assert!(issues.is_empty());
+        assert_eq!(issues, [] as [ConsistencyCheck; 0]);
     }
 
     #[test]
@@ -1000,10 +1000,10 @@ mod tests {
 
         // Only one side has epoch info -- should not report epoch issues.
         let issues_a = check_consistency(&gov_members, &mls_members, Some(5), None);
-        assert!(issues_a.is_empty());
+        assert_eq!(issues_a, [] as [ConsistencyCheck; 0]);
 
         let issues_b = check_consistency(&gov_members, &mls_members, None, Some(5));
-        assert!(issues_b.is_empty());
+        assert_eq!(issues_b, [] as [ConsistencyCheck; 0]);
     }
 
     // -----------------------------------------------------------------------
@@ -1106,7 +1106,7 @@ mod tests {
         )];
 
         let invalidated = proposals_invalidated_by_reset(&proposals, 5);
-        assert!(invalidated.is_empty());
+        assert_eq!(invalidated, [] as [[u8; 32]; 0]);
     }
 
     #[test]
@@ -1120,7 +1120,7 @@ mod tests {
         )];
 
         let invalidated = proposals_invalidated_by_reset(&proposals, 5);
-        assert!(invalidated.is_empty());
+        assert_eq!(invalidated, [] as [[u8; 32]; 0]);
     }
 
     #[test]
@@ -1140,7 +1140,7 @@ mod tests {
     #[test]
     fn reset_with_empty_proposals_returns_empty() {
         let invalidated = proposals_invalidated_by_reset(&[], 5);
-        assert!(invalidated.is_empty());
+        assert_eq!(invalidated, [] as [[u8; 32]; 0]);
     }
 
     // -----------------------------------------------------------------------
@@ -1366,7 +1366,7 @@ mod tests {
         let mls_members = vec![alice(), carol()];
 
         let issues = check_consistency(&gov_members, &mls_members, Some(6), Some(6));
-        assert!(issues.is_empty());
+        assert_eq!(issues, [] as [ConsistencyCheck; 0]);
     }
 
     #[test]
@@ -1390,7 +1390,7 @@ mod tests {
         let gov_members = vec![alice(), bob(), carol()];
         let mls_members = vec![alice(), bob(), carol()];
         let issues = check_consistency(&gov_members, &mls_members, Some(5), Some(5));
-        assert!(issues.is_empty());
+        assert_eq!(issues, [] as [ConsistencyCheck; 0]);
     }
 
     // -----------------------------------------------------------------------

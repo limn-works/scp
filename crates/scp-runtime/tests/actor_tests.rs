@@ -499,8 +499,7 @@ impl scp_runtime_core::context::persistence::ContextPersistence for RecordingPer
     ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
         Ok(self
             .last_snapshot()
-            .map(|s| vec![s.context_id.clone()])
-            .unwrap_or_default())
+            .map_or_default(|s| vec![s.context_id.clone()]))
     }
 }
 
@@ -1462,8 +1461,7 @@ impl scp_runtime_core::context::persistence::ContextPersistence for FailFirstExp
         Ok(self
             .last
             .load_full()
-            .map(|s| vec![s.context_id.clone()])
-            .unwrap_or_default())
+            .map_or_default(|s| vec![s.context_id.clone()]))
     }
 }
 

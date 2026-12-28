@@ -229,7 +229,7 @@ fn a_chattering_node_is_dropped_at_the_page_deadline() -> TestResult {
     timer.advance(PAGE_DEADLINE.saturating_sub(SLOW));
     assert_eq!(timer.run(), 1);
     assert_eq!(interval_sleeps(&timer), 1, "the page passed its deadline");
-    assert!(timer.failures().is_empty());
+    assert_eq!(timer.failures(), [] as [scp_client::NodeListReadError; 0]);
     assert_eq!(locked(&node.closes).len(), 1);
     timer.advance(INTERVAL);
     assert_eq!(timer.run(), 1);
@@ -268,6 +268,6 @@ fn a_slow_node_is_dropped_at_the_walk_deadline() -> TestResult {
     assert_eq!(node.queries(), 5);
     assert!(SLOW * 4 < WALK_DEADLINE && SLOW * 5 > WALK_DEADLINE);
     assert_eq!(interval_sleeps(&timer), 1);
-    assert!(timer.failures().is_empty());
+    assert_eq!(timer.failures(), [] as [scp_client::NodeListReadError; 0]);
     Ok(())
 }

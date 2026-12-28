@@ -90,7 +90,10 @@ fn a_current_leaf_adds_a_current_leaf_and_removes_a_stale_one() -> TestResult {
         created: Some(vec![x.identifier, x.identifier]),
         ..receivers.next_commit()
     })?;
-    assert!(derived.is_empty());
+    assert_eq!(
+        derived,
+        [] as [scp_event_log::payload::KeyPositionRecordedPayload; 0]
+    );
     assert_eq!(receivers.position(&x.identifier)?, before);
     Ok(())
 }

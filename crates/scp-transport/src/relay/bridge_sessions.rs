@@ -632,8 +632,7 @@ impl SessionTable {
         let keys: Vec<u64> = self
             .conn_sessions
             .get(&conn)
-            .map(|keys| keys.iter().copied().collect())
-            .unwrap_or_default();
+            .map_or_default(|keys| keys.iter().copied().collect());
         let mut out = Vec::new();
         for key in keys {
             if let Some(session) = self.remove(key) {

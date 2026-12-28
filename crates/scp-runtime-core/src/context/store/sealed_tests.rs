@@ -329,7 +329,7 @@ fn node_sees_only_ciphertext() -> TestResult {
     store.put(ObjectKind::MlsState, "group", marker)?;
 
     let open_bytes = file_bytes(&fixture.path);
-    assert!(!open_bytes.is_empty());
+    assert_ne!(open_bytes, [] as [u8; 0]);
     for needle in [
         &marker[..],
         name.as_bytes(),
@@ -1198,7 +1198,10 @@ fn delete_prefix_reaches_disk() -> TestResult {
     assert_eq!(store.delete_prefix(ObjectKind::Chain, "a/")?, 2);
     drop(store);
     let (_, store) = reopen(&fixture.path, &[(fixture.wrap0, fixture.key0)])?;
-    assert!(store.list_names(ObjectKind::Chain, "a/")?.is_empty());
+    assert_eq!(
+        store.list_names(ObjectKind::Chain, "a/")?,
+        [] as [String; 0]
+    );
     assert_eq!(store.list_names(ObjectKind::Chain, "b/")?, ["b/0"]);
     Ok(())
 }
@@ -1214,7 +1217,10 @@ fn delete_prefix_after_rotate_reaches_disk() -> TestResult {
     assert_eq!(store.delete_prefix(ObjectKind::Chain, "a/")?, 1);
     drop(store);
     let (_, store) = reopen(&fixture.path, &[(wrap1, key1)])?;
-    assert!(store.list_names(ObjectKind::Chain, "a/")?.is_empty());
+    assert_eq!(
+        store.list_names(ObjectKind::Chain, "a/")?,
+        [] as [String; 0]
+    );
     Ok(())
 }
 

@@ -172,7 +172,7 @@ mod tests {
     fn transport_config_default_values() {
         let config = TransportConfig::default();
         assert_eq!(config.profile, TransportProfile::platform_default());
-        assert!(config.relay_urls.is_empty());
+        assert_eq!(config.relay_urls, [] as [String; 0]);
         assert!(config.bootstrap_domain.is_none());
         assert_eq!(config.dedup_cache_size, 10_000);
         assert_eq!(config.dedup_cache_ttl, Duration::from_hours(24));
@@ -224,7 +224,7 @@ mod tests {
     #[test]
     fn transport_config_with_bootstrap_domain_sets_domain() {
         let config = TransportConfig::with_bootstrap_domain("example.com".to_owned());
-        assert!(config.relay_urls.is_empty());
+        assert_eq!(config.relay_urls, [] as [String; 0]);
         assert_eq!(config.bootstrap_domain.as_deref(), Some("example.com"));
     }
 }

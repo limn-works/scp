@@ -784,7 +784,10 @@ async fn the_removed_member_discards_its_rotation_state_and_records_no_rotation(
         .await
         .expect("seed Bob's rotation");
     let seeded = bob.store.snapshot(ctx).expect("the seed persisted");
-    assert!(!seeded.pseudonym_rotation.query_only.is_empty());
+    assert_ne!(
+        seeded.pseudonym_rotation.query_only,
+        [] as [scp_runtime_core::context::actor::pseudonym_rotation::QueryOnlyRoutingId; 0]
+    );
     assert!(seeded.pseudonym_rotation.announce_pending());
 
     let remove = alice

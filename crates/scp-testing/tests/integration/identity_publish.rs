@@ -507,7 +507,10 @@ async fn publish_segments_the_chain_to_every_entry() -> TestResult {
             .all(|entry| entry.result == EntryResult::Accepted)
     );
     assert!(outcome.fallback_reached);
-    assert!(outcome.discarded_own.is_empty());
+    assert_eq!(
+        outcome.discarded_own,
+        [] as [scp_identity::network::DiscardedOwnEvent; 0]
+    );
     for serving in [&a, &b] {
         let frames = held_frames(serving, &log).await?;
         let shape: Vec<(u64, usize)> = frames
@@ -893,7 +896,10 @@ async fn non_conforming_node_is_not_sent_the_frame_again() -> TestResult {
         result_of(&first, &lying.url()),
         Some(EntryResult::Failed { code: 4044 })
     );
-    assert!(first.discarded_own.is_empty());
+    assert_eq!(
+        first.discarded_own,
+        [] as [scp_identity::network::DiscardedOwnEvent; 0]
+    );
     assert_eq!(lying.publishes_received(), 1);
     let second = setup.net.publish(&log.identifier, log.units()).await?;
     assert_eq!(
@@ -902,7 +908,10 @@ async fn non_conforming_node_is_not_sent_the_frame_again() -> TestResult {
             reason: NotSentReason::NonConforming
         })
     );
-    assert!(second.discarded_own.is_empty());
+    assert_eq!(
+        second.discarded_own,
+        [] as [scp_identity::network::DiscardedOwnEvent; 0]
+    );
     assert_eq!(lying.publishes_received(), 1);
     Ok(())
 }

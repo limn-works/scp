@@ -893,7 +893,7 @@ fn walks_query_the_service_record_address() -> TestResult {
     let _ = settle_resolved(&read_over(&nodes, &nodes)?, &net, None)?;
     let routing = svc_routing(&identity()?.identifier);
     let queries = net.queries()?;
-    assert!(!queries.is_empty());
+    assert_ne!(queries, [] as [(String, PageQuery); 0]);
     assert!(queries.iter().all(|(_, query)| query.routing_id == routing));
     Ok(())
 }

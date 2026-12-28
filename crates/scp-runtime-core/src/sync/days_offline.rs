@@ -1164,11 +1164,11 @@ mod tests {
 
         let delta = compute_delta(&old, &new).unwrap();
 
-        assert!(delta.membership_changes.is_empty());
+        assert_eq!(delta.membership_changes, [] as [MembershipChange; 0]);
         assert!(delta.role_definition_changes.is_empty());
-        assert!(delta.removed_role_definitions.is_empty());
-        assert!(delta.added_outlets.is_empty());
-        assert!(delta.removed_outlets.is_empty());
+        assert_eq!(delta.removed_role_definitions, [] as [String; 0]);
+        assert_eq!(delta.added_outlets, [] as [String; 0]);
+        assert_eq!(delta.removed_outlets, [] as [String; 0]);
         assert!(!delta.params_changed);
         assert_eq!(delta.events_added, 0);
         assert_eq!(delta.from_sequence, 1);

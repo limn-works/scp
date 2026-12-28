@@ -299,7 +299,10 @@ fn parse_tbs_accepts_the_shapes_rfc_5280_allows() -> TestResult {
     assert!(!tbs.has_unrecognised_critical_extension());
 
     fields.trailing.clear();
-    assert!(parse_tbs(&fields.der())?.extensions.is_empty());
+    assert_eq!(
+        parse_tbs(&fields.der())?.extensions,
+        [] as [crate::trust::device_attestation::x509::Extension; 0]
+    );
     Ok(())
 }
 

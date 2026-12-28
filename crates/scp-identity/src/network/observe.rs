@@ -601,8 +601,7 @@ where
         let own_nodes = self.own_nodes(identifier).await?;
         let fallback = self
             .adopted_list()
-            .map(|list| fallback_excluding(&list, &own_nodes))
-            .unwrap_or_default();
+            .map_or_default(|list| fallback_excluding(&list, &own_nodes));
         let routing = routing_id(RoutingKind::KeyEvents, identifier);
         let mut walks: Vec<PageWalk<C::Error>> = distinct(own_nodes.into_iter().chain(fallback))
             .into_iter()

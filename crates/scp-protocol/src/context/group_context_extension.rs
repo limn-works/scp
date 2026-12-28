@@ -1717,7 +1717,7 @@ mod tests {
         assert_eq!(ext.creator_did, creator());
         assert_eq!(ext.context_mode, 1); // Broadcast
         assert_eq!(ext.ceiling_policy, 1); // Governed
-        assert!(ext.parent_context_ids.is_empty());
+        assert_eq!(ext.parent_context_ids, [] as [String; 0]);
         assert!(ext.parent_governance_hash.is_none());
     }
 

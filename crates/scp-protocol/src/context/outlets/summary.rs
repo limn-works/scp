@@ -202,7 +202,7 @@ mod tests {
     #[test]
     fn generate_summary_empty_events() {
         let summary = generate_summary(&[]);
-        assert!(summary.participant_dids.is_empty());
+        assert_eq!(summary.participant_dids, [] as [DID; 0]);
         assert!(summary.message_count_per_participant.is_empty());
         assert!(summary.first_event_at.is_none());
         assert!(summary.last_event_at.is_none());

@@ -354,11 +354,7 @@ impl CounterVerdict {
         };
         let (presented, staged) = Self::consume_on(value, records);
         presented.counters.exhaustion().map_or_else(
-            || {
-                Ok(staged
-                    .map(|staged| staged.into_parts().0)
-                    .unwrap_or_default())
-            },
+            || Ok(staged.map_or_default(|staged| staged.into_parts().0)),
             Err,
         )
     }

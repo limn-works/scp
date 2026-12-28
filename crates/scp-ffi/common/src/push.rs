@@ -1035,7 +1035,10 @@ mod tests {
         assert_eq!(codes, expected);
         let unrestored = failures[4].view();
         assert_eq!(unrestored.context_ids, vec!["a".to_owned(), "b".to_owned()]);
-        assert!(unrestored.context_failures.is_empty());
+        assert_eq!(
+            unrestored.context_failures,
+            [] as [WakeContextFailureView; 0]
+        );
         let pull = failures[7].view();
         assert_eq!(pull.code, error_codes::TRANS_5093);
         assert_eq!(pull.context_ids, vec!["c1".to_owned(), "c2".to_owned()]);
@@ -1055,7 +1058,7 @@ mod tests {
             "one entry per failure, sorted by context"
         );
         assert!(pull.context_failures[0].message.contains("wss://r"));
-        assert!(failures[0].view().context_ids.is_empty());
+        assert_eq!(failures[0].view().context_ids, [] as [String; 0]);
     }
 
     /// Each per-context failure carries its own registered code.

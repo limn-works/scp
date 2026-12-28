@@ -153,10 +153,10 @@ async fn resolve_returns_outcome_with_every_field() -> TestResult {
     sorted.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     assert_eq!(outcome.sources.nodes_reached, sorted);
     assert_eq!(outcome.sources.exhausted, sorted);
-    assert!(outcome.sources.unexhausted.is_empty());
+    assert_eq!(outcome.sources.unexhausted, [] as [scp_did::NodeUrl; 0]);
     assert_eq!(outcome.sources.head_provenance, HeadProvenance::FloorRead);
     assert_eq!(outcome.residue, 0);
-    assert!(outcome.unadopted_heads.is_empty());
+    assert_eq!(outcome.unadopted_heads, [] as [[u8; 32]; 0]);
     Ok(())
 }
 
@@ -391,8 +391,8 @@ async fn resolve_all_nodes_fail_returns_cached_confirmed() -> TestResult {
     assert_eq!(outcome.verdict, ResolutionVerdict::Confirmed);
     let state = outcome.key_state.as_ref().ok_or("no cached state")?;
     assert_eq!(state.head_digest(), log.head);
-    assert!(outcome.sources.nodes_reached.is_empty());
-    assert!(outcome.sources.exhausted.is_empty());
+    assert_eq!(outcome.sources.nodes_reached, [] as [scp_did::NodeUrl; 0]);
+    assert_eq!(outcome.sources.exhausted, [] as [scp_did::NodeUrl; 0]);
     assert_eq!(outcome.sources.head_provenance, HeadProvenance::FloorRead);
     Ok(())
 }
@@ -543,13 +543,22 @@ async fn kel_read_reports_fork_once_across_restart() -> TestResult {
             branch_head: branch.head,
         }]
     );
-    assert!(net.take_fork_reports(&log.identifier).await?.is_empty());
+    assert_eq!(
+        net.take_fork_reports(&log.identifier).await?,
+        [] as [crate::network::resolve::IdentityForkObserved; 0]
+    );
     net.resolve(&log.identifier).await?;
-    assert!(net.take_fork_reports(&log.identifier).await?.is_empty());
+    assert_eq!(
+        net.take_fork_reports(&log.identifier).await?,
+        [] as [crate::network::resolve::IdentityForkObserved; 0]
+    );
     drop(net);
     let again = restarted(&source, store).await?;
     again.resolve(&log.identifier).await?;
-    assert!(again.take_fork_reports(&log.identifier).await?.is_empty());
+    assert_eq!(
+        again.take_fork_reports(&log.identifier).await?,
+        [] as [crate::network::resolve::IdentityForkObserved; 0]
+    );
     Ok(())
 }
 
@@ -650,7 +659,10 @@ async fn fork_report_returns_after_eviction_and_reserve() -> TestResult {
             branch_head: h.head,
         }]
     );
-    assert!(net.take_fork_reports(&log.identifier).await?.is_empty());
+    assert_eq!(
+        net.take_fork_reports(&log.identifier).await?,
+        [] as [crate::network::resolve::IdentityForkObserved; 0]
+    );
     Ok(())
 }
 

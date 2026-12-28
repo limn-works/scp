@@ -824,7 +824,7 @@ mod tests {
         assert!(result.ucans_reissued);
         assert!(result.old_key_destroyed);
         assert_eq!(result.updated_contexts.len(), 2);
-        assert!(result.failed_contexts.is_empty());
+        assert_eq!(result.failed_contexts, [] as [String; 0]);
         assert!(result.failure_reason.is_none());
         assert!(result.completed_at >= result.initiated_at);
     }
@@ -843,8 +843,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(result.updated_contexts.is_empty());
-        assert!(result.failed_contexts.is_empty());
+        assert_eq!(result.updated_contexts, [] as [String; 0]);
+        assert_eq!(result.failed_contexts, [] as [String; 0]);
         assert!(result.ucans_reissued);
         assert!(result.old_key_destroyed);
     }

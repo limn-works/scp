@@ -367,10 +367,7 @@ fn names_any(tokens: TokenStream, names: &BTreeSet<String>) -> bool {
 }
 
 fn last_ident(path: &syn::Path) -> String {
-    path.segments
-        .last()
-        .map(|s| s.ident.to_string())
-        .unwrap_or_default()
+    path.segments.last().map_or_default(|s| s.ident.to_string())
 }
 
 fn type_label(ty: &syn::Type) -> String {
