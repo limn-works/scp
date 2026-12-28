@@ -23,3 +23,7 @@
 "\x00\x00\x80\x25"
 "\x00\x00\x00\x00"
 "\x00\x00\x00\x01"
+# BE32 lengths of a Commit side's signatures field: the bound, 502,532,
+# and one over it.
+"\x00\x07\xab\x04"
+"\x00\x07\xab\x05"

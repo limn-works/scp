@@ -5324,7 +5324,8 @@ def emit_founding_region_and_close() -> dict:
         + mls_opaque(fixture_digest("encrypted sender data"))
         + mls_opaque(sha256(b"SCP test vector private message ciphertext") * 2)
     )
-    side = bytes(12)
+    # welcome, reseat_request, rejoin_proofs and signatures, all empty.
+    side = bytes(16)
     item = b"\x03" + u32(len(side)) + side + u32(len(mls)) + mls
     item_hash_3 = sha256(b"SCP-CONTEXT-ITEM-V1:", b"\x10", item)
     entry_digest_3 = sha256(
@@ -5374,8 +5375,8 @@ def emit_founding_region_and_close() -> dict:
     read_item = rest[4 : 4 + item_len]
     read_key = rest[4 + item_len : 36 + item_len]
     read_index = int.from_bytes(rest[36 + item_len : 40 + item_len], "big")
-    assert read_item[0] == 3 and read_item[1:5] == u32(12)
-    read_mls = read_item[21:]
+    assert read_item[0] == 3 and read_item[1:5] == u32(16)
+    read_mls = read_item[25:]
     assert read_mls[:4] == b"\x00\x01\x00\x02" and read_mls[4] == 32
     read_group, read_epoch = read_mls[5:37], int.from_bytes(read_mls[37:45], "big")
     assert read_mls[45] == 0x03
@@ -5886,7 +5887,7 @@ def emit_submissions() -> None:
 
     # --- Vector 115: a kind-0x01 Commit's side and ad, class 3, sender_seq 1.
     welcome = b"SCP test vector welcome"
-    commit_side = u32(len(welcome)) + welcome + u32(0) + u32(0)
+    commit_side = u32(len(welcome)) + welcome + u32(0) + u32(0) + u32(0)
     emit_hex("vector_115.commit.side", commit_side)
     emit_hex("vector_115.commit.side_hash", sha256(commit_side))
     emit_hex(
