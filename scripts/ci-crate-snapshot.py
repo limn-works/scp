@@ -343,15 +343,27 @@ def cargo_home() -> Path:
     return Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo").resolve()
 
 
-def unit_hashes(messages: str) -> tuple[set[str], set[str]]:
-    """The hash cargo gave each unit its JSON messages name: the workspace's, and third parties'."""
+def patched_directories(root: Path) -> list[str]:
+    """The directories of this checkout that a `[patch]` in the root manifest puts in place of a third-party crate."""
+    tables = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8")).get("patch", {}).values()
+    entries = [entry for table in tables for entry in table.values() if isinstance(entry, dict)]
+    return sorted({PurePosixPath(entry["path"]).as_posix() for entry in entries if "path" in entry})
+
+
+def unit_hashes(messages: str, patched: tuple[str, ...] = ()) -> tuple[set[str], set[str]]:
+    """The hash cargo gave each unit its JSON messages name: the workspace's, and third parties'.
+
+    A crate in one of the `patched` directories counts as third-party. Crates of a registry
+    or a repository build on it, so it belongs in the archive that holds them, dated as they are.
+    """
     ours, theirs = set(), set()
     for line in messages.splitlines():
         if not line.startswith("{"):
             continue
         message = json.loads(line)
         # A workspace member's id is a path, and a dependency's names a registry or a repository.
-        found = ours if str(message.get("package_id", "path+")).startswith("path+") else theirs
+        package = str(message.get("package_id", "path+"))
+        found = ours if package.startswith("path+") and not package.startswith(patched) else theirs
         for path in [*message.get("filenames", ()), message.get("out_dir", "")]:
             # `libserde-<hash>.rlib` and `build/ring-<hash>/out`, or `build/ring/<hash>/out`.
             found |= set(re.findall(r"(?<![0-9a-f])[0-9a-f]{16}(?![0-9a-f])", path))
@@ -557,7 +569,8 @@ def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None
             if built.returncode:
                 print(f"::error::{command.argv[0]} exited {built.returncode}")
                 return 1
-        ours, theirs = unit_hashes(messages.read_text(encoding="utf-8")) if messages else (set(), set())
+        patched = tuple(f"path+{(root / directory).as_uri()}#" for directory in patched_directories(root))
+        ours, theirs = unit_hashes(messages.read_text(encoding="utf-8"), patched) if messages else (set(), set())
     if tree:
         files = tree_files((root / tree).resolve(), scripted)
     else:
@@ -977,6 +990,19 @@ def date_files(root: Path, recorded: dict[str, str]) -> set[str]:
     return changed
 
 
+def date_patched(root: Path, recorded: dict[str, str]) -> None:
+    """Date each patched crate now when it differs from the one the third-party units were built with.
+
+    `date_files` compared it with the pull request's archive, which holds no unit of it.
+    """
+    current, directories = tracked_blobs(root), patched_directories(root)
+    now = time.time()
+    for directory in unchanged_files(recorded, current, directories)[1]:
+        for path in current:
+            if path.startswith(f"{directory}/") and (root / path).is_file() and not (root / path).is_symlink():
+                os.utime(root / path, (now, now))
+
+
 def dependents(root: Path, changed: set[str]) -> set[str]:
     """The package directories in `changed`, and each whose library or binary builds on one of them."""
     tables = ("dependencies", "build-dependencies")
@@ -1071,14 +1097,17 @@ def restore(root: Path, archives: str, name: str) -> bool:
             archive, manifest = fetched[chosen]
             complete = manifest.get("complete")
             unpack(archive, root)
+            third_party = manifest
             if chosen == PULL_REQUEST and MAIN in fetched:
                 archive, below = fetched[MAIN]
                 # An archive that does not list our units could bring back one built from other sources.
                 if below.get("complete") and "ours" in below:
                     unpack(archive, root, without=frozenset(below["ours"]))
                     complete = True
+                    third_party = below
             date_units(root, manifest.get("ours", []))
             changed = date_files(root, manifest["files"])
+            date_patched(root, third_party["files"])
     # Every file keeps its checkout date until `date_files`, so a failure at any point
     # before it leaves cargo to rebuild each crate, and the job is only slower.
     except Exception as error:  # noqa: BLE001
