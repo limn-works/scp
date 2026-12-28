@@ -3057,6 +3057,45 @@ mod tests {
         assert_eq!(stored_signer(&owned.mls_group), (old_key, 0));
     }
 
+    /// Rewrites every `bin` in `value` as an array of integers, the form
+    /// snapshots stored their buffers in before `stored_bytes`.
+    fn bins_to_arrays(value: &mut rmpv::Value) {
+        match value {
+            rmpv::Value::Binary(bytes) => {
+                *value = rmpv::Value::Array(bytes.iter().map(|b| (*b).into()).collect());
+            }
+            rmpv::Value::Array(items) => items.iter_mut().for_each(bins_to_arrays),
+            rmpv::Value::Map(fields) => fields.iter_mut().for_each(|(_, v)| bins_to_arrays(v)),
+            _ => {}
+        }
+    }
+
+    /// A native snapshot stored with its buffers as arrays of integers restores
+    /// the same group, signer and pending signers as one stored now.
+    #[tokio::test]
+    async fn native_snapshot_stored_as_integer_arrays_restores() {
+        let ctx_id = make_context_id();
+        let (state, _path_key) = context_with_pending_path_commit(&ctx_id).await;
+        let exported = state.export_crypto_state(Vec::new(), Vec::new()).unwrap();
+        let mut value: rmpv::Value = rmp_serde::from_slice(&exported).unwrap();
+        bins_to_arrays(&mut value);
+        let arrays = rmp_serde::to_vec_named(&value).unwrap();
+        assert!(arrays.len() > exported.len());
+
+        let (now, _) = NodeMlsFactory::build_restored_owned(&ctx_id, &exported).unwrap();
+        let (old, _) = NodeMlsFactory::build_restored_owned(&ctx_id, &arrays).unwrap();
+        assert_eq!(
+            old.mls_group.epoch().unwrap(),
+            now.mls_group.epoch().unwrap()
+        );
+        assert_eq!(stored_signer(&old.mls_group), stored_signer(&now.mls_group));
+        assert!(old.mls_group.inner().unwrap().pending_commit().is_some());
+        let storage = |group: &scp_mls::group::ScpMlsGroup| {
+            group.provider().storage().values().read().unwrap().clone()
+        };
+        assert!(storage(&old.mls_group) == storage(&now.mls_group));
+    }
+
     /// A native snapshot without the `pending_signer_bytes` field does not
     /// restore: the field is required, so no stored form drops it silently.
     #[test]
