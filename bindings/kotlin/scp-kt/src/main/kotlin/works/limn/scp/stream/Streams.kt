@@ -117,6 +117,7 @@ class ColdStreamFactory(
      * ends after a page shorter than [pageSize], or after a page that holds no event past the
      * last sequence emitted, so a bridge answer that does not move forward, such as the bridge's
      * `LogSummary` event for a log with no stored events, ends the flow instead of repeating.
+     * The flow emits no event [filter] excludes, the bridge's `LogSummary` event included.
      *
      * @param handle Handle from context create or join.
      * @param filter Narrows the log; the flow sets `limit` and `after_sequence` itself.
@@ -148,12 +149,26 @@ internal fun pagedEventLog(
             val page = query(eventLogPageFilterJson(filter, cursor, pageSize))
             val after = cursor
             val fresh = if (after == null) page else page.filter { it.sequence > after }
-            fresh.forEach { emit(it) }
+            // The bridge's fallback answers a query whose filter matches no stored event with
+            // one `LogSummary` event, whatever the filter names, so each event is checked
+            // against the caller's filter before it is emitted.
+            fresh.filter(filter::admits).forEach { emit(it) }
             if (fresh.isNotEmpty()) cursor = fresh.maxOf { it.sequence }
             more = fresh.isNotEmpty() && page.size >= pageSize
         }
     }
 }
+
+/**
+ * `true` when [event] meets every field this filter sets: [EventLogStreamFilter.eventType],
+ * [EventLogStreamFilter.actorDid], and the exclusive bounds [EventLogStreamFilter.afterSequence]
+ * and [EventLogStreamFilter.beforeSequence], the way the bridge's `event_log_query` applies them.
+ */
+internal fun EventLogStreamFilter.admits(event: Event): Boolean =
+    (eventType == null || event.eventType == eventType) &&
+        (actorDid == null || event.actorDid == actorDid) &&
+        (afterSequence == null || event.sequence > afterSequence) &&
+        (beforeSequence == null || event.sequence < beforeSequence)
 
 /**
  * The `event_log_query` filter JSON for one page: [filter]'s fields, `after_sequence` set to
