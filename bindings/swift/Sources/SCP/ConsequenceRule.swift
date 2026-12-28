@@ -409,6 +409,12 @@ public extension ContextParams {
     /// with `ScpError.Validation` code `SCP-VALID-7005` (construction.md M2);
     /// no default ceiling replaces it.
     ///
+    /// `nodeList` is the genesis member `node_list` (spec 05 §5.12.3.5),
+    /// encoded to `nodeListJson`; `nil`, the default, founds a context whose
+    /// member is `null`. A list that breaks a rule of spec 09 §9.6.3 makes
+    /// the create fail with `ScpError.Validation` and the rule's code, which
+    /// ``ContextNodeList`` lists.
+    ///
     /// - Throws: `EncodingError` or ``ScpError`` if a typed value cannot be
     ///   serialized.
     init(
@@ -429,10 +435,12 @@ public extension ContextParams {
         consequenceRules: [ConsequenceRule]?,
         allowAutomaticAccessRevocation: Bool,
         capabilityRequirements: [CapabilityRequirement]? = nil,
-        pseudonymRotation: PseudonymRotationPolicy? = nil
+        pseudonymRotation: PseudonymRotationPolicy? = nil,
+        nodeList: ContextNodeList? = nil
     ) throws {
         let rulesJson = try consequenceRules.map { try encodeConsequenceRulesJson($0) }
         let requirementsJson = try capabilityRequirements.map { try encodeCapabilityRequirementsJson($0) }
+        let nodeListJson = try nodeList.map { try $0.jsonText() }
         self.init(
             mode: mode,
             ceiling: ceiling,
@@ -451,7 +459,8 @@ public extension ContextParams {
             consequenceRulesJson: rulesJson,
             allowAutomaticAccessRevocation: allowAutomaticAccessRevocation,
             capabilityRequirementsJson: requirementsJson,
-            pseudonymRotation: pseudonymRotation
+            pseudonymRotation: pseudonymRotation,
+            nodeListJson: nodeListJson
         )
     }
 }

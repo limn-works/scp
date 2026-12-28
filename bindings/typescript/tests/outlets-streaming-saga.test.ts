@@ -1,6 +1,6 @@
 /**
  * Contract tests for the §6.2.4 cross-context STREAMING saga SDK wrapper
- * (SCP-OUT-047) — `scp.outletInvokeCrossContextStreamingSaga(...)`, the
+ * (SCP-OUT-047) — `ctx.outlets.invokeCrossContextStreamingSaga(...)`, the
  * {@link StreamingSagaHandle} it returns, and
  * `scp.recoverStreamingSagaTruncatedClose(...)`.
  *
@@ -18,6 +18,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import type { Context } from "../src/context";
 import {
   ContextError,
   OutletError,
@@ -29,11 +30,15 @@ import {
 } from "../src/errors";
 import {
   type Aggregate,
+  contextId,
+  type InvokeCrossContextStreamingSagaOptions,
   OutletStreamChunk,
+  outletId,
   StreamingSagaHandle,
   type StreamingSagaNative,
 } from "../src/outlets";
 import { __constructScpWithNativeForTests } from "../src/scp";
+import { mockContext } from "./mock-bridge";
 
 // ---------------------------------------------------------------------------
 // Wire-shape chunk builders (match §5.4.5 OutletStreamChunk serialization).
@@ -69,7 +74,7 @@ function errorChunk(sequence: number, code: string, message: string, terminal = 
 // Scripted fake native bridge — the StreamingSagaNative surface.
 // ---------------------------------------------------------------------------
 
-/** Records the positional open args so a handle-swap or reorder is caught. */
+/** Records the positional open args so a source/target swap or reorder is caught. */
 type OpenArgs = readonly unknown[];
 
 class FakeSagaNative implements StreamingSagaNative {
@@ -91,7 +96,7 @@ class FakeSagaNative implements StreamingSagaNative {
 
   async outletStreamingSagaOpen(
     sourceHandle: unknown,
-    targetHandle: unknown,
+    targetContextId: string,
     callerDid: string,
     outletRegistrationId: string,
     inputJson: string,
@@ -106,7 +111,7 @@ class FakeSagaNative implements StreamingSagaNative {
   ): Promise<string> {
     this.openCalls.push([
       sourceHandle,
-      targetHandle,
+      targetContextId,
       callerDid,
       outletRegistrationId,
       inputJson,
@@ -148,32 +153,30 @@ class FakeSagaNative implements StreamingSagaNative {
 // Test fixtures.
 // ---------------------------------------------------------------------------
 
-const SOURCE_HANDLE = { __h: "SRC" };
-const TARGET_HANDLE = { __h: "TGT" };
+const CALLER_DID = "did:dht:caller";
+const TARGET = contextId("TGT");
 const NONCE_HEX = "00".repeat(16);
 const TS_MS = 1_700_000_000_000n;
 
+/** A source context `SRC` bound to `callerDid`, whose `ctx.outlets` dispatches to `fake`. */
+function sourceContext(fake: FakeSagaNative, callerDid = CALLER_DID): Context {
+  return mockContext(__constructScpWithNativeForTests(fake), "SRC", callerDid);
+}
+
 function openSaga(
   fake: FakeSagaNative,
-  overrides: Partial<{
-    sourceHandle: unknown;
-    targetHandle: unknown;
-    timestampMs: bigint;
-    chainDepth: number;
-  }> = {},
+  overrides: Partial<InvokeCrossContextStreamingSagaOptions> = {},
 ): StreamingSagaHandle {
-  const scp = __constructScpWithNativeForTests(fake);
-  return scp.outletInvokeCrossContextStreamingSaga({
-    sourceHandle: overrides.sourceHandle ?? SOURCE_HANDLE,
-    targetHandle: overrides.targetHandle ?? TARGET_HANDLE,
-    callerDid: "did:dht:caller",
-    outletRegistrationId: "outlet-reg-1",
-    input: { a: 1 },
+  return sourceContext(fake).outlets.invokeCrossContextStreamingSaga({
+    target: TARGET,
+    outletId: outletId("outlet-reg-1"),
+    inputJson: '{"a":1}',
     assertedNonceHex: NONCE_HEX,
-    timestampMs: overrides.timestampMs ?? TS_MS,
-    chainDepth: overrides.chainDepth ?? 0,
+    timestampMs: TS_MS,
+    chainDepth: 0,
     ucanToken: "ucan-abc",
     estimatedChunkCount: 8,
+    ...overrides,
   });
 }
 
@@ -181,7 +184,7 @@ function openSaga(
 // Lazy open + progressive consumption.
 // ---------------------------------------------------------------------------
 
-describe("outletInvokeCrossContextStreamingSaga — lazy open", () => {
+describe("ctx.outlets.invokeCrossContextStreamingSaga — lazy open", () => {
   it("returns a handle WITHOUT opening the saga (no I/O, sagaId null)", () => {
     const fake = new FakeSagaNative([data(0, { r: 1 }), end(1, { total: 1 })]);
     const handle = openSaga(fake);
@@ -221,15 +224,13 @@ describe("outletInvokeCrossContextStreamingSaga — lazy open", () => {
     expect(agg.provenance).toEqual({ source: "outlet", quality: "verified" });
   });
 
-  it("forwards every open argument in NAPI order (input stringified, ts as bigint)", async () => {
+  it("forwards every open argument in NAPI order: source handle, target id, bound DID", async () => {
     const fake = new FakeSagaNative([end(0, {})]);
-    const scp = __constructScpWithNativeForTests(fake);
-    const handle = scp.outletInvokeCrossContextStreamingSaga({
-      sourceHandle: SOURCE_HANDLE,
-      targetHandle: TARGET_HANDLE,
-      callerDid: "caller-DID-aaa",
-      outletRegistrationId: "outlet-reg-bbb",
-      input: { in: "ccc" },
+    const source = sourceContext(fake, "caller-DID-aaa");
+    const handle = source.outlets.invokeCrossContextStreamingSaga({
+      target: TARGET,
+      outletId: outletId("outlet-reg-bbb"),
+      inputJson: '{"in":"ccc"}',
       assertedNonceHex: "dd".repeat(16),
       timestampMs: TS_MS,
       chainDepth: 7,
@@ -240,9 +241,10 @@ describe("outletInvokeCrossContextStreamingSaga — lazy open", () => {
       estimatedChunkCount: 16,
     });
     await handle.aggregate();
+    expect(fake.openCalls).toHaveLength(1);
     expect(fake.openCalls[0]).toEqual([
-      SOURCE_HANDLE,
-      TARGET_HANDLE,
+      source._rawHandle,
+      "TGT",
       "caller-DID-aaa",
       "outlet-reg-bbb",
       '{"in":"ccc"}',
@@ -262,7 +264,7 @@ describe("outletInvokeCrossContextStreamingSaga — lazy open", () => {
 // Open-time rejection translation (caller-principal binding / saga terminals).
 // ---------------------------------------------------------------------------
 
-describe("outletInvokeCrossContextStreamingSaga — open rejection", () => {
+describe("ctx.outlets.invokeCrossContextStreamingSaga — open rejection", () => {
   it("maps a caller-mismatch SagaAborted (SCP-SAGA-13050) to SagaAbortedError on first pull", async () => {
     const fake = new FakeSagaNative([]);
     fake.openError = new Error(
@@ -273,6 +275,19 @@ describe("outletInvokeCrossContextStreamingSaga — open rejection", () => {
     expect(err).toBeInstanceOf(SagaAbortedError);
     expect((err as SagaAbortedError).code).toBe("SCP-SAGA-13050");
     // The receiver is never handed out — sagaId stays null.
+    expect(handle.sagaId).toBeNull();
+  });
+
+  it("refuses a target id the instance does not hold with OutletError SCP-OUTLET-6011 on first pull", async () => {
+    const fake = new FakeSagaNative([]);
+    fake.openError = new Error(
+      "[SCP-OUTLET-6011] cannot start cross-context saga: target is not active",
+    );
+    const handle = openSaga(fake, { target: contextId("ctx-not-on-this-instance") });
+    const err = await handle.aggregate().catch((e) => e);
+    expect(err).toBeInstanceOf(OutletError);
+    expect((err as OutletError).code).toBe("SCP-OUTLET-6011");
+    expect(fake.openCalls[0]?.[1]).toBe("ctx-not-on-this-instance");
     expect(handle.sagaId).toBeNull();
   });
 
@@ -341,15 +356,58 @@ describe("StreamingSagaHandle — single consumer + validation", () => {
     await first;
   });
 
+  /** The `SCP-VALID-7002` refusal `call` throws, after checking no open ran. */
+  function refusal(fake: FakeSagaNative, call: () => unknown): ValidationError {
+    let err: unknown;
+    try {
+      call();
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ValidationError);
+    expect((err as ValidationError).code).toBe("SCP-VALID-7002");
+    expect(fake.openCalls).toHaveLength(0);
+    return err as ValidationError;
+  }
+
   it("rejects an out-of-range chainDepth synchronously (before returning a handle)", () => {
     const fake = new FakeSagaNative([]);
-    expect(() => openSaga(fake, { chainDepth: 256 })).toThrow(ValidationError);
-    expect(fake.openCalls).toHaveLength(0);
+    for (const chainDepth of [256, -1, 1.5]) {
+      refusal(fake, () => openSaga(fake, { chainDepth }));
+    }
   });
 
-  it("rejects a negative timestampMs synchronously", () => {
+  it("rejects a timestampMs outside 0..2^64-1 synchronously", () => {
     const fake = new FakeSagaNative([]);
-    expect(() => openSaga(fake, { timestampMs: -1n })).toThrow(ValidationError);
+    for (const timestampMs of [-1n, 2n ** 64n]) {
+      refusal(fake, () => openSaga(fake, { timestampMs }));
+    }
+  });
+
+  it("rejects a timeoutMs of 1.5 or -1 synchronously", () => {
+    const fake = new FakeSagaNative([]);
+    for (const timeoutMs of [1.5, -1, 2 ** 32, Number.NaN]) {
+      refusal(fake, () => openSaga(fake, { timeoutMs }));
+    }
+  });
+
+  it("rejects an estimatedChunkCount of 1.5 or -1 synchronously", () => {
+    const fake = new FakeSagaNative([]);
+    for (const estimatedChunkCount of [1.5, -1, 2 ** 32, Number.POSITIVE_INFINITY]) {
+      refusal(fake, () => openSaga(fake, { estimatedChunkCount }));
+    }
+  });
+
+  it("passes timestampMs 2^64 - 1 and the u32 bounds through to the open", async () => {
+    const fake = new FakeSagaNative([end(0, {})]);
+    await openSaga(fake, {
+      timestampMs: 2n ** 64n - 1n,
+      timeoutMs: 2 ** 32 - 1,
+      estimatedChunkCount: 0,
+    }).aggregate();
+    expect(fake.openCalls[0]?.[6]).toBe(2n ** 64n - 1n);
+    expect(fake.openCalls[0]?.[11]).toBe(2 ** 32 - 1);
+    expect(fake.openCalls[0]?.[12]).toBe(0);
   });
 });
 

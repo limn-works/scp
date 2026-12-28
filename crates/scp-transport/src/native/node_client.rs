@@ -544,16 +544,14 @@ impl NodeClient {
         Ok(socket)
     }
 
-    /// TLS 1.3 over `tcp` to `host`, under the client's Web PKI roots
-    /// (§9.13).
+    /// TLS 1.3 with the key exchange X25519MLKEM768 and no other group over
+    /// `tcp` to `host`, under the client's Web PKI roots (§9.13). The config
+    /// comes from [`crate::tls::node_client_builder`].
     async fn tls(&self, tcp: Connection, host: &Host<String>) -> Result<TlsStream, DialError> {
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|_| DialError::Tls)?
-        .with_root_certificates(Arc::clone(&self.roots))
-        .with_no_client_auth();
+        let config = crate::tls::node_client_builder()
+            .map_err(|_| DialError::Tls)?
+            .with_root_certificates(Arc::clone(&self.roots))
+            .with_no_client_auth();
         let name = match host {
             Host::Domain(name) => rustls::pki_types::ServerName::try_from(name.clone())
                 .map_err(|_| DialError::InvalidUrl)?,
@@ -1689,15 +1687,12 @@ mod tests {
         let (first, first_port) = loopback().await?;
         let (second, second_port) = loopback().await?;
         let cert = rcgen::generate_simple_self_signed(vec!["node.example".to_owned()])?;
-        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.cert.der().clone()],
-            rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into()),
-        )?;
+        let server_config = crate::tls::node_server_builder()?
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into()),
+            )?;
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
         let location = format!("https://node.example:{second_port}/.well-known/scp");
         let server = tokio::spawn(async move {
@@ -1971,15 +1966,14 @@ mod tests {
         cert: &rcgen::CertifiedKey,
         versions: &[&'static rustls::SupportedProtocolVersion],
     ) -> Result<tokio_rustls::TlsAcceptor, Box<dyn std::error::Error + Send + Sync>> {
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(versions)?
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.cert.der().clone()],
-            rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into()),
-        )?;
+        // A node's one group, under the versions the test picks.
+        let config =
+            crate::tls::testing::server_builder(vec![crate::tls::X25519MLKEM768], versions)?
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.cert.der().clone()],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into()),
+                )?;
         Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
     }
 
@@ -2191,6 +2185,62 @@ mod tests {
         let client = tls_client(vec![node.clone()], roots);
         assert_eq!(client.well_known(&node).await, Ok(Some(b"doc".to_vec())));
         assert!(client.link(&node).await.is_ok());
+        server.abort();
+        Ok(())
+    }
+
+    /// §9.13: the client offers X25519MLKEM768 and no other group. The node
+    /// reads the `ClientHello` the link sends and reports its group list.
+    #[tokio::test]
+    async fn link_offers_only_x25519mlkem768() -> TestResult {
+        let (listener, port) = loopback().await?;
+        let (_cert, roots) = test_cert("node.example")?;
+        let (groups_tx, groups_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await
+                && let Ok(start) =
+                    tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp)
+                        .await
+            {
+                let groups = start.client_hello().named_groups().map(<[_]>::to_vec);
+                let _ = groups_tx.send(groups);
+            }
+        });
+        let node = url(&format!("wss://node.example:{port}/scp/v1"))?;
+        let client = tls_client(vec![node.clone()], roots);
+        assert!(client.link(&node).await.is_err(), "no handshake completed");
+        assert_eq!(
+            groups_rx.await?,
+            Some(vec![rustls::NamedGroup::X25519MLKEM768])
+        );
+        server.abort();
+        Ok(())
+    }
+
+    /// The client refuses a node whose `ServerHello` names a group the client
+    /// did not offer.
+    #[tokio::test]
+    async fn node_selecting_x25519_is_refused() -> TestResult {
+        let (listener, port) = loopback().await?;
+        let (cert, roots) = test_cert("node.example")?;
+        let config = crate::tls::testing::server_builder(
+            vec![crate::tls::testing::selects_x25519()],
+            &[&rustls::version::TLS13],
+        )?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into()),
+        )?;
+        let server = tls_node(
+            listener,
+            tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+            b"doc",
+        );
+        let node = url(&format!("wss://node.example:{port}/scp/v1"))?;
+        let client = tls_client(vec![node.clone()], roots);
+        assert_eq!(client.well_known(&node).await, Err(DialError::Tls));
+        assert!(matches!(client.link(&node).await, Err(DialError::Tls)));
         server.abort();
         Ok(())
     }

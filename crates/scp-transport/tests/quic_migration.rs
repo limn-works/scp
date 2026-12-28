@@ -34,13 +34,13 @@ use std::net::{SocketAddr, UdpSocket};
 use std::time::Duration;
 
 use futures::StreamExt;
-use scp_core::envelope::outer::create_outer_envelope;
+use scp_protocol::envelope::outer::create_outer_envelope;
 use scp_transport::quic::test_support::{connect_adapter_with_endpoint, start_test_listener};
 use scp_transport::traits::{BlobId, RoutingId, TransportAdapter, TransportEvent};
 
 /// SHA-256 of the full MessagePack-serialized envelope — the blob identity a
 /// relay assigns on PUBLISH and the one a delivered envelope must reproduce.
-fn envelope_blob_id(env: &scp_core::envelope::OuterEnvelope) -> BlobId {
+fn envelope_blob_id(env: &scp_protocol::envelope::OuterEnvelope) -> BlobId {
     let bytes = env
         .to_bytes()
         .expect("envelope re-serialization should succeed");

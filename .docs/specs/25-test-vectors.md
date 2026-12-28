@@ -4,13 +4,13 @@
 
 This section carries known-answer test vectors for SCP's cryptographic constructions, and an independent implementer runs them before attempting interoperability testing. Each vector states its inputs, its useful intermediate values, and its output in lowercase hexadecimal, with every integer big-endian unless the vector says otherwise.
 
-**The generator.** `scripts/gen-test-vectors-p256.py` produces every keyed byte this section prints, except the bytes of §25.21, §25.22 and §25.24, which come from the checked-in JSON fixtures those sections name. Run it from the repository root:
+**The generator.** `scripts/gen-test-vectors-p256.py` produces every keyed byte this section prints, except the bytes of §25.21, §25.22 and §25.24, which come from the checked-in JSON fixtures those sections name, and those of Vectors 153, 154 and 157, which RFC 10073, draft-ietf-hpke-pq-05 and NIST's ACVP server publish. Run it from the repository root:
 
 ```bash
 python3.12 scripts/gen-test-vectors-p256.py
 ```
 
-The script uses nothing outside the Python standard library with one exception: it derives Vector 141's Argon2id key through the `cryptography` package, and without that package it exits with an error that names the package and prints no vector. A pure-Python Argon2id under the parameters of `17-persistence-and-storage.md` §17.8 took 45 seconds for one derivation when measured on 2026-12-25, and CI runs the generator on every pull request. The script self-gates before it prints a byte: it checks itself against `SHA-256("")`, the RFC 6979 Appendix A.2.5 P-256 nonce and signature, RFC 5869 Appendix A.1 for HKDF-SHA256, FIPS 197 Appendix C.1 and the zero-key GCM test case for AES-128-GCM, RFC 8291 Appendix A for WebPush message encryption, the 12-word and 24-word English cases of the Trezor BIP39 reference vectors (`https://github.com/trezor/python-mnemonic/blob/master/vectors.json`) for the BIP39 encoding of Vectors 141 and 143, and the Vector 35 `DataProvenance` hash, which the Rust KAT that §25.8 names computes independently through `rmp_serde`, and it computes every public key twice by two scalar multiplications sharing no arithmetic, and a third time through the `cryptography` package where that package imports. A mismatch raises before anything prints.
+The script uses nothing outside the Python standard library with one exception: it derives Vector 141's Argon2id key through the `cryptography` package, and without that package it exits with an error that names the package and prints no vector. A pure-Python Argon2id under the parameters of `17-persistence-and-storage.md` §17.8 took 45 seconds for one derivation when measured on 2026-12-25, and CI runs the generator on every pull request. The script self-gates before it prints a byte: it checks itself against `SHA-256("")`, the RFC 6979 Appendix A.2.5 P-256 nonce and signature, RFC 5869 Appendix A.1 for HKDF-SHA256, FIPS 197 Appendix C.1 and the zero-key GCM test case for AES-128-GCM, RFC 8291 Appendix A for WebPush message encryption, the 12-word and 24-word English cases of the Trezor BIP39 reference vectors (`https://github.com/trezor/python-mnemonic/blob/master/vectors.json`) for the BIP39 encoding of Vectors 141 and 143, RFC 10073's Vector 153 key for its ML-DSA-87 key generation and P-384 point multiplication, NIST's ACVP keyGen and sigVer cases of Vector 157 for its SLH-DSA-SHA2-192s key generation, signing and verification, and the Vector 35 `DataProvenance` hash, which the Rust KAT that §25.8 names computes independently through `rmp_serde`, and it computes every public key twice by two scalar multiplications sharing no arithmetic, and a third time through the `cryptography` package where that package imports. A mismatch raises before anything prints.
 
 **Identifier strings in the fixtures.** Where a signed or hashed structure takes a fixture party's identifier as UTF-8 bytes, the vectors print it in the `scp:` text form that Vector 57 of §25.29 pins: `"scp:"` followed by the lowercase, unpadded RFC 4648 base32 of the 32-byte identifier, 56 characters in all, so each such field carries the length prefix `BE32(56)` or the MessagePack header `0xd9 0x38`. Each fixture party's 32-byte identifier is `SHA-256("SCP test vector identifier <role>")` over the ASCII label, with one role per party, following the precedent of §25.9. Each `<role>` is the label the vector gives that party, spelled exactly as the vector spells it. A fixture identifier is bound to no key: the vectors that carry one pin a preimage, not a binding between an identifier and the key that signs it. The rule covers the fixture parties only: Vector 52's signed export preimage carries the literal snapshot string `"creator_did":"<scp-identifier:creator>"`, which is not an identifier in the `scp:` form, and Vectors 41 through 57 are unchanged by it.
 
@@ -3363,6 +3363,45 @@ Baseline frame body: 3061 bytes, SHA-256
   0x19c8274d363f52fe69412c74ee56669870c634235d11dbfdab2f6ab8c9f6160b
 ```
 
+### Vector 156: a child context's extension
+
+A child of Vector 111's context and of a second context whose identifier is `"ctx-"` ‖ lowercase hex of SHA-256(`"SCP-CONTEXT-ID-V1:"` ‖ SHA-256(`"SCP test vector second parent genesis"`)) (`05-contexts.md` §5.12.3.5 `parents` row, §5.13.3 rule 5). The child's `c` is Vector 111's `c` with this `parents` member, the two parents in the order of general rule 7, each with the one `ParentGovernanceConfig` context creation accepts (473 bytes):
+
+```
+  [{"config":{"can_close_child":false,"can_evict_members":false,"can_restrict_ceiling":false,"on_sever":"preserve_membership","req
+  uires_approval_for":[]},"context_id":"ctx-2dd43cdeca7275f33b63f803002cf0b690c0afc37f34c088c4ec69fdced1d9bd"},{"config":{"can_clo
+  se_child":false,"can_evict_members":false,"can_restrict_ceiling":false,"on_sever":"preserve_membership","requires_approval_for":
+  []},"context_id":"ctx-5ae1572dc9d176482e8c88ef84579bbc2497746219cf643ba08ccd4a4d643928"}]
+parent_governance_hash = SHA-256(parents):
+  0x35a141c0e390ee867482f3f6bbc4a807c4db051907b5c9fd90dfc0ab8ae4d74d
+```
+
+The child's genesis record is Vector 101's with `params_hash` SHA-256 of the child's `c`:
+
+```
+params_hash:  0xe2b23971fa2b6ade8cfdc2ef625c31d08382bc2c94ed3882bc2fdb95b6f2de67
+genesis_hash: 0xfe763f60f325f17171478134d3af5fdecfee8570f479897b99b9bd8afccc412f
+context_id:   ctx-4f5e593b9bcf76d87b2d81cf5335b9bcfefb3f4730cf8442961fddff89b99096
+```
+
+The child's extension is Vector 111's epoch-1 extension with the four members the child's genesis sets, `context_id`, `genesis_hash`, `parent_context_ids` and `parent_governance_hash`; every other member keeps Vector 111's value, so the vector pins rule 5 and the encoding, not a founding region. In RFC 8785 form (1500 bytes):
+
+```
+  {"binding_epoch":0,"ceiling_hash":"2ddd60c2802b38ab8df9b4d931884a88014ac8dae4a4ee3b134577bda7dd3b79","ceiling_policy":0,"context
+  _id":"ctx-4f5e593b9bcf76d87b2d81cf5335b9bcfefb3f4730cf8442961fddff89b99096","context_leaf_index":0,"context_leaf_key":"03c687784
+  28c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e","context_mode":0,"context_update_run":0,"creation_timestamp_secs":170
+  0000000,"creator_did":"scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq","economic_policy_hash":"74234e98afe7498fb5daf1f
+  36ac2d78acc339464f950703b8c019892f982b90b","genesis_hash":"fe763f60f325f17171478134d3af5fdecfee8570f479897b99b9bd8afccc412f","go
+  vernance_actor":null,"governance_epoch":0,"governance_policy_hash":"c7c7eb6c74707da2fbac54a4aaed6cffa852e796d455ca7557bf427d2d53
+  feb5","governance_state_hash":"5fc141b6d2d60148017f1c06f3fd5fa2296e24d0c67c75773bd32d49bc869a19","join_key_hash":"4750d291653b40
+  8c99b4756f40259f135136235180855a9ddfa181252f734b0c","key_positions_hash":"900f94a039fc9a7fa2e267e68d3a40b4137a44f74663e83a549925
+  bcdad89c2b","log_head_hash":"ab7c879624a63555d4939ef7f7f20a0ca360530fe52fe7b1911f1696d8c50680","operator_set_hash":"a453528c7f90
+  c94a6cc41360df89c14fdf258c2b8880c0042efa83b2cd793e89","parent_context_ids":["ctx-2dd43cdeca7275f33b63f803002cf0b690c0afc37f34c08
+  8c4ec69fdced1d9bd","ctx-5ae1572dc9d176482e8c88ef84579bbc2497746219cf643ba08ccd4a4d643928"],"parent_governance_hash":"35a141c0e39
+  0ee867482f3f6bbc4a807c4db051907b5c9fd90dfc0ab8ae4d74d","promotion_policy":0,"ttl_secs":3600}
+SHA-256: 0x5246e269b85deb30df452534d93d4a743f30c00741521a8d3831d7f641f520a4
+```
+
 ### Vector 112: a close notice
 
 Vector 111's context closes by its TTL close at chain position 3, the Commit after the founding Commit, sent in epoch 1 by the context leaf at leaf index 0. The item is not a Commit any member could merge: its two MLS-encrypted fields are fixed bytes, `encrypted_sender_data` the fixture "encrypted sender data" and the content ciphertext SHA-256(`SCP test vector private message ciphertext`) twice. `group_id` is SHA-256("SCP-MLS-GROUP-ID-V1:" ‖ `genesis_hash` ‖ `context_metadata_key`) over Vector 111's genesis record and `c` (`05-contexts.md` §5.16.2, "Start"), the governance-leaf key the first 16 bytes of SHA-256(`SCP test vector governance leaf key`) in place of the exporter output, and the block nonce the first 12 bytes of SHA-256(`SCP test vector governance leaf nonce`). The vector covers the governance block, the item, its chain entry, the notice, its seal, and check 11's replay: the generator opens the seal, reads `group_id` and `epoch` from the item, rebuilds the block's additional data, opens the block under the notice's key, checks the zero padding and the canonical body, finds exactly one `ContextExpired` leaf, and checks that a key with one bit changed fails the AEAD check. The notice travels in one blob, so it is sealed as `0x00 ‖ notice` (`05-contexts.md` §5.16.7, "Records larger than one blob"), and the replay reads the notice after that form byte. The seal's salt is the fixture "close notice seal salt". A notice longer than one blob seals each chunk under CLOSE-CHUNK (`SCP-CONTEXT-CLOSE-CHUNK-SEAL-V1`); the vector pins that label with its seal key under the salt fixture "close notice chunk seal salt". The block body and the chain entry are printed in full, so an implementation rebuilds the item from them and the fixtures.
@@ -4326,3 +4365,1172 @@ Signature:
 ```
 
 `vector_151_152_broadcast_epoch_advance_signature` in `crates/scp-runtime/tests/test_vectors.rs` asserts these hashes through `broadcast_epoch_advance_digest`, and the signatures against the reference key.
+
+## 25.43 Post-Quantum Primitive Vectors (`09-security-model.md` §9.5)
+
+The composite signature and the MLKEM1024-P384 HPKE suite of §9.5, and the `wrapping_key_id` that names an HPKE public key. Vectors 153 and 154 are the vectors their standards publish. `scripts/gen-test-vectors-p256.py` holds their published fields, each pinned by its SHA-256, and prints them. It generates the rest: Vector 153's `M'` and its low-`s` forms (the DER of `(r, n − s)` for each published ECDSA part, and the SHA-256 of each signature carrying it), which RFC 10073 does not publish; Vector 154's `skRm`, `key` and `base_nonce`, each checked against the published value; and Vector 155. Vector 154's `pkRm`, `enc`, `shared_secret` and `ct` need ML-KEM-1024 and AES-256-GCM, which the script's standard library lacks, so it prints them as published. Each value of 97 bytes or more prints as 32-byte lines with its length and SHA-256.
+
+### Vector 153: the RFC 10073 composite signature, `id-MLDSA87-ECDSA-P384-SHA512`
+
+The source is RFC 10073 Appendix E, the entry `"tcId": "id-MLDSA87-ECDSA-P384-SHA512"` of the test vectors the RFC cites (`lamps-wg/draft-composite-sigs`, commit `f0627ab`, file `src/testvectors.json`, SHA-256 `a60f697f9fd94c3cd5e4501a40c4396d9a9ffc7cf0f8a1ddd87dedbb46a7abf0`). Its fields are base64 and print here as hex.
+
+Both published signatures carry an ECDSA `s` above n/2. RFC 10073 §9.2.2 allows that, and §9.5 refuses it, so a verifier refuses each signature as published with the high-`s` error. Each one verifies once its ECDSA part is replaced by the DER of `(r, n − s)`, its ML-DSA-87 part unchanged, and that replacement, the low-`s` form, prints below. A wrong replacement would not verify.
+
+`sk` is the 96-byte private key form of RFC 10073 §4.3: the 32-byte ML-DSA-87 seed `ξ`, then the RFC 5915 `ECPrivateKey` `30 3e 02 01 01 04 30 ‖ d ‖ a0 07 06 05 2b 81 04 00 22`. SCP stores no such form (§9.5 "Keys from seeds"), and the test builds the key from `ξ` and `d`.
+
+```
+Input:
+  m:   "The quick brown fox jumps over the lazy dog."   (44 bytes)
+  ctx: "The lethargic, colorless dog sat beneath the energetic, stationary fox."   (71 bytes)
+pk (2689 bytes, SHA-256 f5736b5f8dd94841eea0edac1781ea5dbd4086e85544a8d63e73504c2b7507ac):
+  549de643b930a7355321ff63321de9448d72f9b69430555f9bd7331c327fcaa5
+  7d9bbf7b1bf011bcd5c315ffacd6c66be6f10c85a6387cf6d55c4af0a9486fc2
+  4810dbab0ae7ed2beafdb52b3e7f0af5f8a74d27b533d8cf371b876911d3c6a8
+  c7902f342da753fccd8a6d8627b772eb2ef9cc5c970ca5e6cf48113a66165aea
+  68d428d362f596029bf6b513f9782d316f5da15248c934588f43315cff738514
+  6a31da68a0efd352c07b1df7c9c76665d366cd48a13c959d6446f2ad6a9976aa
+  ffa45f856386fb6f981c4015503385519057a4ce203239aecc1c75d4b894e8cb
+  945c3edbe66ca3813bd4e7998288769ef28069c236f3cdcfc9d364a30b09f507
+  92a8ee6af3130b6124c2803a043a0f42d73ce12dfb545e9e1a91743b777efa75
+  6ee1dd566530863f4841f674c89131ba0178c3839194d5abcccc203b75e1c126
+  d3833928ff78dea9e8e755f8bf3810522c712ad68856eecd78c3b256a20ff4de
+  78ed2052ef3b71eca03dcb4590f30269e984fee237a348daaea8becd0ab61c5a
+  a862c0f1bdf4de5ab9440e580e5a801bbff64fec9150564290c4051ae862a5d1
+  3e541e98dc10c0122eafc1dac5230cfed72f329353e668934e73363eff297832
+  1da2a2c4696e33c4a106c1646e0a80225be31a48c3542456dd6cb422cb7fb766
+  106ba07724d3ac24cb5a14479c0336aed78d1a37bcb135b30de3ba8c42d16814
+  9c6581da1f6801a3500662f77402525159a3598812a2509652ce3b910d23fb13
+  9a6abc42c02ae1720217bd140debc2db3507f03e70f923d6e5ef462d53223e19
+  5f4b84380cec79869f45f59265b73e8b973b86a720c05c53a074f53ddc6da471
+  927950c0144938b53610ac16a20dabe5d61b7b36b9644c05ac91f6a5105de892
+  ed35a1ddf98dfaadd30280ac638b20b077fe9c39ec1fe1616b242486a44cf2d0
+  fa19f08b228bb24e50d9fd3537730e1ff31cd8f35ec3c12786530e732f43e1a7
+  68037249d8eb0b1d8bd10aaad089437845b03adf53f7249367f53c361a813b05
+  45f504a954706df5018a219d9a82731d2f77e3a0cb60295f6c6753825e22316d
+  eef05342cd55446a488d977349519cc5d7d95c82e3d9384d7b3cde747f1b8b48
+  466cacec00e62592e9270b0268aa3c70f3f4130b336d338bf1c4197da92b3a88
+  edad2f0ba4e731b84dbac11652e35166687d96d6f2b7bbd9aa612f75bc59ca1b
+  93fe55da6b7b0794006fa68bc8c6f3be77bca4f68b2efb4ede3e1e693a58dbbf
+  f319e91e2b2331b53b7c162c2879f0088791ec782acd728d9ed39f83bb5a2cd2
+  ae448e9832303eedf027ac9f97014545dc72a763ebdf8fde8532d7d196675a0e
+  6187d095b0cc9dfbdbc6c456f7dde6a72b5a564a51e0e0e21c7d10b62936a243
+  516fb12847675840b4429d3aa64e518b94740752e56688cc637a7c99efe7f60d
+  6d039b51041b3cc8f101028bf6e8bc15fc456b0cad1d764e77351e4c5f858806
+  91a9f22738026c4566ffc4c892f8ec1cc1d07cbb140a6d4d5ebc0fdf26458525
+  a15eb09d9d13ea0371bde6bcfe17f85fc2a2fbd48dd406ea5cbcfc746ac3e72a
+  17a7f9d2dd25588f5367b02e54cdbafea0430817cb94ecebfe559dfb788e4f84
+  c43d5ba50fd36aa2e16abbbd21773a2dcd1cd168f3384590142764b51423c3be
+  c27d9e1721b8be97a766dc66d7422f4d48fed10d4730fe514276b1e220584888
+  4ebc1d8b6d655ba3e73620e9e935fe415d8130e428e4c428747537571cf3d598
+  a9b226c12c62ae4047848c66daa21920731aee6ac93244c6d85b0d6dd632bf01
+  1e7e5ed768da9eb1a63a09a066681561e8182d250aaf8c6aba2e08bcbed3ba50
+  976e57db4b22a8ca88d7d80c29a55598ee4206e56d25b5dc712412abbc05cefb
+  2ee1edf63c2ecc6227a2f4dc060a0ecead185ccbedd55de9dd785f36ea736c4a
+  4418f1691d4e9c02edbf5fd9650ea345f20d4c98a80e96958eec59894a19b4c5
+  146e5405c5bf90fd0abf582637f9e0448b555f8ba4c67270fe594439b001dc0a
+  b98236a117d90b3b60f193a74a90b15f2556ab3344130a103f0032148b778574
+  3986b8d38924cd42fa26e395821f7965cc225a8661155cb88a9703b72bacc3cb
+  7b2a9468d54f457607d6d4e5e402fc8ea2fa66331b8dc888a5d91bcf7befeb97
+  91b3affcb45b748430bc28a8222f6a9822eca2080149f02bcb8a0bf923aa3a98
+  231eabe744665ecba21264efb0528922f9076b1e1d7d98757eae550440d29237
+  92a8b0b560ce937b0fc954c342062416784473d566111cf4711de0ac277bfaea
+  3fcc3c8f8e8c995bfb98fe08754ecaa016e4c0630a877c19ff432ac0445f4729
+  c06921bd1d025054f73ba064287d3e85ca987c0c86e0c98a715c7df5d3f5a674
+  4250b5db1cfd0e480edf5203d4ae098cdb5a9fbed394879bbceef4c2d09ba0ef
+  573867e8ab3091de3595e336a61a7a866c948082130b23bd3564e0a57350fc02
+  0ef389f48f274b40e6ffa5600fd5c1c0382dca4fbb8aefd5ab08dac11e122b0c
+  ae79c335c0ae27cb7eb128ab9b9e02f36bafc255a37156a9f995472fec5f1596
+  f4bcb70d305b65cae196889fda0d8f5d4d1fd80ef7b19f23d20c7008956e7f04
+  00e9cf8e394c2f99333b8fd14ad983cc983edd78bf6640617373c2023f6ceb85
+  22b28b798c3770e8fe4598802cb7bde0826251251ae4cba31d28c50abf9e39cf
+  87e8c76bbb12cd161e88db17e4ab5f79e7134ac51fae2fdff7201b57b9d96384
+  35714d81a68b465a84a5b6950c0c29be2a9ab92187f1ef4849a4e4ad81e2d5e8
+  e87170e476c23401a7862f725d6b54120260287b2d3d1fa1283f247b47408b18
+  bd3d7d65127d5edea7aa5a97e11fa8ae1ed23a542c31d94befb41b0adb57a8f7
+  dc3fb18afb5e3f9e97d37c1566826f1395a76b22cd760d6402f25a92595f965b
+  210ef531ff11959e3ae04d6c9e26a3d600eeaf5f92afb1589a9ee51f1f41aa95
+  5f80072d048f2dd2c6218dc241ee48308aec643ef0604b65c12a77a8efab3d5c
+  01a20bf3fb049a6e42f71e7fdb0698e86a150bd5675e43f0185c59a41ea4f745
+  d8d20eefca9824921e2a8bfe5f8cbe7a651cc25fccd22346285f5990c4e5690e
+  2067bd5f4dca20ebbcee70f7f89d66b6ad8e678209029e8303d05c997e79886d
+  45caca84b42f2a112525cdf97b1bfc463fc587cd9de6f5bd1880929120229c66
+  5c62989980a543c8c1a3248019793f289acbe8dcd0a1e4f262dd4306db4a4f97
+  ac01cf03960ff48a32294937fa7368540877340202a4ebb72a303bdc37a9a48c
+  402a36e48cd37141628fac32376e28198b56550b18d0ee06ce8718901d4b3069
+  3d73d0fb7a5621a25d41fba9fe10f4bea7f4e4b6c3904b6679618aef1b8d7b22
+  50871af6be3d659d8df314b77a9bfd25929205e6acde9fbad8efa5414cbc6520
+  830b57f1cced53e05994a187ada4abb464bb079dd9b7c57479eabd8c0118d443
+  6dad6211112bfdaf2b609fc3dcb49c17ffd0f2d5421c68339933aebc8c866612
+  0ee244d4eddbf4c82060f1c475ac624aee6f1b91e7e46b5381b9db64d95d7a2c
+  9db34f017121da8cfb12387bd7850e359e4df5d8d7177b9229b4babbec85a77d
+  afd23f2274041004443f27cad72f33dc9e305a94aab491e5ce57532ef07b14f3
+  04f2cf94fb86cf326b32ba08096b20e49c4224e5407a6a3eedc326c4a1caf80a
+  830b183aa86fa6fa0a4351210a470ea013950d89061ef6b235e21320ac266dd3
+  48a4131f80cce502f756c3fea40b7b4da118544fa98509793fd3f14e40adc6a9
+  eb
+sk (96 bytes):
+  c820546550a403a52225825d612f205ec4501276cf1996efbd541679613d5283
+  303e0201010430482985a168faf19aff28218f87f5bdc90c22bf4fd26b41c8a8
+  a858740d12e4db782a0f858dc6468d424d2b7692c6d18fa00706052b81040022
+
+M' = "CompositeAlgorithmSignatures2025" ‖ "COMPSIG-MLDSA87-ECDSA-P384-SHA512" ‖ BE8(71) ‖ ctx ‖ SHA-512(m)
+M' (hex, 201 bytes):
+  436f6d706f73697465416c676f726974686d5369676e61747572657332303235
+  434f4d505349472d4d4c44534138372d45434453412d503338342d5348413531
+  3247546865206c65746861726769632c20636f6c6f726c65737320646f672073
+  61742062656e656174682074686520656e657267657469632c2073746174696f
+  6e61727920666f782e91ea1245f20d46ae9a037a989f54f1f790f0a47607eeb8
+  a14d12890cea77a1bbc6c7ed9cf205e67b7f2b8fd4c7dfd3a7a8617e45f3c463
+  d481c7e586c39ac1ed
+
+sWithContext as published (4730 bytes, SHA-256 83adca8e38c0ebbf52241b641b0af621327365300332d179bec33a249e92eec2; refused with the high-s error):
+  8a63ee8bb149b0cf69ec08894e56fd7a9e4595741714022097a7919216c22937
+  c5b04fbde488b3303b89bd86f3a0a31a1e9aa015440d7958adf67a528e64bb13
+  1aea485bda08ca7557c5a6519049f4ac51f4e5790baddf53c0e5eadb555ed4ea
+  c486358b38bcc5f36eed6ffce7a6a3028f8f51b18ac5b5dbb364a80f537a4839
+  699b23b3899227ed889dce29fe31b56318d423d19e7804982cc319a2c5d64457
+  32677c4e3d1027e9b5352fab9116bc6318a223ad58e86a86304dca33faa9e95f
+  ed9eb7c7aab9d3d42eba94b268c21c928acb71ffb61ded5c72c51c81664f8b06
+  9ee12d78cb87e3ae799e7069849dc228a43ac7a18361b82560441964a79aea7b
+  aa56c6645f05d81ce9e846fb3bd3554b9ebd8fbcbfa86610579e9612844235e5
+  381d7f8deb333d338bbd28933cbca29c4c388c7ee03c2695581f768a5aa05fa9
+  de4dc25468df55be29e9c65020038779a6410e7526e9833f4abe2ea8b0075d57
+  1afe8e3784b5b9833843e2252511228f15e788128d3b89a8b081b6afeef7349e
+  06abc5f6d27acb72781096ac1483b7960dd70a298723b0b6f065592c5ef43cfb
+  7919034efc89a2523b527379f14f0c9a1c2835d200f7c765efb0e3d4b2a24507
+  d2c0ec14bdc1387ce3d5bd48a5aaf14dccce80e26cb27e4c036327f9479fbaff
+  42339ee9ad84e728baca7e3b1a3c2351a58f49eab81d59858f125b708c973554
+  18cff85c67cd6078b265712e223feb123bca915a9055844314c4f2b459a0e819
+  01be4fb9ef7126b82235722f76adfd1b620a58ea03eb8525508b1db89b9d3eef
+  5f0bd0401e4ff1ed2ee0893a1d8daa71797930ad31272f54d77340ff7515d5b2
+  65a7d02b569eed595ab452cd21d005470c302badd086a476b402634f5ea307c8
+  a2793333d87fb2a194bdb625b98ea38ab5c8657bafd740c6cdd0af9d41dc8f29
+  bf645a31e4a0fbdd144df3271b5600da678f7257abb89b383510e553ac8adc81
+  328ead08db6e8cfdbaac4b76eb8fa8bde4a33731f2ed071ccbce1fca104de530
+  daec4ad28f70fa08c9a6862bc9db4d80e75b1ecb29b9e7a9827c34889dc31525
+  502f721568e524c9c721d24eb7c1c57067253b1532da8279ed2e5c13d65aeb9e
+  d8671d9677b69b86ecd6ba4cc59819fdd3b5b91de0d120a758bb07d2c2bd76b7
+  b05e037b2b545ac4575045e84b2382e9c7c7e0899392a920ecde3338938ec66d
+  7545e6229920c58923889ad21626b9692fd35df9025e1bd1ef74e95adf171583
+  43612da09a8f914f9b33c5e6705990ec9155fc5721680e6777e17b88bee312f8
+  da1a91fc12313b564edacf0198e10756702c93f491a1ef32179ff4217daf5612
+  ee983e36d98bc58481fe76d2a1874c4dbea2afe07606ade7daa3deed9795afae
+  57c5ed4ef872bc304abf04d743db8eabeabe3514b5dcdde588d4cbb7d5eb4550
+  22a2e2799bc26aea9a2ed5d7ef4d2a0dfe5342a5c089461db18b947733b4856c
+  69ce384789a9fbfab74661af90cebb45309f74ceb4eef46417d8e536ede04cee
+  4ab2a163c4acabd4ba3ef66eb8a6039b66e96070c7632fccca4fc0bd9c2a4d54
+  90a1341e41db8a78d6c45a5daf49c1c77dbfe503ae3b291d847f0ff9f6b2d4cc
+  aabec73fbeda2b570ee9b1af10ea4fbee64a5d51f32e3577f0682cd8ac4286dd
+  a0272c81bd89a7581b46a595a0116eea7baee890f06e36232f7f43f73c40535a
+  28b6efa7253f8e2cb14e94bd85024871d175e89e895bce0f4bc0d57cef795552
+  b3167c8cc515f9ce8d675e09283b3382ae11ec6720d2172d1c9ca4294eea7240
+  b5b8dda109f0aa1d120a08d0615efb48fb1468a762878b85b09eb92fe87bae46
+  325b2e2ae5cc782cfcc512c72b53a0a107315de9e63b0a615a58d89cd717af6e
+  a8b8aa1a5aa3daf153bee5711e91b98f04cf87a0489b01e18c337a814db31b04
+  e5ad13271d340568775ed42016c5860cd26cb4adc0ea12392d7b0af0d9979b00
+  363be88e582ef3d678f437ec0cc88bccf3cccc89ecb6a20ee0b30b43a39891f9
+  0e36effce6f396ff4e9c4db7925aa62e8dfca6d219807771c4d7bdc13c84e95a
+  7f06bf2121bb1b6d9312bc3664f2f5cca838a9562fce6f846249101f7a9f160f
+  0c73b30dbc423fd1293ddc1958129afe01c8d943db2303bb71b502b46ccc71b7
+  91151f696945baf6ad318f092620a557d02295cfadbd96635677286f01e9a5c7
+  280603d4d6aa46af0e21a89cd2ee34d167f4073ce4a3712c6838df66a4992b1c
+  4f23108d59bce4dbbe1305dcdea935f00f610df18f58140cbb5024680163f964
+  36171dae61437037a2d8b92fa1809fa118e26aa3241ae8629a5707cda1247624
+  fcdb9b2be447a805d2c767efd5c464a25cbd0e81edf0d189da13c0d705cd67e7
+  7ff09d32cd315800db0d55bb5d844513449c81279ce6edf72325663c27254936
+  577cefe9a06837c8951eb60aaefedabb9598fff6448a8e5aed6724868f8faa4d
+  0ba1cc22fbb0694f5e5500d5a85d623994438efbb3b96e5a4a43a7a31e14682c
+  3c9ef768785a26dfed43494216fb4b8b52ac27d0d890ccda988230152ae00909
+  b8db75fedef240c6ba1f1d624e44c3417efe23f6517abada2c494186b879dee3
+  00522df3d70c369c3fd9db7a0e4c8724e507992ad9c7d81185bd25ad60e0b38a
+  9fe2d6f48867fa8afebe9917826c06de4de3c54238ad2222cebadfffd0ff24c1
+  a24dcded6d92cba00ab4484ab24da19022211e474a2d217e45c2e3ecf01444d2
+  2231e7e5a14d07914f10e6cc1ac7757ee7f77dc12cb42ba9fb1c7fce95ec3034
+  9d8dc1fd06b7795cedc313043ef46ef57b3cda3b2e706149cd07d55dcb4d4aaa
+  e18cfbaf2cd639213611b5de3fa9e06bb0d373c60a030851293d75e61eb8b5b4
+  fbb9687c795d41f63c40849183ae5db77481b6a9b87599393df2fa7099900c5f
+  3a7d8e5408b453fdf26b45051b22998e1a498243ca105c2cc9ed7c01603e355d
+  bf5d2322de1f73d63f71d3396388da86a56a242af718588251db52ad4fbe5ffa
+  a90c8b32a09e18189c2ccbdf46ec2626f38990925a730fd76b34d3c41c557098
+  a301618fbfa8653518af5c3dc1078bdb5a731c0135034a2b5557b8dfc6cf9572
+  de073ed0f55847d663f0a4897e2c3deb355471c685d5a3cf565c4864c86d355a
+  df46ed60700320772a9c7520aafe4d16bfe25bafe3baeb1c101cb75e640c672b
+  8d9c70987a7cf199f63c3a46e306a633b7f37e568188d273f56c300bb4675d64
+  46373331411fef9e08a94651121733761f1de48f8122103d2766da9853682f0a
+  4f7f7ffd04c0e57d312b5a2c1767f62dda15774f8490e663d32b996303243552
+  99efad24b4784c1e88675764975ee7e7297427386806db28ff7f6c5dd4a32cf8
+  17b80b7013c02543ec8f44d4b80ff507b6507f572df9ffc52cf77aee2f01df90
+  3467182390b648130a830786f1ede5cf128afd29ca9ed59f7eb7178b3a8aa1a2
+  bb26d6e90a7f08cd04d86d1a24f2c58b4c90b2c08ee4a8fb7330f50e171856e7
+  9be70e3369fd3b9fa0a10f40a7ebf8cf859f62eea080f13bcc396f745fceb36d
+  1e65756b6228f1548438a6c832d55f38b44292af01e9b90a303c649709ac4564
+  cc5b8acd5caa9963fb00a32c51769200e44ddb54fbabda74b7a24b59887f2c11
+  09ff42eecd42f404d74046c7e812f34fd72e31a547e6ecd861a290f4c3b1fd74
+  9c6376f547d599c591d93dd89a2d1e1f4f1e27cca46228c6cdef4a9031df4143
+  25ab07fe993784d8a4325fc4f2be6d21cd15d559114aa582d88e631f77e9a861
+  be53eeb390c15f595949a0ea16a891bbd1fcff73a01d5d297312ca27c272eff2
+  c15726754a4cab9a875e431ff1fc199106cd3d40e7b0275ed037c570d49e38c4
+  926d7e2b0bb1ecbb2f6ec087fc0ac0b7ac73663e2dbf7b4130f77ba3f9c37d62
+  ac817f18040d1cc08110cb3d5cfd6dca13e73a77bc4087174b128f44ac9a5e8d
+  606d33c6f9f4ed5c38a2fda850891f846403412adbc7643a56646e2c92e84c86
+  f5b8859fa885e0e1c55643927ac483c7bbc75b1fde9b55ca07c9737f6a6bc50a
+  dbccfde79c3185385b39c1a09fb5bc308a4cb41d3cd9607d4233b67b63dbc779
+  787b22caa5f0603319843219c4e7fc7584fd09adbbb75910d8c7c5ab12552e3b
+  a1bbed5c07dd140455f2c9e54cf79a73c50b0972cc326ffe627f9bdc49f97818
+  a5958926aa1dc8e156fa59191be07a4335a332c575051994765e4e7a9c879aa5
+  3d2dfe7d706be8c9a063fa9c148a8080edd952fab69a199f4fec9650f7db0bed
+  9b1ada3927970da0c620aef7283eda3751993c34e6391ccd7852231a7dcb58d9
+  0cd1034083db7862ac1c85a519d3d428a536878fbbf1752c5f0f36db9fa3d2b4
+  a86d7f406c59aeb8482314ccbbd9ca13376b20c839d13ecbe03d646f78c05042
+  f757f67a4da1a8031a91eb259e74da285dbeb360a339223190afa673dfd373bc
+  71e785bdd95dbd5bad507b283e45749454dc14e0eedb00f44afa4158533e26c8
+  505bc135c5d9c387f414607fc41bbaaabf0a3e5f6db2d3c96f382460fb39dfd8
+  658804b185ff9004d6188293e880e20553859b44b573ba58b7adb94d27497abc
+  88c14009690bc3f1a652c28fc5d1fd97e72d4549bd312734f99404420a73ecde
+  f55f71d421cccda486a2bd359ce3586561b880015c9357072307eb7760be88ca
+  cdbeac555a8c3ae3236569b109cb75df262e96ec016393d94b7bef4cec9fd139
+  dc5087078f2a4b2f1f329776cce09648227be227e3bd21075b3408b8c5d526ed
+  20561b4dddbe56cae864b4ff933d4b0448ff1632c010a181f827b7d6fddbd263
+  0411e28f7296986e102dd78a18c02d2be21ee7512a74ce89ab809ee12fba2a78
+  e610eedd70a3a39eab5a5c634af047bfcc187583bbd803d0bf7a7920fff2f8a2
+  50e9573ade13b7712f288ecd0188b4bd1da1ea81aafee2635d66cd1cd5140c14
+  91bd4976544b853ebccd376b30ec6e951696a1900891782954417585f8a44c05
+  dee542348a235020bc865f2bede800de250ac4b5af6c1ea1f0664779b027882e
+  6ccd16f4a6d7b774b65e8501779bec1265f558581f830d268636c3ce702ff320
+  5543bd475912c8476bd90b38ee54fc54144dfa587a3881a9b31c65084e9dc861
+  ca050770f8fdd11363c0031c99222ce248f616f99e83a516fbf635273df4956b
+  eb48cd3d3fd2fe431779f303360a94fede61c59039ac56f70469b2e1cba3946f
+  d490e5adabbe06670741d13be88f947e5e11ab48505fe3f180779232499e8a4a
+  5cdd15960cf15f548e9fa8b51c4d0be5e1a0a73910e731c790b60f39e0be6cbb
+  70fb0b91abea15eb376e66c0f2ea5d46d55b83855bc675dd3bab19fb3c028772
+  9f3cf812378c2ad64b500e5bdd79345d2c5a99eeab3d141ef39c6c5a60a93342
+  3f97c3be48666b2b00eade1e93affc725f99ac908f6cd7e35124a6e64d809482
+  30fc16ff56b9815571089851bf857deb4b7175d2a69d60c0df082685ee2dfba1
+  3032db232c86b6837d26db33d5faddcd7d390e0bd3b8e9f0f120959c44ecfea4
+  b0cd6e19377d87b5e7c70d87efa28923139c8a5c5256e13b8005687be0804229
+  f4ee4847cd6041e5d93a8351670bad560817deec3455da3505d64c3c9b196f8a
+  47715c8acd18d0c651063d435f9c5ec3e12ef262dd09983004dbc7a74928624f
+  675ce1424c3795e37807f8a132daac100be8b7775f5d942272b36db6312d95f9
+  728b7c1275cc8c98f4ffc4efe97cf7a993ece68f334b8f5afd07c7e40ebfeab4
+  695e9bcc6cbea043f0e1905883a05594056cfb0d99ae034839eb330d9a59dac0
+  333af1c8c7b987e47343d8436cd7a4eae8f8356fca355397a1a8579e78fa9a2e
+  fe1c4c96687f63166c048edefbb892b0b9de1794dd026fe92a226cd72038d5e6
+  1f20340258c64b36bf43195dc17860db7470f2046900c594220d47f7b6ab3960
+  b151f9e07ef61ce77e868183a2f3c473708bb4360bf2a43200675d549187c741
+  c9a95d8856d6aa1612c64b58a15237dfb96bba453e82e511abefd4ffe9c0101e
+  751bbc6356971c15869d14be88bdcb64e2850189143947889743c7cb8eb89fc1
+  92311e8b4322c816af7523c7aeb3ad8a03ad28bf580aca53be887fb40814b291
+  a72ad2ced873ed5fd499da7c75f497ab803f3f364c0002bc55c760112a5f352a
+  1ad3becf272c5813f6292c65a31724a7139a908903de010139166a9fddaa1df9
+  934d799de85a0399de7dfedfc847de0c1d72dc969468eb0e802ded4f3d5be510
+  3ffd15f31e7cd7ca3e3d8e9155e2e4090525cb86a630e4c8bbc7ac9724e6494b
+  662c6bc98ebf50145b48c298059534fd64dcc50555a8de449c00d5253a04f49c
+  5c015b4c692fa45ff83ecda374766a71654f996046d3b3de1871cf480aaa0524
+  16193e59bde40b0c333db6c3ee71e5e9ee09576577a6dbddeb070e1d657c989e
+  b4c34588abb0b1d5d82b3246506f80b820334b4ebdeb00000000000000000000
+  0000000000000000000000060d1119222930363065023046606ffd5d5197bb39
+  57972e4b40af217c0af825b41c4aa35a83aa3a9a4052ac628171cb36dae6465d
+  b7f6aa934a0cf4023100eb7bb51b5b1169a39daadb337cc5e41c114a076cf3b6
+  0fac16b79abaf23c364c8d7f06cd58d1a0b342ed780fbbdecb62
+DER of the published ECDSA part (103 bytes):
+  3065023046606ffd5d5197bb3957972e4b40af217c0af825b41c4aa35a83aa3a
+  9a4052ac628171cb36dae6465db7f6aa934a0cf4023100eb7bb51b5b1169a39d
+  aadb337cc5e41c114a076cf3b60fac16b79abaf23c364c8d7f06cd58d1a0b342
+  ed780fbbdecb62
+DER of (r, n − s), the low-s ECDSA part (102 bytes):
+  3064023046606ffd5d5197bb3957972e4b40af217c0af825b41c4aa35a83aa3a
+  9a4052ac628171cb36dae6465db7f6aa934a0cf4023014844ae4a4ee965c6255
+  24cc833a1be3eeb5f8930c49f053b0abb2c701faf792ca9b06e4efdf06c7a9fe
+  a15b10e65e11
+sWithContext in low-s form: the first 4,627 bytes above, then that DER (4729 bytes, SHA-256 670a9ea39f6b0e35a548577b9b067648cb2f0ee2e83be2c21e298f8f800aa9d7; verifies under ctx)
+
+s, the signature under the empty context, as published (4730 bytes, SHA-256 d9f52c723e87f55fefaaade27637a55bfa5ab32a42ee0173c6e48219109878db; refused with the high-s error)
+DER of the published ECDSA part (103 bytes):
+  3065023069ca292b1eab5f7c5a851fb22af923980f3cb8f6a19066f2776d4d7e
+  e346f0963140bb0669d97624d4f967466739da38023100c9c81b728a27b7341d
+  9355d9c6b03d88b395afc736488e9a73dc963b8ca882258de45ef74adbc44958
+  676a5189a14f8e
+DER of (r, n − s) (102 bytes):
+  3064023069ca292b1eab5f7c5a851fb22af923980f3cb8f6a19066f2776d4d7e
+  e346f0963140bb0669d97624d4f967466739da3802303637e48d75d848cbe26c
+  aa26394fc2774c6a5038c9b771655386b746678eabb9ca35aebafdd4e3319484
+  af194323d9e5
+s in low-s form (4729 bytes, SHA-256 bdd5af72b21941efddff72ca9b70b9c44495e562fef9e1e39cdc3c891b5b5ac8; verifies under the empty context)
+```
+
+`vector_153_rfc10073_mldsa87_p384` in `crates/scp-crypto/tests/test_vectors.rs` asserts that the key built from `sk`'s `ξ` and `d` derives `pk`, that each published signature is refused with the high-`s` error, that each low-`s` form verifies under its own context and fails under the other, and that a fresh signature from that key verifies. `vector_153_message_representative` in `crates/scp-crypto/src/composite.rs` asserts `M'`.
+
+### Vector 154: MLKEM1024-P384 HPKE, draft-ietf-hpke-pq-05 Appendix A.6.1
+
+The source is draft-ietf-hpke-pq-05 Appendix A.6.1, the JSON entry with `mode` 0, `kem_id` 81, `kdf_id` 2 and `aead_id` 2 (the draft's `test-vectors.json` in `hpkewg/hpke-pq`, SHA-256 `35c59f4a0132e5631e50ac039d8ca3a72e99f5e92dfd94d45338d6ae243f613c`, entry index 5). The suite is KEM `0x0051`, HKDF-SHA384 and AES-256-GCM in Base mode, `suite_id` `48504b45005100020002`. `info` is the 40 ASCII characters `4f6465206f6e2061204772656369616e2055726e`, the JSON field read once as text; only that reading reproduces `key`. Encryptions 1 to 9 use sequence numbers above 0, and the exports use the exporter; SCP seals once at sequence 0 and exports nothing, so this vector prints encryption 0 alone.
+
+```
+info (40 bytes):
+  3466363436353230366636653230363132303437373236353633363936313665
+  3230353537323665
+ikmE (80 bytes; ML-KEM m = bytes 0..32, P-384 scalar input = bytes 32..80):
+  a2aa5d3e682abee327d4d258e47fdf9b987efc96a15e1f11fd81413206d1ae2a
+  b11e0d808cb65a680cf32b00eed796e02d149f3454974db3e1751cf2fc1916e0
+  d887c307c18b28645809760d00d6191a
+ikmR (32 bytes):
+  14c036a5e3c4af452baccdcd62cf818f250607076c299636e5c8074b3c757df1
+skRm = DeriveKeyPair(ikmR), the 32-byte seed:
+  0ba4a1ff718a4444da0016d59f449e28d8abdeac107ee105e5ac0dc1e8219b37
+pkRm (1665 bytes, SHA-256 2fa438cda8bdfa993e8286a31a3c7d90766dacd114131cd5dfecf466eab936e3):
+  dd5407b4430e39f3416a6bc8e7d43b2a72c4f7480b1fd19e0c552af07b8f5bba
+  626c2c462724600d3b1598a254fa287661f14d1cf53a08019cb352b7078b2e6d
+  a44afb80467bc58c0b016933941a386609b66c8fecb0802ed41559dbb80ea577
+  3d3c446f60c103d121049722f7106658422b1a074ccac083e3503a70a259ad15
+  358b49b08f7b6502125cae1c18f3e596e4318297b3634e5a57a1275b60499b6f
+  e88372520f3ce62e90d36300c7395769227075a796943e9c257e213791a9fba9
+  55647167951bab3b8fd1a6baa6fca016ec51d59caed7bc45b77c1417ea1ae266
+  2e96d2338cf5a81178071ea127891788511731dd450b60c125f3cb10a847b9e9
+  558455608271a3b26ab3a996a697421441e28a4cc410c04b35379c04098f2415
+  097481fb1c8a5e25392c56130e948c17d59bc0f01ac9353359ec6d5d19cbbe75
+  589033717f797fb967c01877272d4509fb3c8259a13dc7d78eebb51c152bab16
+  2b5259f0a36e3c2f8468ac14c279b65929070546f3b572d2b84324943c227011
+  c878533629c96a235b4d88b498c0bba890535f00c98c01b620e3c5b293014d23
+  00f07b9d6c6a8e4c09c05532b5b4017099d1262f299f7b92663fbb074d115a29
+  f7a7d56b366a6cc48c931b19d12cb6ea28487a0c27d0cd5df93349b8c5f8d595
+  6196543e429d41f82d734c8dc5281d214c7b7ab32d9dba2c79b0007f229ad1b0
+  2e91c3ad1abc8d3ac16a9b951610d5293204522f4b049c77905115418ce571c1
+  ac43906799a2898f901105efe93c5acca2fbc72fc61a96a13b6869931009da8b
+  2f472914828908d85fd4806fb12a28b254b8f600c9b9a41ada526e41c8719ffa
+  71a7638c1ed4b4d86972e6da7442d98a5a9b8c5dd69fa5dc5c76a11f2a439436
+  c779b255604f2947205434cd8a155852864d009fc062623f5c89f3c381be153e
+  0479b032240e1c762e67d81728993f14431c8b0b3d3bb9103cb0262ef34d02d9
+  a3cef9bd25845a392320156784adb54df0691428d7b290827903abaa8fc009c5
+  7881a42c09dfa7bd9ec8c3e234b9f107ac00b42964266fd615b25bd906a1c762
+  a9f7678b56af6b9598e9db1fd1573f6dd803885b3907a0c4d618a6337b29f37c
+  8515509755e74e7364a6b32447cba852aa396ad9863a8d444aa39b519855bd8e
+  f40488776c02997033a4a6ac9520d898972b7aa49edc50d4b9143197974b1b3e
+  36668bccc0be1754a263ba63ada761aa852717050eec3b36a46835828569c527
+  bae503725679654e652520c5369fb0b862174110d5b36cd5c91d78c6d49752ef
+  c5c10b8a6dd51ba20dbc384cc20a30308912644090c8726536a35c906a752476
+  63798b94a3647de50caea55324825719f99d2b649e7d77be5e242a3227c89f41
+  98da3c59e81c5f1b999e5601968ef5b1ca6574b2501c33383fbe92ad8ff5a2ba
+  98b60428153b463ff32131c49b6272681dbe2299e8d292a163b903d7911dfc61
+  afa104e01433c2ab322b884743d338be8272e11561e51a4d53d371daf430d41c
+  997192ac2c27197385cd5a373bfc3ca8d6db042e16076afa6ac31abceea7bff7
+  3915c42acb25077405438ba8989ccd44b05d4043f8a3217b05bf899c8651bcc7
+  40ba9a678c6b9bc9313bc21a8a38205e079d1051a6bf1071f6a0a38f3a0db88a
+  7c9415cd5af72c3dd247bd20b14ea0a1d988816f101e302c9bf3918839e68a4f
+  19c621e446940305c0567dbb2c8f6fb0257d09727e164a021b562a1bc2cde1b0
+  64dac144ba4f84f14ebee5999db03b2d892d629c134fca1457b851b1891f0554
+  37caeba081814b029672b21c9a4283384bc93a8579ca5eb99067d84c0e10c3b5
+  bc1d7311829f95458a0b40e52681b1c262112b6c7f374ea86978359c096dfcaf
+  af097d520b10c021c2d0e0ab9dd8570d9b3f884448379367caabbbe924478f72
+  b0470c7c1ed956fe4b791db29ac9b6b905a8aac1b904fff757fddb27348932a6
+  560f4b776c2a74510b11379800b538b27114715273f43f9f7acb63b3addf3019
+  66591b963979028449cef3802269c8f94282364546ce91957b509c5f5696cfa4
+  9bb1eacae0219c963b802b35986a0b857c0144a9d1cab7d29d851970bda11b2c
+  86811023b216d4930ca94f97d80b7b65a0cb7a9ada2b37bde4355c5b65c5ec15
+  b1eb61530b04566a4299e91afbef01cc121f19ab90b705b5bf2e57373c16c686
+  04a70238ee7c3f7e7d364957e5f4e32fa6747c811fb22b7efde99966fd0da372
+  510c6e1fce1b25ce287707e5b3b0a2384e884cc6a3ac281fa6f5705d09ef0a82
+  3bfed3af81d8e5a38bb914d2269de2a4e47a1d7cdc6d85cbc009ea787f2eefed
+  4b
+enc (1665 bytes, SHA-256 dca2c5ed53db453080df9de9e7d38191d10f8362fc9b47c57650c357ed99588c):
+  6252bc46bca0a8fea250a751deef5ebcd053d86881cab58afe159028253fa5be
+  d2fb7eca382831b2e9a0714629521466d6092509a0892e93d927d177c9b0ccfe
+  66e2fa44f2f1426ce7148cab999bcdae2e3db25ced0d669c078772346cdf7b12
+  fca942f5ea27ab175e74b861d1aac098384e848537627d21b64f460e008b8c5a
+  15c6811c892d49a053f8a1c06a8b1960b4650a8c7f91ecaf50079e34e2aeb1bb
+  45935cd4b578cb7a2578b2cd4215f803a02353d9bc83f096e2982b41e9e089d1
+  58b4dade7959915d2ae7b66c9ec4aa9f5f85faa62a8d4cedaace187eef5da43f
+  f523b4de139cfb7ee3edda8d2e45af7b591646920836ac97d83067a5f3ccc9bd
+  f6b10958b2542a600dd5e27d51d3a3179aa82260b272f3580bd76c19d6c7f996
+  0a04d72197904800a35234b84c50c142e68ddccc5a89dcb94491a1f03981bc1c
+  4d033f48fb18b4da14bdfb64b4e2e9985f21d634e3a4a88ca9f2782a2f11c796
+  32e23139b2c26d16de006c211f09493a7985e5eac0952a65449ecb84c2d0b7c7
+  ee27c5c127851b9b8061f8f9c64d6e98650bbe7321a2fad69fa6ced8adffdad8
+  f40dbd7122406211c09957d37eeab1721200abf815e66b0afa5d2986f66afa9b
+  80bfcd0bbdd6b848a19486f5a2daff4793b54d0a1ab99593977dbf5619599199
+  78f21d6b924fc19cdd54572b72f1f6fb4f765501b955dc833bf627684f367e0b
+  b02232ef428bd3aaa20aaebf36861432f6b1eaa022f5db22566d0065cc78f205
+  9f777ded29c2f7218c8995a988fc81af98b9d97551efef39b72b84cab58154c9
+  03ff724959d286d8159d1a0aee218ede82edb148286f7ff8fc8ec4a8fb48fe91
+  2851a3a677f6c27529edb36d811402a9e5658aade9e91df8c13765e41aca064b
+  14397613426dfb51f7971c29d8d688233a4e3a1e6e1c96e1c1ec39b4d2c0fbc5
+  258e1f363ce11c803183e4af52777ec4750dde7d499f4d8e1a69f78af8e3c2e7
+  5bb8de85376ab29d7f3da499a8480196258436386151b57252d104a061112721
+  b73ce1f2f5bb0334fd417d88bab0fdac368f46b2db22330adb6cd8e747dc14ef
+  f8cef6353c94f9525f6d0c1d32ec20b7ec624ad8df4b5e82b72375bee995fad8
+  c9694e765e2c5ff3d97e9cddf8848618bf08c7680f1a9f2cef663f81ad95f8ac
+  a6855f8aec99157ce9758883877326d08d75872a549f524cc5abadc3b007f9ad
+  37072376e97f7c7997b1548dcef72ebb751251a1f499c6d79bd4a6ce83331d44
+  9aff880e19473fea5ec9387ff984f24d56a7dd58426af98203506a7d7e8c0039
+  9144e91d9283e4cda4c3d7b7baa58bd7b58028101e57ef0410eb6bdf15aaad25
+  949f0e4e3610655197a6b6a6d9941109828299c567cb68bd18e2359552959bea
+  6ac6d51c181caf35b0f5fa0a6b075c3309bb06ff3bf36c6110241be25bb26b5c
+  36b74059fb0c72a0af36e65e8ea7cd4836f79931fa72b0606941a7f1474cab15
+  0b90ef2f7bd69b994e128177f387e6963dd7d5c15899230163b743cda48777fe
+  95d64d5a61278e2375e77a556e0ee52ef944e36a141123d6d03ba39db4481db4
+  0a545aa14b91bb14663d717f93d2db3fbf838c4dfda0ad866b652a1f2dba6bec
+  b1f856e1583305447824396bd2c8eb7ad02c86c9779aec904e85732141bef525
+  fe5c271ccb655e7dbc5f82327971905e9e8c52bbddac260500a8e7667e206994
+  7da3d62405fa357a0a96a937fd6b6ab9b0fc52fec997e63819fb1666db67429f
+  c2971f8aa53ff690877fe1b4c334a82c416822cfd06e2eb783e7bc20a76c6596
+  990b12f06e3a597764e2ca85b14f511e63eee821338d80451d714dc8fb2f3cc9
+  a5077553f121ae5edc0ac2e37f70e6454bc5bc3582b4da9872fddde5a0abc3f9
+  81fb5af044a78ec102827bccdca891218faeb27b0ccde8fb71f0b32dda854f73
+  7dfb7811c386c7d833d3bc81952b83b964dd61464477fb50f86ff5eb5b6f3929
+  928ab7cdec9974cfb97086fdf21ae4fd0d137ccb825d45584b5cadaac383abd8
+  d8d7b97229aea44e0985db277fc8c38bc93b520dfb197e5a9106c48e903c2120
+  e12a710261db45a17d41342a4053ce23b80fdfd90278dc64e0f6dc794d3740b3
+  4a28041f00a5b70e3c1dcc6e60944fd1cf6dbad0907c55b5501cea7acbce32c0
+  2066dab5a7f3bc2c2c237689b0299e18269df7252eab5e543ab03a777faef62f
+  04d1b38e73e0254b09c72a40c7a1e073dc3725a32f5d9de0e9de45d907b4cba4
+  8c3e078b4dcd78668b3ebd5c67b1682aa5beaed5e02473d713ff3181acd63c98
+  fde2f301e53c92b751c7dae053d7914f5c0c4633c0b16377c47fe22c64ec4bae
+  84
+shared_secret:
+  226311ca7023793ede9bd9503137298e036add770ea5a6c46efbd17e2c1a0855
+key:
+  26143789a8c64c529d174ee0a614460bdefdcb82dfae5eb82821deb7bab61dc8
+base_nonce:     b0dc993388b766c96e7a8267
+
+Encryption 0 (sequence 0, nonce = base_nonce):
+aad:            436f756e742d30   ("Count-0")
+pt (58 bytes):
+  3432363536313735373437393230363937333230373437323735373436383263
+  3230373437323735373436383230363236353631373537343739
+ct (74 bytes, the 58-byte ciphertext and the 16-byte tag):
+  1af5c6176d191f913bb9a39ae6af2c5847d5effca2d794242de5464ef287bfd6
+  d5f6735bab1b42b3d29a6b131a91b180b04dbf6afc395bdc35f2b8558db9c62c
+  e54c81872b42d222459a
+```
+
+The in-module tests of `crates/scp-crypto/src/mlkem1024p384.rs` assert `DeriveKeyPair(ikmR) = skRm`, `skRm → pkRm`, encapsulation to `pkRm` with `ikmE` as its randomness giving `enc` and `shared_secret`, and decapsulation of `enc` under `skRm`. Those of `crates/scp-protocol/src/crypto/hpke/mlkem1024p384.rs` assert `key` and `base_nonce`, the seal of `pt` giving `enc` and `ct`, and the open of `ct`.
+
+### Vector 155: `wrapping_key_id` of Vector 154's `pkRm`
+
+```
+Input:
+  kem_id:     0x0051
+  public_key: Vector 154 pkRm (1,665 bytes)
+
+Preimage: "SCP-WRAPPING-KEY-ID-V1:" (23 bytes) ‖ BE16(0x0051) (2 bytes) ‖ public_key (1,665 bytes)
+Total: 23 + 2 + 1,665 = 1,690 bytes
+
+Preimage head (hex, 25 bytes; pkRm follows):
+  5343502d5752415050494e472d4b45592d49442d56313a0051
+wrapping_key_id = SHA-256(preimage):
+  0xa5aed69afdd344a7493191fd396ab7558124393ba2e760700e898db6e77b294a
+```
+
+`vector_155_wrapping_key_id` in `crates/scp-runtime/tests/test_vectors.rs` asserts the value through `scp_protocol::crypto::hpke::mlkem1024p384::wrapping_key_id`, and hashes the printed preimage head with `pkRm` to the same value.
+
+## 25.44 Recovery Signatures, Keys from Seeds, `key_id` and the Signature Field (`09-security-model.md` §9.5)
+
+The recovery-key signature SLH-DSA-SHA2-192s, the derivation of each identity key from a 32-byte seed, the `key_id` that names a signing key, and the 4,732-byte signature field, all of §9.5. Vector 157 is the vector NIST publishes for SLH-DSA-SHA2-192s. `scripts/gen-test-vectors-p256.py` holds its published fields, each pinned by its SHA-256, and checks them with its own FIPS 205 code: key generation recomputes the key-generation case's `pk`, signing reproduces the verification case's signature from its `sk` and `additionalRandomness`, and verification accepts it and refuses it once one byte of the message, the context, the public key or the signature changes. The script generates Vectors 158 to 161, with its own FIPS 204 ML-DSA-87 key generation, which it first checks against Vector 153's `pk`. Each value of 97 bytes or more prints as 32-byte lines with its length and SHA-256.
+
+### Vector 157: NIST ACVP SLH-DSA-SHA2-192s
+
+The source is NIST's ACVP server, `usnistgov/ACVP-Server` commit `3adf083`, under `gen-val/json-files`. The verification case is test group 21 (`SLH-DSA-SHA2-192s`, `signatureInterface` `external`, `preHash` `pure`), `tcId` 288, of `SLH-DSA-sigVer-FIPS205/internalProjection.json` (SHA-256 `fc63f0985992bad1e68d24a74b3eec2b82199b4a94b06ba7195b61c44ec092d0`), whose `testPassed` is true. The key-generation case is test group 5, `tcId` 41, of `SLH-DSA-keyGen-FIPS205/internalProjection.json` (SHA-256 `37e3005b8c9592ea602157e46eb7d9cd17d95455b9c5fc0c1a1a4726609c8592`). The fields are hex as published, printed in lower case. The external, pure interface signs `M' = 0x00 ‖ BE8(len(ctx)) ‖ ctx ‖ M`, the same form §9.5's recovery signature takes under `SCP-RECOVERY-SIGNATURE-V1`, so the vector exercises the bytes SCP signs with another context string.
+
+```
+Key generation, tcId 41:
+  skSeed (24 bytes):
+    d08bb6f89d7de5cd278a63db307e7b1e03b451581f4c96d2
+  skPrf (24 bytes):
+    fc2a0a9952b69f67b0d6f36f9ffb7b187b5950b1a717c96c
+  pkSeed (24 bytes):
+    dab8eb6860170221ce520c3a8eb37b0b1c5a2dc4af309f50
+  pk = slh_keygen_internal(skSeed, skPrf, pkSeed) (48 bytes):
+    dab8eb6860170221ce520c3a8eb37b0b1c5a2dc4af309f50895b8a319ca3fa02
+    6cd4d8a1f17f91746c32f85522bcba51
+
+Verification, tcId 288:
+  pk (48 bytes):
+    72c4b04645524868a874c3110cc307404b6f5370543985aad91ca74d56b75009
+    4f5f7c535eaae981a9835947fad02167
+  sk: SK.seed ‖ SK.prf ‖ PK.seed ‖ PK.root (96 bytes):
+    6a457e0e3e954b41c7404b89e5f4906d06f6c66f8b7285c92a2f30b0a2a2fef8
+    f67ece0390054492ac27c59132b562c872c4b04645524868a874c3110cc30740
+    4b6f5370543985aad91ca74d56b750094f5f7c535eaae981a9835947fad02167
+  additionalRandomness, the hedged signer's addrnd (24 bytes):
+    de9170fa358fd9fd162a5ff799577ac95ba4df22f85e98df
+  message (1 bytes):
+    cd
+  context (74 bytes):
+    aeb14975306b4dc54b8da748ba5268e08510ba5b66c9608c70140c951b683c85
+    d92b4d9e6f5f0ed086c6c0fae3eadd6839fa8a34e4710bfb4fb9d43e3cd38c0c
+    878b3398baa2db0f459f
+  signature (16224 bytes, SHA-256 183f88870b5a453eb1a82ab60955e1ae170fddc2df302b5217cc3c78f38ff066):
+    06ebadf0816689ed0449909802d3d3cf6b08129ec290d135df61332f166cfdf9
+    006af9d28eb2f618522113d45eab0a09f8f80a7d0fd53207c149f2f7a18fb488
+    89e3b1707f5f7add66ba58db88f6ae519121c847f30de29fab370e58fd227aac
+    d8c3e226a08d736b041e7a5241d9ea092e01cc909fde30347d8f929019592982
+    db2a7e303129b3711a9163cdefadb1c7150f1ed95a263fd7703fb1da93ebaa83
+    d007b364e9e396bead11f00602fc695d2056bfe85aca9d2888a42bedb00a5cd2
+    c4e87191cb821d6a5154704971fbd07bd128eee43eef53747e0e9a863c2ac963
+    50018f03ed0ce56d9e4ac5e035fe6167b29208a589690b760a1256db94f9e8c9
+    ba59a36728e05900739c29adb1ab53b4c6293119b773028d53fa3cd39e2df1a1
+    dc2a33de883d072d879c8d61d07d7bbe2d5241cb358911f32bce67021e24f044
+    4d6a096050c0c7624e04d3c4dc78a1180cbfca65bf3b63e6bea756a3a567fe4a
+    725dc1a3a44672a385edd1eaeac89e302ae3783e24534a7c04efb69ba5fdc88d
+    53a5ab0976b11fa965d001b49b11659d8939274ded31baa7e2610a9a1d73e734
+    8c24ff43f871338dc8bb9f6703f5ca4de5541dea6321ffefcd570e48a23fd527
+    27466625f9b8388746926f57dbc6d9f3afa391790821aacb6360df087dd3b8d4
+    e06cc51a05bb449ac1b8a7ef70f6adfd904d7f9316274e23590cbf1f6e192a13
+    f82b3e75f5fc507264c5be86d715d4938c6f4951ba477bbf40ad0385f787120c
+    90215fc762bade48990fad837709345a38d8c397d52773eded323a08b4110925
+    a6ebcf0c91f14ef5695ac56b4731dfc186db13eabb46d2e2ca8cedd7c517f0b6
+    243bc6091476fc1c03a9d33d8778c854a130dc542a87c41560f33bde53b5a1f0
+    bdc60460254f557180ea54aea1a3f94a16b777ab4fb26f64afe10482af4c4509
+    0ea7a661fd672f8f396023ad4a860812c57828c4d6f4fc36d900108e28be7650
+    964cb1099b4165d8b8fd478392ca36e225c00afe6a8f960ea218d46d46ff3112
+    9605516744e5410526da2851b826ce066ae2dd0ae1ea07fa0228c8f497fdd973
+    7da0527cab50522e7d8a9e957f24870869bd463136f54358c2ffa02d5768be8a
+    02683c916a89a9feb25ab926caad8d663351e4aa5649fd811bb583f9104adf68
+    f3d8f14f68b0472a1c6231d0d4ffbe34dfa6c18ff0d93ec406569b5998dace82
+    e7e55f483b24c9f7370eee97c5b94f275ad8665f9db20a6911c4ff8c732f93ba
+    3292340510d8af1925185f2a396f083d0e0ceebe647d3c70afdc95ef10ed982f
+    94a736185f8d66f415bc2e9b836070b17c42c646ec36b740cdc890a43e131423
+    791f02803a9ea17d87bb785fb3ac25bb3470d1f12bdf6d18a340add80e110fda
+    f604b09bc9dce9399e8bf19165837d01b53f7ce32644bb14312b5fadff9d2458
+    aa69c0b8dde3c9eaefeb2622252eb65570816cdd2bc77208a242101ac8fd3a0e
+    986d56d8eb6158f050cddb1b4f1cbf20a9cd59086406f84150025887a63208da
+    7da711563316cf3137d91771284dc7c2a968ed208663d30e17173d5d3387b105
+    cf596a05d910e5fca05541d3b6427902ae88bf59e0f654481308856a9ccd2087
+    18a9f9ac5a31d7b3c4bf23eb4179491f6148cf453605df4e13673e867ab7101a
+    86ec6b493c79178d85fbdbac5230b3f0b51cadf92b6516f95d6cf06a9db0e885
+    a6866a8796e291d32968aa111cf2fc2f5f5341a2d8702d44ca3d5d4a351bb688
+    74a57f4bf834eaae3fac7deba4ac0fc2a0532919089a077bd8dbc4371aa10b5c
+    3998665cb0c9f7435f59e79e6b4c21e10dae469ee3101306057d99e679d38943
+    a131e08a885cacfb896b4c29ec286dd7306b3806e9060c7964326dfd71888e3b
+    ce921f8ee0b64e22fc0b7ef4c13f18d842e7a684de9d05e8e33a2fd78e70d2ae
+    5b74e927636b6825dc1aa13c99576208f4e69cc40310854082c18df34acd6920
+    2e1e7f4a9e1fc7b7a99a6403f2d6d34a4e21b718655603408bcf4565a9e35c1b
+    57f4f84421a009aa98aa32924dc0a32dac95909370b1409db1e87c066127aefd
+    567dafcc448310675e8e03f8045acd7c275d9cc0ace119632fb641d17a438ae5
+    4bf376be425ae4540ebf367e5c8f48964cf2fdcb04984c3efca85cf3a07782fc
+    1191a4e77601e7762182756724f253ea2ea103c8278625e43d7da7c149858fc4
+    b48d44c8615ac81ea64fc7f77a18edb91073c31fa53e18322d4a24d518ad17b5
+    1a03cd2c3899ad9f18892e83d4103041b5bde9bc95ab89ca91e1c34b440ce419
+    3fb63265825146dbd1ddc74a6f3266aa58c70450933f09422ef489817d9585e4
+    0980ef3c85fd00a4e9eee5f5669d2002d5d777b3d34c4b4ba23b948c03b122ab
+    b8e471da50869ad2221883e0f9e4f7e5ee9ada9dce678e2df18f8f4e64857862
+    f9cd7882b94ee6ab3d3661dc930851539fdb601e7f1498bb54596368ca2db9e6
+    6a660a9d3a5e08be566e9a0dbc11b42a9ab87eb96f31971c2adfa05be5df9299
+    b1713c5c1ef6d30a882053d4c6caef991c316c0be64af8a8cfd6c002479c46c0
+    756b69d3370798f1746b179d059cfce8a8ec0a8dc5f36b87e91e72357859d3af
+    636e6fca828415b760064a06ced4bbc220b84aa067a08a8ff8cdefc3b51078d4
+    7c2d281b69a742f80d2a20389e03ec45e79f621c8b8bbcc59c0aaed4f2ee7d80
+    befaffa2447bb36e9a6f6bd76954708fcf131484825bff9cf3b2361700ed1357
+    5f141d8b155b5017960692a1eea074764a08db2e8352eda865705fdae521dc91
+    81fa37c3979bac85a2ea25c201d05bc6cc277284ddaed8194ce0cb5e63f7dd9b
+    2a7f23a789ec912fae7393bd7a2a6bcd4260fc27290c4a40aedbedfe95616f1e
+    99887c5b67aa80117411e637fd9d30e5d12f1d5ef882e7b729ba1fe56078484e
+    22b7aba93b33cbff290d9894b210a1361035cbdfa412c6261a1fe4829b6f8769
+    3e65568ff42d097789d5540ab8b657898808b0fa4a47fc24ddb35f30878636f3
+    cddfb5e119759c413336524d44b57b7b47b72509ab9e19d508b63eb6ee278715
+    040676386f22f6fd3163c8fb16656ff96f7d2ece18e52e0a79f5f99f3be3b56c
+    2fd3b35784c871e725c5071cbad102f58278c0e236346dcb119ff27a0489e2d8
+    80f28c33b53850949a5436257335b3090f6046254ba148ecbafc33633204ff8f
+    f061dfc17ec3df0ab14a77d4e5f02a95c631fd16aa3c339ea8dcb5498b36e131
+    b82f48707839c0f701e288990f3dd45a1fd2c6356b71a23a2b676b4a7f9512d7
+    cce461c901eb7ca30dc528bc5008d117b22a701331390b382abda0e70a5d546a
+    9658ed9c893d7d9d1fc09b5479a53c2a8cc11e52238c270846dacb0fdfeecd28
+    bd7d5d3e2bd27fd2fcadf24dad41d39ee424d0de55f4a735ed1f159c2c48d73e
+    06b367e2ae4d27286782980c8ab3f9a0ac618d2e96495771bec56f26d16130b9
+    301b962ea5f56e62e75bd483c4f84b36609dba19ae6d0b44b8a4d53b6456483a
+    ac29337a98ff13f1e3c0e48e2b344f6ed457b2528030a1d5478f816be54e2ea6
+    733f2cb6ca7ace84ac3329696a54281f83d0181c8cff080db628e59771d5b03e
+    1e598e5e0980e0eb1310e221ef2fed2c19117ee9ee1060f423b64bb2e01afb28
+    d6691b07d54bbf31d47f42c0ad85acf8a088b862a5a06f5aece7e5949fb44a19
+    878a299ccd14501089281e3ad0f8c4da1e3b2d81a6ef7e9b62f3b8280c7a1fbb
+    9342c8ca0e55644179a131e93fe003deade5269e6bcf038e7698719f63a0a6fc
+    189fa2fa8eae78dcbd2278d954520f31988079be62d86e2d107c4c495310d5c7
+    1a7753e1643b334a392ae0a84906003a7c45574b239737f81ccc5fba2c210562
+    8b57d7e168598a459f496785e81ef159e035f858e8005df393b5b19f31faf7fc
+    e2234949dfdee30ba578061f8cefdcc9b31216f85f499448cf1b9504b70bbfdb
+    96d661f71b8fe571b426e9c731ef797caa8c8ded20399fc2df345787bcbd6db4
+    8e12cb254fb78a0cf62e9cd2d3b315615330211f1f34918e3365e6a2069df74b
+    3da65d1b3a520ed8128774a59f23da68dffe98e96126008fa4dd4262eb1194d7
+    d47d4c5111f29e17259f41cf891145330acf0c8c90716b2c826b9084fb0c54a0
+    5f7b66f307a8d7de6ea47db785ca076835f14b2cce77fb1d50ea6816b1eee52a
+    902b886ae365055a344d735240ca371600d6ab72331a38f47df38bdbdfcc7cdc
+    9af92839b0a51ec4536c7b9e81ab2e38628ce5d7d01fdc86f7983dbf4466735e
+    718412ecbaea4407de55d412a69eeebb32561b323e3a96b6bfdbcad45ef4cd0c
+    fbd65ce2aaf2fee8498284418616b45831f7e5718b758f11c0085998fa3dbab5
+    16ae215f69197ce7c2f267c8342157f8ff4729b79e8f147e93dca551c54bf437
+    2df23f19973c84a46b4539a77cfe336a57752e26f5d2bbcd60d4785cc5b932ae
+    da4b74ab2c1cd0d1e22e842e619dd2c1497f0d93009f00749e775ff0f8caa82c
+    2093f3275276a39e22b017649182ec88f130cbb4f422c1b205ea45b4c981497d
+    4a1972976b0a9ce260f9eb1464a512c3323a90ad0863eee3cf28348f42b4b41f
+    842480d59054e331885002f26a26839d9a4064323b682b7cb2c78bab67c06999
+    b6fe200b9d418d91b852d4a9b550c9d74f88df2538b09b0380a72661e2b5c650
+    4ceebf907451735bb3f5dae53917b99674741e82b474f762579b628767a55569
+    e11f2a8cc9ed19985e714449dda5706b8a87d78e40a83bec6b4bce1c6f826855
+    de9ba8f853eb73a32b4afe76d901ea3d9ca14484527f2d07a025aa3d6669c2c2
+    ff765a1c3ac9ce6fba938f6f20c23267c7060a94a7420d429b136938395c52fb
+    c0256e9433b72f7291bc83fbe85acbc3514b8da0b3cd9e30518704b644fd4516
+    184646bf9f661a98ff7e1962e122959a59ce4e33833544b8674959c7de4e3b1f
+    c85be9db0960d291129f59cea1eca7d74c0d8d25e2aaaf30f28db5eb42d23ed7
+    d8985697b7e0dacd518916bbf00bdb3044fb67f75bb70a79b52cf33e586f418a
+    f783d50baec6e80eccfb356ac8e22207f392b66b09f246c48b0f275d11f07889
+    5c8407e842a2ad7bb49a4becdde461141f7f2acd4d91ea908506756a10dcef22
+    60373ca13f88789c7f3c1e041ae148d80256ecd96804bedfc97b974681890b24
+    1d9b701b0c67b64896f658bdfe9506ed02c52c7da14264b9449147e4260ab22e
+    265ffab1f438a58566ca549fc5e6744be291c308abcb4db6240aa1783f976c59
+    de806c4c14f65e28919233e22d35b17ab7a1e4c85c7f67f38ae46d931cd851d7
+    0e54f58cdd4a3eab53372b4fc05e552bd41f362106b69bbbd0b6232d9767fa29
+    86d61c983de76fa00b4aa4a0e03c7b0c38bb111e1955e0fbad81a2e5e37d4505
+    5084af96045689a1b77ea8c226100481eac3a5604bbced1a07a4d56b52952d37
+    b26c5d291639ae39d3de660077157d2a67b6417dd69cb0db7bb1059bc3aec085
+    9b68f131a276b4867d52b48fb67585cc5c26f61399e525c2f2b3c4625e9e94c0
+    645f624cff49db8ea138b56c67afdde16f65bac35b331eea783380f81d9aa091
+    9b6f309a5ed79268e11b485b5d3d5b69dc5036407e6870dbb47cd49b9de894bb
+    c93386eb35f0e19af32b374c73fb70b04283c64e0c27c996f40adaa56e337961
+    0ba1f6370170b7ff0ea394482302a36fcef576210ba4df9de8c67d4e467a1a8e
+    7599648b6edf6e6d89089ce0a8041816337f71d2c775a5659b018742042fb64f
+    a1cd43fdc261536989fdd5ce21f3412e2ebdfa80f4626004f384861817a1c36a
+    7994205655447ef33d68808946e275853e0638ef777b871e0eefc7bfbdaba684
+    db58311dd4642a8f9ab81512cbfa622c8b065579137f8f58570cf1dae2b9518d
+    5a089f1f5fbb8dc5f72252c503c229693f6c03be6a0e4d52af9d1d5d5e3a5c43
+    7d5209ca7519fe80664927b742d01ba9614c93a0c4f2c2a66127473f9e241abd
+    c79a282d8b36e30090029a36989f580958a2d2c8ef8da72ea23059db3acebb9d
+    b13f526c376164faa0b8cdabf8da48b4bedc8078581fac4af02313b89b47f5a7
+    163593462cb602f82885489b4d70a4fa46b8c53a5059f9e393a967bc7f80a080
+    9237b844e3f22f59b4ebe790da08b97e95a756fe7640ec51e5c35b82e8c0801e
+    2c040ce17a669cb726b63a09a6cba1e4724cbc3073d93ef5c21ddd039aaade8f
+    5d69699617265777c6ac53ffb42dbe233d1c7d0c66f65cca659f236ac98e76fd
+    757b0ea6a30ab739f3ebe5d6af67f8ebe037695d0e54eaed22e1fbb7dd0b3435
+    09e8d6dcad9dfda48f9ba9c58dfa8f9c3015ff4d64513e049cc4e0ff1a80757e
+    0aa91087b3d1ad2404569df94e815e6821045056a388e72dd898629d9bb50cf5
+    1a425b448e5ba3edb3285b22ab4f1a2cb112b5ba61a25993b5cb4319b10e7bba
+    4d396f19e7a670bf31a08cad44ca06bfaf31acf6e873d69d2f82eab57013b444
+    eabe707d1822be5f9123bf539e567b2731a2059a5b1132eb60d9555451184d1b
+    f9afb26cd5b75ca74f3d223384ab325b72eada8f58ce37283ec4430afbeda8f6
+    13f5b73ce3449920640a59059b38c7951e05a3125448427ff9012c4452fd3887
+    d3a892c44c31673a3db587b345cbf61315b5f227c37544bfd4934ffac35bd68d
+    1c6bd430f85c25e1cc97bb9632cf99aea56c6f53f0b31b5c01abbd6762e5f802
+    ab421481dc8ea1842333ea95b818ab68a779d6858d0cd33c75a3a99a3991b825
+    0c320f9174729aeb30ccd85a39da4b58da45def7034fa682ddf77d4b93b66d58
+    385583e479abe2a40b55fdd8ab657b7f2ab603d14da963008cc500550ca5082d
+    988cd58d49158e13864f8b1c562b4d70673372f346747c25af67211c60ca9c70
+    4d4cd6e691ac702fed398362e7b9f524095ac6cb2f192817541c1ea4f589d476
+    e69df35eb9f80a884d5326152fbf75dda4da405cbf7ebce823acba8e2408645a
+    47acd624bc304473991d997750e046563dcb43cea92cf012546b21ff572b90c1
+    8d5dee66dd0d6f94ab47b21b96c5f64c85a9c060198ef2bdacf757d12dab026a
+    d862309b7a9943795030eb626f5c296fecdba92f744632da7c7357b1e4c2753c
+    ad49baf9dc2476f3c760de3298cb4b46b6accafb9bbb27e81a86528176ba8fbb
+    91a24632f9be36b59b7c9d7698c745b1a6546c5188727010a0ce5e728f2132e8
+    ab01565b092fecd1be3218244a2a9d938b31684d2038861397e5d8d74f46dcb6
+    e2048ea3d085d73b21de1b1604f951a5601b4a2c2b17af9ccb533146d9ed1900
+    87da5726be1cb82a6014e8bd28e819403fb8aba5ac47ef122de345583d6591f1
+    bb06b8654469063a8b9d35928d882e8f42ddd24a9b467e9af110e36bc47d584e
+    c703709d3ee19ff04c89df1000ecef390010e449cb0c8b6514036b9551d0bc4f
+    5a008d641784f6fee332b13169375531601db3ab911b721f1906b50ec031220b
+    aceec3d35633f59c7ec571959cc6e3e382946c3aa4bdefa006aa7772307b7eaf
+    b96d3c82d4b188d4abd8db4e08ade4e218c488ab4c43bc8ac546ea2926fe71f6
+    844457060415cbd8cdaeec6d0d4b9e3493b8ed47c97ccdb5d0d7833abbdff167
+    f40d3129990ce29d7ed5885b235f1128c657d72534afb93c29fd562c5aea8d1c
+    e117075c39e6b03d25b462a0b6e616d123a6af9c5731d2d19a30302993033471
+    b380dabad24b77012c579e13fd3127ed513dff8161dd7446c33e7362661ed47d
+    441a4b5c93c8b3c9e27339fde0da851e258a84a53548977fbaa6bafd859b332a
+    914cc5445b80878c97f68c64e7180d903ed55b1e3eff27776cbfab0eb799f16c
+    a9043b9ff6434420264538a15d782f357f1c854a8d1ec78b71ec540395332692
+    7f212ba1c6c62c360eff696b43ca49574c2e72971fd21f9ddb1382db7630b6ff
+    ca8161693137e96b15d0557f493169f04bd381efce2ffec2cb6e91ee7de51cfe
+    2d17026fb499d0533e606e445b7381b9cfe20567a6b83605bc0103c7c99def75
+    cfe9baea1448db45a545d372cf66603967f21e2c803393893f32f6f4f2ae64ab
+    6161641ab8c1b33943e64248e41e74d9ec9407cd1fb348e4c870f31060b00ec0
+    4898cf0337b26b76da11f2e8b24828f63127d910c8b66fae1a75abd116033eb1
+    ad42cc0fe60e5155b0c87b7a6f51e04b3024e86b3417ce469b6f5bd938f078b4
+    d27ea20f583388ec6f88dc5842d7e2b829d7d69db03a6d7f5c4bbeba577f7270
+    9b4deb755716191800f75f30e04a28f56329ee593df4c73c0dffdb0ba4bbe5dd
+    8e6ec72a377871a0e43be335e74953fd8ac53cca69c83d9cc57d7b0a76e7e778
+    809c24825a2035a8872249d2580b149cb72999b53a883e5c1ac21cf8883778f5
+    a56b2fce896841180d9b768f0fb73bce9385968097c9f9fcbf781dad2394621e
+    ce13365d997b55752263a3c934394fd5a044209967b30f1848136bd08862f136
+    d49084342f0a8f62955622ccbd06a657e220c759afc17199f5c56ed56d39b4bc
+    b42923e7bc166b39eced20f4fbfe861beda807cdcf4c01cd306fe74288d87b0a
+    7335db21f77e36864e72680e7463265ceb3bc9c5d18442790647317b80d5b576
+    c27b2c012a7620e30cb3b41bc6659ba9ed762ebfd8cccfb72d87611a5b432740
+    8072ef39dacac89a4539eb2284d02f0d5d48280d19c91dbff67bca024121b8ec
+    8cdd7b78d5ae3fa6450132cf4222441dbcd5b9a7c485918fc9a17e4ceb379075
+    47a67b812f7fa5cfb283fbb308667898a6e02e8212a9aa1df7d9f5e04f58ac4e
+    d00f1d3936b15804ed526b634bf99899ce74789c781c27dba3f7a7c303f9c09f
+    080bfd37e525b971402d93540d2e8e2dfb4525d4ec8787255446f2bfc2f4f776
+    7ea5da21a16d79ca5ab1b9215b46efb46779d8f089b491b7f2b28024fbd4f959
+    e0750a33c03e7b19a5af3eb768721183098ea95d2c16e8c374090a64c24c129d
+    b715c186476d8587dac4a79e563b7f5afcb34331cbfcd42bbbb7a2c356b94fb8
+    bfff2b88e07a5e786667e8a912ed061b2c265eeaa63e3c7f65cfdcbe8c9d9be9
+    31cf47fa65b2794f8efdda7cab899513477f143a65c65fe2f373e304a4c404d6
+    ae2d598a0293bfad58f2814ff649d65dd4ae543e064c29138660aaa1b13bb914
+    91509c55d539c02443ac8bfd6cbc6609a2519d37b939359d6bb257fd2295ff73
+    50f7b6cc593c775b34a117dd3cea5640b4c2d1dc6b8d9cb187332f4c288de7cd
+    ca7fd398c384be4c66924fe32b85dc31885a5c4d1454e28bcc4925411dbbaf3a
+    bb5bd602a1499dd8e8d46e51e909c918eb894f44a8477b0d9aa3542ff9bbaa01
+    570fe2f0f1fcb1b3cdd661eaf975fd5f5fc5b5e3cc4fd2bae0411aa80ad28af3
+    6e9ecfbe3c38cb800dff3de967510252970f49655b13875bf15d4de93d3f9a74
+    08fdbb6abaed7e075704f2856d7d0f3c4709e4acc164c06f3ae391428954abf2
+    61f1f8b748bfb8c086e6418b3d64eec8a9f4c0e3598967f6cf3e452a2d07236a
+    c10c93791ccbb6eb6926c6fdb7ab427897bd17d6d7f3faad4e3fb48d31568621
+    9cc5b3f2c0f387ec9314b8b391464110ab67b1b0ffb74cfdefd6e311fbc62ace
+    7915b37b79f90e68a1d75bb6c0c6b661f4b6d5fcc6e799ea85d6227415ca086c
+    2d02c5898c904e27c0f11b55def01c0d5e0dfb823faf5c404efd91e2e0375bba
+    7570cde397308665936f418774c1c539f9d1eaa5739ff823d2ad78f499518423
+    ca5d1a3480c42609aeb47fcc2e114feec1c60639ad60d3d6a15e78b984302ffb
+    7b287fb28a2f76ea7c745f1e64f29234e94c6291820d80108791ee933c0eb9f6
+    9743ecbfa8198fbe83e5ed2f2760a2648783200994b3fb463b6850dde17ead87
+    70166260863ada49ba423e2e1905791ad2e82d17e1a378c8776def2a38ac938a
+    d65823d6cf9344bdb794806152ee462e62057b00c695e2c24c61b8706dfd8aad
+    a438f339f9dc40a6ae5ab2f3336614973cb99c5d452f2b74cf8d75ed25abfc6a
+    a8d27275fc99d2f4e1b473202b45670ce6cced968793e64bf23cad3b6ee22013
+    3d42fdef9cfe30f7f141386560f13e79e38f9a2e56e2a25839cc08ee87a9b062
+    63fa14a09a2ab9874cf4442fa54b1bb51a7169355c25aaa111dbd03fa0b2dffe
+    dba13d680a0bdd2457b2a5ff79d07e77d3d2dbd86a4cc8e88468bfe81f17c095
+    2214cf1d119907e7e8d030eee8467dc3b2a26aa0e74193355c4f4e4a13d95ce6
+    eab46e362f94430fd77563669883399ec862eced09885e39ac8bef01bbbf7f42
+    5acaad36732a27de3281d73267cdec3e479ec5ca7596466d4f20135adbfc2590
+    775bfd4b63e7465d88f5faf402e24a2d0c7cf29f9c9c68def046b61870b9fea7
+    f7dfa40e76743fe036ba2bd4d00dbe70003efe0fb49583b41f10db5ce49d8c0f
+    3974fab0197c7f45b85efc6df50a975832afed90b2b0b7824c0e58f6d2abf4d6
+    1e63972e1e68133f1c66b537c11a76c6e0748feb644196d3181ba0759536004c
+    a1d5179c0395cd65f3adfc1d0752dcf94c7eed0806e110ca7d698c5c61aba47f
+    73e8cf3fc5c764c4b5cf548672830c3c1e0b7a685d2c88b2fe627962cbf0a2e9
+    f95bf474c88483dbd7d93dc9a46406a3e239054359d453532d62e5269ebc5eff
+    761f54cf2bd223de0d11c1f0fef26e108c5d1017c7d3b40fcf359fc16e500231
+    e6bd5313b27e9ef5675b36cb2cebb58e83fcb73bc862117ee2b0ffb1abf3c944
+    1221f7ad96f2cb4610d4b4a8937e73f24d63e25229f6e9ad71874426f0510708
+    f1e125e2efc2cd0c83373523f138a05f2d0c4ee5c8bd6e4fa7f6952f6cc11bb6
+    88eecce09ad993a96ce80ef83b3fc0b76824c9d77f31d772edcc1a4afdcb1d8d
+    04785ea5b657df5253e34af67fc599d42b6533bd59ec87ac2666afd9008f5dc9
+    8d2b85dfa2be61dbfdf240c2b39c1a8356f5d782125d61136ec693c245b44f70
+    689ae76c49e1ac4a5a3a41c776a5df97c24c99ddc07f83a651e49f3435f3a131
+    000ba5515b6ab54c2fca13c56293dcfd2ca65de8baee47e2e90016eb4f272946
+    046bb3dcdbf48245f02142585f72e7a76da6329e7496bd93edbefc6c07853e78
+    a95db9dd120760141cf6871eabd3d1bbbf6f52dd01e7cf156d8da11cb78dc34b
+    a8813317ffbd0c0cef46907d0e9c393f285159344885179691cf44282e43e046
+    a7dade1522d6fb40244ae57be6edcce653114583021a5a66fb74e4fe5b1db45f
+    916036c706620b58be4299f58b30891210f64b4ef37467e850a94be76743d2ae
+    4367f62a0288386f071e2e7a7f5b5795996fb7dda047804da38ee088dddac308
+    1df8e9c1c04c48567476b2fa8777a36c34927e89704e042c4789aed7cf805c35
+    86463e88c05017bf8f7aac67429e98b0492fafbac518a8d0539c09d682e65717
+    59a539a925582215b860af490aab1d51170e5f78f70823e72e1973b8bc289402
+    17a50e6cdd7ebe1c56a048c0bda9708e78e053d1b7271f2e08a54284c00b0701
+    e92f7c47a13830341da2296871b3832e558ab949f6720c1f611f0e752e2f9d1d
+    d427e06fe9926caea3a5aa65eaeb2c7e83be0fcfc5b6d44c09aea347a5f0b22c
+    879fac4ad1ad421241a4ff2bd8675ff982030b3d1ac582119fdfa22657667402
+    976e39bf6d72bc86076ea1dfde55187586ea629727316a9f0525e22c7594288f
+    30b5a0e3613d4d88241ecb6c1ac26f2480f56331b20d3f966b2e02dfd6876d74
+    e6129d9d9d80265fca98a25ef14c040e3738127a4ce8d82e6ce18aea8a760653
+    87bfd73887e10e4ccda164e96b2eeaa66d3bccfc6db291485588c6fae67d42c3
+    db3a93c1a75672627ca96d0efe12463d534ebe168d37e462aa252d79f9eefc07
+    e11a8a01bbf8abc6bde69d1148f25f435d985089ae03c3fcd7031c91b797b3e3
+    38d04ab24371da6c31dde0ed33cdfa81565c6444e78a0bdd994522ed16ea6ab3
+    d48cf7e914740292d3d63a6023144b75812bca778207ab72e69d9d2cf11738d9
+    c8bdf0994e67270de8126dc5a315f044334a9a0a4043639c13ed8aa7fb5091c8
+    74345fa2c286b4e8837897443d1325f745e8a9c4c1b4642b6ed6ce943cedfd36
+    637170360fc599d7dc0a7dd7b56955f4250fb9751db26d6be22f598f16dd2131
+    9b530ca1edf52471c914c61ade54e747f70b8b6d51524054a4ae904a5db906a2
+    481e111b1a0e508c5e3d09753c23f61ce8bafec48b04c7eac3fd59713a997ac4
+    39454887edf32cb660eeeac5e3513a34676bbceabd714ebc9a25d07cbcc59338
+    08914c08cc1aee579f27e4d3e3055eaec4c052cd3d20771ce45619436f6bc2e1
+    1ef28f16aae06643a92cbd42f0e6f4b4e68f04e29a08d04619d808be53c8a19a
+    e640589f44675ec5e081224d6cb18f1f8c9cf5ded122ff88319c74b14adf0163
+    9260a1ce10f98636ab9e6eff4101cc3c98c3c6b4ad347e06cdcf53d673455795
+    03af02c80a5b3b68cf3f63e0e8043ad3f90607a28edecbefb1d8c9e405023d0e
+    b0ac48f504d5e2cab43c02af3e2212f98f974c0b50d541f078a3e7128a64ba47
+    4403a58e6678d9ffadf886f7ef99ad64cafe20c203e0dda2a1248aeb1f8d70a7
+    e281d314726136cedc736dcd17a0a464f0114bf70ac9a80b9a595bd7b71628af
+    7a39198aa8354735c8f76b35a81351d4faf21918c34b434ed8b87f90ce8000df
+    e5814657eb2e3924ce14b76bfc00200cb3d73fd9cc9c83baecdbfed46b6f8211
+    53590da45df7abbfe7e87ed8a70e55ba964921f1783b71d04520e3fff8bf00bb
+    ee54e05b76c5b4054d4e5c34fa20d1f4b8b147f0277ce38513508f5582d2e916
+    37468cffffa18736e8139521d72ff4848aa6ae4b0943ee8ae0efaa15eeadeb46
+    66fff15c95a068fce8b652ac81f060658d59c67c6a903903620c8f14352d69c8
+    df0e2b018c696521c1224851ddf896688507ef515c818da102d1110306c8690d
+    5ac5f62735a755bca8e1ee1670cb2f9f14bd8582d084606123830687593e00cb
+    82a334c5dac59161dc64c2204c2e6b9d81fedaf0880832524f48b276e29f5430
+    c87aa35d4ab7031fa66e985252e0ef13f63ec1f3bc40827385e3156f6d647f94
+    59790e2800005f62aa63149ef42ffbff2a82bcbebc512ce1838311e05d5eed2f
+    39529040f69d45c7633707caf125736a0ac3934ac974ac3c6267e4f4be835feb
+    6ab698d3192fb78c14bfd0300b5a05714c88a4af9e971fb3de80d59cddcbb5f8
+    0622bbf19c5a848c1bdfb4e6e59d00ab8317f81dec7509e70b32a58e11d16d61
+    e71776142eb3bab6f5331703dd01292a7be70a4e7a7e232a6f025bb16df2218c
+    7655e55414ad179a2cc67f7c5acfa1154e383d4efcded69421bb5ee07a3b19ca
+    050c352681e212a93cbbd62660209f307c1d754b908e2ca3774825e80babece6
+    65d1b0f63b40cfa1d1e26ceb8ef3fccf0c161ef705a0d493d2f0cb9806f1707c
+    c37c7add668044819419df6a9a928f347597462064db9a2a8dfeaa36ace1c19b
+    175724992705bf333b5d86a89dd1b3118792defc7e778b756f8d0a708fa47572
+    ad789ddf6059567733e3bec053c926c524897ca09097e8686f3df77118237450
+    ce3ab1aa6f7290d64898f0dc100d8d0d17e3103490cedb0d1d1e7b6c3dde3c11
+    56d60902cbc15a93e30209eb10844472f5c9913e1cd78e14978e0b6a77c66b68
+    c821c54bda0e032d54a5ff9b0f03b1def4bf1d29f51039ac3b34502770d1ab4c
+    db3f6fab2bd9f4b9eeac2d54b1b534302c1e66db7ea381e6ed9c88ae560031cf
+    bac45ec7b47307f0d0a1d9f433da36ab33f835b458982f83ae93a47cbfc3d4cc
+    d3ef63e287ba22b257b5030a99fc70748a40babecf701f93f3594193d5130337
+    bea22ba40e62a0f6fdaf68d0a9b1910f535c9377dcbd61b76ca788bab43d696d
+    5f52e61be61b6b35ddf3534cde0924f6e83ad09ad324e65d335d9631c24a29b6
+    897be2baadb715f011503c47228d280137a1e5abb7fbf1cf39426fa3944d7ffa
+    0a8fd1de106e2ea797c601a7b594ccfd4eb5c1073acd171d73beb0894ec43081
+    4366acd8f2a45eb933cd36aa9a5dee115a893f44860275cea350c7b15dd58c85
+    aea1129326b1607d0ea368a1c37c9630f492302a4e8cef356db18e758b44801d
+    ae8b708413eee88693b6aa662956a48b452ffdbcae78d1aba06e172c03e7d749
+    c4cc9523b3849d30f26d258bb7f5c13cd5652d74dfacb8e063a9cd77df8c260b
+    1d860a9de999def020452bd25f5e5a9834ee157e9b6c6aeb00d59b09fae216a3
+    bae1332ad93544bde0e05d3d33e8b9b970321ee61121a7fafc7e6e1d87cad196
+    87ee6f1719a793c9c061de1a8b197a1f8f54bcadc315e84997a3a13b0f41dc29
+    de181e7878c6a663df66ac534382dd2cac7796f1787ea1b4a9d70fe399d6ea48
+    0ca3ba9c24952355e564750add14e1e450b5ff4048753e6b64857e17b9479ef0
+    82a4509b7a8062d754d0a12daede6a72de6480c3ae2a6a9e92dbd9a5e4b934af
+    5ee244c1708002daa57c41d1007f58d786ed7897d2ddbbb5f3ac48c6fb8a71e0
+    06113edb40d2cb1b1a650950d302730734d558a7332af769685af62c0f3bf60c
+    188ea598f4bd2e53ed552e2d4e7ad913d8a3158b664243162110dde32b4e60df
+    b0055d4df1b53edc7ee4148893be587bdbaa45e552dac2697182c183e24a934a
+    4f0d6f2e2af903c069f3cbf2efeb8ed5ab843bec942a721c70b4b8a155f9cde7
+    404baaa41542fe71b8fc6a93d71b2b3266bc753372cfad5e7ef255ab292f957f
+    7f28f9888042782781ea10b5036d44ed06440113ad47eeced2a1a630a542e5e8
+    e6326b0ae95c8ee6bcf7340e16c10a4d1a23368358c06982457c55c12d123abb
+    c922ec6381d1f3ada7c5e00873074c59970ba31aab905f27b17484a27dbe1f1d
+    e8ec1386688bb8be8f8037ae6271f7500c0eee481ec36181cb2b11b1a29afb1d
+    0e6faaa7d202592bf593f75c2e42a77d47a275667f2d3dd9f6fa20720e475f4f
+    f0952ee324ff518d966dc7525cef25cf81d9b54efb09133320a0e986d969413b
+    57b3931ef783b246a76c5e3f48add886e77d79da86d67a0fb4a092de9cb04e4d
+    db021f6697eebe39e77d7e3f891f356e1bd630e3e35737864da3b597c45d0c81
+    10b8a2e00c3744e456206c78f8e0ac3a5da63237521314e06b13a67d03882d1b
+    37626f1e6c0ccd4362f343e2b4398b49dbddf7332599701382f651328988a7f2
+    0c2bc470f1d94ce75892ec0825eca20cff832b5b9bb54f850ad6ba707831af07
+    2b00dc97a70d5c7289d6522ead816b6b8b17f3b05ad5577d04ccdfbfca93fe78
+    cd958b5e810b1cf15704c1474ad9113be22a9291950676f187b0f1fa66023519
+    af3403f3844708a1bebf3561aaa84aa9eadec3f59d4d9d15ab17e44a345f6bdc
+    12f86f5b41c8a8c5fdcb1b6f469355df8128ed6a82550ef345b0ac46047deb33
+    9547b15f1182b711eab7abdcc741faefedf82898c5fdb414b4f0fcfbff0889c3
+    5b3f93fa4440f53bef6e4f2ae382b743b97d56c49d2efd64eb3396e92390c253
+    5d94b9dd4382ebdc47ef1ded81bfb2b8368dfbca0b0295f5ca92322541299440
+    c97317c6728b5a7fbbb57c3165e35462dfe91c1c82f04faf5d0b6e4613eb7af8
+    7e71f146c3614f79173c4543d3d5e127be0b0b50851957f1ff984f2a881aeef6
+    945c67430e0540b8b14d0cf4f5854d0713de9922c1e7009434f5631fba4c9efd
+    2b22a0820135ffcd7883b714a2bb8387091445ddbd3b55226b2a96e166b3da5a
+    3798cb0f10c3117f0d7d1fb671b4c42691e29ac242f46740d7365ef756e7f595
+    d3db1e9b2486e01a6b4a9ac4df07d29c5221800c6a85c0b14bb8e5bbf3372158
+    6ed3bd7a98699bf64ef3d34b985c7c179791aa40b925339fb725f2dd10974820
+    356ce32e29ca387d445c65125a61e295243ce92777e7972f33576fe02fb204be
+    3e1ef74eebf66fb74eb2e851c4c2090291ab8e8c0a3bbf0ea1241fabaa2f1764
+    94c44731b1f25a21bacfff941ce4d926f69a88fb35728c899f5eebfc23706a8e
+    58c45feb7a2ee9d736ab77e9620a031a53388db3a0e4db4c0ff337f701665658
+    348987a6b6407c17ce378729726fba7b66f408afdc58d2b287ed8aad157fe5c9
+    3482f1a7c1e4f142e46bba6b9496c146f21dfc31bcdc165c5098f0f52b15b4d9
+    77a43182a5b32763d767018f4d45ca40a11b91208d81ed2fc2cc9dc5a7fcbc7d
+    005e6307753faea197827e2f4a9bba301f4d429f7143ff20c7d9f6db49c18cd6
+    ae447ac620dc39be581fa128a5d04e0596d2031bc54f5e2f6da17d7530d83725
+    523274b3189f92438db0e7ef28b5605cd950a25ba359d088b5aa28a7a11c3d21
+    579de0224973513ffd7f9ee380bc263bdfcbd79eba309cf6c1ad9e6c0649b2fe
+    049147eac3f2221a9e0f725e23f91f762cec365048c8e7bc2bb6a7f51a8a13e3
+    2465d50614bb1a888010ec86f712ee4e4fe0fb82703f973dc924149fbce43b5f
+    fbba72a2de9d032b6a15c35906b0674544a95997bb75a577c372726d9bfac44e
+    d5f8b8df297467a44b4f5f262b54be8f81f61793b792bbe3f72ad3d7f3b99b31
+    24e52df1728d6920a72c73e09f4dadb601b747e63a8ba0e64da72c888d302724
+    9b445676b6933c983639d6228b6053d4c8c44206160e9b9c9bd146f75539cc29
+    e495b89517828711aa798a2d4ab19d9e3bfe9f2c2d0b281d66778f913db4485d
+    592fe99fae6106c161d9aa09a8e84b1af0dcb99f14b2d90184f65dc3a2996460
+    1c09c61cfa426e8a14f741cad216b6d004459c63cbd64170072b638ed2f4eee4
+    dcef291adaa0e1cdfcc9f6df87207ed6fe16223f41b167ba06142c3f0260075a
+    1ee7e87d9faba9a7793de057913241ac39b47ae490698c0f232926df2adaa805
+    3e3ac9a55ec571771b30ecd4582ed26f2b61e0fde58484628af1e9f3ac02a618
+    0a10c765c48311c058c2ba54cad30ffa2d38680659ee9b3e71ca6ca62f16e8e1
+    ab3ed84eccf278d68ba0bfe770c10580f92d8e7a83f343c1928d6ac58d0a2a0c
+    b19c1354cba2baf42def95dcf22f4584082148542e32c2ebc176fbecf754c2a5
+    e83eb75df267de38656dab38a8f70360187342e46c7875572c8ce0cf77bc534f
+    74d27af1862dfe3462ba32fd38d61be74e530d66bdcce19c4efef9b295ea31c0
+    c2e5df26613c3348611ad5b5b563bbe0a0837edd5b1dcccc1e92350850bd07f8
+    dfc32a74b5e636a27d231312f1cb2da532686757b100ac3117d18cbb68ac2335
+    1bfda169de3aa5b3683830cec2a01e4b196bb1a5104bdbe90d62a7219d35c2f4
+    0521ca925b5fe2c9226acdfded8623e955719ab4a139235284620596356abf47
+    6baa639ba5ba160ddb88be23600d6ccfb3122b2b1101d4705e7c639aa5d035ff
+    53778ec3c23c38c63a703de172a2116a4e186a2c347d3689d473c6d8347a4c97
+    08c154f109c746fab105db5955e1a1d2aea4187309ca0bdf494ab9128748ba67
+    3bf23b84ebbdd9c5d3c89ad68bd2d9367b2d0ffe897271c2ece50d9837054221
+    1670bd1340b7b8006a0e88ad30a2a312aa85bf3372291e2770ac0458695a810d
+    d398156b4ed684ef60b6c553ce7da0f2723c33d1036a5dcd944dfb30f2c07305
+    532583173f044a2e0d4fa766cd2a6d7541955db4f872581bab8353bc48953939
+    790bcb80e6be0d5c105637e5049b809880bf21babf29ae51b89c8bb6459ed9c6
+    4fba614a4177aefdf061b813bde86cb1a3ab6cdfa1ca54bf5070883e95af617c
+    c042f304e37679073f324bf61bc2f4b99b4f3e5271311af9b49ea1b94907deb2
+    65c94036af92c1155f435937bc894de75319a4950f0fae85871dd2d0bc54b7c1
+    16cfe0223d65a4a7f8083a65b6b9964a31c1c985dab1bce47399b6365ad37a16
+    dc24cf7581080b42ebea96f53b1ab9685cccfe38376a49f80a4f657ad9e5fe85
+    1ae18101693c27b7e60dcf9df280ed26875f5a37081a0de21b4227d240b5245b
+    25bd2ccc92a25cb6892b120e0d99315df1f187e6148359b04125c71f197a3d2c
+    6ab8bc4f75b6274789c4125534a8bbf710bc22a16decc09797a1753a80b9d9b9
+    3469d33d4c422370cfb8b82fad02df01ebe331db9c1fe49e7887a4e0ac451d15
+    c2476271b4ab30f4910639bc0cbc027ab11d81f536fbc0e2b5dd40f899c5883b
+    cbd2fd7a2b59ebb1e1f9b39c0ec8e9f66ef15ffd42a12892296de1fbecbf2e99
+    dc384b76173eb766979325a503ae0f91aeb87adedbe629733b35d0898394f646
+    20e9f1080c243ca724eec24ee946ab5317e85e11c45be48cc366df7cabb8ab52
+    7fc8057ea1e27c2fba24333bb9718d8225e5a31320c7b27c1fef2531dff56978
+    e3fd8f6a40c0bcabf6be45c034fe426f0f9223cc8dd9709ab6587d6c4f32ac74
+    6cb74b1406ac724ccb803ac6cdf23c779defda97abc6619f0a9757aee5304456
+    d8e7faa470df0d703e6d7427185b47aec091ce5e0b2026fdb37ab1b5ec5d3a0b
+    240766f28d6bfad302799e21b7cd423936de4aff7487e791181015e9a04e82ee
+    d14a8f028d9d16bc446c3442fa78f39ce1686b1e19e4a0480f227c844ad7ce7a
+    40185f44de4b779dee36f47c6ed77991f1489b2be1a81b073428f943193b2468
+    fa25ec5da22a18636a205d7c2b8f1babdddd560fb0e35154a98cb2903adc3a93
+    6967ce72c9d251a375d4324572f8341fa4f022111c344df5e4ccad436c6d5217
+    60a38e97ae7142c788228877b3b2f595ab2c713712f5cc2c81c6522d0a4cc56e
+    ae86b299ec1949ecb52972d98aaa3377c69b827ac2772a33e8b1749b9fd8936e
+    af008b08312342f02990b9644c14ec60ef5c2703546398c0e2e8214195c630a7
+    9c09a1589ac6c30577ec12ac93110c1b1fd1306d0390dabec31b904e7fe82812
+    9fd506713b19e43519d8d27507bd786ba30844a0c9bf3e1998308d20553c7844
+    e5f51a5bc38a8c66a6253cd67e8bf8544df650207c0ce2806b78b0edd97fb561
+    afa16cc9ba12b78b7257f6f280e0870756aadbb15b1e2bbd35e47edd87b16d26
+    2d386c4a4230a63f8e4ee71cb50ff397dfcda45e682fdc60e9a872bd60b44eb1
+    d2db54636cbde87bfba4b549d6e01abd337947f019253ddc42946e69adbe1c1d
+    0ee8a10a5c6159cf62432bfda6c75b220975c16a60b86980777608d30641e587
+    8534d58f28ebc6731e568d3feb0981a0bd73461b197ccd87a931ce84c8272ff6
+    8786504004d838931ecb8b1755d7fad74f0807a0db648c7a818d8eb8f985a44f
+    af55b0b3906f483d96996f06908f485790d2acbdfac87f9b3ef199f51a5b54bc
+    b2a1fae4804018ebf1e09662f37f434e953779c579f5378a373e8c579b3527fc
+    49cf63d35a9c16519e54a8b4057c42f4c10f6fe67e872d87f4dc1c5755b5cebe
+    dab170a6ed6f10ecc61d22aacf6e016efe758f7ecf3f141158ff659631c3bf7e
+    f68f22dc940c4431d2a0ce0a533bb0aee8285071da6f09fa9080a422bcb0d079
+    f6e913ae9989409ec5f664b188ab968b22c40abe8a4d295b80cccd94165dafdd
+    d2bf3a2a30a3f030d248cf9367895f447565a50ea29252617a599dfa2a097082
+    b254b96a9d4fd64f2669bbf995aa44df32971c6b8e100dd520e5f26daf6f137a
+    6a824abb2fc6b87b177a791563798b819ff18ab25db7e12f9a4e3d99fa63e898
+    5f2930c34e3171b665c0aa454eb8e5f0bcfb50ec97d54248adb703728689348f
+    d96f0e30b1d210d05206daf52134dc1d4da0175c4cb4a5f9ac0f3df712bfcbe0
+    ddb6152b3b2c7b73924a21f597033eb7f3cc1767cdfd8dac02ae2ac4ce0d4daf
+    7c11cb0d27f8ed0f4490c2c04c849cb2e3b4572044e4d3611ccf6027e5da4778
+    eef8f89852594753dddf2bd2d83da8f416456b43bad0136195cbd2c0130f3aa2
+    7f744f3909775fa9f4e545d7948dd00894f3dc3c230104765261852c0c633c2d
+    1285873ddcf58cef9a4db416af3ae12e7188ad93f998c624cee41d8518b3b002
+    b3cae4b222066019af09eb8416874c7b0e4e81243225603a2d08b418d3f91835
+    ae987a7e0357d2278cfa563e8ca68ae303f6bed995e0f7343bf498fdcbe91ea1
+    211499a3e38a6469bdd0a024d787eb296c1959132007cac39274276a00dab8f9
+    c8fa28de72f5d3ebd909e964fe215810aea8ee8aa910c2fde8c9e156c8c7e7c3
+    714113032c87362d46dbe25a6fd95cf08f230531a9b6aeb7b346cbd462ee7355
+    99390ee8a9d52fc26f754327339db69b57a2545c6d164c667e5a3cf4b7d653a3
+    9ee9c9d668a62894c35847e7dcfcaa15b9a091cf7222606169e3b9e9890243d0
+    5c3a3002d9a72b29c911ef3b293114de8da2c59c93938a9113a34d5d583dd8db
+    9c9661adb36ecbc4fe838ef4d84e598a1b730bedc8ddac46dd8eebbd70e68d07
+    5b82b87db5c3c2c73dbf75e994878c013445bcb34864da2eaf4d51d5c6c6e74a
+    b1e24d928dfee9d9c451b7b338b15023407c832b443e5553e9b98fa997c1686b
+    6c8427848fea67b2e306a4ba1d4c9a81b77737b609724893d7b72a426464f1c4
+    aeff85b96027caea5b8f34bf762571260ae437c5aaa15d9b21bb8dcba7fc7b0b
+    743e1655568b56295a381d6b386397d80f8642dff1534274b107453bcde5fc36
+    7b746e89de2535998d5c4414cf7c9c44b67eaa2c0ca25dd5ec21f264c4ef4baf
+    00ea0f91f735ce2c0802829de2a770f1b92e1aabd7edc0d04610413da4f6a814
+    e3a14e94e8f7b0626a491826e17317ac14449b3764a570016ae955f912b83139
+    8c72724c60438de2f8f06451af2986935c7f6d60e427a240e209fe31ec4411fe
+    d4bcaa705d995790bcce5143824f954c8053081b50501672b535fe7fecdd1a17
+    8c3f02fe19b7db140eddb216fbd9fc97c5dcd25d00c4a0f97d1ad8dc1152775a
+    8d6e49d722ecc4d8e1df5c2786ff9fae841fc97beb013e69443dd2833438bc89
+    c4dae39a9300c97cd00ae27c6eb1a6a474cd559ed03624a2a0dcc7cdbe480bbc
+    e0ed9eb5b375df8e9afc666334e7e1ed4ae6975b70e7393d77190c71590573c6
+    5a7ea561d1e4d575d2c97780dee55b2608d1d79d9890c9cbf39abb3c8fc2b68b
+    e71e8fda982ca3ac0146d315cdb0eef6fe95f104f64163d800245a0f1f8508ae
+    b1b249a988889d8058d03bc13e81d37801d9a301cc3352d8d3ecea5a24ecd75a
+    9f92a687dbdadd794d95f5f21ec9c114f6e42edd0377236a71187e3e1634d3a5
+    ef5746de6e8583b7e5740d528ce49ba0844c3275f410d06918242633ed630aef
+    4e83c5dca6684473c675ad44e678291cdbaa2660765b2f07f121d0ad8c1c722e
+    de10e213198998672338920b6f0dc47c622949a9ecbfcba7f491cac6a1660010
+    6d7e2f4a1d325a323ec35eb10fe41eceb713a2b0f23c7bfe91170c4053533053
+    2093f87129c984417a5c1c4bf8601617e4ba32771d1a73577f9c9be047d527a9
+    ae891dd1e74955993b82cb6f576d52486225bee4c94fbf1047b44951eb206e03
+    61343e6cb7bbf55b34ed908f2a237b4b0821f8d7f7c9bc5c6acbce36e0418056
+    7c97d95545cf907e1776cd73d82e94ee65388b0ea04069fadaa3c9153893d730
+    bf154c4d3a82a1f70155dcd985af026b7d4c49472a22c45a6761eb2da89300bb
+    4a051a7f16ad44a71ef3afbbb58bcb1f6fe43a4141036b0188aec52dc2e4effd
+    59c4e8ec4da12d64a38e81adfbcde821f13140db4c500fb6fd38b190ac59b205
+    c3c0dbfb08754516f47664d2a47d10edc24a86d25f7964e88c602e680d3cad7f
+    e99ce0107c0424bb839d67c4cb0a7439d62b7df1220c72be5f6324a2be74af9f
+    4210bba4baf37a184c8bc52402b4f075837fca3c737f063877d61129102742d7
+    710043dd2787ca9b456e90aa82dbd9e6fb3ee45b29f146db966b61e0aa5ea19a
+    927b9a597952ddb24f0dc9d9f0fdcc3fd461df67344c2eb3240dc1b04e15e3dc
+    fe03cb99690a78b786ad3bb48e1520da4ffb3e4596ea83583970a4a3a9e8fdf6
+    cd39b2fe000417147fb0b19cf391f86ba180ef81a902aaaae8d0fe84a6987a0e
+    439c88e958ae1977d794f5c9e67872165e6ac91ab7a3018993b16f91f8c1461e
+    d1043d08a99f01b1f7de70d186f0d4ba6f18bcfbefcb7d4d799b0ca8528dd456
+    8cceea8a139604804f4e3981b28595a0f0bb7ce30d03abcb5c16842a63fbfe4f
+    5319be90ca3e165553e9b5d91f1ea7e8b2ec9acafe7b327b495863a41f696962
+    c80ff4755e2510edc2e47e530e774e800f9f17d0a93324b30dc83c06f24d78a0
+    e48a74119045857121f109412db7770697e828a8e324c2e65252d31533a3bdec
+    870aec8f1c10fc7fb31c52e0382886f55ec0b8f8152686fa3efef29e8b41fb1c
+    4b89727157e280f379c93950546b5e482158515c82f458a1fa0c436e8d533def
+    03707d25f4db6937a82b257ceda7c7ba73713d62ddb26d27092e502047018322
+    22ae81b68f425441101bc3c674430eb79bf0a07b0d0bf726716a5943eaf107e5
+    a61e4e2798d8ae6d10ae00932209be76d7c7f4e29812721283782317ee12c44a
+    92ebaf5631f6375ab834332b2fd505b94581369da8934dba4da8a292d670b795
+    387d5b3c76d4ca5491746e15c2c62cd8de8db8bb362b5b67c0e53842923dc17d
+    5cf013b296eb5856c2f91ee8e920273f31ca23958a2849c1c516f9f52ad1c4b6
+    320d4760730bc9fe278c4e45422acb44c60a22eac20094457009bfaef30aad40
+    e30a12480097bd435c2611671b863ad24631b4f56eca660ac435555cdcb90585
+    ef90d17968f2a82ce5b899a4d86f4b57744314326a62fc16b7419706ba795034
+    ef5170470b44aa5a9b8d4291e356709de99ee4e0e7e202294abea1ee25a961b7
+    e4b160c68f4008bfc95223135a7dc87f42ade0bd803332f01891d3df4d9707fd
+    6af0af2e71f2504235b536ce7170ba285fd2a4c1373804e7167e97047ef3283c
+```
+
+The in-module tests of `crates/scp-crypto/src/slh_dsa.rs` (`src/slh_dsa/tests.rs`) assert that `slh_keygen_internal` over the key-generation seeds gives its `pk`, that the verification case's signature verifies, that it fails when one byte of the message, the signature, the public key or the context changes, and that signing the message under the context with `sk` and `additionalRandomness` reproduces the signature byte for byte.
+
+### Vector 158: a composite key from a seed
+
+§9.5 "Keys from seeds", with HKDF-SHA384 under an empty salt: `mldsa_seed = HKDF(seed, "SCP-COMPOSITE-MLDSA87-SEED-V1", 32)`, `p384_input = HKDF(seed, "SCP-COMPOSITE-P384-SCALAR-V1", 56)`, `d = (int(p384_input) mod (n − 1)) + 1`. The public key is the FIPS 204 ML-DSA-87 public key of `ML-DSA.KeyGen_internal(mldsa_seed)` followed by the uncompressed P-384 point `d · G`.
+
+```
+seed (32 bytes):
+  000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+mldsa_seed (32 bytes):
+  7d09a5374c08acf891239e1b4eaf39a4d0079fc6880a26612a8d746a5495dcdf
+p384_input (56 bytes):
+  bd26469a7230cbffe902d60b5643f7311111af049cc3a4b7fdd9c2bc7948280a
+  c3834ac4c67ff9476aa47c1a1a7484a213dc30052b2e5ed7
+d (48 bytes):
+  e902d60b5643f7311111af049cc3a4b827ade963070394024f15b277eb80daf7
+  64ce55a0c51f34a02074e242518cb04a
+P-384 point d · G, the last 97 bytes of the public key (97 bytes, SHA-256 9d8eed7a469f3886a95b91e306215ef3f094e5306f2620df4510145f2a5d2d82):
+  046693ef2bde156eb5b5aa63a91f279530c984cdbd05f3f522a491d47f47f3d8
+  a2d4b372a8188650daf873de75696bdba81abac222dd99e6a240813ed7e944c6
+  93bca28c8796a63ed8b11fa832d2ea6efce1355db26dfc9d13c830191a352312
+  7e
+public key (2689 bytes, SHA-256 58fb00a1fd829a41cfe58ec7cb0c622a1eb6d7a20e3821f00854713d7a6e6baa):
+  d16dd03c04709d74562e7932d6099e90f06d9a9ce28a0b78f7a92c52416ab951
+  7542019dc693c05880e4a687ef60f92b69f4823b47970fccf60f567f0fb2536b
+  3b8960d80c41fc2dc0ca0fd749f6b3e9e9176e8eb40eb406497fab933d5cfce4
+  06a33cd42877957dfe3ec8deeaaf5b4d54d9af7aa7d1dcaed95c37f50ee13a21
+  410a4bc9cb99af02897567e1d09bd5f225ccc483f9f678e5d93ceee33e04db35
+  994329fd4deb3e765779381a3ac976301e7527b2a2ced2fa0c2679466750e48a
+  37e749295e0085fc478875ca6d4de215ef378d31ffde9616dfc80ea5c872fdf2
+  97b96a028dfd58b393638efd45ad62f6e3ddbc76725d56189a1a1c9a64749941
+  79f2d8a3f8cfae909145c0dc18d343e46f4ebc565aa5dd3357694eaa128cf774
+  5053e3244fd1e1bcfa67d497f34ef66c8e27f2062b91cee59599eebae022b84e
+  26e287ceefea6fc278e6dee9693a84566658f0ef4a57d2f89abd875513c956c3
+  23474b6ff36ad007806a2f08d92519f5ffd9c17a202b4d3361bc58e8fd7efe34
+  3bc01b95045a8b70757b377d4a849dbd40fba983d9904d9bf451872813811a03
+  a3f046489f875708923a6ed80b6dc45581cef5375258a1d0ec39a57142980735
+  a4ea5bc88be063037d16dc1a0fb10c2c40a6cae0b06c8f419bd8d428bffd0071
+  af7bd0b122bf0468995c223336d05d46fef96c12063f6160000b7396fb8fc7a8
+  bba6f28fcd220392bf52787a46629acce64648c44bea1e8587684d5e53ebd7f8
+  fe51812852c1720e80ea97d75b21c3819f15c54b0587e24d62fca350204e2422
+  6f45a174b81776d43e9a3ebc2ed2b0222764a8120caebf0370106018dae8cd2e
+  1e8f832e1bc8ef2f69ad564d4de997faa060c66f6e1f612be7e7cb7312c9e1d1
+  f8f17df40a77006b4d84d193ebd82bd1a4d634ccaa258f765174550ba68773ed
+  e3352a499dd688f8f61270f04e19c339e26522b4e81069747bc4cca869cfe64a
+  d038bf40687de00c4b7d3815cc441702fce9d1d61aba81927a9492155e886131
+  ab4e659eb8e11c764d42d9b1430d08d57fceed40a928405a45a199c80f60bf59
+  fade0d849e01aa4b4bab68ba4abef4273f19b9e9822e18831ad6b1e050bb2306
+  5976bafe14ba7d8b83b53e59eaf91f92349025747728c89cc30d9e54481741c3
+  1cfd6e669e875db7e6a433766e47ff0fea8f71f40d4ac8e97b46990890a50500
+  bf5ebdc1f87bf364a80a3ad84cf0117d24dfc59a61db43de9a99ff337b987ee5
+  53b4a1e81dab05b7648a433f93491e7ef88c5602efca9d79cb665a407d9f9c1f
+  c7d05aafcd531fc6e67ed2d402f059b7f36c632987645a5adedcedfcd2e15faf
+  101d75e54e8c901ce03523471284d8aaa6a8df6811e039aa88c95d07cf6ed94b
+  3b351da7b1641a6b70ab41c5219a51fbdc1ea33f8272427f667259c2e8261a4e
+  5920333c40f7e4896644a3dca48c03e97889494974ef128ad1761b37aed20778
+  225a25865dcb90447265cca521fae8ec60de8276c966607658296ef20c3d4da7
+  8650333c3ebbacbd825882320527f1e294a2845e89b53c6f1f8136aeead76f1e
+  12021d61dc0bbc84709952828ab36115621a14184bce498477daa5e0eaa9fac5
+  83299625df7cce5fc91dab4428f705570656efd03cfccc602a60ec2efad2fd99
+  24c47c0622d160766d69b6f2450b2cbe444653bb9385072d6c714e9b9434a2b5
+  06e5c29635d8a545b48758db5867c7961aac74455681057b1e93c85858cabbb2
+  2cbfc7012e05b0d99a23fd7bcbfbfcf865ca519870bdbb1dffb9060c0efcdd67
+  9ed8a0e600882ba7a5242497c6c0c3b4fe8a429c4cf4e44356e222fab542a149
+  6c9daf128e7ca1a814616f91bb8505a19304c0add43c94a5917f897d3a075bb4
+  30be17266b59e34db20d20865fadb35162a4faa0e5b40e03d3145354f284448b
+  13e0cbaf7427a0a319624ce1f87a2a9471a47c3eced45aa0b7285b1d4c62d697
+  153ebbf3387d25c015392e17708fb9b7e5414fb35496ed699ea1c7a40507842e
+  1450db18b3d31374441334ebe9aac3eea6fc2a9ed433de1fc5f4020bbbfdd861
+  85ddf28f476e499d72f12801c9424c3c014f0c91d6f9a6c02adac694561715f3
+  5e5a777d93da918727641b2ca89170777f4da16b6efea9874e76fe6f3b19abbe
+  312771c436b45139ca7e7ab31bfdad9a009e85eda7e0ebe57807db301838405c
+  b745b6813427c22686fb5f97a416714275d7388bcfb00556211b34ca3416035b
+  f362043b36f54c8660f86bab262e7938dc06488ec3469261f15ddbde0a0f84e5
+  49ec18e21ac41db934ee36ede3ae30a08a2dac73428c1602864f5d074c23a3e1
+  2e1bcbc36d7dfd9a6a8f5c1884476c2b94348d0442c2c3c948e50d7c873b55d3
+  1322078132a38606d0cfee895adb90a8ed7430d0000e3d789b933a87ca19cb72
+  7ff78ed9de0651bbf0dd0edf48ce3dc30092ed869475f73d4d6ed81f4cc31bfa
+  3693e64408c5a30c85e194b8c059e933f9a87d9d6917d563d2451829ea114bcd
+  f1f6538f9bedde862cadc40bfe532ac16a7c9045112e7c5771fb3894dc4b1360
+  26316b78baeb8004d759a86c4838b29148f1875cf3e9688192130d830b296317
+  77059492d62952277b994eaf4b04b7659bca884cbfc00a8233986c8765ebc8e8
+  598c214c7bdbcd3179ba374d3fef6123057a1bd953dffaa979ac6d4d7cd5e4f2
+  d0d2a8412fff49139f85f2ab7f89aa96e0adaef6571d6a39b515d8f33dbed2a6
+  c6552e8fa580334e96adc09d9f6b794454a16198e8b2d535e28355d4ad458d2a
+  d11aa846ff2b77ac8126abcd2699e37c9a96689429a0a1976ad80d0f3b5d5ca2
+  632c4046e95db5635923bbf865c308e6e3ebd6357f279b9c6d883fa92d7f28ee
+  ea9d26c7b93dfc825907d8ef05da9197741f93c7a0e1f4320a77316e07f087ca
+  a9eea4724586209de72aadb619b2ee812ea661184c210bfbe669c53f9294c9d2
+  4a443b623e25bbc7f0edb3db873f775f083fd16222c82ed2f3188cc3c24a17e7
+  c4615bb79946ad9d9c620c1f24609cfb8503dff82671fd5163675a5edb24800e
+  77098069275249e60287fe5e434bc2f0ab90baeb2227c66d96d34cae217d228b
+  942406b546cc120bbd49daa62298551f7ccc60aba15bea0588cb08cb65d406e1
+  bae5841d58a244dee631e141071c7034767f5530d24948c1ed6dcae0498ee6e8
+  49e768fd17a2fadd4395e1e6142cb22f7cd4732835c65cffb767c6ec8370c8ee
+  d48d4bf774061257ac1390175efb2ff32c2d2ba92100bad088f196f223444bd8
+  877774267f53b8e493b8228cf9af565b3424a9733f9e35e487c1a95aff33b48b
+  2b48c1b63893d32bd20977527e6e3f3f37e5f39d2753ea8f74b6d71d5e97e65f
+  f423f210504b5344ca31f1f19b016959e7810a2c1f8c8da9a352ff413328a5f4
+  4ac65f7d16aaacc9a53e0a6b3a5fe25d7fa798c1908045fe9fd44c80bb0cc27e
+  1ef6aa5f71ef1454ba000b896e9f148af87a5ed1b5e0b3b6cd4c9993b5d63695
+  edf39b18fc23f45b3b5852c352f1d007489a7c5309bffae001913598341e3efe
+  b45dd13e81e69dcb8323ec2e15dff318826d4d01f59f9136fbb184eaa0c70750
+  0fa9e160ab0abc1b02a8333a202d79723cf58f189515b40bfc958dbf389403d4
+  046693ef2bde156eb5b5aa63a91f279530c984cdbd05f3f522a491d47f47f3d8
+  a2d4b372a8188650daf873de75696bdba81abac222dd99e6a240813ed7e944c6
+  93bca28c8796a63ed8b11fa832d2ea6efce1355db26dfc9d13c830191a352312
+  7e
+```
+
+`vector_158_composite_key_from_seed` in `crates/scp-crypto/tests/test_vectors.rs` asserts the public key through `CompositeSeed::signing_key`, and that the key signs and verifies.
+
+### Vector 159: a recovery key from a seed
+
+§9.5 "Keys from seeds": `SK.seed ‖ SK.prf ‖ PK.seed = HKDF(seed, "SCP-RECOVERY-SLHDSA192S-SEED-V1", 72)`, 24 bytes each, then FIPS 205 `slh_keygen_internal`. The public key is `PK.seed ‖ PK.root`.
+
+```
+seed (32 bytes):
+  202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
+SK.seed (24 bytes):
+  ccf82c1fe23f62a3ce951e452ed5d95ebff3ca2188a9a95b
+SK.prf (24 bytes):
+  b07916c7832365d72ec9881033558db1ae366eeb06528f66
+PK.seed (24 bytes):
+  18a41c4291f79e019fa673d465081f0588cfd147c95192b7
+public key (48 bytes):
+  18a41c4291f79e019fa673d465081f0588cfd147c95192b7a7727efede6c3eb5
+  acd386fce4c6b921f9de61d7bf36e0c4
+```
+
+`vector_159_recovery_key_from_seed` in `crates/scp-crypto/tests/test_vectors.rs` asserts the public key through `RecoverySeed::signing_key`.
+
+### Vector 160: `key_id` of Vectors 158 and 159
+
+`key_id = SHA-256("SCP-KEY-ID-V1:" ‖ BE8(key_algorithm) ‖ public_key)`, where `key_algorithm` is `MlDsa87EcdsaP384Sha512` `0x01` for Vector 158's key and `SlhDsaSha2_192s` `0x02` for Vector 159's (§9.7.4.2 definitions).
+
+```
+Composite, Vector 158:
+  preimage: "SCP-KEY-ID-V1:" (14 bytes) ‖ BE8(0x01) ‖ public key (2,689 bytes), 2,704 bytes
+  preimage head (15 bytes; the public key follows):
+    5343502d4b45592d49442d56313a01
+  key_id:
+    f770420af86cdefff4ca18d65e9b2b31dfbc9e57ad5f54ec3446df8f117b80bd
+Recovery, Vector 159:
+  preimage: "SCP-KEY-ID-V1:" (14 bytes) ‖ BE8(0x02) ‖ public key (48 bytes), 63 bytes
+  preimage head (15 bytes; the public key follows):
+    5343502d4b45592d49442d56313a02
+  key_id:
+    c919937b7a0a482ed1d4ce2039eda2f9ba48ca6365a9d1f2016caa9f4ccf0a08
+```
+
+`vector_160_key_ids` in `crates/scp-crypto/tests/test_vectors.rs` asserts both values through each key type's `key_id` and through `SigningPublicKey`.
+
+### Vector 161: the signature field of Vector 153's low-`s` signature
+
+The field holds Vector 153's `sWithContext` in its low-`s` form, 4,729 bytes: `BE16(4729) ‖ signature ‖ one zero byte`, 4,732 bytes (§9.5 "The signature field").
+
+```
+head, BE16(4729):
+  1279
+tail, the signature's last two bytes and the one fill byte:
+  5e1100
+SHA-256 of the 4,732-byte field:
+  f84482a4bb2ade15c76038750b154ea74cc85f41448aa7bbf3309a81d75e8339
+```
+
+`vector_161_signature_field` in `crates/scp-crypto/tests/test_vectors.rs` asserts the field's SHA-256, decodes it, and verifies the signature it yields under Vector 153's context.

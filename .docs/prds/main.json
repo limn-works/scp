@@ -351,7 +351,8 @@
         "SCP-411",
         "SCP-412",
         "SCP-413",
-        "SCP-414"
+        "SCP-414",
+        "SCP-415"
       ]
     },
     {
@@ -821,13 +822,18 @@
       "gate": "gate-1",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
+        "crates/scp-protocol/src/node/publish.rs",
+        "crates/scp-protocol/src/node/publish/tests.rs",
+        "crates/scp-protocol/src/node/service.rs",
         "crates/scp-identity/src/network/publish.rs",
         "crates/scp-identity/src/network/mod.rs",
-        "crates/scp-identity/tests/network_publish.rs"
+        "crates/scp-identity/src/backend.rs",
+        "crates/scp-transport/src/native/node_reader.rs",
+        "crates/scp-testing/tests/integration/identity_publish.rs"
       ],
-      "description": "Implement publishing an identity's key-event log and service record to SCP nodes through `NodeNetwork` (`03-identity.md` §3.10.5, §3.10.10). A publisher splits the chain into frame-sized segments and publishes them to every entry of the publication set: the identity's own `SCPNode` entries and the fallback set. A conforming node honors the PUBLISH's `retain` flag and gives the record no TTL (`09-security-model.md` §9.10.12). Confirmed publication is durable self-retention plus acceptance by any publication-set entry; every cycle still sends to every fallback-set entry, and `PublishOutcome.fallback_reached` reports whether one accepted (`09-security-model.md` §9.7.4.2 R10). The self-observation cadence criteria this story carried moved to SCP-370, and the resolution, cache and observation criteria moved to SCP-378. SCP-008 and SCP-400 compose the events the cadence re-publishes, and SCP-305 carries the recovery entry points. Node backend execution plan code PR C9.",
+      "description": "Implement publishing an identity's key-event log and service record to SCP nodes through `NodeNetwork` (`03-identity.md` §3.10.5, §3.10.10). A publisher splits the chain into frame-sized segments and publishes them to every entry of the publication set: the identity's own `SCPNode` entries and the fallback set. A conforming node honors the PUBLISH's `retain` flag and gives the record no TTL (`09-security-model.md` §9.10.12). Confirmed publication is durable self-retention plus acceptance by any publication-set entry; every cycle still sends to every fallback-set entry, and `PublishOutcome.fallback_reached` reports whether one accepted (`09-security-model.md` §9.7.4.2 R10). The self-observation cadence criteria this story carried moved to SCP-370, and the resolution, cache and observation criteria moved to SCP-378. SCP-008 and SCP-400 compose the events the cadence re-publishes, and SCP-305 carries the recovery entry points. `NodeNetwork` in `scp-identity` implements `IdentityBackend::publish` and `publish_service_record` over a `NodePublisher` port, and the decisions it takes live in `scp-protocol`'s `node::publish` so the browser client can take them too. The registry, actor and bridge operations that call these methods are SCP-371's, SCP-313's and SCP-314's (`03-identity.md` §3.10.10: no `dispatch_identity_*` method exists).",
       "acceptanceCriteria": [
         "`IdentityBackend::publish` splits the chain into frame-sized segments of at most `MAX_EVENTS_PER_FRAME` events and publishes them to every entry of the publication set in sequence order (`03-identity.md` §3.10.5, `09-security-model.md` §9.18.17)",
         "The root signs every establishment event and an operational key signs none (§9.7.4.2)",
@@ -839,12 +845,13 @@
         "After 6 consecutive failures, emit a publish-degraded warning to the application layer",
         "An entry whose declared `max_blob_size` admits no segment of the chain receives no PUBLISH and appears in `PublishOutcome::per_entry` as `EntryResult::NotSent { reason: SegmentTooLarge }`: a test declares a ceiling below one frame's fixed prefix plus one event and asserts both (`03-identity.md` §3.10.5)",
         "`publish` sends each entry only the events that entry does not hold, starting at the first event it lacks: a test publishes a two-event extension to an entry holding the rest of the chain and asserts that the frame opens at the first new event (`03-identity.md` §3.10.5)",
-        "A node that answers `4044` KEY_EVENT_ILLEGAL to a legal frame is recorded as non-conforming, the publisher produces no `DiscardedOwnEvent` and no compromise alert, and sends that frame to that node in no later cycle: a test against an `AdversarialNode` across two cycles (`09-security-model.md` §9.7.4.2 R10, `10-infrastructure-and-self-hosting.md` §10.4.1)",
-        "A frame holding an own event the retained log's check discards, answered `4044`, yields one `DiscardedOwnEvent` and no re-send: a test (`09-security-model.md` §9.7.4.2 R10)",
+        "A node that answers `4044` KEY_EVENT_ILLEGAL to a legal frame is recorded as non-conforming, the publisher produces no `DiscardedOwnEvent` and no compromise alert, and sends that frame to that node in no later cycle, where the entry's result is `EntryResult::NotSent { reason: NonConforming }`: a test against an `AdversarialNode` across two cycles (`03-identity.md` §3.10.5, `09-security-model.md` §9.7.4.2 R10, `10-infrastructure-and-self-hosting.md` §10.4.1)",
+        "A frame holding an own event the retained log's check discards, answered `4044`, yields one `DiscardedOwnEvent` in `PublishOutcome.discarded_own` and no re-send: a test (`03-identity.md` §3.10.5, `09-security-model.md` §9.7.4.2 R10)",
         "Confirmed publication is durable self-retention plus an `OK` from at least one publication-set entry; every cycle sends to every fallback-set entry, and `PublishOutcome.fallback_reached` is false when no fallback-set entry accepted, which the SDK reports as degraded and which gates no key destruction: a test where only the identity's own node accepts, and one where only a fallback node accepts (`03-identity.md` §3.10.5, §3.10.6, `09-security-model.md` §9.7.4.2 R10)",
         "`publish_service_record` publishes the signed service record at the identity's `scp:svc:` routing id with `retain: true` to every publication-set entry and returns a `PublishOutcome`: a test reads it back from an `AdversarialNode` (`03-identity.md` §3.10.13)",
-        "`observe_self` runs one pass: it reads the identity's log from every publication-set entry through `IdentityBackend::observe`, relates each copy with `scp-kel`, and returns one `EntryObservation` per entry, each exactly once: a test against `AdversarialNode` with one entry behind, one ahead and one forked (`09-security-model.md` §9.7.4.2 R10)",
-        "The publication logic this story builds compiles for `wasm32-unknown-unknown`, takes every node query through a port that the native transport and a browser transport each implement, and pulls in no `tokio` with the \"full\" feature set: a CI wasm job runs `cargo check --target wasm32-unknown-unknown` on the crate that holds the logic, and a `cargo tree` test on that crate for the wasm32 target shows no `tokio` \"full\" feature and no `mio`",
+        "Publishing a service record carries each of the identity's `IdentityLinkAttestation`s as a `ScpIdentityLinkAttestation` entry (`03-identity.md` §3.5.3); a test resolves the record from a node and verifies the entry against the issuer's `#active` key in the `ResolvedState`.",
+        "`observe_self` runs one pass: it reads the identity's log from every publication-set entry through `IdentityBackend::observe`, relates each copy with `scp-kel`, publishes to each entry whose relation is `Absent`, `Superseded` or `Diverged` the events of the controller's adopted log that entry does not hold, records that entry's answer in `ChainObservation::republished`, and returns one `EntryObservation` per entry, each exactly once: a test against `AdversarialNode` with one entry behind, one ahead and one forked (`09-security-model.md` §9.7.4.2 R10)",
+        "The publication logic this story builds (segmentation, the first event an entry lacks, the per-entry answer, the retry schedule, the publisher's rate counter and the identity-link entries) compiles for `wasm32-unknown-unknown` in `scp-protocol`, takes every node query through the `NodeListSource` port that the native transport and the browser transport each implement and every PUBLISH through the `NodePublisher` port, and pulls in no `tokio` with the \"full\" feature set: the CI wasm job runs `cargo check --target wasm32-unknown-unknown` on `scp-protocol`, and the `cargo tree` test on that crate for the wasm32 target shows no `tokio` \"full\" feature and no `mio`",
         "Publish tests run against `AdversarialNode` (SCP-367) and no in-memory or always-accept publisher exists on any build",
         "No `unwrap()` or `expect()` in library code",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
@@ -884,11 +891,10 @@
         }
       ],
       "details": {
-        "republishStrategy": "A conforming node stores a `retain` PUBLISH and gives it no TTL, which `09-security-model.md` §9.10.12 states, so no republication cycle makes the record permanent there; §9.7.4.2 R9 states that a node may stop holding what it once held on terms its operator declares, and §9.7.4.2 R10 states which of the five relations an entry's head can hold to the controller's own retained log carry a publication and what each one publishes. The cadence that runs R10 is SCP-370's.",
+        "republishStrategy": "A conforming node stores a `retain` PUBLISH and gives it no TTL, which `09-security-model.md` §9.10.12 states, so no republication cycle makes the record permanent there; §9.7.4.2 R9 states that a node may stop holding what it once held on terms its operator declares, and §9.7.4.2 R10 states which of the five relations an entry's head can hold to the controller's own retained log carry a publication and what each one publishes. The cadence that runs R10 is SCP-370's. The retry schedule this story's criteria name is the implementation's own and states no protocol rule, because a story is downstream of a spec.",
         "moved": "Criteria 9-15, 17 and 18 (the self-observation cadence) moved to SCP-370; criteria 19-30, 32-34 and 37-39 (resolution, cache and observation) moved to SCP-378, with the resolve half of criterion 28; the publish half of criterion 28 is the `AdversarialNode` criterion here."
       },
-      "result": "Implemented identity publish/resolve, DhtClient trait abstraction, InMemoryDhtClient for testing, DidCache with TTL-based staleness detection (24h active/7d inactive), RepublishManager with exponential backoff. 40 new tests.",
-      "republishStrategy": "A validating relay stores a `retain` PUBLISH and gives it no TTL, which §9.10.12 states, so no republication cycle makes the record permanent there; §9.7.4.2 R10 states the self-observation cadence that re-publishes where an entry no longer holds the record. The retry schedule this story's acceptance criteria name is the implementation's own and states no protocol rule, because a story is downstream of a spec."
+      "result": "Done. `scp-protocol` `node::publish` holds the wasm-safe publication logic (segmentation, the first lacking event, the per-entry plan, the rate counter, the retry schedule and the `NodePublisher` port) and `node::service` the identity-link entries. `NodeNetwork` in `scp-identity` implements `IdentityBackend::publish`, `publish_service_record` and `observe_self` over the publication set, records non-conforming entries and the own service record in the instance store, and `publish_until_accepted` drives the retry schedule and the degraded warning. `NodeReader` implements `NodePublisher` over `NodeClient`. `crates/scp-testing/tests/integration/identity_publish.rs` tests every criterion against `AdversarialNode`. The identity registry, the actor, the bridge exports and the SDK wrappers belong to SCP-371, SCP-313 and SCP-314 (`03-identity.md` \u00a73.10.10); the legacy did:dht `InMemoryRelayPublisher` is removed with `RepublishManager` by SCP-406."
     },
     {
       "id": "SCP-008",
@@ -1080,16 +1086,16 @@
       "severity": "critical",
       "status": "in-progress",
       "files": [
-        "crates/scp-runtime/src/context/actor/state.rs",
-        "crates/scp-runtime/src/context/messaging_helpers.rs"
+        "crates/scp-runtime-core/src/context/actor/state.rs",
+        "crates/scp-runtime-messaging/src/helpers.rs"
       ],
-      "description": "Seal and open envelopes on the production send and receive paths. Send: ContextCryptoState::seal serializes the inner envelope, encrypts it with the sender key under the 16-byte epoch and sequence header of spec 09 §9.16.1, then encrypts with MLS and wraps it in an outer envelope. Receive: ContextCryptoState::open decrypts MLS and the sender-key layer and returns the inner envelope with the MLS-credential sender; messaging_helpers::verify_and_unwrap then binds the MLS sender to inner.sender_did, verifies the inner signature, checks the payload hash, and applies the Recovery admin gate. No separate seal_envelope or open_envelope function exists (ADR-002 criteria 4-5).",
+      "description": "Seal and open envelopes on the production send and receive paths. Send: ContextCryptoState::seal serializes the inner envelope, encrypts it with the sender key under the 16-byte epoch and sequence header of spec 09 §9.16.1, then encrypts with MLS; the send path frames that serialized MLS message once in the outer envelope, with no second outer envelope inside its encrypted_blob. Receive: ContextCryptoState::open decrypts MLS and the sender-key layer and returns the inner envelope with the MLS sender; scp_runtime_messaging::helpers::verify_and_unwrap then binds inner.sender_did to the identifier the 0xFF03 attestation on the MLS sender leaf binds, verifies the inner signature under that leaf's leaf map entry, checks the payload hash, and applies the Recovery admin gate. No separate seal_envelope or open_envelope function exists (ADR-002 criteria 4-5).",
       "acceptanceCriteria": [
-        "ContextCryptoState::seal serializes the inner envelope, encrypts it with the sender key under the 16-byte epoch and sequence header (spec 09 §9.16.1), encrypts the result via MLS, and wraps it in an outer envelope",
+        "ContextCryptoState::seal serializes the inner envelope, encrypts it with the sender key under the 16-byte epoch and sequence header (spec 09 §9.16.1), encrypts the result via MLS, and returns the serialized MLS message; the send path frames that message once in the outer envelope, with no second outer envelope inside its encrypted_blob",
         "ContextCryptoState::seal is the only send-path sealing function; no seal_envelope function exists",
         "ContextCryptoState::open decrypts the outer envelope's blob via MLS and the sender-key layer, deserializes the inner envelope, and returns it with the MLS-credential sender DID",
-        "The receive path rejects an inner envelope whose sender_did differs from the MLS-credential sender before resolving any key",
-        "The receive path resolves the verification key for (inner.sender_did, inner.signing_key_id) and rejects if inner signature verification fails",
+        "The receive path rejects an inner envelope whose sender_did differs from the identifier the 0xFF03 attestation on the MLS sender leaf binds, before it reads any key; the identity the MLS credential asserts is never used (ADR-002 criterion 5; 05-contexts.md §5.9.1 'Receive path', check 1)",
+        "The receive path verifies the inner signature under the leaf map entry of the MLS sender leaf in the tree of the epoch that decrypted the envelope (09-security-model.md §9.7.1 tree-key arm; ADR-066 decision 27(d)), never under a key resolved for a DID, and rejects the envelope if verification fails",
         "After signature verification and padding removal, the receive path verifies payload_hash == SHA256(stripped_payload) and rejects on content integrity failure, then applies the Recovery admin gate",
         "The per-sender (epoch, sequence) receive floor advances only after signature, payload-hash, and admin checks succeed; an envelope that fails verification leaves the floor unchanged",
         "Generation replay prevention is delegated to the MLS and sender-key layers",
@@ -1097,14 +1103,14 @@
         "Integration test: a message sealed by one member client opens on another member client and yields the original content; the running context's open is RCTX-025",
         "Test (deliver_incoming_rejects_a_payload_altered_after_signing): deliver_incoming rejects an inner envelope whose payload was replaced after signing with the content integrity failure, and the receive floor does not move",
         "Test (deliver_incoming_rejects_a_signed_payload_hash_that_does_not_match_the_payload): deliver_incoming rejects a validly signed payload_hash that does not match the payload with the content integrity failure, and the receive floor does not move",
-        "Test: an inner envelope claiming a sender other than the MLS sender is rejected without a key lookup",
+        "Test: an inner envelope claiming a sender other than the identifier the MLS sender leaf's 0xFF03 attestation binds is rejected without a key lookup",
         "Test: an envelope with a bad signature leaves the receive floor unchanged, and a valid envelope at the same (epoch, sequence) is then accepted",
         "No unwrap() or expect() in library code"
       ],
       "actionItems": [
-        "Seal in ContextCryptoState::seal (state.rs): serialize the inner envelope via rmp-serde, sender-key encrypt with the §9.16.1 header, MLS encrypt, construct the outer envelope",
+        "Seal in ContextCryptoState::seal (scp-runtime-core, context/actor/state.rs): serialize the inner envelope via rmp-serde, sender-key encrypt with the §9.16.1 header, MLS encrypt, return the serialized MLS message the send path frames",
         "Open in ContextCryptoState::open (state.rs): MLS decrypt, sender-key decrypt, deserialize the inner envelope, return it with the MLS sender",
-        "In messaging_helpers::verify_and_unwrap, bind the MLS sender to inner.sender_did and resolve the key for (inner.sender_did, signing_key_id)",
+        "In scp_runtime_messaging::helpers::verify_and_unwrap, bind inner.sender_did to the MLS sender leaf's attested identifier and verify the inner signature under that leaf's leaf map entry, through the tree-key verifier SCP-407 built and SCP-406 wires",
         "Wire the payload_hash integrity check: SHA256(stripped_payload) == inner_envelope.payload_hash",
         "Advance the receive floor in deliver_incoming only after verify_and_unwrap succeeds",
         "Write the production-path roundtrip, altered-payload, mismatched-payload-hash, sender-binding, and receive-floor tests, each through deliver_incoming",
@@ -1112,7 +1118,8 @@
       ],
       "blockedBy": [
         "SCP-004",
-        "SCP-009"
+        "SCP-009",
+        "SCP-406"
       ],
       "sources": [
         {
@@ -1125,8 +1132,8 @@
         }
       ],
       "details": {
-        "sealPath": "ContextCryptoState::seal: serialize inner envelope -> sender-key encrypt under the §9.16.1 epoch and sequence header -> MLS encrypt -> wrap in outer envelope with routing_id, recipient_hint, blob_ttl",
-        "openPath": "ContextCryptoState::open: MLS decrypt -> sender-key decrypt -> deserialize inner envelope (with MLS sender); messaging_helpers::verify_and_unwrap: bind MLS sender = inner.sender_did -> resolve key for (inner.sender_did, signing_key_id) -> verify inner signature -> strip padding -> verify payload_hash == SHA256(stripped_payload) -> Recovery admin gate; deliver_incoming then advances the receive floor",
+        "sealPath": "ContextCryptoState::seal: serialize inner envelope -> sender-key encrypt under the §9.16.1 epoch and sequence header -> MLS encrypt -> return the serialized MLS message; the send path frames it once in the outer envelope with routing_id, recipient_hint, blob_ttl",
+        "openPath": "ContextCryptoState::open: MLS decrypt -> sender-key decrypt -> deserialize inner envelope (with MLS sender); scp_runtime_messaging::helpers::verify_and_unwrap: bind inner.sender_did = the MLS sender leaf's attested identifier -> take the key from that leaf's leaf map entry -> verify inner signature -> strip padding -> verify payload_hash == SHA256(stripped_payload) -> Recovery admin gate; deliver_incoming then advances the receive floor",
         "superseded_by": [
           "SCP-OUT-002",
           "SCP-OUT-003"
@@ -5187,14 +5194,14 @@
       "files": [
         "crates/scp-media/src/signaling.rs"
       ],
-      "description": "Implement signaling message construction and routing in `scp-media/signaling.rs`. SDP offers/answers and ICE candidates flow as standard SCP messages. Encrypted, authenticated, governed by context, recorded in event log. Signaling messages use a dedicated `MessageType::Signaling` variant.\n\nNo media data touches SCP relays — only signaling messages (small, infrequent) flow through the protocol transport.",
+      "description": "Implement signaling message construction and routing in `scp-media/signaling.rs`. SDP offers/answers and ICE candidates flow as standard SCP messages. Encrypted, authenticated, governed by context, recorded in event log. Signaling messages use a dedicated `MessageType::Signaling` variant.\n\nNo media data touches SCP nodes — only signaling messages (small, infrequent) flow through the protocol transport.",
       "acceptanceCriteria": [
         "SDP offers/answers and ICE candidates flow as standard SCP messages",
         "Signaling messages are encrypted, authenticated, governed by context, recorded in event log",
         "Signaling messages use a dedicated `MessageType::Signaling` variant",
         "SessionDescription contains sdp (String) and sender_did (DID)",
         "Candidate contains candidate (String), sdp_mid (Option<String>), sdp_mline_index (Option<u16>), sender_did (DID)",
-        "Only signaling messages flow through SCP relays — no media data",
+        "Only signaling messages flow through SCP nodes — no media data",
         "`cargo test -p scp-media` passes all signaling tests"
       ],
       "actionItems": [
@@ -6543,29 +6550,30 @@
       "gate": "gate-6",
       "priority": "P2",
       "severity": "major",
-      "status": "pending",
+      "status": "in-progress",
       "files": [
         "bindings/kotlin/src/main/kotlin/works/limn/scp/stream/Streams.kt"
       ],
-      "description": "Implement streaming API for the Kotlin SDK using Flow and Channel. Flow preferred for cold streams (lazy, on-demand data), Channel for hot streams (real-time events). Must decide Flow vs Channel assignment per stream type.",
+      "description": "Implement the streaming API of the Kotlin SDK with Flow and SharedFlow: a cold Flow for a paged query, which does FFI work only while collected, and a hot SharedFlow for real-time events the Rust engine pushes.\n\nCorrection to criterion 1: it named message history and search results, but the UniFFI bridge exports no message-history query and no search query; the context event log (`Scp.event_log_query`) is the one paged query it exports. The earlier `ColdStreamFactory.messageHistoryPages` returned the event log under a message-history name, and both cold flows paged with `_offset` and `_limit` fields that `event_log_query` ignores, so against the real bridge they never reached an empty page and never ended. Criterion 1 now names the event log and the bridge's own `after_sequence` and `limit` fields.\n\nOpen: criteria 2 and 4 hold for the Kotlin layer over the `ContextBindings` and `EventContextBindings` interfaces, which no production class implements, so no hot stream reaches the Rust engine. UniFFI `context_subscribe` refuses with SCP-CTX-2147 and returns no subscription to release until RCTX-042, whose criterion 6 makes it deliver each message, and no bridge exports a context-event subscription for `EventContextBindings.contextSubscribeEvents`.",
       "acceptanceCriteria": [
-        "Cold streams (message history, search results) exposed as Kotlin Flow",
-        "Hot streams (real-time events, incoming messages) exposed as Kotlin Channel or SharedFlow",
-        "Backpressure handled correctly for both Flow and Channel",
-        "Stream cleanup occurs on coroutine scope cancellation",
+        "The context event log is exposed as a cold Kotlin `Flow<Event>` that pages through `SCP.eventLogQuery` with the bridge's `after_sequence` and `limit` filter fields, ends after a page shorter than the page size or a page with no event past its cursor, and runs no query until collected.",
+        "Hot streams (real-time events, incoming messages) exposed as Kotlin Channel or SharedFlow, delivered from the Rust engine's native subscription.",
+        "Backpressure is stated and bounded: the cold flow holds one page and fetches the next only after the collector took every event of the current one; a hot SharedFlow keeps 64 extra slots and drops the oldest; a `callbackFlow` keeps `Channel.BUFFERED` (64) and closes with SCP-CTX-2001 on overflow.",
+        "Cancelling a collector's coroutine scope releases the native subscription its `callbackFlow` opened, and stops a cold flow before its next query.",
         "JUnit 5 tests verify stream behavior for both cold and hot patterns"
       ],
       "actionItems": [
-        "Classify SCP streaming operations as cold (Flow) or hot (Channel/SharedFlow)",
-        "Implement Flow wrappers for cold stream operations",
+        "Page the event log cold flow over SCP.eventLogQuery by after_sequence and limit",
+        "Delete messageHistoryPages and the _offset/_limit filter builder",
         "Implement Channel or SharedFlow wrappers for hot stream operations",
         "Wire backpressure handling into both stream types",
-        "Add JUnit 5 tests for stream behavior and cleanup"
+        "Add JUnit 5 tests for stream behavior and cleanup, one against the real bridge for the cold flow"
       ],
       "blockedBy": [
         "SCP-115",
         "SCP-106",
-        "SCP-211"
+        "SCP-211",
+        "RCTX-042"
       ],
       "sources": [
         {
@@ -10000,20 +10008,20 @@
       "id": "SCP-220",
       "title": "Wire UniFFI bridge to scp-core for UCAN and event log",
       "gate": "gate-audit",
-      "status": "pending",
+      "status": "done",
       "blockedBy": [
         "SCP-078"
       ],
       "files": [
         "crates/scp-ffi/uniffi/src/bridge.rs"
       ],
-      "description": "The UniFFI bridge (SCP-078) has stub functions for UCAN validation/minting/revocation and event log query/verification that return 'not yet connected to runtime' errors. Wire these to scp-core implementations. Scope: ucan_validate/mint/revoke, event_log_query/verify (5 stubs in bridge.rs). Identity/KeyCustody wiring is SCP-214.",
+      "description": "The UniFFI bridge (SCP-078) had stub functions for UCAN validation, minting and revocation and for event log query and verification that returned 'not yet connected to runtime' errors. Wire these to the Rust core. Scope: ucan_validate, ucan_mint, ucan_revoke, event_log_query, event_log_verify on the UniFFI `Scp` object in bridge.rs. Identity and KeyCustody wiring is SCP-214.\n\nCorrections to the original criteria, each made because a later artifact changed what the criterion names: (1) ucan_mint's signing is no longer deferred, because SCP-214 wired KeyCustody and the bridge now signs with the custody it holds for the live context creator. (2) ucan_revoke no longer calls a local revocation: ADR-066 decision 28 and `07-trust-validation-and-capabilities.md` §7.3.1.1 \"With a revocation\" make a revocation one Commit that carries a `TokenRevoked` leaf, and SCP-055 criterion 9 makes every bridge's ucan_revoke refuse with SCP-PERM-3031 under `// Stub — see SCP-055` until SCP-055 builds that Commit, so this story's criterion is the refusal and SCP-055 owns the revocation. (3) event_log_query and event_log_verify read the supervisor's event log, the log of record since the bridges moved onto the shared Supervisor (spec section 17.3, \"Event log write failures\"), through `ContextManager::event_log_entries`, and the Merkle proofs come from the `scp-event-log` crate, which `scp-core` re-exports.",
       "acceptanceCriteria": [
-        "ucan_validate calls scp-core 11-step UCAN validation pipeline (verify_ucan_chain)",
-        "ucan_mint calls scp-core mint_ucan (signing deferred to KeyCustody wiring in SCP-214)",
-        "ucan_revoke calls scp-core UCAN revocation",
-        "event_log_query calls scp-core EventLog query with filter parameters",
-        "event_log_verify calls scp-core Merkle verification",
+        "ucan_validate runs the scp-core 11-step UCAN validation pipeline (`validate_ucan`) with the context's revocation list and its real nonce tracker, the supervisor's ceiling and the supervisor's creator DID.",
+        "ucan_mint calls scp-core `mint_ucan` and signs with the custody this bridge instance holds for the live context creator.",
+        "ucan_revoke runs its handle check, token and DID validation and lifecycle gate (SCP-CTX-2023), then refuses with SCP-PERM-3031 and changes no state, as SCP-055 criterion 9 requires.",
+        "event_log_query reads the supervisor's event log and applies the filter fields `after_sequence`, `before_sequence`, `event_type`, `actor_did` and `limit`.",
+        "event_log_verify proves inclusion and absence with `scp_event_log::proof` over the bridge tree synced from the supervisor's event log.",
         "cargo build -p scp-ffi-uniffi compiles without errors",
         "No 'not yet connected to runtime' errors remain in bridge.rs"
       ],
@@ -10026,14 +10034,24 @@
         }
       ],
       "actionItems": [
-        "Wire ucan_validate in uniffi/src/bridge.rs to scp-core verify_ucan_chain",
-        "Wire ucan_mint in uniffi/src/bridge.rs to scp-core mint_ucan (KeyCustody signing deferred to SCP-214)",
-        "Wire ucan_revoke in uniffi/src/bridge.rs to scp-core UCAN revocation",
-        "Wire event_log_query in uniffi/src/bridge.rs to scp-core EventLog query",
-        "Wire event_log_verify in uniffi/src/bridge.rs to scp-core Merkle verification",
-        "Verify cargo build -p scp-ffi-uniffi compiles without errors after wiring"
+        "Wire ucan_validate in uniffi/src/bridge.rs to scp-core validate_ucan",
+        "Wire ucan_mint in uniffi/src/bridge.rs to scp-core mint_ucan over the creator's retained custody",
+        "Make ucan_revoke refuse with SCP-PERM-3031 under the SCP-055 stub",
+        "Wire event_log_query in uniffi/src/bridge.rs to the supervisor's event log and the shared filter",
+        "Wire event_log_verify in uniffi/src/bridge.rs to scp_event_log proof generation and verification",
+        "Test event_log_query with each filter field"
       ],
-      "details": {},
+      "details": {
+        "criteriaEvidence": {
+          "1": "bridge.rs tests ucan_validate_evaluate_and_delegate_compare_against_the_supervisor_ceiling, ucan_validate_and_evaluate_use_the_supervisor_creator, ucan_revocation_and_nonce_survive_a_bridge_instance_restart",
+          "2": "bridge.rs tests ucan_mint_works_over_callback_custody, ucan_mint_signs_with_the_registry_creator_key_not_the_handle_custody",
+          "3": "bridge.rs tests ucan_revoke_refuses_with_perm_3031_and_changes_nothing, ucan_revoke_without_bridge_state_refuses_with_perm_3031",
+          "4": "tests/e2e_bridge.rs event_log_query_applies_each_filter_field, event_log_query_returns_events",
+          "5": "bridge.rs test a_proof_covers_the_supervisor_log_and_fails_once_released",
+          "6": "the CI rust-clippy and rust-test jobs build scp-ffi-uniffi",
+          "7": "`git grep -n 'not yet connected to runtime' -- crates/scp-ffi/uniffi` prints nothing"
+        }
+      },
       "blockedByIssues": [
         307
       ]
@@ -10042,29 +10060,33 @@
       "id": "SCP-221",
       "title": "Wire Swift SDK wrapper functions to UniFFI bridge",
       "gate": "gate-audit",
-      "status": "pending",
+      "status": "done",
       "blockedBy": [
         "SCP-103",
         "SCP-220"
       ],
       "files": [
+        "bindings/swift/Sources/SCP/Scp.swift",
         "bindings/swift/Sources/SCP/Mcp.swift",
         "bindings/swift/Sources/SCP/Outlets.swift",
         "bindings/swift/Sources/SCP/Ucan.swift",
         "bindings/swift/Sources/SCP/Transport.swift",
         "bindings/swift/Sources/SCP/EventLog.swift",
-        "bindings/swift/Sources/SCP/Trust.swift"
+        "bindings/swift/Sources/SCP/Trust.swift",
+        "bindings/swift/Tests/SCPTests/UcanTests.swift",
+        "bindings/swift/Tests/SCPTests/EventLogTests.swift",
+        "bindings/swift/Tests/SCPTests/TransportTests.swift"
       ],
-      "description": "The Swift SDK wrappers (SCP-103) contain placeholder functions that return 'not yet available' errors across Mcp.swift, Outlets.swift, Ucan.swift, Transport.swift, EventLog.swift, and Trust.swift. Wire these to the UniFFI bridge layer.",
+      "description": "The Swift SDK wrappers (SCP-103) contained placeholder functions that returned 'not yet available' errors across Mcp.swift, Outlets.swift, Ucan.swift, Transport.swift, EventLog.swift, and Trust.swift. Wire these to the UniFFI bridge layer.\n\nCorrections to the original criteria, each made because a later artifact changed what the criterion names: (1) ADR-048 section 7 makes every stateful operation a method on `SCP` and collapses the namespace classes `Transport` and `EventLog` to handle types with no methods, so the UCAN, transport and event-log operations are `SCP` methods in Scp.swift that each forward to one method of the UniFFI `Scp` object, and the criteria for Ucan.swift, Transport.swift and EventLog.swift name those methods. (2) The UniFFI bridge exports no transport send or receive; it exports `transport_connect`, `transport_status`, `transport_manager_status` and `transport_disconnect`, and a message travels through its context. Criterion 4 names those four. (3) `ucan_revoke` refuses with SCP-PERM-3031 under the SCP-055 stub until SCP-055 builds the revocation Commit (SCP-220 correction 2), so criterion 3 names that refusal. (4) Swift-only helpers that put a false value in front of a caller are deleted: the `EventLog` struct, which no public initializer reached and whose internal handle had a test-only initializer with no context handle; `UcanCapability` and the `mintUcan` overload, which joined a resource URI and an action into a string the section 5.4.2.1 capability parser rejects; `UcanValidationResult.token`, which was nil on every result because `ucan_validate` returns no token; and Transport.swift's `TransportConfig` with `connectTransport(config:)`, which dropped the bootstrap domain, the deduplication settings and every URL after the first without telling the caller.",
       "acceptanceCriteria": [
-        "Mcp.swift functions delegate to ScpBindings (UniFFI bridge) for MCP tool operations",
-        "Outlets.swift functions delegate to ScpBindings for outlet registration, invocation, and verification",
-        "Ucan.swift functions delegate to ScpBindings for UCAN validation, minting, and revocation",
-        "Transport.swift functions delegate to ScpBindings for transport send/receive",
-        "EventLog.swift functions delegate to ScpBindings for event log query and verification",
-        "Trust.swift functions delegate to ScpBindings for attestation verification and trust evaluation",
+        "McpClient in Mcp.swift delegates to the UniFFI `Scp` object for MCP tool operations (connect, list tools, invoke, disconnect)",
+        "Outlets.swift functions delegate to the UniFFI `Scp` object for outlet registration, invocation, and verification",
+        "`SCP.ucanValidate`, `SCP.ucanMint` and `SCP.ucanRevoke` forward to the UniFFI `Scp` object; `ucanRevoke` surfaces the bridge's SCP-PERM-3031 refusal, and Ucan.swift's `validateUcanWithResult` reports the bridge's verdict without inventing a token",
+        "`SCP.transportConnect`, `SCP.transportStatus`, `SCP.transportManagerStatus` and `SCP.transportDisconnect` forward to the UniFFI `Scp` object, and no Swift type accepts a transport setting that no bridge applies",
+        "`SCP.eventLogQuery` and `SCP.eventLogVerify` forward to the UniFFI `Scp` object, and EventLog.swift's `generateEventLogCheckpoint` and `generateEventLogCheckpointByDid` forward to `eventLogCheckpoint` and `eventLogCheckpointByDid`",
+        "Trust.swift functions delegate to the UniFFI `Scp` object for attestation verification and trust evaluation",
         "No 'not yet available' placeholder errors remain in any Swift wrapper file",
-        "At least one async roundtrip test per module (Outlets, Ucan, EventLog, Transport, Trust) verifies async/await bridging compiles and executes"
+        "At least one async roundtrip test per module (Outlets, Ucan, EventLog, Transport, Trust) calls the real UniFFI bridge and asserts the values or the error code it returns"
       ],
       "priority": "P1",
       "severity": "major",
@@ -10072,19 +10094,32 @@
         {
           "file": ".docs/adrs/phase-5.md",
           "section": "## ADR-026: Swift SDK"
+        },
+        {
+          "file": ".docs/adrs/ADR-048-scp-multi-instance.md",
+          "section": "# ADR-048: SCP as First-Class Multi-Instance SDK Object"
         }
       ],
       "actionItems": [
-        "Wire Mcp.swift functions to ScpBindings UniFFI bridge for MCP tool operations",
-        "Wire Outlets.swift functions to ScpBindings for outlet registration, invocation, and verification",
-        "Wire Ucan.swift functions to ScpBindings for UCAN validation, minting, and revocation",
-        "Wire Transport.swift functions to ScpBindings for transport send/receive",
-        "Wire EventLog.swift functions to ScpBindings for event log query and verification",
-        "Wire Trust.swift functions to ScpBindings for attestation verification and trust evaluation",
-        "Remove all 'not yet available' placeholder error returns from Swift wrapper files",
-        "Add async roundtrip test per module (Outlets, Ucan, EventLog, Transport, Trust) verifying async/await bridging"
+        "Confirm McpClient, the Outlets.swift Context methods and the Trust.swift SCP methods each call the UniFFI bridge",
+        "Add the SCP.transportManagerStatus forward",
+        "Delete the unreachable EventLog struct and its handle",
+        "Delete UcanCapability, the mintUcan overload and UcanValidationResult.token",
+        "Delete TransportConfig and connectTransport(config:)",
+        "Add UcanTests, EventLogTests and TransportTests against the real bridge"
       ],
-      "details": {}
+      "details": {
+        "criteriaEvidence": {
+          "1": "Mcp.swift McpClient.connect, listTools, invoke and disconnect call mcpClientConnectStdio, mcpClientConnectSse, mcpClientListTools, mcpClientInvoke and mcpClientDisconnect; McpClientConnectSseTests",
+          "2": "Outlets.swift Context.registerOutlet, invokeOutlet, verifyOutlet and the saga and session methods; OutletSagaTests testRegisterOutletCarriesReadAreasACapabilityAndATwoEntryCatalog and testSagaForwardsArgumentsToBridge",
+          "3": "UcanTests testUcanMintCarriesTheAudienceAndEachCapability, testValidateUcanWithResultReportsTheBridgeVerdict, testUcanRevokeRefusesWithPerm3031AndTheTokenStillValidates",
+          "4": "TransportTests testTransportManagerStatusReportsTheDisconnectedState, testTransportConnectRefusesAUrlWithNoTransportScheme",
+          "5": "EventLogTests testEventLogQueryAppliesTheFilterItIsGiven, testEventLogVerifyProvesTheLeafItNames, testCheckpointHelpersCarryTheEpochAndTheSender",
+          "6": "TrustAggregateTests testTrustVerifyAttestationResolvableIssuerBadSignatureIsInvalid and test_challenge_round_trip",
+          "7": "`git grep -n 'not yet available' -- bindings/swift/Sources` prints nothing",
+          "8": "the tests named for criteria 2 to 6"
+        }
+      }
     },
     {
       "id": "SCP-222",
@@ -10774,7 +10809,9 @@
         "Write the tests the acceptance criteria name."
       ],
       "blockedBy": [
-        "SCP-378"
+        "SCP-378",
+        "SCP-406",
+        "PQ-013"
       ],
       "sources": [
         {
@@ -11704,7 +11741,8 @@
         "crates/scp-protocol/src/trust/consequence.rs",
         "crates/scp-protocol/src/trust/category_a.rs",
         "crates/scp-protocol/src/trust/renewal.rs",
-        "crates/scp-protocol/src/trust/caveats.rs"
+        "crates/scp-protocol/src/trust/caveats.rs",
+        "crates/scp-ffi/common/src/persona.rs"
       ],
       "description": "Architecture slice S12. Each identity path switches to the key-event log and deletes the legacy symbol it replaces in the same pull request, with no dual mode and no fallback. ADR-063 states that did:dht is not SCP's method and that the Mainline distributed hash table is removed. A capability with no real backend returns a typed error, and no stand-in reaches a production path. The story also lands ff03, the attested-key design (ADR-066 decision 40): the `0xFF03` attestation carries `active_key`, every in-group verdict reads that key and the context's recorded key positions and never a member's resolver (`09-security-model.md` §9.7.1 'Key positions are group state' and 'The attested key is group state'), and a member every one of whose leaves a recovery cut off returns by a re-seat Commit that its running context's context leaf authors, which RCTX-027 builds; `09-security-model.md` §9.7.1 \"No external Commit\" has every running context refuse, and every member reject, every MLS external Commit, so this story builds no external re-seat. ff03 key positions (ADR-066 decision 40): each criterion names its test, the test fails when the check it names is deleted, and the PR records the mutant run for each mutant listed. The chain-order criteria run on SCP-351's chain processing. The key-position criteria the first run needs are SCP-401 to SCP-403 and SCP-405 to SCP-407; this story keeps their reset re-add, re-seat, fast-forward, `Import`, restart and leaf-map clauses, and every other criterion. Its former criteria 1 and 2 and the wiring of its former in-group signatures criterion moved to SCP-406, the runtime identity flip; its former UCAN criterion and the verifier half of its former in-group signatures criterion moved to SCP-407.",
       "acceptanceCriteria": [
@@ -11730,7 +11768,9 @@
         "Own-device Commit (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6 'With own-device changes', `09-security-model.md` §9.7.1 'Own devices'): every test runs at two receivers. With ten cut-off leaves, an external re-seat that brings X to 11 is accepted",
         "Once `IdentityDepthAssessment.subject_did` is an `Identifier`, the evaluator adds the device-attestation signal only when the assessment's subject equals the identifier the `09-security-model.md` §9.3.1 reader read; a test shows a `Verified` read for another identifier adds no `DeviceAttestation` signal",
         "A member commits no Remove of X's leaves on a takeover or abandonment ground, and no Add or reset re-add of X after one, until its own resolution of X meets R11's first-contact floor from X's fallback set: one test per act below `FIRST_CONTACT_FLOOR` exhausted URLs, and one that commits after the floor is met; and for the re-presentation Add of `09-security-model.md` §9.7.1 \"Checks before the leaf check\", a test where the floor is met and the adder's adopted head is outside the `presented` tips, and no Add is committed (`09-security-model.md` §9.7.4.2 R4)",
-        "No identifier under `crates/scp-protocol/src/trust/` parses any form but the text form of `03-identity.md` §3.1: `CanonicalIdentifier` is deleted and every challenge party, `trusted_verifiers` entry and capability-URI authority is the SCP-308 `scp_did::Identifier`, which `07-trust-validation-and-capabilities.md` §7.3.4 \"Identifiers\" compares by its 32 bytes; `git grep -n -w -e CanonicalIdentifier -e extract_public_key_from_did -e 'did:dht' -e 'did:key' -- crates/scp-protocol/src/trust` prints nothing; a test shows a `CapabilityRequirement` whose `trusted_verifiers` holds a `did:dht:` string fails to deserialize with `NonCanonicalIdentifier`; and the governance identifier walk in `crates/scp-protocol/src/context/governance/wire.rs` covers `trusted_verifiers`, so `git grep -n 'Stub — see SCP-315' -- crates/scp-protocol/src/context/governance/wire.rs` prints nothing (`07-trust-validation-and-capabilities.md` §7.3.4.4); `CanonicalIdentifier` parses only the `scp:` form before it is deleted: its `did:dht` branch, marked `Stub — see SCP-315`, is deleted, `git grep -n 'Stub — see SCP-315' -- crates/scp-protocol/src/trust/identifier.rs` prints nothing, and a test shows `CanonicalIdentifier::parse` refuses a `did:dht:` string with `NonCanonicalIdentifier`"
+        "No identifier under `crates/scp-protocol/src/trust/` parses any form but the text form of `03-identity.md` §3.1: `CanonicalIdentifier` is deleted and every challenge party, `trusted_verifiers` entry and capability-URI authority is the SCP-308 `scp_did::Identifier`, which `07-trust-validation-and-capabilities.md` §7.3.4 \"Identifiers\" compares by its 32 bytes; `git grep -n -w -e CanonicalIdentifier -e extract_public_key_from_did -e 'did:dht' -e 'did:key' -- crates/scp-protocol/src/trust` prints nothing; a test shows a `CapabilityRequirement` whose `trusted_verifiers` holds a `did:dht:` string fails to deserialize with `NonCanonicalIdentifier`; and the governance identifier walk in `crates/scp-protocol/src/context/governance/wire.rs` covers `trusted_verifiers`, so `git grep -n 'Stub — see SCP-315' -- crates/scp-protocol/src/context/governance/wire.rs` prints nothing (`07-trust-validation-and-capabilities.md` §7.3.4.4); `CanonicalIdentifier` parses only the `scp:` form before it is deleted: its `did:dht` branch, marked `Stub — see SCP-315`, is deleted, `git grep -n 'Stub — see SCP-315' -- crates/scp-protocol/src/trust/identifier.rs` prints nothing, and a test shows `CanonicalIdentifier::parse` refuses a `did:dht:` string with `NonCanonicalIdentifier`",
+        "Rule 11 of `05-contexts.md` §5.13.3: a Commit's expected `0xFF02` extension carries `key_positions_hash` recomputed from the key positions that result from applying its `KeyHistoryAdvance`s, its Adds and its change to a `reseat` field, and the running context and every member reject before merge a Commit whose committed `key_positions_hash` differs from that value: one test per cause (an advance, an Add, a `reseat` change), one for a Commit that changes none and keeps the value, and one rejection (`key_positions_hash_recomputed_per_rule_11`).",
+        "`PersonaSource`, `crates/scp-ffi/common/src/persona.rs` and `SigningKeyId::Agent` are deleted; `git grep -n -e PersonaSource -e 'SigningKeyId::Agent' -- crates bindings` prints nothing."
       ],
       "actionItems": [
         "Switch each path to the key-event log and delete the legacy symbol in the same pull request.",
@@ -12199,7 +12239,7 @@
         "No `unwrap()` or `expect()` in library code, and CI-feature `cargo clippy` over the touched crates and their tests passes.",
         "Persisted key positions (`23-sync-and-offline-strategy.md` §23.11 'EpochGraceStore Crash Recovery', item 2; `09-security-model.md` §9.7.1 'Where chain bytes come from'; `05-contexts.md` §5.16.7 'Member Client'). The `ContextSnapshot` blob carries the context's `KeyPositions`, every position's heads, `presented`, staging, `recovered_at` and `reseat`, and the chain bytes of every held position. The member writes them in the transaction that writes the MLS group state for the merged epoch. Tests: a member client restarted after a merge holds `KeyPositions` equal to the positions before the restart, and it fetches no chain; with a crash injected after the merge transaction commits, the restarted member holds the merged positions, and with one injected before, it holds the previous epoch's positions and the Commit unmerged; a snapshot whose positions omit one held position's chain bytes makes the restarted member fetch that chain by recorded digest before it verifies a chain entry (SCP-315's tree-installer restart clause); every integer above 2^53 − 1 in a stored position is refused at decode. Mutants: write the positions outside the merge transaction; drop `presented` from the stored form.",
         "Sender path (`09-security-model.md` §9.7.1 'Where advances ride' and 'Packing (sender rule)', AGENTS.md integration checklist): a Supervisor `dispatch_*` method reaches `commit_key_positions` (`crates/scp-mls/src/key_position_commit.rs`) through the actor mailbox, and passes the advertised `max_blob_size` of each node the member publishes to as the packer's `node_blob_sizes`; `pipeline_wiring.rs` asserts the step; a test stages advances that need two Commits and sees both Commits published",
-        "Founding passes the creator's key position (`09-security-model.md` §9.7.1 'Seating', `05-contexts.md` §5.13.3 'Key positions'): the context builder (`crates/scp-runtime-core/src/context/builder.rs`) passes the founder's key positions to `ScpContextExtension::for_root`, so `ScpContextGenesis.key_positions` holds the position of the creator's key-event identity, the creation Commit seats it, and the `// Stub — see SCP-406` comment at the founding call site is gone; one test founds a context and reads the creator's position from the set whose hash the extension's `key_positions_hash` carries.",
+        "Founding passes the creator's key position (`09-security-model.md` §9.7.1 'Seating', `05-contexts.md` §5.13.3 'Key positions'): the context builder (`crates/scp-runtime-core/src/context/builder.rs`) passes the founder's key positions to `ActorContextExtension::for_root`, so `ScpContextGenesis.key_positions` holds the position of the creator's key-event identity, the creation Commit seats it, and the `// Stub — see SCP-406` comment at the founding call site is gone; one test founds a context and reads the creator's position from the set whose hash the extension's `key_positions_hash` carries.",
         "A cut-off leaf's self-Remove derives nothing (`09-security-model.md` §9.7.1 'Authority from current leaves', `07-trust-validation-and-capabilities.md` §7.3.1.1 step 2): in a `SingleAdmin` context whose admin is X, a member commits the self-Remove of X's leaf L after X's `RootRecovery` cut L off, and a test on the Commit dispatch path, at the layer that derives `MemberLeft`, shows both receivers reject the Commit, derive no `MemberLeft` for X, and keep X as admin.",
         "Attested own Commits and path leaves (`09-security-model.md` §9.7.1, 'at every leaf-creation site'). (a) Merging an own Commit that SCP-405's `commit_with_attested_path` built runs the admission every other own-Commit path runs (`admit_and_merge_own_commit`) and returns its `CommitAdmission`. Test: a staged Add that receivers refuse is cleared, and the committer stays in its epoch. Mutant: merge without admission. (b) `remove_member` and `swap_members` build their path leaf through `commit_with_attested_path`, and `build_own_commit` refuses a Commit whose UpdatePath leaf's `0xFF03` does not attest that leaf's `signature_key` and `encryption_key`. Test: a Remove Commit whose path leaf keeps the replaced leaf's `0xFF03` is refused before it leaves the member, and the group holds no pending Commit. Mutant: drop that refusal from `build_own_commit`. (c) The pull request names the runtime path that sends a standalone Update proposal through `propose_attested_update`, with `pipeline_wiring.rs` asserting the step, or states that no runtime path does and why the function stays.",
         "Sender obligations (`09-security-model.md` §9.7.1 checks 2 and 13a, which \"bind the adder and the device minting its own leaf\"): the adder at `invite_member`, and every runtime path that sends an own Update proposal or an own UpdatePath leaf, calls SCP-405's `check_sender_freshness` with the sender's clock before it sends, and takes the key position it relies on from a key-event log resolution that is fresh under `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS` (§9.18.7), staging any newer event first. `pipeline_wiring.rs` asserts both steps on each path. Tests: a sender refuses an expired attestation with `Expired` and one whose `issued_at` is more than 300 s ahead with `IssuedInFuture`, and a receiver accepts both.",
@@ -13860,7 +13900,7 @@
         "scripts/check-test-vectors-p256.py",
         "crates/scp-testing/tests/integration/pipeline_wiring.rs"
       ],
-      "description": "Implements the `ttl_secs` and `promotion_policy` fields of the `0xFF02` SCP Context Parameters MLS group-context extension, the encrypted half of `context_mode`, validation rule 10 and the genesis-field half of rule 11 of `05-contexts.md` §5.13.3 (ADR-066 decision 16). The TTL deadline equality of ADR-066 decision 15 and the `PromoteContext` policy check of `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6 both read the context's `ttl` and its promotion policy. Before this story a joiner took both from the invitation bundle's `context_params`, which only the inviter signs, so one member could give a joiner a TTL base or a promotion policy that no other member holds. The joiner would then reject every honest `ExtendTtl` Commit, destroy its keys at another time, or accept a `PromoteContext` the other members reject. The creator writes `ttl_secs` (the `ttl` in whole seconds, or none) and `promotion_policy` (0 = `NoPromotion`, 1 = `Promotable`) into the extension, and creation rejects a `ttl` with a fractional second or above 2^53 − 1. The shipped member creator writes them until RCTX-043 deletes every member-side construction path; RCTX-017 makes the running context write them when it founds the group (§5.16.6 'Founding region'). A Welcome joiner, an importer and a restorer compare the committed values with `c`, the genesis `ContextParams` bytes they hold, through `ScpContextExtension::verify_against`, and reject a mismatch before any governance engine, admin set, or TTL timer is installed. The §5.13.3 state check of a running context in `Import` or `Resume` mode and of a restarted member client (`verify_state`, which RCTX-050 and RCTX-051 call) first checks the held bytes against the genesis record's `params_hash`, reads rule 10 against the genesis parameters, and reads rules 3 and 4 against the `governance` and `capability_ceiling` of the state it loads. Every member installs the TTL-deadline base and the promotion policy from the committed extension. A receiver rejects, before merge, a Commit carrying a GroupContextExtensions proposal that removes the `0xFF02` extension or changes `context_id`, `creator_did`, `creation_timestamp_secs`, `ttl_secs`, `promotion_policy`, `context_mode`, `ceiling_policy`, `parent_context_ids`, or `parent_governance_hash` (rule 11), and the committer's SDK never builds one. The hash updates of rule 11 are SCP-329's and SCP-330's. The fields are required: SCP has no users, so no transition path accepts an extension without them. PUSH-031 adds `creation_timestamp_secs` to the same struct and the same install paths, so this story follows it. File locations are indicators. RCTX-017 owns `governance_state_hash` (§5.13.3 'Governance state', ADR-066 decision 25), `economic_policy_hash` (§5.13.3 'Economic policy') and `log_head_hash` (§5.13.3 'Log head', ADR-066 decision 27): their fields, the founding write, and their required-on-decode checks. RCTX-003 moved the `governance_policy_hash` input (ADR-066 decision 17), RCTX-035 the joiner's rule 13 check, and SCP-349 the broadcast authors group's `context_mode` 1.",
+      "description": "Implements the `ttl_secs` and `promotion_policy` fields of the `0xFF02` SCP Context Parameters MLS group-context extension, the encrypted half of `context_mode`, validation rule 10 and the genesis-field half of rule 11 of `05-contexts.md` §5.13.3 (ADR-066 decision 16). The TTL deadline equality of ADR-066 decision 15 and the `PromoteContext` policy check of `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6 both read the context's `ttl` and its promotion policy. Before this story a joiner took both from the invitation bundle's `context_params`, which only the inviter signs, so one member could give a joiner a TTL base or a promotion policy that no other member holds. The joiner would then reject every honest `ExtendTtl` Commit, destroy its keys at another time, or accept a `PromoteContext` the other members reject. The creator writes `ttl_secs` (the `ttl` in whole seconds, or none) and `promotion_policy` (0 = `NoPromotion`, 1 = `Promotable`) into the extension, and creation rejects a `ttl` with a fractional second or above 2^53 − 1. The shipped member creator writes them until RCTX-043 deletes every member-side construction path; RCTX-017 makes the running context write them when it founds the group (§5.16.6 'Founding region'). A Welcome joiner, an importer and a restorer compare the committed values with `c`, the genesis `ContextParams` bytes they hold, through `ActorContextExtension::verify_against`, and reject a mismatch before any governance engine, admin set, or TTL timer is installed. The §5.13.3 state check of a running context in `Import` or `Resume` mode and of a restarted member client (`verify_state`, which RCTX-050 and RCTX-051 call) first checks the held bytes against the genesis record's `params_hash`, reads rule 10 against the genesis parameters, and reads rules 3 and 4 against the `governance` and `capability_ceiling` of the state it loads. Every member installs the TTL-deadline base and the promotion policy from the committed extension. A receiver rejects, before merge, a Commit carrying a GroupContextExtensions proposal that removes the `0xFF02` extension or changes `context_id`, `creator_did`, `creation_timestamp_secs`, `ttl_secs`, `promotion_policy`, `context_mode`, `ceiling_policy`, `parent_context_ids`, or `parent_governance_hash` (rule 11), and the committer's SDK never builds one. The hash updates of rule 11 are SCP-329's and SCP-330's. The fields are required: SCP has no users, so no transition path accepts an extension without them. PUSH-031 adds `creation_timestamp_secs` to the same struct and the same install paths, so this story follows it. File locations are indicators. RCTX-017 owns `governance_state_hash` (§5.13.3 'Governance state', ADR-066 decision 25), `economic_policy_hash` (§5.13.3 'Economic policy') and `log_head_hash` (§5.13.3 'Log head', ADR-066 decision 27): their fields, the founding write, and their required-on-decode checks. RCTX-003 moved the `governance_policy_hash` input (ADR-066 decision 17), RCTX-035 the joiner's rule 13 check, and SCP-349 the broadcast authors group's `context_mode` 1.",
       "acceptanceCriteria": [
         "The creator writes the fields (§5.13.3 'TTL and promotion policy'): a context created with a `ttl` of 3,600 s and `Promotable` carries a `0xFF02` extension whose JCS bytes include `\"ttl_secs\":3600` and `\"promotion_policy\":1`; a context with no TTL and `NoPromotion` carries `\"ttl_secs\":null` and `\"promotion_policy\":0`; both values are unchanged in the extension after a later Commit whose GroupContextExtensions proposal changes only a field Commits update. Creation rejects a `ttl` of 3,600.5 s and a `ttl` above 2^53 − 1 s with a typed error.",
         "Forged bundle rejected (§5.13.3 rule 10): a Welcome joiner receives a bundle, validly signed by an in-context member, whose `c` carries a `ttl` of 7,200 s while the committed `ttl_secs` is 3,600, and the join fails with a typed `TtlMismatch` error; a second test whose bundle carries `Promotable` while the committed `promotion_policy` is 0 fails with `PromotionPolicyMismatch`; a third whose bundle carries a `ttl` while the committed `ttl_secs` is null fails with `TtlMismatch`. Each rejection installs no governance engine, no admin set, and no TTL timer, and leaves no context registered.",
@@ -15313,7 +15353,7 @@
       "gate": "gate-audit",
       "priority": "P0",
       "severity": "critical",
-      "status": "in-progress",
+      "status": "done",
       "files": [
         "crates/scp-protocol/src/context/roles.rs",
         "crates/scp-protocol/src/context/mod.rs",
@@ -15344,16 +15384,16 @@
         "`ContextRoleState` has no per-member signer grant: a member in the signer set holds `GovernanceVote` and `GovernancePropose` only while it is a member and the ceiling in effect contains them (test `signer_set_member_holds_propose_only_under_ceiling`)",
         "Admission writes nothing for signers and cannot fail on a signer rule: a member that genesis `signers` names, admitted by `AddMember` or by a self-service join under a ceiling without `GovernancePropose`, is admitted, holds `GovernanceVote` and not `GovernancePropose`, and holds `GovernancePropose` after the ceiling is raised (tests `add_member_admits_named_signer_under_proposeless_ceiling` and `self_service_join_admits_named_signer_under_proposeless_ceiling`)",
         "`execute_add_member` checks the admission before the MLS add with `check_admission`, which returns an `Admission` value that the infallible `admit` after the add consumes, so no `?` follows the MLS add and an undefined role changes no state (test `add_member_with_undefined_role_changes_nothing`)",
-        "`execute_add_signer` returns `ContextError::CeilingExcludesSignerCapability` and changes no state when the ceiling in effect lacks `GovernanceVote` (test `add_signer_rejected_when_ceiling_lacks_governance_vote`), and adds the member to the signer set otherwise (test `add_signer_in_ceiling_grants_both`)",
+        "`ContextRoleState::add_signer` returns `ContextError::CeilingExcludesSignerCapability` through `RoleError::into_signer_error` and changes no state when the ceiling in effect lacks `GovernanceVote` (test `add_signer_refuses_before_any_write`). `execute_add_signer` writes the signer set only through it; a `Threshold` context holds signers, so `check_signer_ceiling` already refuses a ceiling write that drops `GovernanceVote` and leaves the state unchanged (test `threshold_ceiling_keeps_governance_vote_for_add_signer`), and `execute_add_signer` adds the member to the signer set under a ceiling holding `GovernanceVote` (test `add_signer_in_ceiling_grants_both`)",
         "`RemoveSigner` and the `RemoveInactiveSigner` change of a `ReconfigureGovernance` remove the member from the signer set, after which it holds no signer capability (tests `remove_signer_keeps_role_governance_capabilities` and `remove_inactive_signer_withdraws_signer_capabilities`, the second failing before this story)",
         "A `ChangeRole` keeps a member's place in the signer set (test `change_role_keeps_signer_governance_grant`)",
         "One table names the governance models each `GovernanceAction` is valid under, checked when a proposal is created and again before execution: `AddSigner`, `RemoveSigner`, `ModifyThreshold` and `ReconfigureGovernance` outside `Threshold` return `ContextError::GovernanceModelForbidsAction` and change no state (test `model_table_refuses_threshold_actions_outside_threshold`, failing before this story for `ModifyThreshold`); an `AddSigner` proposal under `Majority` is refused at creation and stores no proposal (test `threshold_only_action_refused_at_proposal_under_majority`)",
         "A `SuspendAccess` is a deny-all marker checked first: a later `AddSigner` or role promotion of the blocked member gives it nothing, and a `RestoreAccess` restores exactly the capabilities it names (tests `full_block_denies_rights_that_arrive_later` in `scp-protocol` and `suspend_access_then_add_signer_and_promotion_stay_denied` in the runtime, failing before this story)",
-        "Role definitions are never serialized: `ContextSnapshot.role_state` is a `RoleStateRecord` without them, and `ContextRoleState::from_record` derives them from the genesis `ContextParams`. The role-state check that a running context in `Import` or `Resume` mode and a restarted member client run on the state they load refuses, with `ContextError::RoleStateRejected`, a stored record whose assignment names a non-genesis role, whose assignment, suspension or block names a non-member, whose signer set is non-empty outside `Threshold` or exceeds its cap, whose `threshold_value` is outside `1..=signers` under `Threshold`, whose ceiling differs from the genesis ceiling under an immutable ceiling policy, or whose stored governance configuration names another model, admin, signer set or threshold than the params and role state give, or whose role-state record names no admin (test `role_state_check_refuses_inconsistent_role_state`, one case per rule, each with a control whose absent configuration is rebuilt); `from_record` also refuses a record whose `context_id` names another context or whose ceiling breaks the ceiling-entry grammar (test `from_record_refuses_another_context_and_a_malformed_ceiling`, whose malformed ceiling is built with `CapabilityCeiling::new`), and a stored record that carries a `role_definitions` field, or any other field the record does not define, fails to decode (test `deserialize_record_refuses_role_definitions_and_unknown_fields`)",
+        "Role definitions are never serialized: `ContextSnapshot.role_state` is a `RoleStateRecord` without them, and `ContextRoleState::from_record` derives them from the genesis `ContextParams`. The role-state check that a running context in `Import` or `Resume` mode and a restarted member client run on the state they load refuses, with `ContextError::RoleStateRejected`, a stored record whose assignment names a non-genesis role, whose assignment, suspension or block names a non-member, whose signer set is non-empty outside `Threshold` or exceeds its cap, whose `threshold_value` is outside `1..=signers` under `Threshold`, whose ceiling differs from the genesis ceiling under an immutable ceiling policy, or whose stored governance configuration names another model, admin, signer set or threshold than the params and role state give, or whose role-state record names no admin (tests `import_refuses_inconsistent_role_state` and `restore_refuses_inconsistent_role_state`, one case per rule, each beside controls under `SingleAdmin` and `Threshold` and one whose absent configuration is rebuilt); `from_record` also refuses a record whose `context_id` names another context or whose ceiling breaks the ceiling-entry grammar (test `from_record_refuses_another_context_and_a_malformed_ceiling`, whose malformed ceiling is built with `CapabilityCeiling::new`), and a stored record that carries a `role_definitions` field, or any other field the record does not define, fails to decode (test `deserialize_export_refuses_role_definitions_and_unknown_fields`)",
         "Context creation and Welcome join build role state from the genesis params, its custom `roles` and its signers included (test `created_context_holds_genesis_custom_roles`, failing before this story)",
         "A receiver rejects an inbound application message whose sender's role gives `MessagesWrite` after the ceiling lowers to drop `MessagesWrite` (test `receiver_rejects_message_write_after_ceiling_lowered`)",
         "No test helper widens a right: the fixture writer `assign_fixture_capabilities` refuses a capability the ceiling in effect lacks (test `fixture_capabilities_refuse_out_of_ceiling`), and the `outlet-capability-test-grant` seam writes through it and returns an error for a capability the ceiling lacks (test `test_grant_seam_refuses_capability_outside_ceiling`)",
-        "`parse_governance` returns a typed error for a `threshold`, `majority` or `unanimity` request with an empty signer or voter list and never returns `SingleAdmin` for one (test `parse_governance_refuses_empty_signers_and_voters`)",
+        "`GovernanceInput::into_config` returns `ContextParamsError::EmptySignerList` for a `threshold` request with an empty signer list and never returns `SingleAdmin` for one (test `threshold_without_signers_is_refused`); a `majority` or `unanimity` request carries no voter list, because their voters are the members that hold `GovernanceVote` (`05-contexts.md` §5.13.3, \"Governance policy\"), and `GovernanceInput::from_json` refuses a key the model does not take",
         "`member_capabilities`, `signer_grants`, `grant_signer`, `grant_for_test`, `grant_signer_capabilities`, `ContextRoleState::ceiling_mut` and `CapabilityCeiling::capabilities_mut` have zero occurrences in `crates/`; `role_definitions` and `assignments` are private fields of `ContextRoleState` and of `ContextRoleClassCParts`, `members` is private to `scp-protocol`, only genesis (`new`), admission (`check_admission` then `admit`), `remove_member` and `from_record` change it outside test fixtures, and its doc lists every writer, `ContextRoleClassCParts` holds `members` by shared reference, `empty_for_test` and `empty_for_test_with_ceiling` compile only under `cfg(any(test, feature = \"testing\"))`, and `compile_fail` doctests pinned to error E0616 show code outside `scp-protocol` cannot name them, each paired with a compiling control",
         "The governance engine keeps no signer set and no threshold: every decision of `ThresholdEngine` reads both from the `GovernanceContext` that `build_governance_context` fills from the role state and the stored `threshold_value`, and a signer counts only while it holds `GovernanceVote` (tests `a_raised_threshold_applies_to_the_next_tally`, `a_removed_signer_neither_votes_nor_counts` and `a_departed_signer_stays_in_the_set_and_cannot_sign`). Through the actor, after `RemoveSigner` C the vote of C does not count, after `AddSigner` D the vote of D counts, and after `ModifyThreshold` from 2 to 3 two approvals do not approve, live, and after a restart (`05-contexts.md` §5.16.7 \"Restart\") (tests `removed_signer_vote_does_not_count`, `added_signer_vote_counts` and `raised_threshold_needs_three_approvals`, each failing before this story)",
         "`RemoveSigner` and the `RemoveInactiveSigner` change of a `ReconfigureGovernance` remove the removed signer's votes from pending proposals (test `remove_signer_drops_the_removed_signers_pending_votes`, failing before this story)",
@@ -15364,8 +15404,8 @@
         "The `SingleAdmin` engine stores no admin and reads it from the `GovernanceContext` the runtime fills from the role state's admin, which only an executed `TransferAdmin` changes: after Alice transfers the admin to Bob, Bob's proposal executes and Alice's is refused, live and after a restart (tests `single_admin_reads_the_admin_from_the_roster` and `transfer_admin_moves_single_admin_authority_live_and_after_restore`, the second failing before this story)",
         "The Welcome joiner checks the genesis custom roles with `ContextRoleState::check_genesis_roles`, the function context creation uses, inside `validate_params`, so a custom role outside the ceiling fails the join and leaves the KeyPackage unconsumed (test `welcome_rejects_a_custom_role_outside_the_ceiling_before_the_kp_consume`, failing before this story)",
         "`execute_add_member` adds the membership-list entry in the same fail-closed Class-S step as the role-state admission, so a failed persist cannot leave the role state holding a member the membership list lacks (test `add_member_persist_failure_keeps_role_state_and_membership_together`, failing before this story)",
-        "`ContextRoleState::check_signer_ceiling` is the one statement of the rule that a non-empty signer set holds a ceiling containing `GovernanceVote`; `from_genesis`, `from_record`, `set_ceiling`, `add_signer`, `restore_signers`, creation's `validate_params` and `GovernanceAction::check_model` call it, so the role-state check of a record with signers under a ceiling without `GovernanceVote` fails with `RoleStateError::SignerCeilingLacksVote`, and a `set_ceiling` without `GovernanceVote` on a state with signers fails with `ContextError::CeilingExcludesSignerCapability` and leaves the state unchanged (ADR-031 §6).",
-        "Every path that calls `ContextRoleState::admit` (`AddMember`, self-service join, Welcome join and the testing-only member insert) writes the membership-list entry in the same fail-closed step as the admission, so a self-service join whose persist fails leaves the role state and the membership list agreeing on the joiner (ADR-031 §6).",
+        "`ContextRoleState::check_signer_ceiling` is the one statement of the rule that a non-empty signer set holds a ceiling containing `GovernanceVote`; `from_genesis`, `from_record`, `set_ceiling`, `add_signer`, `restore_signers`, creation's `validate_params` and `GovernanceAction::check_model` call it, so the role-state check of a record with signers under a ceiling without `GovernanceVote` fails with `RoleStateError::SignerCeilingLacksVote`, and a `set_ceiling` without `GovernanceVote` on a state with signers fails with `ContextError::CeilingExcludesSignerCapability` and leaves the state unchanged (ADR-031 §6; tests `set_ceiling_without_governance_vote_refused_while_signers_exist` and the `signers under a ceiling without governance:vote` case of `import_refuses_inconsistent_role_state`).",
+        "Every path that calls `ContextRoleState::admit` (`AddMember`, self-service join, Welcome join and the testing-only member insert) writes the membership-list entry in the same fail-closed step as the admission, so a self-service join whose persist fails leaves the role state and the membership list agreeing on the joiner (ADR-031 §6; test `join_persist_failure_keeps_role_state_and_membership_together`).",
         "`ContextError::CeilingExcludesSignerCapability` maps to `SCP-CTX-2143`, `ContextError::GovernanceModelForbidsAction` to `SCP-CTX-2144` and `ContextError::RoleStateRejected` to `SCP-CTX-2145` in `classify_context_error`, and `scripts/check-error-codes.sh` passes",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
@@ -15377,7 +15417,7 @@
         "Move the runtime role views onto `ContextRoleClassCParts` methods.",
         "Apply ADR-031 §6's signer rules in `execute_add_signer`, `execute_remove_signer`, `execute_reconfigure_governance`, `execute_change_role`, `execute_transfer_admin`, context creation and member admission, and check every action against the model table.",
         "Delete `ceiling_mut`, `capabilities_mut` and every test helper that widens a right, and route the test grant seam through the ceiling-checked fixture writer.",
-        "Make `parse_governance` refuse an empty signer or voter list."
+        "Make the bridge governance input refuse a `threshold` request with an empty signer list."
       ],
       "blockedBy": [],
       "sources": [
@@ -16453,40 +16493,60 @@
       "gate": "gate-kel",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-identity/src/network/mod.rs",
-        "crates/scp-identity/src/network/pointer.rs",
+        "crates/scp-protocol/src/node/pointer.rs",
         "crates/scp-protocol/src/node/accept.rs",
+        "crates/scp-protocol/src/node/list.rs",
+        "crates/scp-protocol/tests/release_pointer.rs",
+        "crates/scp-kel/src/constants.rs",
+        "crates/scp-identity/src/kel/error.rs",
         "crates/scp-client/src/node_list.rs",
         "crates/scp-client/src/client.rs",
+        "crates/scp-client/src/error.rs",
         "crates/scp-client-wasm/src/lib.rs",
-        "crates/scp-client-wasm/src/socket.rs",
+        "crates/scp-client-wasm/src/node_list.rs",
+        "crates/scp-client-wasm/src/error.rs",
+        "crates/scp-client-wasm/Cargo.toml",
         "bindings/typescript-wasm/",
         ".docs/standards/sdk-capability-matrix.json",
-        "crates/scp-identity/src/resolution.rs",
+        "scripts/check-sdk-coverage.py",
+        "crates/scp-identity/src/network/resolve.rs",
+        "crates/scp-protocol/src/node/governed_list.rs",
+        "crates/scp-protocol/src/node/accept/refresh.rs",
+        "crates/scp-protocol/src/node/accept/walk.rs",
+        "crates/scp-identity/src/network/list.rs",
+        "crates/scp-ffi/common/src/release_pointer.rs",
+        "crates/scp-ffi/src/runtime.rs",
+        "crates/scp-ffi/napi/src/runtime.rs",
+        "crates/scp-ffi/uniffi/src/runtime.rs",
+        "scripts/check-wiping-allocator.sh",
+        "scripts/check-shipped-feature-graph.sh",
+        "scripts/fix-round-check.sh",
         "scripts/check-release-pointer.sh",
         "scripts/fixtures/release-pointer/",
-        ".github/workflows/release.yml"
+        ".github/workflows/release.yml",
+        ".github/workflows/ci.yml"
       ],
       "description": "`09-security-model.md` §9.6.4 and `03-identity.md` §3.10.10. `NODE_LIST_POINTER` admits absence: a build with no pointer fetches no list and holds none, and a release gate refuses an SDK release without a pointer or whose `bootstrap` differs from the genesis bootstrap set (ADR-072, founding the node-list context and changing its list, decisions 4 and 7). The `NodeNetwork::new` clause moved here word for word from SCP-368 criterion 2. This story also wires the browser reader through the four integration-checklist pieces: the reader's production constructor, the wasm exports, the TypeScript wrappers and the capability-matrix row. The pointer's value is SCP-413. File locations are indicators.",
       "acceptanceCriteria": [
-        "`NODE_LIST_POINTER` is an `Option<NodeListPointer>` declared once in Rust, and no bridge declares its own copy: a test and a `git grep` assertion.",
-        "`NodeNetwork::new(storage, client)` is `pub` and takes no URL and no list",
-        "`NodeListPointer`'s constructor refuses a bootstrap URL whose host is not an address literal or is one that `check_global` refuses, and a set larger than `MAX_BOOTSTRAP_NODES`: a test per refusal (`09-security-model.md` §9.6.3, §9.6.4).",
+        "`NODE_LIST_POINTER` is declared once in Rust, in `scp-protocol`, as an `Option` of the release pointer's literal form, and one function converts it to an `Option<NodeListPointer>` under `NodeListPointer`'s constructor; no bridge declares its own copy, no production `pub` function, field or enum variant takes a pointer from its caller but the entries of `scp-protocol`'s `node` module, where the pointer is judged and accepted under, that the structural test names with a reason, and outside `scp-protocol` a production build gets a `NodeListPointer` only from that one function: a test and a structural test that parses the workspace's Rust sources.",
+        "`NodeNetwork::new(storage, client)` is `pub` and takes no URL, no list and no pointer",
+        "`NodeListPointer`'s constructor refuses an empty bootstrap set or one larger than `MAX_BOOTSTRAP_NODES`, URLs out of strictly ascending order, a URL longer than `MAX_NODE_URL_BYTES`, a bootstrap URL whose host is not an address literal or is one that `check_global` refuses, and a `min_list_sequence` of 0: a test per refusal (`09-security-model.md` §9.6.3, §9.6.4).",
         "With the pointer absent, the network fetches nothing, `node_list()` returns `None` across restarts, and the type offers no fetch or acceptance method: a test and a `compile_fail` doctest calling one.",
-        "A resolution of an identity the held record's `operator_set` lists also queries every bootstrap URL of the pointer and of the held record, and those nodes count toward no floor and no fallback set (`03-identity.md` §3.10.1): a test.",
-        "`scripts/check-release-pointer.sh` fails on a release build whose pointer is absent, or whose `bootstrap` does not equal the genesis bootstrap set that the record-1 fixture of the pointer's context carries (a URL missing, and a URL added, each proved by a fixture); the gate also fails on a bootstrap host that `check_global` refuses, proved by a fixture.",
-        "The browser reader's production constructor (integration checklist item 1, member-client branch): `NodeListReader` in `crates/scp-client/src/node_list.rs` gains a production constructor that reads `NODE_LIST_POINTER` and takes no pointer from its caller; with the pointer absent it builds the absent-pointer reader, which has no refresh method; `ScpClient` runs the reader's refresh at each launch and at least once per `SELF_OBSERVATION_INTERVAL` while the tab runs (`09-security-model.md` §9.6.3, \"The fetch\"): a test of each, and a `compile_fail` doctest that calls refresh on the absent-pointer reader.",
-        "The wasm exports (integration checklist item 2): `crates/scp-client-wasm` exports the refresh, the read of the held list, `ScpClient::handle_node_frame` and `ScpClient::node_socket_ended`, together with the socket port the TypeScript side implements: a wasm-bindgen test calls each export.",
+        "A resolution of an identity the held record's `operator_set` lists also queries every bootstrap URL of the pointer, and those nodes count toward no floor and no fallback set (`03-identity.md` §3.10.2): a test.",
+        "`scripts/check-release-pointer.sh` fails on a release build whose pointer is absent, and on a pointer whose bootstrap host `check_global` refuses, each proved by a fixture.",
+        "The browser reader's production path (integration checklist item 1: the browser client has no Supervisor, so its path is `WasmScpClient::from_js` → `ScpClient::new` → the reader's production constructor): `NodeListReader` in `crates/scp-client/src/node_list.rs` gains a production constructor that reads `NODE_LIST_POINTER` and takes no pointer from its caller; with the pointer absent it builds the absent-pointer reader, which has no refresh method; `ScpClient` runs the reader's refresh at each launch and at least once per `SELF_OBSERVATION_INTERVAL` while the tab runs (`09-security-model.md` §9.6.3, \"The fetch\"): a test of each, and a `compile_fail` doctest that calls refresh on the absent-pointer reader.",
+        "The wasm exports (integration checklist item 2): `crates/scp-client-wasm` exports the refresh, the read of the held list, `ScpClient::handle_node_frame`, `ScpClient::node_socket_ended` and `ScpClient::close`, together with the socket port the TypeScript side implements: a wasm-bindgen test calls each export.",
         "The TypeScript wrappers (integration checklist item 3): the browser entry point of `bindings/typescript-wasm` wraps each export of the wasm-exports criterion and implements the socket port over the browser `WebSocket`: a `bun test` per wrapper.",
-        "The capability-matrix row (integration checklist item 5): `.docs/standards/sdk-capability-matrix.json` gains a `BrowserParticipant` row for the node-list refresh and the read, with the `typescript-wasm` cell true and each other cell carrying its reason, and `scripts/check-sdk-coverage.py` passes. Checklist item 4 has no site here, because `pipeline_wiring.rs` asserts Supervisor and bridge-instance paths and the browser client has neither; the wasm-bindgen test of the wasm-exports criterion asserts the path instead.",
+        "The capability-matrix row (integration checklist item 5): `.docs/standards/sdk-capability-matrix.json` gains `BrowserParticipant` rows `refresh_node_list`, `node_list`, `handle_node_frame`, `node_socket_ended` and `close`, with the `typescript-wasm` cell true and each other cell carrying its reason, and `scripts/check-sdk-coverage.py` passes. Checklist item 4 has no site here, because `pipeline_wiring.rs` asserts Supervisor and bridge-instance paths and the browser client has neither; the wasm-bindgen test of the wasm-exports criterion asserts the path instead.",
         "No `unwrap()` or `expect()` in library code; CI-feature `cargo clippy` over the touched crates passes."
       ],
       "actionItems": [
-        "Declare `NODE_LIST_POINTER: Option<NodeListPointer>` once in Rust with no value, and give `NodeListPointer` a constructor that applies the bootstrap URL rules of `09-security-model.md` §9.6.3.",
+        "Declare `NODE_LIST_POINTER` once in Rust with no value, as an `Option` of the pointer's literal form with one conversion to `Option<NodeListPointer>`, and give `NodeListPointer` a constructor that applies the bootstrap URL rules of `09-security-model.md` §9.6.3.",
         "Make `NodeNetwork::new(storage, client)` the production constructor, with no fetch or acceptance method in the absent-pointer state.",
-        "Query the bootstrap URLs when resolving an operator of the held record (`03-identity.md` §3.10.1).",
+        "Query the pointer's bootstrap URLs when resolving an operator of the held record (`03-identity.md` §3.10.2).",
         "Write `scripts/check-release-pointer.sh` with its fixtures and call it from `.github/workflows/release.yml`.",
         "Wire the browser reader: production constructor, wasm exports, TypeScript wrappers, capability-matrix row."
       ],
@@ -16508,7 +16568,7 @@
         },
         {
           "file": ".docs/specs/03-identity.md",
-          "section": "### 3.10.1 Which Nodes a Resolution Queries"
+          "section": "### 3.10.2 Node-Based Resolution"
         },
         {
           "file": ".docs/adrs/ADR-072-node-list-founding.md",
@@ -16718,9 +16778,9 @@
       "severity": "critical",
       "status": "pending",
       "files": [
-        "crates/scp-identity/src/network/pointer.rs",
-        "crates/scp-identity/tests/fixtures/node_list_record_1.bin",
-        "crates/scp-identity/tests/pointer.rs",
+        "crates/scp-protocol/src/node/pointer.rs",
+        "crates/scp-protocol/tests/fixtures/node_list_record_1.bin",
+        "crates/scp-protocol/tests/release_pointer.rs",
         "scripts/check-release-pointer.sh",
         ".docs/runbooks/node-list-founding.md"
       ],
@@ -16729,6 +16789,7 @@
         "`NODE_LIST_POINTER` is `Some { genesis_hash, bootstrap, min_list_sequence: 1 }` with the ceremony's values.",
         "A fixture of record 1's bytes recomputes the pointer's `genesis_hash` from its `operator_set` and `rest_digest`, its `operator_set` lists exactly the founder identifiers the runbook records, and its `sequence` equals `min_list_sequence`: a test each.",
         "`scripts/check-release-pointer.sh` fails on a later change to `genesis_hash` that adds no re-founding entry to the runbook, proved by a fixture.",
+        "`scripts/check-release-pointer.sh` fails on a pointer whose `bootstrap` does not equal the genesis bootstrap set that the record-1 fixture carries (a URL missing, and a URL added, each proved by a fixture).",
         "The pull request body records that the founder compared the `genesis_hash` the founding device displayed with the constant."
       ],
       "actionItems": [
@@ -16739,7 +16800,8 @@
       "blockedBy": [
         "SCP-408",
         "SCP-412",
-        "RCTX-034"
+        "RCTX-034",
+        "SCP-415"
       ],
       "sources": [
         {
@@ -16771,6 +16833,7 @@
         "crates/scp-protocol/src/node/accept/tests.rs",
         "crates/scp-identity/src/network/mod.rs",
         "crates/scp-identity/src/network/tests.rs",
+        "crates/scp-identity/src/network/resolve.rs",
         "crates/scp-transport/src/native/node_client.rs",
         "crates/scp-client/src/node_list.rs",
         "crates/scp-client/tests/node_list_refresh.rs",
@@ -16781,7 +16844,7 @@
         "Step 2 approvals and host signatures, one test each: a record carrying fewer than `operator_threshold` valid `list_approval`s by distinct operators is refused; one whose approvals verify only under an `#active` key not `Current` at the reader's adopted state is refused; one whose approvals cover a different `sequence`, entries or bootstrap set is refused; and a record carrying valid approvals and fewer than `operator_threshold` valid `record_sig`s is refused.",
         "Step 3 URL rules, one test each: a record whose entry host is an address literal `check_global` refuses is refused, and so is one whose bootstrap URL's host is a name or an address literal `check_global` refuses, with `[64:ff9b::7f00:1]`, `[2002:7f00:1::1]` and `198.18.0.1` among the refused hosts; a record whose bootstrap set omits a URL of the pointer's bootstrap set is refused; and a record that drops a bootstrap URL the held record carries and the pointer lacks is accepted.",
         "A record at a high sequence whose only approval is under an `#active` key the operator later marks `Compromised` is dropped with its floor once the reader adopts the mark, and the reader adopts the highest record that passes: a test.",
-        "The fetch reads every bootstrap URL of the pointer, every bootstrap URL of the held record and every held entry (`09-security-model.md` §9.6.3, \"The fetch\"): a test with a bootstrap URL present only in the held record.",
+        "The fetch reads every bootstrap URL of the pointer, every bootstrap URL of the held record and every held entry (`09-security-model.md` §9.6.3, \"The fetch\"): a test with a bootstrap URL present only in the held record; and a resolution of an operator of the held record also queries every bootstrap URL of the held record (`03-identity.md` §3.10.2): a test.",
         "A `ws://` URL from the pointer's bootstrap set or from an accepted record is dialed without TLS, and a `ws://` URL from a record that failed acceptance is not (`09-security-model.md` §9.13): a test each.",
         "Node admission refuses a frame whose approvals fall below `operator_threshold`, through the one step-2 function: a node test.",
         "No `unwrap()` or `expect()` in library code; CI-feature `cargo clippy` over the touched crates passes."
@@ -16811,6 +16874,86 @@
         {
           "file": ".docs/adrs/ADR-072-node-list-founding.md",
           "section": "## Decision"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "SCP-415",
+      "title": "Found a context that carries a node list through the bridges and SDKs",
+      "gate": "gate-kel",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "done",
+      "files": [
+        "crates/scp-ffi/common/src/context_params.rs",
+        "crates/scp-ffi/common/src/context_params_json.rs",
+        "crates/scp-ffi/common/src/node_list.rs",
+        "crates/scp-ffi/common/src/error_codes.rs",
+        "crates/scp-ffi/common/src/lib.rs",
+        "crates/scp-ffi/src/context.rs",
+        "scripts/bridge-aliases.json",
+        "crates/scp-ffi/napi/src/context.rs",
+        "crates/scp-ffi/napi/src/scp.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "crates/scp-protocol/src/context/templates.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs",
+        "bindings/python/scp_sdk/",
+        "bindings/python/tests/test_context_node_list.py",
+        "bindings/python/tests/bridge_parity/",
+        "bindings/typescript/src/",
+        "bindings/typescript/tests/context-node-list.test.ts",
+        "bindings/swift/Sources/SCP/",
+        "bindings/swift/Tests/SCPTests/ContextNodeListTests.swift",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/",
+        "bindings/kotlin/scp-kt/src/test/kotlin/works/limn/scp/ContextNodeListFfiTest.kt",
+        ".docs/standards/sdk-capability-matrix.json",
+        ".docs/standards/sdk-common.md",
+        "bindings/swift/Sources/SCP/Internal/ScpBindings.swift",
+        "bindings/python/tests/test_native_error_mapping.py",
+        "bindings/python/README.md",
+        "bindings/typescript/README.md",
+        "bindings/swift/README.md",
+        "bindings/kotlin/README.md"
+      ],
+      "description": "`05-contexts.md` §5.12.3.5 (the `node_list` member) and §5.13.3; `09-security-model.md` §9.6.3 \"The record\"; `.docs/standards/sdk-common.md` §A node list in the create params; ADR-072, founding the node-list context and changing its list, decision 2. The founding runbook (`.docs/runbooks/node-list-founding.md`, step 3) has the founder build a genesis whose `ContextParams` member `node_list` holds the entries and bootstrap URLs with a computer SDK build. After SCP-410 no creation path an SDK reaches takes a list: `build_context_params` passes `node_list: None`. This story adds the member to every SDK's create params, carries it to the genesis, and adds the read that shows what the context committed. The founder uses `context_create` (`contextCreate` in TypeScript, Swift and Kotlin) with explicit params and no `template_id`. The browser client founds no context (ADR-057, as ADR-071 amends it), so its `createContext` takes no `ContextParams` and gains no member. `SetNodeList`, which changes the governance-state field, is SCP-411. File locations and test names are indicators.",
+      "acceptanceCriteria": [
+        "(a) Each SDK's create params type has one optional member for the node list, `node_list` in Python and `nodeList` in TypeScript, Swift and Kotlin, whose value is absent, null, or a `ContextNodeList` of two string lists, `entries` and `bootstrap`, in every SDK; a flat named field, no builder (`.docs/standards/construction.md`, ADR-052). Every SDK binds `entries` and `bootstrap` by name only (a Python keyword-only dataclass, which also takes the dict form; a TypeScript object type; Swift's required labels; a Kotlin class whose leading `vararg` of an unconstructible type leaves only named arguments), and UniFFI carries the list as the JSON text `node_list_json`. Each bridge lowers it into `CommonContextParams.node_list`, and a value that is not null and not an object of exactly `entries` and `bootstrap`, each a list of strings, is refused with `SCP-VALID-7000`, a Python tuple or `bytes` entry and a string holding a lone surrogate among them: tests `the_node_list_member_takes_entries_and_bootstrap` and `a_node_list_member_of_another_shape_is_refused` (scp-ffi-common), `node_list_input_reads_its_json_text` (scp-ffi-common), and one SDK test per language (`test_context_node_list.py`, `context-node-list.test.ts`, `ContextNodeListTests.swift`, `ContextNodeListFfiTest.kt`) that builds the create params with the member and refuses a malformed one. Each SDK's `ContextNodeList` doc comment and README state every rule of criterion (c) with its code and show a list that passes them, and a test runs the README example.",
+        "(b) A create that supplies a list founds a context whose genesis `ContextParams.node_list` (decoded from `c`), governance-state `node_list` and `params_hash` hold that list, read back through each SDK's `context_node_list` (`contextNodeList`) as a `ContextNodeLists`: `params_hash` is SHA-256 of the context's stored `c` and `c` decodes to the supplied list. The read takes the `Context` in Python, TypeScript and Swift, and the `ContextHandle` in Kotlin and Swift. Tests: `context_create_commits_a_supplied_node_list` in each bridge (PyO3, napi, UniFFI), `the_read_tells_the_list_in_force_from_the_genesis_list` (UniFFI: after the list in force changes, the read reports the genesis list and the changed list apart), and the SDK test of each language reads the list back.",
+        "(c) A list that breaks a rule of `09-security-model.md` §9.6.3 \"The record\" is refused by `build_context_params` before it reads any other member, so the create derives no key and writes no state, with the `NodeListRuleError` of the broken rule and its registered code, `SCP-VALID-7160` to `SCP-VALID-7169`, the same on every bridge: test `each_node_list_rule_refuses_with_its_code` (one case per variant), test `context_create_refuses_a_node_list_before_writing_state` in each bridge (no supervisor actor and no bridge context state after the refusal), test `context_create_leaves_no_state_when_it_fails_after_registering` (PyO3: a create that fails after it registers bridge state removes that state), and the cross-bridge parity operation `context_create_node_list_refused`.",
+        "(d) A create that supplies no list, or null, founds a context whose genesis member and governance-state field are null: test `a_create_without_a_node_list_holds_null` (scp-ffi-common) and the SDK test of each language.",
+        "(e) Every template fixes `node_list` to null (`05-contexts.md` §5.12.1, §5.12.3.5): `validate_fixed_members` refuses a list with `TemplateError::Mismatch` naming `node_list`, and `build_context_params` refuses a create that names a `template_id` and carries a list with `SCP-VALID-7000` naming `node_list` before any state is registered, so the refusal has one code on every bridge. The napi create params refuse a `templateId` member as unknown with `SCP-VALID-7000`, and the UniFFI `ContextParams` has no template member. Tests: `a_template_refuses_a_node_list` (scp-protocol), `a_template_create_refuses_a_node_list` (scp-ffi-common), the PyO3 bridge test `context_create_refuses_a_node_list_before_writing_state`, the Python SDK test `test_a_template_create_refuses_a_node_list`, and the TypeScript real-NAPI test of a create that names a `templateId`.",
+        "(f) The integration checklist of the root `AGENTS.md` holds: the create dispatch path (`LifecycleCommand::CreateContext` from each bridge's create) carries the list; the read `context_node_list` is exported by PyO3, napi and UniFFI and reaches `scp_ffi_common::node_list::read_context_node_lists`; each SDK wraps it; `pipeline_wiring.rs` asserts both (`ffi_context_create_reads_the_node_list`, `ffi_context_node_list_reaches_the_shared_read`); `.docs/standards/sdk-capability-matrix.json` lists `Context/node_list` for all four SDKs; and `bindings/python/tests/bridge_parity` holds the operations `context_create_with_node_list` and `context_create_node_list_refused` run on every bridge."
+      ],
+      "actionItems": [
+        "Add `NodeListInput` and `CommonContextParams.node_list`; check it with `NodeList::new` first in `build_context_params`; register `SCP-VALID-7160` to `SCP-VALID-7169`.",
+        "Read the member in each bridge's create params (PyO3 dict, napi JSON, UniFFI record) and add the read `context_node_list` on each bridge.",
+        "Add the member and the read to the Python, TypeScript, Swift and Kotlin SDKs, the parity operations, the `pipeline_wiring.rs` assertions and the capability-matrix row.",
+        "Map every PyO3 native exception the Python SDK reaches to its exported `scp_sdk.errors` class, so a node-list refusal is caught by `scp_sdk.ValidationError`."
+      ],
+      "blockedBy": [
+        "SCP-410"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "#### 5.12.3.5 ContextParams Wire Form"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.13.3 Creation"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.6.3 Node List Authentication"
+        },
+        {
+          "file": ".docs/adrs/ADR-072-node-list-founding.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/standards/sdk-common.md",
+          "section": "### A node list in the create params"
         }
       ],
       "details": {}

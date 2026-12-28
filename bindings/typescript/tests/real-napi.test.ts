@@ -3327,8 +3327,8 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
   // ---------------------------------------------------------------------------
   //
   // The §6.2.4 saga export lives on the native `SCP` class as
-  // `outletInvokeCrossContextSaga`. The SDK wrapper (`SCP.outletInvokeCrossContextSaga`)
-  // now exists too, but these tests deliberately reach the RAW native instance
+  // `outletInvokeCrossContextSaga`. The SDK reaches it through
+  // `ctx.outlets.invokeCrossContextSaga`, but these tests deliberately reach the RAW native instance
   // DIRECTLY — obtained via `__getNativeScp` against the SAME `SCP` that minted
   // the context handles — so they pin the JS-marshaling boundary (BigInt
   // narrowing, hex nonce, NapiSagaResult round-trip, typed-SagaError survival)
@@ -3338,7 +3338,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
   //
   // The signature crossing the addon boundary is:
   //   outletInvokeCrossContextSaga(
-  //     sourceHandle, targetHandle, callerDid, outletRegistrationId,
+  //     sourceHandle, targetContextId, callerDid, outletRegistrationId,
   //     inputJson, assertedNonceHex, timestampMs: BigInt, chainDepth: u8,
   //     ucanProofId?: string,
   //   ) => Promise<{ sagaId, receipt?, output? }>
@@ -3380,7 +3380,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     type SagaResult = { sagaId: string; receipt?: Uint8Array; output?: Uint8Array };
     type SagaFn = (
       sourceHandle: ContextHandle,
-      targetHandle: ContextHandle,
+      targetContextId: string,
       callerDid: string,
       outletRegistrationId: string,
       inputJson: string,
@@ -3506,8 +3506,8 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     // with a `BigInt` timestamp and a 32-char hex nonce, but WITHOUT an
     // established interface. The producer's target-axis gate 2 then aborts with
     // SCP-SAGA-13062 — which is exactly the point: a typed terminal (not a
-    // `TypeError` / native panic) proves the `BigInt`, the hex nonce, the two
-    // raw context handles, and the chain-depth `u8` all marshaled across the
+    // `TypeError` / native panic) proves the `BigInt`, the hex nonce, the raw
+    // source handle, the target id and the chain-depth `u8` all marshaled across the
     // addon and the saga actually ran.
     // -----------------------------------------------------------------------
     test("is callable: BigInt timestamp + hex nonce marshal and the saga runs", async () => {
@@ -3517,7 +3517,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
 
       const promise = nativeSaga()(
         ctxA,
-        ctxB,
+        ctxB.contextId,
         owner.did,
         OUTLET_ID,
         JSON.stringify({ a: "x", b: "y" }),
@@ -3566,7 +3566,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       try {
         await nativeSaga()(
           ctxA,
-          ctxB,
+          ctxB.contextId,
           foreignCallerDid,
           OUTLET_ID,
           JSON.stringify({ a: "x", b: "y" }),
@@ -3621,7 +3621,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       await expect(
         nativeSaga()(
           ctxA,
-          ctxB,
+          ctxB.contextId,
           owner.did,
           OUTLET_ID,
           JSON.stringify({ a: "x", b: "y" }),

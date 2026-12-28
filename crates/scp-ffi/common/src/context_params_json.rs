@@ -19,8 +19,9 @@ use scp_did::DID;
 
 use crate::context_params::{
     CEILING_POLICY_CHOICES, CommonContextParams, ContextParamsError, GovernanceInput, KeyCase,
-    MEMORY_SCOPE_CHOICES, MODE_CHOICES, PROMOTION_POLICY_CHOICES, build_context_params,
-    governance_model_name, parse_epoch_retention, parse_outlet_registration_policy,
+    MEMORY_SCOPE_CHOICES, MODE_CHOICES, NodeListInput, PROMOTION_POLICY_CHOICES,
+    build_context_params, governance_model_name, parse_epoch_retention,
+    parse_outlet_registration_policy,
 };
 
 /// Every top-level member [`parse_context_params_value`] reads, under the
@@ -40,6 +41,7 @@ pub const CONTEXT_PARAMS_MEMBERS: &[&str] = &[
     "memoryScope",
     "minProtocolVersion",
     "mode",
+    "nodeList",
     "outletRegistrationPolicy",
     "outlets",
     "promotionPolicy",
@@ -180,6 +182,9 @@ pub(crate) fn parse_context_params_value(
         other => Some(other),
     };
     let outlet_registration_policy = parse_outlet_registration_policy(policy)?;
+    // `nodeList`: absent or `null` founds a context whose member is `null`
+    // (spec 05 §5.12.3.5).
+    let node_list = NodeListInput::from_json(&params["nodeList"], "nodeList")?;
 
     let common = CommonContextParams {
         mode: mode_str.clone(),
@@ -202,6 +207,7 @@ pub(crate) fn parse_context_params_value(
         pseudonym_rotation,
         epoch_retention,
         outlet_registration_policy,
+        node_list,
         // Named so a new common field does not compile until this parse
         // reads it.
         roles,
@@ -607,6 +613,7 @@ mod tests {
             ("minProtocolVersion", serde_json::json!("1.2")),
             ("mode", serde_json::json!("encryptd")),
             ("mode", serde_json::json!(7)),
+            ("nodeList", serde_json::json!("x")),
             ("outletRegistrationPolicy", serde_json::json!("none")),
             ("outlets", serde_json::json!("x")),
             ("promotionPolicy", serde_json::json!("maybe")),
@@ -684,6 +691,104 @@ mod tests {
             read.core.ceiling_policy,
             scp_core::context::params::CeilingPolicy::Governed
         );
+        Ok(())
+    }
+
+    /// A node list three entries and one bootstrap URL long, in the JSON
+    /// form the TypeScript `NodeList` declares.
+    fn node_list() -> serde_json::Value {
+        serde_json::json!({
+            "entries": [
+                "wss://node00.example.com/scp/v1",
+                "wss://node01.example.com/scp/v1",
+                "wss://node02.example.com/scp/v1",
+            ],
+            "bootstrap": ["ws://8.8.8.1/scp/v1"],
+        })
+    }
+
+    /// `nodeList` takes `entries` and `bootstrap` and the built params hold
+    /// that list; an absent or `null` member builds params whose member is
+    /// `null`.
+    #[test]
+    fn the_node_list_member_takes_entries_and_bootstrap() -> TestResult {
+        let mut params = base();
+        params["nodeList"] = node_list();
+        let built = parse_context_params_value(&params, &creator())?;
+        let list = built.core.node_list.ok_or("the list was dropped")?;
+        let urls = |u: &[scp_did::NodeUrl]| u.iter().map(|u| u.as_str().to_owned()).collect();
+        let entries: Vec<String> = urls(list.entries());
+        let bootstrap: Vec<String> = urls(list.bootstrap());
+        assert_eq!(serde_json::json!(entries), node_list()["entries"]);
+        assert_eq!(serde_json::json!(bootstrap), node_list()["bootstrap"]);
+
+        assert_eq!(
+            parse_context_params_value(&base(), &creator())?
+                .core
+                .node_list,
+            None
+        );
+        params["nodeList"] = serde_json::Value::Null;
+        assert_eq!(
+            parse_context_params_value(&params, &creator())?
+                .core
+                .node_list,
+            None
+        );
+        Ok(())
+    }
+
+    /// A `nodeList` that is not `null` and not an object of exactly
+    /// `entries` and `bootstrap`, each a list of strings, is refused with
+    /// `SCP-VALID-7000` naming the member; a well-formed list that breaks a
+    /// rule of §9.6.3 keeps the rule's code.
+    #[test]
+    fn a_node_list_member_of_another_shape_is_refused() -> TestResult {
+        let mut extra = node_list();
+        extra["more"] = serde_json::json!([]);
+        let mut no_bootstrap = node_list();
+        no_bootstrap
+            .as_object_mut()
+            .ok_or("an object")?
+            .remove("bootstrap");
+        let mut number = node_list();
+        number["entries"][0] = serde_json::json!(1);
+        for (name, value) in [
+            ("a list", serde_json::json!([])),
+            ("an extra member", extra),
+            ("no bootstrap", no_bootstrap),
+            ("a number in entries", number),
+            (
+                "a string for entries",
+                serde_json::json!({"entries": "x", "bootstrap": []}),
+            ),
+        ] {
+            let mut params = base();
+            params["nodeList"] = value;
+            let Err(refused) = parse_context_params_value(&params, &creator()) else {
+                return Err(format!("{name}: accepted").into());
+            };
+            assert_eq!(
+                refused.code(),
+                crate::error_codes::VALID_7000,
+                "{name}: {refused}"
+            );
+            assert!(
+                refused.to_string().contains("nodeList"),
+                "{name}: {refused}"
+            );
+        }
+        let mut short = node_list();
+        short["entries"]
+            .as_array_mut()
+            .ok_or("an array")?
+            .truncate(2);
+        let mut params = base();
+        params["nodeList"] = short;
+        let Err(refused) = parse_context_params_value(&params, &creator()) else {
+            return Err("two entries: accepted".into());
+        };
+        assert_eq!(refused.code(), crate::error_codes::VALID_7160, "{refused}");
         Ok(())
     }
 }

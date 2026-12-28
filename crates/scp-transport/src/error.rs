@@ -94,7 +94,7 @@ pub enum TransportError {
     /// blob, which is relay-supplied and which some decoders echo in their
     /// `Display`; the detail stays on the typed `source()`.
     #[error("the relay delivered a malformed frame")]
-    MalformedFrame(#[source] std::sync::Arc<scp_core::envelope::MalformedFrame>),
+    MalformedFrame(#[source] std::sync::Arc<scp_protocol::envelope::MalformedFrame>),
 }
 
 impl TransportError {
@@ -110,8 +110,8 @@ impl TransportError {
     }
 }
 
-impl From<scp_core::envelope::MalformedFrame> for TransportError {
-    fn from(e: scp_core::envelope::MalformedFrame) -> Self {
+impl From<scp_protocol::envelope::MalformedFrame> for TransportError {
+    fn from(e: scp_protocol::envelope::MalformedFrame) -> Self {
         Self::MalformedFrame(std::sync::Arc::new(e))
     }
 }

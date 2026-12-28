@@ -579,7 +579,7 @@ MATURIN_PROJECT_FILES=(
 # naming that file. The two `cargo test` commands below compile no shipped
 # artifact, so neither one changes what ARTIFACTS must gate. Both are test runs,
 # and every feature they select is a test feature; both name the feature list
-# of ci.yml's workspace clippy leg. The two PowerShell commands below carry no
+# of ci.yml's workspace clippy legs. The two PowerShell commands below carry no
 # cargo flag at all: a PowerShell parameter is one dash plus a name
 # (`-FilePath`, `-Force`), which is the same token as cargo's `-F` with an
 # attached value, and the reader cannot tell a PowerShell command from a cargo
@@ -666,6 +666,9 @@ EOF
 # holds no prepublish script).
 # `publish-swift-package.sh` copies the Swift sources, a manifest and the license into a
 # limn-works/scp-swift checkout and pushes it with git; it compiles nothing.
+# `check-release-pointer.sh` runs one test of scp-protocol, `cargo test --locked -p
+# scp-protocol --test release_pointer`, to judge NODE_LIST_POINTER; a test target
+# ships in no artifact.
 # git reads and writes the repository and its tags, and gh creates the release;
 # none of these passes an alias, a `-c` option or an exec option.
 # awk prints fields and the release notes, sed prints a version, tar and zip
@@ -693,7 +696,7 @@ Dockerfile	GITHUB_ENV="$(mktemp)" GITHUB_OUTPUT="$(mktemp)" bash /usr/local/bin/
 .github/workflows/build-matrix.yml	sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
 .github/workflows/release.yml	sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 Dockerfile	apt-get update
-Dockerfile	apt-get install -y --no-install-recommends cmake perl pkg-config libssl-dev xz-utils
+Dockerfile	apt-get install -y --no-install-recommends cmake git perl pkg-config libssl-dev xz-utils
 Dockerfile	apt-get update
 Dockerfile	apt-get install -y --no-install-recommends ca-certificates libssl3
 .github/workflows/build-matrix.yml	cd bindings/python
@@ -707,6 +710,7 @@ Dockerfile	apt-get install -y --no-install-recommends ca-certificates libssl3
 .github/workflows/release.yml	cd bindings/kotlin
 .github/workflows/release.yml	cd mirror
 .github/workflows/release.yml	bash ../scripts/publish-swift-package.sh ../swift-sources/swift-sources.tar.gz
+.github/workflows/release.yml	bash scripts/check-release-pointer.sh
 .github/workflows/release.yml	cd xcframework-signed
 .github/workflows/release.yml	cd ..
 .github/workflows/release.yml	cd release-artifacts
@@ -4841,9 +4845,23 @@ main() {
       ;;
   esac
 
-  # Always run the fixture harness first — a broken gate must fail loud before it
-  # can pass a real (possibly regressed) tree.
-  run_fixtures || exit 1
+  # The gate runs beside the fixture harness, each about 45 s of one processor. Its report
+  # waits for the harness, because a broken gate must fail loud before it can pass a real
+  # (possibly regressed) tree. `if` keeps the harness's rule that no command's status ends
+  # the gate early.
+  local gate_log="" gate_pid="" gate_rc
+  if [[ "${1:-}" != "--self-test" ]]; then
+    gate_log="$(mktemp)"
+    (if run_gate; then exit 0; else exit 1; fi) >"$gate_log" 2>&1 &
+    gate_pid=$!
+  fi
+  if ! run_fixtures; then
+    if [[ -n "$gate_pid" ]]; then
+      wait "$gate_pid" || true
+      rm -f "$gate_log"
+    fi
+    exit 1
+  fi
 
   if [[ "${1:-}" == "--self-test" ]]; then
     echo "--self-test: skipping real workspace gate."
@@ -4851,7 +4869,11 @@ main() {
   fi
 
   echo
-  if run_gate; then
+  gate_rc=0
+  wait "$gate_pid" || gate_rc=$?
+  cat "$gate_log"
+  rm -f "$gate_log"
+  if [[ "$gate_rc" -eq 0 ]]; then
     echo
     echo "G1 PASSED: every shipped artifact's SCP-crate feature set ⊆ this permitted-production allowlist (durability-only + real-backend, zero nullifier exceptions)."
     echo "G1 PASSED: the local-path crate set of every ARTIFACTS entry and of every package a shipping file builds ⊆ PERMITTED_CRATES, and every entry there is reached."

@@ -21,9 +21,9 @@ use scp_protocol::context::genesis::{
 use scp_protocol::context::host_assignment::{HostAssignment, current_assignment};
 use scp_protocol::context::submission::HeldGenesis;
 use scp_protocol::node::{
-    NodeListConfig, NodeListError, NodeListPointer, NodeListRecord, NodeListRejection,
-    NodeListSource, PageBlob, PageQuery, PersistedListError, ReceivedNodeListRecord,
-    RefreshOutcome, ShortRead, encode_key_event_frame,
+    NodeListConfig, NodeListError, NodeListPointer, NodeListPointerConfig, NodeListRecord,
+    NodeListRejection, NodeListSource, PageBlob, PageQuery, PersistedListError, ReadFailure,
+    ReceivedNodeListRecord, RefreshOutcome, ShortRead, encode_key_event_frame,
 };
 use scp_protocol::test_kel::{Identity, TestResult, host_point, incept, key, point};
 use sha2::{Digest, Sha256};
@@ -55,8 +55,8 @@ struct Nodes {
     unreachable: Mutex<Vec<String>>,
     /// The time each node takes to answer each page, on tokio's clock.
     delays: Mutex<BTreeMap<String, std::time::Duration>>,
-    /// The routing id of every QUERY any node was sent, in order.
-    queried: Mutex<Vec<[u8; 32]>>,
+    /// The node and routing id of every QUERY any node was sent, in order.
+    queried: Mutex<Vec<(String, [u8; 32])>>,
     /// The URL of every node a QUERY was sent to, in order.
     asked: Mutex<Vec<String>>,
 }
@@ -106,7 +106,7 @@ impl Source {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .filter(|queried| **queried == routing)
+            .filter(|(_, queried)| *queried == routing)
             .count()
     }
 
@@ -117,6 +117,26 @@ impl Source {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// How many QUERYs `url` was sent at `routing`.
+    fn queries_to(&self, url: &str, routing: [u8; 32]) -> usize {
+        self.0
+            .queried
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(node, queried)| node == url && *queried == routing)
+            .count()
+    }
+
+    /// How many QUERYs any node was sent.
+    fn query_count(&self) -> usize {
+        self.0
+            .queried
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     /// Makes `url` answer every page `delay` after it is asked.
@@ -151,7 +171,7 @@ impl NodeListSource for Source {
             .queried
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(query.routing_id);
+            .push((url.as_str().to_owned(), query.routing_id));
         self.0
             .asked
             .lock()
@@ -224,6 +244,20 @@ impl WellKnownSource for Source {
     }
 }
 
+/// These tests read nodes and publish nothing; a PUBLISH reaches no node.
+impl NodePublisher for Source {
+    type PublishError = &'static str;
+
+    fn publish_retained(
+        &self,
+        _url: &NodeUrl,
+        _routing_id: [u8; 32],
+        _blob: Vec<u8>,
+    ) -> impl Future<Output = Result<PublishAnswer, &'static str>> + Send {
+        std::future::ready(Err("the scripted node set answers no PUBLISH"))
+    }
+}
+
 const NODE: &str = "wss://n.example.com/scp/v1";
 const OTHER: &str = "wss://m.example.com/scp/v1";
 const LISTED_A: &str = "wss://a.example.com/scp/v1";
@@ -281,12 +315,14 @@ impl Ctx {
         genesis_hash_from_commitment(&self.set, &self.rest)
     }
 
+    /// The pointer at this context with `NODE` as its bootstrap node. The
+    /// scripted nodes are named by host, so it skips the two address rules.
     fn pointer(&self, min_list_sequence: u64) -> TestResult<NodeListPointer> {
-        Ok(NodeListPointer {
+        Ok(NodeListPointer::with_any_address(NodeListPointerConfig {
             genesis_hash: self.genesis_hash(),
             bootstrap: vec![NodeUrl::new(NODE)?],
             min_list_sequence,
-        })
+        })?)
     }
 
     /// `op`'s assignment of host pair `host` at its head and `assign_seq`.
@@ -440,6 +476,14 @@ fn serve_frame(source: &Source, url: &str, ctx: &Ctx, frame: Vec<u8>) {
     source.serve(url, node_list_routing_id(&ctx.genesis_hash()), frame);
 }
 
+/// The held list of `net`; every network these tests build with a pointer
+/// carries one.
+/// The error is a `&str`, so a fetch held across an await stays `Send`.
+fn fetch<S, C>(net: &NodeNetwork<S, C>) -> Result<NodeListFetch<'_, S, C>, &'static str> {
+    net.node_list_fetch()
+        .ok_or("the network carries no pointer")
+}
+
 /// A network over `source` and `store` for `ctx`'s pointer at
 /// `min_list_sequence`.
 async fn network(
@@ -463,7 +507,7 @@ async fn refresh_one(
     serve_logs(&source, NODE, ops)?;
     serve_frame(&source, NODE, ctx, frame);
     let net = network(&source, &store(), ctx, 1).await?;
-    let report = net.refresh_node_list().await?;
+    let report = fetch(&net)?.refresh_node_list().await?;
     Ok((
         report.outcome,
         report
@@ -520,7 +564,7 @@ async fn node_list_none_before_adoption() -> TestResult {
     let ctx = Ctx::new(1, &[&a])?;
     let net = network(&Source::default(), &store(), &ctx, 1).await?;
     assert!(net.node_list().is_none());
-    let report = net.refresh_node_list().await?;
+    let report = fetch(&net)?.refresh_node_list().await?;
     assert_eq!(
         report.outcome,
         RefreshOutcome::NoneAccepted { dropped: None }
@@ -539,7 +583,7 @@ async fn node_list_after_adoption() -> TestResult {
     let frame = ctx.record(1, &[LISTED_A, LISTED_B], &[&a])?;
     serve_frame(&source, NODE, &ctx, frame.clone());
     let net = network(&source, &store(), &ctx, 1).await?;
-    let report = net.refresh_node_list().await?;
+    let report = fetch(&net)?.refresh_node_list().await?;
     assert_eq!(
         report.outcome,
         RefreshOutcome::Adopted {
@@ -558,6 +602,59 @@ async fn node_list_after_adoption() -> TestResult {
 
 // --- fallback_set -----------------------------------------------------------
 
+/// The production constructor holds exactly the build's pointer: the
+/// fetch view exists precisely when `release_pointer()` gives one, and
+/// carries that pointer (`03-identity.md` §3.10.10 "Construction").
+///
+/// Mutant: `new` passes `None` whatever the constant holds.
+#[tokio::test]
+async fn new_holds_the_release_pointer() -> TestResult {
+    let net = NodeNetwork::new(store(), Source::default()).await?;
+    let held = net.node_list_fetch().map(|fetch| fetch.pointer().clone());
+    assert_eq!(held, release_pointer()?);
+    Ok(())
+}
+
+/// A build with no pointer has no fetch view, sends no QUERY while it is
+/// built, holds no list, and a restart over the same store holds none
+/// either (`09-security-model.md` §9.6.4). The store holds a list a network
+/// under a test pointer adopted, and the source would answer, so a reader
+/// that read the store or sent a query would fail this test.
+///
+/// Mutant: `from_release` loads a pointer's state for `None`, or queries
+/// the source while it is built.
+#[tokio::test]
+async fn absent_pointer_fetches_nothing() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let source = Source::default();
+    serve_logs(&source, NODE, &[&a])?;
+    serve_frame(
+        &source,
+        NODE,
+        &ctx,
+        ctx.record(1, &[LISTED_A, LISTED_B], &[&a])?,
+    );
+    let store = store();
+    let pointed = network(&source, &store, &ctx, 1).await?;
+    fetch(&pointed)?.refresh_node_list().await?;
+    if pointed.node_list().is_none() {
+        return Err("the network under the test pointer adopted no list".into());
+    }
+    drop(pointed);
+    let asked = source.query_count();
+    assert!(asked > 0);
+    let net = NodeNetwork::from_release(Arc::clone(&store), source.clone(), None).await?;
+    assert!(net.node_list_fetch().is_none());
+    assert!(net.node_list().is_none());
+    assert_eq!(source.query_count(), asked);
+    let restarted = NodeNetwork::from_release(Arc::clone(&store), source.clone(), None).await?;
+    assert!(restarted.node_list_fetch().is_none());
+    assert!(restarted.node_list().is_none());
+    assert_eq!(source.query_count(), asked);
+    Ok(())
+}
+
 async fn adopted_list(urls: &[&str]) -> TestResult<AcceptedNodeList> {
     let a = op(0x10)?;
     let ctx = Ctx::new(1, &[&a])?;
@@ -565,7 +662,7 @@ async fn adopted_list(urls: &[&str]) -> TestResult<AcceptedNodeList> {
     serve_logs(&source, NODE, &[&a])?;
     serve_frame(&source, NODE, &ctx, ctx.record(1, urls, &[&a])?);
     let net = network(&source, &store(), &ctx, 1).await?;
-    net.refresh_node_list().await?;
+    fetch(&net)?.refresh_node_list().await?;
     Ok(net.node_list().ok_or("no list")?)
 }
 
@@ -1029,7 +1126,7 @@ async fn superseded_assignment_refused_whatever_sequence() -> TestResult {
         ctx.signed(1, &[LISTED_A], &[a2], &[&a])?,
     );
     let net = network(&source, &store(), &ctx, 1).await?;
-    net.refresh_node_list().await?;
+    fetch(&net)?.refresh_node_list().await?;
     let a1 = ctx.assignment(&a, 0, 0)?;
     serve_frame(
         &source,
@@ -1037,7 +1134,7 @@ async fn superseded_assignment_refused_whatever_sequence() -> TestResult {
         &ctx,
         ctx.signed(u64::MAX, &[LISTED_B], &[a1], &[&a])?,
     );
-    let report = net.refresh_node_list().await?;
+    let report = fetch(&net)?.refresh_node_list().await?;
     assert_eq!(report.outcome, RefreshOutcome::Unchanged);
     assert!(
         report.rejected.iter().any(|(_, rejection)| *rejection
@@ -1112,9 +1209,9 @@ async fn step3_below_floor_refused() -> TestResult {
     serve_logs(&source, NODE, &[&a])?;
     serve_frame(&source, NODE, &ctx, ctx.record(3, &[LISTED_A], &[&a])?);
     let net = network(&source, &store(), &ctx, 1).await?;
-    net.refresh_node_list().await?;
+    fetch(&net)?.refresh_node_list().await?;
     serve_frame(&source, NODE, &ctx, ctx.record(2, &[LISTED_B], &[&a])?);
-    let report = net.refresh_node_list().await?;
+    let report = fetch(&net)?.refresh_node_list().await?;
     assert_eq!(report.outcome, RefreshOutcome::Unchanged);
     assert!(report.rejected.iter().any(|(_, rejection)| *rejection
         == NodeListRejection::BelowFloor {
@@ -1133,7 +1230,7 @@ async fn step3_below_release_floor_refused() -> TestResult {
     serve_logs(&source, NODE, &[&a])?;
     serve_frame(&source, NODE, &ctx, ctx.record(4, &[LISTED_A], &[&a])?);
     let net = network(&source, &store(), &ctx, 5).await?;
-    let report = net.refresh_node_list().await?;
+    let report = fetch(&net)?.refresh_node_list().await?;
     assert_eq!(
         report.outcome,
         RefreshOutcome::NoneAccepted { dropped: None }
@@ -1166,7 +1263,7 @@ async fn dropped_host_key_unbinds_floor() -> TestResult {
     let nine = ctx.record(9, &[LISTED_A], &[&a])?;
     serve_frame(&source, NODE, &ctx, nine.clone());
     let net = network(&source, &store(), &ctx, 1).await?;
-    net.refresh_node_list().await?;
+    fetch(&net)?.refresh_node_list().await?;
     let new_host = (0x1D, 0x1E);
     let rotated = Op {
         log: a
@@ -1185,7 +1282,7 @@ async fn dropped_host_key_unbinds_floor() -> TestResult {
         &ctx,
         ctx.record(5, &[LISTED_B], &[&rotated])?,
     );
-    let report = net.refresh_node_list().await?;
+    let report = fetch(&net)?.refresh_node_list().await?;
     assert_eq!(
         report.outcome,
         RefreshOutcome::Adopted {
@@ -1225,9 +1322,9 @@ async fn equal_sequence_lower_digest_wins_late() -> TestResult {
     serve_logs(&source, NODE, &[&a])?;
     serve_frame(&source, NODE, &ctx, high);
     let net = network(&source, &store(), &ctx, 1).await?;
-    net.refresh_node_list().await?;
+    fetch(&net)?.refresh_node_list().await?;
     serve_frame(&source, NODE, &ctx, low.clone());
-    net.refresh_node_list().await?;
+    fetch(&net)?.refresh_node_list().await?;
     assert_eq!(
         net.node_list().map(|list| list.record().encode_frame()),
         Some(low)
@@ -1246,7 +1343,7 @@ async fn equal_sequence_lower_digest_wins_together() -> TestResult {
     serve_frame(&source, NODE, &ctx, high);
     serve_frame(&source, NODE, &ctx, low.clone());
     let net = network(&source, &store(), &ctx, 1).await?;
-    net.refresh_node_list().await?;
+    fetch(&net)?.refresh_node_list().await?;
     assert_eq!(
         net.node_list().map(|list| list.record().encode_frame()),
         Some(low)
@@ -1267,15 +1364,15 @@ async fn adoption_survives_restart() -> TestResult {
     serve_frame(&source, NODE, &ctx, ctx.record(2, &[LISTED_A], &[&a])?);
     let store = store();
     let net = network(&source, &store, &ctx, 1).await?;
-    net.refresh_node_list().await?;
-    let held = net.held();
+    fetch(&net)?.refresh_node_list().await?;
+    let held = fetch(&net)?.held();
     let silent = Source::default();
     silent.silence(NODE);
     let rebuilt = network(&silent, &store, &ctx, 1).await?;
-    assert_eq!(rebuilt.held(), held);
+    assert_eq!(fetch(&rebuilt)?.held(), held);
     assert_eq!(rebuilt.node_list(), net.node_list());
-    assert!(rebuilt.load_refusal().is_none());
-    let floor = rebuilt
+    assert!(fetch(&rebuilt)?.load_refusal().is_none());
+    let floor = fetch(&rebuilt)?
         .held()
         .operators()
         .get(&a.id())
@@ -1300,15 +1397,15 @@ async fn raised_release_floor_drops_the_record_and_keeps_the_floors() -> TestRes
     serve_frame(&source, NODE, &ctx, ctx.record(2, &[LISTED_A], &[&a])?);
     let store = store();
     let net = network(&source, &store, &ctx, 1).await?;
-    net.refresh_node_list().await?;
-    let floors = net.held().operators().clone();
+    fetch(&net)?.refresh_node_list().await?;
+    let floors = fetch(&net)?.held().operators().clone();
     assert!(!floors.is_empty());
     let rebuilt = network(&source, &store, &ctx, 3).await?;
     assert!(rebuilt.node_list().is_none());
-    assert_eq!(rebuilt.held().operators(), &floors);
-    assert!(rebuilt.load_refusal().is_none());
+    assert_eq!(fetch(&rebuilt)?.held().operators(), &floors);
+    assert!(fetch(&rebuilt)?.load_refusal().is_none());
     assert_eq!(
-        rebuilt.dropped_record(),
+        fetch(&rebuilt)?.dropped_record(),
         Some(&NodeListRejection::BelowReleaseFloor {
             sequence: 2,
             min_list_sequence: 3
@@ -1328,7 +1425,7 @@ async fn tampered_persisted_list_refused() -> TestResult {
     serve_frame(&source, NODE, &ctx, ctx.record(2, &[LISTED_A], &[&a])?);
     let store = store();
     let net = network(&source, &store, &ctx, 1).await?;
-    net.refresh_node_list().await?;
+    fetch(&net)?.refresh_node_list().await?;
     let key = list::state_key(&ctx.genesis_hash());
     let mut bytes = store.retrieve(&key).await?.ok_or("nothing persisted")?;
     let last = bytes.len() - 1;
@@ -1338,10 +1435,10 @@ async fn tampered_persisted_list_refused() -> TestResult {
     let rebuilt = network(&source, &store, &ctx, 1).await?;
     assert!(rebuilt.node_list().is_none());
     assert_eq!(
-        rebuilt.load_refusal(),
+        fetch(&rebuilt)?.load_refusal(),
         Some(&PersistedListError::TrailingBytes(1))
     );
-    let report = rebuilt.refresh_node_list().await?;
+    let report = fetch(&rebuilt)?.refresh_node_list().await?;
     assert_eq!(
         report.outcome,
         RefreshOutcome::Adopted {
@@ -1360,15 +1457,85 @@ async fn refresh_reports_an_unreachable_source() -> TestResult {
     let source = Source::default();
     source.silence(NODE);
     let net = network(&source, &store(), &ctx, 1).await?;
-    let report = net.refresh_node_list().await?;
+    let report = fetch(&net)?.refresh_node_list().await?;
     assert_eq!(
         report.unexhausted,
         vec![ShortRead {
             url: NodeUrl::new(NODE)?,
             routing_id: node_list_routing_id(&ctx.genesis_hash()),
             exhaustion: SourceExhaustion::Failed,
-            failure: Some("the node answered nothing"),
+            failure: Some(ReadFailure::Port("the node answered nothing")),
         }]
+    );
+    Ok(())
+}
+
+/// §9.18.17: a source that never answers a page is dropped at the page
+/// deadline, counted from the send, with `PageDeadline`; the refresh ends
+/// there, and the next refresh runs and is bounded the same way.
+///
+/// Mutant: the reader awaits the page with no deadline, so the refresh
+/// waits out the source's hour.
+#[tokio::test(start_paused = true)]
+async fn a_source_silent_past_the_page_deadline_is_dropped() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let source = Source::default();
+    source.delay(NODE, std::time::Duration::from_secs(3600));
+    let net = network(&source, &store(), &ctx, 1).await?;
+    for _ in 0..2 {
+        let started = tokio::time::Instant::now();
+        let report = fetch(&net)?.refresh_node_list().await?;
+        let took = started.elapsed();
+        assert!(took >= scp_protocol::node::PAGE_DEADLINE, "{took:?}");
+        assert!(took < scp_protocol::node::PAGE_DEADLINE * 2, "{took:?}");
+        assert!(
+            report
+                .unexhausted
+                .iter()
+                .any(|read| read.url.as_str() == NODE
+                    && read.exhaustion == SourceExhaustion::Failed
+                    && read.failure == Some(ReadFailure::PageDeadline))
+        );
+    }
+    Ok(())
+}
+
+/// §9.7.4.2 R9, §9.18.17: a source that answers every page 29 seconds
+/// after it is asked, inside the page deadline, is dropped at the walk
+/// deadline: its walk ends unexhausted with `WalkDeadline`, and the
+/// refresh ends within `SOURCE_WALK_DEADLINE_SECS` of its first query.
+///
+/// Mutant: the run gives every page the whole page deadline, so the walk
+/// reads all its pages and ends exhausted.
+#[tokio::test(start_paused = true)]
+async fn a_source_slow_inside_the_page_deadline_is_dropped_at_the_walk_deadline() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let source = Source::default();
+    let list_id = node_list_routing_id(&ctx.genesis_hash());
+    for at in 0u8..20 {
+        source.serve(NODE, list_id, vec![at]);
+    }
+    source.delay(NODE, std::time::Duration::from_secs(29));
+    let net = network(&source, &store(), &ctx, 1).await?;
+    let started = tokio::time::Instant::now();
+    let report = fetch(&net)?.refresh_node_list().await?;
+    let took = started.elapsed();
+    assert!(took >= scp_protocol::node::WALK_DEADLINE, "{took:?}");
+    assert!(
+        took < scp_protocol::node::WALK_DEADLINE + scp_protocol::node::PAGE_DEADLINE,
+        "{took:?}"
+    );
+    assert_eq!(source.queries_at(list_id), 5);
+    assert!(
+        report
+            .unexhausted
+            .iter()
+            .any(|read| read.url.as_str() == NODE
+                && read.routing_id == list_id
+                && read.exhaustion == SourceExhaustion::StoppedAtFetchBound
+                && read.failure == Some(ReadFailure::WalkDeadline))
     );
     Ok(())
 }

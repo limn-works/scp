@@ -59,6 +59,7 @@ pub mod shutdown;
 #[cfg(feature = "startup")]
 pub mod startup;
 pub mod subscription;
+pub mod tls;
 pub mod traits;
 #[cfg(feature = "udp")]
 pub mod udp;

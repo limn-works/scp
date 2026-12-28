@@ -78,6 +78,7 @@ fn full_capability_params() -> ContextParams {
         pseudonym_rotation: None,
         epoch_retention: 1,
         outlet_registration_policy: scp_ffi_uniffi::OutletRegistrationPolicy { rules: Vec::new() },
+        node_list_json: None,
     }
 }
 
@@ -105,6 +106,7 @@ fn default_encrypted_params() -> ContextParams {
         pseudonym_rotation: None,
         epoch_retention: 1,
         outlet_registration_policy: scp_ffi_uniffi::OutletRegistrationPolicy { rules: Vec::new() },
+        node_list_json: None,
     }
 }
 
@@ -980,6 +982,94 @@ async fn event_log_query_returns_events() {
     );
 }
 
+/// Each `event_log_query` filter field narrows the supervisor's log the way
+/// its name states. The expected list for each filter is computed here from
+/// the unfiltered query, so a field the bridge drops or misreads changes the
+/// result. The Kotlin SDK's cold event-log flow pages by `after_sequence`
+/// and `limit`, so a bridge that ignored either would never end that flow.
+#[tokio::test]
+async fn event_log_query_applies_each_filter_field() {
+    let scp = Scp::new_in_memory_for_test();
+    let alice = scp
+        .identity_create("in_memory".to_owned(), None)
+        .await
+        .unwrap();
+    let bob = scp
+        .identity_create("in_memory".to_owned(), None)
+        .await
+        .unwrap();
+    let alice_did = alice.did();
+    let handle = scp
+        .context_create(alice, full_capability_params())
+        .await
+        .unwrap();
+    scp.context_join(Arc::clone(&handle), bob, None)
+        .await
+        .expect("context_join should succeed");
+
+    let keys = |events: &[scp_ffi_uniffi::Event]| {
+        events
+            .iter()
+            .map(|e| (e.sequence, e.event_type.clone(), e.actor_did.clone()))
+            .collect::<Vec<_>>()
+    };
+    let all = keys(
+        &scp.event_log_query(Arc::clone(&handle), None)
+            .await
+            .unwrap(),
+    );
+    assert!(
+        all.len() >= 2,
+        "a create and a join must leave at least two events, got {all:?}"
+    );
+    let query = |filter: String| {
+        let scp = &scp;
+        let handle = Arc::clone(&handle);
+        async move { keys(&scp.event_log_query(handle, Some(filter)).await.unwrap()) }
+    };
+
+    let first = all[0].0;
+    let last = all[all.len() - 1].0;
+    assert_eq!(query(r#"{"limit":1}"#.to_owned()).await, all[..1].to_vec());
+    assert_eq!(
+        query(format!(r#"{{"after_sequence":{first}}}"#)).await,
+        all[1..].to_vec()
+    );
+    assert_eq!(
+        query(format!(r#"{{"after_sequence":{last}}}"#)).await,
+        Vec::new(),
+        "nothing follows the last event"
+    );
+    assert_eq!(
+        query(format!(r#"{{"before_sequence":{last}}}"#)).await,
+        all[..all.len() - 1].to_vec()
+    );
+    assert_eq!(
+        query(format!(r#"{{"after_sequence":{first},"limit":1}}"#)).await,
+        all[1..2].to_vec(),
+        "after_sequence and limit together return the next page"
+    );
+    let created: Vec<_> = all
+        .iter()
+        .filter(|(_, event_type, _)| event_type == "ContextCreated")
+        .cloned()
+        .collect();
+    assert_eq!(created.len(), 1, "one ContextCreated event, got {all:?}");
+    assert_eq!(
+        query(r#"{"event_type":"ContextCreated"}"#.to_owned()).await,
+        created
+    );
+    let by_alice: Vec<_> = all
+        .iter()
+        .filter(|(_, _, actor)| *actor == alice_did)
+        .cloned()
+        .collect();
+    assert_eq!(
+        query(format!(r#"{{"actor_did":"{alice_did}"}}"#)).await,
+        by_alice
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Discovery
 // ---------------------------------------------------------------------------
@@ -1269,6 +1359,7 @@ async fn context_create_with_all_governance_models() {
         pseudonym_rotation: None,
         epoch_retention: 1,
         outlet_registration_policy: scp_ffi_uniffi::OutletRegistrationPolicy { rules: Vec::new() },
+        node_list_json: None,
     };
 
     for policy in [
@@ -1345,6 +1436,7 @@ async fn context_create_with_all_memory_scopes() {
             outlet_registration_policy: scp_ffi_uniffi::OutletRegistrationPolicy {
                 rules: Vec::new(),
             },
+            node_list_json: None,
         };
         let handle = scp.context_create(identity.clone(), params).await.unwrap();
         assert_eq!(handle.state().unwrap(), "active");

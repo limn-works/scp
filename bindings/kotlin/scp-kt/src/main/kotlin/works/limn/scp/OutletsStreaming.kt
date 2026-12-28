@@ -3,7 +3,7 @@
 //
 // This is the faithful Kotlin mirror of the Python reference SDK
 // (`bindings/python/scp_sdk/outlets.py`, C11a). The SDK exposes EXACTLY ONE
-// public invocation verb — `ctx.outlets.invoke(...)` (see [Outlets] in
+// public invocation verb — `ctx.outlets.invoke(...)` (see [OutletNamespace] in
 // Outlets.kt) — returning an [InvocationHandle] that drains the §5.4.5
 // streaming FFI ops (`outletStreamOpen` / `outletStreamPollNext` /
 // `outletStreamGrantCredit` / `outletStreamCancel`) BEHIND the handle. There is
@@ -327,7 +327,7 @@ public interface OutletStreamNative {
 }
 
 /**
- * The immutable `outletStreamOpen` argument set, captured at [Outlets.invoke]
+ * The immutable `outletStreamOpen` argument set, captured at [OutletNamespace.invoke]
  * and replayed on the (lazy) first open. Mirrors Python's `_StreamOpenParams`.
  */
 internal data class StreamOpenParams(
@@ -339,7 +339,14 @@ internal data class StreamOpenParams(
     val spendingUcan: String?,
     val timeoutMs: UInt?,
     val estimatedChunkCount: UInt?,
-)
+) {
+    /** Prints [ucanToken], [proofTokens] and [spendingUcan] as `<redacted>`. */
+    override fun toString(): String =
+        "StreamOpenParams(outletId=$outletId, inputJson=$inputJson, callerDid=$callerDid, " +
+            "ucanToken=$TOKEN_REDACTED, proofTokens=${proofTokens?.let { TOKEN_REDACTED }}, " +
+            "spendingUcan=${spendingUcan?.let { TOKEN_REDACTED }}, timeoutMs=$timeoutMs, " +
+            "estimatedChunkCount=$estimatedChunkCount)"
+}
 
 // ---------------------------------------------------------------------------
 // InvocationHandle — the single object ctx.outlets.invoke(...) returns.
@@ -376,7 +383,7 @@ internal data class StreamOpenParams(
  * Two control-plane methods extend the handle: [grantCredit] and [cancel]. Both
  * raise [StreamAlreadyClosed] once the stream has reached a terminal chunk.
  *
- * The stream opens LAZILY — [Outlets.invoke] returns immediately without
+ * The stream opens LAZILY — [OutletNamespace.invoke] returns immediately without
  * blocking, and `outletStreamOpen` runs on the first [aggregate] / [asFlow]
  * collection / [grantCredit]. [cancel] on a never-opened handle is a local
  * no-op close: it does NOT open the stream (no escrow reservation / admission
@@ -606,7 +613,7 @@ public class InvocationHandle internal constructor(
 // ---------------------------------------------------------------------------
 //
 // The STREAMING sibling of the unary block-until-terminal
-// [SCP.outletInvokeCrossContextSaga]. Per the ADR-049 §3a streaming wait-model
+// [OutletNamespace.invokeCrossContextSaga]. Per the ADR-049 §3a streaming wait-model
 // amendment, the streaming saga returns its chunk receiver PROMPTLY at the
 // Commit-transition (the caller consumes chunks as produced) and reaches
 // `Committed` ASYNCHRONOUSLY at seal-close — it MUST NOT block until the stream
@@ -628,13 +635,13 @@ public class InvocationHandle internal constructor(
  *
  * The production implementation ([ScpStreamingSagaNative]) forwards to the
  * UniFFI-generated `Scp.outletStreamingSaga*` suspend methods on the owned
- * opaque native object, capturing the source + target context handles at
- * construction. Abstracting the seam here mirrors Python's duck-typed `_native`
+ * opaque native object, capturing the source context handle and the target
+ * context id at construction. Abstracting the seam here mirrors Python's duck-typed `_native`
  * bridge: it lets the handle's iteration / aggregation / lifecycle logic be
  * exercised against a scripted playback of §5.4.5 wire chunks without a built
  * Rust cdylib (the LIVE wire path is covered by the Rust bridge's own test).
  */
-public interface StreamingSagaNative {
+internal interface StreamingSagaNative {
     /** Opens the saga, returning the durable `sagaId`. Rejections throw a typed [ScpException]. */
     @Suppress("LongParameterList") // Flat §6.2.4 open envelope — agent-first named params.
     public suspend fun outletStreamingSagaOpen(
@@ -658,12 +665,14 @@ public interface StreamingSagaNative {
 /**
  * The production [StreamingSagaNative] — forwards to the UniFFI-generated
  * `Scp.outletStreamingSaga*` suspend methods on the owned opaque native object,
- * capturing the co-resident source + target [ContextHandle] at construction.
+ * capturing the source [ContextHandle] and the target context id at
+ * construction. The bridge resolves the id on this SCP instance and refuses one
+ * the instance does not hold.
  */
 internal class ScpStreamingSagaNative(
     private val inner: NativeScp,
     private val sourceHandle: ContextHandle,
-    private val targetHandle: ContextHandle,
+    private val targetContextId: String,
 ) : StreamingSagaNative {
     @Suppress("LongParameterList")
     override suspend fun outletStreamingSagaOpen(
@@ -681,7 +690,7 @@ internal class ScpStreamingSagaNative(
     ): String =
         inner.outletStreamingSagaOpen(
             sourceHandle = sourceHandle,
-            targetHandle = targetHandle,
+            targetContextId = targetContextId,
             callerDid = callerDid,
             outletRegistrationId = outletRegistrationId,
             inputJson = inputJson,
@@ -705,7 +714,7 @@ internal class ScpStreamingSagaNative(
 
 /**
  * The immutable `outletStreamingSagaOpen` argument set, captured at
- * [SCP.outletInvokeCrossContextStreamingSaga] and replayed on the (lazy) first
+ * [OutletNamespace.invokeCrossContextStreamingSaga] and replayed on the (lazy) first
  * open. Mirrors the FFI open param order.
  */
 internal data class StreamingSagaOpenParams(
@@ -720,11 +729,18 @@ internal data class StreamingSagaOpenParams(
     val ucanProofId: String?,
     val timeoutMs: UInt?,
     val estimatedChunkCount: UInt?,
-)
+) {
+    /** Prints [ucanToken] and [proofTokens] as `<redacted>`. */
+    override fun toString(): String =
+        "StreamingSagaOpenParams(callerDid=$callerDid, outletRegistrationId=$outletRegistrationId, " +
+            "inputJson=$inputJson, assertedNonceHex=$assertedNonceHex, timestampMs=$timestampMs, " +
+            "chainDepth=$chainDepth, ucanToken=$TOKEN_REDACTED, proofTokens=${proofTokens?.let { TOKEN_REDACTED }}, " +
+            "ucanProofId=$ucanProofId, timeoutMs=$timeoutMs, estimatedChunkCount=$estimatedChunkCount)"
+}
 
 /**
  * The handle for a §6.2.4 cross-context STREAMING saga (SCP-OUT-047), returned by
- * [SCP.outletInvokeCrossContextStreamingSaga].
+ * [OutletNamespace.invokeCrossContextStreamingSaga].
  *
  * Modelled on the same-context [InvocationHandle], minus the live control plane
  * (there is no cross-context grantCredit / cancel — §6.2.5 / SCP-OUT-046). Two
@@ -740,7 +756,7 @@ internal data class StreamingSagaOpenParams(
  *   each [OutletStreamChunk] up to and including the terminal. It does NOT re-open
  *   or re-drive the saga on each `collect`.
  *
- * The saga is opened LAZILY — [SCP.outletInvokeCrossContextStreamingSaga] returns
+ * The saga is opened LAZILY — [OutletNamespace.invokeCrossContextStreamingSaga] returns
  * immediately without starting the saga; the open happens on the first
  * [aggregate] / [asFlow] collection. An open rejection — the §6.2.4
  * caller-principal binding, a Prepare/Commit saga terminal (a typed

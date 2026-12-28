@@ -47,8 +47,9 @@
 # chain), an override rustup refused, and a `rustc -V` in that directory that does not
 # report the toolchain just installed.
 #
-# Usage: install.sh <toolchain-file> [components] [targets]
+# Usage: install.sh <toolchain-file> [components] [targets] [directory]
 #   components and targets are comma- or space-separated lists; either may be empty.
+#   directory is where the toolchain is to answer, the toolchain file's own by default.
 # Environment:
 #   RUST_TOOLCHAIN_RETRY_DELAY_SECONDS  seconds before the second attempt, doubling before
 #                                       each later one (default 10, so 10, 20, 40).
@@ -69,6 +70,7 @@ error() {
 toolchain_file=${1:-}
 components=${2:-}
 targets=${3:-}
+overridden=${4:-$(dirname "$toolchain_file")}
 
 if [[ -z $toolchain_file ]]; then
     error "install.sh needs the path of a toolchain file as its first argument, so it installed nothing."
@@ -102,7 +104,7 @@ if [[ ${RUSTUP_AUTO_INSTALL:-} != 0 ]]; then
     exit 1
 fi
 
-directory=$(cd "$(dirname "$toolchain_file")" && pwd -P)
+directory=$(cd "$overridden" && pwd -P)
 
 install_args=(toolchain install "$channel" --profile minimal --no-self-update)
 for component in ${components//,/ }; do install_args+=(--component "$component"); done

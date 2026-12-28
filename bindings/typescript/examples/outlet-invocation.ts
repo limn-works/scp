@@ -17,7 +17,13 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { SCP, type OutletDefinition, type UcanToken, defineOutletDefinition } from "../src/index";
+import {
+  SCP,
+  type OutletDefinition,
+  type UcanToken,
+  defineOutletDefinition,
+  outletId,
+} from "../src/index";
 
 async function main(): Promise<void> {
   const scp = new SCP({ storage: { type: "in_memory" } });
@@ -84,8 +90,8 @@ async function main(): Promise<void> {
     // 6. Register the outlet.
     // Today this rejects with SCP-OUTLET-6036: no outlet Commit can be built
     // and no operator signature verified until SCP-342.
-    const outletId = await scp.outletRegister(ctx, weatherOutlet);
-    console.log(`Registered outlet: ${outletId}`);
+    const registered = await ctx.outlets.register(weatherOutlet);
+    console.log(`Registered outlet: ${registered}`);
 
     // 7. Mint a UCAN token for outlet invocation.
     const ucan = (await scp.ucanMint(ctx, identity.did, ["outlet_call:*"])) as UcanToken;
@@ -93,12 +99,10 @@ async function main(): Promise<void> {
 
     // 8. Invoke the outlet with the UCAN token.
     try {
-      const result = await scp.outletInvoke(
-        ctx,
-        "weather",
+      const result = await ctx.outlets.invoke(
+        outletId("weather"),
         JSON.stringify({ city: "Berlin" }),
-        identity.did,
-        ucan.encoded,
+        { ucanToken: ucan.encoded },
       );
       console.log("Weather result:", result);
     } catch (err) {

@@ -2193,7 +2193,7 @@ mod tests {
     }
 
     /// Root `scp_context_params` extension fixture.
-    fn sample_context_extension(context_id: &str) -> scp_protocol::context::ScpContextExtension {
+    fn sample_context_extension(context_id: &str) -> scp_protocol::context::ActorContextExtension {
         use scp_did::DID;
         use scp_protocol::context::GovernanceModelConfig;
         use scp_protocol::context::params::{CeilingPolicy, ContextMode};
@@ -2208,7 +2208,7 @@ mod tests {
             voting_window_secs: 86_400,
         };
         let ceiling = CapabilityCeiling::new([Capability::MessagesRead, Capability::MessagesWrite]);
-        scp_protocol::context::ScpContextExtension::for_root(
+        scp_protocol::context::ActorContextExtension::for_root(
             scp_protocol::context::ScpContextGenesis {
                 context_id: context_id.to_owned(),
                 creator_did: DID::from("did:dht:z6MkAlice".to_owned()),

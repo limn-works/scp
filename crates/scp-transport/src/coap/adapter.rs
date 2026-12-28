@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 
 use coap_lite::{CoapOption, MessageClass, MessageType, Packet, ResponseType};
 use openssl::ssl::{SslConnector, SslContext, SslMethod};
-use scp_core::envelope::OuterEnvelope;
+use scp_protocol::envelope::OuterEnvelope;
 use tokio::sync::Mutex;
 use tracing::{debug, trace, warn};
 
@@ -703,7 +703,7 @@ fn process_observe_notification(
         )));
     }
 
-    match scp_core::envelope::OuterEnvelope::unframe_mls_message(&packet.payload) {
+    match scp_protocol::envelope::OuterEnvelope::unframe_mls_message(&packet.payload) {
         Ok(envelope) => Ok(TransportEvent::Envelope(envelope)),
         Err(e) => Ok(TransportEvent::Error(TransportError::from(e))),
     }
@@ -819,7 +819,7 @@ mod tests {
         let adapter = CoapAdapter::new(addr).unwrap();
 
         let envelope = OuterEnvelope {
-            version: scp_core::envelope::SCP_PROTOCOL_VERSION,
+            version: scp_protocol::envelope::SCP_PROTOCOL_VERSION,
             routing_id: vec![0xCC; 32],
             recipient_hint: None,
             blob_ttl: 3600,

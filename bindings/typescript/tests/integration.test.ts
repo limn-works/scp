@@ -52,6 +52,7 @@ import {
   ValidationError,
 } from "../src/errors";
 import { IdentityAttestation, RevocationStatus } from "../src/identity";
+import { outletId } from "../src/outlets";
 import { SCP, SHUTDOWN_FLUSH_FAILED_CODE, SUSPEND_FLUSH_FAILED_CODE } from "../src/scp";
 import type { Relay } from "../src/server";
 import type {
@@ -1501,7 +1502,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
     // nothing. Invocation and verification of an installed outlet stay
     // covered by the Rust bridge tests, which install through a test-only
     // registration.
-    it("scp.outletRegister refuses with SCP-OUTLET-6036 and installs nothing", async () => {
+    it("ctx.outlets.register refuses with SCP-OUTLET-6036 and installs nothing", async () => {
       const identity = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(identity, {
         governance: { model: "single_admin" },
@@ -1510,8 +1511,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
         ceiling: ["outlet:register", "outlet:call:*"],
       });
       await expect(
-        scp.outletRegister(
-          ctx,
+        ctx.outlets.register(
           makeOutletDef({
             name: "scp-class-echo",
             description: "Echoes via SCP class",
@@ -1519,18 +1519,16 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
           }),
         ),
       ).rejects.toMatchObject({ code: "SCP-OUTLET-6036" });
-      // Invocation looks the outlet up before it reads the token, so a
+      // The stream open looks the outlet up before it reads the token, so a
       // JWT-shaped placeholder reaches the not-registered refusal.
       await expect(
-        scp.outletInvoke(
-          ctx,
-          "outlet-scp-class-echo",
-          JSON.stringify({ x: 7, mode: "double" }),
-          identity.did,
-          "aaa.bbb.ccc",
-        ),
+        ctx.outlets
+          .invoke(outletId("outlet-scp-class-echo"), JSON.stringify({ x: 7, mode: "double" }), {
+            ucanToken: "aaa.bbb.ccc",
+          })
+          .aggregate(),
       ).rejects.toThrow(/not registered/);
-      await expect(scp.outletVerify(ctx, "outlet-scp-class-echo")).rejects.toMatchObject({
+      await expect(ctx.outlets.verify(outletId("outlet-scp-class-echo"))).rejects.toMatchObject({
         code: "SCP-OUTLET-6002",
       });
     });
@@ -1544,7 +1542,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
         ceiling: ["outlet:register"],
       });
       await expect(
-        scp.outletRegister(ctx, {
+        ctx.outlets.register({
           ...makeOutletDef({
             name: "scp-class-vectors",
             description: "Carries a test vector",

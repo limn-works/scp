@@ -32,12 +32,23 @@ export { IndexedDbStorage, type IndexedDbStorageOptions } from "./adapters/index
 
 // The three platform-port interfaces (embedders implement these to inject their
 // own custody / storage / socket on Deno / Workers / edge).
-export type { CustodyKeyType, JsKeyCustody, JsSocket, JsStorage } from "./adapters/types";
+export type {
+  CustodyKeyType,
+  JsKeyCustody,
+  JsNodeSocketPort,
+  JsSocket,
+  JsStorage,
+} from "./adapters/types";
 export {
   KeyEventKeyRefusedError,
   WebCryptoCustody,
   type WebCryptoCustodyOptions,
 } from "./adapters/web-crypto-custody";
+export {
+  type NodeSocketHandlers,
+  WebSocketNodeSocketPort,
+  type WebSocketNodeSocketPortOptions,
+} from "./adapters/websocket-node-socket-port";
 export {
   type RelayPumpHandlers,
   type WebSocketLike,
@@ -98,6 +109,8 @@ export {
 export type {
   AddMemberOutput,
   ContextStatus,
+  NodeList,
+  NodeListRefresh,
   OutletStreamCredit,
   ReceivedEvent,
   ReceiveOutput,

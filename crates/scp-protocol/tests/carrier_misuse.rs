@@ -163,8 +163,8 @@ mod with_doubles {
         PassingCheck, PlainSeal, plain_opened_post,
     };
     use scp_protocol::context::record_carrier::{
-        AuthorizedHead, CarrierError, CarrierKind, CarrierRead, CarrierRecord, ConsentCheck,
-        HeadRefusal, InvitationBundleRead, MAX_RECORD_CHUNK_BYTES, PostedChunk, PostedRecord,
+        AuthorizedHead, CarrierError, CarrierRead, CarrierRecord, ConsentCheck, HeadRefusal,
+        InvitationBundleRead, MAX_RECORD_CHUNK_BYTES, OpenedLabel, PostedChunk, PostedRecord,
         ReadPost,
     };
 
@@ -226,8 +226,10 @@ mod with_doubles {
         let HeadRouteRecord::Evidence(post) = seal.open_head_route_blob(&first_blob)? else {
             return Err("founding evidence read as another kind".into());
         };
-        let read = CarrierRead::FoundingEvidence {
-            check: &PassingCheck,
+        let read = CarrierRead::Evidence {
+            founding: &PassingCheck,
+            drop: &PassingCheck,
+            observation: &PassingCheck,
             seal: &seal,
         };
         assert!(matches!(read.read_opened_post(post)?, ReadPost::First(_)));
@@ -245,14 +247,13 @@ mod with_doubles {
         else {
             return Err("a record past one blob was posted whole".into());
         };
-        let ReadPost::First(first) = (CarrierRead::FoundingEvidence {
-            check: &PassingCheck,
+        let ReadPost::First(first) = (CarrierRead::Evidence {
+            founding: &PassingCheck,
+            drop: &PassingCheck,
+            observation: &PassingCheck,
             seal: &PlainSeal,
         })
-        .read_opened_post(plain_opened_post(
-            CarrierKind::FoundingEvidence,
-            &first_blob,
-        ))?
+        .read_opened_post(plain_opened_post(OpenedLabel::Evidence, &first_blob))?
         else {
             return Err("first blob read as a single blob".into());
         };

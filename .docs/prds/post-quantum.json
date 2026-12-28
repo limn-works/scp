@@ -166,7 +166,7 @@
       "gate": "gate-pq-primitives",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-crypto/src/composite.rs",
         "crates/scp-crypto/src/lib.rs",
@@ -180,7 +180,7 @@
       "description": "`09-security-model.md` §9.5 \"Composite signature\": key generation, signing and verification for `id-MLDSA87-ECDSA-P384-SHA512` of RFC 10073. The arithmetic stays in `scp-crypto`, as P-256's does. `deny.toml` admits the ML-DSA library only as a dependency of `scp-crypto`; a human approves that change to `deny.toml` before it merges. The function takes a message and a context string, so MLS and SCP callers share it. File locations and type names are indicators.",
       "acceptanceCriteria": [
         "A public key encodes in 2,689 bytes and a signature in at most 4,730 bytes, asserted over 1,000 generated signatures",
-        "Verification passes on the RFC 10073 test vector, and the signed representative equals the `M'` bytes §9.5 prints, for `id-MLDSA87-ECDSA-P384-SHA512`",
+        "Verification refuses the RFC 10073 test vector for `id-MLDSA87-ECDSA-P384-SHA512` as published with the high-`s` error, passes on it with its ECDSA `s` replaced by `n − s`, and the signed representative equals the `M'` bytes §9.5 prints",
         "Verification fails, one test each, when the ML-DSA-87 part alone is wrong, when the P-384 part alone is wrong, when `s` is in the high half, when the DER is not the one DER encoding, when a byte follows the DER, and when the context string differs",
         "Every signature the signer returns has `s` at most n/2",
         "Decoding a public key refuses any length but 2,689 bytes, and refuses a P-384 point whose leading byte is not `0x04`, that is off the curve, or that is the point at infinity: one test each",
@@ -213,7 +213,7 @@
       "gate": "gate-pq-primitives",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-crypto/src/mlkem1024p384.rs",
         "crates/scp-protocol/src/crypto/hpke.rs",
@@ -509,7 +509,7 @@
       "gate": "gate-pq-groups",
       "priority": "P1",
       "severity": "major",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-transport/src/native/server.rs",
         "crates/scp-node/src/lib.rs",
@@ -546,7 +546,7 @@
       "gate": "gate-pq-primitives",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-crypto/src/slh_dsa.rs",
         "crates/scp-crypto/src/seed.rs",

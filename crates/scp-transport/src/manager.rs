@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use futures::stream::FuturesUnordered;
 use futures::{Stream, StreamExt};
 use lru::LruCache;
-use scp_core::envelope::OuterEnvelope;
+use scp_protocol::envelope::OuterEnvelope;
 
 use crate::config::TransportConfig;
 use crate::error::TransportError;
@@ -1638,7 +1638,7 @@ mod tests {
     use std::sync::Arc;
 
     use futures::stream;
-    use scp_core::envelope::create_outer_envelope;
+    use scp_protocol::envelope::create_outer_envelope;
 
     use super::*;
 

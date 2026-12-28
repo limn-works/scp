@@ -9,6 +9,9 @@
 use scp_event_log::EventLogError;
 use scp_mls::MlsError;
 use scp_protocol::crypto::sender_keys::SenderKeyError;
+use scp_protocol::node::NodeListPointerError;
+
+use crate::node_list::NodeListReadError;
 
 /// Errors produced by the SCP participant driver.
 #[derive(Debug, thiserror::Error)]
@@ -192,4 +195,39 @@ pub enum ClientError {
         /// The id of the diverged context.
         context_id: String,
     },
+
+    /// The build's `NODE_LIST_POINTER` breaks a bootstrap rule of
+    /// `09-security-model.md` §9.6.3 "The record", or its
+    /// `min_list_sequence` is 0, so the client does not start (§9.6.4).
+    ///
+    /// Surfaced as `SCP-IDENT-1138`.
+    #[error("the build's NODE_LIST_POINTER is refused: {0}")]
+    ReleasePointerRefused(NodeListPointerError),
+
+    /// A node-list refresh over this client's node inbox is already running,
+    /// from the cadence or from a caller.
+    ///
+    /// Surfaced as `SCP-CTX-2158`.
+    #[error("a node-list refresh is already running")]
+    NodeListRefreshInFlight,
+
+    /// The client was closed (`ScpClient::close`): a node-list refresh in
+    /// flight when it closed, and every later one, fails with this.
+    ///
+    /// Surfaced as `SCP-CTX-2159`.
+    #[error("the client was closed")]
+    ClientClosed,
+}
+
+impl From<NodeListReadError> for ClientError {
+    fn from(error: NodeListReadError) -> Self {
+        match error {
+            NodeListReadError::RefreshInFlight => Self::NodeListRefreshInFlight,
+            NodeListReadError::StorageBackend(detail) => Self::StorageBackend(detail),
+            NodeListReadError::ReleasePointerRefused(refusal) => {
+                Self::ReleasePointerRefused(refusal)
+            }
+            NodeListReadError::Closed => Self::ClientClosed,
+        }
+    }
 }

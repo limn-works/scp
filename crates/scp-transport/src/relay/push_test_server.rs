@@ -285,10 +285,12 @@ impl TlsTestServer {
         .unwrap();
         let root = reqwest::Certificate::from_der(cert.cert.der()).unwrap();
         let key = PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
-        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+        // A push service is not a node (§9.13 does not bind it), so the test
+        // server takes ring's classical groups, as APNs and FCM do.
+        let mut config = crate::tls::testing::server_builder(
+            crate::tls::testing::classical_groups(),
+            rustls::DEFAULT_VERSIONS,
+        )
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![CertificateDer::from(cert.cert.der().to_vec())], key)

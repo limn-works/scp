@@ -185,8 +185,9 @@ pub struct NodeState {
     /// plain HTTP/WS (spec section 10.12.8).
     ///
     /// Built from [`tls::CertificateData`] during [`Node::start`](crate::Node::start)
-    /// via [`tls::build_reloadable_tls_config`] (spec section 18.6.3).
-    pub(crate) tls_config: Option<Arc<rustls::ServerConfig>>,
+    /// via [`tls::build_reloadable_tls_config`] (spec section 18.6.3), so it
+    /// is TLS 1.3 with X25519MLKEM768 only (spec section 9.13).
+    pub(crate) tls_config: Option<scp_transport::tls::NodeTls>,
     /// The TLS certificate resolver for ACME hot-reload.
     ///
     /// When `Some`, the ACME renewal loop can call [`CertResolver::update`](crate::tls::CertResolver::update)
@@ -273,7 +274,7 @@ pub struct NodeState {
     ///
     /// [`QuicListener`]: scp_transport::quic::listener::QuicListener
     #[cfg(feature = "quic")]
-    pub(crate) quic_server_config: Option<quinn::ServerConfig>,
+    pub(crate) quic_server_config: Option<scp_transport::quic::listener::NodeQuicServerConfig>,
 
     /// Whether the relay-side QUIC listener actually bound and started.
     ///
@@ -1177,7 +1178,7 @@ pub(crate) fn build_merged_router(
 ///
 /// **Caller note:** whatever `app_router` is passed IS exposed on the public
 /// self-host bind. The self-host serve path
-/// ([`serve_background_with_surface_tls`](crate::ApplicationNode::serve_background_with_surface_tls))
+/// (`ApplicationNode::serve_self_host_on_listener`)
 /// passes an EMPTY app router (`axum::Router::new()`), so the self-host surface
 /// exposes NO app routes — in particular it does NOT expose `/metrics`. This is
 /// deliberate: the self-host bind is a public, unauthenticated surface, and
@@ -1380,7 +1381,7 @@ pub(crate) fn disable_nagle(stream: &mut tokio::net::TcpStream) {
 fn build_main_server(
     listener: tokio::net::TcpListener,
     merged: Router,
-    tls_config: Option<Arc<rustls::ServerConfig>>,
+    tls_config: Option<scp_transport::tls::NodeTls>,
     shutdown_token: CancellationToken,
     local_addr: SocketAddr,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), NodeError>> + Send>> {

@@ -11,7 +11,7 @@
 //!   `ROUTING_ID_HEX` = aa…aa (32 bytes of 0xaa)
 
 use futures::StreamExt;
-use scp_core::envelope::create_outer_envelope;
+use scp_protocol::envelope::create_outer_envelope;
 use scp_transport::native::NativeRelayAdapter;
 use scp_transport::relay::connection::{RelayUrlSource, SourcedRelayUrl};
 use scp_transport::{RoutingId, TransportAdapter, TransportEvent};

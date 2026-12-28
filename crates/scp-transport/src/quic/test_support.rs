@@ -27,10 +27,10 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use crate::native::storage::InMemoryBlobStorage;
 use crate::profile::TransportProfile;
-use crate::quic::adapter::QuicAdapter;
+use crate::quic::adapter::{NodeQuicClientConfig, QuicAdapter};
 use crate::quic::lifecycle::{QuicLifecycleManager, SessionTicketStore};
 use crate::quic::listener::{
-    QuicListener, QuicListenerConfig, QuicShutdownHandle, SCP_ALPN, build_server_config,
+    NodeQuicServerConfig, QuicListener, QuicListenerConfig, QuicShutdownHandle, build_server_config,
 };
 use crate::relay::rate_limit::{self, PublishRateLimiter};
 use crate::relay::subscription::{self, SubscriptionRegistry};
@@ -38,9 +38,7 @@ use crate::relay::subscription::{self, SubscriptionRegistry};
 /// Builds a self-signed `localhost` server config and returns it alongside the
 /// certificate DER so a client can be configured to trust exactly this cert.
 #[must_use]
-pub fn test_server_config() -> (quinn::ServerConfig, Vec<CertificateDer<'static>>) {
-    // Idempotent: harmless if another test already installed the provider.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+pub fn test_server_config() -> (NodeQuicServerConfig, Vec<CertificateDer<'static>>) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let cert_der = CertificateDer::from(cert.cert);
     let key_der = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
@@ -49,24 +47,20 @@ pub fn test_server_config() -> (quinn::ServerConfig, Vec<CertificateDer<'static>
     (server_config, vec![cert_der])
 }
 
-/// Builds a `quinn::ClientConfig` trusting exactly the supplied server certs.
+/// Builds a node QUIC client config trusting exactly the supplied server
+/// certs.
 ///
-/// Uses a private root store (NOT the Web PKI bundle) with the SCP ALPN
-/// negotiated. This is the test counterpart to the production
-/// `build_quic_client_config`, which uses Web PKI roots.
+/// Uses a private root store (NOT the Web PKI bundle) on the same
+/// [`NodeQuicClientConfig::new`] the production `build_quic_client_config`
+/// calls with Web PKI roots, so the test client offers X25519MLKEM768 only
+/// (§9.13).
 #[must_use]
-pub fn test_client_config(server_certs: &[CertificateDer<'static>]) -> quinn::ClientConfig {
+pub fn test_client_config(server_certs: &[CertificateDer<'static>]) -> NodeQuicClientConfig {
     let mut root_store = rustls::RootCertStore::empty();
     for cert in server_certs {
         root_store.add(cert.clone()).unwrap();
     }
-    let mut tls_config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-    tls_config.alpn_protocols = vec![SCP_ALPN.to_vec()];
-
-    let quic_client_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config).unwrap();
-    quinn::ClientConfig::new(Arc::new(quic_client_config))
+    NodeQuicClientConfig::new(root_store, &test_lifecycle()).unwrap()
 }
 
 /// Starts an in-process QUIC listener bound to `127.0.0.1:0` (ephemeral port)
@@ -155,7 +149,7 @@ pub async fn connect_adapter_with_endpoint(
     let mut endpoint =
         quinn::Endpoint::client(SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)))
             .expect("client endpoint should bind");
-    endpoint.set_default_client_config(test_client_config(certs));
+    endpoint.set_default_client_config(test_client_config(certs).into_quinn());
 
     let connection = endpoint
         .connect(addr, "localhost")

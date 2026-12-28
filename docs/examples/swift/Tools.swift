@@ -1,8 +1,10 @@
-/// Outlet registration, verification, and UCAN minting within a context.
+/// Outlet registration and listing within a context.
 ///
-/// Demonstrates defining an outlet with JSON schemas and test vectors,
-/// registering it in a context, verifying it against those vectors, and
-/// minting the UCAN token a caller presents to invoke it.
+/// Demonstrates defining an outlet with JSON schemas and test vectors, the
+/// `ctx.outlets.register` call, and listing the outlets the context holds. No
+/// outlet Commit can be built until SCP-342, so `register` throws
+/// ``ScpError/Outlet(msg:code:)`` with `SCP-OUTLET-6036` and the example
+/// prints that code.
 ///
 /// The operator's identity comes from a caller-supplied
 /// ``KeyCustodyProvider``, the `os_keystore` custody request of spec section
@@ -55,8 +57,8 @@ enum ToolsExample {
             capabilityRequirementsJson: nil,
             pseudonymRotation: nil
         )
-        let handle = try await scp.contextCreate(identity: operatorIdentity, params: params)
-        print("Context: \(handle.contextId())")
+        let ctx = try await Context.create(scp: scp, identity: operatorIdentity, params: params)
+        print("Context: \(await ctx.contextId)")
 
         // 3. Define a calculator outlet with JSON schemas and test vectors.
         let implementationSource = try Data(contentsOf: URL(fileURLWithPath: #filePath))
@@ -101,26 +103,20 @@ enum ToolsExample {
             messageCatalog: []
         )
 
-        // 4. Register the outlet. The returned id names it in every later call.
-        let outletId = try await scp.outletRegister(handle: handle, definition: calculator)
-        print("\nOutlet registered: \(outletId)")
-
-        // 5. Verify the outlet against its test vectors.
-        let verification = try await scp.outletVerify(handle: handle, outletId: outletId)
-        print("  Verification passed: \(verification.passed)")
-        for failure in verification.failures {
-            print("    - \(failure)")
+        // 4. Register the outlet. The bridge validates the definition, then
+        //    refuses with SCP-OUTLET-6036: no outlet Commit can be built until
+        //    SCP-342.
+        do {
+            let outletId = try await ctx.outlets.register(definition: calculator)
+            print("\nOutlet registered: \(outletId.raw)")
+        } catch ScpError.Outlet(_, let code) {
+            print("\nRegistration refused: \(code)")
         }
 
-        // 6. Mint a UCAN token that authorizes invoking this one Query outlet.
-        let token = try await scp.ucanMint(
-            handle: handle,
-            memberDid: operatorIdentity.did(),
-            capabilities: [Capability.outletQuery(outletId)],
-            proofs: nil
-        )
-        print("\nUCAN minted: \(token.tokenId())")
-        print("  Capabilities: \(token.capabilities())")
+        // 5. List the outlets the context holds.
+        for outlet in try await ctx.outlets.list() {
+            print("  \(outlet.name): \(outlet.outletId.raw)")
+        }
 
         try await scp.shutdown()
         print("\nOutlet operations complete.")

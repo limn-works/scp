@@ -714,7 +714,11 @@ fn parent_config_value() -> Value {
     })
 }
 
-fn parents_value(parents: &[GenesisParent]) -> WireResult<Value> {
+/// The `parents` member of `c` for `parents`: each parent as
+/// `{"config":g,"context_id":p}` in the order of general rule 7 (spec 05
+/// §5.12.3.5 `parents` row), refusing a configuration creation does not
+/// accept and a repeated parent.
+pub fn parents_value(parents: &[GenesisParent]) -> WireResult<Value> {
     let mut entries = Vec::with_capacity(parents.len());
     for parent in parents {
         if !is_creatable_parent_config(&parent.config) {

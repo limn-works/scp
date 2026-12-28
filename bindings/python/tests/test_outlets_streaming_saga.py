@@ -1,8 +1,9 @@
 """Behavioral tests for the cross-context STREAMING-saga SDK surface (SCP-OUT-047).
 
 These exercise the SDK-layer :class:`~scp_sdk.outlets.StreamingSagaHandle`
-async-iterator + the :meth:`scp_sdk.SCP.outlet_invoke_cross_context_streaming_saga`
-open wrapper and :meth:`scp_sdk.SCP.recover_streaming_saga_truncated_close`
+async-iterator + the
+:meth:`scp_sdk.outlets.OutletNamespace.invoke_cross_context_streaming_saga` open
+verb and :meth:`scp_sdk.SCP.recover_streaming_saga_truncated_close`
 recover wrapper against a scripted mock ``_native`` bridge that plays back the
 §5.4.5 ``OutletStreamChunk`` wire shape (``serde_bytes`` fields as integer
 arrays) — the SAME mock-``_native`` convention every other Python outlet/saga
@@ -67,6 +68,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from scp_sdk.context import Context
 from scp_sdk.errors import (
     ContextError,
     OutletError,
@@ -74,8 +76,14 @@ from scp_sdk.errors import (
     SagaAbortedError,
     SagaNeedsRepairError,
 )
-from scp_sdk.outlets import Aggregate, StreamingSagaHandle
+from scp_sdk.outlets import (
+    Aggregate,
+    InvokeCrossContextStreamingSagaOptions,
+    StreamingSagaHandle,
+)
 from scp_sdk.scp import SCP
+from scp_sdk.types import ContextId, OutletId
+from tests._native_doubles import native_context_handle
 
 # ---------------------------------------------------------------------------
 # Wire-shape chunk builders (match §5.4.5 OutletStreamChunk serialization —
@@ -195,22 +203,29 @@ _TS = 1_700_000_000_000
 _UCAN = "eyJhbGciOiJFZERTQSJ9.eyJ0ZXN0Ijp0cnVlfQ.placeholder"
 
 
-def _open_saga(native: Any, **overrides: Any) -> StreamingSagaHandle:
-    scp = _make_scp(native)
-    kwargs: dict[str, Any] = {
-        "caller_context_id": _CALLER_CTX,
-        "target_context_id": _TARGET_CTX,
-        "caller_did": _CALLER_DID,
-        "outlet_registration_id": _OUTLET_ID,
-        "input": {"a": "x", "b": "y"},
+def _open_saga(
+    native: Any, *, caller_did: str = _CALLER_DID, **overrides: Any
+) -> StreamingSagaHandle:
+    """Open the saga through ``ctx.outlets`` of the context ``_CALLER_CTX``
+    bound to ``caller_did``, on a real :class:`SCP` whose ``_native`` is the
+    scripted bridge."""
+    scp = SCP.__new__(SCP)
+    scp._native = native
+    ctx = Context(native_context_handle(context_id=_CALLER_CTX), identity_did=caller_did, scp=scp)
+    fields: dict[str, Any] = {
+        "target": ContextId(_TARGET_CTX),
+        "outlet_id": OutletId(_OUTLET_ID),
+        "input_json": json.dumps({"a": "x", "b": "y"}),
         "asserted_nonce_hex": _NONCE,
         "timestamp_ms": _TS,
         "chain_depth": 1,
         "ucan_token": _UCAN,
         "estimated_chunk_count": 8,
     }
-    kwargs.update(overrides)
-    return SCP.outlet_invoke_cross_context_streaming_saga(scp, **kwargs)
+    fields.update(overrides)
+    return ctx.outlets.invoke_cross_context_streaming_saga(
+        InvokeCrossContextStreamingSagaOptions(**fields)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -555,6 +570,11 @@ class TestPublicSurface:
 
         assert scp_sdk.StreamingSagaHandle is StreamingSagaHandle
 
-    def test_open_and_recover_methods_present(self) -> None:
-        assert hasattr(SCP, "outlet_invoke_cross_context_streaming_saga")
+    def test_the_saga_verbs_live_on_the_namespace_only(self) -> None:
+        from scp_sdk.outlets import OutletNamespace
+
+        assert hasattr(OutletNamespace, "invoke_cross_context_streaming_saga")
+        assert hasattr(OutletNamespace, "invoke_cross_context_saga")
+        assert not hasattr(SCP, "outlet_invoke_cross_context_streaming_saga")
+        assert not hasattr(SCP, "outlet_invoke_cross_context_saga")
         assert hasattr(SCP, "recover_streaming_saga_truncated_close")

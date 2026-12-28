@@ -131,8 +131,9 @@ where
     /// The query of one resolution of `identifier` whose own nodes are
     /// `own`: the held list's URLs, the fallback set over `own`, and the
     /// pointer's bootstrap URLs where `identifier` is an operator of the
-    /// node-list context (§3.10.2). A network holding no list queries `own`
-    /// alone, and no URL counts toward the floor.
+    /// held record's `operator_set` (§3.10.2), which count toward no floor
+    /// and no fallback set. A network holding no list, or carrying no
+    /// pointer, queries `own` alone, and no URL counts toward the floor.
     fn query(&self, identifier: &Identifier, own: Vec<NodeUrl>) -> ResolutionQuery {
         let list = self.adopted_list();
         let (listed, fallback, bootstrap) = list.as_ref().map_or_else(
@@ -147,7 +148,7 @@ where
                     list.urls().iter().cloned().collect(),
                     fallback_excluding(list, &own),
                     if operator {
-                        self.pointer.bootstrap.clone()
+                        self.bootstrap().to_vec()
                     } else {
                         Vec::new()
                     },

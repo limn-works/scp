@@ -2,15 +2,30 @@
 //! fetch" and "The acceptance procedure"), driven by its caller: the run
 //! names each page to read, the caller reads it through its
 //! [`super::NodeListSource`] and feeds it back, and the run decides.
+//!
+//! The run owns both of a source's time bounds (`09-security-model.md`
+//! §9.18.17, §9.7.4.2 R9): each [`PageRequest`] carries the time its
+//! caller waits for the answer, counted from the moment the caller sends
+//! the query and never extended by a frame it receives, and the walk
+//! deadline bounds the wall time from the walk's first query on the
+//! caller's clock, so the time the caller and the run spend between pages
+//! counts as the time the source spends answering does. The caller hands
+//! [`RefreshRun::next_request`] and [`RefreshRun::feed`] its clock's reading
+//! each time. A page past its deadline, or a walk past
+//! `SOURCE_WALK_DEADLINE_SECS`, drops the source for the rest of the
+//! refresh with a [`ReadFailure`]. A caller holds no timer of its own
+//! beyond racing each page against [`PageRequest::deadline`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use scp_did::{Identifier, NodeUrl};
 use scp_kel::{
     ClassifyError, OperatorResolutionInput, ResolutionVerdict, ResolvedState, RoutingKind,
     SourceExhaustion, SourceRead, classify_node_list_operator, node_list_routing_id, routing_id,
 };
+
+use scp_kel::constants::{RESOLUTION_SOURCE_DEADLINE_SECS, SOURCE_WALK_DEADLINE_SECS};
 
 use super::walk::{PageBlob, PageQuery, PageWalk};
 use super::{
@@ -24,6 +39,14 @@ use crate::context::host_assignment::HostAssignment;
 use crate::crypto::anchored_key::FreshState;
 use crate::node::key_events::units_of;
 use crate::node::list::{MAX_NODE_LIST_RECORDS_PER_SOURCE, ReceivedNodeListRecord};
+
+/// `RESOLUTION_SOURCE_DEADLINE_SECS` (`09-security-model.md` §9.18.17): how
+/// long a page may go unanswered from the moment its query is sent.
+pub const PAGE_DEADLINE: Duration = Duration::from_secs(RESOLUTION_SOURCE_DEADLINE_SECS);
+
+/// `SOURCE_WALK_DEADLINE_SECS` (`09-security-model.md` §9.18.17): how long
+/// one source's walk of one routing id may run from its first query.
+pub const WALK_DEADLINE: Duration = Duration::from_secs(SOURCE_WALK_DEADLINE_SECS);
 
 /// The most refused records a refresh report keeps per source.
 ///
@@ -88,8 +111,43 @@ pub struct ShortRead<E> {
     pub routing_id: [u8; 32],
     /// How the walk ended.
     pub exhaustion: SourceExhaustion,
-    /// The port's error where one ended the walk.
-    pub failure: Option<E>,
+    /// What ended the walk, where something did.
+    pub failure: Option<ReadFailure<E>>,
+}
+
+/// What ended one read of one routing id at one source short.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadFailure<E> {
+    /// The port's error.
+    Port(E),
+    /// A page went unanswered for [`PAGE_DEADLINE`] after its query was
+    /// sent; the walk ended as failed, and the run asks the source nothing
+    /// more in this refresh.
+    PageDeadline,
+    /// The walk ran [`WALK_DEADLINE`] from its first query; it ended
+    /// unexhausted, as one stopped at R9's fetch bound, keeping what the
+    /// source served before the deadline (§9.7.4.2 R9), and the run asks
+    /// the source nothing more in this refresh.
+    WalkDeadline,
+}
+
+/// The caller's answer to one [`PageRequest`].
+#[derive(Debug)]
+pub enum PageRead<E> {
+    /// The source answered, with a page or the port's error.
+    Answered {
+        /// The page, or the port's error.
+        page: Result<Vec<PageBlob>, E>,
+    },
+    /// No answer arrived within [`PageRequest::deadline`].
+    PastDeadline,
+}
+
+/// Which deadline ended, or bounds, the open walk's page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Deadline {
+    Page,
+    Walk,
 }
 
 /// Why a refresh holds no adopted state for an operator, so step 2 counts
@@ -160,7 +218,7 @@ struct Candidate {
 fn sources(pointer: &NodeListPointer, state: &NodeListState) -> Vec<NodeUrl> {
     let mut by_text: BTreeMap<String, NodeUrl> = BTreeMap::new();
     for url in pointer
-        .bootstrap
+        .bootstrap()
         .iter()
         .chain(state.adopted.iter().flat_map(AcceptedNodeList::urls))
     {
@@ -180,13 +238,13 @@ fn step_one(
     let genesis = CommittedGenesis::verify(
         record.operator_set(),
         record.rest_digest(),
-        &pointer.genesis_hash,
+        pointer.genesis_hash(),
     )
     .map_err(NodeListRejection::Commitment)?;
-    if record.sequence() < pointer.min_list_sequence {
+    if record.sequence() < pointer.min_list_sequence() {
         return Err(NodeListRejection::BelowReleaseFloor {
             sequence: record.sequence(),
-            min_list_sequence: pointer.min_list_sequence,
+            min_list_sequence: pointer.min_list_sequence(),
         });
     }
     Ok((record, genesis))
@@ -250,7 +308,7 @@ fn short_read<E>(
     url: NodeUrl,
     routing_id: [u8; 32],
     exhaustion: SourceExhaustion,
-    failure: Option<E>,
+    failure: Option<ReadFailure<E>>,
 ) -> Option<ShortRead<E>> {
     (exhaustion != SourceExhaustion::Exhausted).then_some(ShortRead {
         url,
@@ -267,6 +325,12 @@ pub struct PageRequest {
     pub url: NodeUrl,
     /// The page.
     pub query: PageQuery,
+    /// How long the caller waits for the answer, counted from the moment
+    /// it sends the query and never extended by a frame it receives:
+    /// [`PAGE_DEADLINE`], or what remains of the walk's [`WALK_DEADLINE`]
+    /// at the reading [`RefreshRun::next_request`] was given, where that is
+    /// less. Past it the caller feeds [`PageRead::PastDeadline`].
+    pub deadline: Duration,
 }
 
 /// [`RefreshRun::feed`] was handed a page after the run named its last.
@@ -325,6 +389,13 @@ pub struct RefreshRun<E> {
     /// The index in `urls` of the source `walk` reads.
     at: usize,
     walk: Option<PageWalk<E>>,
+    /// The caller's clock reading when the open walk asked its first page.
+    walk_started: Option<Duration>,
+    /// Which deadline bounds the page the run named last: the walk's,
+    /// where less than [`PAGE_DEADLINE`] of it remained.
+    page_bound: Deadline,
+    /// The deadline that ended the open walk, where one did.
+    walk_end: Option<Deadline>,
     report: Refresh<E>,
 }
 
@@ -358,6 +429,9 @@ impl<E> RefreshRun<E> {
             phase: Phase::List,
             at: 0,
             walk: None,
+            walk_started: None,
+            page_bound: Deadline::Page,
+            walk_end: None,
             report: Refresh {
                 outcome: RefreshOutcome::Unchanged,
                 rejected: Vec::new(),
@@ -372,28 +446,61 @@ impl<E> RefreshRun<E> {
 
     /// The page the run reads next, or `None` once it read every routing id
     /// at every source. It names the same page until [`Self::feed`] answers
-    /// it.
-    #[must_use]
-    pub fn next_request(&self) -> Option<PageRequest> {
+    /// it. `now` is the caller's clock reading, from any fixed origin; the
+    /// first reading a walk is given starts its [`WALK_DEADLINE`], and the
+    /// page's deadline is what remains of it at `now` where that is less
+    /// than [`PAGE_DEADLINE`].
+    pub fn next_request(&mut self, now: Duration) -> Option<PageRequest> {
         let walk = self.walk.as_ref()?;
-        walk.next_query().map(|query| PageRequest {
+        let query = walk.next_query()?;
+        let started = *self.walk_started.get_or_insert(now);
+        let remaining = WALK_DEADLINE.saturating_sub(now.saturating_sub(started));
+        self.page_bound = if remaining <= PAGE_DEADLINE {
+            Deadline::Walk
+        } else {
+            Deadline::Page
+        };
+        Some(PageRequest {
             url: walk.url().clone(),
             query,
+            deadline: PAGE_DEADLINE.min(remaining),
         })
     }
 
-    /// Takes the source's answer to [`Self::next_request`], a page or the
-    /// port's error; the error ends that source's walk, and the report keeps
-    /// it.
+    /// Takes the caller's answer to [`Self::next_request`]: a page or the
+    /// port's error, or the deadline passing, with the caller's clock
+    /// reading `now` as it arrived. A port error ends that source's walk,
+    /// and the report keeps it. A deadline ends the walk, the page deadline
+    /// as failed and the walk deadline as unexhausted, and drops the source
+    /// for the rest of the refresh; an answered page that arrives once the
+    /// walk ran [`WALK_DEADLINE`] from its first query ends it at the walk
+    /// deadline after the page is read.
     ///
     /// # Errors
     ///
     /// [`NoPendingPage`] when [`Self::next_request`] names no page.
-    pub fn feed(&mut self, page: Result<Vec<PageBlob>, E>) -> Result<(), NoPendingPage> {
+    pub fn feed(&mut self, read: PageRead<E>, now: Duration) -> Result<(), NoPendingPage> {
         let walk = self.walk.as_mut().ok_or(NoPendingPage)?;
         if walk.next_query().is_none() {
             return Err(NoPendingPage);
         }
+        let page = match read {
+            PageRead::PastDeadline => {
+                if self.page_bound == Deadline::Walk {
+                    walk.stop_at_walk_deadline();
+                    self.walk_end = Some(Deadline::Walk);
+                } else {
+                    walk.fail_at_page_deadline();
+                    self.walk_end = Some(Deadline::Page);
+                }
+                self.next_walk();
+                return Ok(());
+            }
+            PageRead::Answered { page } => page,
+        };
+        let walk_ran = self
+            .walk_started
+            .is_some_and(|started| now.saturating_sub(started) >= WALK_DEADLINE);
         if self.phase == Phase::List {
             // Step 1 runs as the page is read, so a blob that fails it is
             // dropped here and only records count toward the record bound
@@ -433,12 +540,21 @@ impl<E> RefreshRun<E> {
             walk.feed(page);
         }
         let walk = self.walk.as_mut().ok_or(NoPendingPage)?;
+        if walk.next_query().is_some() && walk_ran {
+            walk.stop_at_walk_deadline();
+            self.walk_end = Some(Deadline::Walk);
+        }
         if walk.next_query().is_none() {
-            self.close_walk();
-            self.at += 1;
-            self.open_walk();
+            self.next_walk();
         }
         Ok(())
+    }
+
+    /// Takes the ended walk into the run and opens the next.
+    fn next_walk(&mut self) {
+        self.close_walk();
+        self.at += 1;
+        self.open_walk();
     }
 
     /// Opens the walk at `(phase, at)`, skipping a source that did not
@@ -448,7 +564,7 @@ impl<E> RefreshRun<E> {
         loop {
             let routing_id = match self.phase {
                 Phase::Done => return,
-                Phase::List => node_list_routing_id(&self.pointer.genesis_hash),
+                Phase::List => node_list_routing_id(self.pointer.genesis_hash()),
                 Phase::Operator(index) => {
                     let Some(operator) = self
                         .operator_set
@@ -466,6 +582,9 @@ impl<E> RefreshRun<E> {
                     self.at += 1;
                     continue;
                 }
+                self.walk_started = None;
+                self.page_bound = Deadline::Page;
+                self.walk_end = None;
                 self.walk = Some(if self.phase == Phase::List {
                     PageWalk::records(url.clone(), routing_id, MAX_NODE_LIST_RECORDS_PER_SOURCE)
                 } else {
@@ -495,7 +614,7 @@ impl<E> RefreshRun<E> {
     /// such a source as a failed read with no event, so the classification
     /// counts it as a source that did not answer.
     fn mark_unread(&mut self) {
-        let list_routing_id = node_list_routing_id(&self.pointer.genesis_hash);
+        let list_routing_id = node_list_routing_id(self.pointer.genesis_hash());
         if self.phase == Phase::List {
             for url in self.urls.iter().skip(self.at + 1) {
                 self.report.unexhausted.push(ShortRead {
@@ -561,18 +680,24 @@ impl<E> RefreshRun<E> {
             return;
         };
         let walk = walk.finish();
-        if walk.failure.is_some() && !walk.answered {
+        let deadline = self.walk_end.take();
+        if deadline.is_some() || (walk.failure.is_some() && !walk.answered) {
             self.dead.insert(walk.url.as_str().to_owned());
         }
+        let failure = match deadline {
+            Some(Deadline::Page) => Some(ReadFailure::PageDeadline),
+            Some(Deadline::Walk) => Some(ReadFailure::WalkDeadline),
+            None => walk.failure.map(ReadFailure::Port),
+        };
         match self.phase {
             Phase::Done => {}
             Phase::List => {
-                let list_routing_id = node_list_routing_id(&self.pointer.genesis_hash);
+                let list_routing_id = node_list_routing_id(self.pointer.genesis_hash());
                 self.report.unexhausted.extend(short_read(
                     walk.url,
                     list_routing_id,
                     walk.exhaustion,
-                    walk.failure,
+                    failure,
                 ));
             }
             Phase::Operator(index) => {
@@ -594,7 +719,7 @@ impl<E> RefreshRun<E> {
                     walk.url,
                     routing_id(RoutingKind::KeyEvents, &operator),
                     walk.exhaustion,
-                    walk.failure,
+                    failure,
                 ));
             }
         }
@@ -647,9 +772,9 @@ impl<E> RefreshRun<E> {
         let held_sequence = state.adopted.as_ref().map(AcceptedNodeList::sequence);
         let floor = match (standing, held_sequence) {
             (Standing::Passes | Standing::Undecided, Some(sequence)) => {
-                sequence.max(self.pointer.min_list_sequence)
+                sequence.max(self.pointer.min_list_sequence())
             }
-            _ => self.pointer.min_list_sequence,
+            _ => self.pointer.min_list_sequence(),
         };
         let dropped = held_sequence.filter(|_| standing == Standing::Refused);
         let best = choose(passing, floor, &mut report, &mut refusals);

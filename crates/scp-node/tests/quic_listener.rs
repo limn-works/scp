@@ -20,7 +20,7 @@ use scp_relay_client::{ClientMessage, RelayMessage};
 
 use quic_support::{
     CONNECT_DEADLINE, build_tls_node, build_tls_node_with_push, connect_quic,
-    install_crypto_provider, serve_in_background,
+    insecure_rustls_client_config, serve_in_background,
 };
 
 /// Sends a single client message on a fresh bidi stream and reads all responses.
@@ -55,7 +55,6 @@ async fn send_and_recv(conn: &quinn::Connection, msg: &ClientMessage) -> Vec<Rel
 /// WebSocket TCP listener (spec §10.14.3 item 1, SCP-257 AC1).
 #[tokio::test]
 async fn quic_listener_accepts_connection_on_serve() {
-    install_crypto_provider();
     let mut serving = serve_in_background(build_tls_node().await).await;
 
     let conn = connect_quic(&mut serving).await;
@@ -70,7 +69,6 @@ async fn quic_listener_accepts_connection_on_serve() {
 /// QUIC (shared blob storage smoke test, spec §10.14.3 item 2).
 #[tokio::test]
 async fn quic_publish_then_query_roundtrips() {
-    install_crypto_provider();
     let mut serving = serve_in_background(build_tls_node().await).await;
 
     let conn = connect_quic(&mut serving).await;
@@ -191,7 +189,6 @@ async fn quic_push_reply(
 /// `PUSH_NOT_SUPPORTED`.
 #[tokio::test]
 async fn quic_listener_serves_the_push_gate_of_an_enabled_node() {
-    install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
     let enabled =
         quic_push_reply(build_tls_node_with_push(enabled_push(dir.path()).await).await).await;
@@ -213,7 +210,6 @@ async fn quic_listener_serves_the_push_gate_of_an_enabled_node() {
 /// so the request accepts invalid certs (test-only). Spec §10.5.1 / §10.14.3.
 #[tokio::test]
 async fn well_known_advertises_quic_when_listener_running() {
-    install_crypto_provider();
     let mut serving = serve_in_background(build_tls_node().await).await;
 
     // Confirm the QUIC listener is up before asserting the advertisement, so the
@@ -221,8 +217,13 @@ async fn well_known_advertises_quic_when_listener_running() {
     let conn = connect_quic(&mut serving).await;
     conn.close(0u32.into(), b"probe");
 
+    // The node refuses a classical handshake (spec section 9.13), so the
+    // client takes the harness's node client config.
     let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
+        .use_preconfigured_tls(insecure_rustls_client_config(vec![
+            b"h2".to_vec(),
+            b"http/1.1".to_vec(),
+        ]))
         .timeout(CONNECT_DEADLINE)
         .build()
         .unwrap();

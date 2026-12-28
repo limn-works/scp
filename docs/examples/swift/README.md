@@ -57,7 +57,7 @@ nothing.
 | `Identity.swift` | Create identity, resolve DID, inspect document, agent key management |
 | `Context.swift` | Create a context, reserve a KeyPackage, invite a member, join from the sealed invitation, read members, close |
 | `Messaging.swift` | Two-party message exchange over a relay, received through a `MessageListener`. The receive does not work yet; see below |
-| `Tools.swift` | Define an outlet with JSON schemas and test vectors, register it, verify it, mint a UCAN |
+| `Tools.swift` | Define an outlet with JSON schemas and test vectors, call `ctx.outlets.register` (it refuses with `SCP-OUTLET-6036` until SCP-342), and list the context's outlets |
 
 The Swift SDK does not yet deliver a context's messages, so `contextSubscribe`
 throws `SCP-CTX-2147` and the messaging example does not complete.

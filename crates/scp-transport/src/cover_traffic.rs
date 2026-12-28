@@ -23,7 +23,7 @@
 use std::time::Duration;
 
 use rand::RngCore;
-use scp_core::envelope::BUCKET_SIZES;
+use scp_protocol::envelope::BUCKET_SIZES;
 use tokio::time::Instant;
 
 use crate::profile::CoverTrafficTier;
@@ -43,7 +43,7 @@ pub const REAL_FLAG: u8 = 0x01;
 /// Pads a payload to the nearest canonical bucket boundary.
 ///
 /// Uses the same bucket sizes as the core encryption layer
-/// (`scp_core::envelope::BUCKET_SIZES`: 256, 1024, 4096, 16384, 65536,
+/// (`scp_protocol::envelope::BUCKET_SIZES`: 256, 1024, 4096, 16384, 65536,
 /// 262144) so that dummy traffic frame sizes are indistinguishable from
 /// real traffic frame sizes at the wire level (CRYPTO-009b fix, spec
 /// §9.10.6). Padding bytes are filled with random data to prevent
@@ -62,7 +62,7 @@ pub fn pad_to_bucket(payload: &[u8]) -> Vec<u8> {
 }
 
 /// Returns the canonical bucket size for a given payload length. Uses
-/// `scp_core::envelope::BUCKET_SIZES` to ensure cover traffic frame sizes
+/// `scp_protocol::envelope::BUCKET_SIZES` to ensure cover traffic frame sizes
 /// match real traffic frame sizes (CRYPTO-009b fix).
 #[must_use]
 fn bucket_size_for(len: usize) -> usize {
@@ -869,7 +869,7 @@ mod tests {
 
     #[test]
     fn bucket_size_for_returns_correct_canonical_buckets() {
-        // Canonical buckets from scp_core::envelope::BUCKET_SIZES:
+        // Canonical buckets from scp_protocol::envelope::BUCKET_SIZES:
         // [256, 1024, 4096, 16384, 65536, 262144]
         assert_eq!(bucket_size_for(1), 256);
         assert_eq!(bucket_size_for(256), 256);

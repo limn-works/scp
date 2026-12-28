@@ -252,6 +252,104 @@ pub fn outlet_terms(
         .map_err(|e| bound(format!("invalid outlet definition: {e}")))
 }
 
+/// The registration change an outlet entry point asks for.
+///
+/// Each one needs an outlet Commit whose operator signature verifies (`05-contexts.md` §5.4
+/// "Registration and its policy"), and no code builds that Commit yet
+/// (SCP-342), so every bridge validates the request, runs the lifecycle gate,
+/// and refuses with `SCP-OUTLET-6036` in the words this type gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistrationChange {
+    /// `outlet_register`: a new outlet.
+    Register,
+    /// `outlet_update`: new terms for an outlet of the same name.
+    Update,
+    /// `outlet_deregister`: removal of an outlet.
+    Deregister,
+}
+
+impl RegistrationChange {
+    /// The verb the lifecycle gate reports when the context is not `Active`.
+    #[must_use]
+    pub const fn verb(self) -> &'static str {
+        match self {
+            Self::Register => "register outlet in context",
+            Self::Update => "update outlet in context",
+            Self::Deregister => "deregister outlet in context",
+        }
+    }
+
+    /// The code the lifecycle gate reports when the context is not `Active`:
+    /// `SCP-OUTLET-6003` for a registration or an update, `SCP-OUTLET-6015`
+    /// for a deregistration.
+    #[must_use]
+    pub const fn gate_code(self) -> &'static str {
+        match self {
+            Self::Register | Self::Update => codes::OUTLET_6003,
+            Self::Deregister => codes::OUTLET_6015,
+        }
+    }
+
+    /// The message of the `SCP-OUTLET-6036` refusal in `context_id`.
+    #[must_use]
+    pub fn unavailable(self, context_id: &str) -> String {
+        let change = match self {
+            Self::Register => "registration",
+            Self::Update => "update",
+            Self::Deregister => "deregistration",
+        };
+        format!(
+            "outlet {change} unavailable: no outlet Commit can be built and no operator signature verified in context '{context_id}'"
+        )
+    }
+}
+
+/// Why registration terms do not render as the JSON a registry read returns:
+/// the message and the code (`SCP-OUTLET-6001`) each bridge reports unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutletTermsJsonError {
+    /// Which outlet did not render and why.
+    pub message: String,
+    /// The stable error code, `SCP-OUTLET-6001`.
+    pub code: &'static str,
+}
+
+impl std::fmt::Display for OutletTermsJsonError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for OutletTermsJsonError {}
+
+/// The JSON every bridge returns for `terms` from an outlet registry read
+/// (`outlet_list`, `outlet_get`): the serde JSON of
+/// [`OutletRegistrationTerms`] with `registered_at` as a decimal string.
+///
+/// A JSON number above 2^53 loses precision in a host that parses numbers as
+/// doubles (JavaScript), so the one 64-bit field crosses every bridge as the
+/// decimal text of its value, and each SDK parses that text with one rule.
+///
+/// # Errors
+///
+/// [`OutletTermsJsonError`] with `SCP-OUTLET-6001` when a term does not
+/// serialize.
+pub fn outlet_terms_json(terms: &OutletRegistrationTerms) -> Result<String, OutletTermsJsonError> {
+    let refused = |reason: String| OutletTermsJsonError {
+        message: format!("failed to serialize outlet '{}': {reason}", terms.outlet_id),
+        code: codes::OUTLET_6001,
+    };
+    let mut value = serde_json::to_value(terms).map_err(|e| refused(e.to_string()))?;
+    let serde_json::Value::Object(fields) = &mut value else {
+        return Err(refused("the terms are not a JSON object".to_owned()));
+    };
+    fields.insert(
+        "registered_at".to_owned(),
+        serde_json::Value::String(terms.registered_at.to_string()),
+    );
+    serde_json::to_string(&value).map_err(|e| refused(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,6 +418,34 @@ mod tests {
             registered_at: 1_700_000_000,
         };
         assert_eq!(terms, expected);
+        Ok(())
+    }
+
+    /// `outlet_terms_json` carries `registered_at` as the decimal text of its
+    /// value at both ends of the `u64` range, and every other field as the
+    /// serde JSON of the terms carries it.
+    #[test]
+    fn terms_json_carries_registered_at_as_decimal_text() -> Result<(), String> {
+        for (registered_at, text) in [(u64::MAX, "18446744073709551615"), (0, "0")] {
+            let terms = outlet_terms(input(), registered_at).map_err(|e| e.to_string())?;
+            let rendered = outlet_terms_json(&terms).map_err(|e| e.to_string())?;
+            let parsed: serde_json::Value =
+                serde_json::from_str(&rendered).map_err(|e| e.to_string())?;
+            assert_eq!(
+                parsed.get("registered_at"),
+                Some(&serde_json::Value::String(text.to_owned())),
+                "{rendered}"
+            );
+            let mut expected = serde_json::to_value(&terms).map_err(|e| e.to_string())?;
+            let mut actual = parsed;
+            for value in [&mut expected, &mut actual] {
+                value
+                    .as_object_mut()
+                    .ok_or("terms JSON is not an object")?
+                    .remove("registered_at");
+            }
+            assert_eq!(actual, expected);
+        }
         Ok(())
     }
 

@@ -2334,6 +2334,24 @@ public protocol ScpProtocol: AnyObject, Sendable {
     func contextMemberRole(handle: ContextHandle, did: String) async  -> String?
     
     /**
+     * Returns what the context committed of its genesis member `node_list`
+     * (spec 05 §5.12.3.5), the governance state's `node_list` in force, and
+     * `params_hash`, read through
+     * [`read_context_node_lists`](scp_ffi_common::node_list::read_context_node_lists),
+     * as the JSON text of
+     * [`ContextNodeLists::to_json`](scp_ffi_common::node_list::ContextNodeLists::to_json),
+     * which the Swift and Kotlin SDKs decode into their `ContextNodeLists`.
+     *
+     * # Errors
+     *
+     * `ScpError` for a handle of another instance, a bridge with no
+     * supervisor or a suspended one, and the `ContextError` the read
+     * returns: a context this instance does not serve is
+     * `ContextError::ContextNotRegistered`.
+     */
+    func contextNodeList(handle: ContextHandle) async throws  -> String
+    
+    /**
      * Reconnects `identity`'s contexts after an offline period, running
      * the ADR-029 six-phase reconnection protocol for each of
      * `context_ids` flagged `needs_reconnect` (§23.11).
@@ -3114,6 +3132,38 @@ public protocol ScpProtocol: AnyObject, Sendable {
     func nodeStartLocal(dataDir: String, identity: Identity?, passphrase: String?) async throws  -> NodeHandle
     
     /**
+     * Per-instance equivalent of the free-function `outlet_deregister`.
+     *
+     * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
+     * `instance_id` does not match this `SCP`'s.
+     *
+     * A deregistration is an outlet Commit (`05-contexts.md` §5.4
+     * "Registration and its policy", SCP-342), so this validates
+     * `outlet_id`, runs the lifecycle gate, and then refuses with
+     * `SCP-OUTLET-6036` before any lookup, removing nothing.
+     *
+     * # Errors
+     *
+     * `SCP-PERM-3030` for a handle from another instance, `SCP-VALID-*` for
+     * a malformed `outlet_id`, `SCP-OUTLET-6015` when the supervisor does
+     * not report the context `Active`, `SCP-OUTLET-6004` when the spawned
+     * task panics or is cancelled, and otherwise `SCP-OUTLET-6036`.
+     */
+    func outletDeregister(handle: ContextHandle, outletId: String) async throws 
+    
+    /**
+     * The registration terms JSON of outlet `outlet_id` in the handle's
+     * context.
+     *
+     * # Errors
+     *
+     * `SCP-VALID-*` for a malformed `outlet_id`, the errors of
+     * [`Self::outlet_list`], and [`ScpError::Outlet`] with `SCP-OUTLET-6002`
+     * for an outlet the context does not hold.
+     */
+    func outletGet(handle: ContextHandle, outletId: String) async throws  -> String
+    
+    /**
      * Per-instance equivalent of the free-function `outlet_interface_accept`.
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
@@ -3128,6 +3178,22 @@ public protocol ScpProtocol: AnyObject, Sendable {
      * `instance_id` does not match this `SCP`'s.
      */
     func outletInterfaceExpose(handle: ContextHandle, outletId: String, targetContextId: String, rateLimitJson: String?) async throws  -> String
+    
+    /**
+     * The cross-context outlet interfaces the handle's context holds
+     * (`06-*.md` §6.2.0.1), each as the `OutletInterface` JSON that
+     * `outlet_interface_expose` and `outlet_interface_accept` return. Reads
+     * the context actor's interfaces through `Supervisor::outlet_interfaces`.
+     *
+     * # Errors
+     *
+     * `SCP-PERM-3030` for a handle from another instance, `SCP-CTX-2000`
+     * when no supervisor is attached, the supervisor's context error for a
+     * context it does not serve or could not reach, and
+     * [`ScpError::Outlet`] with `SCP-OUTLET-6012` when an interface does not
+     * serialize.
+     */
+    func outletInterfaceList(handle: ContextHandle) async throws  -> [String]
     
     /**
      * Per-instance equivalent of the free-function `outlet_interface_revoke`.
@@ -3157,8 +3223,21 @@ public protocol ScpProtocol: AnyObject, Sendable {
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` or
      * `Identity` whose `instance_id` does not match this `SCP`'s.
+     *
+     * The target is named by its context id (spec 06 §6.2 `target_context`),
+     * not by a handle: the lifecycle gate asks the target's supervisor actor
+     * by that id, and the target's UCAN state takes its ceiling from the role
+     * state that actor returns. The target's outlet registry is the one this
+     * instance holds for the id.
+     *
+     * # Errors
+     *
+     * `SCP-VALID-*` for a malformed `target_context_id`, `SCP-OUTLET-6011`
+     * when the target's actor does not report it `Active` or this instance
+     * holds no handle for it, `SCP-OUTLET-6002` for an outlet the target does
+     * not hold, and the errors of the source gate and the UCAN pipeline.
      */
-    func outletInvokeCrossContext(sourceHandle: ContextHandle, targetHandle: ContextHandle, outletId: String, inputJson: String, identity: Identity, ucanToken: String, chainDepth: UInt8, proofTokens: [String]?) async throws  -> String
+    func outletInvokeCrossContext(sourceHandle: ContextHandle, targetContextId: String, outletId: String, inputJson: String, identity: Identity, ucanToken: String, chainDepth: UInt8, proofTokens: [String]?) async throws  -> String
     
     /**
      * Invokes an outlet across context boundaries as an atomic two-phase saga
@@ -3196,10 +3275,13 @@ public protocol ScpProtocol: AnyObject, Sendable {
      * (ADR-049 §3a forward obligation) — it cannot reuse "is hosted here" as
      * the authenticated-principal proof.
      *
-     * The caller/target context-id axes are bound by the instance-affine
-     * handle pre-check: `source_handle` / `target_handle` must have been minted
-     * by THIS bridge instance (a foreign handle is rejected) before the
-     * supervisor membership / outlet-interface gates run.
+     * The caller axis is bound by the instance-affine handle pre-check:
+     * `source_handle` must have been minted by THIS bridge instance (a foreign
+     * handle is rejected). The target axis is bound by the target gate, which
+     * reads `target_context_id` on this instance's supervisor: an id this
+     * instance does not hold is refused with [`ScpError::Context`]
+     * `SCP-OUTLET-6011` before the supervisor membership and outlet-interface
+     * gates run.
      *
      * The receipt's signer-authorization — that the target key is
      * governance-authorized to act for the target context (§6.2.4 "Signer
@@ -3209,7 +3291,7 @@ public protocol ScpProtocol: AnyObject, Sendable {
      * # Arguments
      *
      * * `source_handle` — The initiating (caller) context handle.
-     * * `target_handle` — The executing (target) context handle.
+     * * `target_context_id` — The executing (target) context, by id.
      * * `caller_did` — The initiator DID (bound to the bridge principal).
      * * `outlet_registration_id` — The outlet to invoke across the interface.
      * * `input_json` — Outlet input as a JSON string (schema-checked
@@ -3238,14 +3320,36 @@ public protocol ScpProtocol: AnyObject, Sendable {
      * overlapped an in-flight saga — §5.15.4). Returns [`ScpError::Validation`]
      * if an id/DID/outlet-id is malformed or `asserted_nonce_hex` does not
      * decode to 16 bytes, and [`ScpError::Outlet`] if `input_json` is not valid
-     * JSON. Returns [`ScpError::Outlet`] with `SCP-OUTLET-6010` (caller
-     * context) or `SCP-OUTLET-6011` (target context) and the text "context is
-     * not active" when that context's supervisor actor does not report
-     * `Active`, when no actor serves it, or when either read fails.
+     * JSON. Returns [`ScpError::Outlet`] `SCP-OUTLET-6010` for the caller
+     * context and [`ScpError::Context`] `SCP-OUTLET-6011` for the target
+     * context, with the text "context is not active", when that context's
+     * supervisor actor does not report `Active`, when no actor of this
+     * instance serves it, or when either read fails; and
+     * [`ScpError::Context`] `SCP-OUTLET-6011` when this instance holds no
+     * context handle for the target id.
      *
      * See spec §6.2.4 and ADR-049 §3a.
      */
-    func outletInvokeCrossContextSaga(sourceHandle: ContextHandle, targetHandle: ContextHandle, callerDid: String, outletRegistrationId: String, inputJson: String, assertedNonceHex: String, timestampMs: UInt64, chainDepth: UInt8, ucanProofId: String?) async throws  -> SagaResult
+    func outletInvokeCrossContextSaga(sourceHandle: ContextHandle, targetContextId: String, callerDid: String, outletRegistrationId: String, inputJson: String, assertedNonceHex: String, timestampMs: UInt64, chainDepth: UInt8, ucanProofId: String?) async throws  -> SagaResult
+    
+    /**
+     * The outlets the handle's context holds, each as the JSON of its
+     * `OutletRegistrationTerms`, in the commit order of their
+     * `OutletRegistered` leaves (`05-contexts.md` §5.4 "Registration and its
+     * policy"). Reads the context actor's registry through
+     * `Supervisor::registered_outlets`.
+     *
+     * # Errors
+     *
+     * `SCP-PERM-3030` for a handle from another instance, `SCP-CTX-2000`
+     * when no supervisor is attached, the supervisor's context error (by
+     * `classify_context_error`) for a context it does not serve, could not
+     * reach, or that is not `Active` (`SCP-CTX-2001`), and
+     * [`ScpError::Outlet`] with `SCP-OUTLET-6001` when a registration does
+     * not serialize. Each entry carries `registered_at` as a decimal string
+     * (`scp_ffi_common::outlet_terms::outlet_terms_json`).
+     */
+    func outletList(handle: ContextHandle) async throws  -> [String]
     
     /**
      * Per-instance equivalent of the free-function `outlet_register`.
@@ -3394,7 +3498,7 @@ public protocol ScpProtocol: AnyObject, Sendable {
      * returned `saga_id`.
      *
      * The invocation UCAN is validated ONCE at open via the full 11-step
-     * ADR-016 pipeline against the TARGET context B (`target_handle`).
+     * ADR-016 pipeline against the TARGET context B (`target_context_id`).
      * `caller_did` is bound to this bridge instance's channel-authenticated
      * principal (§6.2.4) and must be a member of `source_handle`'s context — a
      * mismatch returns `ScpError::SagaAborted` (SCP-SAGA-13050) BEFORE the saga
@@ -3407,9 +3511,12 @@ public protocol ScpProtocol: AnyObject, Sendable {
      * binding fails; `ScpError::Permission` if authorization fails; a saga
      * terminal error (`SagaAborted` / `SagaNeedsRepair` / `SagaBusy`) if the
      * Prepare/Commit-transition is rejected; `ScpError::Validation` if an
-     * id/DID/outlet-id is malformed or `asserted_nonce_hex` is not 16 bytes.
+     * id/DID/outlet-id is malformed or `asserted_nonce_hex` is not 16 bytes;
+     * `ScpError::Context` `SCP-OUTLET-6011` if the supervisor of this
+     * instance does not report `target_context_id` `Active`, no actor of this
+     * instance serves it, or this instance holds no context handle for it.
      */
-    func outletStreamingSagaOpen(sourceHandle: ContextHandle, targetHandle: ContextHandle, callerDid: String, outletRegistrationId: String, inputJson: String, assertedNonceHex: String, timestampMs: UInt64, chainDepth: UInt8, authority: OutletStreamAuthority, timeoutMs: UInt32?, estimatedChunkCount: UInt32?) async throws  -> String
+    func outletStreamingSagaOpen(sourceHandle: ContextHandle, targetContextId: String, callerDid: String, outletRegistrationId: String, inputJson: String, assertedNonceHex: String, timestampMs: UInt64, chainDepth: UInt8, authority: OutletStreamAuthority, timeoutMs: UInt32?, estimatedChunkCount: UInt32?) async throws  -> String
     
     /**
      * Drains one chunk from a live cross-context streaming saga, awaiting until
@@ -3445,6 +3552,28 @@ public protocol ScpProtocol: AnyObject, Sendable {
      * error (`SagaNeedsRepair`) if the seal cannot complete.
      */
     func outletStreamingSagaRecoverTruncatedClose(sagaId: String, callerDid: String) async throws 
+    
+    /**
+     * Per-instance equivalent of the free-function `outlet_update`.
+     *
+     * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
+     * `instance_id` does not match this `SCP`'s.
+     *
+     * An update changes a registration, so it needs the outlet Commit and
+     * the operator signature [`Self::outlet_register`] needs (`05-contexts.md`
+     * §5.4 "Registration and its policy", SCP-342). This converts and
+     * validates the definition as `outlet_register` does, runs the lifecycle
+     * gate and the registrant's capability check, and then refuses with
+     * `SCP-OUTLET-6036` before any name lookup, changing nothing.
+     *
+     * # Errors
+     *
+     * `SCP-PERM-3030` for a handle from another instance, `SCP-VALID-*` for
+     * a malformed definition, `SCP-OUTLET-6003` when the supervisor does not
+     * report the context `Active`, `SCP-OUTLET-6001` when the registration
+     * check refuses, and otherwise `SCP-OUTLET-6036`.
+     */
+    func outletUpdate(handle: ContextHandle, definition: OutletDefinition) async throws  -> String
     
     /**
      * Per-instance equivalent of the free-function `outlet_verify`.
@@ -4980,6 +5109,39 @@ open func contextMemberRole(handle: ContextHandle, did: String)async  -> String?
             liftFunc: FfiConverterOptionString.lift,
             errorHandler: nil
             
+        )
+}
+    
+    /**
+     * Returns what the context committed of its genesis member `node_list`
+     * (spec 05 §5.12.3.5), the governance state's `node_list` in force, and
+     * `params_hash`, read through
+     * [`read_context_node_lists`](scp_ffi_common::node_list::read_context_node_lists),
+     * as the JSON text of
+     * [`ContextNodeLists::to_json`](scp_ffi_common::node_list::ContextNodeLists::to_json),
+     * which the Swift and Kotlin SDKs decode into their `ContextNodeLists`.
+     *
+     * # Errors
+     *
+     * `ScpError` for a handle of another instance, a bridge with no
+     * supervisor or a suspended one, and the `ContextError` the read
+     * returns: a context this instance does not serve is
+     * `ContextError::ContextNotRegistered`.
+     */
+open func contextNodeList(handle: ContextHandle)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_scp_ffi_uniffi_fn_method_scp_context_node_list(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeContextHandle_lower(handle)
+                )
+            },
+            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeScpError_lift
         )
 }
     
@@ -6547,6 +6709,68 @@ open func nodeStartLocal(dataDir: String, identity: Identity?, passphrase: Strin
 }
     
     /**
+     * Per-instance equivalent of the free-function `outlet_deregister`.
+     *
+     * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
+     * `instance_id` does not match this `SCP`'s.
+     *
+     * A deregistration is an outlet Commit (`05-contexts.md` §5.4
+     * "Registration and its policy", SCP-342), so this validates
+     * `outlet_id`, runs the lifecycle gate, and then refuses with
+     * `SCP-OUTLET-6036` before any lookup, removing nothing.
+     *
+     * # Errors
+     *
+     * `SCP-PERM-3030` for a handle from another instance, `SCP-VALID-*` for
+     * a malformed `outlet_id`, `SCP-OUTLET-6015` when the supervisor does
+     * not report the context `Active`, `SCP-OUTLET-6004` when the spawned
+     * task panics or is cancelled, and otherwise `SCP-OUTLET-6036`.
+     */
+open func outletDeregister(handle: ContextHandle, outletId: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_scp_ffi_uniffi_fn_method_scp_outlet_deregister(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeContextHandle_lower(handle),FfiConverterString.lower(outletId)
+                )
+            },
+            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_void,
+            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_void,
+            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeScpError_lift
+        )
+}
+    
+    /**
+     * The registration terms JSON of outlet `outlet_id` in the handle's
+     * context.
+     *
+     * # Errors
+     *
+     * `SCP-VALID-*` for a malformed `outlet_id`, the errors of
+     * [`Self::outlet_list`], and [`ScpError::Outlet`] with `SCP-OUTLET-6002`
+     * for an outlet the context does not hold.
+     */
+open func outletGet(handle: ContextHandle, outletId: String)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_scp_ffi_uniffi_fn_method_scp_outlet_get(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeContextHandle_lower(handle),FfiConverterString.lower(outletId)
+                )
+            },
+            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeScpError_lift
+        )
+}
+    
+    /**
      * Per-instance equivalent of the free-function `outlet_interface_accept`.
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
@@ -6588,6 +6812,37 @@ open func outletInterfaceExpose(handle: ContextHandle, outletId: String, targetC
             completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
             freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeScpError_lift
+        )
+}
+    
+    /**
+     * The cross-context outlet interfaces the handle's context holds
+     * (`06-*.md` §6.2.0.1), each as the `OutletInterface` JSON that
+     * `outlet_interface_expose` and `outlet_interface_accept` return. Reads
+     * the context actor's interfaces through `Supervisor::outlet_interfaces`.
+     *
+     * # Errors
+     *
+     * `SCP-PERM-3030` for a handle from another instance, `SCP-CTX-2000`
+     * when no supervisor is attached, the supervisor's context error for a
+     * context it does not serve or could not reach, and
+     * [`ScpError::Outlet`] with `SCP-OUTLET-6012` when an interface does not
+     * serialize.
+     */
+open func outletInterfaceList(handle: ContextHandle)async throws  -> [String]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_scp_ffi_uniffi_fn_method_scp_outlet_interface_list(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeContextHandle_lower(handle)
+                )
+            },
+            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceString.lift,
             errorHandler: FfiConverterTypeScpError_lift
         )
 }
@@ -6650,14 +6905,27 @@ open func outletInvoke(handle: ContextHandle, outletId: String, inputJson: Strin
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` or
      * `Identity` whose `instance_id` does not match this `SCP`'s.
+     *
+     * The target is named by its context id (spec 06 §6.2 `target_context`),
+     * not by a handle: the lifecycle gate asks the target's supervisor actor
+     * by that id, and the target's UCAN state takes its ceiling from the role
+     * state that actor returns. The target's outlet registry is the one this
+     * instance holds for the id.
+     *
+     * # Errors
+     *
+     * `SCP-VALID-*` for a malformed `target_context_id`, `SCP-OUTLET-6011`
+     * when the target's actor does not report it `Active` or this instance
+     * holds no handle for it, `SCP-OUTLET-6002` for an outlet the target does
+     * not hold, and the errors of the source gate and the UCAN pipeline.
      */
-open func outletInvokeCrossContext(sourceHandle: ContextHandle, targetHandle: ContextHandle, outletId: String, inputJson: String, identity: Identity, ucanToken: String, chainDepth: UInt8, proofTokens: [String]?)async throws  -> String  {
+open func outletInvokeCrossContext(sourceHandle: ContextHandle, targetContextId: String, outletId: String, inputJson: String, identity: Identity, ucanToken: String, chainDepth: UInt8, proofTokens: [String]?)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_scp_ffi_uniffi_fn_method_scp_outlet_invoke_cross_context(
                     self.uniffiClonePointer(),
-                    FfiConverterTypeContextHandle_lower(sourceHandle),FfiConverterTypeContextHandle_lower(targetHandle),FfiConverterString.lower(outletId),FfiConverterString.lower(inputJson),FfiConverterTypeIdentity_lower(identity),FfiConverterString.lower(ucanToken),FfiConverterUInt8.lower(chainDepth),FfiConverterOptionSequenceString.lower(proofTokens)
+                    FfiConverterTypeContextHandle_lower(sourceHandle),FfiConverterString.lower(targetContextId),FfiConverterString.lower(outletId),FfiConverterString.lower(inputJson),FfiConverterTypeIdentity_lower(identity),FfiConverterString.lower(ucanToken),FfiConverterUInt8.lower(chainDepth),FfiConverterOptionSequenceString.lower(proofTokens)
                 )
             },
             pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
@@ -6704,10 +6972,13 @@ open func outletInvokeCrossContext(sourceHandle: ContextHandle, targetHandle: Co
      * (ADR-049 §3a forward obligation) — it cannot reuse "is hosted here" as
      * the authenticated-principal proof.
      *
-     * The caller/target context-id axes are bound by the instance-affine
-     * handle pre-check: `source_handle` / `target_handle` must have been minted
-     * by THIS bridge instance (a foreign handle is rejected) before the
-     * supervisor membership / outlet-interface gates run.
+     * The caller axis is bound by the instance-affine handle pre-check:
+     * `source_handle` must have been minted by THIS bridge instance (a foreign
+     * handle is rejected). The target axis is bound by the target gate, which
+     * reads `target_context_id` on this instance's supervisor: an id this
+     * instance does not hold is refused with [`ScpError::Context`]
+     * `SCP-OUTLET-6011` before the supervisor membership and outlet-interface
+     * gates run.
      *
      * The receipt's signer-authorization — that the target key is
      * governance-authorized to act for the target context (§6.2.4 "Signer
@@ -6717,7 +6988,7 @@ open func outletInvokeCrossContext(sourceHandle: ContextHandle, targetHandle: Co
      * # Arguments
      *
      * * `source_handle` — The initiating (caller) context handle.
-     * * `target_handle` — The executing (target) context handle.
+     * * `target_context_id` — The executing (target) context, by id.
      * * `caller_did` — The initiator DID (bound to the bridge principal).
      * * `outlet_registration_id` — The outlet to invoke across the interface.
      * * `input_json` — Outlet input as a JSON string (schema-checked
@@ -6746,26 +7017,63 @@ open func outletInvokeCrossContext(sourceHandle: ContextHandle, targetHandle: Co
      * overlapped an in-flight saga — §5.15.4). Returns [`ScpError::Validation`]
      * if an id/DID/outlet-id is malformed or `asserted_nonce_hex` does not
      * decode to 16 bytes, and [`ScpError::Outlet`] if `input_json` is not valid
-     * JSON. Returns [`ScpError::Outlet`] with `SCP-OUTLET-6010` (caller
-     * context) or `SCP-OUTLET-6011` (target context) and the text "context is
-     * not active" when that context's supervisor actor does not report
-     * `Active`, when no actor serves it, or when either read fails.
+     * JSON. Returns [`ScpError::Outlet`] `SCP-OUTLET-6010` for the caller
+     * context and [`ScpError::Context`] `SCP-OUTLET-6011` for the target
+     * context, with the text "context is not active", when that context's
+     * supervisor actor does not report `Active`, when no actor of this
+     * instance serves it, or when either read fails; and
+     * [`ScpError::Context`] `SCP-OUTLET-6011` when this instance holds no
+     * context handle for the target id.
      *
      * See spec §6.2.4 and ADR-049 §3a.
      */
-open func outletInvokeCrossContextSaga(sourceHandle: ContextHandle, targetHandle: ContextHandle, callerDid: String, outletRegistrationId: String, inputJson: String, assertedNonceHex: String, timestampMs: UInt64, chainDepth: UInt8, ucanProofId: String?)async throws  -> SagaResult  {
+open func outletInvokeCrossContextSaga(sourceHandle: ContextHandle, targetContextId: String, callerDid: String, outletRegistrationId: String, inputJson: String, assertedNonceHex: String, timestampMs: UInt64, chainDepth: UInt8, ucanProofId: String?)async throws  -> SagaResult  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_scp_ffi_uniffi_fn_method_scp_outlet_invoke_cross_context_saga(
                     self.uniffiClonePointer(),
-                    FfiConverterTypeContextHandle_lower(sourceHandle),FfiConverterTypeContextHandle_lower(targetHandle),FfiConverterString.lower(callerDid),FfiConverterString.lower(outletRegistrationId),FfiConverterString.lower(inputJson),FfiConverterString.lower(assertedNonceHex),FfiConverterUInt64.lower(timestampMs),FfiConverterUInt8.lower(chainDepth),FfiConverterOptionString.lower(ucanProofId)
+                    FfiConverterTypeContextHandle_lower(sourceHandle),FfiConverterString.lower(targetContextId),FfiConverterString.lower(callerDid),FfiConverterString.lower(outletRegistrationId),FfiConverterString.lower(inputJson),FfiConverterString.lower(assertedNonceHex),FfiConverterUInt64.lower(timestampMs),FfiConverterUInt8.lower(chainDepth),FfiConverterOptionString.lower(ucanProofId)
                 )
             },
             pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
             completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
             freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeSagaResult_lift,
+            errorHandler: FfiConverterTypeScpError_lift
+        )
+}
+    
+    /**
+     * The outlets the handle's context holds, each as the JSON of its
+     * `OutletRegistrationTerms`, in the commit order of their
+     * `OutletRegistered` leaves (`05-contexts.md` §5.4 "Registration and its
+     * policy"). Reads the context actor's registry through
+     * `Supervisor::registered_outlets`.
+     *
+     * # Errors
+     *
+     * `SCP-PERM-3030` for a handle from another instance, `SCP-CTX-2000`
+     * when no supervisor is attached, the supervisor's context error (by
+     * `classify_context_error`) for a context it does not serve, could not
+     * reach, or that is not `Active` (`SCP-CTX-2001`), and
+     * [`ScpError::Outlet`] with `SCP-OUTLET-6001` when a registration does
+     * not serialize. Each entry carries `registered_at` as a decimal string
+     * (`scp_ffi_common::outlet_terms::outlet_terms_json`).
+     */
+open func outletList(handle: ContextHandle)async throws  -> [String]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_scp_ffi_uniffi_fn_method_scp_outlet_list(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeContextHandle_lower(handle)
+                )
+            },
+            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceString.lift,
             errorHandler: FfiConverterTypeScpError_lift
         )
 }
@@ -7082,7 +7390,7 @@ open func outletStreamVerifyChunkSignature(chunkBytes: Data, operatorPk: Data, c
      * returned `saga_id`.
      *
      * The invocation UCAN is validated ONCE at open via the full 11-step
-     * ADR-016 pipeline against the TARGET context B (`target_handle`).
+     * ADR-016 pipeline against the TARGET context B (`target_context_id`).
      * `caller_did` is bound to this bridge instance's channel-authenticated
      * principal (§6.2.4) and must be a member of `source_handle`'s context — a
      * mismatch returns `ScpError::SagaAborted` (SCP-SAGA-13050) BEFORE the saga
@@ -7095,15 +7403,18 @@ open func outletStreamVerifyChunkSignature(chunkBytes: Data, operatorPk: Data, c
      * binding fails; `ScpError::Permission` if authorization fails; a saga
      * terminal error (`SagaAborted` / `SagaNeedsRepair` / `SagaBusy`) if the
      * Prepare/Commit-transition is rejected; `ScpError::Validation` if an
-     * id/DID/outlet-id is malformed or `asserted_nonce_hex` is not 16 bytes.
+     * id/DID/outlet-id is malformed or `asserted_nonce_hex` is not 16 bytes;
+     * `ScpError::Context` `SCP-OUTLET-6011` if the supervisor of this
+     * instance does not report `target_context_id` `Active`, no actor of this
+     * instance serves it, or this instance holds no context handle for it.
      */
-open func outletStreamingSagaOpen(sourceHandle: ContextHandle, targetHandle: ContextHandle, callerDid: String, outletRegistrationId: String, inputJson: String, assertedNonceHex: String, timestampMs: UInt64, chainDepth: UInt8, authority: OutletStreamAuthority, timeoutMs: UInt32?, estimatedChunkCount: UInt32?)async throws  -> String  {
+open func outletStreamingSagaOpen(sourceHandle: ContextHandle, targetContextId: String, callerDid: String, outletRegistrationId: String, inputJson: String, assertedNonceHex: String, timestampMs: UInt64, chainDepth: UInt8, authority: OutletStreamAuthority, timeoutMs: UInt32?, estimatedChunkCount: UInt32?)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_scp_ffi_uniffi_fn_method_scp_outlet_streaming_saga_open(
                     self.uniffiClonePointer(),
-                    FfiConverterTypeContextHandle_lower(sourceHandle),FfiConverterTypeContextHandle_lower(targetHandle),FfiConverterString.lower(callerDid),FfiConverterString.lower(outletRegistrationId),FfiConverterString.lower(inputJson),FfiConverterString.lower(assertedNonceHex),FfiConverterUInt64.lower(timestampMs),FfiConverterUInt8.lower(chainDepth),FfiConverterTypeOutletStreamAuthority_lower(authority),FfiConverterOptionUInt32.lower(timeoutMs),FfiConverterOptionUInt32.lower(estimatedChunkCount)
+                    FfiConverterTypeContextHandle_lower(sourceHandle),FfiConverterString.lower(targetContextId),FfiConverterString.lower(callerDid),FfiConverterString.lower(outletRegistrationId),FfiConverterString.lower(inputJson),FfiConverterString.lower(assertedNonceHex),FfiConverterUInt64.lower(timestampMs),FfiConverterUInt8.lower(chainDepth),FfiConverterTypeOutletStreamAuthority_lower(authority),FfiConverterOptionUInt32.lower(timeoutMs),FfiConverterOptionUInt32.lower(estimatedChunkCount)
                 )
             },
             pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
@@ -7175,6 +7486,43 @@ open func outletStreamingSagaRecoverTruncatedClose(sagaId: String, callerDid: St
             completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_void,
             freeFunc: ffi_scp_ffi_uniffi_rust_future_free_void,
             liftFunc: { $0 },
+            errorHandler: FfiConverterTypeScpError_lift
+        )
+}
+    
+    /**
+     * Per-instance equivalent of the free-function `outlet_update`.
+     *
+     * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
+     * `instance_id` does not match this `SCP`'s.
+     *
+     * An update changes a registration, so it needs the outlet Commit and
+     * the operator signature [`Self::outlet_register`] needs (`05-contexts.md`
+     * §5.4 "Registration and its policy", SCP-342). This converts and
+     * validates the definition as `outlet_register` does, runs the lifecycle
+     * gate and the registrant's capability check, and then refuses with
+     * `SCP-OUTLET-6036` before any name lookup, changing nothing.
+     *
+     * # Errors
+     *
+     * `SCP-PERM-3030` for a handle from another instance, `SCP-VALID-*` for
+     * a malformed definition, `SCP-OUTLET-6003` when the supervisor does not
+     * report the context `Active`, `SCP-OUTLET-6001` when the registration
+     * check refuses, and otherwise `SCP-OUTLET-6036`.
+     */
+open func outletUpdate(handle: ContextHandle, definition: OutletDefinition)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_scp_ffi_uniffi_fn_method_scp_outlet_update(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeContextHandle_lower(handle),FfiConverterTypeOutletDefinition_lower(definition)
+                )
+            },
+            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
             errorHandler: FfiConverterTypeScpError_lift
         )
 }
@@ -10510,6 +10858,17 @@ public struct ContextParams {
      * `SCP-VALID-7000`.
      */
     public var pseudonymRotation: PseudonymRotationPolicy?
+    /**
+     * The genesis member `node_list` (spec 05 §5.12.3.5) as the JSON text
+     * of `null` or of an object of exactly `entries` and `bootstrap`, each
+     * an array of node URL strings, as `consequence_rules_json` carries its
+     * rules. `None` founds a context whose member is `null`. Text that is
+     * not that JSON fails the create with `SCP-VALID-7000`, and a list that
+     * breaks a rule of spec 09 §9.6.3 "The record" with the rule's code,
+     * `SCP-VALID-7160` to `SCP-VALID-7169`, before any key is generated.
+     * The Swift and Kotlin SDKs encode their `ContextNodeList` here.
+     */
+    public var nodeListJson: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -10594,7 +10953,17 @@ public struct ContextParams {
          * set policy must name at least one trigger, and a set
          * `interval_secs` must be at least 600; otherwise the create fails with
          * `SCP-VALID-7000`.
-         */pseudonymRotation: PseudonymRotationPolicy?) {
+         */pseudonymRotation: PseudonymRotationPolicy?, 
+        /**
+         * The genesis member `node_list` (spec 05 §5.12.3.5) as the JSON text
+         * of `null` or of an object of exactly `entries` and `bootstrap`, each
+         * an array of node URL strings, as `consequence_rules_json` carries its
+         * rules. `None` founds a context whose member is `null`. Text that is
+         * not that JSON fails the create with `SCP-VALID-7000`, and a list that
+         * breaks a rule of spec 09 §9.6.3 "The record" with the rule's code,
+         * `SCP-VALID-7160` to `SCP-VALID-7169`, before any key is generated.
+         * The Swift and Kotlin SDKs encode their `ContextNodeList` here.
+         */nodeListJson: String? = nil) {
         self.mode = mode
         self.ceiling = ceiling
         self.ceilingPolicy = ceilingPolicy
@@ -10613,6 +10982,7 @@ public struct ContextParams {
         self.allowAutomaticAccessRevocation = allowAutomaticAccessRevocation
         self.capabilityRequirementsJson = capabilityRequirementsJson
         self.pseudonymRotation = pseudonymRotation
+        self.nodeListJson = nodeListJson
     }
 }
 
@@ -10677,6 +11047,9 @@ extension ContextParams: Equatable, Hashable {
         if lhs.pseudonymRotation != rhs.pseudonymRotation {
             return false
         }
+        if lhs.nodeListJson != rhs.nodeListJson {
+            return false
+        }
         return true
     }
 
@@ -10699,6 +11072,7 @@ extension ContextParams: Equatable, Hashable {
         hasher.combine(allowAutomaticAccessRevocation)
         hasher.combine(capabilityRequirementsJson)
         hasher.combine(pseudonymRotation)
+        hasher.combine(nodeListJson)
     }
 }
 
@@ -10728,7 +11102,8 @@ public struct FfiConverterTypeContextParams: FfiConverterRustBuffer {
                 consequenceRulesJson: FfiConverterOptionString.read(from: &buf), 
                 allowAutomaticAccessRevocation: FfiConverterBool.read(from: &buf), 
                 capabilityRequirementsJson: FfiConverterOptionString.read(from: &buf), 
-                pseudonymRotation: FfiConverterOptionTypePseudonymRotationPolicy.read(from: &buf)
+                pseudonymRotation: FfiConverterOptionTypePseudonymRotationPolicy.read(from: &buf), 
+                nodeListJson: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -10751,6 +11126,7 @@ public struct FfiConverterTypeContextParams: FfiConverterRustBuffer {
         FfiConverterBool.write(value.allowAutomaticAccessRevocation, into: &buf)
         FfiConverterOptionString.write(value.capabilityRequirementsJson, into: &buf)
         FfiConverterOptionTypePseudonymRotationPolicy.write(value.pseudonymRotation, into: &buf)
+        FfiConverterOptionString.write(value.nodeListJson, into: &buf)
     }
 }
 
@@ -17372,7 +17748,9 @@ public enum FfiTlsMode {
      */
     case plaintext
     /**
-     * TLS terminated in front of the node.
+     * TLS terminated in front of the node. The terminator's operator
+     * configures it to require X25519MLKEM768 (`09-security-model.md`
+     * §9.13), because the node takes no part in the client's handshake.
      */
     case terminated
 }
@@ -23323,6 +23701,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_member_role() != 16382) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_node_list() != 53180) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_reconnect() != 16281) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -23518,10 +23899,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_node_start_local() != 37328) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_deregister() != 42084) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_get() != 49524) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_interface_accept() != 73) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_interface_expose() != 3812) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_interface_list() != 61743) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_interface_revoke() != 18966) {
@@ -23530,10 +23920,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_invoke() != 47804) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_invoke_cross_context() != 45495) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_invoke_cross_context() != 8006) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_invoke_cross_context_saga() != 6751) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_invoke_cross_context_saga() != 63936) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_list() != 24583) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_register() != 40641) {
@@ -23569,13 +23962,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_stream_verify_chunk_signature() != 15888) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_streaming_saga_open() != 34415) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_streaming_saga_open() != 24401) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_streaming_saga_poll_next() != 45714) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_streaming_saga_recover_truncated_close() != 47469) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_update() != 39028) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_verify() != 19005) {

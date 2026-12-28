@@ -9,6 +9,12 @@ inputs:
     description: The toolchain file whose channel to install, relative to the workspace.
     required: false
     default: rust-toolchain.toml
+  directory:
+    description: >-
+      The directory whose cargo commands compile on it, relative to the workspace. Empty is the
+      toolchain file's own.
+    required: false
+    default: ""
   components:
     description: >-
       Components beyond the minimal profile's rustc, cargo and rust-std, comma-separated
@@ -24,10 +30,23 @@ inputs:
 runs:
   using: composite
   steps:
+    # ./.github/actions/crate-snapshot started it, in a job that restores in the background.
+    # install.sh then finds the toolchain in place and adds only what it lacks.
+    - name: Wait for main's copy of the toolchain
+      if: env.TOOLCHAIN_RESTORE_STARTED == inputs.toolchain-file
+      shell: bash
+      run: python3 scripts/ci-crate-snapshot.py finish-toolchain
     - name: Install the pinned Rust toolchain
       shell: bash
       env:
         TOOLCHAIN_FILE: ${{ inputs.toolchain-file }}
         COMPONENTS: ${{ inputs.components }}
         TARGETS: ${{ inputs.targets }}
-      run: bash "$GITHUB_ACTION_PATH/install.sh" "$TOOLCHAIN_FILE" "$COMPONENTS" "$TARGETS"
+        DIRECTORY: ${{ inputs.directory }}
+      run: bash "$GITHUB_ACTION_PATH/install.sh" "$TOOLCHAIN_FILE" "$COMPONENTS" "$TARGETS" "$DIRECTORY"
+    # A workflow that ships what it compiles does not set the variable. Cargo starts the
+    # program directly, which Windows cannot do with a shell script.
+    - name: Compile our own crates with several rustc threads
+      if: env.CI_RUSTC_THREADS != '' && runner.os != 'Windows'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/use-rustc-threads.sh"

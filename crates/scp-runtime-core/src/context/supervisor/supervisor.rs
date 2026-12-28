@@ -6022,7 +6022,9 @@ impl Supervisor {
             QueriesCommand::LocalPseudonym { ref context_id, .. }
             | QueriesCommand::LocalRoutingIds { ref context_id, .. }
             | QueriesCommand::GetBroadcastKeyForLocalAuthor { ref context_id, .. }
-            | QueriesCommand::GetCapabilityRequirements { ref context_id, .. } => {
+            | QueriesCommand::GetCapabilityRequirements { ref context_id, .. }
+            | QueriesCommand::RegisteredOutlets { ref context_id, .. }
+            | QueriesCommand::OutletInterfaces { ref context_id, .. } => {
                 let err = self
                     .lookup_miss_error(context_id, format!("context not registered: {context_id}"));
                 reply_with_error(cmd, err);
@@ -14709,6 +14711,73 @@ impl Supervisor {
         }
     }
 
+    /// Returns the outlets `context_id` holds, in the commit order of their
+    /// `OutletRegistered` leaves (spec 05 §5.4 "Registration and its
+    /// policy"). Routes through the context's actor mailbox.
+    ///
+    /// # Errors
+    ///
+    /// - [`ContextError::ContextNotRegistered`] when the supervisor serves no
+    ///   context for `context_id`.
+    /// - [`ContextError::ContextPoisoned`] / [`ContextError::ActorCrashed`]
+    ///   for a poisoned or respawning context (ADR-049 §10).
+    /// - [`ContextError::ActorBusy`] when the actor's mailbox send or reply
+    ///   timed out.
+    pub async fn registered_outlets(
+        &self,
+        context_id: &str,
+    ) -> Result<Vec<scp_protocol::context::outlets::OutletRegistrationTerms>, ContextError> {
+        let Some(actor) = self.lookup(context_id) else {
+            return Err(
+                self.lookup_miss_error(context_id, format!("context not registered: {context_id}"))
+            );
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let cmd = ContextCommand::Queries(QueriesCommand::RegisteredOutlets {
+            context_id: context_id.to_owned(),
+            reply: tx,
+        });
+        Self::dispatch_via_mailbox(&actor, cmd).await?;
+        match bounded_reply_await(rx).await {
+            Ok(answer) => answer,
+            Err(reply_error) => Err(ContextError::ActorBusy(format!(
+                "context '{context_id}' has a live actor that did not answer a \
+                 registered-outlets read: {reply_error:?}"
+            ))),
+        }
+    }
+
+    /// Returns the cross-context outlet interfaces `context_id` holds (spec 06
+    /// §6.2.0.1), each with its two approval flags. Routes through the
+    /// context's actor mailbox.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::registered_outlets`].
+    pub async fn outlet_interfaces(
+        &self,
+        context_id: &str,
+    ) -> Result<Vec<scp_protocol::context::outlets::interface::OutletInterface>, ContextError> {
+        let Some(actor) = self.lookup(context_id) else {
+            return Err(
+                self.lookup_miss_error(context_id, format!("context not registered: {context_id}"))
+            );
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let cmd = ContextCommand::Queries(QueriesCommand::OutletInterfaces {
+            context_id: context_id.to_owned(),
+            reply: tx,
+        });
+        Self::dispatch_via_mailbox(&actor, cmd).await?;
+        match bounded_reply_await(rx).await {
+            Ok(answer) => answer,
+            Err(reply_error) => Err(ContextError::ActorBusy(format!(
+                "context '{context_id}' has a live actor that did not answer an \
+                 outlet-interfaces read: {reply_error:?}"
+            ))),
+        }
+    }
+
     /// Drains and returns every event currently buffered for
     /// `context_id` via the actor mailbox.
     ///
@@ -18363,6 +18432,39 @@ impl Supervisor {
         })?
     }
 
+    /// Replaces the list in force of `context_id`, the `node_list` of its
+    /// current parameters, via the actor mailbox — test-only, while no
+    /// production path executes `SetNodeList` (spec 09 §9.6.3, "The list and
+    /// its change"). The genesis `c` keeps the list the context was founded
+    /// with.
+    ///
+    /// Gated behind the `testing` feature — never compiled into production
+    /// builds, never reachable from any FFI bridge.
+    ///
+    /// # Errors
+    ///
+    /// - [`ContextError::ContextNotActive`] if the context is inactive.
+    /// - [`ContextError::TransportFailed`] if the actor reply channel closes.
+    #[cfg(feature = "testing")]
+    pub async fn test_set_node_list(
+        &self,
+        context_id: &str,
+        node_list: Option<scp_protocol::node::governed_list::NodeList>,
+    ) -> Result<(), ContextError> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let cmd = MessagingCommand::TestSetNodeList {
+            context_id: context_id.to_owned(),
+            node_list: node_list.map(Box::new),
+            reply: tx,
+        };
+        self.dispatch_command(context_id, cmd).await?;
+        bounded_reply_await(rx).await.map_err(|_| {
+            ContextError::TransportFailed(
+                "Supervisor::test_set_node_list — actor reply channel closed".to_owned(),
+            )
+        })?
+    }
+
     /// Answers a §9.16.2 sender-key PULL request on the OWNED actor crypto state
     /// via the actor mailbox — test-only (ADR-049 PR-7 / SCP-CRYPTOMOVE-001).
     ///
@@ -19437,6 +19539,8 @@ impl Supervisor {
             QueriesCommand::ReadContextState { context_id, .. }
             | QueriesCommand::LocalPseudonym { context_id, .. }
             | QueriesCommand::GetCapabilityRequirements { context_id, .. }
+            | QueriesCommand::RegisteredOutlets { context_id, .. }
+            | QueriesCommand::OutletInterfaces { context_id, .. }
             | QueriesCommand::LocalRoutingIds { context_id, .. }
             | QueriesCommand::GetBroadcastKeyForLocalAuthor { context_id, .. }
             | QueriesCommand::MemberCount { context_id, .. }
@@ -19805,6 +19909,20 @@ fn reply_with_soft_default(cmd: QueriesCommand) {
                 "context not registered: {context_id}"
             ))));
         }
+        // No soft default exists: an empty list would claim the context holds
+        // no outlet or interface, so a misrouted read fails closed.
+        QueriesCommand::RegisteredOutlets { reply, context_id } => {
+            debug_assert!(false, "hard-error variant routed through soft-default path");
+            let _ = reply.send(Err(ContextError::ContextNotRegistered(format!(
+                "context not registered: {context_id}"
+            ))));
+        }
+        QueriesCommand::OutletInterfaces { reply, context_id } => {
+            debug_assert!(false, "hard-error variant routed through soft-default path");
+            let _ = reply.send(Err(ContextError::ContextNotRegistered(format!(
+                "context not registered: {context_id}"
+            ))));
+        }
         // Legacy `member_count` returns `None` on unknown context.
         QueriesCommand::MemberCount { reply, .. } => {
             let _ = reply.send(Ok(None));
@@ -19910,6 +20028,12 @@ fn reply_with_error(cmd: QueriesCommand, err: ContextError) {
             let _ = reply.send(Err(err));
         }
         QueriesCommand::GetCapabilityRequirements { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        QueriesCommand::RegisteredOutlets { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        QueriesCommand::OutletInterfaces { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         #[cfg(feature = "testing")]

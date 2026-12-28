@@ -13,8 +13,8 @@
 //! (`pseudonymize_did`) in-module in `scp-protocol`, V25 (access-key
 //! `build_hpke_info`) in-module in `scp-runtime`, V32 and V33 in
 //! `scp-event-log/tests/test_vectors.rs`, V35 in `scp-protocol`'s
-//! `sender_keys/broadcast.rs`, V36 in `scp-client-wasm`, and V41 and V42 in
-//! `scp-crypto`.
+//! `sender_keys/broadcast.rs`, V36 in `scp-client-wasm`, V41, V42 and V153
+//! in `scp-crypto`, and V154 in-module in `scp-crypto` and `scp-protocol`.
 
 #![allow(
     clippy::unwrap_used,
@@ -2184,4 +2184,33 @@ fn vector_149_key_destruction_signature() {
         absent.as_bytes(),
         "149b719da7b9ad6d1ccbed6a0bc6fac19bf2ff7ca991f81750d032478811d5860cc093a186c29f8ee93b78fb7080af82978cc932c94b926294c9e26c38f33a0d",
     );
+}
+
+// ---------------------------------------------------------------------------
+// §25.43 Post-quantum primitive vectors
+// ---------------------------------------------------------------------------
+
+/// Vector 155: `wrapping_key_id` of Vector 154's `pkRm`,
+/// `SHA-256("SCP-WRAPPING-KEY-ID-V1:" ‖ BE16(0x0051) ‖ public_key)` over the
+/// 1,665-byte key (`09-security-model.md` §9.5). The production function and
+/// the printed preimage head hashed with `pkRm` give the printed value.
+#[test]
+fn vector_155_wrapping_key_id() {
+    use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
+    use scp_crypto::mlkem1024p384::testing::{PK_RM, hex_bytes};
+    use scp_protocol::crypto::hpke::mlkem1024p384::{WrappingKeyId, wrapping_key_id};
+
+    const PREIMAGE_HEAD: &str = "5343502d5752415050494e472d4b45592d49442d56313a0051";
+    const EXPECTED: &str = "a5aed69afdd344a7493191fd396ab7558124393ba2e760700e898db6e77b294a";
+
+    let pk_rm = hex_bytes(PK_RM).unwrap();
+    let key = MlKem1024P384PublicKey::from_bytes(&pk_rm).unwrap();
+    let id = wrapping_key_id(&key);
+    assert_eq!(hex::encode(id.as_bytes()), EXPECTED);
+
+    let mut preimage = hex::decode(PREIMAGE_HEAD).unwrap();
+    preimage.extend_from_slice(&pk_rm);
+    assert_eq!(preimage.len(), 1690);
+    let digest: [u8; 32] = Sha256::digest(&preimage).into();
+    assert_eq!(id, WrappingKeyId::from_bytes(digest));
 }

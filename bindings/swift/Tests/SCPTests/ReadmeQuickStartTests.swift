@@ -76,6 +76,27 @@ final class ReadmeQuickStartTests: XCTestCase {
         try assertCopyMatchesReadme(copyFile: "ReadmeErrorHandling.swift", heading: "Error Handling")
     }
 
+    func testNodeListCopyMatchesTheReadmeBlock() throws {
+        try assertCopyMatchesReadme(copyFile: "ReadmeNodeList.swift", heading: "Founding a Context with a Node List")
+    }
+
+    /// The README function returns the code only from its
+    /// `catch ScpError.Validation` clause, so `SCP-VALID-7160` proves the
+    /// two-entry list was refused by the count rule.
+    func testReadmeNodeListFoundsAndRefuses() async throws {
+        let scp = try SCP(storage: .inMemory)
+        let identity = try await createInMemoryIdentity(scp)
+        let (read, code) = try await foundWithNodeList(scp: scp, identity: identity)
+        XCTAssertEqual(read.genesis?.entries.count, 3)
+        XCTAssertEqual(read.inForce, read.genesis)
+        XCTAssertEqual(code, "SCP-VALID-7160")
+        try await scp.shutdown(timeoutMillis: 1000)
+    }
+
+    func testOutletsCopyMatchesTheReadmeBlock() throws {
+        try assertCopyMatchesReadme(copyFile: "ReadmeOutlets.swift", heading: "Outlets")
+    }
+
     /// XCTest runs these methods serially, and the variables are restored
     /// before the method returns.
     func testReadmeQuickStartRuns() async throws {

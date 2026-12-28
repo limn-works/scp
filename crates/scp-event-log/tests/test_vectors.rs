@@ -557,7 +557,21 @@ async fn vector_33_checkpoint_root_equals_tree_root() {
 
 use scp_event_log::leaf::{self, Actor, ContextLeafInputs, SigningKeyId};
 
-const SPEC_25: &str = include_str!("../../../.docs/specs/25-test-vectors.md");
+/// The repository root.
+fn workspace_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("scp-event-log sits at crates/scp-event-log")
+        .to_path_buf()
+}
+
+/// Spec 25's text, read when the test runs, because CI runs `main`'s compiled
+/// tests on a change that edits only specs.
+static SPEC_25: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    std::fs::read_to_string(workspace_root().join(".docs/specs/25-test-vectors.md"))
+        .expect("spec 25 is readable")
+});
 
 /// Returns the values of Vector 124's code block, keyed by label. A label
 /// line is `label: value` or `label (N bytes):`, and each indented line after

@@ -23,7 +23,7 @@
 //! See ADR-037 in `.docs/adrs/phase-2.md` for the transport binding design.
 //! See SCP-262 in `.docs/prds/transport-expansion.json` for the story.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -374,8 +374,17 @@ async fn datagram_recv_loop<S: BlobStorage + 'static>(
     };
 
     let mut buf = vec![0u8; ctx.listener_config.recv_buffer_size];
+    let mut backlog = Backlog::new();
 
     loop {
+        if let Some((datagram, remote_addr)) = backlog.pop_front() {
+            if token.is_cancelled() {
+                break;
+            }
+            dispatch_datagram(&ctx, datagram, remote_addr, &mut backlog).await;
+            continue;
+        }
+
         let recv_result = tokio::select! {
             biased;
             () = token.cancelled() => {
@@ -394,8 +403,41 @@ async fn datagram_recv_loop<S: BlobStorage + 'static>(
         };
 
         let datagram = buf[..n].to_vec();
-        dispatch_datagram(&ctx, datagram, remote_addr).await;
+        dispatch_datagram(&ctx, datagram, remote_addr, &mut backlog).await;
     }
+}
+
+/// Datagrams taken off the main socket and not yet dispatched, oldest first.
+type Backlog = VecDeque<(Vec<u8>, SocketAddr)>;
+
+/// The most datagrams [`take_datagrams_of`] leaves in the backlog. Later ones stay
+/// in the kernel's receive buffer, which drops what it cannot hold.
+const MAX_BACKLOG: usize = 64;
+
+/// Takes the datagrams of `remote_addr` that already reached the main socket, in
+/// order, and leaves those of other clients in `backlog`.
+///
+/// A `ClientHello` larger than one DTLS record arrives as several datagrams:
+/// OpenSSL 4.1 sends one of about 1.6 kB in seven. Those that arrive before the
+/// client's own socket is connected are queued on the main socket.
+fn take_datagrams_of<S: BlobStorage + 'static>(
+    ctx: &DispatchCtx<S>,
+    remote_addr: SocketAddr,
+    backlog: &mut Backlog,
+) -> VecDeque<Vec<u8>> {
+    let mut buf = vec![0u8; ctx.listener_config.recv_buffer_size];
+    // `WouldBlock` means the queue is empty; any other error shows again on the
+    // receive loop's next `recv_from`, which logs it.
+    while backlog.len() < MAX_BACKLOG
+        && let Ok((n, from)) = ctx.socket.try_recv_from(&mut buf)
+    {
+        backlog.push_back((buf[..n].to_vec(), from));
+    }
+    let (own, others): (Backlog, Backlog) = std::mem::take(backlog)
+        .into_iter()
+        .partition(|(_, from)| *from == remote_addr);
+    *backlog = others;
+    own.into_iter().map(|(datagram, _)| datagram).collect()
 }
 
 /// The content type of a DTLS handshake record (RFC 5246 §6.2.1), the first byte of
@@ -408,6 +450,7 @@ async fn dispatch_datagram<S: BlobStorage + 'static>(
     ctx: &DispatchCtx<S>,
     datagram: Vec<u8>,
     remote_addr: SocketAddr,
+    backlog: &mut Backlog,
 ) {
     // Rate-limit per IP (shared across all transports).
     if !ctx.rate_limiter.check(remote_addr.ip()).await {
@@ -430,7 +473,7 @@ async fn dispatch_datagram<S: BlobStorage + 'static>(
         // New client -- attempt DTLS accept. `handle_new_client` checks the
         // session limit and inserts the session under a single write lock,
         // preventing TOCTOU on the limit check.
-        if !handle_new_client(ctx, datagram, remote_addr).await {
+        if !handle_new_client(ctx, datagram, remote_addr, backlog).await {
             return;
         }
         // After successful DTLS accept, the session is now running its own
@@ -461,17 +504,17 @@ async fn dispatch_datagram<S: BlobStorage + 'static>(
 /// routes datagrams from a connected client to the connected socket (which
 /// has higher routing priority than the unconnected main socket).
 ///
-/// The initial `ClientHello` was already consumed from the main socket.
-/// DTLS has built-in retransmission: the client will retransmit the
-/// `ClientHello` after a timeout (typically 1 second). The retransmitted
-/// `ClientHello` is routed by the kernel to the per-client connected
-/// socket, allowing the DTLS accept to proceed.
+/// The main socket already received the start of the `ClientHello`, so the accept
+/// is given every datagram of the client that reached that socket and answers at
+/// once. Once the per-client socket is connected, the kernel routes the client's
+/// later datagrams to it.
 ///
 /// Returns `true` if the DTLS session was successfully established.
 async fn handle_new_client<S: BlobStorage + 'static>(
     ctx: &DispatchCtx<S>,
-    _initial_datagram: Vec<u8>,
+    client_hello: Vec<u8>,
     remote_addr: SocketAddr,
+    backlog: &mut Backlog,
 ) -> bool {
     // Check global session limit using atomic counter to avoid TOCTOU.
     // We include pending (mid-handshake) sessions in the count so that
@@ -541,12 +584,13 @@ async fn handle_new_client<S: BlobStorage + 'static>(
         }
     };
 
+    let mut received = take_datagrams_of(ctx, remote_addr, backlog);
+    received.push_front(client_hello);
+
     let ssl_ctx = ctx.ssl_ctx.clone();
 
     // Perform DTLS accept on the per-client socket (blocking).
-    // The client will retransmit the ClientHello (DTLS retransmission),
-    // which is now routed to this connected socket by the kernel.
-    let dtls = match AsyncDtlsSession::accept(ssl_ctx, client_socket).await {
+    let dtls = match AsyncDtlsSession::accept(ssl_ctx, client_socket, received).await {
         Ok(session) => session,
         Err(e) => {
             debug!(remote = %remote_addr, error = %e, "DTLS accept failed for new client");
@@ -1299,26 +1343,13 @@ mod tests {
     /// links. Loopback tests are the opposite regime and need a shorter,
     /// fail-fast timeout, but it cannot be made arbitrarily short.
     ///
-    /// The listener deliberately discards the first `ClientHello` (consumed on
-    /// the main socket) and relies on the client's DTLS retransmission to drive
-    /// the handshake on the per-client connected socket. OpenSSL's blocking
-    /// DTLS handshake only retransmits *after* a blocking `recv` returns: with a
-    /// plain `UdpSocket` it cannot fire its retransmission timer mid-`recv`, so
-    /// the client's first `recv` necessarily blocks for the **full** read
-    /// timeout before the retransmission is sent and the server responds. The
-    /// read timeout is therefore a hard floor on handshake latency, and it MUST
-    /// exceed OpenSSL's ~1 s DTLS1.2 initial retransmission interval — set it
-    /// below that and the `recv` times out and OpenSSL aborts the handshake with
-    /// "a nonblocking read call would have blocked" before any retransmission
-    /// happens, so *every* attempt fails (verified empirically: 400 ms fails
-    /// every time; 1.05 s succeeds in ~1.05 s; 1.5 s succeeds in ~1.5 s).
-    ///
-    /// 1.5 s keeps a comfortable margin over the ~1 s floor to absorb scheduling
-    /// jitter under heavy CI parallelism, while bounding the cost of a misrouted
-    /// attempt (one that blocks the full timeout, then fails) so the retry below
-    /// can land on the correct socket within a couple of seconds instead of the
-    /// ~150 s a single 10 s-timeout attempt could compound to. The production
-    /// timeout is unchanged.
+    /// The listener answers the first `ClientHello`, so a handshake whose
+    /// datagrams all reach the right socket takes milliseconds. A misrouted one
+    /// waits out this timeout, and `OpenSSL` then sends its flight again. The
+    /// timeout MUST exceed OpenSSL's ~1 s DTLS1.2 initial retransmission
+    /// interval: below that the `recv` times out before a retransmission is due
+    /// and `OpenSSL` aborts the handshake with "a nonblocking read call would
+    /// have blocked".
     const TEST_DTLS_RECV_TIMEOUT: Duration = Duration::from_millis(1500);
 
     /// Hard ceiling on a single handshake attempt.
@@ -1345,7 +1376,7 @@ mod tests {
     /// Retries the full handshake to absorb kernel UDP routing races on
     /// localhost: when many test listeners run concurrently, the `SO_REUSEPORT`
     /// reuseport group that the listener uses for per-client DTLS multiplexing
-    /// can deliver a retransmitted `ClientHello` to the wrong socket. Each
+    /// can deliver a handshake datagram to the wrong socket. Each
     /// attempt uses a short read timeout (`TEST_DTLS_RECV_TIMEOUT`) and a hard
     /// wall-clock ceiling (`TEST_DTLS_ATTEMPT_TIMEOUT`) so a misrouted attempt
     /// fails fast and is retried, rather than blocking on the production 10 s
@@ -1696,6 +1727,52 @@ mod tests {
             matches!(resp, RelayMessage::Pong { .. }),
             "unexpected: {resp:?}"
         );
+        handle.shutdown();
+    }
+
+    /// Connects as the production client does, which sends its `ClientHello` again
+    /// only after a 10 s read timeout, so a listener that discarded any datagram of
+    /// the first one would hold the connect that long.
+    async fn connect_on_the_first_hello(ctx: SslContext, addr: SocketAddr) -> AsyncDtlsSession {
+        tokio::time::timeout(Duration::from_secs(5), AsyncDtlsSession::connect(ctx, addr))
+            .await
+            .expect("the connect must not wait for a retransmission")
+            .expect("the handshake succeeds")
+    }
+
+    #[tokio::test]
+    async fn the_first_client_hello_opens_the_session() {
+        let (handle, addr, _storage) = start_test_listener().await;
+        let client = connect_on_the_first_hello(build_test_client_ctx(), addr).await;
+        let response = send_and_recv(&client, &ClientMessage::Ping { ts: 7 }).await;
+        assert!(matches!(response, RelayMessage::Pong { ts: 7 }));
+        handle.shutdown();
+    }
+
+    /// OpenSSL splits a `ClientHello` larger than 256 bytes across datagrams. OpenSSL
+    /// 4.1 sends one that large by default; the ALPN list makes older versions do so.
+    #[tokio::test]
+    async fn a_client_hello_in_several_datagrams_opens_the_session() {
+        let mut builder = SslContext::builder(SslMethod::dtls()).unwrap();
+        builder.set_verify(SslVerifyMode::NONE);
+        builder
+            .set_alpn_protos(&[&[200], [b'a'; 200].as_slice()].concat().repeat(6))
+            .unwrap();
+        let (handle, addr, _storage) = start_test_listener().await;
+        let client = connect_on_the_first_hello(builder.build(), addr).await;
+        let response = send_and_recv(&client, &ClientMessage::Ping { ts: 7 }).await;
+        assert!(matches!(response, RelayMessage::Pong { ts: 7 }));
+        handle.shutdown();
+    }
+
+    /// A handshake takes only its own client's datagrams off the main socket: the
+    /// other clients that arrived with it still connect on their first hello.
+    #[tokio::test]
+    async fn clients_that_connect_together_all_open_on_their_first_hello() {
+        let (handle, addr, _storage) = start_test_listener().await;
+        let connects = (0..4).map(|_| connect_on_the_first_hello(build_test_client_ctx(), addr));
+        let clients = futures::future::join_all(connects).await;
+        assert_eq!(clients.len(), 4);
         handle.shutdown();
     }
 

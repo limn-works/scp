@@ -32,10 +32,10 @@ use scp_protocol::context::genesis::{OperatorSet, ReaderGenesis, genesis_hash_fr
 use scp_protocol::context::host_assignment::{HostAssignment, current_assignment};
 use scp_protocol::context::submission::HeldGenesis;
 use scp_protocol::node::{
-    HeadProvenance, NodeListConfig, NodeListPointer, NodeListRecord, NodeListSource, PageBlob,
-    PageQuery, SCP_NODE_TYPE, ServiceEntry, ServiceRecord, ServiceRecordRejection,
-    ServiceRecordVerdict, encode_key_event_frame, encode_service_record,
-    encode_service_record_frame,
+    HeadProvenance, NodeListConfig, NodeListPointer, NodeListPointerConfig, NodeListRecord,
+    NodeListSource, NodePublisher, PageBlob, PageQuery, PublishAnswer, SCP_NODE_TYPE, ServiceEntry,
+    ServiceRecord, ServiceRecordRejection, ServiceRecordVerdict, encode_key_event_frame,
+    encode_service_record, encode_service_record_frame,
 };
 use scp_protocol::test_kel::{
     Identity, Inception, TestResult, host_point, incept, incept_from, key, point,
@@ -245,6 +245,19 @@ impl WellKnownSource for Counted {
     }
 }
 
+impl NodePublisher for Counted {
+    type PublishError = <NodeReader as NodePublisher>::PublishError;
+
+    fn publish_retained(
+        &self,
+        url: &NodeUrl,
+        routing_id: [u8; 32],
+        blob: Vec<u8>,
+    ) -> impl Future<Output = Result<PublishAnswer, Self::PublishError>> + Send {
+        self.reader.publish_retained(url, routing_id, blob)
+    }
+}
+
 type Store = Arc<EncryptingAdapter<InMemoryStorage>>;
 type Network = NodeNetwork<Store, Counted>;
 
@@ -274,11 +287,13 @@ async fn setup(listed: &[NodeUrl], unlisted: &[NodeUrl]) -> TestResult<Setup> {
         record,
     )
     .await?;
-    let pointer = NodeListPointer {
+    // The node listens on loopback, so the pointer skips the two address
+    // rules.
+    let pointer = NodeListPointer::with_any_address(NodeListPointerConfig {
         genesis_hash: ctx.genesis_hash(),
         bootstrap: vec![bootstrap.url()],
         min_list_sequence: 1,
-    };
+    })?;
     let store: Store = Arc::new(EncryptingAdapter::new(
         InMemoryStorage::new(),
         Zeroizing::new([3; 32]),
@@ -297,7 +312,10 @@ async fn setup(listed: &[NodeUrl], unlisted: &[NodeUrl]) -> TestResult<Setup> {
         pointer.clone(),
     )
     .await?;
-    net.refresh_node_list().await?;
+    net.node_list_fetch()
+        .ok_or("no pointer")?
+        .refresh_node_list()
+        .await?;
     if net.node_list().is_none() {
         return Err("the list was not adopted".into());
     }
@@ -647,7 +665,11 @@ async fn kel_read_reports_fork_from_two_nodes() -> TestResult {
         setup.pointer.clone(),
     )
     .await?;
-    restarted.refresh_node_list().await?;
+    restarted
+        .node_list_fetch()
+        .ok_or("no pointer")?
+        .refresh_node_list()
+        .await?;
     restarted.resolve(&log.identifier).await?;
     assert!(
         restarted

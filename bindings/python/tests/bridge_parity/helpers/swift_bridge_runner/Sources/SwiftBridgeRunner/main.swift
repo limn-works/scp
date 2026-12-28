@@ -257,7 +257,8 @@ func toErrResponse(_ id: Int, _ error: Error) -> ErrResponse {
 }
 
 func buildContextParams(
-    ceiling: [String] = ["messages:read", "messages:write"]
+    ceiling: [String] = ["messages:read", "messages:write"],
+    nodeListJson: String? = nil
 ) -> ContextParams {
     return ContextParams(
         mode: .encrypted,
@@ -277,8 +278,79 @@ func buildContextParams(
         consequenceRulesJson: nil,
         allowAutomaticAccessRevocation: false,
         capabilityRequirementsJson: nil,
-        pseudonymRotation: nil
+        pseudonymRotation: nil,
+        nodeListJson: nodeListJson
     )
+}
+
+/// The `nodeList` a node-list op carries (spec 05 §5.12.3.5), as the JSON
+/// text the UniFFI member `nodeListJson` takes.
+func nodeListJsonFromArgs(_ args: [String: JSONValue]) throws -> String {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    guard let text = String(bytes: try encoder.encode(args["nodeList"] ?? .null), encoding: .utf8) else {
+        throw NSError(
+            domain: "swift_bridge_runner",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "args.nodeList did not encode to UTF-8 JSON"]
+        )
+    }
+    return text
+}
+
+func opContextCreateWithNodeList(_ req: BridgeRequest) async throws -> [String: JSONValue] {
+    let scp = try Scp.withStorage(config: .inMemory)
+    let identity = try await scp.identityCreate(custody: "in_memory", testingSeed: nil)
+    let handle = try await scp.contextCreate(
+        identity: identity,
+        params: buildContextParams(nodeListJson: try nodeListJsonFromArgs(req.args))
+    )
+    let read = try JSONDecoder().decode(
+        JSONValue.self, from: Data(try await scp.contextNodeList(handle: handle).utf8)
+    )
+    guard let object = read.objectValue else {
+        throw NSError(
+            domain: "swift_bridge_runner",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "contextNodeList returned no JSON object"]
+        )
+    }
+    return object
+}
+
+func opContextCreateNodeListRefused(_ req: BridgeRequest) async throws -> [String: JSONValue] {
+    let scp = try Scp.withStorage(config: .inMemory)
+    let identity = try await scp.identityCreate(custody: "in_memory", testingSeed: nil)
+    do {
+        _ = try await scp.contextCreate(
+            identity: identity,
+            params: buildContextParams(nodeListJson: try nodeListJsonFromArgs(req.args))
+        )
+        return [
+            "error": .object([
+                "type": .string("none"),
+                "code": .string("NONE"),
+                "message": .string("no error raised")
+            ])
+        ]
+    } catch let ScpError.Validation(msg, code) {
+        return [
+            "error": .object([
+                "type": .string("Validation"),
+                "code": .string(code),
+                "message": .string(msg)
+            ])
+        ]
+    } catch {
+        let message = String(describing: error)
+        return [
+            "error": .object([
+                "type": .string(String(describing: type(of: error))),
+                "code": .string(extractScpCode(message)),
+                "message": .string(message)
+            ])
+        ]
+    }
 }
 
 func ceilingFromArgs(
@@ -748,6 +820,59 @@ func opEventLogVerify(_ req: BridgeRequest) async throws -> [String: JSONValue] 
     ]
 }
 
+/// Renders a read's outcome in the `{"error": {"type", "code"}}` form: the
+/// thrown error's class and SCP code, or `none` / `NONE` when the read
+/// returned.
+func readOutcome(_ read: () async throws -> Void) async -> JSONValue {
+    let outcome: JSONValue
+    do {
+        try await read()
+        outcome = .object(["type": .string("none"), "code": .string("NONE")])
+    } catch {
+        outcome = .object([
+            "type": .string(String(describing: type(of: error))),
+            "code": .string(extractScpCode(String(describing: error)))
+        ])
+    }
+    return .object(["error": outcome])
+}
+
+/// Lists the outlets and outlet interfaces of a new context and reads an
+/// outlet it does not hold, through the UniFFI `outletList`,
+/// `outletInterfaceList` and `outletGet` exports; then closes the context
+/// through `contextClose` and makes the same three reads again, each of which
+/// the bridge refuses. Mirrors `seed_operations.py::_py_outlet_registry_read`.
+func opOutletRegistryRead(_ req: BridgeRequest) async throws -> [String: JSONValue] {
+    guard let outletId = req.args["outlet_id"]?.stringValue else {
+        throw NSError(
+            domain: "swift_bridge_runner",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "outlet_registry_read: args lack the string outlet_id"]
+        )
+    }
+    let scp = try Scp.withStorage(config: .inMemory)
+    let identity = try await scp.identityCreate(custody: "in_memory", testingSeed: nil)
+    let handle = try await scp.contextCreate(
+        identity: identity, params: buildContextParams(ceiling: ["messages:read", "messages:write", "context:close"])
+    )
+    let outlets = try await scp.outletList(handle: handle)
+    let interfaces = try await scp.outletInterfaceList(handle: handle)
+    let absentGet = await readOutcome { _ = try await scp.outletGet(handle: handle, outletId: outletId) }
+
+    try await scp.contextClose(handle: handle, identity: identity)
+    let closedList = await readOutcome { _ = try await scp.outletList(handle: handle) }
+    let closedGet = await readOutcome { _ = try await scp.outletGet(handle: handle, outletId: outletId) }
+    let closedInterfaces = await readOutcome { _ = try await scp.outletInterfaceList(handle: handle) }
+    return [
+        "outlet_count": .integer(Int64(outlets.count)),
+        "interface_count": .integer(Int64(interfaces.count)),
+        "absent_get": absentGet,
+        "closed_list": closedList,
+        "closed_get": closedGet,
+        "closed_interfaces": closedInterfaces
+    ]
+}
+
 // Fixed 32-byte nonce used when `signed_at_override` pins the SCPID
 // response. Must match
 // `bindings/python/tests/bridge_parity/seed_operations.py::PARITY_NONCE_HEX`.
@@ -858,6 +983,10 @@ func dispatch(_ req: BridgeRequest) async -> Any {
             result = try await opInvalidCapability(req)
         case "event_log_append":
             result = try await opEventLogAppend(req)
+        case "context_create_with_node_list":
+            result = try await opContextCreateWithNodeList(req)
+        case "context_create_node_list_refused":
+            result = try await opContextCreateNodeListRefused(req)
         case "sign_message":
             result = try await opSignMessage(req)
         case "outlet_register":
@@ -876,6 +1005,8 @@ func dispatch(_ req: BridgeRequest) async -> Any {
             result = try await opEventLogQueryFiltered(req)
         case "event_log_verify":
             result = try await opEventLogVerify(req)
+        case "outlet_registry_read":
+            result = try await opOutletRegistryRead(req)
         case "unregistered_did_rejected":
             result = try await opUnregisteredDidRejected(req)
         case "outlet_capability_parse":

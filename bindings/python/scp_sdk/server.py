@@ -153,7 +153,12 @@ class TlsPlaintext(_Arm):
 
 @dataclass(frozen=True, kw_only=True)
 class TlsTerminated(_Arm):
-    """TLS terminates upstream, at a tunnel or reverse proxy."""
+    """TLS terminates upstream, at a tunnel or reverse proxy.
+
+    The terminator's operator configures it to require X25519MLKEM768
+    (``09-security-model.md`` §9.13), because the node takes no part in the
+    client's handshake.
+    """
 
     _KIND: ClassVar[str] = "terminated"
 

@@ -40,9 +40,10 @@ from scp_sdk.outlets import (
     Aggregate,
     Credit,
     InvocationHandle,
-    Outlets,
+    OutletNamespace,
     OutletStreamChunk,
 )
+from scp_sdk.types import OutletId
 from tests._native_doubles import native_context_handle
 
 # ---------------------------------------------------------------------------
@@ -202,7 +203,7 @@ def _invoke(native: _FakeNative, **kwargs: Any) -> InvocationHandle:
     ctx = _make_ctx(native)
     defaults: dict[str, Any] = {"ucan_token": "ucan-abc"}
     defaults.update(kwargs)
-    return ctx.outlets.invoke("outlet-1", {"q": "x"}, **defaults)
+    return ctx.outlets.invoke(OutletId("outlet-1"), '{"q": "x"}', **defaults)
 
 
 # ---------------------------------------------------------------------------
@@ -263,9 +264,9 @@ class TestCredit:
 
 
 class TestOutletsAccessor:
-    def test_ctx_outlets_returns_outlets(self) -> None:
+    def test_ctx_outlets_returns_outlet_namespace(self) -> None:
         ctx = _make_ctx(_FakeNative([]))
-        assert isinstance(ctx.outlets, Outlets)
+        assert isinstance(ctx.outlets, OutletNamespace)
 
     def test_invoke_returns_handle_without_blocking(self) -> None:
         native = _FakeNative([_data(0, {"n": 1}), _end(1, {"n": 1})])

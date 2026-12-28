@@ -79,20 +79,14 @@ impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
     }
 }
 
-/// Installs the process-wide rustls crypto provider exactly once.
-///
-/// Both the node's TLS stack and the client config builders require a default
-/// [`rustls::crypto::CryptoProvider`]; installing it is idempotent (a second
-/// call returns `Err`, which we ignore).
-pub fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
 /// Builds a rustls client config that trusts any server certificate and offers
-/// the given ALPN protocols.
+/// the given ALPN protocols. It starts from the node client builder, so it
+/// offers TLS 1.3 with X25519MLKEM768 only, as every node client does
+/// (spec section 9.13).
 pub fn insecure_rustls_client_config(alpn_protocols: Vec<Vec<u8>>) -> rustls::ClientConfig {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls_config = rustls::ClientConfig::builder()
+    let builder = scp_transport::tls::node_client_builder().unwrap();
+    let provider = Arc::clone(builder.crypto_provider());
+    let mut tls_config = builder
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(SkipServerVerification(Arc::clone(&provider))))
         .with_no_client_auth();
@@ -104,8 +98,7 @@ pub fn insecure_rustls_client_config(alpn_protocols: Vec<Vec<u8>>) -> rustls::Cl
 /// negotiates the SCP ALPN.
 fn insecure_quic_client_config() -> ClientConfig {
     let tls_config = insecure_rustls_client_config(vec![SCP_ALPN.to_vec()]);
-    let quic_client_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config).unwrap();
-    ClientConfig::new(Arc::new(quic_client_config))
+    scp_transport::tls::testing::quinn_client_config(tls_config).unwrap()
 }
 
 /// Builds a domain-mode node with a self-signed certificate (so a QUIC server

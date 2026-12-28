@@ -66,9 +66,10 @@ WORKDIR /app
 # Build-script dependencies of `scp-relay` and `scp-node` that the slim image omits:
 # `aws-lc-sys` runs cmake, `ring` runs perl, and `libsqlite3-sys` compiles SQLCipher,
 # whose amalgamation includes <openssl/crypto.h> and links against libcrypto. `xz-utils`
-# unpacks the cargo-chef release archive.
+# unpacks the cargo-chef release archive. cargo-fetch.sh downloads one commit of openmls
+# with git; without git, cargo clones the whole repository.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends cmake perl pkg-config libssl-dev xz-utils \
+    && apt-get install -y --no-install-recommends cmake git perl pkg-config libssl-dev xz-utils \
     && rm -rf /var/lib/apt/lists/*
 # Before the pin is copied in, so moving the Rust version does not redo this layer.
 COPY --from=cargo-chef /cargo-chef.tar.xz /tmp/cargo-chef.tar.xz

@@ -352,6 +352,7 @@ ALIASES: dict[tuple[str, str], dict[str, list[str]]] = {
         "python": ["event_log_query"],
         "typescript": ["eventLogQuery"],
         "kotlin": ["eventLogQuery"],
+        "swift": ["eventLogQuery"],
     },
     ("EventLog", "verify"): {
         "python": ["event_log_verify"],
@@ -614,46 +615,43 @@ ALIASES: dict[tuple[str, str], dict[str, list[str]]] = {
         "kotlin": ["broadcastOpenKey"],
         "swift": ["broadcastOpenKey"],
     },
-    # Outlets -- all SDKs use the outlet-prefixed method name for the renamed
-    # outlet domain (outlet_register / outletRegister / ...).
+    # Outlets -- each operation ctx.outlets covers has one public shape, the
+    # namespace method, named by its class-qualified name (OutletNamespace,
+    # SessionsNamespace, OffersNamespace) so no unrelated bare method can
+    # satisfy the cell (SCP-OUT-006). The two cross-context sagas are
+    # namespace methods too; the non-saga invoke_cross_context is false in
+    # every SDK (it ran outside the invocation guard, SCP-OUT-022).
     ("Outlets", "register"): {
-        "python": ["outlet_register"],
-        "typescript": ["outletRegister"],
-        "kotlin": ["outletRegister"],
-        "swift": ["outletRegister"],
+        "python": ["OutletNamespace.register"],
+        "typescript": ["OutletNamespace.register"],
+        "kotlin": ["OutletNamespace.register"],
+        "swift": ["OutletNamespace.register"],
     },
     ("Outlets", "invoke"): {
-        "python": ["outlet_invoke"],
-        "typescript": ["outletInvoke"],
-        "kotlin": ["outletInvoke"],
-        "swift": ["outletInvoke"],
+        "python": ["OutletNamespace.invoke"],
+        "typescript": ["OutletNamespace.invoke"],
+        "kotlin": ["OutletNamespace.invoke"],
+        "swift": ["OutletNamespace.invoke"],
     },
     ("Outlets", "verify"): {
-        "python": ["outlet_verify"],
-        "typescript": ["outletVerify"],
-        "kotlin": ["outletVerify"],
-        "swift": ["outletVerify"],
-    },
-    ("Outlets", "invoke_cross_context"): {
-        "python": ["outlet_invoke_cross_context"],
-        "typescript": ["outletInvokeCrossContext"],
-        "kotlin": ["outletInvokeCrossContext"],
-        "swift": ["outletInvokeCrossContext"],
+        "python": ["OutletNamespace.verify"],
+        "typescript": ["OutletNamespace.verify"],
+        "kotlin": ["OutletNamespace.verify"],
+        "swift": ["OutletNamespace.verify"],
     },
     ("Outlets", "invoke_cross_context_saga"): {
-        "python": ["outlet_invoke_cross_context_saga"],
-        "typescript": ["outletInvokeCrossContextSaga"],
-        "kotlin": ["outletInvokeCrossContextSaga"],
-        "swift": ["outletInvokeCrossContextSaga"],
+        "python": ["OutletNamespace.invoke_cross_context_saga"],
+        "typescript": ["OutletNamespace.invokeCrossContextSaga"],
+        "kotlin": ["OutletNamespace.invokeCrossContextSaga"],
+        "swift": ["OutletNamespace.invokeCrossContextSaga"],
     },
-    # Streaming cross-context saga (SCP-OUT-047): the open verb wraps the
-    # bridge outlet_streaming_saga_open behind a StreamingSagaHandle. Swift
-    # exposes it as a Context extension method (invokeOutletCrossContextStreamingSaga).
+    # Streaming cross-context saga (SCP-OUT-047): the namespace verb wraps the
+    # bridge outlet_streaming_saga_open behind a StreamingSagaHandle.
     ("Outlets", "invoke_cross_context_streaming_saga"): {
-        "python": ["outlet_invoke_cross_context_streaming_saga"],
-        "typescript": ["outletInvokeCrossContextStreamingSaga"],
-        "kotlin": ["outletInvokeCrossContextStreamingSaga"],
-        "swift": ["invokeOutletCrossContextStreamingSaga"],
+        "python": ["OutletNamespace.invoke_cross_context_streaming_saga"],
+        "typescript": ["OutletNamespace.invokeCrossContextStreamingSaga"],
+        "kotlin": ["OutletNamespace.invokeCrossContextStreamingSaga"],
+        "swift": ["OutletNamespace.invokeCrossContextStreamingSaga"],
     },
     # Streaming cross-context saga FFI-reconnect key-bearing recovery driver
     # (SCP-OUT-047): all four SDKs expose the bare recover verb name.
@@ -664,40 +662,70 @@ ALIASES: dict[tuple[str, str], dict[str, list[str]]] = {
         "swift": ["recoverStreamingSagaTruncatedClose"],
     },
     ("Outlets", "session_create"): {
-        "python": ["outlet_session_create"],
-        "typescript": ["outletSessionCreate"],
-        "kotlin": ["outletSessionCreate"],
-        "swift": ["outletSessionCreate"],
+        "python": ["SessionsNamespace.open"],
+        "typescript": ["SessionsNamespace.open"],
+        "kotlin": ["SessionsNamespace.open"],
+        "swift": ["SessionsNamespace.open"],
     },
     ("Outlets", "session_invoke"): {
-        "python": ["outlet_session_invoke"],
-        "typescript": ["outletSessionInvoke"],
-        "kotlin": ["outletSessionInvoke"],
-        "swift": ["outletSessionInvoke"],
+        "python": ["SessionsNamespace.invoke"],
+        "typescript": ["SessionsNamespace.invoke"],
+        "kotlin": ["SessionsNamespace.invoke"],
+        "swift": ["SessionsNamespace.invoke"],
     },
     ("Outlets", "session_close"): {
-        "python": ["outlet_session_close"],
-        "typescript": ["outletSessionClose"],
-        "kotlin": ["outletSessionClose"],
-        "swift": ["outletSessionClose"],
+        "python": ["SessionsNamespace.close"],
+        "typescript": ["SessionsNamespace.close"],
+        "kotlin": ["SessionsNamespace.close"],
+        "swift": ["SessionsNamespace.close"],
     },
     ("Outlets", "interface_expose"): {
-        "python": ["outlet_interface_expose"],
-        "typescript": ["outletInterfaceExpose"],
-        "kotlin": ["outletInterfaceExpose"],
-        "swift": ["outletInterfaceExpose"],
+        "python": ["OffersNamespace.propose"],
+        "typescript": ["OffersNamespace.propose"],
+        "kotlin": ["OffersNamespace.propose"],
+        "swift": ["OffersNamespace.propose"],
     },
     ("Outlets", "interface_accept"): {
-        "python": ["outlet_interface_accept"],
-        "typescript": ["outletInterfaceAccept"],
-        "kotlin": ["outletInterfaceAccept"],
-        "swift": ["outletInterfaceAccept"],
+        "python": ["OffersNamespace.accept"],
+        "typescript": ["OffersNamespace.accept"],
+        "kotlin": ["OffersNamespace.accept"],
+        "swift": ["OffersNamespace.accept"],
     },
     ("Outlets", "interface_revoke"): {
-        "python": ["outlet_interface_revoke"],
-        "typescript": ["outletInterfaceRevoke"],
-        "kotlin": ["outletInterfaceRevoke"],
-        "swift": ["outletInterfaceRevoke"],
+        "python": ["OffersNamespace.revoke"],
+        "typescript": ["OffersNamespace.revoke"],
+        "kotlin": ["OffersNamespace.revoke"],
+        "swift": ["OffersNamespace.revoke"],
+    },
+    ("Outlets", "interface_list"): {
+        "python": ["OffersNamespace.list"],
+        "typescript": ["OffersNamespace.list"],
+        "kotlin": ["OffersNamespace.list"],
+        "swift": ["OffersNamespace.list"],
+    },
+    ("Outlets", "get"): {
+        "python": ["OutletNamespace.get"],
+        "typescript": ["OutletNamespace.get"],
+        "kotlin": ["OutletNamespace.get"],
+        "swift": ["OutletNamespace.get"],
+    },
+    ("Outlets", "list"): {
+        "python": ["OutletNamespace.list"],
+        "typescript": ["OutletNamespace.list"],
+        "kotlin": ["OutletNamespace.list"],
+        "swift": ["OutletNamespace.list"],
+    },
+    ("Outlets", "update"): {
+        "python": ["OutletNamespace.update"],
+        "typescript": ["OutletNamespace.update"],
+        "kotlin": ["OutletNamespace.update"],
+        "swift": ["OutletNamespace.update"],
+    },
+    ("Outlets", "deregister"): {
+        "python": ["OutletNamespace.deregister"],
+        "typescript": ["OutletNamespace.deregister"],
+        "kotlin": ["OutletNamespace.deregister"],
+        "swift": ["OutletNamespace.deregister"],
     },
     # Trust -- bare names in all SDKs
     ("Trust", "evaluate_trust"): {
@@ -1180,6 +1208,12 @@ ALIASES: dict[tuple[str, str], dict[str, list[str]]] = {
     ("BrowserParticipant", "outlet_stream_compute_credit_preimage"): {
         "typescript-wasm": ["outletStreamComputeCreditPreimage"]
     },
+    # SCP-409: the browser node-list reader (09-security-model.md §9.6.3).
+    ("BrowserParticipant", "refresh_node_list"): {"typescript-wasm": ["refreshNodeList"]},
+    ("BrowserParticipant", "node_list"): {"typescript-wasm": ["nodeList"]},
+    ("BrowserParticipant", "handle_node_frame"): {"typescript-wasm": ["handleNodeFrame"]},
+    ("BrowserParticipant", "node_socket_ended"): {"typescript-wasm": ["nodeSocketEnded"]},
+    ("BrowserParticipant", "close"): {"typescript-wasm": ["close"]},
 }
 
 

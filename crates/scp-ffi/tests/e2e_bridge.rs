@@ -352,6 +352,22 @@ fn context_member_role_creator_is_admin() {
 fn single_admin_owner_and_context(
     py: Python<'_>,
 ) -> (_scp_core::scp::PyScp, String, PyContextHandle) {
+    single_admin_owner_and_context_with_ceiling(
+        py,
+        &[
+            "governance:propose",
+            "member:ban",
+            "messages:read",
+            "messages:write",
+        ],
+    )
+}
+
+/// [`single_admin_owner_and_context`] with the context's ceiling `ceiling`.
+fn single_admin_owner_and_context_with_ceiling(
+    py: Python<'_>,
+    ceiling: &[&str],
+) -> (_scp_core::scp::PyScp, String, PyContextHandle) {
     setup();
     let scp = _scp_core::scp::PyScp::new_in_memory_for_test();
     let owner = scp
@@ -366,16 +382,7 @@ fn single_admin_owner_and_context(
     runtime::init_context_manager_for_test(scp.bridge_instance())
         .expect("the test supervisor initializes");
     let params = PyDict::new(py);
-    let ceiling = PyList::new(
-        py,
-        [
-            "governance:propose",
-            "member:ban",
-            "messages:read",
-            "messages:write",
-        ],
-    )
-    .unwrap();
+    let ceiling = PyList::new(py, ceiling).unwrap();
     params.set_item("ceiling", ceiling).unwrap();
     params
         .set_item("governance", single_admin_governance(py))
@@ -818,6 +825,217 @@ fn outlet_register_refuses_and_verify_refuses_an_absent_then_an_installed_outlet
         assert!(
             unavailable.to_string().contains("SCP-OUTLET-6037"),
             "{unavailable}"
+        );
+    });
+}
+
+/// The `OutletRegistrationTerms` the registry-read tests install into a
+/// context's actor through `Supervisor::test_install_outlet`: two input and
+/// two output properties, operated by `operator`.
+fn installed_outlet_terms(
+    outlet_name: &str,
+    operator: &str,
+) -> scp_core::context::outlets::OutletRegistrationTerms {
+    let registration = serde_json::json!({
+        "outlet_id": scp_ffi_common::outlet_id::generate_outlet_id(outlet_name),
+        "name": outlet_name,
+        "description": format!("Outlet: {outlet_name}"),
+        "schema": {
+            "input_schema": {
+                "type": "object",
+                "properties": {"a": {"type": "string"}, "b": {"type": "string"}}
+            },
+            "output_schema": {
+                "type": "object",
+                "properties": {"sum": {"type": "number"}, "ok": {"type": "number"}}
+            }
+        },
+        "implementation_hash": vec![0u8; 32],
+        "test_vectors": [],
+        "operator_did": operator,
+        "reads_context": 0,
+        "declared_capabilities": [],
+        "cost": null,
+        "message_catalog": [],
+        "registered_at": 1_700_000_000_u64
+    });
+    serde_json::from_value(registration).expect("the installed outlet terms deserialize")
+}
+
+/// The context id of `handle`, read through its Python getter.
+fn context_id_of(handle: &Bound<'_, PyContextHandle>) -> String {
+    handle
+        .getattr("context_id")
+        .expect("a handle has a context_id")
+        .extract()
+        .expect("context_id is a str")
+}
+
+/// `outlet_list`, `outlet_get` and `outlet_interface_list` read the context
+/// actor's governance state. A new context lists no outlet; once
+/// `Supervisor::test_install_outlet` puts one into the actor, `outlet_list`
+/// returns exactly that outlet's registry-read JSON (`registered_at` as a
+/// decimal string), `outlet_get` returns the same JSON, and `outlet_get` of
+/// an id the actor does not hold refuses with `SCP-OUTLET-6002`. A bridge
+/// read that returned a constant would fail the non-empty half.
+#[test]
+fn outlet_registry_reads_return_what_the_context_actor_holds() {
+    Python::with_gil(|py| {
+        let (scp, owner, handle) =
+            single_admin_owner_and_context_with_ceiling(py, &["messages:read", "messages:write"]);
+        let handle = Bound::new(py, handle).unwrap();
+        let ctx_id = context_id_of(&handle);
+
+        assert!(
+            scp.outlet_list(py, &ctx_id)
+                .expect("outlet_list of a new context")
+                .is_empty(),
+            "a new context holds no outlet"
+        );
+        assert!(
+            scp.outlet_interface_list(py, &ctx_id)
+                .expect("outlet_interface_list of a new context")
+                .is_empty(),
+            "a new context holds no interface"
+        );
+
+        let installed = installed_outlet_terms("pyo3_registry_read_outlet", &owner);
+        let supervisor = runtime::supervisor(scp.bridge_instance()).unwrap().clone();
+        test_runtime()
+            .block_on(supervisor.test_install_outlet(&ctx_id, installed.clone()))
+            .expect("the test installer installs the outlet");
+
+        let listed = scp
+            .outlet_list(py, &ctx_id)
+            .expect("outlet_list after the install");
+        assert_eq!(listed.len(), 1, "the actor holds one outlet");
+        assert_eq!(
+            listed[0],
+            scp_ffi_common::outlet_terms::outlet_terms_json(&installed)
+                .expect("the installed terms render"),
+            "outlet_list returns the registry-read JSON of the installed terms"
+        );
+        let listed_json: serde_json::Value =
+            serde_json::from_str(&listed[0]).expect("outlet_list returns terms JSON");
+        assert_eq!(listed_json["outlet_id"], installed.outlet_id.as_str());
+        assert_eq!(listed_json["registered_at"], "1700000000");
+
+        let got = scp
+            .outlet_get(py, &ctx_id, &installed.outlet_id)
+            .expect("outlet_get of the installed outlet");
+        assert_eq!(
+            got, listed[0],
+            "outlet_get returns the terms outlet_list lists"
+        );
+
+        let absent = scp
+            .outlet_get(py, &ctx_id, "absent-outlet")
+            .expect_err("outlet_get of an outlet the actor does not hold");
+        assert!(absent.to_string().contains("SCP-OUTLET-6002"), "{absent}");
+    });
+}
+
+/// A context the owner closed through `context_close` keeps its actor, and
+/// that actor's governance state still holds what it held while `Active`;
+/// `outlet_list`, `outlet_get` and `outlet_interface_list` each refuse it
+/// with `ContextError` `SCP-CTX-2001`, the code every bridge reports for
+/// `ContextError::ContextNotActive`.
+#[test]
+fn outlet_reads_refuse_a_closed_context_with_ctx_2001() {
+    Python::with_gil(|py| {
+        let (scp, owner, handle) = single_admin_owner_and_context_with_ceiling(
+            py,
+            &["context:close", "messages:read", "messages:write"],
+        );
+        let handle = Bound::new(py, handle).unwrap();
+        let ctx_id = context_id_of(&handle);
+        assert!(
+            scp.outlet_list(py, &ctx_id)
+                .expect("an Active context answers its registry read")
+                .is_empty()
+        );
+
+        scp.context_close(py, &handle.borrow(), &owner)
+            .expect("the owner closes the context");
+
+        let reads = [
+            ("outlet_list", scp.outlet_list(py, &ctx_id).map(drop)),
+            (
+                "outlet_get",
+                scp.outlet_get(py, &ctx_id, "outlet-closed_probe").map(drop),
+            ),
+            (
+                "outlet_interface_list",
+                scp.outlet_interface_list(py, &ctx_id).map(drop),
+            ),
+        ];
+        for (read, result) in reads {
+            let err = result.expect_err("a registry read must refuse a closed context");
+            assert!(
+                err.is_instance_of::<_scp_core::error::ContextError>(py)
+                    && err.to_string().contains("SCP-CTX-2001"),
+                "{read} of a closed context must refuse with ContextError SCP-CTX-2001, got: {err}"
+            );
+        }
+    });
+}
+
+/// `outlet_update` validates its registration as `outlet_register` does and
+/// `outlet_deregister` validates its outlet id; each then refuses a valid
+/// request with `SCP-OUTLET-6036` (SCP-342) and a malformed one with its
+/// validation code, never 6036.
+#[test]
+fn outlet_update_and_deregister_validate_then_refuse_with_6036() {
+    Python::with_gil(|py| {
+        let scp = _scp_core::scp::PyScp::new_in_memory_for_test();
+        runtime::init_context_manager_for_test(scp.bridge_instance())
+            .expect("the test supervisor initializes");
+        let did = create_test_identity(scp.bridge_instance());
+        let ctx_id = create_test_context(scp.bridge_instance(), &did);
+
+        let valid = build_outlet_reg(py, "update_probe", &did);
+        let update = scp
+            .outlet_update(py, &ctx_id, &valid.as_borrowed())
+            .expect_err("outlet_update refuses until SCP-342");
+        assert!(
+            update.is_instance_of::<_scp_core::error::ContextError>(py)
+                && update.to_string().contains("SCP-OUTLET-6036")
+                && update.to_string().contains("outlet update unavailable"),
+            "{update}"
+        );
+
+        let malformed = build_outlet_reg(py, "update_probe", &did);
+        malformed.del_item("implementation_hash").unwrap();
+        let invalid = scp
+            .outlet_update(py, &ctx_id, &malformed.as_borrowed())
+            .expect_err("a malformed update is refused");
+        assert!(
+            invalid.is_instance_of::<_scp_core::error::ValidationError>(py)
+                && invalid.to_string().contains("SCP-VALID-7038")
+                && !invalid.to_string().contains("SCP-OUTLET-6036"),
+            "{invalid}"
+        );
+
+        let deregister = scp
+            .outlet_deregister(py, &ctx_id, "outlet-update_probe")
+            .expect_err("outlet_deregister refuses until SCP-342");
+        assert!(
+            deregister.is_instance_of::<_scp_core::error::ContextError>(py)
+                && deregister.to_string().contains("SCP-OUTLET-6036")
+                && deregister
+                    .to_string()
+                    .contains("outlet deregistration unavailable"),
+            "{deregister}"
+        );
+
+        let bad_id = scp
+            .outlet_deregister(py, &ctx_id, "Not An Outlet Id")
+            .expect_err("a malformed outlet id is refused");
+        assert!(
+            bad_id.is_instance_of::<_scp_core::error::ValidationError>(py)
+                && bad_id.to_string().contains("SCP-VALID-")
+                && !bad_id.to_string().contains("SCP-OUTLET-6036"),
+            "{bad_id}"
         );
     });
 }
@@ -4295,6 +4513,8 @@ fn supervisor_only_member_context(
 
 /// `outlet_session_invoke` admits an invoker whose capability exists ONLY in the
 /// supervisor's role state, so the session capability gate reads the supervisor.
+/// The bridge returns the outlet output as JSON text, the result form the napi
+/// and `UniFFI` bridges return.
 #[cfg(all(feature = "testing", feature = "outlet-capability-test-grant"))]
 #[test]
 fn session_invoke_admits_a_supervisor_only_capability_holder() {
@@ -4317,16 +4537,31 @@ fn session_invoke_admits_a_supervisor_only_capability_holder() {
         let input = PyDict::new(py);
         input.set_item("a", "x").unwrap();
         input.set_item("b", "y").unwrap();
-        scp.outlet_session_invoke(
-            py,
-            &ctx_id,
-            &session_id,
-            &input.as_borrowed(),
-            &invoker,
-            &ucan,
-            None,
-        )
-        .expect("the supervisor grants the capability, so the session invocation proceeds");
+        let output_json = scp
+            .outlet_session_invoke(
+                py,
+                &ctx_id,
+                &session_id,
+                &input.as_borrowed(),
+                &invoker,
+                &ucan,
+                None,
+            )
+            .expect("the supervisor grants the capability, so the session invocation proceeds");
+        let output: serde_json::Value =
+            serde_json::from_str(&output_json).expect("the result is JSON text");
+        assert_eq!(
+            output,
+            serde_json::json!({
+                "outlet": outlet_id,
+                "session_id": session_id,
+                "status": "validated",
+                "call_count": 1,
+                "session_state": null,
+                "validated_input": {"a": "x", "b": "y"},
+            }),
+            "the JSON text carries the echo-mode output unchanged"
+        );
     });
 }
 

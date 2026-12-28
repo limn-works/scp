@@ -24,6 +24,9 @@ permissions:
   contents: read
 
 env:
+  # ci.yml's copy of these two says why.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "15"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUSTFLAGS: "-D warnings"
@@ -231,7 +234,7 @@ jobs:
   #     routines; without NASM openssl-src builds OpenSSL with `no-asm`.
   #   - No --manifest-path arg: bindings/python/pyproject.toml already carries
   #     [tool.maturin] manifest-path.
-  #   - Job rust-build-pyo3-wheel-features in ci.yml builds the `scp-ffi` library
+  #   - Job python-wheel-build in ci.yml builds the wheel
   #     with the same [tool.maturin] features on every PR that ci.yml's `rust` or
   #     `python` path filter selects, on the Linux x86_64 runner only. The
   #     manylinux_2_28 containers, the universal2 build, and the Windows NASM
@@ -366,6 +369,9 @@ jobs:
       - name: Fetch crates, then go offline
         id: cargo-fetch
         uses: ./.github/actions/cargo-fetch
+        with:
+          # The build below mounts the cargo home read-only, so it cannot unpack a package.
+          unpack: all
 
       # A pull that fails, a digest mismatch among them, is retried three times.
       - name: Pull the manylinux image

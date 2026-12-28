@@ -6,7 +6,7 @@ use crate::crypto::anchored_key::{AnchoredKeyError, FreshState, ReadChain};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use scp_crypto::p256::sign_prehash_rfc6979;
 use scp_did::{Identifier, KeyCondition, NodeUrl};
@@ -21,6 +21,7 @@ use crate::context::host_assignment::current_assignment;
 use crate::context::submission::HeldGenesis;
 use crate::node::key_events::encode_key_event_frame;
 use crate::node::list::{MAX_NODE_LIST_RECORDS_PER_SOURCE, NodeListConfig, NodeListRecord};
+use crate::node::pointer::NodeListPointerConfig;
 use crate::test_kel::{Identity, TestResult, host_point, incept, key, point};
 use scp_kel::MaybeSend;
 
@@ -612,6 +613,11 @@ fn read_source_within<S: NodeListSource>(
     )
 }
 
+/// `page` answered.
+const fn answered<E>(page: Result<Vec<PageBlob>, E>) -> PageRead<E> {
+    PageRead::Answered { page }
+}
+
 /// One refresh driven over `source` to its end.
 fn refresh<S: NodeListSource>(
     source: &S,
@@ -620,9 +626,9 @@ fn refresh<S: NodeListSource>(
     now: SystemTime,
 ) -> Refresh<S::Error> {
     let mut run = RefreshRun::new(pointer, state);
-    while let Some(request) = run.next_request() {
+    while let Some(request) = run.next_request(Duration::ZERO) {
         let page = block_on(source.query_page(&request.url, request.query));
-        if run.feed(page).is_err() {
+        if run.feed(answered(page), Duration::ZERO).is_err() {
             break;
         }
     }
@@ -695,16 +701,29 @@ fn read_source_stops_at_the_fetch_bound() -> TestResult {
 
 // --- refresh --------------------------------------------------------------
 
-/// A pointer at `ctx` with `bootstrap` and `min_list_sequence`.
+/// A pointer at `ctx` with `bootstrap`, sorted into ascending byte order,
+/// and `min_list_sequence`. The scripted nodes are named by host, so the
+/// pointer skips the two address rules.
 fn pointer(ctx: &Ctx, bootstrap: &[&str], min_list_sequence: u64) -> TestResult<NodeListPointer> {
-    Ok(NodeListPointer {
-        genesis_hash: ctx.genesis_hash(),
-        bootstrap: bootstrap
-            .iter()
-            .map(|url| NodeUrl::new(url))
-            .collect::<Result<_, _>>()?,
+    pointer_at(ctx.genesis_hash(), bootstrap, min_list_sequence)
+}
+
+/// A pointer at `genesis_hash`, as [`pointer`] builds one.
+fn pointer_at(
+    genesis_hash: [u8; 32],
+    bootstrap: &[&str],
+    min_list_sequence: u64,
+) -> TestResult<NodeListPointer> {
+    let mut bootstrap: Vec<NodeUrl> = bootstrap
+        .iter()
+        .map(|url| NodeUrl::new(url))
+        .collect::<Result<_, _>>()?;
+    bootstrap.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    Ok(NodeListPointer::with_any_address(NodeListPointerConfig {
+        genesis_hash,
+        bootstrap,
         min_list_sequence,
-    })
+    })?)
 }
 
 /// Serves each operator's whole log at its `scp:did:` routing id on `url`.
@@ -1068,10 +1087,7 @@ fn node_list_state_round_trips_and_rechecks_step_one() -> TestResult {
         operators: state.operators().clone(),
     };
     assert!(!floors_only.operators().is_empty());
-    let other = NodeListPointer {
-        genesis_hash: [0x11; 32],
-        ..pointer.clone()
-    };
+    let other = pointer_at([0x11; 32], &[NODE], 1)?;
     assert_eq!(
         NodeListState::decode(&bytes, &other)?,
         DecodedListState {
@@ -1079,10 +1095,7 @@ fn node_list_state_round_trips_and_rechecks_step_one() -> TestResult {
             dropped: Some(NodeListRejection::Commitment(CommitmentMismatch)),
         }
     );
-    let raised = NodeListPointer {
-        min_list_sequence: 2,
-        ..pointer.clone()
-    };
+    let raised = pointer_at(*pointer.genesis_hash(), &[NODE], 2)?;
     assert_eq!(
         NodeListState::decode(&bytes, &raised)?,
         DecodedListState {
@@ -1098,12 +1111,8 @@ fn node_list_state_round_trips_and_rechecks_step_one() -> TestResult {
 
 /// Each malformed persisted state is refused with its own error.
 #[test]
-fn node_list_state_refuses_each_malformed_field() {
-    let pointer = NodeListPointer {
-        genesis_hash: [0; 32],
-        bootstrap: Vec::new(),
-        min_list_sequence: 1,
-    };
+fn node_list_state_refuses_each_malformed_field() -> TestResult {
+    let pointer = pointer_at([0; 32], &[NODE], 1)?;
     let decode = |bytes: &[u8]| NodeListState::decode(bytes, &pointer);
     assert_eq!(decode(&[]), Err(PersistedListError::Truncated));
     assert_eq!(decode(&[2]), Err(PersistedListError::Version(2)));
@@ -1135,6 +1144,7 @@ fn node_list_state_refuses_each_malformed_field() {
     }
     presence.extend(bad);
     assert_eq!(decode(&presence), Err(PersistedListError::Presence(3)));
+    Ok(())
 }
 
 /// A persisted assignment of another operator than the entry's is refused.
@@ -1156,7 +1166,7 @@ fn node_list_state_refuses_an_assignment_of_another_operator() -> TestResult {
         operators,
     };
     assert_eq!(
-        NodeListState::decode(&state.encode(), &pointer(&ctx, &[], 1)?),
+        NodeListState::decode(&state.encode(), &pointer(&ctx, &[NODE], 1)?),
         Err(PersistedListError::Assignment(None))
     );
     Ok(())
@@ -1216,10 +1226,16 @@ fn refresh_run_refuses_a_page_after_its_last() -> TestResult {
     let source = Served::default();
     let state = NodeListState::default();
     let mut run = RefreshRun::new(&pointer(&ctx, &[NODE], 1)?, &state);
-    while let Some(request) = run.next_request() {
-        run.feed(block_on(source.query_page(&request.url, request.query)))?;
+    while let Some(request) = run.next_request(Duration::ZERO) {
+        run.feed(
+            answered(block_on(source.query_page(&request.url, request.query))),
+            Duration::ZERO,
+        )?;
     }
-    assert_eq!(run.feed(Ok(Vec::new())), Err(NoPendingPage));
+    assert_eq!(
+        run.feed(answered(Ok(Vec::new())), Duration::ZERO),
+        Err(NoPendingPage)
+    );
     Ok(())
 }
 
@@ -1238,10 +1254,13 @@ fn refresh_run_stopped_early_reports_every_unread_source() -> TestResult {
     serve_record(&source, NODE, &record)?;
     let mut state = NodeListState::default();
     let mut run = RefreshRun::new(&pointer(&ctx, &[NODE], 1)?, &state);
-    let Some(request) = run.next_request() else {
+    let Some(request) = run.next_request(Duration::ZERO) else {
         return Err("the run named no page".into());
     };
-    run.feed(block_on(source.query_page(&request.url, request.query)))?;
+    run.feed(
+        answered(block_on(source.query_page(&request.url, request.query))),
+        Duration::ZERO,
+    )?;
     let report = run.finish(&mut state, SystemTime::now());
     let short: Vec<[u8; 32]> = report
         .unexhausted
@@ -1610,8 +1629,11 @@ fn seen_holds_no_blob_that_fails_step_one() -> TestResult {
     }
     let state = NodeListState::default();
     let mut run = RefreshRun::new(&pointer(&ctx, &[NODE], 1)?, &state);
-    while let Some(request) = run.next_request() {
-        run.feed(block_on(source.query_page(&request.url, request.query)))?;
+    while let Some(request) = run.next_request(Duration::ZERO) {
+        run.feed(
+            answered(block_on(source.query_page(&request.url, request.query))),
+            Duration::ZERO,
+        )?;
     }
     assert_eq!(run.seen().len(), 0);
     assert!(source.queries.load(Ordering::SeqCst) > 39);
@@ -1979,5 +2001,108 @@ fn signer_check_refuses_a_stale_chain() -> TestResult {
         Ok(1)
     );
     assert_eq!(node_reads(past)?.err(), Some(stale));
+    Ok(())
+}
+
+/// §9.18.17: a page unanswered past its deadline ends that source's walk
+/// as failed with `PageDeadline`, and the run asks that source nothing
+/// more in the refresh while it reads the other source to its end.
+///
+/// Mutant: `close_walk` leaves a source a deadline ended out of `dead`, so
+/// the run queries it again at the operator's routing id.
+#[test]
+fn a_page_past_its_deadline_drops_the_source() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let source = Served::default();
+    serve_logs(&source, OTHER_NODE, &[&a])?;
+    let record = ctx.signed_by_all(1, OTHER_NODE, &[&a])?;
+    serve_record(&source, OTHER_NODE, &record)?;
+    let mut state = NodeListState::default();
+    let mut run = RefreshRun::new(&pointer(&ctx, &[OTHER_NODE, NODE], 1)?, &state);
+    let mut silent_asked = 0;
+    while let Some(request) = run.next_request(Duration::ZERO) {
+        assert_eq!(request.deadline, PAGE_DEADLINE);
+        let read = if request.url.as_str() == NODE {
+            silent_asked += 1;
+            PageRead::PastDeadline
+        } else {
+            answered(block_on(source.query_page(&request.url, request.query)))
+        };
+        run.feed(read, Duration::ZERO)?;
+    }
+    assert_eq!(silent_asked, 1);
+    let report = run.finish(&mut state, SystemTime::now());
+    assert!(matches!(
+        report.outcome,
+        RefreshOutcome::Adopted { sequence: 1, .. }
+    ));
+    assert!(
+        report
+            .unexhausted
+            .iter()
+            .any(|read| read.url.as_str() == NODE
+                && read.exhaustion == SourceExhaustion::Failed
+                && read.failure == Some(ReadFailure::PageDeadline))
+    );
+    Ok(())
+}
+
+/// §9.7.4.2 R9, §9.18.17: the walk deadline bounds the wall time from the
+/// walk's first query on the caller's clock, the caller's time between
+/// pages included. A source that answers every page inside the page
+/// deadline is stopped at the walk deadline: the run gives the page after
+/// four answers only what remains of `WALK_DEADLINE`, and past that the
+/// walk ends unexhausted with `WalkDeadline`.
+///
+/// Mutants: `next_request` gives every page `PAGE_DEADLINE`, so the source
+/// answers all forty pages and the walk ends exhausted; the bound counts
+/// only the time each answer took, so the source answers six pages.
+#[test]
+fn a_walk_past_its_deadline_ends_unexhausted() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let source = Served {
+        page: 256,
+        ..Served::default()
+    };
+    let url = NodeUrl::new(NODE)?;
+    let list_id = node_list_routing_id(&ctx.genesis_hash());
+    for at in 0u32..10_000 {
+        source.serve(&url, list_id, at.to_be_bytes().to_vec())?;
+    }
+    // Each page is answered 19 s after its query, and the caller spends
+    // 10 s between an answer and its next query: 29 s of wall time per page.
+    let answer = Duration::from_secs(19);
+    let work = Duration::from_secs(10);
+    let mut state = NodeListState::default();
+    let mut run = RefreshRun::new(&pointer(&ctx, &[NODE], 1)?, &state);
+    let mut answered_pages = 0;
+    let mut now = Duration::ZERO;
+    while let Some(request) = run.next_request(now) {
+        let read = if request.deadline > answer {
+            answered_pages += 1;
+            now += answer;
+            answered(block_on(source.query_page(&request.url, request.query)))
+        } else {
+            now += request.deadline;
+            PageRead::PastDeadline
+        };
+        run.feed(read, now)?;
+        now += work;
+    }
+    // Four pages bring the walk to 116 s of wall time, so the fifth has 4 s
+    // left. A bound that counted only the 19 s answers would answer six.
+    assert_eq!(answered_pages, 4);
+    let report = run.finish(&mut state, SystemTime::now());
+    assert!(
+        report
+            .unexhausted
+            .iter()
+            .any(|read| read.url.as_str() == NODE
+                && read.routing_id == list_id
+                && read.exhaustion == SourceExhaustion::StoppedAtFetchBound
+                && read.failure == Some(ReadFailure::WalkDeadline))
+    );
     Ok(())
 }

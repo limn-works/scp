@@ -2602,14 +2602,9 @@ proptest::proptest! {
 // `25-test-vectors.md` Vector 80: the `MAX_KEY_ADVANCES_PER_COMMIT` bound
 // ---------------------------------------------------------------------------
 
-// This file is already test code; the block's own `#[cfg(test)]` lets
-// `scripts/tests/ci-gate/ci_gate_selftest.py` see that the read of spec 25
-// does not ship.
-#[cfg(test)]
 mod vector_80 {
     use super::*;
-
-    const SPEC_25: &str = include_str!("../../../../../../.docs/specs/25-test-vectors.md");
+    use crate::context::test_fixtures::specs::SPEC_25;
 
     /// Vector 80's code block that prints the largest `KeyPositionRecorded`
     /// payload and leaf.

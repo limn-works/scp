@@ -113,6 +113,7 @@ const OUTLETS_INVOKE_SRC: &str =
 // the bridge → runtime delegation so a future refactor cannot silently
 // regress to the bypass path.
 const PYO3_OUTLETS_SRC: &str = include_str!("../../../../crates/scp-ffi/src/outlets.rs");
+const PYO3_E2E_SRC: &str = include_str!("../../../../crates/scp-ffi/tests/e2e_bridge.rs");
 // §5.4.5 streaming-native outlet invocation (SCP-OUT-037, C7). The PyO3
 // reference bridge for the streaming open + control plane.
 const PYO3_OUTLET_STREAM_SRC: &str =
@@ -313,6 +314,9 @@ const FFI_CONTEXT_PARAMS_SRC: &str =
     include_str!("../../../../crates/scp-ffi/common/src/context_params.rs");
 const FFI_CONTEXT_PARAMS_JSON_SRC: &str =
     include_str!("../../../../crates/scp-ffi/common/src/context_params_json.rs");
+// The read every bridge's `context_node_list` export calls (spec 05
+// §5.12.3.5, §5.13.3).
+const FFI_NODE_LIST_SRC: &str = include_str!("../../../../crates/scp-ffi/common/src/node_list.rs");
 const NAPI_SCP_SRC: &str = include_str!("../../../../crates/scp-ffi/napi/src/scp.rs");
 // Each bridge's `node_start` (construction.md §"Node start — `NodeStartConfig`"):
 // PyO3's and napi-rs's bodies live in `node_start_on` in their `server.rs`,
@@ -7535,6 +7539,106 @@ fn ffi_context_create_reads_capability_requirements() {
     );
 }
 
+/// Every bridge lowers its node-list member into the common context params,
+/// and the common builder checks it with `NodeList::new` before it reads any
+/// other member, so the list a caller supplies is the list the genesis
+/// commits (spec 05 §5.12.3.5) and a refused list leaves no state. PyO3
+/// builds the params before it registers any bridge state.
+#[test]
+fn ffi_context_create_reads_the_node_list() {
+    let build = extract_fn_body(FFI_CONTEXT_PARAMS_SRC, "build_context_params")
+        .expect("build_context_params exists");
+    let check = build
+        .find("NodeList::new(&list.entries, &list.bootstrap)")
+        .expect("build_context_params checks the node list with NodeList::new");
+    let first_other = build
+        .find("parse_choices(params)")
+        .expect("build_context_params reads the mode and policies");
+    assert!(
+        check < first_other,
+        "build_context_params must check the node list before any other member"
+    );
+    let create = extract_fn_body(PYO3_CONTEXT_SRC, "context_create").expect("PyO3 context_create");
+    let params_at = create
+        .find("build_core_context_params(")
+        .expect("PyO3 context_create builds the core params");
+    let registered = create
+        .find("crate::runtime::register_context(")
+        .expect("PyO3 context_create registers bridge state");
+    assert!(
+        params_at < registered,
+        "PyO3 context_create must build (and so check) the params before it registers state"
+    );
+    assert!(
+        build.contains("node_list,")
+            && fn_body_contains(
+                PYO3_CONTEXT_SRC,
+                "build_core_context_params",
+                "node_list: py_params.node_list.clone()"
+            )
+            && fn_body_contains(PYO3_CONTEXT_SRC, "from_py_dict", "node_list_from_py(dict)")
+            && fn_body_contains(
+                PYO3_CONTEXT_SRC,
+                "node_list_from_py",
+                "NodeListInput::from_json(&json, "
+            )
+            && fn_body_contains(
+                FFI_CONTEXT_PARAMS_JSON_SRC,
+                "parse_context_params_value",
+                "NodeListInput::from_json(&params["
+            )
+            && fn_body_contains(
+                UNIFFI_BRIDGE_SRC,
+                "bridge_params_to_core",
+                "NodeListInput::from_json_text("
+            ),
+        "each bridge must pass its node list to the common builder, which must commit it"
+    );
+}
+
+/// Each bridge's `context_node_list` export reaches the shared read, which
+/// reads the genesis member from the stored `c` and the list in force from
+/// the current params through the supervisor's query dispatch.
+#[test]
+fn ffi_context_node_list_reaches_the_shared_read() {
+    const SHARED: &str = "scp_ffi_common::node_list::read_context_node_lists(";
+    assert!(
+        fn_body_contains(PYO3_CONTEXT_SRC, "context_node_list", SHARED)
+            && fn_body_contains(NAPI_SCP_SRC, "context_node_list", "run_context_node_list(")
+            && fn_body_contains(
+                NAPI_SCP_SRC,
+                "run_context_node_list",
+                "context_node_list_on("
+            )
+            && fn_body_contains(NAPI_CONTEXT_SRC, "context_node_list_on", SHARED)
+            && fn_body_contains(UNIFFI_BRIDGE_SRC, "context_node_list", SHARED),
+        "every bridge's context_node_list must reach read_context_node_lists"
+    );
+    assert!(
+        fn_body_contains(
+            FFI_NODE_LIST_SRC,
+            "read_context_node_lists",
+            "QueriesCommand::GenesisParams"
+        ) && fn_body_contains(
+            FFI_NODE_LIST_SRC,
+            "read_context_node_lists",
+            "QueriesCommand::ContextParams"
+        ) && fn_body_contains(FFI_NODE_LIST_SRC, "read_context_node_lists", ".params()")
+            && fn_body_contains(
+                FFI_NODE_LIST_SRC,
+                "read_context_node_lists",
+                "genesis.params_hash()"
+            )
+            && fn_body_contains(
+                FFI_NODE_LIST_SRC,
+                "read_context_node_lists",
+                "ContextError::ContextNotRegistered("
+            ),
+        "read_context_node_lists must read the genesis member, the list in force and \
+         params_hash from the context's actor, and refuse a context it does not serve"
+    );
+}
+
 // ===========================================================================
 // Attestation verification reads the revocation list (§7.4.4 step 5)
 // ===========================================================================
@@ -10583,5 +10687,509 @@ fn invitation_bundle_hash_reads_sha256_of_stored_c() {
             !strip_non_code(src).contains("GenesisParams::encode("),
             "the {bridge} bridge must not re-encode c"
         );
+    }
+}
+
+// --- Outlet registry and interface reads (05-contexts.md §5.4, 06 §6.2.0.1) ---
+
+/// Each bridge's `outlet_list`, `outlet_get` and `outlet_interface_list`
+/// reaches the context actor: the bridge calls `Supervisor::registered_outlets`
+/// or `Supervisor::outlet_interfaces`, the supervisor sends the matching
+/// `QueriesCommand` through the actor mailbox, the queries handler answers it
+/// from the queries helper, and the helper reads the actor's
+/// `GovernanceState`. A bridge that read its own handle-local registry instead
+/// would list outlets no Commit registered.
+#[test]
+fn outlet_registry_reads_reach_the_context_actor() {
+    const QUERIES_HANDLER_SRC: &str =
+        include_str!("../../../../crates/scp-runtime-queries/src/handler.rs");
+    for (supervisor_fn, command, helper, field) in [
+        (
+            "registered_outlets",
+            "QueriesCommand::RegisteredOutlets",
+            "helpers::registered_outlets(state)",
+            "governance().registered_outlets",
+        ),
+        (
+            "outlet_interfaces",
+            "QueriesCommand::OutletInterfaces",
+            "helpers::outlet_interfaces(state)",
+            "governance().outlet_interfaces",
+        ),
+    ] {
+        let body = inherent_method_body(SUPERVISOR_SRC, "Supervisor", supervisor_fn);
+        assert!(
+            body.contains(command) && body.contains("dispatch_via_mailbox"),
+            "Supervisor::{supervisor_fn} must send {command} through the actor mailbox"
+        );
+        assert!(
+            strip_non_code(QUERIES_HANDLER_SRC).contains(helper),
+            "the queries handler must answer {command} with {helper}"
+        );
+        assert!(
+            fn_body_contains(MANAGER_SRC, supervisor_fn, field),
+            "the queries helper {supervisor_fn} must read the actor's {field}"
+        );
+    }
+    for (bridge, src, list_fn, get_fn, interfaces_fn) in [
+        (
+            "PyO3",
+            PYO3_OUTLETS_SRC,
+            "outlet_list_impl",
+            "outlet_get_impl",
+            "outlet_interface_list_impl",
+        ),
+        (
+            "UniFFI",
+            UNIFFI_BRIDGE_SRC,
+            "registered_outlets_of",
+            "outlet_get",
+            "outlet_interface_list",
+        ),
+        (
+            "NAPI",
+            NAPI_OUTLETS_SRC,
+            "registered_outlets_on",
+            "outlet_get_on",
+            "outlet_interface_list_on",
+        ),
+    ] {
+        assert!(
+            fn_body_contains(src, list_fn, "registered_outlets("),
+            "the {bridge} outlet registry read {list_fn} must call Supervisor::registered_outlets"
+        );
+        assert!(
+            fn_body_contains(src, get_fn, "OUTLET_6002"),
+            "the {bridge} {get_fn} must refuse an absent outlet with SCP-OUTLET-6002"
+        );
+        assert!(
+            fn_body_contains(src, interfaces_fn, "outlet_interfaces("),
+            "the {bridge} {interfaces_fn} must call Supervisor::outlet_interfaces"
+        );
+    }
+    assert!(
+        fn_body_contains(UNIFFI_BRIDGE_SRC, "outlet_list", "registered_outlets_of(")
+            && fn_body_contains(UNIFFI_BRIDGE_SRC, "outlet_get", "registered_outlets_of("),
+        "the UniFFI outlet_list and outlet_get must read through registered_outlets_of"
+    );
+    assert!(
+        fn_body_contains(NAPI_OUTLETS_SRC, "outlet_list_on", "registered_outlets_on(")
+            && fn_body_contains(NAPI_OUTLETS_SRC, "outlet_get_on", "registered_outlets_on("),
+        "the NAPI outlet_list_on and outlet_get_on must read through registered_outlets_on"
+    );
+    assert!(
+        fn_body_contains(PYO3_OUTLETS_SRC, "outlet_get_impl", "registered_outlets("),
+        "the PyO3 outlet_get_impl must call Supervisor::registered_outlets"
+    );
+
+    // The queries helpers refuse a context that is not `Active` in the actor
+    // turn that reads it (the check close, send and register use), and the
+    // handler sends that result.
+    for helper in ["registered_outlets", "outlet_interfaces"] {
+        assert!(
+            fn_body_contains(MANAGER_SRC, helper, "state::require_active(&state.handle)?"),
+            "the queries helper {helper} must refuse a context that is not Active"
+        );
+        assert!(
+            strip_non_code(QUERIES_HANDLER_SRC)
+                .contains(&format!("reply.send(helpers::{helper}(state))")),
+            "the queries handler must send the result of helpers::{helper}"
+        );
+    }
+
+    // Behavioral half: the supervisor read returns what the actor holds, and a
+    // closed context's actor (close keeps it) refuses the read.
+    registry_reads_follow_the_actor_and_refuse_a_closed_context();
+
+    every_bridge_tests_its_registry_reads_against_the_actor();
+}
+
+/// Each bridge keeps a behavioral test that installs an outlet into the actor
+/// and reads it back through the bridge read, and one that closes a context
+/// through the bridge's close export and reads it, so a bridge read replaced
+/// by a constant fails a test CI runs.
+fn every_bridge_tests_its_registry_reads_against_the_actor() {
+    for (bridge, src, reads, close) in [
+        (
+            "PyO3",
+            PYO3_E2E_SRC,
+            [".outlet_list(", ".outlet_get(", ".outlet_interface_list("],
+            ".context_close(",
+        ),
+        (
+            "UniFFI",
+            UNIFFI_BRIDGE_SRC,
+            [
+                "scp.outlet_list(",
+                "scp.outlet_get(",
+                "scp.outlet_interface_list(",
+            ],
+            "scp.context_close(",
+        ),
+        (
+            "NAPI",
+            NAPI_OUTLETS_SRC,
+            [
+                "outlet_list_on(",
+                "outlet_get_on(",
+                "outlet_interface_list_on(",
+            ],
+            "context_close_on(",
+        ),
+    ] {
+        let installed = extract_fn_body(src, "outlet_registry_reads_return_what_the_context_actor_holds")
+            .unwrap_or_else(|| {
+                panic!("the {bridge} bridge must keep outlet_registry_reads_return_what_the_context_actor_holds")
+            });
+        for needle in [
+            "test_install_outlet(",
+            reads[0],
+            reads[1],
+            "outlet_terms_json(",
+        ] {
+            assert!(
+                installed.contains(needle),
+                "the {bridge} registry-read behavioral test must call {needle}"
+            );
+        }
+        let closed = extract_fn_body(src, "outlet_reads_refuse_a_closed_context_with_ctx_2001")
+            .unwrap_or_else(|| {
+                panic!("the {bridge} bridge must keep outlet_reads_refuse_a_closed_context_with_ctx_2001")
+            });
+        for needle in [close, reads[0], reads[1], reads[2]] {
+            assert!(
+                closed.contains(needle),
+                "the {bridge} closed-context read test must call {needle}"
+            );
+        }
+    }
+}
+
+/// The behavioral half of [`outlet_registry_reads_reach_the_context_actor`]:
+/// on a real `Supervisor`, `registered_outlets` returns the terms
+/// `test_install_outlet` put into the actor, and once the creator closes the
+/// context (the actor stays), `registered_outlets` and `outlet_interfaces`
+/// refuse with `ContextError::ContextNotActive`.
+fn registry_reads_follow_the_actor_and_refuse_a_closed_context() {
+    use scp_core::context::actor::commands::{CloseContextPayload, LifecycleCommand};
+    use scp_core::context::{Capability, ContextError, ContextParams};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a test runtime builds");
+    rt.block_on(async {
+        let network = scp_testing::fullstack::FullStackNetwork::new();
+        let node = network.create_node("did:dht:z6MkOutletRegistryReadWiring");
+        let context_id = "outlet-registry-read-wiring";
+        let params = ContextParams {
+            ceiling: vec![Capability::MessagesRead, Capability::ContextClose],
+            ..ContextParams::for_test_by(&node.did)
+        };
+        node.create_context(context_id, params)
+            .await
+            .expect("the context is created");
+        assert!(
+            node.manager
+                .registered_outlets(context_id)
+                .await
+                .expect("an Active context answers")
+                .is_empty(),
+            "a new context holds no outlet"
+        );
+
+        let terms: scp_protocol::context::outlets::OutletRegistrationTerms =
+            serde_json::from_value(serde_json::json!({
+                "outlet_id": "outlet-wiring-probe",
+                "name": "wiring-probe",
+                "description": "Outlet: wiring-probe",
+                "schema": {
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"a": {"type": "string"}, "b": {"type": "string"}}
+                    },
+                    "output_schema": {
+                        "type": "object",
+                        "properties": {"sum": {"type": "number"}, "ok": {"type": "number"}}
+                    }
+                },
+                "implementation_hash": vec![0u8; 32],
+                "test_vectors": [],
+                "operator_did": node.did.0.clone(),
+                "reads_context": 0,
+                "declared_capabilities": [],
+                "cost": null,
+                "message_catalog": [],
+                "registered_at": 1_700_000_000_u64
+            }))
+            .expect("the probe terms deserialize");
+        node.manager
+            .test_install_outlet(context_id, terms.clone())
+            .await
+            .expect("the test installer installs the outlet");
+        assert_eq!(
+            node.manager
+                .registered_outlets(context_id)
+                .await
+                .expect("an Active context answers"),
+            vec![terms],
+            "registered_outlets returns what the actor holds"
+        );
+
+        let (reply, closed) = tokio::sync::oneshot::channel();
+        node.manager
+            .dispatch_lifecycle_command(LifecycleCommand::CloseContext {
+                payload: Box::new(CloseContextPayload {
+                    context_id: context_id.to_owned(),
+                    initiator_did: node.did.clone(),
+                }),
+                reply,
+            })
+            .await
+            .expect("the close dispatches");
+        closed
+            .await
+            .expect("the actor answers the close")
+            .expect("the creator closes the context");
+
+        assert!(
+            matches!(
+                node.manager.registered_outlets(context_id).await,
+                Err(ContextError::ContextNotActive)
+            ),
+            "registered_outlets must refuse a closed context"
+        );
+        assert!(
+            matches!(
+                node.manager.outlet_interfaces(context_id).await,
+                Err(ContextError::ContextNotActive)
+            ),
+            "outlet_interfaces must refuse a closed context"
+        );
+    });
+}
+
+/// Each bridge's `outlet_register` asks the supervisor actor for the context's
+/// Active role state, runs the registration's checks against it
+/// (`validate_registration`), and then refuses with `SCP-OUTLET-6036`, because
+/// no outlet Commit can be built (05-contexts.md §5.4 "Registration and its
+/// policy", SCP-342). Each bridge's `outlet_verify` asks the actor whether the
+/// context is Active and refuses with `SCP-OUTLET-6037`, because no executor
+/// runs the test vectors (SCP-026). A bridge that skipped the actor gate, or
+/// installed or verified anything, would fail here.
+#[test]
+fn outlet_register_and_verify_reach_the_actor_gate_and_refuse_honestly() {
+    for (bridge, src, register_fn, register_gate, verify_fn, verify_gate) in [
+        (
+            "PyO3",
+            PYO3_OUTLETS_SRC,
+            "outlet_register_impl",
+            "active_outlet_role_state(",
+            "outlet_verify_impl",
+            "active_outlet_role_state(",
+        ),
+        (
+            "UniFFI",
+            UNIFFI_BRIDGE_SRC,
+            "outlet_register",
+            "require_active_context_before_authz(",
+            "outlet_verify",
+            "require_active_context_before_authz(",
+        ),
+        (
+            "NAPI",
+            NAPI_OUTLETS_SRC,
+            "outlet_register_on",
+            "active_role_state_before_authz(",
+            "outlet_verify_on",
+            "require_active_context_before_authz(",
+        ),
+    ] {
+        for needle in [register_gate, "validate_registration(", "OUTLET_6036"] {
+            assert!(
+                fn_body_contains(src, register_fn, needle),
+                "the {bridge} {register_fn} must contain {needle}"
+            );
+        }
+        for needle in [verify_gate, "OUTLET_6037"] {
+            assert!(
+                fn_body_contains(src, verify_fn, needle),
+                "the {bridge} {verify_fn} must contain {needle}"
+            );
+        }
+    }
+
+    outlet_update_and_deregister_reach_the_gate_and_refuse();
+    every_bridge_tests_its_registration_exports();
+}
+
+/// `outlet_update` and `outlet_deregister` on every bridge reach the
+/// lifecycle gate and refuse with `SCP-OUTLET-6036`.
+fn outlet_update_and_deregister_reach_the_gate_and_refuse() {
+    // `outlet_update` runs register's validation, lifecycle gate and
+    // capability check before its 6036 refusal, and `outlet_deregister`
+    // validates the outlet id and runs the lifecycle gate before its own
+    // (SCP-342). Neither looks a name up or installs anything.
+    for (bridge, src, update_fn, update_needles, deregister_fn, deregister_needles) in [
+        (
+            "PyO3",
+            PYO3_OUTLETS_SRC,
+            "outlet_update",
+            &["outlet_register_impl(", "RegistrationChange::Update"][..],
+            "outlet_deregister_impl",
+            &[
+                "validate_outlet_id(",
+                "active_outlet_role_state(",
+                "RegistrationChange::Deregister",
+                "OUTLET_6036",
+            ][..],
+        ),
+        (
+            "UniFFI",
+            UNIFFI_BRIDGE_SRC,
+            "outlet_update",
+            &[
+                "outlet_definition_terms(",
+                "require_active_context_before_authz(",
+                "validate_registration(",
+                "RegistrationChange::Update",
+                "OUTLET_6036",
+            ][..],
+            "outlet_deregister",
+            &[
+                "validate_outlet_id(",
+                "require_active_context_before_authz(",
+                "RegistrationChange::Deregister",
+                "OUTLET_6036",
+            ][..],
+        ),
+        (
+            "NAPI",
+            NAPI_SCP_SRC,
+            "run_outlet_update",
+            &["outlet_register_on(", "RegistrationChange::Update"][..],
+            "run_outlet_deregister",
+            &["outlet_deregister_on("][..],
+        ),
+    ] {
+        for needle in update_needles {
+            assert!(
+                fn_body_contains(src, update_fn, needle),
+                "the {bridge} {update_fn} must contain {needle}"
+            );
+        }
+        for needle in deregister_needles {
+            assert!(
+                fn_body_contains(src, deregister_fn, needle),
+                "the {bridge} {deregister_fn} must contain {needle}"
+            );
+        }
+        for (op, body) in [
+            ("update", extract_fn_body(src, update_fn)),
+            ("deregister", extract_fn_body(src, deregister_fn)),
+        ] {
+            let body = body.unwrap_or_else(|| panic!("the {bridge} bridge must define {op}"));
+            for forbidden in ["register_outlet(", "outlet_registry", ".insert("] {
+                assert!(
+                    !body.contains(forbidden),
+                    "the {bridge} {op} refusal must install and look up nothing, found {forbidden}"
+                );
+            }
+        }
+    }
+    for needle in [
+        "validate_outlet_id(",
+        "require_active_context_before_authz(",
+        "RegistrationChange::Deregister",
+        "OUTLET_6036",
+    ] {
+        assert!(
+            fn_body_contains(NAPI_OUTLETS_SRC, "outlet_deregister_on", needle),
+            "the NAPI outlet_deregister_on must contain {needle}"
+        );
+    }
+    assert!(
+        fn_body_contains(NAPI_OUTLETS_SRC, "outlet_register_on", "change.verb()")
+            && fn_body_contains(
+                NAPI_OUTLETS_SRC,
+                "outlet_register_on",
+                "change.unavailable("
+            ),
+        "the NAPI outlet_register_on must report the change it was asked for"
+    );
+}
+
+/// Each bridge keeps behavioral tests of its register, verify, update and
+/// deregister exports.
+fn every_bridge_tests_its_registration_exports() {
+    // Each bridge has behavioral tests that call register and verify, and
+    // update and deregister, through the bridge's own exports and assert the
+    // refusal codes, so an export replaced by a constant fails a test CI runs.
+    for (bridge, src, register_test, register_calls, change_calls) in [
+        (
+            "PyO3",
+            PYO3_E2E_SRC,
+            "outlet_register_refuses_and_verify_refuses_an_absent_then_an_installed_outlet",
+            &[
+                ".outlet_register(",
+                ".outlet_verify(",
+                "outlet_register_for_test(",
+            ][..],
+            &[".outlet_update(", ".outlet_deregister("][..],
+        ),
+        (
+            "UniFFI",
+            UNIFFI_BRIDGE_SRC,
+            "outlet_register_refuses_with_outlet_6036_and_installs_nothing",
+            &[
+                ".outlet_register(",
+                ".outlet_verify(",
+                "outlet_register_for_test(",
+                "OUTLET_6036",
+                "OUTLET_6037",
+            ][..],
+            &[
+                ".outlet_update(",
+                ".outlet_deregister(",
+                "OUTLET_6036",
+                "VALID_7038",
+            ][..],
+        ),
+        (
+            "NAPI",
+            NAPI_OUTLETS_SRC,
+            "outlet_register_refuses_with_outlet_6036_and_installs_nothing",
+            &[
+                "outlet_register_on(",
+                "outlet_verify_on(",
+                "outlet_register_for_test_on(",
+                "OUTLET_6036",
+                "OUTLET_6037",
+            ][..],
+            &[
+                ".run_outlet_update(",
+                ".run_outlet_deregister(",
+                "OUTLET_6036",
+                "VALID_7038",
+            ][..],
+        ),
+    ] {
+        for needle in register_calls {
+            assert!(
+                fn_body_contains(src, register_test, needle),
+                "the {bridge} test {register_test} must contain {needle}"
+            );
+        }
+        for needle in change_calls {
+            assert!(
+                fn_body_contains(
+                    src,
+                    "outlet_update_and_deregister_validate_then_refuse_with_6036",
+                    needle
+                ),
+                "the {bridge} test outlet_update_and_deregister_validate_then_refuse_with_6036 must contain {needle}"
+            );
+        }
     }
 }
