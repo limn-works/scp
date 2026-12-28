@@ -416,11 +416,6 @@ pub enum MlsError {
     #[error("a key-position Commit needs at least one advance")]
     NoKeyAdvance,
 
-    /// A key-position Commit was given no node to publish to, so no blob size
-    /// bounds it (`09-security-model.md` §9.7.1 "Packing (sender rule)").
-    #[error("a key-position Commit needs at least one node to publish to")]
-    NoPublishNode,
-
     /// A `KeyHistoryAdvance` body would pass
     /// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` (§9.18.17).
     #[error("key advance body: {0}")]
@@ -439,22 +434,11 @@ pub enum MlsError {
     #[error("the replacement leaf's capabilities are not the SCP leaf capabilities")]
     ReplacedLeafCapabilities,
 
-    /// The framed key-position Commit carrying the first advance alone is
-    /// larger than the smallest blob size among its nodes
-    /// (§9.7.1 "Packing (sender rule)").
-    #[error(
-        "a key-position Commit of one advance is {blob_len} bytes, over the {budget}-byte budget"
-    )]
-    KeyAdvanceDoesNotFit {
-        /// The smallest blob size among the nodes.
-        budget: u64,
-        /// The framed Commit's length.
-        blob_len: usize,
-    },
-
-    /// The key-position Commit's outer envelope could not be built.
-    #[error("framing the key-position commit: {0}")]
-    KeyPositionCommitFrame(scp_protocol::envelope::outer::MalformedFrame),
+    /// The submission that would carry the key-position Commit is longer
+    /// than `MAX_ITEM_BYTES`, which a running context refuses
+    /// (`05-contexts.md` §5.16.5 "Submission").
+    #[error("key-position commit submission: {0}")]
+    KeyPositionSubmissionTooLong(scp_protocol::context::ItemTooLong),
 
     /// A key-position Commit was asked of a group that already holds a
     /// pending Commit, which the committer would otherwise clear.

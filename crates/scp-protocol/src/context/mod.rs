@@ -181,7 +181,7 @@ pub use submission::{
     MlsMessageHeader, MlsSender, ReceiptSubject, ReseatRequest, SUBMISSION_VERSION, SUBMIT_AD_LEN,
     SUBMIT_AD_TAG, SUBSCRIBER_SUBMIT_TAG, SenderRole, SideError, SideField, Submission,
     SubmissionError, SubmissionField, SubmissionKind, SubmitAd, SubmitAdFields, SubscriberEnvelope,
-    SubscriberEnvelopeFields, SubscriberSignatureError, UnsignedSubscriberEnvelope,
+    SubscriberEnvelopeFields, SubscriberSignatureError, UnsignedSubscriberEnvelope, submission_len,
 };
 pub use templates::{TemplateError, template_params, validate_against_template};
 

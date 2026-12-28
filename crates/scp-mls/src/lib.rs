@@ -31,7 +31,7 @@
 //! - [`ratchet`] — Update proposals and MLS message serialization.
 //! - [`key_package`] — Single-use `KeyPackage` buffer management.
 //! - [`key_position_commit`] — Commits a member's `KeyHistoryAdvance`s, packed
-//!   to the smallest blob size among its nodes (spec 09 §9.7.1).
+//!   within the two per-Commit limits (spec 09 §9.7.1).
 //! - [`lifetime`] — `KeyPackage` `Lifetime` minting/validation via the injected
 //!   [`scp_clock::Clock`] (ADR-057 Prereq-1).
 //! - [`wrapping_extension`] — `scp_wrapping_key` `LeafNode` extension helpers.

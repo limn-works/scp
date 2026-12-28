@@ -1,6 +1,6 @@
 //! Tests of the key-position committer and its packer
 //! (`09-security-model.md` §9.7.1 "Where advances ride" and "Packing (sender
-//! rule)", §9.18.17; SCP-401 AC2 "Worst case" and "Packer").
+//! rule)", §9.18.17; SCP-401 "Worst case" and "Packer").
 //!
 //! Every test that builds a Commit checks it at two receivers: each stages it
 //! through `receive_commit`, reads its advances and proposal counts through
@@ -37,16 +37,16 @@ use scp_protocol::context::governance::wire::GovernanceBody;
 use scp_protocol::context::key_positions::{
     CommitContents, EpochTree, EpochTreeFields, EpochTreeLeaf, KeyHistoryAdvance,
     KeyPositionCommit, KeyPositionMerge, KeyPositions, LeafChanges,
-    MAX_KEY_ADVANCE_BYTES_PER_COMMIT,
+    MAX_KEY_ADVANCE_BYTES_PER_COMMIT, MAX_KEY_ADVANCES_PER_COMMIT,
 };
 use scp_protocol::context::leaf_owner::{LeafOwner, classify_leaf};
 use scp_protocol::context::outlets::OutletRegistrationPolicy;
 use scp_protocol::context::params::{CeilingPolicy, ContextMode, MemoryScope};
 use scp_protocol::context::roles::{Capability, CapabilityCeiling};
 use scp_protocol::context::{
-    ActorContextExtension, SCP_CONTEXT_EXTENSION_TYPE_ID, ScpContextGenesis,
+    ActorContextExtension, CommitSide, MAX_ITEM_BYTES, SCP_CONTEXT_EXTENSION_TYPE_ID,
+    ScpContextGenesis,
 };
-use scp_protocol::envelope::outer::BlobTtl;
 use scp_protocol::node::key_events::{
     KeyEventFrame, decode_key_event_frame, encode_key_event_frame,
 };
@@ -54,8 +54,8 @@ use scp_protocol::test_kel::{Identity, TestResult, incept, key};
 use sha2::{Digest, Sha256};
 
 use super::{
-    KeyPositionCommitInput, KeyPositionCommitResult, KeyPositionPrefix,
-    UNADVERTISED_NODE_BLOB_SIZE, commit_key_positions,
+    KEY_POSITION_SIDE, KeyPositionCommitInput, KeyPositionCommitResult, KeyPositionPrefix,
+    commit_key_positions,
 };
 use crate::credential::ScpCredential;
 use crate::error::MlsError;
@@ -68,9 +68,6 @@ use crate::group::{
 /// The context id, in the `"ctx-" ‖ 64 lowercase hex` form of
 /// `05-contexts.md` §5.16.6, the length every context id has.
 const CTX: &str = "ctx-6b6579706f736974696f6e736b6579706f736974696f6e736b6579706f7369";
-
-/// The outer envelope's 32-byte routing id.
-const ROUTING_ID: [u8; 32] = [0x52; 32];
 
 /// The committer's test identifier, whose role is `admin`.
 const COMMITTER: Identifier = Identifier::from_bytes([0xC0; 32]);
@@ -169,18 +166,6 @@ fn group_of(size: u32) -> TestResult<Group> {
 /// [`group_of`] on `extension`.
 fn group_on(size: u32, extension: &ActorContextExtension) -> TestResult<Group> {
     group_with_receivers(size, extension, 2)
-}
-
-/// [`group_of`] with the third added member on its own, for
-/// [`unbounded_blob_len`].
-fn group_and_measurer(size: u32) -> TestResult<(Group, Group)> {
-    let mut group = group_with_receivers(size, &founding_extension()?, 3)?;
-    let measurer = Group {
-        committer: group.receivers.pop().ok_or("a third receiver")?,
-        receivers: Vec::new(),
-        size,
-    };
-    Ok((group, measurer))
 }
 
 /// [`group_on`] where the first `receivers` added members join.
@@ -559,33 +544,24 @@ fn signed_largest_leaf() -> TestResult<Vec<u8>> {
     Ok(leaf)
 }
 
-/// The input for `frames` published to nodes of `node_blob_sizes`.
-fn input<'a>(
-    frames: &'a [KeyEventFrame<'a>],
-    node_blob_sizes: &'a [Option<u64>],
-) -> KeyPositionCommitInput<'a> {
+/// The input for `frames`.
+const fn input<'a>(frames: &'a [KeyEventFrame<'a>]) -> KeyPositionCommitInput<'a> {
     KeyPositionCommitInput {
         advances: frames,
-        node_blob_sizes,
-        routing_id: &ROUTING_ID,
-        recipient_hint: None,
-        blob_ttl: BlobTtl::commit(),
         replace_own_leaf: None,
     }
 }
 
-/// The committer commits `frames` to nodes of `node_blob_sizes` from
-/// `positions`, with `leaves` in its block; returns the result and the
-/// positions after the carried prefix, with the leaves its `apply_commit`
-/// derived.
+/// The committer commits `frames` from `positions`, with `leaves` in its
+/// block; returns the result and the positions after the carried prefix,
+/// with the leaves its `apply_commit` derived.
 fn commit(
     group: &mut Group,
     positions: &KeyPositions,
     frames: &[KeyEventFrame<'_>],
-    node_blob_sizes: &[Option<u64>],
     leaves: BlockLeaves,
 ) -> TestResult<Committed> {
-    commit_input(group, positions, input(frames, node_blob_sizes), leaves)
+    commit_input(group, positions, input(frames), leaves)
 }
 
 /// [`commit`] with the whole input given.
@@ -690,17 +666,18 @@ fn path_ciphertexts(group: &ScpMlsGroup) -> TestResult<usize> {
     Ok(tree.leaves().count() - 1)
 }
 
-/// AC2 "Worst case": thirteen advances totalling exactly 131,072 body
-/// bytes and thirteen eight-head 1,117-byte `KeyPositionRecorded` leaves fit
-/// one 262,144-byte blob from a 96-leaf tree whose `UpdatePath` carries the
-/// most ciphertexts RFC 9420 §4.1.2 allows.
+/// SCP-401 "Worst case": under suite 0xF014, the submission carrying
+/// thirteen advances totalling `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` body bytes
+/// and thirteen eight-head 1,117-byte `KeyPositionRecorded` leaves, from a
+/// 96-leaf tree whose `UpdatePath` carries the most ciphertexts RFC 9420
+/// §4.1.2 allows, is at most `MAX_ITEM_BYTES` (`05-contexts.md` §5.16.5
+/// "Submission"). The test prints its size.
 ///
 /// What else a real Commit carries, each at its widest: the committer's
-/// replacement leaf carries the `0xFF03` attestation besides `0xFF01`; the
-/// context is a child of two parents, every context id in the 68-character
-/// form of `05-contexts.md` §5.16.6; and the outer envelope carries a 32-byte
-/// recipient hint. Spec 05 states no largest parent count, so two parents
-/// stand for the bridge case and the packer's measurement covers the rest.
+/// replacement leaf carries the `0xFF03` attestation besides `0xFF01`; and
+/// the context is a child of two parents, every context id in the
+/// 68-character form of `05-contexts.md` §5.16.6. Spec 05 states no largest
+/// parent count, so two parents stand for the bridge case.
 ///
 /// Tree layout. The creator added the 95 other members in one Commit with no
 /// `UpdatePath`, so every parent node is blank and no leaf is unmerged
@@ -710,7 +687,7 @@ fn path_ciphertexts(group: &ScpMlsGroup) -> TestResult<usize> {
 /// and the path carries one ciphertext per other leaf: 95. No layout carries
 /// more: a non-blank copath node would stand for every leaf beneath it.
 #[test]
-fn worst_case_key_position_commit_fits_the_blob() -> TestResult {
+fn worst_case_key_position_submission_is_within_max_item_bytes() -> TestResult {
     let ceiling = ceiling();
     let no_positions = KeyPositions::default();
     let governance = admin_policy();
@@ -738,24 +715,29 @@ fn worst_case_key_position_commit_fits_the_blob() -> TestResult {
             attestation,
         ])?)
         .build();
-    let hint = [0x48; 32];
     let committed = commit_input(
         &mut group,
         &positions,
         KeyPositionCommitInput {
-            recipient_hint: Some(&hint),
             replace_own_leaf: Some(leaf),
-            ..input(&frames, &[None])
+            ..input(&frames)
         },
         BlockLeaves::Largest,
     )?;
-    assert_eq!(committed.result.carried, 13);
-    assert_eq!(committed.result.budget, 262_144);
-    assert!(committed.result.blob_len <= 262_144);
+    assert_eq!(committed.result.carried, MAX_KEY_ADVANCES_PER_COMMIT);
+    assert_eq!(
+        committed.result.submission_len,
+        // §5.16.5's fixed fields: version, kind, class, genesis_hash,
+        // sender, leaf_index, sender_seq and the two BE32 lengths.
+        (1 + 1 + 1 + 32 + 32 + 4 + 8 + 4 + 4)
+            + KEY_POSITION_SIDE.len()
+            + committed.result.commit_bytes.len()
+    );
+    assert!(committed.result.submission_len <= MAX_ITEM_BYTES);
     println!(
-        "worst-case key-position blob: {} bytes, margin {} bytes",
-        committed.result.blob_len,
-        262_144 - committed.result.blob_len
+        "worst-case key-position submission: {} bytes (Commit {} bytes)",
+        committed.result.submission_len,
+        committed.result.commit_bytes.len()
     );
     receive_at_both(&mut group, &committed, &positions)
 }
@@ -802,151 +784,6 @@ fn oversized_frame() -> TestResult<Vec<u8>> {
     frame_bytes(&identity.rotate(10)?.rotate(11)?)
 }
 
-#[test]
-fn unadvertised_node_blob_size_is_the_protocol_max_blob_size() {
-    assert_eq!(
-        u64::try_from(scp_protocol::envelope::did_record::MAX_BLOB_SIZE).ok(),
-        Some(UNADVERTISED_NODE_BLOB_SIZE)
-    );
-}
-
-/// AC2 "Packer": a node that advertises 131,072 bytes takes fewer than the
-/// thirteen advances W carries, in a blob within its size.
-#[test]
-fn a_smaller_node_blob_size_carries_fewer_advances() -> TestResult {
-    let (mut group, measurer) = group_and_measurer(96)?;
-    let frames = thirteen_frames_at_the_byte_cap()?;
-    let frames = decoded(&frames)?;
-    let positions = KeyPositions::default();
-    let committed = commit(
-        &mut group,
-        &positions,
-        &frames,
-        &[Some(131_072)],
-        BlockLeaves::Largest,
-    )?;
-    assert!(
-        committed.result.carried < 13,
-        "{}",
-        committed.result.carried
-    );
-    assert!(committed.result.carried >= 1);
-    assert_eq!(committed.result.budget, 131_072);
-    assert!(committed.result.blob_len <= 131_072);
-    assert_eq!(committed.result.blob.len(), committed.result.blob_len);
-    receive_at_both(&mut group, &committed, &positions)?;
-    let one_more = frames
-        .get(..=committed.result.carried)
-        .ok_or("one more advance")?;
-    assert!(
-        unbounded_blob_len(measurer, one_more, BlockLeaves::Largest)? > 131_072,
-        "one more advance than the packer carried would have fit"
-    );
-    Ok(())
-}
-
-/// The framed length of the Commit carrying all of `frames` by the committer
-/// of a fresh group, measured with no budget to stop the packer. Every fresh
-/// group of one size has the same all-blank layout, whichever member commits,
-/// and padding fixes the Commit's length, so the length is the one the tested
-/// group would give.
-fn unbounded_blob_len(
-    mut group: Group,
-    frames: &[KeyEventFrame<'_>],
-    leaves: BlockLeaves,
-) -> TestResult<usize> {
-    let committed = commit(
-        &mut group,
-        &KeyPositions::default(),
-        frames,
-        &[Some(u64::MAX)],
-        leaves,
-    )?;
-    assert_eq!(committed.result.carried, frames.len());
-    Ok(committed.result.blob_len)
-}
-
-/// The tree that P2 grows past W's: W's blob left a margin of about 81,700
-/// bytes, and each further leaf adds one HPKE ciphertext (a 65-byte KEM
-/// output and a 48-byte sealed path secret, with their length prefixes, 115
-/// bytes) to the committer's `UpdatePath`, so about 711 more leaves pass
-/// 262,144. 840 leaves leave slack for the 4,096-byte Commit padding. Spec
-/// 05's member cap is not `scp-mls`'s to enforce; the test passes it to
-/// reach the bound.
-const P2_TREE_SIZE: u32 = 840;
-
-/// AC2 "Packer": in a tree large enough that thirteen advances no longer fit
-/// 262,144 bytes, the Commit carries fewer, and a second Commit carries the
-/// rest.
-#[test]
-fn advances_that_do_not_fit_wait_for_the_next_commit() -> TestResult {
-    let (mut group, measurer) = group_and_measurer(P2_TREE_SIZE)?;
-    assert_eq!(
-        path_ciphertexts(&group.committer)?,
-        usize::try_from(P2_TREE_SIZE)? - 1
-    );
-    let frames = thirteen_frames_at_the_byte_cap()?;
-    let frames = decoded(&frames)?;
-    let before = KeyPositions::default();
-    let first = commit(&mut group, &before, &frames, &[None], BlockLeaves::Derived)?;
-    assert!(first.result.carried < 13, "{}", first.result.carried);
-    assert!(first.result.blob_len <= 262_144);
-    receive_at_both(&mut group, &first, &before)?;
-    let one_more = frames
-        .get(..=first.result.carried)
-        .ok_or("one more advance")?;
-    assert!(
-        unbounded_blob_len(measurer, one_more, BlockLeaves::Derived)? > 262_144,
-        "one more advance than the first Commit carried would have fit"
-    );
-
-    let rest = frames.get(first.result.carried..).ok_or("the rest")?;
-    let second = commit(
-        &mut group,
-        &first.positions,
-        rest,
-        &[None],
-        BlockLeaves::Derived,
-    )?;
-    assert_eq!(second.result.carried, rest.len());
-    assert!(second.result.blob_len <= 262_144);
-    receive_at_both(&mut group, &second, &first.positions)
-}
-
-/// AC2 "Packer": a node that advertises none counts as 262,144 bytes, so on
-/// an input that 262,144 bytes carry in full and 131,072 bytes do not, the
-/// unadvertised node carries more.
-#[test]
-fn an_unadvertised_node_counts_as_the_max_blob_size() -> TestResult {
-    let frames = thirteen_frames_at_the_byte_cap()?;
-    let frames = decoded(&frames)?;
-    let positions = KeyPositions::default();
-
-    let mut group = group_of(3)?;
-    let unadvertised = commit(
-        &mut group,
-        &positions,
-        &frames,
-        &[None],
-        BlockLeaves::Derived,
-    )?;
-    assert_eq!(unadvertised.result.budget, UNADVERTISED_NODE_BLOB_SIZE);
-    assert_eq!(unadvertised.result.carried, 13);
-    assert!(unadvertised.result.blob_len > 131_072);
-    receive_at_both(&mut group, &unadvertised, &positions)?;
-
-    let mut group = group_of(3)?;
-    let small = commit(
-        &mut group,
-        &positions,
-        &frames,
-        &[Some(131_072)],
-        BlockLeaves::Derived,
-    )?;
-    assert!(small.result.carried < unadvertised.result.carried);
-    receive_at_both(&mut group, &small, &positions)
-}
-
 /// The group is in `epoch` with no pending Commit: a refusal left nothing
 /// behind.
 fn assert_untouched(group: &ScpMlsGroup, epoch: u64) -> TestResult {
@@ -955,15 +792,13 @@ fn assert_untouched(group: &ScpMlsGroup, epoch: u64) -> TestResult {
     Ok(())
 }
 
-/// Commits `frames` to nodes of `node_blob_sizes` with `replace_own_leaf`,
-/// with a prefix of no leaves and the group's own extensions, expecting a
-/// refusal; returns it after checking the group is untouched.
+/// Commits `frames` with `replace_own_leaf`, with a prefix of no leaves and
+/// the group's own extensions, expecting a refusal; returns it after
+/// checking the group is untouched.
 fn refusal(
     group: &mut Group,
     frames: &[KeyEventFrame<'_>],
-    node_blob_sizes: &[Option<u64>],
     replace_own_leaf: Option<LeafNodeParameters>,
-    routing_id: &[u8],
 ) -> TestResult<MlsError> {
     let epoch = group.committer.epoch()?;
     let extensions = group.committer.inner()?.extensions().clone();
@@ -971,9 +806,8 @@ fn refusal(
         &mut group.committer,
         CTX,
         KeyPositionCommitInput {
-            routing_id,
             replace_own_leaf,
-            ..input(frames, node_blob_sizes)
+            ..input(frames)
         },
         &mut |_| {
             Ok(KeyPositionPrefix {
@@ -990,47 +824,30 @@ fn refusal(
     }
 }
 
-/// AC2 "Packer" and the refusals: two nodes give the smaller budget; no
-/// node, no advance, an advance body one byte over 131,072, a repeated
-/// advance, a replacement leaf without SCP's capabilities, a first advance
-/// over the budget and an envelope that cannot be built are each refused
-/// before anything merges.
+/// The refusals: no advance, an advance body one byte over
+/// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT`, a repeated advance and a replacement
+/// leaf without SCP's capabilities are each refused before anything merges.
 #[test]
-fn the_packer_reads_the_smallest_node_and_refuses_what_cannot_be_sent() -> TestResult {
+fn the_committer_refuses_what_it_cannot_commit() -> TestResult {
     let frames = thirteen_frames_at_the_byte_cap()?;
     let frames = decoded(&frames)?;
-    let positions = KeyPositions::default();
     let mut group = group_of(3)?;
-    let two_nodes = commit(
-        &mut group,
-        &positions,
-        &frames[..1],
-        &[Some(200_000), None],
-        BlockLeaves::Derived,
-    )?;
-    assert_eq!(two_nodes.result.budget, 200_000);
-    assert_eq!(two_nodes.result.carried, 1);
-    receive_at_both(&mut group, &two_nodes, &positions)?;
 
     assert!(matches!(
-        refusal(&mut group, &frames, &[], None, &ROUTING_ID)?,
-        MlsError::NoPublishNode
-    ));
-    assert!(matches!(
-        refusal(&mut group, &[], &[None], None, &ROUTING_ID)?,
+        refusal(&mut group, &[], None)?,
         MlsError::NoKeyAdvance
     ));
 
     let oversized = oversized_frame()?;
     let oversized = decode_key_event_frame(&oversized)?;
     assert!(matches!(
-        refusal(&mut group, &[oversized], &[None], None, &ROUTING_ID)?,
+        refusal(&mut group, &[oversized], None)?,
         MlsError::KeyAdvanceBody(too_large) if too_large.len == MAX_KEY_ADVANCE_BYTES_PER_COMMIT + 1
     ));
 
     let repeated = [frames[0].clone(), frames[1].clone(), frames[0].clone()];
     assert!(matches!(
-        refusal(&mut group, &repeated, &[None], None, &ROUTING_ID)?,
+        refusal(&mut group, &repeated, None)?,
         MlsError::RepeatedKeyAdvance { index: 2 }
     ));
 
@@ -1044,25 +861,24 @@ fn the_packer_reads_the_smallest_node_and_refuses_what_cannot_be_sent() -> TestR
         ))
         .build();
     assert!(matches!(
-        refusal(
-            &mut group,
-            &frames[..1],
-            &[None],
-            Some(without_advance_type),
-            &ROUTING_ID
-        )?,
+        refusal(&mut group, &frames[..1], Some(without_advance_type))?,
         MlsError::ReplacedLeafCapabilities
     ));
+    Ok(())
+}
 
-    assert!(matches!(
-        refusal(&mut group, &frames[..1], &[Some(40_000)], None, &ROUTING_ID)?,
-        MlsError::KeyAdvanceDoesNotFit { budget: 40_000, blob_len } if blob_len > 40_000
-    ));
-
-    assert!(matches!(
-        refusal(&mut group, &frames[..1], &[None], None, &[0x52; 31])?,
-        MlsError::KeyPositionCommitFrame(_)
-    ));
+/// A key-position Commit's `side` is the encoding of a `CommitSide` with no
+/// Welcome, re-seat request or re-join proof, the `side` its submission
+/// carries (`05-contexts.md` §5.16.5 "Submission").
+#[test]
+fn the_key_position_side_is_the_empty_commit_side() -> TestResult {
+    let side = CommitSide {
+        welcome: Vec::new(),
+        reseat_request: None,
+        rejoin_proofs: Vec::new(),
+    }
+    .encode()?;
+    assert_eq!(side, KEY_POSITION_SIDE);
     Ok(())
 }
 
@@ -1087,7 +903,7 @@ fn a_replacement_leaf_with_the_scp_capabilities_is_committed() -> TestResult {
         CTX,
         KeyPositionCommitInput {
             replace_own_leaf: Some(leaf),
-            ..input(&frames, &[None])
+            ..input(&frames)
         },
         &mut |n| {
             committer
@@ -1118,13 +934,7 @@ fn a_key_position_commit_is_accepted_by_openmls() -> TestResult {
     let frames = decoded(&frames)?;
     let positions = KeyPositions::default();
     let mut group = group_of(3)?;
-    let committed = commit(
-        &mut group,
-        &positions,
-        &frames,
-        &[None],
-        BlockLeaves::Derived,
-    )?;
+    let committed = commit(&mut group, &positions, &frames, BlockLeaves::Derived)?;
     assert_eq!(committed.result.carried, 1);
     receive_at_both(&mut group, &committed, &positions)
 }
@@ -1137,13 +947,7 @@ fn receivers_derive_the_committers_leaves() -> TestResult {
     let frames = decoded(&frames)?;
     let positions = KeyPositions::default();
     let mut group = group_of(3)?;
-    let committed = commit(
-        &mut group,
-        &positions,
-        &frames,
-        &[None],
-        BlockLeaves::Derived,
-    )?;
+    let committed = commit(&mut group, &positions, &frames, BlockLeaves::Derived)?;
     assert_eq!(committed.result.carried, 3);
     assert_eq!(committed.derived.len(), 3);
     receive_at_both(&mut group, &committed, &positions)
@@ -1265,7 +1069,6 @@ fn a_receivers_merged_positions_hash_to_the_commits_key_positions_hash() -> Test
         &mut group,
         &KeyPositions::default(),
         &first_frames,
-        &[None],
         BlockLeaves::Derived,
     )?;
     let after_first = receive_and_merge(&mut group, &first, &KeyPositions::default())?;
@@ -1277,7 +1080,6 @@ fn a_receivers_merged_positions_hash_to_the_commits_key_positions_hash() -> Test
         &mut group,
         &first.positions,
         &second_frames,
-        &[None],
         BlockLeaves::Derived,
     )?;
     let after_second = receive_and_merge(&mut group, &second, &after_first)?;
@@ -1358,28 +1160,6 @@ fn receive_and_merge(
     Ok(a)
 }
 
-/// A Commit whose framed length is exactly the budget is carried: the fit
-/// check admits a blob equal to the smallest node's `max_blob_size`, which a
-/// node accepts (§9.7.1 "Packing (sender rule)").
-#[test]
-fn a_blob_exactly_at_the_budget_is_carried() -> TestResult {
-    let frames = small_frames(2, 90)?;
-    let frames = decoded(&frames)?;
-    let measured = unbounded_blob_len(group_of(3)?, &frames, BlockLeaves::Derived)?;
-    let mut group = group_of(3)?;
-    let positions = KeyPositions::default();
-    let at_budget = commit(
-        &mut group,
-        &positions,
-        &frames,
-        &[Some(u64::try_from(measured)?)],
-        BlockLeaves::Derived,
-    )?;
-    assert_eq!(at_budget.result.carried, 2);
-    assert_eq!(at_budget.result.blob_len, measured);
-    receive_at_both(&mut group, &at_budget, &positions)
-}
-
 /// A key-position Commit asked of a group that already holds a pending
 /// Commit is refused before any build, and the pending Commit stays.
 #[test]
@@ -1403,7 +1183,7 @@ fn a_group_with_a_pending_commit_refuses_and_keeps_it() -> TestResult {
     let refused = commit_key_positions(
         &mut group.committer,
         CTX,
-        input(&frames, &[None]),
+        input(&frames),
         &mut |_| {
             Ok(KeyPositionPrefix {
                 block_body: Vec::new(),
@@ -1420,26 +1200,20 @@ fn a_group_with_a_pending_commit_refuses_and_keeps_it() -> TestResult {
     Ok(())
 }
 
-/// The first prefix stays within `MAX_KEY_ADVANCES_PER_COMMIT` advances and
-/// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` body bytes even where the blob has
-/// room: fourteen small advances carry thirteen, and ten advances of 13,160
-/// bytes, 131,600 in all, carry nine.
+/// SCP-401 "Packer": a Commit carries the longest prefix within
+/// `MAX_KEY_ADVANCES_PER_COMMIT` advances and
+/// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` body bytes, and the next Commit carries
+/// the rest (`09-security-model.md` §9.7.1 "Packing (sender rule)").
+/// Fourteen small advances carry thirteen and then one; ten advances of
+/// 13,160 bytes, 131,600 in all, carry nine and then one.
+///
+/// Mutants: a packer that takes a fourteenth advance carries fourteen; a
+/// packer that packs past `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` carries ten.
 #[test]
-fn the_first_prefix_stays_within_thirteen_advances_and_131072_bytes() -> TestResult {
-    let positions = KeyPositions::default();
-
+fn advances_past_either_limit_wait_for_the_next_commit() -> TestResult {
     let small = small_frames(14, 70)?;
     let small = decoded(&small)?;
-    let mut group = group_of(3)?;
-    let by_count = commit(
-        &mut group,
-        &positions,
-        &small,
-        &[None],
-        BlockLeaves::Derived,
-    )?;
-    assert_eq!(by_count.result.carried, 13);
-    receive_at_both(&mut group, &by_count, &positions)?;
+    carries_then_the_rest(&small, MAX_KEY_ADVANCES_PER_COMMIT)?;
 
     let large = (0..10)
         .map(|tag| frame_bytes(&identity(100 + tag, 9, 11)?))
@@ -1447,20 +1221,24 @@ fn the_first_prefix_stays_within_thirteen_advances_and_131072_bytes() -> TestRes
     let large = decoded(&large)?;
     let lengths: Vec<usize> = bodies(&large)?.iter().map(Vec::len).collect();
     assert_eq!(lengths, vec![13_160; 10]);
+    const { assert!(9 * 13_160 <= MAX_KEY_ADVANCE_BYTES_PER_COMMIT) };
+    const { assert!(10 * 13_160 > MAX_KEY_ADVANCE_BYTES_PER_COMMIT) };
+    carries_then_the_rest(&large, 9)
+}
+
+/// In a fresh three-leaf group, the first Commit of `frames` carries
+/// `first`, both receivers accept it, and a second Commit from the merged
+/// positions carries the rest, which both receivers accept.
+fn carries_then_the_rest(frames: &[KeyEventFrame<'_>], first: usize) -> TestResult {
     let mut group = group_of(3)?;
-    let by_bytes = commit(
-        &mut group,
-        &positions,
-        &large,
-        &[None],
-        BlockLeaves::Derived,
-    )?;
-    assert_eq!(by_bytes.result.carried, 9);
-    assert!(
-        by_bytes.result.blob_len + 13_160 < 262_144,
-        "the blob had room for a tenth"
-    );
-    receive_at_both(&mut group, &by_bytes, &positions)
+    let before = KeyPositions::default();
+    let committed = commit(&mut group, &before, frames, BlockLeaves::Derived)?;
+    assert_eq!(committed.result.carried, first);
+    receive_at_both(&mut group, &committed, &before)?;
+    let rest = frames.get(first..).ok_or("the rest")?;
+    let second = commit(&mut group, &committed.positions, rest, BlockLeaves::Derived)?;
+    assert_eq!(second.result.carried, rest.len());
+    receive_at_both(&mut group, &second, &committed.positions)
 }
 
 /// The TTL, in seconds, the TTL-bearing test context commits.
@@ -1491,13 +1269,7 @@ fn a_key_position_commit_keeps_ttl_secs_and_promotion_policy() -> TestResult {
     let frames = decoded(&frames)?;
     let positions = KeyPositions::default();
     let mut group = group_on(3, &founded)?;
-    let committed = commit(
-        &mut group,
-        &positions,
-        &frames,
-        &[None],
-        BlockLeaves::Derived,
-    )?;
+    let committed = commit(&mut group, &positions, &frames, BlockLeaves::Derived)?;
     assert_eq!(committed.result.carried, 1);
     receive_at_both(&mut group, &committed, &positions)?;
     let moved = group
@@ -1546,7 +1318,7 @@ fn a_key_position_commit_that_changes_ttl_secs_is_refused() -> TestResult {
     let refused = commit_key_positions(
         &mut group.committer,
         CTX,
-        input(&frames, &[None]),
+        input(&frames),
         &mut |n| {
             let fail = |e: String| MlsError::CommitProcessingFailed(e);
             let (prefix, _) = committer
