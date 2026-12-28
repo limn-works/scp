@@ -35,47 +35,49 @@ use crate::context::tree_key::{
     HeldRef, LEAF_SIGNATURE_KEY_LEN, LeafMap, LeafMapEntry, LeafMaps, LeafStatus,
 };
 
-pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+pub(in crate::context::governance) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// The fixture context's `context_id`.
-pub const CTX: &str = "ctx-governance-intake";
+pub(in crate::context::governance) const CTX: &str = "ctx-governance-intake";
 /// The MLS epoch of every fixture message.
-pub const EPOCH: u64 = 3;
+pub(in crate::context::governance) const EPOCH: u64 = 3;
 /// The `governance_epoch` of every fixture message.
-pub const GOV_EPOCH: u64 = 5;
+pub(in crate::context::governance) const GOV_EPOCH: u64 = 5;
 /// The `expires_epoch` of every fixture record.
-pub const EXPIRES: u64 = 9;
+pub(in crate::context::governance) const EXPIRES: u64 = 9;
 /// The clock reading every fixture intake starts at.
-pub const NOW: u64 = 1_700_000_000;
+pub(in crate::context::governance) const NOW: u64 = 1_700_000_000;
 /// The voting window of every fixture model.
-pub const WINDOW: u64 = 3_600;
+pub(in crate::context::governance) const WINDOW: u64 = 3_600;
 
 /// Member `n`'s identifier.
-pub fn id(n: u16) -> Identifier {
+pub(in crate::context::governance) fn id(n: u16) -> Identifier {
     let mut bytes = [0x5A; 32];
     bytes[..2].copy_from_slice(&n.to_be_bytes());
     Identifier::from_bytes(bytes)
 }
 
 /// Member `n`'s identifier in text form.
-pub fn text(n: u16) -> String {
+pub(in crate::context::governance) fn text(n: u16) -> String {
     id(n).to_string()
 }
 
 /// Member `n`'s DID, its identifier's text form.
-pub fn did(n: u16) -> DID {
+pub(in crate::context::governance) fn did(n: u16) -> DID {
     DID::from(text(n))
 }
 
 /// Leaf key `n`'s composite signing key.
-pub fn leaf_signer(n: u16) -> TestResult<CompositeSigningKey> {
+pub(in crate::context::governance) fn leaf_signer(n: u16) -> TestResult<CompositeSigningKey> {
     let mut seed = [0x33; 32];
     seed[..2].copy_from_slice(&n.to_be_bytes());
     Ok(scp_crypto::seed::CompositeSeed::from_bytes(&Zeroizing::new(seed))?.signing_key()?)
 }
 
 /// Leaf key `n`'s composite `signature_key`.
-pub fn signature_key(n: u16) -> TestResult<Box<[u8; LEAF_SIGNATURE_KEY_LEN]>> {
+pub(in crate::context::governance) fn signature_key(
+    n: u16,
+) -> TestResult<Box<[u8; LEAF_SIGNATURE_KEY_LEN]>> {
     Ok(Box::new(*leaf_signer(n)?.public_key().as_bytes()))
 }
 
@@ -90,7 +92,7 @@ fn active_key(n: u16) -> TestResult<[u8; 33]> {
 }
 
 /// The fixture ceiling: every capability a fixture role or check reads.
-pub fn ceiling() -> CapabilityCeiling {
+pub(in crate::context::governance) fn ceiling() -> CapabilityCeiling {
     CapabilityCeiling::new([
         Capability::MessagesRead,
         Capability::MessagesWrite,
@@ -126,12 +128,15 @@ fn custom_roles() -> Vec<RoleDefinition> {
 }
 
 /// `SingleAdmin` with admin `n`.
-pub fn single_admin(n: u16) -> GovernanceModelConfig {
+pub(in crate::context::governance) fn single_admin(n: u16) -> GovernanceModelConfig {
     GovernanceModelConfig::SingleAdmin { admin_did: did(n) }
 }
 
 /// `Threshold` over `signers` at `threshold`, the signers sorted.
-pub fn threshold(signers: &[u16], threshold: u32) -> GovernanceModelConfig {
+pub(in crate::context::governance) fn threshold(
+    signers: &[u16],
+    threshold: u32,
+) -> GovernanceModelConfig {
     let mut model = GovernanceModelConfig::Threshold {
         signers: signers.iter().map(|&n| did(n)).collect(),
         threshold,
@@ -141,14 +146,14 @@ pub fn threshold(signers: &[u16], threshold: u32) -> GovernanceModelConfig {
     model
 }
 
-pub const fn majority() -> GovernanceModelConfig {
+pub(in crate::context::governance) const fn majority() -> GovernanceModelConfig {
     GovernanceModelConfig::Majority {
         voting_window_secs: WINDOW,
         min_participation_bps: 5_000,
     }
 }
 
-pub const fn unanimity() -> GovernanceModelConfig {
+pub(in crate::context::governance) const fn unanimity() -> GovernanceModelConfig {
     GovernanceModelConfig::Unanimity {
         voting_window_secs: WINDOW,
     }
@@ -182,9 +187,9 @@ fn membership(n: u16, role: &str) -> TestResult<EventPayload> {
 const ACTOR: &str = "scp:flrkfgy6ehrwj35ay57p36ldffarlcmh2mj7smr7rauyvpreyqfa";
 
 /// One receiver's governance state and leaf maps.
-pub struct World {
-    pub state: GovernanceState,
-    pub maps: LeafMaps,
+pub(in crate::context::governance) struct World {
+    pub(in crate::context::governance) state: GovernanceState,
+    pub(in crate::context::governance) maps: LeafMaps,
     model: GovernanceModelConfig,
     ttl: bool,
     /// Every governance leaf so far, in sequence order.
@@ -192,13 +197,13 @@ pub struct World {
     /// The member of each leaf of the epoch-[`EPOCH`] map, in join order.
     leaves: Vec<u16>,
     /// The next leaf's sequence, which is also the commit-ordered leaf count.
-    pub next_seq: u64,
+    pub(in crate::context::governance) next_seq: u64,
 }
 
 impl World {
     /// Genesis under `model`, with a TTL deadline when `ttl` holds, then
     /// each `(member, role)` of `members` joining in order.
-    pub fn new(
+    pub(in crate::context::governance) fn new(
         model: GovernanceModelConfig,
         ttl: bool,
         members: &[(u16, &str)],
@@ -226,7 +231,11 @@ impl World {
     }
 
     /// `count` members, `first..first + count`, each in `role`.
-    pub fn many(first: u16, count: u16, role: &'static str) -> Vec<(u16, &'static str)> {
+    pub(in crate::context::governance) fn many(
+        first: u16,
+        count: u16,
+        role: &'static str,
+    ) -> Vec<(u16, &'static str)> {
         (first..first + count).map(|n| (n, role)).collect()
     }
 
@@ -256,14 +265,14 @@ impl World {
     }
 
     /// Member `n` joins in `role`, and the leaf maps gain its leaf.
-    pub fn admit(&mut self, n: u16, role: &str) -> TestResult {
+    pub(in crate::context::governance) fn admit(&mut self, n: u16, role: &str) -> TestResult {
         self.apply(EventType::MemberJoined, membership(n, role)?)?;
         self.leaves.push(n);
         self.rebuild_maps(&[])
     }
 
     /// Member `n` leaves, and its leaf leaves the maps.
-    pub fn depart(&mut self, n: u16) -> TestResult {
+    pub(in crate::context::governance) fn depart(&mut self, n: u16) -> TestResult {
         let role = self
             .state
             .members()
@@ -277,7 +286,11 @@ impl World {
 
     /// Applies the `GovernanceActionExecuted` leaf of `action` with
     /// `proposal_id`.
-    pub fn execute(&mut self, action: &GovernanceAction, proposal_id: ProposalId) -> TestResult {
+    pub(in crate::context::governance) fn execute(
+        &mut self,
+        action: &GovernanceAction,
+        proposal_id: ProposalId,
+    ) -> TestResult {
         let payload = encode_payload(&GovernanceActionExecutedPayload {
             target_did: action.target_did().map_or("", AsRef::as_ref).to_owned(),
             action_type: action.variant_name().to_owned(),
@@ -290,7 +303,10 @@ impl World {
     /// Rebuilds the epoch-[`EPOCH`] leaf map: leaf `i` is the `i`th member
     /// still joined, keyed by its own leaf key, except that each
     /// `(member, key)` of `rekeyed` holds leaf key `key`.
-    pub fn rebuild_maps(&mut self, rekeyed: &[(u16, u16)]) -> TestResult {
+    pub(in crate::context::governance) fn rebuild_maps(
+        &mut self,
+        rekeyed: &[(u16, u16)],
+    ) -> TestResult {
         let mut entries = BTreeMap::new();
         for (index, &member) in self.leaves.iter().enumerate() {
             let key = rekeyed
@@ -315,7 +331,7 @@ impl World {
     }
 
     /// Member `n`'s leaf in the epoch-[`EPOCH`] map.
-    pub fn at(&self, n: u16) -> TestResult<HeldRef> {
+    pub(in crate::context::governance) fn at(&self, n: u16) -> TestResult<HeldRef> {
         let index = self
             .leaves
             .iter()
@@ -329,13 +345,20 @@ impl World {
 
     /// The message context of a message member `sender`'s leaf sent with
     /// `sender` as the `InnerEnvelope` sender.
-    pub fn msg(&self, sender: u16) -> TestResult<MessageContext<'_>> {
+    pub(in crate::context::governance) fn msg(
+        &self,
+        sender: u16,
+    ) -> TestResult<MessageContext<'_>> {
         self.msg_from(sender, sender)
     }
 
     /// The message context of a message leaf `leaf`'s member sent with
     /// `envelope` as the `InnerEnvelope` sender.
-    pub fn msg_from(&self, leaf: u16, envelope: u16) -> TestResult<MessageContext<'_>> {
+    pub(in crate::context::governance) fn msg_from(
+        &self,
+        leaf: u16,
+        envelope: u16,
+    ) -> TestResult<MessageContext<'_>> {
         Ok(MessageContext {
             state: &self.state,
             leaf_count: self.next_seq,
@@ -347,7 +370,7 @@ impl World {
     }
 
     /// The executability view at [`GOV_EPOCH`] and [`EPOCH`].
-    pub fn view(&self) -> super::ExecutabilityView<'_> {
+    pub(in crate::context::governance) fn view(&self) -> super::ExecutabilityView<'_> {
         super::ExecutabilityView {
             state: &self.state,
             governance_epoch: GOV_EPOCH,
@@ -358,7 +381,7 @@ impl World {
 }
 
 /// A fresh intake on a test clock at [`NOW`].
-pub fn intake() -> (GovernanceIntake, Arc<TestClock>) {
+pub(in crate::context::governance) fn intake() -> (GovernanceIntake, Arc<TestClock>) {
     let clock = Arc::new(TestClock::new(NOW));
     let intake = GovernanceIntake::create(GovernanceIntakeConfig {
         context_id: CTX.to_owned(),
@@ -368,7 +391,7 @@ pub fn intake() -> (GovernanceIntake, Arc<TestClock>) {
 }
 
 /// An intake on a clock that reads `secs`.
-pub fn intake_at(secs: u64) -> GovernanceIntake {
+pub(in crate::context::governance) fn intake_at(secs: u64) -> GovernanceIntake {
     GovernanceIntake::create(GovernanceIntakeConfig {
         context_id: CTX.to_owned(),
         clock: Arc::new(TestClock::new(secs)),
@@ -377,7 +400,7 @@ pub fn intake_at(secs: u64) -> GovernanceIntake {
 
 /// A proposal record by `proposer` of `action`, anchored at `anchor`,
 /// naming and signed by its own leaf key.
-pub fn proposal(
+pub(in crate::context::governance) fn proposal(
     proposer: u16,
     action: &GovernanceAction,
     anchor: u64,
@@ -387,7 +410,7 @@ pub fn proposal(
 
 /// A proposal record by `proposer`, naming leaf key `named` by
 /// `leaf_key_hash` and signed by leaf key `signer`.
-pub fn proposal_with(
+pub(in crate::context::governance) fn proposal_with(
     proposer: u16,
     action: &GovernanceAction,
     anchor: u64,
@@ -409,7 +432,10 @@ pub fn proposal_with(
 }
 
 /// Signs `record` with leaf key `signer`.
-pub fn sign_proposal(record: &mut ProposalRecord, signer: u16) -> TestResult {
+pub(in crate::context::governance) fn sign_proposal(
+    record: &mut ProposalRecord,
+    signer: u16,
+) -> TestResult {
     let preimage = record.preimage(CTX).signed_preimage()?;
     record.signature = LeafSignature::try_from(
         leaf_signer(signer)?.sign(preimage.as_bytes(), SignatureContext::Leaf)?,
@@ -418,19 +444,25 @@ pub fn sign_proposal(record: &mut ProposalRecord, signer: u16) -> TestResult {
 }
 
 /// The ID of `record` in [`CTX`].
-pub fn proposal_id(record: &ProposalRecord) -> TestResult<ProposalId> {
+pub(in crate::context::governance) fn proposal_id(
+    record: &ProposalRecord,
+) -> TestResult<ProposalId> {
     Ok(record.preimage(CTX).proposal_id()?)
 }
 
 /// A vote message payload by `voter` on `proposal_id`, naming and signed by
 /// its own leaf key, expiring at [`EXPIRES`].
-pub fn vote(voter: u16, proposal_id: &ProposalId, choice: VoteChoice) -> TestResult<Vec<u8>> {
+pub(in crate::context::governance) fn vote(
+    voter: u16,
+    proposal_id: &ProposalId,
+    choice: VoteChoice,
+) -> TestResult<Vec<u8>> {
     vote_with(voter, proposal_id, choice, EXPIRES, voter, voter)
 }
 
 /// A vote message payload by `voter`, naming leaf key `named` and signed by
 /// leaf key `signer`.
-pub fn vote_with(
+pub(in crate::context::governance) fn vote_with(
     voter: u16,
     proposal_id: &ProposalId,
     choice: VoteChoice,

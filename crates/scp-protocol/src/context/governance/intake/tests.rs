@@ -1052,14 +1052,14 @@ fn a_vote_naming_a_replaced_leaf_key_does_not_count() -> TestResult {
     let mut world = majority_world()?;
     let (mut intake, _) = intake();
     let pid = accepted(&mut intake, &world, 1, &proposal(1, &rotate(1), 0)?)?;
-    for voter in [1, 2, 5] {
+    for voter in [1, 2] {
         cast(&mut intake, &world, voter, &pid, VoteChoice::Approve)??;
     }
     assert!(intake.executable(&pid, &world.view()).is_ok());
     world.rebuild_maps(&[(2, 99)])?;
     assert!(matches!(
         intake.executable(&pid, &world.view()),
-        Err(NotExecutable::InsufficientApprovals { have: 2, need: 3 })
+        Err(NotExecutable::InsufficientApprovals { have: 1, need: 2 })
     ));
     Ok(())
 }
@@ -1108,46 +1108,41 @@ fn majority_at_half_is_not_executable_after_the_window() -> TestResult {
 fn intake_ignores_the_clock() -> TestResult {
     const YEAR: u64 = 31_536_000;
     let world = majority_world()?;
+    let record = proposal(1, &rotate(1), 0)?;
+    let pid = proposal_id(&record)?;
+    // Each message as (is a proposal, payload, sender leaf, envelope
+    // sender), signed once, because a composite signature is randomized.
+    let mut messages = vec![
+        (true, record.encode()?, 1, 2),
+        (true, record.encode()?, 2, 1),
+        (true, proposal(3, &rotate(2), 0)?.encode()?, 3, 3),
+        (true, proposal(1, &rotate(3), 99)?.encode()?, 1, 1),
+        (false, vote(2, &pid, VoteChoice::Approve)?, 2, 2),
+        (true, record.encode()?, 1, 1),
+        (false, vote(4, &pid, VoteChoice::Approve)?, 4, 4),
+    ];
+    for voter in [1, 5] {
+        messages.push((false, vote(voter, &pid, VoteChoice::Approve)?, voter, voter));
+    }
     let run = |mut intake: GovernanceIntake| -> TestResult<Vec<String>> {
-        let record = proposal(1, &rotate(1), 0)?;
-        let pid = proposal_id(&record)?;
-        let mut out = vec![
-            format!(
-                "{:?}",
-                intake.accept_proposal(&record.encode()?, &world.msg_from(1, 2)?)
-            ),
-            format!(
-                "{:?}",
-                intake.accept_proposal(&record.encode()?, &world.msg_from(2, 1)?)
-            ),
-            format!(
-                "{:?}",
-                submit(&mut intake, &world, 3, &proposal(3, &rotate(2), 0)?)?
-            ),
-            format!(
-                "{:?}",
-                submit(&mut intake, &world, 1, &proposal(1, &rotate(3), 99)?)?
-            ),
-            format!(
-                "{:?}",
-                cast(&mut intake, &world, 2, &pid, VoteChoice::Approve)?
-            ),
-            format!("{:?}", submit(&mut intake, &world, 1, &record)?),
-            format!(
-                "{:?}",
-                cast(&mut intake, &world, 4, &pid, VoteChoice::Approve)?
-            ),
-        ];
-        for voter in [1, 5] {
-            out.push(format!(
-                "{:?}",
-                cast(&mut intake, &world, voter, &pid, VoteChoice::Approve)?
-            ));
+        let mut out = Vec::new();
+        for (is_proposal, payload, leaf, envelope) in &messages {
+            let msg = world.msg_from(*leaf, *envelope)?;
+            let result = if *is_proposal {
+                intake.accept_proposal(payload, &msg)
+            } else {
+                intake.accept_vote(payload, &msg)
+            };
+            out.push(format!("{result:?}"));
         }
         out.push(format!("{:?}", intake.executable(&pid, &world.view())));
         Ok(out)
     };
     let now = run(intake_at(NOW))?;
+    assert!(
+        now.last().is_some_and(|last| last.starts_with("Ok(")),
+        "{now:?}"
+    );
     assert_eq!(run(intake_at(NOW + YEAR))?, now);
     assert_eq!(run(intake_at(NOW - YEAR))?, now);
     Ok(())
