@@ -342,8 +342,9 @@ class SCP internal constructor(
      * child of an outlet error or the redacted generic error and saga
      * terminals (`.docs/standards/sdk-common.md`, outlet error contract).
      */
-    internal suspend fun <T> callOutletNative(block: suspend (NativeScp) -> T): T =
-        mapOutletBridgeErrors { callNative(block) }
+    internal suspend fun <T> callOutletNative(block: suspend (NativeScp) -> T): T {
+        return mapOutletBridgeErrors { callNative(block) }
+    }
 
     /**
      * Runs a lifecycle transition (`suspend`, `resume`, `shutdown`) against the
@@ -2283,7 +2284,9 @@ class SCP internal constructor(
         }
 
     /** Forwards to [NativeScp.outletList]: one terms JSON object per registered outlet. */
-    internal suspend fun outletList(handle: ContextHandle): List<String> = callOutletNative { it.outletList(handle = handle) }
+    internal suspend fun outletList(handle: ContextHandle): List<String> {
+        return callOutletNative { it.outletList(handle = handle) }
+    }
 
     /** Forwards to [NativeScp.outletInterfaceList]: one `OutletInterface` JSON object per interface. */
     internal suspend fun outletInterfaceList(handle: ContextHandle): List<String> {

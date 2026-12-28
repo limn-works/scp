@@ -1712,33 +1712,7 @@ fn validate_ucan_rebind(
     // and every capability the registration declares (spec 06 §6.2.4
     // "`ucan_proof_id` nullability").
     let target_hex = hex_context_id(&req.target_context_id);
-    let (stem, other_stem) = match registration.kind {
-        scp_protocol::context::outlets::OutletKind::Query => ("outlet_query", "outlet_call"),
-        scp_protocol::context::outlets::OutletKind::Action => ("outlet_call", "outlet_query"),
-    };
-    let mut required_caps = vec![CapabilityUri::new(
-        target_hex.clone(),
-        stem,
-        req.outlet_registration_id.clone(),
-    )];
-    for declared in &registration.declared_capabilities {
-        let capability =
-            scp_protocol::context::roles::Capability::new(declared).ok_or_else(|| {
-                saga_reject!(
-                    13013,
-                    PermissionDenied,
-                    "outlet '{}' declares a malformed capability '{}'",
-                    req.outlet_registration_id,
-                    declared
-                )
-            })?;
-        let (resource, action) = capability.ucan_resource_action();
-        required_caps.push(CapabilityUri::new(
-            target_hex.clone(),
-            resource.into_owned(),
-            action.into_owned(),
-        ));
-    }
+    let (required_caps, other_stem) = rebind_required_caps(registration, req, &target_hex)?;
 
     // The ceiling URI set + B's context-creator are taken from B's role state.
     let ceiling = state.role_state.ceiling().to_ucan_string_set();
@@ -1808,6 +1782,54 @@ fn validate_ucan_rebind(
         OutletStemHolding::One
     };
     Ok((Some(token), holding))
+}
+
+/// The capabilities Prepare-B's re-validation requires, bound to the target
+/// context `target_hex`: the outlet's stem by kind (`outlet_call:{id}` for an
+/// Action, `outlet_query:{id}` for a Query) and every capability the
+/// registration declares (spec 06 §6.2.4 "`ucan_proof_id` nullability"); and
+/// the other stem's name, which the stem holding reads (spec 05 §5.4.4
+/// "Cross-context wrapping").
+fn rebind_required_caps(
+    registration: &scp_protocol::context::outlets::registration::OutletRegistrationTerms,
+    req: &PrepareBRequest,
+    target_hex: &str,
+) -> Result<
+    (
+        Vec<scp_protocol::crypto::ucan::capability::CapabilityUri>,
+        &'static str,
+    ),
+    SagaReject,
+> {
+    use scp_protocol::crypto::ucan::capability::CapabilityUri;
+    let (stem, other_stem) = match registration.kind {
+        scp_protocol::context::outlets::OutletKind::Query => ("outlet_query", "outlet_call"),
+        scp_protocol::context::outlets::OutletKind::Action => ("outlet_call", "outlet_query"),
+    };
+    let mut required_caps = vec![CapabilityUri::new(
+        target_hex.to_owned(),
+        stem,
+        req.outlet_registration_id.clone(),
+    )];
+    for declared in &registration.declared_capabilities {
+        let capability =
+            scp_protocol::context::roles::Capability::new(declared).ok_or_else(|| {
+                saga_reject!(
+                    13013,
+                    PermissionDenied,
+                    "outlet '{}' declares a malformed capability '{}'",
+                    req.outlet_registration_id,
+                    declared
+                )
+            })?;
+        let (resource, action) = capability.ucan_resource_action();
+        required_caps.push(CapabilityUri::new(
+            target_hex.to_owned(),
+            resource.into_owned(),
+            action.into_owned(),
+        ));
+    }
+    Ok((required_caps, other_stem))
 }
 
 /// The invocation cost and economy layer Prepare-B evaluates: the outlet's
