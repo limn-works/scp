@@ -85,6 +85,11 @@ jobs:
             ! grep -qvE '^(\.docs|\.claude)/|^docs/guides/.*\.md$|^[^/]*\.md$' <<< "$files"; then
             compiles=false
           fi
+          # GitHub starts waiting jobs in the order it received them. ci.yml hands over most of
+          # its jobs about 17 s into a queue entry. At 2026-12-28 04:47:50Z, 93 of them waited
+          # while the snapshot jobs of two entries held 77 of the 379 Linux runners in use.
+          # The jobs below now arrive after ci.yml's.
+          if [ "$compiles" = true ]; then sleep 20; fi
           echo "compiles=$compiles" >> "$GITHUB_OUTPUT"
 
   snapshot:
