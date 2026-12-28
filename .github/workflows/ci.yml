@@ -3037,14 +3037,19 @@ jobs:
           LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export DYLD_LIBRARY_PATH="${LIBDIR}${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
           # Every scp-transport test under the features scp-node and scp-relay
-          # turn on for it.
-          cargo nextest run --no-tests=fail -p scp-transport --features sqlite-blob,redb-blob,startup
+          # turn on for it. `cargo test` runs a test binary's tests as threads of one
+          # process. nextest starts a process for each test, which takes about 28 ms on a
+          # Mac: in run 52242547376 nextest took 28 s for this feature set's 1,047 tests, and
+          # `cargo test` 9 s for the 1,000 tests of `transport-local`.
+          cargo test -p scp-transport --features sqlite-blob,redb-blob,startup
       - name: Run scp-transport tests under the optional network transports
         if: matrix.leg == 'transport-network'
         run: |
           LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export DYLD_LIBRARY_PATH="${LIBDIR}${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
-          cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc -E 'not (binary(nostr_roundtrip) | binary(webrtc_roundtrip) | test(/^nostr::/) | test(/^webrtc::/))'
+          # Every test, with `cargo test` for the reason the step above gives. The runs after
+          # it select the nostr and webrtc groups again and fail if one selects no test.
+          cargo test -p scp-transport --features quic,http3,udp,coap,nostr,webrtc
           # Each selects little and spends 2 s starting, so they run at once.
           pids=()
           cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --test nostr_roundtrip &
