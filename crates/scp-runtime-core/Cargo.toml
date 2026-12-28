@@ -73,7 +73,6 @@ context-store = ["dep:scp-sqlite-pools", "dep:aes-gcm", "dep:aes", "dep:polyval"
 scp-runtime-types = { workspace = true }
 openmls = { workspace = true }
 openmls_traits = { workspace = true }
-openmls_basic_credential = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
 serde = { workspace = true }
@@ -147,7 +146,6 @@ scp-protocol = { workspace = true, features = ["testing"] }
 # `compile_fail,E0277` assertion proves cannot reach a production constructor.
 scp-platform = { workspace = true, features = ["testing", "encrypting", "filesystem"] }
 scp-event-log = { workspace = true, features = ["testing"] }
-openmls_basic_credential = { workspace = true, features = ["test-utils"] }
 proptest = "1"
 tempfile = "3"
 static_assertions = { workspace = true }

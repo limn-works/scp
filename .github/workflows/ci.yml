@@ -500,6 +500,10 @@ jobs:
             # file a second time.
             lock:
               - 'Cargo.lock'
+              # SCP's copy of openmls_traits (`vendor/openmls_traits/SCP-COPY.md`): every
+              # Cargo root patches openmls_traits to it, so it is compiled into every
+              # Rust lane, the wasm builds and the bridges.
+              - 'vendor/**'
               # rust-test's compiler: a new one makes every archived crate useless to it.
               - '.github/ci-nightly/**'
             toolchain:
@@ -870,6 +874,8 @@ jobs:
               # this build, and `cargo check --locked` is the one check that
               # sees fuzz/Cargo.lock fall behind it.
               - 'crates/**/Cargo.toml'
+              # fuzz/Cargo.toml patches openmls_traits to SCP's copy.
+              - 'vendor/**'
             # Every path a job compiles, executes, or feeds a gate as input, written as
             # the complement of prose rather than as `'**'` minus exclusions. A pull
             # request that changes only prose (`.docs/**` outside `.docs/migration/`,
@@ -882,6 +888,7 @@ jobs:
             # check until someone classifies it.
             code:
               - 'crates/**'
+              - 'vendor/**'
               - 'bindings/**'
               - 'scripts/**'
               - 'fuzz/**'

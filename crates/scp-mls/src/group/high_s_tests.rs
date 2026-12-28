@@ -5,7 +5,6 @@
 //! `SignContent` label makes each signature; the same signer with no label
 //! rewritten is the control.
 
-use openmls::prelude::tls_codec::Deserialize as _;
 use openmls_traits::signatures::{Signer, SignerError};
 use scp_clock::SystemClock;
 
@@ -135,7 +134,7 @@ fn key_package(label: Option<&'static [u8]>) -> TestResult<KeyPackageIn> {
             credential_with_key,
         )?;
     let bytes = bundle.key_package().tls_serialize_detached()?;
-    Ok(KeyPackageIn::tls_deserialize_exact(&bytes)?)
+    Ok(crate::wire::parse_key_package_in(&bytes)?)
 }
 
 fn alice() -> TestResult<ScpMlsGroup> {
@@ -194,7 +193,7 @@ fn bob_accepts_commit(label: Option<&'static [u8]>) -> TestResult<bool> {
         let (commit, _, _) = g.add_members(&alice.provider, &HighS { inner, label }, &[carol])?;
         commit.tls_serialize_detached()?
     };
-    let message = MlsMessageIn::tls_deserialize_exact(&commit)?.try_into_protocol_message()?;
+    let message = crate::wire::parse_mls_message_in(&commit)?.try_into_protocol_message()?;
     let g = bob.group.as_mut().ok_or("bob group")?;
     Ok(g.process_message(&bob.provider, message).is_ok())
 }

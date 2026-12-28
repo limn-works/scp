@@ -5616,7 +5616,6 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "openmls",
- "openmls_basic_credential",
  "openmls_traits",
  "polyval 0.6.2",
  "proptest",
