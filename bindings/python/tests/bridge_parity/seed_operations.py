@@ -1481,6 +1481,7 @@ OP_CONTEXT_CREATE_NODE_LIST_REFUSED = OpSpec(
 )
 
 
+# ---------------------------------------------------------------------------
 # op 14: outlet_registry_read_parity_new_context
 #
 # Every bridge creates a context and reads its outlet registry and its

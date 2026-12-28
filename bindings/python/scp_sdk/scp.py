@@ -3741,7 +3741,9 @@ class SCP:
             )
         except Exception as exc:
             translated = _saga_terminal_from_bridge(exc)
-            raise (translated if translated is not None else _coded_bridge_error(exc)) from _bridge_cause(exc)
+            raise (
+                translated if translated is not None else _coded_bridge_error(exc)
+            ) from _bridge_cause(exc)
 
         return SagaResult(
             saga_id=native_result.saga_id,
