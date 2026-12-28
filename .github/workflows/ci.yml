@@ -2127,8 +2127,9 @@ jobs:
   # 3.81 on 4 cores), so a leg finishes sooner only when it compiles less.
   #
   # Each leg now selects a set of packages with `-p`, so it compiles only the
-  # graph those packages need, and the leg, or the pair of legs that share one
-  # command under `--partition`, still runs every test of each package it selects. scp-testing depends on no bridge crate, so the `testing` leg never
+  # graph those packages need. The leg, or the pair of legs that share one command
+  # under `--partition`, still runs every test of each package it selects.
+  # scp-testing depends on no bridge crate, so the `testing` leg never
   # compiles scp-ffi, scp-ffi-napi or scp-ffi-uniffi, the largest test units.
   # scp-platform has the `platform` leg to itself because its passphrase-KDF tests
   # take 126 s of summed test time in a debug build.
@@ -2207,7 +2208,7 @@ jobs:
           background: "true"
           artifacts: ${{ needs.crate-snapshots.outputs.found }}
           # Both halves of a pair compile the same crates, so the second restores the first's.
-          leg: ${{ fromJSON('{"runtime-2":"runtime","runtime-parts-2":"runtime-parts","testing-2":"testing","protocol-2":"protocol","identity-2":"identity"}')[matrix.leg] || matrix.leg }}
+          pairs: '{"runtime-2":"runtime","runtime-parts-2":"runtime-parts","testing-2":"testing","protocol-2":"protocol","identity-2":"identity"}'
           toolchain-file: .github/ci-nightly/rust-toolchain.toml
       # A dated nightly, which compiles scp-runtime and its tests in 74 s where the shipping
       # compiler takes 92. toolchain-parity.yml runs every leg of this job on both and fails

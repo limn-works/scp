@@ -1129,9 +1129,8 @@ class Workflows(unittest.TestCase):
 
     def test_the_second_half_of_a_pair_restores_an_archive_of_what_it_compiles(self):
         steps = self.ci["jobs"]["rust-test"]["steps"]
-        leg = next(step for step in steps if step.get("uses") == snapshot.ACTION)["with"]["leg"]
-        pairs = json.loads(re.search(r"fromJSON\('(.*?)'\)", leg)[1])
-        self.assertEqual(leg, f"${{{{ fromJSON('{json.dumps(pairs, separators=(',', ':'))}')[matrix.leg] || matrix.leg }}}}")
+        restorer = next(step for step in steps if step.get("uses") == snapshot.ACTION)
+        pairs = json.loads(restorer["with"]["pairs"])
         legs = self.ci["jobs"]["rust-test"]["strategy"]["matrix"]["leg"]
         self.assertEqual(set(pairs), {name for name in legs if name.endswith("-2")})
         may_run = sys.modules["check_workflow_compile_steps"].may_run

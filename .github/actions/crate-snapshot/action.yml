@@ -10,7 +10,8 @@ description: >-
   ./.github/actions/crate-snapshot-finish, then ./.github/actions/rust-cache,
   which restores its group only when `finish` found no complete archive. Any other leg places it after
   ./.github/actions/rust-cache. The job needs `actions: read`. The snapshot is
-  the one named after the calling job and its matrix values, or input `leg`, joined by `-`.
+  the one named after the calling job and its matrix values, or what input `leg` or `pairs`
+  gives in their place, joined by `-`.
 inputs:
   artifacts:
     description: The crate-snapshots job's `found` output, which maps a snapshot to its artifact.
@@ -19,6 +20,10 @@ inputs:
     description: What the snapshot's name holds after the job's, in place of every matrix value.
     required: false
     default: ""
+  pairs:
+    description: A JSON object from the joined matrix values of a leg that has no snapshot of its own to those of the leg whose snapshot it restores.
+    required: false
+    default: "{}"
   background:
     description: Set to `true` to return at once and leave ./.github/actions/crate-snapshot-finish to wait.
     required: false
@@ -34,10 +39,10 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-        SNAPSHOT_LEG: ${{ inputs.leg || join(matrix.*, '-') }}
+        SNAPSHOT_LEG: ${{ inputs.leg || fromJSON(inputs.pairs)[join(matrix.*, '-')] || join(matrix.*, '-') }}
         # This leg's part of the map alone, because Windows lets no variable hold all of it.
         # Job crate-snapshots printed `null` when the change was to prose and it looked up nothing.
-        SNAPSHOT_ARCHIVES: ${{ inputs.artifacts == 'null' && 'look up' || toJSON(fromJSON(inputs.artifacts || '{}').legs[format('{0}{1}{2}', github.job, (inputs.leg || join(matrix.*, '-')) && '-', inputs.leg || join(matrix.*, '-'))]) }}
+        SNAPSHOT_ARCHIVES: ${{ inputs.artifacts == 'null' && 'look up' || toJSON(fromJSON(inputs.artifacts || '{}').legs[format('{0}{1}{2}', github.job, (inputs.leg || fromJSON(inputs.pairs)[join(matrix.*, '-')] || join(matrix.*, '-')) && '-', inputs.leg || fromJSON(inputs.pairs)[join(matrix.*, '-')] || join(matrix.*, '-'))]) }}
         SNAPSHOT_TOOLCHAINS: ${{ toJSON(fromJSON(inputs.artifacts || '{}').toolchains) }}
         SNAPSHOT_BACKGROUND: ${{ inputs.background }}
         SNAPSHOT_TOOLCHAIN: ${{ inputs.toolchain-file }}
