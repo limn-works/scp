@@ -209,6 +209,15 @@ Adding a code is therefore a single edit: add its `pub const CODE_*` to the
 registry (which, by construction, expands the allowed set) and wire it into
 `error_code_to_class`. No gate edit is required.
 
+### Outlet error contract (all four SDKs, §5.4.4)
+
+Python, TypeScript, Swift and Kotlin read an outlet error the same way. `tests/conformance/vectors/outlet_error_fixtures.json` holds a case for each rule below, and each SDK's conformance test reads every section of it.
+
+- **Bridge text.** A bridge reports an outlet error as its code and the text `[<code>] <class>: <slug>`. An SDK builds one of the eight `Outlet*Error` types only when the whole text matches that form: the code is allocated, the class is the wire name of the class that owns the code's range, and the slug matches the §5.4.4 slug regex. Any other text with an `SCP-OUTLET-` code yields the SDK's generic outlet error: the base `OutletError` in Python and TypeScript, and the generated `ScpError.Outlet` in Swift and `ScpException.Outlet` in Kotlin, because those two model the eight classes as a closed sum. The generic error carries the code and the redacted message, and no class, slug, retry, detail or chain. Saga terminals and codes outside the eight class ranges keep their own types and never become one of the eight.
+- **Fields the bridge does not carry.** The bridge text carries no retry policy, detail, source chain, pad nonce or registration event id, so an error built from it reports each as absent (`None`, `undefined`, `nil`, `null`), never as a default the producer did not send.
+- **Redaction.** The base constructor of each SDK's outlet error passes the message through the email and DID redactor, for every outlet error and saga terminal. No public API returns the unredacted text; descriptor export, which writes it back, is internal to the SDK and its tests.
+- **Descriptor caps.** A descriptor is refused with `SCP-VALID-7005` when any of these fails: the source chain holds at most 16 hops; each hop's `hop_index` equals its slot; each `wrapped_code` matches `SCP-OUTLET-61NN`; each `context_id` is 64 lowercase hex characters; the message is at most 1024 UTF-8 bytes; each detail string is at most 1024 UTF-8 bytes; a backoff's `min` is at most its `max`.
+
 ### Registered SCP-CTX- / SCP-CRYPTO- / SCP-TRANS- / SCP-VALID- codes (native registry vs. browser participant)
 
 The native FFI-common registry (`crates/scp-ffi/common/src/error_codes.rs`) is
