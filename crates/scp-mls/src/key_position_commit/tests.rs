@@ -1204,8 +1204,10 @@ fn a_group_with_a_pending_commit_refuses_and_keeps_it() -> TestResult {
 /// `MAX_KEY_ADVANCES_PER_COMMIT` advances and
 /// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` body bytes, and the next Commit carries
 /// the rest (`09-security-model.md` §9.7.1 "Packing (sender rule)").
-/// Fourteen small advances carry thirteen and then one; ten advances of
-/// 13,160 bytes, 131,600 in all, carry nine and then one.
+/// Fourteen small advances carry thirteen; ten advances of 13,160 bytes,
+/// 131,600 in all, carry nine and then one. The fourteenth small advance
+/// waits past a second Commit of the same stager too: thirteen positions it
+/// staged are pending, the per-stager cap.
 ///
 /// Mutants: a packer that takes a fourteenth advance carries fourteen; a
 /// packer that packs past `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` carries ten.
@@ -1213,7 +1215,7 @@ fn a_group_with_a_pending_commit_refuses_and_keeps_it() -> TestResult {
 fn advances_past_either_limit_wait_for_the_next_commit() -> TestResult {
     let small = small_frames(14, 70)?;
     let small = decoded(&small)?;
-    carries_then_the_rest(&small, MAX_KEY_ADVANCES_PER_COMMIT)?;
+    first_commit_carries(&small, MAX_KEY_ADVANCES_PER_COMMIT)?;
 
     let large = (0..10)
         .map(|tag| frame_bytes(&identity(100 + tag, 9, 11)?))
@@ -1227,14 +1229,23 @@ fn advances_past_either_limit_wait_for_the_next_commit() -> TestResult {
 }
 
 /// In a fresh three-leaf group, the first Commit of `frames` carries
-/// `first`, both receivers accept it, and a second Commit from the merged
-/// positions carries the rest, which both receivers accept.
-fn carries_then_the_rest(frames: &[KeyEventFrame<'_>], first: usize) -> TestResult {
+/// `first` and both receivers accept it.
+fn first_commit_carries(
+    frames: &[KeyEventFrame<'_>],
+    first: usize,
+) -> TestResult<(Group, Committed)> {
     let mut group = group_of(3)?;
     let before = KeyPositions::default();
     let committed = commit(&mut group, &before, frames, BlockLeaves::Derived)?;
     assert_eq!(committed.result.carried, first);
     receive_at_both(&mut group, &committed, &before)?;
+    Ok((group, committed))
+}
+
+/// [`first_commit_carries`], then a second Commit from the merged positions
+/// carries the rest, which both receivers accept.
+fn carries_then_the_rest(frames: &[KeyEventFrame<'_>], first: usize) -> TestResult {
+    let (mut group, committed) = first_commit_carries(frames, first)?;
     let rest = frames.get(first..).ok_or("the rest")?;
     let second = commit(&mut group, &committed.positions, rest, BlockLeaves::Derived)?;
     assert_eq!(second.result.carried, rest.len());
