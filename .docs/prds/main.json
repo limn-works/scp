@@ -14391,10 +14391,13 @@
       "gate": "gate-node-order",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-mls/src/group.rs",
-        "crates/scp-mls/src/provider.rs"
+        "crates/scp-mls/src/group/staged_commit.rs",
+        "crates/scp-mls/src/group/staged_commit/tests.rs",
+        "crates/scp-mls/src/error.rs",
+        "crates/scp-mls/src/encrypt.rs"
       ],
       "description": "ADR-071 decision 7 and `07-trust-validation-and-capabilities.md` §7.3.1.1 \"Commit order\" \"The committer\". A committer keeps its own Commit staged and unmerged after it submits it, until it reaches the chain position its receipt names, so the SDK must hold a staged Commit across other members' Commits and a restart without merging it, and discard it without any state change when another Commit for its epoch merges first. When its running context refuses the Commit, the committer discards it and rebuilds it from its intent after re-checking governance at its new head (\"The committer\"). The choice of the Commit per epoch is SCP-351. How verdicts avoid openmls's receive-time lifetime check (`00-open-questions.md` \"openmls lifetime check under running-context order\") is an open question in `00-open-questions.md` and is not this story.",
       "acceptanceCriteria": [
