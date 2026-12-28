@@ -61,7 +61,6 @@ def main(arguments: list[str]) -> int:
     digests = {path.as_posix(): hashlib.sha256(content).hexdigest() for path, content in contents.items()}
     recorded = digests
     if options.save:
-        options.save.parent.mkdir(parents=True, exist_ok=True)
         options.save.write_text(json.dumps(digests))
     if options.match:
         recorded = json.loads(options.match.read_text()) if options.match.is_file() else {}

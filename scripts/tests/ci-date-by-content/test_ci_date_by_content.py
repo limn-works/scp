@@ -55,6 +55,7 @@ class DateByContent(unittest.TestCase):
 
     def test_a_header_is_dated_by_content_only_when_the_saved_build_read_that_content(self):
         same, edited = self.write("Headers/A.h", b"1"), self.write("Headers/B.h", b"2")
+        (self.root / "build").mkdir()
         self.assertEqual(self.date("Headers", form=("--save", "build/headers.json")), 0)
         times = same.stat().st_mtime_ns, edited.stat().st_mtime_ns
         self.assertLess(max(times), (time.time() - 86400) * 1e9)

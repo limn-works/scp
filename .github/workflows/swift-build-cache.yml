@@ -117,6 +117,7 @@ jobs:
       - name: Compile the package
         if: steps.entry.outputs.cache-hit != 'true'
         run: |
+          mkdir -p "${{ matrix.directory }}/.build"
           python3 scripts/ci-date-by-content.py --save "${{ matrix.directory }}/.build/bridge-headers.json" bindings/swift/Headers bindings/swift/ScpFFI.xcframework/macos-arm64/Headers
           cd "${{ matrix.directory }}"
           swift build ${{ matrix.flags }}
