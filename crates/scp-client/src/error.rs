@@ -81,6 +81,24 @@ pub enum ClientError {
     #[error("transport error: {0}")]
     Transport(String),
 
+    /// A page of the reconnect catch-up walk over one routing ID failed
+    /// (`09-security-model.md` §9.10.2, "The page walk"): the node answered
+    /// the page's `QUERY` with `ERR`, or the page held more blobs than its
+    /// `limit` or fewer distinct (`stored_at`, `blob_id`) pairs above the
+    /// previous cursor than its `query_complete` `count`. The walk of that
+    /// routing ID ends and its persisted read mark stays where it was, so the
+    /// next [`resubscribe_all`](crate::ScpClient::resubscribe_all) walks it
+    /// again from there. Surfaced as `SCP-TRANS-5106`.
+    #[error("catch-up page {page} at routing id {routing_id} failed: {reason}")]
+    CatchUpPageFailed {
+        /// The routing ID the walk read, hex-encoded.
+        routing_id: String,
+        /// The failed page's index, from 0.
+        page: u32,
+        /// Why the page failed.
+        reason: String,
+    },
+
     /// An application-data [`send_message`](crate::ScpClient::send_message) was
     /// attempted in an encrypted multi-member context whose peer-pseudonym registry
     /// is still empty — no peer has announced its per-context routing ID yet, so

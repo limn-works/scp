@@ -597,13 +597,21 @@ fn resubscribe_all_restores_delivery_after_entry_time_subscribes_were_dropped() 
     );
 
     // The socket is open now; the embedder's `onopen` calls resubscribe_all, which
-    // re-drives a SUBSCRIBE for every tracked routing id (now succeeding).
+    // re-drives a SUBSCRIBE for every tracked routing id (now succeeding) and
+    // walks each by QUERY pages (spec 09 §9.10.2, "The page walk"), so the blob
+    // published while the subscription was missing arrives.
+    let _ = relay.drain_delivered(alice.conn);
     alice.client.resubscribe_all();
+    assert_eq!(
+        relay.drain_delivered(alice.conn).len(),
+        1,
+        "the catch-up walk returns the blob published before resubscribe_all"
+    );
 
-    // The SAME publish is now delivered: Alice's queue receives the blob.
+    // A later publish is delivered live: Alice's queue receives the blob.
     relay.external_publish(context_routing_id(CTX), b"post-resubscribe blob".to_vec());
     assert_eq!(
-        relay.queued(alice.conn),
+        relay.drain_delivered(alice.conn).len(),
         1,
         "after resubscribe_all a subsequently-published BLOB is delivered"
     );

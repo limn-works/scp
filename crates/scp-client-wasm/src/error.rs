@@ -151,6 +151,9 @@ pub const fn error_code(err: &ClientError) -> &'static str {
         // WebSocket is closed / a JS exception was thrown). Browser-owned Transport
         // code (5005), free across all five surfaces.
         ClientError::Transport(_) => "SCP-TRANS-5005",
+        // A page of the reconnect catch-up walk failed (spec 09 §9.10.2, "The
+        // page walk"). Browser-owned Transport code (5106).
+        ClientError::CatchUpPageFailed { .. } => "SCP-TRANS-5106",
         // A join was attempted with no retained pending key package (never
         // generated, or already consumed by a prior join attempt — single-use per
         // attempt). Browser-owned CTX code (2086), distinct from the generic Driver
@@ -265,6 +268,7 @@ mod tests {
             ClientError::Driver(_) => "SCP-CTX-2085",
             ClientError::ChannelContentMismatch => "SCP-VALID-7029",
             ClientError::Transport(_) => "SCP-TRANS-5005",
+            ClientError::CatchUpPageFailed { .. } => "SCP-TRANS-5106",
             ClientError::PseudonymRegistryEmpty { .. } => "SCP-CTX-2095",
             ClientError::NoPendingJoinMaterial { .. } => "SCP-CTX-2086",
             ClientError::StorageBackend(_) => "SCP-STORAGE-8010",
@@ -299,6 +303,7 @@ mod tests {
             | ClientError::Driver(_)
             | ClientError::ChannelContentMismatch
             | ClientError::Transport(_)
+            | ClientError::CatchUpPageFailed { .. }
             | ClientError::PseudonymRegistryEmpty { .. }
             | ClientError::NoPendingJoinMaterial { .. }
             | ClientError::StorageBackend(_)
@@ -339,6 +344,11 @@ mod tests {
             ClientError::Driver("d".to_owned()),
             ClientError::ChannelContentMismatch,
             ClientError::Transport("t".to_owned()),
+            ClientError::CatchUpPageFailed {
+                routing_id: "00".to_owned(),
+                page: 1,
+                reason: "r".to_owned(),
+            },
             ClientError::PseudonymRegistryEmpty {
                 context_id: "c".to_owned(),
                 member_count: 2,
