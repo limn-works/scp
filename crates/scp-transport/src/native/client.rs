@@ -309,7 +309,7 @@ struct CollectedPage {
 /// How a collected page ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PageEnd {
-    /// The relay's `query_complete`, with its `count`.
+    /// The node's `query_complete`, with its `count`.
     Complete(u32),
     /// The page ended with no `query_complete`: the client stopped at the
     /// page's `limit`, or another terminal answer, a dropped terminator, a
@@ -913,7 +913,7 @@ impl NativeRelayClient {
         }
     }
 
-    /// Reads every envelope the relay stores at `routing_id` after `since`,
+    /// Reads every envelope the node stores at `routing_id` after `since`,
     /// by the catch-up page walk (`09-security-model.md` §9.10.2, "The page
     /// walk"): `QUERY` pages of [`page_walk::CATCH_UP_PAGE_LIMIT`] blobs, each
     /// after the previous page's (`stored_at`, `blob_id`) cursor, until a page
@@ -930,7 +930,7 @@ impl NativeRelayClient {
     ///
     /// [`TransportError::NotConnected`] if the client is not connected, and
     /// [`TransportError::CatchUpPageFailed`], naming the routing ID and the
-    /// page, when a page's `QUERY` fails, the relay answers it with `ERR`, or
+    /// page, when a page's `QUERY` fails, the node answers it with `ERR`, or
     /// the walk refuses the page.
     pub async fn query(
         &self,

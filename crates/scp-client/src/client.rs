@@ -1457,7 +1457,7 @@ impl ScpClient {
     /// walk ([`Self::resubscribe_all`]): it sends the next page, or ends the walk
     /// and persists the routing id's raised read mark. A `BLOB` read while no walk
     /// of its routing id runs raises that mark (`09-security-model.md` §9.10.2,
-    /// "The point it last read"). Other non-`BLOB` relay frames (`OK` / `EVENT` /
+    /// "The point it last read"). Other non-`BLOB` node frames (`OK` / `EVENT` /
     /// `PONG`) are control acknowledgements with no driver state to advance and are
     /// ignored; any other relay [`RelayMessage::Err`] is surfaced as a
     /// [`ClientError::Transport`] diagnostic so the embedder can log it.
@@ -1467,7 +1467,7 @@ impl ScpClient {
     /// Returns [`ClientError::Codec`] if the frame or the wrapped envelope cannot
     /// be deserialized, [`ClientError::CatchUpPageFailed`] if a catch-up page
     /// failed, [`ClientError::StorageBackend`] if a raised read mark cannot be
-    /// written, [`ClientError::Transport`] if the relay reported another error,
+    /// written, [`ClientError::Transport`] if the node reported another error,
     /// or any error [`Self::receive_message`] raises for a resolved blob (a decrypt
     /// / membership / persist failure). A frame for an unknown routing id is NOT an
     /// error.
@@ -1490,7 +1490,7 @@ impl ScpClient {
                 // repeated one included; with none, a read BLOB raises the
                 // routing id's read mark (§9.10.2, "The point it last read").
                 let walking = self.catch_up.observe(&routing_id, (stored_at, blob_id));
-                self.receive_relay_blob(&context_id, routing_id, &blob)?;
+                self.receive_stored_blob(&context_id, routing_id, &blob)?;
                 if !walking && self.catch_up.raise(routing_id, stored_at) {
                     self.persist_read_marks(&context_id)?;
                 }
@@ -1520,14 +1520,14 @@ impl ScpClient {
         }
     }
 
-    /// Drives one relay `BLOB` at `routing_id` of `context_id` through
-    /// [`Self::receive_on_channel`], benign-dropping what the relay may
+    /// Drives one stored blob a node delivered at `routing_id` of `context_id`
+    /// through [`Self::receive_on_channel`], benign-dropping what a node may
     /// legitimately deliver and this client cannot process.
     ///
     /// # Errors
     ///
     /// As [`Self::handle_relay_frame`] for a resolved blob.
-    fn receive_relay_blob(
+    fn receive_stored_blob(
         &mut self,
         context_id: &str,
         routing_id: [u8; 32],
