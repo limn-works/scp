@@ -50,7 +50,7 @@ use scp_protocol::context::{
 use scp_protocol::node::key_events::{
     KeyEventFrame, decode_key_event_frame, encode_key_event_frame,
 };
-use scp_protocol::test_kel::{Identity, TestResult, incept, key};
+use scp_protocol::test_kel::{Identity, TestResult, incept};
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -472,8 +472,8 @@ fn recorded_leaf(payload: EventPayload, sequence: u64) -> TestResult<Event> {
 
 /// Vector 80's largest leaf (`25-test-vectors.md` §25.23, "The largest
 /// `KeyPositionRecorded` payload and leaf"), built from its stated inputs,
-/// with its zero signature replaced by a test key's signature over the
-/// leaf's canonical hash. 1,117 bytes.
+/// with its zero `signature_digest` replaced by the SHA-256 of a 4,732-byte
+/// signature field, as a member's signed leaf carries. 1,085 bytes.
 fn signed_largest_leaf() -> TestResult<Vec<u8>> {
     let identifier = |role: &str| {
         Identifier::from_bytes(Sha256::digest(format!("SCP test vector identifier {role}")).into())
@@ -522,25 +522,28 @@ fn signed_largest_leaf() -> TestResult<Vec<u8>> {
     leaf.extend_from_slice(&payload);
     leaf.extend_from_slice(&[0xdc, 0x00, 0x20]);
     leaf.extend_from_slice(&[0xcc, 0xff].repeat(32));
-    leaf.extend_from_slice(&[0xc4, 0x40]);
-    let signature_at = leaf.len();
-    leaf.extend_from_slice(&[0; 64]);
+    leaf.extend_from_slice(&[0xc4, 0x20]);
+    let digest_at = leaf.len();
+    leaf.extend_from_slice(&[0; 32]);
     leaf.push(0xa7);
     leaf.extend_from_slice(b"#active");
     leaf.extend_from_slice(&[0xc4, 0x20]);
     leaf.extend_from_slice(&[0; 32]);
     assert_eq!(
         hex::encode(Sha256::digest(&leaf)),
-        "fc87bb69cb1287130282a5629691fe0a848f0dddc8cfaa930bad8acdcd31534f",
+        "874d2b2ac057a868fde611ae1f905db0aa91a1e68751d703b5dc6886ea2150e6",
         "Vector 80's largest leaf"
     );
     let digest = ReceivedLeaf::decode(&leaf)?.canonical_hash();
-    let signature = scp_crypto::p256::sign_prehash_rfc6979(&key(0x77), &digest)?;
-    leaf.get_mut(signature_at..signature_at + 64)
-        .ok_or("the signature field")?
-        .copy_from_slice(&signature);
+    let mut field = 4_730u16.to_be_bytes().to_vec();
+    field.extend_from_slice(&[0x77; 4_730]);
+    let signature_digest: [u8; 32] = Sha256::digest(&field).into();
+    leaf.get_mut(digest_at..digest_at + 32)
+        .ok_or("the signature_digest field")?
+        .copy_from_slice(&signature_digest);
+    // The canonical hash omits `signature_digest`.
     assert_eq!(ReceivedLeaf::decode(&leaf)?.canonical_hash(), digest);
-    assert_eq!(leaf.len(), 1_117);
+    assert_eq!(leaf.len(), 1_085);
     Ok(leaf)
 }
 

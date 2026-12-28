@@ -54,9 +54,9 @@ fn vector_147_founding_confirmations_match() -> TestResult {
 /// two-leaf tree, and its path folds to the root Vector 147 prints.
 #[test]
 fn vector_147_checkpoint_leaf_matches() -> TestResult {
-    let bytes = spec_bytes("checkpoint leaf (356 bytes):")?;
+    let bytes = spec_bytes("checkpoint leaf (324 bytes):")?;
     let leaf = CheckpointLeaf::decode(&bytes)?;
-    assert_eq!(leaf.leaf.encode(), spec_bytes("leaf (303 bytes):")?);
+    assert_eq!(leaf.leaf.encode(), spec_bytes("leaf (271 bytes):")?);
     assert_eq!(leaf.proof.leaf_index, 0);
     assert_eq!(leaf.proof.tree_size, 2);
     assert_eq!(leaf.proof.path, [spec_digest("sibling leaf hash:")?]);

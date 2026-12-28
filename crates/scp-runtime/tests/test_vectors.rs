@@ -710,9 +710,50 @@ fn reference_key_at(index: usize) -> P256SecretKey {
     P256SecretKey::from_seed(SeedLabel::TestVectorKey, &unhex32(REFERENCE_KEYS[index].0))
 }
 
+/// The composite leaf key a 32-byte `seed` derives (§9.5 "Keys from seeds").
+fn composite_leaf_key(seed: &str) -> scp_crypto::composite::CompositeSigningKey {
+    let seed = zeroize::Zeroizing::new(unhex32(seed));
+    scp_crypto::seed::CompositeSeed::from_bytes(&seed)
+        .unwrap()
+        .signing_key()
+        .unwrap()
+}
+
+/// Asserts that `key` signs `preimage` whole under `SCP-LEAF-SIGNATURE-V1`,
+/// and that a signature over its SHA-256 `digest` does not verify as one
+/// over the preimage (§9.5.1).
+fn assert_leaf_signs_whole_preimage(
+    key: &scp_crypto::composite::CompositeSigningKey,
+    preimage: &[u8],
+    digest: &[u8; 32],
+) {
+    use scp_crypto::SignatureContext;
+    use scp_crypto::composite::verify;
+    let public = key.public_key();
+    let signature = key.sign(preimage, SignatureContext::Leaf).unwrap();
+    verify(
+        &public,
+        preimage,
+        SignatureContext::Leaf,
+        signature.as_bytes(),
+    )
+    .unwrap();
+    let over_hash = key.sign(digest, SignatureContext::Leaf).unwrap();
+    assert!(
+        verify(
+            &public,
+            preimage,
+            SignatureContext::Leaf,
+            over_hash.as_bytes()
+        )
+        .is_err()
+    );
+}
+
 /// `25-test-vectors.md` Vector 104: the V2 proposal ID over `anchor_seq` and
-/// `expires_epoch`, the proposer's `"SCP-GOVERNANCE-PROPOSAL-V1:"` hash and
-/// signature, and the voter's `"SCP-VOTE-V2:"` hash and signature.
+/// `expires_epoch`, the proposer's `"SCP-GOVERNANCE-PROPOSAL-V1:"` preimage
+/// and hash, and the voter's `"SCP-VOTE-V2:"` preimage and hash, each under
+/// the composite leaf key Vector 104 names, which signs the whole preimage.
 #[test]
 fn vector_104_proposal_id_and_votes() {
     const CONTEXT: &str = "ctx-2dd43cdeca7275f33b63f803002cf0b690c0afc37f34c088c4ec69fdced1d9bd";
@@ -722,11 +763,9 @@ fn vector_104_proposal_id_and_votes() {
     };
     let proposer = Identifier::from_str(ID_PROPOSER).unwrap();
     let action_bytes = wire::encode_action(&action).unwrap();
-    let proposer_key = reference_key_at(2);
-    // Vector 104 prints the P-256 governance signature over a 65-byte leaf
-    // key's hash; PQ-008 moves it to the composite leaf key
-    // `wire::leaf_key_hash` takes.
-    let proposer_leaf = sha256(&unhex(REFERENCE_KEYS[2].3));
+    // The proposer's leaf key is Vector 37's leaf `signature_key`.
+    let proposer_key = composite_leaf_key(&"44".repeat(32));
+    let proposer_leaf = wire::leaf_key_hash(proposer_key.public_key().as_bytes());
     let proposal = wire::ProposalPreimage {
         context_id: CONTEXT,
         proposer_did: &proposer,
@@ -749,53 +788,57 @@ fn vector_104_proposal_id_and_votes() {
 
     assert_eq!(
         hex::encode(proposer_leaf),
-        "ac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86"
+        "b9cc25fcd33dab30b8bc227bbcf82334d74e68e90918291e4216b9310c005ae3"
     );
     let proposal_digest = proposal.digest().unwrap();
     assert_spec_preimage(
         "vector 104 governance proposal",
-        "5343502d474f5645524e414e43452d50524f504f53414c2d56313a000000446374782d3264643433636465636137323735663333623633663830333030326366306236393063306166633337663334633038386334656336396664636564316439626486b04a237725ab1593c3bc55ae95300a9a2f2d77d95dc32078e9990b58d959dcac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86",
+        "5343502d474f5645524e414e43452d50524f504f53414c2d56313a000000446374782d3264643433636465636137323735663333623633663830333030326366306236393063306166633337663334633038386334656336396664636564316439626486b04a237725ab1593c3bc55ae95300a9a2f2d77d95dc32078e9990b58d959dcb9cc25fcd33dab30b8bc227bbcf82334d74e68e90918291e4216b9310c005ae3",
         163,
         &proposal_digest,
     );
     assert_eq!(
         hex::encode(proposal_digest),
-        "fdc57694dec0c36e1f4e99e280c83051282feb15eca301e5fe94dd765190cd8e"
+        "f1d9ce7703d8ea2244f96eb6bf34116037bd289ea5f99e5a62a84878d256e016"
     );
-    assert_eq!(
-        hex::encode(sign_prehash_rfc6979(&proposer_key, &proposal_digest).unwrap()),
-        "70a6112285e1df1ba24ef184a352b55f1e6527e4006cf64c45a3dd1f928afe6d0163106f31a642fab6107b546db45c04110e7b406b60277c8b63729a3db6e245"
+    assert_leaf_signs_whole_preimage(
+        &proposer_key,
+        proposal.signed_preimage().unwrap().as_bytes(),
+        &proposal_digest,
     );
 
-    let voter_key = reference_key_at(1);
-    let voter_leaf = sha256(&unhex(REFERENCE_KEYS[1].3));
+    // The voter's leaf key is Vector 158's.
+    let voter_key =
+        composite_leaf_key("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    let voter_leaf = wire::leaf_key_hash(voter_key.public_key().as_bytes());
     assert_eq!(
         hex::encode(voter_leaf),
-        "77a8336abdcffcbd495ba0237415cad1eaad710505e61b3691c0227e2c158d63"
+        "58fb00a1fd829a41cfe58ec7cb0c622a1eb6d7a20e3821f00854713d7a6e6baa"
     );
-    let vote_digest = wire::VotePreimage {
+    let voter = Identifier::from_str(ID_VOTER).unwrap();
+    let vote = wire::VotePreimage {
         context_id: CONTEXT,
         proposal_id: &proposal_id,
         vote: wire::VoteChoice::Approve,
-        voter_did: &Identifier::from_str(ID_VOTER).unwrap(),
+        voter_did: &voter,
         leaf_key_hash: &voter_leaf,
         expires_epoch: 7,
-    }
-    .digest()
-    .unwrap();
+    };
+    let vote_digest = vote.digest().unwrap();
     assert_spec_preimage(
         "vector 104 vote",
-        "5343502d564f54452d56323a000000446374782d3264643433636465636137323735663333623633663830333030326366306236393063306166633337663334633038386334656336396664636564316439626486b04a237725ab1593c3bc55ae95300a9a2f2d77d95dc32078e9990b58d959dc00000000387363703a6262786b70796576786b636f366f647776646471676c7566337567326133716a336c61636e346f6c677874707368756b3461366177a8336abdcffcbd495ba0237415cad1eaad710505e61b3691c0227e2c158d630000000000000007",
+        "5343502d564f54452d56323a000000446374782d3264643433636465636137323735663333623633663830333030326366306236393063306166633337663334633038386334656336396664636564316439626486b04a237725ab1593c3bc55ae95300a9a2f2d77d95dc32078e9990b58d959dc00000000387363703a6262786b70796576786b636f366f647776646471676c7566337567326133716a336c61636e346f6c677874707368756b3461366158fb00a1fd829a41cfe58ec7cb0c622a1eb6d7a20e3821f00854713d7a6e6baa0000000000000007",
         217,
         &vote_digest,
     );
     assert_eq!(
         hex::encode(vote_digest),
-        "f1c1b1305b84fa3321ce06d05cb06ddea8c26e965b008e8c4bea5f5b29f205c7"
+        "80ee4509b17343cfe1f7eb6eca5f575ea6b024ac91bc9187be53320ae319972e"
     );
-    assert_eq!(
-        hex::encode(sign_prehash_rfc6979(&voter_key, &vote_digest).unwrap()),
-        "a8761d9e6fa9399b9148a940cbd07b381600f527f6cecd2c93be88501ef09b7824d7222023363a4309aca5f611344760592cbc27ff99d8afe22382fd3457a535"
+    assert_leaf_signs_whole_preimage(
+        &voter_key,
+        vote.signed_preimage().unwrap().as_bytes(),
+        &vote_digest,
     );
 }
 

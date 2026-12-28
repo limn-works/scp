@@ -370,11 +370,11 @@ pub enum MlsError {
         got: u16,
     },
 
-    /// A proposal or vote record asked the leaf key for a 64-byte P-256
-    /// signature. The leaf key is the composite key of suite `0xF014`, and
-    /// the records' composite form is PQ-008's (`05-contexts.md` §5.9.1).
-    #[error("leaf-signed governance records await their composite form (PQ-008)")]
-    LeafRecordSigningPending,
+    /// The leaf key could not sign a governance proposal or vote record's
+    /// §9.5.1 preimage (`05-contexts.md` §5.9.1; `09-security-model.md`
+    /// §9.5): its seed derives no composite key, or the signer failed.
+    #[error("the leaf key could not sign the governance record: {0}")]
+    LeafRecordSigning(scp_crypto::composite::CompositeError),
 
     /// An MLS signer is not a valid composite leaf key for `SCP_CIPHERSUITE`.
     ///
@@ -387,6 +387,12 @@ pub enum MlsError {
     /// (`07-trust-validation-and-capabilities.md` §7.3.1.1).
     #[error("governance leaf block: {0}")]
     GovernanceLeafBlock(#[from] GovernanceLeafBlockError),
+
+    /// The `signatures` field of a Commit's `side` could not be sealed or
+    /// opened (`07-trust-validation-and-capabilities.md` §7.3.1.1,
+    /// "Signatures beside the block").
+    #[error("governance signatures field: {0}")]
+    GovernanceSignatures(#[from] GovernanceSignaturesError),
 
     /// A frame handed to the Commit receive path is not a Commit.
     #[error("frame is not a Commit")]
@@ -460,6 +466,52 @@ pub enum MlsError {
     /// not build").
     #[error("tree install: {0}")]
     TreeInstall(crate::tree_install::TreeInstallError),
+}
+
+/// Why the `signatures` field of a Commit's `side` could not be sealed or
+/// opened.
+///
+/// `07-trust-validation-and-capabilities.md` §7.3.1.1, "Signatures beside
+/// the block". No variant carries key or plaintext bytes.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GovernanceSignaturesError {
+    /// The field is longer than 502,532 bytes; it is refused before it is
+    /// decrypted.
+    #[error("signatures field is {len} bytes, above 502532")]
+    TooLarge {
+        /// The field's length.
+        len: usize,
+    },
+    /// The field is not empty, though the block names no vote digest and
+    /// no signature digest.
+    #[error("signatures field is present, though the block names no digest")]
+    PresentWithoutDigest,
+    /// The field is empty, though the block names `named` digests.
+    #[error("signatures field is empty, though the block names {named} digests")]
+    AbsentWithDigest {
+        /// The number of vote and signature digests the block names.
+        named: usize,
+    },
+    /// The field is shorter than its nonce and tag.
+    #[error("signatures field is {len} bytes, shorter than its nonce and tag")]
+    TooShort {
+        /// The field's length.
+        len: usize,
+    },
+    /// The AES-256-GCM tag does not verify under the block's key and the
+    /// field's additional data.
+    #[error("signatures field tag does not verify")]
+    TagMismatch,
+    /// The decrypted plaintext is not the records and signatures the block
+    /// names.
+    #[error("signatures field plaintext: {0}")]
+    Plaintext(#[from] scp_protocol::context::governance::wire::GovernanceWireError),
+    /// The AEAD seal failed.
+    #[error("signatures field AEAD: {0}")]
+    Aead(String),
+    /// The random source failed to draw the nonce.
+    #[error("signatures field nonce: {0}")]
+    Random(String),
 }
 
 /// Why a governance leaf block failed to seal or open

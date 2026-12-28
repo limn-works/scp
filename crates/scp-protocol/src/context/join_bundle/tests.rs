@@ -82,9 +82,9 @@ fn confirmation(n: u8) -> FoundingConfirmation {
     }
 }
 
-/// Vector 124's leaf, 303 bytes, as Vector 147 prints it.
+/// Vector 124's leaf, 271 bytes, as Vector 147 prints it.
 fn vector_124_leaf() -> TestResult<Vec<u8>> {
-    spec_bytes("leaf (303 bytes):")
+    spec_bytes("leaf (271 bytes):")
 }
 
 /// Vector 124's leaf at `leaf_index` in a six-leaf tree, with a three-hash
@@ -475,9 +475,9 @@ fn invitation_bundle_has_spec_field_order() -> TestResult {
 fn checkpoint_leaf_round_trips() -> TestResult {
     let leaf = leaf(7, 2)?;
     let bytes = leaf.encode()?;
-    assert_eq!(bytes.len(), 4 + 303 + 8 + 8 + 1 + 3 * 32);
-    assert_eq!(&bytes[..4], &303u32.to_be_bytes());
-    assert_eq!(&bytes[4..307], vector_124_leaf()?);
+    assert_eq!(bytes.len(), 4 + 271 + 8 + 8 + 1 + 3 * 32);
+    assert_eq!(&bytes[..4], &271u32.to_be_bytes());
+    assert_eq!(&bytes[4..275], vector_124_leaf()?);
     assert_eq!(CheckpointLeaf::decode(&bytes)?, leaf);
     Ok(())
 }

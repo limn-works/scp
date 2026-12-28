@@ -3689,7 +3689,8 @@ def emit_largest_key_position_recorded(payloads: list[bytes]) -> None:
     nine-element V2 leaf of `07-trust-validation-and-capabilities.md` §7.3.1.1
     "The leaf bound" with its widest values: a committer identifier as
     `actor_did`, 9-byte `timestamp` and `sequence`, a `prev_hash` whose 32
-    integers each take 2 bytes, and `signing_key_id` `"#active"`."""
+    integers each take 2 bytes, a zero 32-byte `signature_digest`, and
+    `signing_key_id` `"#active"`."""
     pairs = [
         (U64_MAX, fixture_digest(f"key position largest {kind} {index}"))
         for kind in ("head", "tip")
@@ -3713,7 +3714,7 @@ def emit_largest_key_position_recorded(payloads: list[bytes]) -> None:
             mp_uint(U64_MAX),
             mp_array([mp_bin(payload)]),
             mp_byte_array(b"\xff" * 32),
-            mp_bin(bytes(64)),
+            mp_bin(bytes(32)),
             mp_str("#active"),
             mp_bin(bytes(32)),
         ]
@@ -3723,16 +3724,18 @@ def emit_largest_key_position_recorded(payloads: list[bytes]) -> None:
         return mp_array([mp_bin(leaf)] * count)
 
     fits = leaves_array(MAX_KEY_ADVANCES_PER_COMMIT)
-    over = leaves_array(MAX_KEY_ADVANCES_PER_COMMIT + 1)
-    # `MAX_KEY_ADVANCES_PER_COMMIT` is the largest count whose leaves array
-    # fits `MAX_GOVERNANCE_LEAF_BYTES` (§9.18.17).
-    assert len(fits) <= MAX_GOVERNANCE_LEAF_BYTES < len(over)
+    also_fits = leaves_array(MAX_KEY_ADVANCES_PER_COMMIT + 1)
+    over = leaves_array(MAX_KEY_ADVANCES_PER_COMMIT + 2)
+    # Fourteen leaves fit `MAX_GOVERNANCE_LEAF_BYTES` and fifteen do not;
+    # `MAX_KEY_ADVANCES_PER_COMMIT` stays 13 (§9.18.17).
+    assert len(also_fits) <= MAX_GOVERNANCE_LEAF_BYTES < len(over)
     emit("vector_80.largest_payload_len", len(payload))
     emit_hex("vector_80.largest_payload_sha256", sha256(payload))
     emit("vector_80.largest_leaf_len", len(leaf))
     emit_hex("vector_80.largest_leaf_sha256", sha256(leaf))
     emit("vector_80.largest_leaves_13_len", len(fits))
-    emit("vector_80.largest_leaves_14_len", len(over))
+    emit("vector_80.largest_leaves_14_len", len(also_fits))
+    emit("vector_80.largest_leaves_15_len", len(over))
 
 
 def emit_key_positions() -> dict:
@@ -4098,8 +4101,9 @@ def emit_device_attestation() -> None:
 # Every identifier is a §25.9 fixture identifier and every other 32-byte input
 # is a `fixture_digest`, except where a value is computed from another vector.
 # A leaf a context leaf's Commit carries is the 9-element `rmp_serde(Event)` of
-# §7.3.1.1 "The leaf bound", with `signing_key_id` "#ctx", 64 zero bytes as
-# `signature` and 32 zero bytes as `key_state_head`.
+# §7.3.1.1 "The leaf bound", with `signing_key_id` "#ctx", 32 zero bytes as
+# `signature_digest`, which name no signature, and 32 zero bytes as
+# `key_state_head`.
 # ---------------------------------------------------------------------------
 
 CTX_ADMIN = fixture_identifier("genesis operator admin")
@@ -4123,7 +4127,7 @@ def ctx_event_bytes(
             mp_uint(sequence),
             mp_array([mp_bin(payload)]),
             mp_byte_array(prev),
-            mp_bin(bytes(64)),
+            mp_bin(bytes(32)),
             mp_str("#ctx"),
             mp_bin(bytes(32)),
         ]
@@ -4623,7 +4627,7 @@ def emit_context_leaf_commits() -> None:
     emit("vector_104.proposal_preimage_len", len(proposal_preimage))
     emit_hex("vector_104.proposal_preimage", proposal_preimage)
     emit_hex("vector_104.proposal_id", proposal_id)
-    proposer_leaf_key_hash = sha256(REF_KEY_3.uncompressed)
+    proposer_leaf_key_hash = sha256(composite_public_from_seed(VECTOR_37_LEAF_SEED))
     governance_proposal_preimage = canonical_preimage(
         "SCP-GOVERNANCE-PROPOSAL-V1:",
         var_field(context_id),
@@ -4631,14 +4635,11 @@ def emit_context_leaf_commits() -> None:
         fixed_field(proposer_leaf_key_hash),
     )
     governance_proposal_digest = sha256(governance_proposal_preimage)
-    governance_proposal_signature = ecdsa_sign(REF_KEY_3.d, governance_proposal_digest)
-    assert ecdsa_verify(REF_KEY_3.point, governance_proposal_digest, governance_proposal_signature)
     emit_hex("vector_104.proposer_leaf_key_hash", proposer_leaf_key_hash)
     emit("vector_104.governance_proposal_preimage_len", len(governance_proposal_preimage))
     emit_hex("vector_104.governance_proposal_preimage", governance_proposal_preimage)
     emit_hex("vector_104.governance_proposal_canonical_hash", governance_proposal_digest)
-    emit_hex("vector_104.governance_proposal_signature", governance_proposal_signature)
-    leaf_key_hash = sha256(REF_KEY_2.uncompressed)
+    leaf_key_hash = sha256(composite_public_from_seed(VECTOR_158_SEED))
     vote_preimage = canonical_preimage(
         "SCP-VOTE-V2:",
         var_field(context_id),
@@ -4649,13 +4650,10 @@ def emit_context_leaf_commits() -> None:
         u64(7),
     )
     vote_digest = sha256(vote_preimage)
-    vote_signature = ecdsa_sign(REF_KEY_2.d, vote_digest)
-    assert ecdsa_verify(REF_KEY_2.point, vote_digest, vote_signature)
     emit_hex("vector_104.vote_leaf_key_hash", leaf_key_hash)
     emit("vector_104.vote_preimage_len", len(vote_preimage))
     emit_hex("vector_104.vote_preimage", vote_preimage)
     emit_hex("vector_104.vote_canonical_hash", vote_digest)
-    emit_hex("vector_104.vote_signature", vote_signature)
 
     # --- Vector 105: governance_epoch over Commits acting as A, A, B, K5, A.
     run = governance_epoch_run([ID_ALICE, ID_ALICE, ID_BOB, None, ID_ALICE])
@@ -4692,7 +4690,7 @@ def emit_context_leaf_commits() -> None:
         mp_array([mp_uint(deadline)]),
         fixture_digest("ttl close prev leaf"),
     )
-    assert len(expired) <= 289
+    assert len(expired) <= 257
     emit("vector_107.context_expired_len", len(expired))
     emit_hex("vector_107.context_expired", expired)
     emit_hex("vector_107.context_expired_leaf_hash", leaf_hash(expired))
@@ -8666,6 +8664,57 @@ def emit_absence_proof() -> None:
     emit_hex("vector_163.e3_event", e3)
 
 
+def emit_governance_signatures() -> None:
+    """Vector 164: one vote record, one signature field, their digests, and
+    the encrypted `signatures` field that carries them
+    (`07-trust-validation-and-capabilities.md` §7.3.1.1 "Signatures beside
+    the block"). The record approves Vector 104's proposal under Vector 104's
+    voter leaf key, with `expires_epoch` 7. Its 4,730 signature bytes, and
+    the 4,730 bytes the signature field holds, are `fixture_expand` bytes:
+    the field's decoder checks encodings and digests, and a composite
+    signature is randomized, so no vector can fix one over a preimage."""
+    section("§25.45 Vector 164 governance signatures field")
+    signature = fixture_expand("governance signatures vote signature", 4730)
+    field = (4730).to_bytes(2, "big") + fixture_expand(
+        "governance signatures field signature", 4730
+    )
+    assert len(field) == 4732
+    leaf_key_hash = sha256(composite_public_from_seed(VECTOR_158_SEED))
+    record = mp_array(
+        [
+            mp_str(ID_VOTER),
+            mp_uint(0),
+            mp_bin(leaf_key_hash),
+            mp_uint(7),
+            mp_bin(signature),
+        ]
+    )
+    assert len(record) == 1 + 58 + 1 + 34 + 1 + 3 + 4730
+    vote_digest = sha256(record)
+    signature_digest = sha256(field)
+    plaintext = u32(1) + u32(len(record)) + record + u32(1) + field
+    group_id = fixture_digest("governance signatures group id")
+    epoch, sender_leaf_index = 1, 0
+    aad = b"SCPV\x01" + u32(len(group_id)) + group_id + u64(epoch) + u32(sender_leaf_index)
+    key = sha256(b"SCP test vector governance signatures key")
+    nonce = sha256(b"SCP test vector governance signatures nonce")[:12]
+    sealed = nonce + aes_gcm_encrypt(key, nonce, plaintext, aad)
+    assert len(sealed) == 12 + len(plaintext) + 16
+    emit("vector_164.record_len", len(record))
+    emit_hex("vector_164.record_head", record[:100])
+    emit_hex("vector_164.vote_digest", vote_digest)
+    emit_hex("vector_164.signature_digest", signature_digest)
+    emit("vector_164.plaintext_len", len(plaintext))
+    emit_hex("vector_164.plaintext_sha256", sha256(plaintext))
+    emit_hex("vector_164.group_id", group_id)
+    emit_hex("vector_164.aad", aad)
+    emit_hex("vector_164.key", key)
+    emit_hex("vector_164.nonce", nonce)
+    emit("vector_164.field_len", len(sealed))
+    emit_hex("vector_164.field_sha256", sha256(sealed))
+    emit_hex("vector_164.tag", sealed[-16:])
+
+
 def main() -> int:
     self_test()
     _LINES.append("SCP §25 test vectors — ECDSA on NIST P-256, RFC 6979, SHA-256")
@@ -8722,6 +8771,7 @@ def main() -> int:
     emit_post_quantum()
     emit_recovery_and_seed_vectors()
     emit_absence_proof()
+    emit_governance_signatures()
     print("\n".join(_LINES))
     return 0
 

@@ -26,7 +26,8 @@ fn a_drawn_reset_request_signs_once_for_its_context() -> TestResult {
         timestamp: 0,
     })?;
     let digest = unsigned.digest()?;
-    let first = unsigned.signed([1; 64]);
+    let field = scp_crypto::signature_field::ScpSignature::decode(&[0; 4732])?;
+    let first = unsigned.signed(&field);
     assert_eq!(first.preimage("ctx").digest()?, digest);
     assert_eq!(ResetRequestRecord::decode(&first.encode()?)?, first);
     Ok(())

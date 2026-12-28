@@ -1,12 +1,15 @@
 //! SCP-407 criterion 5: a vote and a proposal signed under the group's own
-//! leaf key. The leaf key is a composite key, and the records' composite
-//! signatures are not built (PQ-008), so signing a record that names the
-//! own leaf returns the documented gap.
+//! leaf key. The leaf key is a composite key, and each record carries its
+//! composite signature over the whole §9.5.1 preimage under
+//! `SCP-LEAF-SIGNATURE-V1` (PQ-008 criterion 1).
 
 use scp_clock::SystemClock;
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::{CompositePublicKey, verify};
 use scp_did::{Identifier, SigningKeyId};
 use scp_protocol::context::governance::GovernanceAction;
 use scp_protocol::context::governance::wire::{VoteChoice, encode_action};
+use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::credential::ScpCredential;
@@ -32,27 +35,60 @@ fn fixture() -> TestResult<(ScpMlsGroup, Identifier)> {
     Ok((group, identifier))
 }
 
-#[test]
-fn sign_vote_returns_the_pending_gap() -> TestResult {
-    let (group, voter) = fixture()?;
-    let leaf_key_hash = group.own_leaf_key_hash()?;
-    let result = sign_leaf_vote(
-        &group,
-        &VotePreimage {
-            context_id: CTX,
-            proposal_id: &[0x44; 32],
-            vote: VoteChoice::Approve,
-            voter_did: &voter,
-            leaf_key_hash: &leaf_key_hash,
-            expires_epoch: 3,
-        },
+/// The group's own leaf key.
+fn own_key(group: &ScpMlsGroup) -> TestResult<CompositePublicKey> {
+    Ok(CompositePublicKey::from_bytes(
+        group.signer_key_pair()?.public(),
+    )?)
+}
+
+/// `signature` verifies under `key` over the whole `preimage` under
+/// `SCP-LEAF-SIGNATURE-V1`, and not over its SHA-256 nor under the empty
+/// context string an MLS signature uses.
+fn assert_signs_the_whole_preimage(
+    key: &CompositePublicKey,
+    preimage: &[u8],
+    signature: &[u8],
+) -> TestResult {
+    verify(key, preimage, SignatureContext::Leaf, signature)?;
+    assert!(
+        verify(
+            key,
+            &Sha256::digest(preimage),
+            SignatureContext::Leaf,
+            signature
+        )
+        .is_err()
     );
-    assert!(matches!(result, Err(MlsError::LeafRecordSigningPending)));
+    assert!(verify(key, preimage, SignatureContext::MlsSignContent, signature).is_err());
     Ok(())
 }
 
 #[test]
-fn sign_proposal_returns_the_pending_gap() -> TestResult {
+fn sign_vote_signs_the_whole_preimage_under_the_leaf_context() -> TestResult {
+    let (group, voter) = fixture()?;
+    let leaf_key_hash = group.own_leaf_key_hash()?;
+    let preimage = VotePreimage {
+        context_id: CTX,
+        proposal_id: &[0x44; 32],
+        vote: VoteChoice::Approve,
+        voter_did: &voter,
+        leaf_key_hash: &leaf_key_hash,
+        expires_epoch: 3,
+    };
+    let record = sign_leaf_vote(&group, &preimage)?;
+    assert_eq!(record.voter_did, voter);
+    assert_eq!(record.leaf_key_hash, leaf_key_hash);
+    assert_eq!(record.expires_epoch, 3);
+    assert_signs_the_whole_preimage(
+        &own_key(&group)?,
+        preimage.signed_preimage()?.as_bytes(),
+        record.signature.as_bytes(),
+    )
+}
+
+#[test]
+fn sign_proposal_signs_the_whole_preimage_under_the_leaf_context() -> TestResult {
     let (group, proposer) = fixture()?;
     let leaf_key_hash = group.own_leaf_key_hash()?;
     let action = encode_action(&GovernanceAction::ExtendTtl {
@@ -66,11 +102,14 @@ fn sign_proposal_returns_the_pending_gap() -> TestResult {
         expires_epoch: 3,
         leaf_key_hash: &leaf_key_hash,
     };
-    assert!(matches!(
-        sign_leaf_proposal(&group, &preimage, None),
-        Err(MlsError::LeafRecordSigningPending)
-    ));
-    Ok(())
+    let record = sign_leaf_proposal(&group, &preimage, None)?;
+    assert_eq!(record.action, action);
+    assert_eq!(record.anchor_seq, 2);
+    assert_signs_the_whole_preimage(
+        &own_key(&group)?,
+        preimage.signed_preimage()?.as_bytes(),
+        record.signature.as_bytes(),
+    )
 }
 
 #[test]
