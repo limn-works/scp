@@ -367,89 +367,62 @@ fn registration_terms(
 /// the IDENTICAL bridge-layer UCAN validation (the stream is validated exactly
 /// once at open — "UCAN check locus").
 ///
-/// `role_state` is the role state [`active_outlet_role_state`] returned for
-/// `context_id`. ADR-016 step 8 compares the token's grants against that role
-/// state's capability ceiling, and the delegation-chain check anchors on its
-/// creator.
+/// The context's actor runs the pipeline against the context's one UCAN
+/// nonce record (spec 07 §7.2.1), so a token this call spends is refused at
+/// every other gate of the context. The capability is selected from the
+/// outlet's registered kind (SCP-OUT-014).
 pub(crate) fn validate_outlet_ucan(
+    py: Python<'_>,
     bi: &PyBridgeInstance,
-    role_state: &scp_core::context::roles::ContextRoleState,
     context_id: &str,
     outlet_id: &str,
     ucan_token: &str,
     identity_did: &str,
     proof_tokens: Option<&Vec<String>>,
 ) -> PyResult<()> {
-    let proof_resolver =
-        crate::ucan::build_proof_resolver_from_tokens(proof_tokens.map(Vec::as_slice))?;
-    let ceiling_strings = role_state.ceiling().to_ucan_string_set();
-
-    let mut recorded = None;
-    let validated = crate::runtime::with_context(bi, context_id, |rt| {
-        // SCP-OUT-014: select the split capability stem from the outlet's
-        // registered kind. `outlet_query:{id}` for Query outlets,
-        // `outlet_call:{id}` for Action outlets — the two stems are
-        // independent, so a Query grant never authorizes an Action call.
-        let outlet_kind_for_ucan = rt
-            .outlet_registry
+    let refused = |e: &dyn std::fmt::Display| {
+        ScpPyError::ucan(format!(
+            "UCAN authorization failed for outlet '{outlet_id}': {e}"
+        ))
+    };
+    let proofs =
+        crate::ucan::build_proof_resolver_from_tokens(proof_tokens.map(Vec::as_slice))?.proofs;
+    // SCP-OUT-014: select the split capability stem from the outlet's
+    // registered kind. `outlet_query:{id}` for Query outlets,
+    // `outlet_call:{id}` for Action outlets — the two stems are
+    // independent, so a Query grant never authorizes an Action call.
+    let kind = crate::runtime::with_context(bi, context_id, |rt| {
+        rt.outlet_registry
             .get(outlet_id)
             .map(|r| r.kind)
             .ok_or_else(|| {
                 ScpPyError::ucan(format!(
                     "outlet '{outlet_id}' not registered in context '{context_id}'"
                 ))
-            })?;
-
-        let production_resolver = crate::runtime::did_resolver(bi);
-        let did_resolver = crate::bridge_adapters::DispatchDidResolver::new(
-            production_resolver.map(std::convert::AsRef::as_ref),
-        );
-        let revocation_checker = crate::bridge_adapters::BridgeRevocationChecker {
-            revocation_list: &rt.revocation_list,
-        };
-        let mut nonce_adapter =
-            crate::bridge_adapters::BridgeNonceTracker::new(&mut rt.nonce_tracker, &mut recorded);
-
-        let mut ctx = scp_core::crypto::ucan::validate::ValidationContext {
-            did_resolver: &did_resolver,
-            replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_adapter),
-            revocation_checker: &revocation_checker,
-            proof_resolver: &proof_resolver,
-            ceiling: &ceiling_strings,
-            context_creator_did: &role_state.creator_did,
-            presenting_agent_did: identity_did,
-            clock_skew_tolerance_secs:
-                scp_core::crypto::ucan::validate::DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
-            clock: &scp_clock::SystemClock,
-            // §5.4.5 HIGH-3 — the outlet-invocation validation site resolves
-            // effective caveats from each token's `nb` field so §7.3.8 Step 7b
-            // (per-edge narrow) and Step 11b (time-box) run over the proof
-            // chain's VALIDATED-NARROWED caveat set, not an unverified leaf
-            // assertion.
-            caveat_resolver: &scp_core::crypto::ucan::validate::TokenNbCaveatResolver,
-        };
-
-        scp_core::context::outlets::validate_outlet_invocation_ucan(
-            ucan_token,
-            context_id,
-            outlet_id,
-            outlet_kind_for_ucan,
-            &mut ctx,
-        )
-        .map_err(|e| {
-            ScpPyError::ucan(format!(
-                "UCAN authorization failed for outlet '{outlet_id}': {e}"
-            ))
-        })
-    });
-
-    // Step 9 of the pipeline records the token's nonce, so write the context's
-    // nonce entries to durable storage before returning. A rejected token keeps
-    // its own error: the caller is already denied, so a durability failure on
-    // that path grants nothing.
-    let persisted = crate::runtime::persist_ucan_nonces_blocking(bi, context_id, recorded);
-    validated?;
-    persisted?;
+            })
+    })?;
+    let token =
+        scp_core::crypto::ucan::validate::parse_ucan(ucan_token).map_err(|e| refused(&e))?;
+    let (revocation_list, did_resolver) = crate::ucan::gate_inputs(bi, context_id)?;
+    crate::ucan::present_ucan_at_actor(
+        py,
+        bi,
+        scp_core::context::actor::ucan_gate::UcanPresentation {
+            context_id: context_id.to_owned(),
+            token,
+            required: scp_core::context::outlets::invoke::outlet_invocation_capability(
+                context_id, outlet_id, kind,
+            ),
+            presenting_agent_did: identity_did.to_owned(),
+            proofs,
+            did_resolver,
+            revocation_list,
+        },
+    )?
+    .map_err(|e| match e {
+        scp_core::context::actor::ucan_gate::UcanGateRefusal::Ucan(e) => refused(&e),
+        scp_core::context::actor::ucan_gate::UcanGateRefusal::Context(e) => ScpPyError::from(e),
+    })?;
     Ok(())
 }
 
@@ -539,7 +512,7 @@ fn outlet_invoke_impl(
     }
     let input_json = py_dict_to_json(input)?;
 
-    let role_state = active_outlet_role_state(
+    active_outlet_role_state(
         py,
         bi,
         context_id,
@@ -548,14 +521,14 @@ fn outlet_invoke_impl(
     )?;
 
     // Primary authorization: UCAN token validation via the full 11-step
-    // ADR-016 pipeline. This stays at the bridge layer because it
-    // depends on bridge-owned per-context UCAN state (revocation list,
-    // nonce tracker, capability ceiling, proof resolver). The runtime
+    // ADR-016 pipeline, run by the context actor against the context's
+    // one nonce record with this bridge's revocation list and proof
+    // resolver. The runtime
     // wrapper does NOT re-validate the action UCAN — it enforces the
     // economy/budget/spending side. See spec §6.2, §8, ADR-016, #319.
     validate_outlet_ucan(
+        py,
         bi,
-        &role_state,
         context_id,
         outlet_id,
         ucan_token,

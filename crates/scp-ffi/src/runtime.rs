@@ -65,7 +65,6 @@ use scp_core::context::providers::{
 };
 use scp_core::context::roles::ContextRoleState;
 use scp_core::crypto::mls::provider::NodeMlsFactory;
-use scp_core::crypto::ucan::nonce::NonceTracker;
 use scp_core::crypto::ucan::revoke::RevocationList;
 use scp_core::store::ProtocolRepository;
 use scp_event_log::EventLog;
@@ -1665,7 +1664,7 @@ use scp_core::context::NotConfiguredTransportProvider;
 /// passed [`PyBridgeInstance`].
 ///
 /// Stores state that the [`Supervisor`](scp_core::context::supervisor::Supervisor) does not manage: outlet registries,
-/// event logs, UCAN revocation/nonce tracking, outlet handlers, and message
+/// event logs, the UCAN revocation list, outlet handlers, and message
 /// channels. Context lifecycle state (membership, roles, governance,
 /// broadcast, TTL) lives in the `ContextManager`.
 pub(crate) fn ffi_state_registry(bi: &PyBridgeInstance) -> &DashMap<String, FfiBridgeState> {
@@ -1683,8 +1682,6 @@ pub struct FfiBridgeState {
     pub event_log: EventLog,
     /// UCAN revocation list for this context.
     pub revocation_list: RevocationList,
-    /// UCAN nonce tracker for replay prevention (ADR-016 step 9).
-    pub nonce_tracker: NonceTracker<SystemClock>,
     /// Registered outlet handlers keyed by outlet ID.
     ///
     /// Python callers register callable handlers via
@@ -1726,8 +1723,8 @@ pub const RECEIVE_BUFFER_CAPACITY: usize = 1000;
 
 /// Registers FFI-specific state for a new context.
 ///
-/// Creates an [`OutletRegistry`], an [`EventLog`], a [`RevocationList`], a
-/// [`NonceTracker`], and a session store for the context.
+/// Creates an [`OutletRegistry`], an [`EventLog`], a [`RevocationList`], and
+/// a session store for the context.
 ///
 /// `user_ceiling` holds the caller's ceiling entries in colon format (e.g.
 /// `"outlet:call:*"`). This function validates each entry against the
@@ -1837,14 +1834,13 @@ fn insert_ffi_state(
     if ffi_state_registry(bi).contains_key(context_id) {
         return Err(ffi_state_already_registered(context_id));
     }
-    // Build the revocation list and nonce tracker from the durable record
+    // Build the revocation list from the durable record
     // BEFORE taking the shard's `Entry` write guard, so the storage read never
     // stalls every other key in that shard. The `Occupied`/`Vacant` decision
     // and the release mark check below stay atomic; a collision discards this
     // state.
     let scp_ffi_common::bridge_runtime::UcanContextStateCore {
         revocation_list,
-        nonce_tracker,
         event_log,
     } = load_ucan_state_blocking(bi, context_id)?;
 
@@ -1870,7 +1866,6 @@ fn insert_ffi_state(
                 outlet_registry: OutletRegistry::new(),
                 event_log,
                 revocation_list,
-                nonce_tracker,
                 outlet_handlers: HashMap::new(),
                 message_tx: None,
                 message_rx: None,
@@ -1957,45 +1952,6 @@ fn run_storage_io<F: std::future::Future>(
             .and_then(|()| super::runtime().ok())
     };
     scp_ffi_common::ucan_durable_state::block_on_storage(fallback, fut)
-}
-
-/// Writes the nonce a validation run recorded to this instance's durable store,
-/// through [`scp_ffi_common::ucan_durable_state::persist_recorded_nonce`].
-///
-/// Every `PyO3` entry point that runs the ADR-016 validation pipeline and can
-/// record a nonce calls this afterwards, because step 9 of that pipeline is the
-/// only writer of nonce state. A nonce accepted now is therefore still refused
-/// after the bridge instance is rebuilt. `recorded` is what the run's nonce
-/// adapter reported; when it is `None` the run recorded nothing and this
-/// writes nothing. Otherwise it writes that one nonce's key, and deletes
-/// expired nonce keys when the record pruned the tracker. The write runs while
-/// this call holds the context's registry entry, so it reads the tracker entry
-/// the run just recorded.
-///
-/// # Errors
-///
-/// Returns `ScpPyError::ContextError` if the context holds no FFI state, no
-/// storage backend is selected, or the write fails.
-pub(crate) fn persist_ucan_nonces_blocking(
-    bi: &PyBridgeInstance,
-    context_id: &str,
-    recorded: Option<scp_ffi_common::NonceRecorded>,
-) -> Result<(), ScpPyError> {
-    let Some(recorded) = recorded else {
-        return Ok(());
-    };
-    let storage = durable_storage(bi, "persist UCAN nonce state", context_id)?;
-    let to_error = durable_state_error("persist UCAN nonce state", context_id);
-    with_ffi_state(bi, context_id, |rt| {
-        run_storage_io(scp_ffi_common::ucan_durable_state::persist_recorded_nonce(
-            storage,
-            context_id,
-            &rt.nonce_tracker,
-            recorded,
-        ))
-        .map_err(to_error)?
-        .map_err(to_error)
-    })
 }
 
 /// Executes a closure with mutable access to a context's FFI bridge state.
@@ -5454,32 +5410,5 @@ mod tests {
             creator
         );
         remove_context(&bi, &ctx_id);
-    }
-
-    /// A validation run that recorded no nonce writes nothing: the call
-    /// succeeds on an instance with no storage selected and no state for the
-    /// context, because it never reaches either. A run that did record a
-    /// nonce must reach storage, so the same instance refuses it.
-    #[test]
-    fn nonce_persist_writes_only_for_a_recorded_nonce() {
-        use scp_core::crypto::ucan::validate::NonceTracker as _;
-        let bi = Arc::new(PyBridgeInstance::new_py());
-        let ctx_id = unique_ctx_id("nonce-persist-recorded");
-
-        persist_ucan_nonces_blocking(&bi, &ctx_id, None)
-            .expect("a run that recorded nothing must not touch storage");
-
-        let clock = SystemClock;
-        let nonce = scp_core::crypto::ucan::nonce::generate_nonce(&clock);
-        let expiry = scp_clock::Clock::now_secs(&clock) + 3600;
-        let mut tracker = NonceTracker::new(ctx_id.clone(), clock);
-        let mut recorded = None;
-        scp_ffi_common::BridgeNonceTracker::new(&mut tracker, &mut recorded)
-            .record(&nonce, expiry)
-            .expect("a fresh nonce is recorded");
-        assert!(
-            persist_ucan_nonces_blocking(&bi, &ctx_id, recorded).is_err(),
-            "a recorded nonce must reach storage, which this instance lacks"
-        );
     }
 }

@@ -4975,12 +4975,12 @@ pub fn identity_verify_link_attestation(
 // See ADR-021 acceptance criterion 4.
 // ---------------------------------------------------------------------------
 
-/// A context id and the role state that
-/// [`UniffiBridgeInstance::require_active_context_before_authz`](crate::runtime::UniffiBridgeInstance::require_active_context_before_authz)
-/// returned for that id.
+/// A context id that
+/// [`UniffiBridgeInstance::require_active_context_with_ucan_before_authz`](crate::runtime::UniffiBridgeInstance::require_active_context_with_ucan_before_authz)
+/// found `Active`. Only [`Self::gate_id`] builds one, so a function that takes
+/// it runs after the lifecycle gate.
 pub(crate) struct GatedHandle<'a> {
     context_id: &'a str,
-    role_state: scp_core::context::roles::ContextRoleState,
 }
 
 impl<'a> GatedHandle<'a> {
@@ -5003,9 +5003,7 @@ impl<'a> GatedHandle<'a> {
 
     /// Runs
     /// [`UniffiBridgeInstance::require_active_context_with_ucan_before_authz`](crate::runtime::UniffiBridgeInstance::require_active_context_with_ucan_before_authz)
-    /// on `context_id` and pairs the role state the actor returns with the
-    /// id. The per-context UCAN state that method builds for an `Active`
-    /// context takes its ceiling from that role state, never from a handle.
+    /// on `context_id`, and keeps the id when the actor reports it `Active`.
     ///
     /// # Errors
     ///
@@ -5019,26 +5017,20 @@ impl<'a> GatedHandle<'a> {
     where
         F: FnOnce(String) -> ScpError,
     {
-        let role_state = bi
-            .require_active_context_with_ucan_before_authz(context_id, verb, mk_err)
+        bi.require_active_context_with_ucan_before_authz(context_id, verb, mk_err)
             .await?;
-        Ok(Self {
-            context_id,
-            role_state,
-        })
+        Ok(Self { context_id })
     }
 }
 
 /// Validates a UCAN token for outlet invocation authorization (`UniFFI` bridge).
 ///
-/// Runs the full 11-step ADR-016 pipeline, requiring `outlet_call:{outlet_id}`
-/// or `outlet_call:*` capability. Extracted to keep `outlet_invoke` focused.
-///
-/// ADR-016 step 8 compares the token's grants against the ceiling in
-/// `gated`'s role state, and the chain check anchors on that role state's
-/// `creator_did`. The per-context UCAN state supplies only the revocation list
-/// and the nonce tracker.
-pub(crate) fn validate_outlet_ucan_uniffi(
+/// The context's actor runs the full 11-step ADR-016 pipeline against the
+/// context's one UCAN nonce record (spec 07 §7.2.1) and persists the record
+/// before it answers, so a token this call spends is refused at every other
+/// gate of the context. `kind` selects the required capability stem
+/// (SCP-OUT-014); `gated` proves the context answered `Active`.
+pub(crate) async fn validate_outlet_ucan_uniffi(
     bi: &Arc<crate::runtime::UniffiBridgeInstance>,
     gated: &GatedHandle<'_>,
     outlet_id: &str,
@@ -5047,79 +5039,78 @@ pub(crate) fn validate_outlet_ucan_uniffi(
     identity_did: &str,
     proof_tokens: Option<&Vec<String>>,
 ) -> Result<(), ScpError> {
-    use scp_core::context::outlets::invoke::validate_outlet_invocation_ucan;
-    use scp_core::crypto::ucan::validate::{
-        DEFAULT_CLOCK_SKEW_TOLERANCE_SECS, ValidationContext, parse_ucan,
+    use scp_core::crypto::ucan::validate::parse_ucan;
+    let context_id = gated.context_id;
+    let refused = |e: &dyn std::fmt::Display| ScpError::Permission {
+        msg: format!("UCAN authorization failed for outlet '{outlet_id}': {e}"),
+        code: codes::PERM_3002.to_owned(),
     };
-    let GatedHandle {
-        context_id,
-        role_state,
-    } = gated;
+    let proofs = uniffi_proofs_by_cid(proof_tokens.map(Vec::as_slice))?;
+    let token = parse_ucan(ucan_token).map_err(|e| refused(&e))?;
+    let (revocation_list, did_resolver) = uniffi_gate_inputs(bi, context_id)?;
+    scp_ffi_common::ucan_gate::present_ucan(
+        bi.context_manager_or_error()?,
+        scp_core::context::actor::ucan_gate::UcanPresentation {
+            context_id: context_id.to_owned(),
+            token,
+            required: scp_core::context::outlets::invoke::outlet_invocation_capability(
+                context_id, outlet_id, kind,
+            ),
+            presenting_agent_did: identity_did.to_owned(),
+            proofs,
+            did_resolver,
+            revocation_list,
+        },
+    )
+    .await
+    .map_err(|e| match e {
+        scp_core::context::actor::ucan_gate::UcanGateRefusal::Ucan(e) => refused(&e),
+        scp_core::context::actor::ucan_gate::UcanGateRefusal::Context(e) => ScpError::from(e),
+    })
+}
 
-    // Build proof resolver from optional proof tokens.
-    let mut proofs = std::collections::HashMap::new();
-    if let Some(tokens) = proof_tokens {
-        for encoded in tokens {
-            let proof_token = parse_ucan(encoded).map_err(|e| ScpError::Permission {
-                msg: format!("malformed proof token: {e}"),
-                code: codes::PERM_3002.to_owned(),
-            })?;
-            let cid = scp_core::crypto::ucan::mint::compute_cid(&proof_token);
-            proofs.insert(cid, proof_token);
-        }
-    }
-    let proof_resolver = scp_ffi_common::BridgeProofResolver { proofs };
-    let ceiling_strings = role_state.ceiling().to_ucan_string_set();
-
-    let mut recorded = None;
-    let validated = bi
-        .with_ucan_state(context_id, |ucan_state| {
-            let production_resolver = bi.did_resolver();
-            let did_resolver =
-                scp_ffi_common::DispatchDidResolver::new(production_resolver.as_deref());
-            let revocation_checker = scp_ffi_common::BridgeRevocationChecker {
-                revocation_list: &ucan_state.revocation_list,
-            };
-            let mut nonce_adapter = scp_ffi_common::BridgeNonceTracker::new(
-                &mut ucan_state.nonce_tracker,
-                &mut recorded,
-            );
-
-            let mut ctx = ValidationContext {
-                did_resolver: &did_resolver,
-                replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_adapter),
-                revocation_checker: &revocation_checker,
-                proof_resolver: &proof_resolver,
-                ceiling: &ceiling_strings,
-                context_creator_did: &role_state.creator_did,
-                presenting_agent_did: identity_did,
-                clock_skew_tolerance_secs: DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
-                clock: &scp_clock::SystemClock,
-                // §5.4.5 HIGH-3 — outlet-invocation site resolves effective caveats
-                // from each token's `nb` field so §7.3.8 Step 7b (per-edge narrow)
-                // and Step 11b (time-box) run over the proof chain's VALIDATED-
-                // NARROWED caveat set.
-                caveat_resolver: &scp_core::crypto::ucan::validate::TokenNbCaveatResolver,
-            };
-
-            validate_outlet_invocation_ucan(ucan_token, context_id, outlet_id, kind, &mut ctx)
-                .map_err(|e| ScpError::Permission {
-                    msg: format!("UCAN authorization failed for outlet '{outlet_id}': {e}"),
+/// The caller's proof tokens, parsed and keyed by CID, as the actor's UCAN
+/// gate takes them.
+pub(crate) fn uniffi_proofs_by_cid(
+    proof_tokens: Option<&[String]>,
+) -> Result<std::collections::HashMap<String, scp_core::crypto::ucan::UcanToken>, ScpError> {
+    let parsed = proof_tokens
+        .unwrap_or_default()
+        .iter()
+        .map(|encoded| {
+            scp_core::crypto::ucan::validate::parse_ucan(encoded).map_err(|e| {
+                ScpError::Permission {
+                    msg: format!("malformed proof token: {e}"),
                     code: codes::PERM_3002.to_owned(),
-                })
+                }
+            })
         })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(scp_ffi_common::ucan_gate::proofs_by_cid(parsed))
+}
+
+/// The two inputs the context actor's UCAN gate takes from this bridge: the
+/// context's revocation list and the bridge's DID resolver.
+pub(crate) fn uniffi_gate_inputs(
+    bi: &crate::runtime::UniffiBridgeInstance,
+    context_id: &str,
+) -> Result<
+    (
+        scp_core::crypto::ucan::revoke::RevocationList,
+        scp_core::context::actor::ucan_gate::GateDidResolver,
+    ),
+    ScpError,
+> {
+    let revocation_list = bi
+        .with_ucan_state(context_id, |ucan_state| ucan_state.revocation_list.clone())
         .ok_or_else(|| ScpError::Permission {
             msg: format!("context '{context_id}' not found in UCAN registry"),
             code: codes::PERM_3002.to_owned(),
-        });
-
-    // Step 9 of the pipeline records the token's nonce, so write the context's
-    // nonce entries to durable storage before returning. A rejected token keeps
-    // its own error: the caller is already denied, so a durability failure on
-    // that path grants nothing.
-    let persisted = bi.persist_ucan_nonces_blocking(context_id, recorded);
-    validated??;
-    persisted
+        })?;
+    Ok((
+        revocation_list,
+        scp_ffi_common::ucan_gate::gate_did_resolver(bi.did_resolver()),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -5955,24 +5946,19 @@ impl McpUniFfiBridgeProvider {
             ));
         }
 
-        // Primary check: UCAN token validation via the full 11-step ADR-016
-        // pipeline. Verifies the token grants the outlet's kind-appropriate stem
-        // — outlet_query:{outlet_name}/outlet_query:* for Query outlets,
+        // Primary check: the context's actor runs the full 11-step ADR-016
+        // pipeline against the context's one nonce record. The token must
+        // grant the outlet's kind-appropriate stem —
+        // outlet_query:{outlet_name}/outlet_query:* for Query outlets,
         // outlet_call:{outlet_name}/outlet_call:* for Action outlets
         // (SCP-OUT-014, §5.4.2) — for this context.
-        // Build proof resolver from optional proof tokens.
-        let mut proofs = std::collections::HashMap::new();
-        if let Some(ref tokens) = self.agent_proof_tokens {
-            for encoded in tokens {
-                let proof_token =
-                    scp_core::crypto::ucan::validate::parse_ucan(encoded).map_err(|e| {
-                        AccessRefusal::Unreadable(format!("malformed proof token: {e}"))
-                    })?;
-                let cid = scp_core::crypto::ucan::mint::compute_cid(&proof_token);
-                proofs.insert(cid, proof_token);
-            }
-        }
-        let proof_resolver = scp_ffi_common::BridgeProofResolver { proofs };
+        let proofs = crate::bridge::uniffi_proofs_by_cid(self.agent_proof_tokens.as_deref())
+            .map_err(|e| AccessRefusal::Unreadable(e.to_string()))?;
+        let token = scp_core::crypto::ucan::validate::parse_ucan(token).map_err(|e| {
+            AccessRefusal::Denied(format!(
+                "UCAN authorization failed for outlet '{outlet_name}': {e}"
+            ))
+        })?;
 
         // Read the outlet's registered kind so the UCAN check selects the
         // correct split stem (SCP-OUT-014), then ensure UCAN state is
@@ -5996,91 +5982,57 @@ impl McpUniFfiBridgeProvider {
                 ))
             })?
         };
-        crate::block_on_shared(bi.ensure_ucan_registered_while_active(context_id))
-            .map_err(|e| e.to_string())
-            .and_then(|registered| registered.map_err(|e| e.to_string()))
-            .map_err(|e| {
-                AccessRefusal::Unreadable(format!(
-                    "UCAN state of context '{context_id}' could not be registered: {e}"
-                ))
-            })?;
-
-        // ADR-016 step 8 compares the token's grants against the ceiling in
-        // `role_state`, and the chain check anchors on its `creator_did`. The
-        // per-context UCAN state supplies only the revocation list and the
-        // nonce tracker.
-        let ceiling_strings = role_state.ceiling().to_ucan_string_set();
-        let agent_did = self.agent_did.clone();
-        let mut recorded = None;
-        let decision = bi
-            .with_ucan_state(context_id, |ucan_state| {
-                let production_resolver = bi.did_resolver();
-                let did_resolver =
-                    scp_ffi_common::DispatchDidResolver::new(production_resolver.as_deref());
-                let revocation_checker = scp_ffi_common::BridgeRevocationChecker {
-                    revocation_list: &ucan_state.revocation_list,
-                };
-                // Only the Invoke check made just before a `tools/call` runs
-                // its outlet records the nonce; a probe records nothing.
-                let mut nonce_adapter = scp_ffi_common::OutletGrantNonceTracker::new(
-                    &mut ucan_state.nonce_tracker,
-                    check,
-                    &mut recorded,
-                );
-
-                let mut ctx = scp_core::crypto::ucan::validate::ValidationContext {
-                    did_resolver: &did_resolver,
-                    replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(
-                        &mut nonce_adapter,
-                    ),
-                    revocation_checker: &revocation_checker,
-                    proof_resolver: &proof_resolver,
-                    ceiling: &ceiling_strings,
-                    context_creator_did: &role_state.creator_did,
-                    presenting_agent_did: &agent_did,
-                    clock_skew_tolerance_secs:
-                        scp_core::crypto::ucan::validate::DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
-                    clock: &scp_clock::SystemClock,
-                    // §5.4.5 HIGH-3 — outlet-invocation site resolves effective
-                    // caveats from each token's `nb` field so §7.3.8 Step 7b
-                    // (per-edge narrow) and Step 11b (time-box) run over the
-                    // proof chain's VALIDATED-NARROWED caveat set.
-                    caveat_resolver: &scp_core::crypto::ucan::validate::TokenNbCaveatResolver,
-                };
-
-                scp_core::context::outlets::validate_outlet_invocation_ucan(
-                    token,
+        let sup = Arc::clone(
+            bi.context_manager_or_error()
+                .map_err(|e| AccessRefusal::Unreadable(e.to_string()))?,
+        );
+        // One wait: register the context's UCAN state, then answer the grant
+        // at the context's actor. An Invoke check spends the token in the
+        // context's one nonce record; a probe evaluates it read-only, so a
+        // probe of a spent token is refused and a probe of an unspent one
+        // leaves it spendable.
+        crate::block_on_shared(async {
+            bi.ensure_ucan_registered_while_active(context_id)
+                .await
+                .map_err(|e| {
+                    AccessRefusal::Unreadable(format!(
+                        "UCAN state of context '{context_id}' could not be registered: {e}"
+                    ))
+                })?;
+            let (revocation_list, did_resolver) = crate::bridge::uniffi_gate_inputs(bi, context_id)
+                .map_err(|e| AccessRefusal::Unreadable(e.to_string()))?;
+            let presentation = scp_core::context::actor::ucan_gate::UcanPresentation {
+                context_id: context_id.to_owned(),
+                token,
+                required: scp_core::context::outlets::invoke::outlet_invocation_capability(
                     context_id,
                     outlet_name,
                     outlet_kind_for_ucan,
-                    &mut ctx,
-                )
-                .map_err(|e| {
-                    tracing::warn!(
-                        agent = %agent_did,
-                        outlet = %outlet_name,
-                        context = %context_id,
-                        error = %e,
-                        "UCAN validation failed for outlet invocation"
-                    );
-                    format!("UCAN authorization failed for outlet '{outlet_name}': {e}")
+                ),
+                presenting_agent_did: self.agent_did.clone(),
+                proofs,
+                did_resolver,
+                revocation_list,
+            };
+            scp_ffi_common::ucan_gate::outlet_grant(&sup, check, presentation)
+                .await
+                .map_err(|denial| match denial {
+                    scp_ffi_common::ucan_gate::OutletGrantDenial::Denied(reason) => {
+                        tracing::warn!(
+                            agent = %self.agent_did,
+                            outlet = %outlet_name,
+                            context = %context_id,
+                            error = %reason,
+                            "UCAN validation failed for outlet invocation"
+                        );
+                        AccessRefusal::Denied(reason)
+                    }
+                    scp_ffi_common::ucan_gate::OutletGrantDenial::Unreadable(e) => {
+                        AccessRefusal::Unreadable(e.to_string())
+                    }
                 })
-            })
-            .ok_or_else(|| {
-                AccessRefusal::Unreadable(format!(
-                    "UCAN state not found for context '{context_id}'"
-                ))
-            })?;
-        // Step 9 of the pipeline records the token's nonce on an Invoke check,
-        // so write the context's nonce entries to durable storage before the
-        // outlet runs. A probe, or a token refused before step 9, records
-        // nothing and writes nothing. A rejected token keeps its own refusal:
-        // the caller is already denied, so a durability failure on that path
-        // grants nothing.
-        let persisted = bi.persist_ucan_nonces_blocking(context_id, recorded);
-        decision.map_err(AccessRefusal::Denied)?;
-        persisted.map_err(|e| AccessRefusal::Unreadable(e.to_string()))?;
-        Ok(())
+        })
+        .map_err(|e| AccessRefusal::Unreadable(e.to_string()))?
     }
 }
 
@@ -11294,7 +11246,7 @@ impl Scp {
                 sup.register_local_did(identity.did.clone().into()).await;
 
                 // Register per-context UCAN validation state (revocation list,
-                // nonce tracker, event log) for the UCAN pipeline on this instance.
+                // event log) for the UCAN pipeline on this instance.
                 // The context is already created, so a failed lifecycle read
                 // is logged here and the create still returns its handle.
                 if let Err(e) = bi
@@ -14375,9 +14327,9 @@ impl Scp {
                 };
 
                 // Primary authorization: UCAN token validation via the full
-                // 11-step ADR-016 pipeline. Bridge-owned because the proof
-                // resolver, revocation list, and nonce tracker live in the
-                // bridge UCAN registry, not in the runtime.
+                // 11-step ADR-016 pipeline, run by the context actor against
+                // the context's one nonce record, with this bridge's proof
+                // resolver and revocation list.
                 validate_outlet_ucan_uniffi(
                     &bi,
                     &gated,
@@ -14386,7 +14338,8 @@ impl Scp {
                     &ucan_token,
                     &identity.did,
                     proof_tokens.as_ref(),
-                )?;
+                )
+                .await?;
 
                 // Parse the optional spending UCAN JWT (§19.5
                 // AND-composition). Mirrors `context_send`. An invalid JWT
@@ -16021,27 +15974,23 @@ impl Scp {
                 validate_did(agent_did)?;
 
                 use scp_core::crypto::ucan::capability::CapabilityUri;
-                use scp_core::crypto::ucan::validate::{
-                    DEFAULT_CLOCK_SKEW_TOLERANCE_SECS, ValidationContext, parse_ucan, validate_ucan,
-                };
+                use scp_core::crypto::ucan::validate::parse_ucan;
 
                 // Step 1: Parse the UCAN token. Route through the canonical
                 // `From<UcanError>` impl so parse failures surface the same
                 // error code as every other bridge (PyO3/NAPI both map
                 // through `scp_ffi_common::ucan_errors::ucan_error_code`).
-                // The prior ad-hoc `PERM_3002` mapping silently diverged
-                // from the shared classification, which the cross-bridge
-                // parity harness (`OP_UCAN_VALIDATE_MALFORMED`, ADR-046)
-                // catches against the reference PyO3 output.
+                // The cross-bridge parity harness (`OP_UCAN_VALIDATE_MALFORMED`,
+                // ADR-046) checks it against the reference PyO3 output.
                 let parsed_token = parse_ucan(&token).map_err(ScpError::from)?;
 
                 // Parse the required capability URI.
-                let required_cap: CapabilityUri = capability
+                let required: CapabilityUri = capability
                     .parse()
                     .map_err(|e: scp_core::crypto::ucan::UcanError| ScpError::from(e))?;
 
-                // Build proof resolver from optional proof tokens. Parse errors
-                // use the same shared classification as the root token above.
+                // Proof tokens use the same shared classification as the root
+                // token above.
                 let mut proofs = std::collections::HashMap::new();
                 if let Some(ref tokens) = proof_tokens {
                     for encoded in tokens {
@@ -16050,82 +15999,50 @@ impl Scp {
                         proofs.insert(cid, proof_token);
                     }
                 }
-                let proof_resolver = scp_ffi_common::BridgeProofResolver { proofs };
 
                 // The supervisor must report `Active` before this bridge touches
-                // the context's revocation list or nonce tracker, and the refusal
-                // withholds every answer about the context from a caller this call
-                // has not yet authorized.
-                let role_state = bi
-                    .require_active_context_with_ucan_before_authz(
-                        &handle.context_id,
-                        "validate a UCAN in context",
-                        |msg| ScpError::Context {
-                            msg,
-                            code: codes::CTX_2023.to_owned(),
-                        },
-                    )
-                    .await?;
-                // ADR-016 step 8 compares the token's grants against the context's
-                // capability ceiling, and step 4 anchors the chain on the context
-                // creator. Both come from the supervisor actor.
-                let ceiling_strings = role_state.ceiling().to_ucan_string_set();
+                // the context's revocation list, and the refusal withholds every
+                // answer about the context from a caller this call has not yet
+                // authorized.
+                bi.require_active_context_with_ucan_before_authz(
+                    &handle.context_id,
+                    "validate a UCAN in context",
+                    |msg| ScpError::Context {
+                        msg,
+                        code: codes::CTX_2023.to_owned(),
+                    },
+                )
+                .await?;
+                let (revocation_list, did_resolver) = uniffi_gate_inputs(&bi, &handle.context_id)?;
 
-                // Execute the full 11-step validation pipeline via per-context state.
-                let mut recorded = None;
-                let validation_result = bi
-                    .with_ucan_state(&handle.context_id, |ucan_state| {
-                        let production_resolver = bi.did_resolver();
-                        let did_resolver = scp_ffi_common::DispatchDidResolver::new(
-                            production_resolver.as_deref(),
-                        );
-                        let revocation_checker = scp_ffi_common::BridgeRevocationChecker {
-                            revocation_list: &ucan_state.revocation_list,
-                        };
-                        let mut nonce_adapter = scp_ffi_common::BridgeNonceTracker::new(
-                            &mut ucan_state.nonce_tracker,
-                            &mut recorded,
-                        );
-
-                        let mut ctx = ValidationContext {
-                            did_resolver: &did_resolver,
-                            replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(
-                                &mut nonce_adapter,
-                            ),
-                            revocation_checker: &revocation_checker,
-                            proof_resolver: &proof_resolver,
-                            ceiling: &ceiling_strings,
-                            context_creator_did: &role_state.creator_did,
-                            presenting_agent_did: agent_did,
-                            clock_skew_tolerance_secs: DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
-                            clock: &scp_clock::SystemClock,
-                            // §7.3.8: resolve caveats from the token's own
-                            // signed `nb`, so Step 7b narrows every outlet edge
-                            // and Step 11b enforces the presenting token's
-                            // time-box. A non-outlet token carries `nb = None`,
-                            // so both caveat steps are no-ops for it.
-                            caveat_resolver:
-                                &scp_core::crypto::ucan::validate::TokenNbCaveatResolver,
-                        };
-
-                        validate_ucan(&parsed_token, &required_cap, &mut ctx).map_err(|e| {
-                            ScpError::Permission {
-                                msg: format!("UCAN validation failed: {e}"),
-                                code: codes::PERM_3002.to_owned(),
-                            }
-                        })
-                    })
-                    .ok_or_else(|| ScpError::Permission {
-                        msg: format!("context '{}' not found in UCAN registry", handle.context_id),
-                        code: codes::PERM_3002.to_owned(),
-                    })?;
-                // Step 9 of the pipeline records the token's nonce, so write the
-                // context's nonce entries to durable storage before returning. A
-                // rejected token keeps its own error: the caller is already
-                // denied, so a durability failure on that path grants nothing.
-                let persisted = bi.persist_ucan_nonces_blocking(&handle.context_id, recorded);
-                validation_result?;
-                persisted
+                // The context's actor runs the 11-step pipeline against the
+                // context's one nonce record and persists the record before it
+                // answers, so a token this call spends is refused at every
+                // other gate of the context.
+                scp_ffi_common::ucan_gate::present_ucan(
+                    bi.context_manager_or_error()?,
+                    scp_core::context::actor::ucan_gate::UcanPresentation {
+                        context_id: handle.context_id.clone(),
+                        token: parsed_token,
+                        required,
+                        presenting_agent_did: agent_did.to_owned(),
+                        proofs,
+                        did_resolver,
+                        revocation_list,
+                    },
+                )
+                .await
+                .map_err(|refusal| match refusal {
+                    scp_core::context::actor::ucan_gate::UcanGateRefusal::Ucan(e) => {
+                        ScpError::Permission {
+                            msg: format!("UCAN validation failed: {e}"),
+                            code: codes::PERM_3002.to_owned(),
+                        }
+                    }
+                    scp_core::context::actor::ucan_gate::UcanGateRefusal::Context(e) => {
+                        ScpError::from(e)
+                    }
+                })
             })
             .await
             .map_err(|e| ScpError::Permission {
@@ -16205,9 +16122,7 @@ impl Scp {
                 validate_did(agent_did)?;
 
                 use scp_core::crypto::ucan::capability::CapabilityUri;
-                use scp_core::crypto::ucan::validate::{
-                    DEFAULT_CLOCK_SKEW_TOLERANCE_SECS, ValidationContext, evaluate_ucan, parse_ucan,
-                };
+                use scp_core::crypto::ucan::validate::parse_ucan;
 
                 // Step 1: Parse the UCAN token. Route through the canonical
                 // `From<UcanError>` impl so parse failures surface the same
@@ -16216,7 +16131,7 @@ impl Scp {
 
                 // Parse the optional required capability URI. `None` =>
                 // intrinsic-validity diagnostic (no grant-match challenge).
-                let required_cap: Option<CapabilityUri> = capability
+                let required: Option<CapabilityUri> = capability
                     .as_deref()
                     .map(|cap| {
                         cap.parse::<CapabilityUri>()
@@ -16224,7 +16139,6 @@ impl Scp {
                     })
                     .transpose()?;
 
-                // Build proof resolver from optional proof tokens.
                 let mut proofs = std::collections::HashMap::new();
                 if let Some(ref tokens) = proof_tokens {
                     for encoded in tokens {
@@ -16233,72 +16147,40 @@ impl Scp {
                         proofs.insert(cid, proof_token);
                     }
                 }
-                let proof_resolver = scp_ffi_common::BridgeProofResolver { proofs };
 
                 // The supervisor must report `Active` before this bridge touches
-                // the context's revocation list or nonce tracker, and the refusal
-                // withholds every answer about the context from a caller this call
-                // has not yet authorized.
-                let role_state = bi
-                    .require_active_context_with_ucan_before_authz(
-                        &handle.context_id,
-                        "evaluate a UCAN in context",
-                        |msg| ScpError::Context {
-                            msg,
-                            code: codes::CTX_2023.to_owned(),
-                        },
-                    )
-                    .await?;
-                // ADR-016 step 8 compares the token's grants against the context's
-                // capability ceiling, and step 4 anchors the chain on the context
-                // creator. Both come from the supervisor actor.
-                let ceiling_strings = role_state.ceiling().to_ucan_string_set();
+                // the context's revocation list, and the refusal withholds every
+                // answer about the context from a caller this call has not yet
+                // authorized.
+                bi.require_active_context_with_ucan_before_authz(
+                    &handle.context_id,
+                    "evaluate a UCAN in context",
+                    |msg| ScpError::Context {
+                        msg,
+                        code: codes::CTX_2023.to_owned(),
+                    },
+                )
+                .await?;
+                let (revocation_list, did_resolver) = uniffi_gate_inputs(&bi, &handle.context_id)?;
 
-                // evaluate_ucan takes `&ValidationContext` and is read-only — it
-                // probes the nonce tracker via check_replay but never records,
-                // so per-context UCAN state is not mutated.
-                let evaluation = bi
-                    .with_ucan_state(&handle.context_id, |ucan_state| {
-                        let production_resolver = bi.did_resolver();
-                        let did_resolver = scp_ffi_common::DispatchDidResolver::new(
-                            production_resolver.as_deref(),
-                        );
-                        let revocation_checker = scp_ffi_common::BridgeRevocationChecker {
-                            revocation_list: &ucan_state.revocation_list,
-                        };
-                        let mut never_recorded = None;
-                        let mut nonce_adapter = scp_ffi_common::BridgeNonceTracker::new(
-                            &mut ucan_state.nonce_tracker,
-                            &mut never_recorded,
-                        );
-
-                        let ctx = ValidationContext {
-                            did_resolver: &did_resolver,
-                            replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(
-                                &mut nonce_adapter,
-                            ),
-                            revocation_checker: &revocation_checker,
-                            proof_resolver: &proof_resolver,
-                            ceiling: &ceiling_strings,
-                            context_creator_did: &role_state.creator_did,
-                            presenting_agent_did: agent_did,
-                            clock_skew_tolerance_secs: DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
-                            clock: &scp_clock::SystemClock,
-                            // §7.3.8: resolve caveats from the token's own
-                            // signed `nb`, so Step 7b narrows every outlet edge
-                            // and Step 11b enforces the presenting token's
-                            // time-box. A non-outlet token carries `nb = None`,
-                            // so both caveat steps are no-ops for it.
-                            caveat_resolver:
-                                &scp_core::crypto::ucan::validate::TokenNbCaveatResolver,
-                        };
-
-                        evaluate_ucan(&parsed_token, required_cap.as_ref(), &ctx)
-                    })
-                    .ok_or_else(|| ScpError::Permission {
-                        msg: format!("context '{}' not found in UCAN registry", handle.context_id),
-                        code: codes::PERM_3002.to_owned(),
-                    })?;
+                // The context's actor evaluates read-only against the
+                // context's one nonce record (§7.2.4): `nonce_valid` says
+                // whether the token is still spendable in the context, and
+                // nothing is recorded.
+                let evaluation = scp_ffi_common::ucan_gate::evaluate_ucan(
+                    bi.context_manager_or_error()?,
+                    scp_core::context::actor::ucan_gate::UcanEvaluation {
+                        context_id: handle.context_id.clone(),
+                        token: parsed_token,
+                        required,
+                        presenting_agent_did: agent_did.to_owned(),
+                        proofs,
+                        did_resolver,
+                        revocation_list,
+                    },
+                )
+                .await
+                .map_err(ScpError::from)?;
 
                 Ok(CapabilityValidationRecord::from(evaluation))
             })
@@ -23415,8 +23297,9 @@ mod tests {
     /// revocation Commit, so the test writes it through
     /// `ucan_durable_state::persist_revocation_list`. Instance B reopens the
     /// `SQLCipher` store, restores the context, and starts with no UCAN state, so
-    /// the only source of B's revocation list and nonce tracker is the durable
-    /// record A wrote. B must refuse the first token as revoked, the second as
+    /// the only source of B's revocation list is the durable record A wrote,
+    /// and the only source of the context's nonce record is the snapshot A's
+    /// actor persisted. B must refuse the first token as revoked, the second as
     /// a replay, and accept the third.
     #[test]
     #[cfg(feature = "testing")]
@@ -30097,6 +29980,270 @@ mod tests {
         );
     }
 
+    /// One grant is spent once across the bridge gate and the actor's gated
+    /// broadcast admission (spec 07 §7.2.1): both consult and write the
+    /// context's one UCAN nonce record. A grant `ucan_validate` accepted is
+    /// refused at admission, and a grant admission spent is refused by
+    /// `ucan_validate`, each as a nonce reuse.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(feature = "testing")]
+    async fn uniffi_one_grant_is_spent_once_across_the_bridge_gate_and_admission() {
+        let scp = scp_test();
+        let creator = scp
+            .identity_create("in_memory".to_owned(), None)
+            .await
+            .expect("identity_create failed")
+            .did();
+        let subscriber = scp
+            .identity_create("in_memory".to_owned(), None)
+            .await
+            .expect("identity_create failed")
+            .did();
+        let bi = Arc::clone(&scp.inner);
+        bi.init_context_manager_with_did(&creator);
+        let supervisor = bi
+            .context_manager_or_error()
+            .expect("supervisor must be attached")
+            .clone();
+        supervisor
+            .create_context(
+                "ctx-test".to_owned(),
+                // The gated broadcast template's own params: a create must
+                // match its template (spec 05 §5.12.1).
+                scp_core::context::templates::template_params(
+                    &scp_core::context::params::TemplateId::GatedBroadcast,
+                    &scp_did::DID(creator.clone()),
+                    std::num::NonZeroU32::MIN,
+                    scp_core::context::params::ContextMetadataKey::random(),
+                ),
+                scp_did::DID(creator.clone()),
+                None,
+                Vec::new(),
+            )
+            .await
+            .expect("the gated broadcast context is created");
+        let handle = test_handle_with(&scp, &creator);
+        register_context_handle(&bi, &handle);
+        let mut grants = Vec::new();
+        for _ in 0..2 {
+            grants.push(
+                scp.ucan_mint(
+                    Arc::clone(&handle),
+                    subscriber.clone(),
+                    vec!["messages:read".to_owned()],
+                    None,
+                    None,
+                )
+                .await
+                .expect("a messages:read grant inside the ceiling")
+                .encoded(),
+            );
+        }
+        let capability = "scp:ctx:ctx-test/messages:read".to_owned();
+
+        scp.ucan_validate(
+            Arc::clone(&handle),
+            grants[0].clone(),
+            capability.clone(),
+            subscriber.clone(),
+            None,
+        )
+        .await
+        .expect("the bridge gate accepts a fresh grant");
+        let refused = scp
+            .broadcast_subscribe(
+                Arc::clone(&handle),
+                subscriber.clone(),
+                Some(grants[0].clone()),
+            )
+            .await
+            .expect_err("admission must refuse a grant the bridge gate spent");
+        assert!(
+            refused.to_string().contains("nonce reused"),
+            "admission refuses the spent grant as a nonce reuse: {refused:?}"
+        );
+
+        scp.broadcast_subscribe(
+            Arc::clone(&handle),
+            subscriber.clone(),
+            Some(grants[1].clone()),
+        )
+        .await
+        .expect("admission accepts a fresh grant");
+        let refused = scp
+            .ucan_validate(handle, grants[1].clone(), capability, subscriber, None)
+            .await
+            .expect_err("the bridge gate must refuse a grant admission spent");
+        assert!(
+            matches!(&refused, ScpError::Permission { msg, .. } if msg.contains("nonce reused")),
+            "the bridge gate refuses the spent grant as a nonce reuse: {refused:?}"
+        );
+    }
+
+    /// One token is spent once across every gate of the context's UCAN
+    /// replay domain (spec 07 §7.2.1): a token `ucan_validate` accepted is
+    /// refused at the MCP outlet Invoke check, and a token the Invoke check
+    /// accepted is refused by `ucan_validate`. A Probe of a spent token is
+    /// refused too, because it reads the same record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(feature = "testing")]
+    async fn uniffi_one_token_is_spent_once_across_the_bridge_gates() {
+        use scp_mcp::server::{CapabilityCheck, ContextProvider as _};
+        use scp_platform::traits::KeyCustody as _;
+        let custody = scp_platform::testing::InMemoryKeyCustody::new();
+        let key = custody
+            .generate_keypair(scp_platform::traits::KeyType::Ed25519)
+            .await
+            .expect("keypair");
+        let mut public_key = [0_u8; 32];
+        public_key.copy_from_slice(
+            custody
+                .public_key(&key)
+                .await
+                .expect("public key")
+                .as_bytes(),
+        );
+        let issuer = scp_did::did_dht_from_public_key(&public_key).0;
+        let agent = "did:dht:z6MkAgentOneRecord";
+
+        let scp = scp_test();
+        let bi = Arc::clone(&scp.inner);
+        bi.init_context_manager_with_did(&issuer);
+        let supervisor = bi
+            .context_manager_or_error()
+            .expect("supervisor must be attached")
+            .clone();
+        supervisor
+            .create_context(
+                "ctx-test".to_owned(),
+                scp_core::context::ContextParams {
+                    ceiling: vec![
+                        scp_core::context::roles::Capability::MessagesRead,
+                        scp_core::context::roles::Capability::OutletCallAll,
+                    ],
+                    ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(issuer.clone()))
+                },
+                scp_did::DID(issuer.clone()),
+                None,
+                Vec::new(),
+            )
+            .await
+            .expect("context creation must succeed");
+        supervisor
+            .test_insert_member("ctx-test", scp_did::DID(agent.to_owned()), "admin")
+            .await
+            .expect("the agent must be recorded as a member of the actor");
+        let handle = test_handle_with(&scp, &issuer);
+        register_context_handle(&bi, &handle);
+        handle
+            .outlet_registry
+            .lock()
+            .expect("registry lock")
+            .insert(scp_core::context::outlets::OutletRegistrationTerms {
+                outlet_id: "calculator".to_owned(),
+                kind: scp_core::context::outlets::OutletKind::Action,
+                reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+                declared_capabilities: Vec::new(),
+                name: "Calculator".to_owned(),
+                description: "A simple calculator".to_owned(),
+                schema: scp_core::context::outlets::OutletSchema {
+                    input_schema: serde_json::json!({"type": "object"}),
+                    output_schema: serde_json::json!({"type": "object"}),
+                    aggregate_schema: None,
+                },
+                implementation_hash: [0xAA; 32],
+                test_vectors: vec![],
+                operator_did: "did:dht:z6MkOperator".into(),
+                cost: None,
+                message_catalog: Vec::new(),
+                registered_at: 0,
+            });
+
+        let capabilities = vec!["outlet:call:*".to_owned()];
+        let params = scp_core::crypto::ucan::mint::MintParams {
+            issuer_did: &issuer,
+            issuer_key: &key,
+            audience_did: agent,
+            context_id: "ctx-test",
+            capabilities: &capabilities,
+            lifetime_secs: 3600,
+            not_before: None,
+            proofs: vec![],
+            facts: None,
+            key_scope: None,
+            signing_key_id: None,
+            ceiling: None,
+            caveats: None,
+        };
+        let mut tokens = Vec::new();
+        for _ in 0..2 {
+            tokens.push(
+                scp_core::crypto::ucan::mint::mint_ucan(&params, &custody, &scp_clock::SystemClock)
+                    .await
+                    .expect("mint")
+                    .encoded,
+            );
+        }
+        let required = scp_core::context::outlets::invoke::outlet_invocation_capability(
+            "ctx-test",
+            "calculator",
+            scp_core::context::outlets::OutletKind::Action,
+        )
+        .to_string();
+        let provider_with = |token: &str| McpUniFfiBridgeProvider {
+            bi: Arc::downgrade(&bi),
+            agent_did: agent.to_owned(),
+            context_ids: vec!["ctx-test".to_owned()],
+            outlet_timeout_ms: UNIFFI_OUTLET_TIMEOUT_MS,
+            agent_ucan_token: Some(token.to_owned()),
+            agent_proof_tokens: None,
+        };
+
+        // `ucan_validate` first, then the MCP Invoke check.
+        scp.ucan_validate(
+            Arc::clone(&handle),
+            tokens[0].clone(),
+            required.clone(),
+            agent.to_owned(),
+            None,
+        )
+        .await
+        .expect("the first presentation of a fresh token passes");
+        let first = provider_with(&tokens[0]);
+        for (check, reason) in [
+            (CapabilityCheck::Invoke, "nonce reused"),
+            (CapabilityCheck::Probe, "fails the nonce check"),
+        ] {
+            let refused = first.validate_capability("ctx-test", "calculator", check);
+            assert!(
+                matches!(&refused, Err(scp_mcp::server::AccessRefusal::Denied(msg)) if msg.contains(reason)),
+                "the {check:?} check refuses a token ucan_validate spent: {refused:?}"
+            );
+        }
+
+        // The MCP Invoke check first, then `ucan_validate`.
+        let second = provider_with(&tokens[1]);
+        second
+            .validate_capability("ctx-test", "calculator", CapabilityCheck::Probe)
+            .expect("a probe of an unspent token passes and spends nothing");
+        second
+            .validate_capability("ctx-test", "calculator", CapabilityCheck::Invoke)
+            .expect("the Invoke check spends the fresh token");
+        let refused = scp
+            .ucan_validate(
+                Arc::clone(&handle),
+                tokens[1].clone(),
+                required,
+                agent.to_owned(),
+                None,
+            )
+            .await;
+        assert!(
+            matches!(&refused, Err(ScpError::Permission { msg, .. }) if msg.contains("nonce reused")),
+            "ucan_validate refuses a token the Invoke check spent: {refused:?}"
+        );
+    }
+
     /// A call the spec 07 §7.3.8 invocation guard refuses spends no agent
     /// token nonce: the Invoke check runs only after the guard admits. The
     /// token's `input_schema` caveat admits only `a == 100`, so the guard
@@ -35504,7 +35651,7 @@ mod tests {
     /// UCAN entry point then has to refuse rather than authorize against a
     /// record the supervisor stopped serving. Each one refuses at
     /// `require_active_context_before_authz`, before it touches the revocation
-    /// list or the nonce tracker, so each assertion below matches that gate's
+    /// list or the nonce record, so each assertion below matches that gate's
     /// text and the entry point's code.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ucan_authorization_sites_fail_closed_once_the_actor_is_despawned() {

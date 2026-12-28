@@ -454,7 +454,7 @@ pub(crate) async fn outlet_stream_open_on(
         message,
         code: codes::OUTLET_6005.to_owned(),
     };
-    let role_state = crate::runtime::active_role_state_before_authz(
+    crate::runtime::active_role_state_before_authz(
         bi,
         &context_id,
         "open outlet stream in context",
@@ -481,9 +481,9 @@ pub(crate) async fn outlet_stream_open_on(
         &outlet_id,
         &caller_did,
         &ucan_token,
-        &proof_resolver,
-        &role_state,
+        proof_resolver,
     )
+    .await
     .map_err(napi::Error::from)?;
 
     // §7.3.8 effective-caveat resolution from the VALIDATED invocation UCAN's
@@ -1326,7 +1326,7 @@ pub(crate) async fn outlet_streaming_saga_open_on(
     // ----- (c) validate the invocation UCAN against the TARGET context --------
     //
     // The outlet's registered kind + per-context UCAN state (revocation list,
-    // nonce tracker, ceiling, proof chain) are B's — IDENTICAL to
+    // ceiling, proof chain, nonce record) are B's — IDENTICAL to
     // `outlet_stream_open_on`, just rebased onto `target_context_id`. Validated
     // ONCE at open (§5.4.5 "UCAN check locus").
     let proof_resolver = crate::ucan::build_proof_resolver_from_tokens(proof_tokens.as_deref())
@@ -1342,9 +1342,9 @@ pub(crate) async fn outlet_streaming_saga_open_on(
         &outlet_registration_id,
         &caller_did,
         &ucan_token,
-        &proof_resolver,
-        &target_role_state,
+        proof_resolver,
     )
+    .await
     .map_err(napi::Error::from)?;
 
     // §7.3.8 effective-caveat resolution from the VALIDATED invocation UCAN's

@@ -2387,6 +2387,10 @@ pub struct Supervisor {
     /// first time an actor for that context crashes. Lock-free reads via
     /// `DashMap` per ADR-049 §Decision 12.
     pub(in crate::context::supervisor) crash_windows: DashMap<String, CrashWindow>,
+    /// The one snapshot writer every actor generation of every context
+    /// writes through, so a context's writes keep one order across respawns
+    /// (ADR-049 §9; [`crate::context::snapshot::SnapshotWriter`]).
+    pub(in crate::context::supervisor) snapshot_writer: crate::context::snapshot::SnapshotWriter,
     /// ADR-049 (read-authority switch) — supervisor-owned Class-M **floor
     /// registry**. Keyed by the 32-byte context id. Each [`ContextFloors`](crate::context::supervisor::floors::ContextFloors)
     /// bundles the per-sender epoch high-water and the receive-side
@@ -3046,6 +3050,7 @@ impl Supervisor {
             shutdown_token: tokio_util::sync::CancellationToken::new(),
             health_config,
             crash_windows: DashMap::new(),
+            snapshot_writer: crate::context::snapshot::SnapshotWriter::new(),
             // ADR-049 (read-authority switch): supervisor-owned authoritative Class-M floor registry.
             floors: DashMap::new(),
             // Test-only KP-watchdog completion signal (see field docs). The
@@ -4481,6 +4486,7 @@ impl Supervisor {
             mls,
             mls_storage,
             clock,
+            snapshot_writer: self.snapshot_writer.clone(),
             event_tx: self.event_tx_ref().cloned(),
             key_resolver,
             payment_adapter: self.payment_adapter_ref().map(Arc::clone),
@@ -19841,6 +19847,8 @@ impl Supervisor {
             GovernanceCommand::ExecuteGovernanceAction { payload, .. } => {
                 payload.context_id.as_str()
             }
+            GovernanceCommand::PresentUcan { payload, .. } => payload.context_id.as_str(),
+            GovernanceCommand::EvaluateUcan { payload, .. } => payload.context_id.as_str(),
         }
     }
 

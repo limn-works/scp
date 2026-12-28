@@ -134,12 +134,10 @@ pub fn persist_state_best_effort<'d, 'c>(
     deps: &'d ActorDeps,
     context_id: &'c str,
 ) -> impl std::future::Future<Output = ()> + Send + use<'d, 'c> {
-    let snapshot = build_snapshot_for_persist(state, deps, context_id);
+    let snapshot = build_snapshot_for_persist(state, deps, context_id).map(Box::new);
     async move {
-        // Bound by reference: a moved-out copy would give this future a second
-        // `ContextSnapshot`-sized slot (clippy `large_futures`).
         let snapshot = match snapshot {
-            Ok(ref snapshot) => snapshot,
+            Ok(snapshot) => snapshot,
             Err(e) => {
                 scp_runtime_types::metrics::record_persistence_failure();
                 tracing::warn!(
@@ -150,7 +148,7 @@ pub fn persist_state_best_effort<'d, 'c>(
                 return;
             }
         };
-        if let Err(e) = deps.persistence.persist_context(context_id, snapshot).await {
+        if let Err(e) = SnapshotWriter::write(deps, context_id, snapshot).await {
             scp_runtime_types::metrics::record_persistence_failure();
             tracing::warn!(
                 context_id = %context_id,
@@ -158,6 +156,96 @@ pub fn persist_state_best_effort<'d, 'c>(
                 "failed to persist context snapshot"
             );
         }
+    }
+}
+
+/// The Supervisor's snapshot writer (ADR-049 §9): one write turn per context
+/// id, shared by every actor generation of that context.
+///
+/// Writes of one context take its turn one at a time, in the order callers
+/// asked for it (a one-permit FIFO semaphore), so they never overtake each
+/// other, across a respawn, an import or a restore too: the turn belongs to
+/// the context id, not to an actor. Each write runs on a task that holds the
+/// turn until the write returns, so a caller that drops its future during a
+/// write does not cut that write off: it lands, and the next write of the
+/// context, whichever generation makes it, starts after it. A caller dropped
+/// before its turn writes nothing.
+///
+/// The Supervisor builds the one writer and hands a clone to every actor's
+/// deps; only `crate` code can build one. A turn leaves the registry when its
+/// last holder releases it, so the registry holds only contexts with a write
+/// waiting or running. The writer holds no store: each write goes to the
+/// actor's `ActorDeps::persistence`.
+#[derive(Clone)]
+pub struct SnapshotWriter {
+    turns: std::sync::Arc<dashmap::DashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>,
+}
+
+impl SnapshotWriter {
+    /// The Supervisor's one writer.
+    pub(crate) fn new() -> Self {
+        Self {
+            turns: std::sync::Arc::new(dashmap::DashMap::new()),
+        }
+    }
+
+    /// The write turn of `context_id`, shared with every other holder.
+    fn turn(&self, context_id: &str) -> std::sync::Arc<tokio::sync::Semaphore> {
+        std::sync::Arc::clone(
+            self.turns
+                .entry(context_id.to_owned())
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+                .value(),
+        )
+    }
+
+    /// Drops `context_id`'s turn from the registry when nothing else holds
+    /// it. The check and the removal run under the shard lock [`Self::turn`]
+    /// takes, so no holder can appear between them.
+    fn release(&self, context_id: &str) {
+        self.turns.remove_if(context_id, |_, turn| {
+            std::sync::Arc::strong_count(turn) == 1
+        });
+    }
+
+    /// The number of contexts with a write waiting or running.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn contexts_in_turn(&self) -> usize {
+        self.turns.len()
+    }
+
+    /// Waits for every earlier write of `context_id` to land, then writes
+    /// `snapshot` to the persistence of the actor whose deps are `deps`.
+    ///
+    /// # Errors
+    ///
+    /// The persistence error's text, or the writer's own when its write task
+    /// failed.
+    pub async fn write(
+        deps: &ActorDeps,
+        context_id: &str,
+        snapshot: Box<crate::context::state::ContextSnapshot>,
+    ) -> Result<(), String> {
+        let writer = deps.snapshot_writer.clone();
+        let turn = writer
+            .turn(context_id)
+            .acquire_owned()
+            .await
+            .map_err(|_| "the snapshot writer is closed".to_owned())?;
+        let persistence = std::sync::Arc::clone(&deps.persistence);
+        let context_id = context_id.to_owned();
+        tokio::spawn(async move {
+            let landed = persistence
+                .persist_context(&context_id, &snapshot)
+                .await
+                .map_err(|e| e.to_string());
+            drop(turn);
+            writer.release(&context_id);
+            landed
+        })
+        .await
+        .map_err(|e| format!("the snapshot write task failed: {e}"))?
     }
 }
 
@@ -198,15 +286,8 @@ pub fn persist_state_fail_closed<'d, 'c>(
     // Build the owned snapshot FIRST so the `&PerContextState` borrow is dropped
     // before the returned future — keeps this future `Send` (see
     // [`build_snapshot_for_persist`]).
-    let snapshot = build_snapshot_for_persist(state, deps, context_id);
-    // Matched by reference: `&snapshot?` would move the snapshot into a second
-    // slot of this future (clippy `large_futures`).
-    async move {
-        match snapshot {
-            Ok(ref snapshot) => persist_snapshot_fail_closed(snapshot, deps, context_id).await,
-            Err(e) => Err(e),
-        }
-    }
+    let snapshot = build_snapshot_for_persist(state, deps, context_id).map(Box::new);
+    async move { fail_closed_write(snapshot?, deps, context_id).await }
 }
 
 /// Fail-closed persist of an ALREADY-BUILT snapshot (ADR-049 §9 Class S).
@@ -229,8 +310,17 @@ pub async fn persist_snapshot_fail_closed(
     deps: &ActorDeps,
     context_id: &str,
 ) -> Result<(), ContextError> {
-    deps.persistence
-        .persist_context(context_id, snapshot)
+    fail_closed_write(Box::new(snapshot.clone()), deps, context_id).await
+}
+
+/// A [`SnapshotWriter`] write, with a failure recorded, logged and mapped to
+/// [`ContextError::PersistenceFailed`].
+async fn fail_closed_write(
+    snapshot: Box<crate::context::state::ContextSnapshot>,
+    deps: &ActorDeps,
+    context_id: &str,
+) -> Result<(), ContextError> {
+    SnapshotWriter::write(deps, context_id, snapshot)
         .await
         .map_err(|e| {
             scp_runtime_types::metrics::record_persistence_failure();

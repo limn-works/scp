@@ -146,7 +146,6 @@ CALLERS: dict[tuple[str, str], int] = {
     ("crates/scp-ffi/napi/src/lib.rs", "block_on_shared"): 1,
     ("crates/scp-ffi/napi/src/mcp.rs", "held_role_state"): 1,
     ("crates/scp-ffi/napi/src/runtime.rs", "load_ucan_state_blocking"): 1,
-    ("crates/scp-ffi/napi/src/runtime.rs", "persist_ucan_nonces_blocking"): 1,
     ("crates/scp-ffi/napi/src/scp.rs", "identity_execute_custody_migration"): 1,
     ("crates/scp-ffi/napi/src/scpid.rs", "scpid_sign_on"): 1,
     ("crates/scp-ffi/napi/src/scpid.rs", "scpid_verify_on"): 1,
@@ -177,7 +176,6 @@ CALLERS: dict[tuple[str, str], int] = {
     ("crates/scp-ffi/uniffi/src/bridge.rs", "scpid_verify_on"): 1,
     ("crates/scp-ffi/uniffi/src/lib.rs", "block_on_shared"): 1,
     ("crates/scp-ffi/uniffi/src/runtime.rs", "load_ucan_state_blocking"): 1,
-    ("crates/scp-ffi/uniffi/src/runtime.rs", "persist_ucan_nonces_blocking"): 1,
 }
 # Every other thread-blocking call, which only the helper file
 # may make. These names block whenever they are called or named.
