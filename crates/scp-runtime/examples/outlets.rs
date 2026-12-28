@@ -1,13 +1,13 @@
-//! Outlet registration and invocation within a context.
+//! Outlet registration within a context.
 //!
-//! Demonstrates registering a outlet with a JSON schema, checking
-//! capabilities, and invoking the outlet with input validation.
+//! Demonstrates registering an outlet with a JSON schema and listing the
+//! registry. An outlet is invoked only through the supervisor's guarded path
+//! (`Supervisor::invoke_outlet_with_economy`, spec 07 §7.3.8).
 //!
 //! Usage:
 //!   `cargo run -p scp-runtime --example outlets`
 
 use scp_did::DID;
-use scp_protocol::context::outlets::lifecycle::OutletStatus;
 use scp_protocol::context::outlets::{
     OutletRegistrationTerms, OutletRegistry, OutletSchema, register_outlet,
 };
@@ -15,7 +15,6 @@ use scp_protocol::context::params::ContextMetadataKey;
 use scp_protocol::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
 use scp_protocol::context::{ContextMode, ContextState, TemplateId, template_params};
 use scp_runtime_core::context::ContextHandle;
-use scp_runtime_core::context::outlets::invoke::invoke_outlet_aggregating;
 
 /// The role state of an encrypted context whose ceiling holds the outlet
 /// capabilities, with `creator` as its admin.
@@ -108,50 +107,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("    - {} ({})", outlet.name, outlet.outlet_id);
     }
 
-    // 5. Define an executor function.
-    let executor = |input: serde_json::Value| async move {
-        let a = input["a"]
-            .as_f64()
-            .ok_or_else(|| "missing 'a'".to_owned())?;
-        let b = input["b"]
-            .as_f64()
-            .ok_or_else(|| "missing 'b'".to_owned())?;
-        let op = input["op"]
-            .as_str()
-            .ok_or_else(|| "missing 'op'".to_owned())?;
-        let result = match op {
-            "add" => a + b,
-            "sub" => a - b,
-            "mul" => a * b,
-            _ => return Err(format!("unknown op: {op}")),
-        };
-        Ok(serde_json::json!({"result": result}))
-    };
-
-    // 6. Invoke the outlet.
-    let input = serde_json::json!({"a": 7, "b": 3, "op": "mul"});
-    println!("\nInvoking calculator with: {input}");
-
-    let (output, invoke_event, _consequences, _receipt) = invoke_outlet_aggregating(
-        &handle,
-        &registry,
-        &role_state,
-        &"calculator".to_owned(),
-        input,
-        &creator,
-        None, // default timeout
-        executor,
-        None::<&mut scp_runtime_core::context::outlets::invoke::OutletEconomyContext<'_>>,
-        None,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-
-    println!("  Result: {output}");
-    println!("  Status: {:?}", invoke_event.status);
-    assert_eq!(invoke_event.status, OutletStatus::Success);
-    assert_eq!(output["result"], 21.0);
-    println!("\nOutlet invocation complete.");
+    // 5. Invocation runs only through the supervisor's guarded path,
+    //    `Supervisor::invoke_outlet_with_economy`, whose reserve runs the spec
+    //    07 §7.3.8 invocation guard, so this example stops at registration.
+    println!("\nOutlet registration complete.");
 
     Ok(())
 }

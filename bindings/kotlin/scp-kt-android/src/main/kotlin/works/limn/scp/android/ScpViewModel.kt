@@ -1,8 +1,9 @@
 // ScpViewModel.kt — Base ViewModel with SCP resource lifecycle management (SCP-117)
 //
-// Tracks active SCP context handles and cleans them up when the ViewModel is cleared.
-// Prevents resource leaks when Activities/Fragments are destroyed. Subclass this in
-// your app's ViewModels to get automatic SCP resource cleanup.
+// Tracks active SCP context handles and the SCP instance a subclass holds, leaves those
+// contexts and then shuts that instance down when the ViewModel is cleared. Prevents
+// resource leaks when Activities/Fragments are destroyed. Subclass this in your app's
+// ViewModels to get automatic SCP resource cleanup.
 //
 // Provenance: ADR-028 (Kotlin SDK) Android lifecycle integration, SCP-117
 
@@ -10,15 +11,20 @@ package works.limn.scp.android
 
 import android.util.Log
 import androidx.lifecycle.ViewModel
+import works.limn.scp.SCP
 import works.limn.scp.bridge.CoroutineBridge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /**
  * Resource handle for an active SCP context tracked by [ScpViewModel].
@@ -39,30 +45,38 @@ data class TrackedContext(
 )
 
 /**
- * Base [ViewModel] that leaves every tracked SCP context when the ViewModel is cleared.
+ * Base [ViewModel] that leaves every tracked SCP context, and then shuts down the [SCP]
+ * instance it holds in [scpInstance], when the ViewModel is cleared.
  *
  * Extend this class in your app's ViewModels so that clearing the ViewModel (when the
  * associated Activity or Fragment is destroyed and not recreated for a configuration change)
- * leaves every context tracked through [trackContext]: [onCleared] launches
- * [works.limn.scp.bridge.ContextBridge.leave] for each one, passes each `leave` failure to
- * [onCleanupFailure], and returns without waiting on a `leave` that suspends into its bridge's
- * dispatcher. It closes no connection and releases no stream or subscription; an app that holds
- * an `ScpHotStreams` calls `ScpHotStreams.close()` itself, from a coroutine the app owns.
+ * leaves every context tracked through [trackContext] and shuts the held instance down:
+ * [onCleared] launches [works.limn.scp.bridge.ContextBridge.leave] for each context, passes each
+ * `leave` failure to [onCleanupFailure], then calls [SCP.shutdown] on [scpInstance] over
+ * [scpBridge], and returns without waiting on any of those calls. [SCP.shutdown] drains the
+ * instance's tasks and releases its durable store and its advisory lock. This class releases no
+ * stream or subscription; an app that holds an `ScpHotStreams` calls `ScpHotStreams.close()`
+ * itself, from a coroutine the app owns, and a flow collected through [asLifecycleFlow] releases
+ * its subscription when its owner reaches `DESTROYED`.
  *
  * Per ADR-028, the recommended pattern is:
  * 1. Create [CoroutineBridge] and context handles in the ViewModel
  * 2. Track contexts via [trackContext]
  * 3. Expose message flows via `stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())`
- * 4. Let [onCleared], which this class already overrides, call
- *    [works.limn.scp.bridge.ContextBridge.leave] on every tracked context
+ * 4. Set [scpInstance] and [scpBridge] to the [SCP] instance the ViewModel owns
+ * 5. Let [onCleared], which this class already overrides, call
+ *    [works.limn.scp.bridge.ContextBridge.leave] on every tracked context and then
+ *    [SCP.shutdown] on [scpInstance]
  *
  * Usage:
  * ```kotlin
- * class ChatViewModel(private val bridge: CoroutineBridge) : ScpViewModel() {
+ * class ChatViewModel(scp: SCP, private val bridge: CoroutineBridge) : ScpViewModel() {
  *     private val identityHandle = ...
  *     private val contextHandle = ...
  *
  *     init {
+ *         scpInstance = scp
+ *         scpBridge = bridge
  *         trackContext(TrackedContext(contextHandle, identityHandle, bridge))
  *     }
  *
@@ -84,6 +98,20 @@ data class TrackedContext(
  */
 abstract class ScpViewModel : ViewModel() {
 
+    /**
+     * The [SCP] instance [onCleared] shuts down, after it has left every tracked context. A
+     * subclass sets it, usually in its `init` block, so the constructor keeps zero arguments
+     * for a Java subclass. Set together with [scpBridge]: [onCleared] shuts the instance down
+     * only when both are set, and logs a warning, and leaves the instance running, when only
+     * this one is.
+     */
+    @Volatile
+    protected var scpInstance: SCP? = null
+
+    /** The [CoroutineBridge] [SCP.shutdown] runs on for [scpInstance]. */
+    @Volatile
+    protected var scpBridge: CoroutineBridge? = null
+
     private val contextsLock = Any()
     private val activeContexts = mutableListOf<TrackedContext>()
 
@@ -92,7 +120,8 @@ abstract class ScpViewModel : ViewModel() {
 
     // [launchLeave] starts each cleanup coroutine undispatched on the thread that calls
     // [onCleared] or [trackContext].
-    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+    private val cleanupJob = SupervisorJob()
+    private val cleanupScope = CoroutineScope(cleanupJob + Dispatchers.Unconfined)
 
     // Serializes [onCleanupFailure] across every cleanup coroutine: [onCleared] launches one
     // and each post-clear [trackContext] launches another, and with a dispatching bridge
@@ -166,6 +195,13 @@ abstract class ScpViewModel : ViewModel() {
      * - Snapshot order binds this coroutine only. A context [trackContext] registers after
      *   this call is left on a coroutine of its own, whose `leave` can run at the same time
      *   as this one's on another thread. [onCleanupFailure] calls never overlap.
+     * - After its own `leave` calls, the coroutine shuts down [scpInstance] over [scpBridge]
+     *   when both are set, once no other cleanup coroutine is running: a `leave` needs the
+     *   engine that [SCP.shutdown] stops, so it first joins every coroutine a [trackContext]
+     *   after clear launched, a retry an [onCleanupFailure] override launched through
+     *   [trackContext] included, and joins again until none is left. A cleanup coroutine
+     *   launched after the shutdown starts is not ordered before it. A shutdown that throws
+     *   is logged at warning level and goes no further.
      *
      * What this method does not guarantee: that `leave` calls have finished. The cleanup
      * coroutine starts on the calling thread. Cleanup is best-effort — those calls run to
@@ -197,7 +233,7 @@ abstract class ScpViewModel : ViewModel() {
                 activeContexts.clear()
                 snapshot
             }
-        launchLeave(contexts)
+        launchLeave(contexts, shutdownAfter = true)
     }
 
     /**
@@ -210,7 +246,10 @@ abstract class ScpViewModel : ViewModel() {
      * retry from [onCleanupFailure] runs inside that loop whenever the failed `leave` resumed its
      * cleanup coroutine from a dispatching bridge, such as the default `Dispatchers.IO` one.
      */
-    private fun launchLeave(contexts: List<TrackedContext>) {
+    private fun launchLeave(
+        contexts: List<TrackedContext>,
+        shutdownAfter: Boolean = false,
+    ) {
         cleanupScope.launch(start = CoroutineStart.UNDISPATCHED) {
             for (ctx in contexts) {
                 val failure =
@@ -226,7 +265,32 @@ abstract class ScpViewModel : ViewModel() {
                         )
                     }
             }
+            if (shutdownAfter) shutdownHeldInstance()
         }
+    }
+
+    /**
+     * Shuts down [scpInstance] over [scpBridge] once every other cleanup coroutine has ended.
+     * Runs only on [onCleared]'s cleanup coroutine, after its own `leave` calls.
+     */
+    private suspend fun shutdownHeldInstance() {
+        val scp = scpInstance ?: return
+        val bridge = scpBridge
+        if (bridge == null) {
+            Log.w(TAG, "scpInstance is set but scpBridge is not; the SCP instance was not shut down")
+            return
+        }
+        val self = currentCoroutineContext().job
+        while (true) {
+            val others = cleanupJob.children.filter { it !== self }.toList()
+            if (others.isEmpty()) break
+            others.joinAll()
+        }
+        // The cleanup coroutine runs on Dispatchers.Unconfined, so without this switch it would
+        // resume from the shutdown on whichever native thread completed that Rust future,
+        // inside the engine being torn down. Dispatchers.IO takes the resumption off it.
+        runCatching { withContext(Dispatchers.IO) { scp.shutdown(bridge) } }
+            .onFailure { Log.w(TAG, "SCP shutdown failed during ViewModel cleanup", it) }
     }
 
     /**

@@ -681,10 +681,9 @@ mod tests {
     }
 
     // Recording event log — counts every appended leaf so a test can assert
-    // that a REJECTED subscribe appends NO `MemberJoined` leaf. The membership
-    // leaf append routes through the trait default
-    // `append_membership_change_leaf` → `append_context_event_with_payload` →
-    // `append_event`, so counting `append_event` counts the leaf. The other
+    // that a subscribe appends none (spec 05 §5.14.3). Every leaf append routes
+    // through the trait default `append_context_event_with_payload` →
+    // `append_event`, so counting `append_event` counts every leaf. The other
     // methods just need to succeed; the rest of the trait uses its default impls.
     /// Every appended leaf as `(event type, payload bytes)`, shared between
     /// the [`TestEventLog`] that fills it and the test that reads it back.
@@ -1001,6 +1000,16 @@ mod tests {
         rx.await.expect("reply delivered").map(|_| ())
     }
 
+    /// Put `did` on the roster as a `member`, for a test whose subscriber is
+    /// also a member of the context (a subscription alone adds no roster entry).
+    fn add_member(cell: &mut ClassSCell, did: &str) {
+        cell.class_c_view().membership_class_c_mut().add_member(
+            DID(did.to_owned()),
+            "member".to_owned(),
+            vec![],
+        );
+    }
+
     #[tokio::test]
     async fn gated_subscribe_with_valid_ucan_succeeds() {
         let (deps, _appends) = build_deps().await;
@@ -1099,8 +1108,8 @@ mod tests {
         let (deps, appends) = build_deps().await;
         let (mut cell, ctx_hex) = build_gated_cell();
 
-        // (1) M subscribes with a valid admin-issued grant → succeeds, on roster,
-        //     one MemberJoined leaf appended.
+        // (1) M subscribes with a valid admin-issued grant → succeeds, in the
+        //     registry, and no leaf appended (§5.14.3).
         let grant = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
         let first = dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(grant)).await;
         assert!(
@@ -1111,10 +1120,14 @@ mod tests {
             crate::helpers::is_broadcast_subscriber(&mut cell, SUBSCRIBER_DID),
             "M must be on the roster after the initial subscribe"
         );
-        let appends_after_join = appends.load(Ordering::SeqCst);
         assert_eq!(
-            appends_after_join, 1,
-            "the successful subscribe must append exactly one MemberJoined leaf"
+            appends.load(Ordering::SeqCst),
+            0,
+            "a subscription appends no event-log leaf (§5.14.3)"
+        );
+        assert!(
+            !cell.membership.contains(SUBSCRIBER_DID),
+            "a subscriber takes no roster entry (§5.6.1)"
         );
 
         // (2) Governance bans M's read access: the authoritative effect is
@@ -1156,7 +1169,7 @@ mod tests {
         assert_eq!(
             appends.load(Ordering::SeqCst),
             appends_after_ban,
-            "a rejected banned replay must append NO new MemberJoined leaf"
+            "a rejected banned replay must append no leaf"
         );
     }
 
@@ -1179,8 +1192,8 @@ mod tests {
     /// the ban by self-leaving (which clears the membership-scoped
     /// `read_exclusion_list`) and replaying a retained `messages:read` UCAN. The
     /// durable `banned_subscribers` record survives the self-leave, so the replay
-    /// is rejected at admission — no roster entry, no `MemberJoined` leaf, and M
-    /// is not a member (#2088).
+    /// is rejected at admission — no registry entry, no leaf, and M is not a
+    /// member.
     #[tokio::test]
     async fn banned_member_cannot_launder_ban_via_self_leave() {
         use scp_protocol::context::governance::AccessScope;
@@ -1189,7 +1202,9 @@ mod tests {
         let (mut cell, ctx_hex) = build_gated_cell();
         let m = DID(SUBSCRIBER_DID.to_owned());
 
-        // (a) M subscribes with a valid admin-issued grant → roster + membership.
+        // (a) M is a member and also subscribes with a valid admin-issued
+        // grant; the subscription adds a registry entry only.
+        add_member(&mut cell, SUBSCRIBER_DID);
         let grant = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
         dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(grant))
             .await
@@ -1264,17 +1279,18 @@ mod tests {
         assert_eq!(
             appends.load(Ordering::SeqCst),
             appends_before_replay,
-            "the rejected replay must append NO MemberJoined leaf for M"
+            "the rejected replay must append no leaf for M"
         );
     }
 
-    /// #6 NO OVER-EVICTION (§5.9): `RevokeAccess{Read}` on a subscriber leaves
-    /// it in the context and revokes its read through the read exclusion list.
-    /// A subscriber is not a role-state member, so no role-state suspension is
-    /// written for it: the role state refuses a suspension of a non-member,
-    /// which a restore would refuse (spec 05 §5.3.2 step 8).
+    /// `RevokeAccess{Read}` bans a registered subscriber that holds no roster
+    /// entry (spec 05 §5.14.3, §5.14.8) and revokes its read through the read
+    /// exclusion list. A subscriber is not a role-state member, so no
+    /// role-state suspension is written for it: the role state refuses a
+    /// suspension of a non-member, which a restore would refuse (spec 05
+    /// §5.3.2 step 8).
     #[tokio::test]
-    async fn read_revoke_does_not_over_evict_member() {
+    async fn read_revoke_bans_a_registered_subscriber_off_the_roster() {
         use scp_protocol::context::governance::AccessScope;
 
         let (deps, _appends) = build_deps().await;
@@ -1298,8 +1314,14 @@ mod tests {
         .expect("revoke read access");
 
         assert!(
-            cell.membership.contains(SUBSCRIBER_DID),
-            "a read-revoked member MUST remain a member (§5.9 — no over-eviction)"
+            !cell.membership.contains(SUBSCRIBER_DID),
+            "a subscriber holds no roster entry, and the ban adds none"
+        );
+        assert!(
+            cell.broadcast_context
+                .as_ref()
+                .is_some_and(|bc| bc.is_banned(SUBSCRIBER_DID)),
+            "the ban is recorded for the registered subscriber"
         );
         assert!(
             cell.access().read_exclusion_list.contains(&m),
@@ -1464,7 +1486,7 @@ mod tests {
         assert_eq!(
             appends.load(Ordering::SeqCst),
             appends_before,
-            "no MemberJoined leaf for the rejected replay"
+            "no leaf for the rejected replay"
         );
     }
 
@@ -1538,8 +1560,9 @@ mod tests {
         let (mut cell, ctx_hex) = build_gated_cell();
         let m = DID(SUBSCRIBER_DID.to_owned());
 
-        // M subscribes → ban → self-leave (durable ban survives, suspension +
-        // read_exclusion cleared).
+        // M, a member, subscribes → ban → self-leave (durable ban survives,
+        // suspension + read_exclusion cleared).
+        add_member(&mut cell, SUBSCRIBER_DID);
         let grant = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
         dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(grant))
             .await
@@ -1588,8 +1611,8 @@ mod tests {
             "RestoreAccess MUST clear the durable ban (not permanent)"
         );
 
-        // The un-banned DID can re-subscribe with a fresh grant, emitting a
-        // MemberJoined leaf.
+        // The un-banned DID can re-subscribe with a fresh grant; the
+        // registration appends no leaf (§5.14.3).
         let appends_before = appends.load(Ordering::SeqCst);
         let regrant = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
         dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(regrant))
@@ -1601,8 +1624,8 @@ mod tests {
         );
         assert_eq!(
             appends.load(Ordering::SeqCst),
-            appends_before + 1,
-            "the successful re-subscribe emits exactly one MemberJoined leaf"
+            appends_before,
+            "the successful re-subscribe appends no leaf"
         );
     }
 
@@ -1953,8 +1976,8 @@ mod tests {
         );
     }
 
-    /// `unsubscribe_broadcast` with key rotation appends `MemberLeft` plus one
-    /// `KeyEpochAdvance` per author, so it must credit 1 + N.
+    /// `unsubscribe_broadcast` with key rotation appends one `KeyEpochAdvance`
+    /// per author and no `MemberLeft` (spec 05 §5.14.10), so it must credit N.
     #[tokio::test]
     async fn unsubscribe_broadcast_credits_every_key_epoch_advance_leaf() {
         let (deps, appends) = build_deps().await;
@@ -1976,16 +1999,16 @@ mod tests {
         .await
         .expect("unsubscribe succeeds");
 
-        let expected = 1 + AUTHORS_3.len() as u64;
+        let expected = AUTHORS_3.len() as u64;
         assert_eq!(
             appends.load(Ordering::SeqCst) as u64,
             expected,
-            "unsubscribe appends MemberLeft + one KeyEpochAdvance per author"
+            "unsubscribe appends one KeyEpochAdvance per author and no MemberLeft"
         );
         assert_eq!(
             cell.checkpoint_events_since, expected,
-            "checkpoint_events_since must credit MemberLeft AND every rotated \
-             author's KeyEpochAdvance leaf"
+            "checkpoint_events_since must credit every rotated author's \
+             KeyEpochAdvance leaf"
         );
     }
 
@@ -4314,10 +4337,17 @@ mod tests {
             .proposal_id;
         // A first tick records both members.
         let _ = evaluate_governance_timeouts(&mut cell, &fixture.deps).await;
-        assert!(
-            cell.class_c_view()
-                .remove_subscriber(&DID(SECOND_MEMBER_DID.to_owned()))
-        );
+        let handle = cell.handle.clone();
+        let second = DID(SECOND_MEMBER_DID.to_owned());
+        scp_runtime_lifecycle::testing_access::leave_context(
+            &mut cell,
+            &fixture.deps,
+            &handle,
+            &second,
+            &second,
+        )
+        .await
+        .expect("the second member leaves");
         let now = fixture.deps.clock.now_secs();
         set_freeze(&mut cell, Some(([0xF1; 32], [0xF2; 32], now)));
 
@@ -4390,13 +4420,12 @@ mod tests {
         assert_eq!(cell.ttl().timer.deadline_unix_secs, deadline_before);
     }
 
-    /// A broadcast unsubscribe drops the subscriber's approval from an
-    /// `Approved` extension that has not executed, as a member's departure
-    /// does: the second member subscribes, approves, unsubscribes and
-    /// subscribes again, and the execute refuses because its earlier approval
-    /// no longer counts.
+    /// A broadcast unsubscribe changes only the author's subscriber registry
+    /// (spec 05 §5.14.3, §5.6.1): a member who also subscribed keeps the
+    /// roster entry and the approval it gave an `Approved` extension that has
+    /// not executed, because a subscription is not membership.
     #[tokio::test]
-    async fn an_unsubscribe_drops_an_approval_from_an_approved_unexecuted_extension() {
+    async fn an_unsubscribe_leaves_a_members_roster_entry_and_approval() {
         let (state, ctx_hex) = two_member_governed_state();
         let fixture = merkle_fixture(&ctx_hex).await;
         let mut cell = ClassSCell::new_for_test(state);
@@ -4404,6 +4433,8 @@ mod tests {
             .await
             .expect("the second member subscribes");
         let id = approved_unexecuted_extension(&mut cell, &fixture, &ctx_hex).await;
+        let approvers_before = approvers(&cell, &id);
+        assert_eq!(approvers_before.len(), 2, "{approvers_before:?}");
 
         crate::helpers::unsubscribe_broadcast(
             &mut cell,
@@ -4414,26 +4445,16 @@ mod tests {
         )
         .await
         .expect("unsubscribe");
-        assert_eq!(approvers(&cell, &id), vec![CREATOR_DID.to_owned()]);
 
-        dispatch_subscribe(&mut cell, &fixture.deps, &ctx_hex, None)
-            .await
-            .expect("the second member subscribes again");
-        let refused = scp_runtime_governance::testing_access::execute_governance_action(
-            &mut cell,
-            &fixture.deps,
-            &ctx_hex,
-            &id,
-            None,
-            None,
-            None,
-        )
-        .await;
+        assert_eq!(approvers(&cell, &id), approvers_before);
+        assert!(cell.membership.contains(SECOND_MEMBER_DID));
         assert!(
-            matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("1 of 2 members")),
-            "{refused:?}"
+            !cell
+                .broadcast_context
+                .as_ref()
+                .expect("broadcast context")
+                .is_subscriber(SECOND_MEMBER_DID)
         );
-        assert!(fixture.ttl_extended().is_empty(), "nothing extended");
     }
 
     /// The second member approves `proposal_id` through the production vote

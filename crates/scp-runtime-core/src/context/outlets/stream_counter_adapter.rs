@@ -39,7 +39,8 @@ use scp_protocol::trust::CaveatKind;
 use crate::context::actor::commands::OutletsCommand;
 use crate::context::supervisor::supervisor::Supervisor;
 use crate::store::StoreError;
-use crate::trust::caveat_counters::{CaveatCounterApi, CounterError, CounterExhausted};
+use crate::trust::caveat_counters::{CaveatCounterApi, CounterError};
+use scp_protocol::trust::caveat_counters::CounterExhausted;
 
 scp_runtime_types::pub_under_testing! {
     /// Concrete [`CaveatCounterApi`] implementation routing to the actor-owned

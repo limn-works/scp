@@ -4802,7 +4802,8 @@ jobs:
 
   # The four jobs of the macOS bridges (xcframework and pyo3-module-macos, which compile on
   # Linux, and swift-build-test and bridge-parity-swift, which run on a Mac) run on `rust`
-  # in a pull request as well as in the merge queue. The queue then skips them when the pull request's green run tested the same files, and
+  # in a pull request as well as in the merge queue. The queue then skips them when the
+  # pull request's green run tested the same files, and
   # otherwise starts from the crates that run compiled. While they ran for a Rust change
   # in the queue alone, they were the last jobs of nearly every queue run: 4:00 in run
   # 52188393320, whose other jobs ended at 64 s. On a push to `main` the two producers
