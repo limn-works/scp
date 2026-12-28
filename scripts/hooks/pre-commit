@@ -97,30 +97,47 @@ fi
 
 # ── Auto-format (best-effort — failures don't block other languages) ──
 
-# Rust formats only the workspace members that hold a path this commit stages or a tracked
-# `.rs` file the working tree modified, because `git add -u` below stages each such file.
-# The member list comes from the clippy scope script, run without features, which prints
-# `--workspace` for a root-wide path; `cargo fmt` spells that `--all`. `cargo fmt --all`
-# took 3.2 s on every Rust commit, formatting one crate takes 0.7-1.0 s, and CI's fmt check
-# still reads every member. When the script cannot read the member graph, the hook formats
-# every member, and the clippy step below fails the commit on the same error.
+# The scope script runs up to three times below, and each run needs the workspace member
+# directories, which formatting and linting do not change. Reading them once saves a
+# `cargo metadata` call per run. When this read fails, `clippy_scope` leaves out
+# `--metadata`, so the script runs cargo itself and reports cargo's error.
+METADATA="$TMPDIR/metadata.json"
+cargo metadata --format-version 1 --no-deps > "$METADATA" 2>/dev/null || rm -f "$METADATA"
+clippy_scope() {
+  if [ -s "$METADATA" ]; then set -- --metadata "$METADATA" "$@"; fi
+  python3.12 scripts/pre-commit-clippy-scope.py "$@"
+}
+
+# Rust formats the staged `.rs` files plus the tracked `.rs` files the working tree
+# modified, because `git add -u` below stages each such file, and only those a workspace
+# member holds, because CI's `cargo fmt --all -- --check` reads members only. Each file goes
+# to rustfmt on stdin: given a path, rustfmt also formats every module the file declares,
+# and `cargo fmt -p` formats the whole crate. rustfmt reads `rustfmt.toml`, edition
+# included, from the working directory. A file is rewritten only when its formatting
+# changes, so cargo sees no new modification time on the others; a file rustfmt cannot
+# parse is left alone, and clippy below reports it.
+#
+# A commit that changes a full-run path, such as `rust-toolchain.toml`, formats every
+# member, and so does a commit whose member directories the script cannot read; the clippy
+# step below then fails the commit on the same error.
+format_rust_files() {
+  xargs -0 -n 8 -P 8 bash -c '
+    out=$(mktemp "$0/fmt.XXXXXX") || exit 1
+    for f; do
+      if [ ! -f "$f" ] || [ -L "$f" ]; then continue; fi
+      if rustfmt < "$f" > "$out" 2>/dev/null && [ -s "$out" ] && ! cmp -s "$out" "$f"; then
+        cat "$out" > "$f"
+      fi
+    done' "$TMPDIR"
+}
 if $HAS_RUST; then
   echo "▸ Rust: auto-format"
-  FMT_ARGS=()
-  if FMT_SCOPE=$( { changed_paths; git diff -z --name-only -- '*.rs'; } \
-      | python3.12 scripts/pre-commit-clippy-scope.py 2>/dev/null); then
-    while IFS= read -r arg; do
-      case "$arg" in
-        "") ;;
-        --workspace) FMT_ARGS+=(--all) ;;
-        *) FMT_ARGS+=("$arg") ;;
-      esac
-    done <<< "$FMT_SCOPE"
+  if { changed_paths; git diff -z --name-only -- '*.rs'; } \
+      | clippy_scope --member-rust-files > "$TMPDIR/fmt-files" 2>/dev/null \
+      && ! tr '\0' '\n' < "$TMPDIR/fmt-files" | grep -qx -- '--workspace'; then
+    format_rust_files < "$TMPDIR/fmt-files" || true
   else
-    FMT_ARGS=(--all)
-  fi
-  if [ "${#FMT_ARGS[@]}" -gt 0 ]; then
-    cargo fmt "${FMT_ARGS[@]}" 2>/dev/null || true
+    cargo fmt --all 2>/dev/null || true
   fi
   git add -u -- '*.rs' 2>/dev/null || true
 fi
@@ -157,8 +174,11 @@ fi
 #
 # The hook runs the script on every commit, not only on a commit that changes a `.rs` file,
 # because a commit that changes only `Cargo.lock`, `rust-toolchain.toml`, or a non-Rust file
-# inside a member still needs the lint the script selects. The two protocol checks run when
-# the commit changes a `.rs` file or the script prints clippy arguments. The script's
+# inside a member still needs the lint the script selects. Each protocol check runs when
+# the commit changes a file that check reads, and CI runs both on every pull request:
+# `check-protocol-sync.py` parses `crates/scp-protocol/src`, and `check-protocol-deps.sh`
+# asks cargo for dependency trees, which the manifests, the lockfile, and cargo's
+# configuration decide and no `.rs` file does. The script's
 # messages and the skip notice go to `rust.log`, and the hook prints those lines after a
 # passing run too.
 #
@@ -171,10 +191,10 @@ CLIPPY_FEATURES=scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-
 SCOPED_FEATURES=scp-node/testing
 
 (
-  SCOPE=$(changed_paths | python3.12 scripts/pre-commit-clippy-scope.py --features "$CLIPPY_FEATURES") \
+  SCOPE=$(changed_paths | clippy_scope --features "$CLIPPY_FEATURES") \
     || { echo "▸ Rust: clippy scope"; echo "  ✗ clippy scope failed"; exit 1; }
   if [ -n "$SCOPE" ] && ! grep -qx -- '--workspace' <<< "$SCOPE"; then
-    SCOPE=$(changed_paths | python3.12 scripts/pre-commit-clippy-scope.py \
+    SCOPE=$(changed_paths | clippy_scope \
         --features "$CLIPPY_FEATURES,$SCOPED_FEATURES") \
       || { echo "▸ Rust: clippy scope"; echo "  ✗ clippy scope failed"; exit 1; }
   fi
@@ -184,12 +204,31 @@ SCOPED_FEATURES=scp-node/testing
   done <<< "$SCOPE"
   if [ "${#CLIPPY_ARGS[@]}" -eq 0 ] && ! $HAS_RUST; then exit 0; fi
   echo "▸ Rust: clippy + protocol enforcement"
+  RUN_SYNC=false
+  RUN_DEPS=false
+  changed_paths > "$TMPDIR/changed-after-format"
+  while IFS= read -r -d '' f; do
+    case "$f" in
+      crates/scp-protocol/src/* | scripts/check-protocol-sync.py) RUN_SYNC=true ;;
+      Cargo.toml | */Cargo.toml | Cargo.lock | */Cargo.lock) RUN_DEPS=true ;;
+      .cargo/* | rust-toolchain | rust-toolchain.toml) RUN_DEPS=true ;;
+      scripts/check-protocol-deps.sh | scripts/protocol-allowed-packages.txt) RUN_DEPS=true ;;
+    esac
+  done < "$TMPDIR/changed-after-format"
   # The two protocol checks read no build output, so they run beside clippy rather than
-  # after it; together they took 2.8 s in series.
-  python3.12 scripts/check-protocol-sync.py > "$TMPDIR/protocol-sync.log" 2>&1 &
-  SYNC_PID=$!
-  bash scripts/check-protocol-deps.sh > "$TMPDIR/protocol-deps.log" 2>&1 &
-  DEPS_PID=$!
+  # after it.
+  : > "$TMPDIR/protocol-sync.log"
+  : > "$TMPDIR/protocol-deps.log"
+  SYNC_PID=""
+  DEPS_PID=""
+  if $RUN_SYNC; then
+    python3.12 scripts/check-protocol-sync.py > "$TMPDIR/protocol-sync.log" 2>&1 &
+    SYNC_PID=$!
+  fi
+  if $RUN_DEPS; then
+    bash scripts/check-protocol-deps.sh > "$TMPDIR/protocol-deps.log" 2>&1 &
+    DEPS_PID=$!
+  fi
   RUST_FAILED=false
   if [ "${#CLIPPY_ARGS[@]}" -eq 0 ]; then
     echo "  clippy skipped: no changed path is in a workspace member"
@@ -198,11 +237,11 @@ SCOPED_FEATURES=scp-node/testing
       || { echo "  ✗ clippy failed"; RUST_FAILED=true; }
   fi
   SYNC_OK=true
-  wait "$SYNC_PID" || SYNC_OK=false
+  [ -z "$SYNC_PID" ] || wait "$SYNC_PID" || SYNC_OK=false
   cat "$TMPDIR/protocol-sync.log"
   $SYNC_OK || { echo "  ✗ async code in scp-protocol"; RUST_FAILED=true; }
   DEPS_OK=true
-  wait "$DEPS_PID" || DEPS_OK=false
+  [ -z "$DEPS_PID" ] || wait "$DEPS_PID" || DEPS_OK=false
   cat "$TMPDIR/protocol-deps.log"
   $DEPS_OK || { echo "  ✗ banned deps in scp-protocol"; RUST_FAILED=true; }
   if $RUST_FAILED; then exit 1; fi
