@@ -828,42 +828,61 @@ class CoroutineBridgeTest {
             }
 
         @Test
-        fun `publishAsset uses defaultIdentityHandle when identityHandle is null`() =
+        fun `publish without identityHandle signs with the context creator`() {
             runTest(ioDispatcher) {
-                bridge.broadcast.defaultIdentityHandle = 99L
-                val asset = works.limn.scp.AssetEntry("/index.html", "text/html", "hi".toByteArray())
-                val result = bridge.broadcast.publishAsset(1L, asset = asset)
-                assertEquals("abc123", result.blobId)
-                assertEquals(99L, stubBindings.lastPublishAssetIdentityHandle)
-                bridge.broadcast.defaultIdentityHandle = null
+                stubBindings.contextCreateResult = 21L
+                val contextHandle = bridge.context.create(99L, "{}")
+                bridge.broadcast.publish(contextHandle, payload = "hi".toByteArray())
+                assertEquals(99L, stubBindings.lastPublishIdentityHandle)
+                bridge.broadcast.publish(contextHandle, 42L, "hi".toByteArray())
+                assertEquals(42L, stubBindings.lastPublishIdentityHandle)
             }
+        }
 
         @Test
-        fun `publishAssets uses defaultIdentityHandle when identityHandle is null`() =
+        fun `publishAsset without identityHandle signs with the context creator`() {
             runTest(ioDispatcher) {
-                bridge.broadcast.defaultIdentityHandle = 99L
+                stubBindings.contextCreateResult = 22L
+                val contextHandle = bridge.context.create(99L, "{}")
+                val asset = works.limn.scp.AssetEntry("/index.html", "text/html", "hi".toByteArray())
+                val result = bridge.broadcast.publishAsset(contextHandle, asset = asset)
+                assertEquals("abc123", result.blobId)
+                assertEquals(99L, stubBindings.lastPublishAssetIdentityHandle)
+            }
+        }
+
+        @Test
+        fun `publishAssets without identityHandle signs with the joining identity`() {
+            runTest(ioDispatcher) {
+                bridge.context.join(23L, 77L)
                 val assets =
                     listOf(
                         works.limn.scp.AssetEntry("/index.html", "text/html", "hi".toByteArray()),
                         works.limn.scp.AssetEntry("/style.css", "text/css", "body{}".toByteArray()),
                     )
-                val batch = bridge.broadcast.publishAssets(1L, assets = assets)
+                val batch = bridge.broadcast.publishAssets(23L, assets = assets)
                 assertEquals(2, batch.results.size)
-                assertEquals(99L, stubBindings.lastPublishAssetsIdentityHandle)
-                bridge.broadcast.defaultIdentityHandle = null
+                assertEquals(77L, stubBindings.lastPublishAssetsIdentityHandle)
             }
+        }
 
         @Test
-        fun `publishAsset throws when no identity handle available`() =
+        fun `publish without identityHandle on an unknown or closed context throws before FFI`() {
             runTest(ioDispatcher) {
-                bridge.broadcast.defaultIdentityHandle = null
-                val asset = works.limn.scp.AssetEntry("/a.html", "text/html", "x".toByteArray())
-                val exception =
-                    assertFailsWith<BridgeException> {
-                        bridge.broadcast.publishAsset(1L, asset = asset)
-                    }
-                assertEquals("SCP-IDENT-1060", exception.code)
+                stubBindings.contextCreateResult = 24L
+                val contextHandle = bridge.context.create(99L, "{}")
+                bridge.context.close(contextHandle, 99L)
+                for (handle in listOf(contextHandle, 25L)) {
+                    stubBindings.lastPublishIdentityHandle = null
+                    val exception =
+                        assertFailsWith<BridgeException> {
+                            bridge.broadcast.publish(handle, payload = "x".toByteArray())
+                        }
+                    assertEquals("SCP-VALID-7004", exception.code)
+                    assertEquals(null, stubBindings.lastPublishIdentityHandle)
+                }
             }
+        }
     }
 
     // -------------------------------------------------------------------
@@ -1254,11 +1273,15 @@ class StubNativeBindings : NativeBindings {
         rotateKeys: Boolean,
     ) = Unit
 
+    var lastPublishIdentityHandle: Long? = null
+
     override fun broadcastPublish(
         contextHandle: Long,
         identityHandle: Long,
         payload: ByteArray,
-    ) = Unit
+    ) {
+        lastPublishIdentityHandle = identityHandle
+    }
 
     override fun broadcastBlockSubscriber(
         contextHandle: Long,

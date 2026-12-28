@@ -1222,6 +1222,23 @@ pub(crate) fn select_key_custody(
     testing_seed: Option<zeroize::Zeroizing<[u8; 32]>>,
     resolve_file: impl FnOnce() -> Result<FileCustodyInputs, FileCustodyError>,
 ) -> Result<CustodySelection, ScpNapiError> {
+    select_wrapped_key_custody(
+        request,
+        provider.map(NapiKeyCustody::Callback),
+        testing_seed,
+        resolve_file,
+    )
+}
+
+/// [`select_key_custody`] over a provider already wrapped as the custody an
+/// `os_keystore` selection holds. A `KeyCustodyProvider` needs a live Node.js
+/// runtime, so the decision is reachable from a Rust test only through here.
+fn select_wrapped_key_custody(
+    request: &str,
+    provider: Option<NapiKeyCustody>,
+    testing_seed: Option<zeroize::Zeroizing<[u8; 32]>>,
+    resolve_file: impl FnOnce() -> Result<FileCustodyInputs, FileCustodyError>,
+) -> Result<CustodySelection, ScpNapiError> {
     let parsed = parse_custody_request(CustodyRequestInput {
         request,
         provider_present: provider.is_some(),
@@ -1231,7 +1248,7 @@ pub(crate) fn select_key_custody(
     match parsed {
         // The parser returns `OsKeystore` only when a provider was passed.
         CustodyRequest::OsKeystore => provider
-            .map(|callback| CustodySelection::OsKeystore(NapiKeyCustody::Callback(callback)))
+            .map(CustodySelection::OsKeystore)
             .ok_or_else(|| CustodyRequestError::OsKeystoreWithoutProvider.into()),
         CustodyRequest::EncryptedFile => resolve_file()
             .map(CustodySelection::EncryptedFile)
@@ -1312,6 +1329,36 @@ mod tests {
 
     use super::*;
     use crate::identity::OpaqueInMemoryKeyCustody;
+
+    /// Row 3 of spec `03-identity.md` §3.2.2: the custody factory answers a
+    /// provider passed with any request other than `os_keystore` with
+    /// `SCP-IDENT-1005`, before it resolves a key file, and names both
+    /// accepted values. An in-memory custody stands in for the provider,
+    /// because a JS `KeyCustodyProvider` needs a live Node.js runtime and the
+    /// factory reads only whether a provider was passed.
+    #[test]
+    fn custody_factory_rejects_a_provider_with_another_value_with_ident_1005() {
+        for request in ["encrypted_file", "in_memory", "platform", "callback", ""] {
+            let provider = NapiKeyCustody::InMemory(Box::new(OpaqueInMemoryKeyCustody(
+                InMemoryKeyCustody::new(),
+            )));
+            let outcome = select_wrapped_key_custody(request, Some(provider), None, || {
+                Err(FileCustodyError::PassphraseUnset)
+            });
+            let msg = outcome.err().map_or_else(
+                || "a provider with another value selected a custody".to_owned(),
+                |err| err.to_string(),
+            );
+            assert!(
+                msg.contains(scp_ffi_common::error_codes::IDENT_1005),
+                "{request:?}: {msg}"
+            );
+            assert!(
+                msg.contains(scp_ffi_common::custody_request::ACCEPTED_CUSTODY),
+                "{request:?}: {msg}"
+            );
+        }
+    }
 
     /// The enum dispatch routes every trait method to the active variant. The
     /// `Callback` variant requires a Node.js runtime (threadsafe functions) and

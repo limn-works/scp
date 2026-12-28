@@ -66,6 +66,7 @@ import works.limn.scp.encodeConsequenceRulesJson
 import works.limn.scp.validateContentPath
 import works.limn.scp.validateDeployId
 import works.limn.scp.validateMimeType
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.logging.Level
 import java.util.logging.Logger
@@ -1279,6 +1280,13 @@ class CoroutineBridge(
     /** Raw extended bindings for direct access by domain wrappers. */
     internal val extended: ExtendedBindings = extendedBindings ?: ExtendedBindings()
 
+    /**
+     * The identity handle each open context handle was created or joined with
+     * on this bridge. A broadcast publish that names no identity handle signs
+     * with it (story SCP-294).
+     */
+    internal val contextIdentities = ConcurrentHashMap<Long, Long>()
+
     /** Identity operations — all FFI, dispatched on IO. */
     val identity = IdentityBridge(nativeBindings, this)
 
@@ -1500,15 +1508,19 @@ class ContextBridge internal constructor(
         paramsJson: String,
         consequenceRulesJson: String? = null,
         allowAutomaticAccessRevocation: Boolean = false,
-    ): Long =
-        bridge.ffiCall {
-            bindings.contextCreate(
-                identityHandle,
-                paramsJson,
-                consequenceRulesJson,
-                allowAutomaticAccessRevocation,
-            )
-        }
+    ): Long {
+        val contextHandle =
+            bridge.ffiCall {
+                bindings.contextCreate(
+                    identityHandle,
+                    paramsJson,
+                    consequenceRulesJson,
+                    allowAutomaticAccessRevocation,
+                )
+            }
+        bridge.contextIdentities[contextHandle] = identityHandle
+        return contextHandle
+    }
 
     /**
      * Create a new context using typed [ConsequenceRule] shapes (H15).
@@ -1553,7 +1565,10 @@ class ContextBridge internal constructor(
         contextHandle: Long,
         identityHandle: Long,
         spendingUcanJwt: String? = null,
-    ): Unit = bridge.ffiCall { bindings.contextJoin(contextHandle, identityHandle, spendingUcanJwt) }
+    ) {
+        bridge.ffiCall { bindings.contextJoin(contextHandle, identityHandle, spendingUcanJwt) }
+        bridge.contextIdentities.putIfAbsent(contextHandle, identityHandle)
+    }
 
     /**
      * Leave a context gracefully (member action).
@@ -1564,7 +1579,10 @@ class ContextBridge internal constructor(
     suspend fun leave(
         contextHandle: Long,
         identityHandle: Long,
-    ): Unit = bridge.ffiCall { bindings.contextLeave(contextHandle, identityHandle) }
+    ) {
+        bridge.ffiCall { bindings.contextLeave(contextHandle, identityHandle) }
+        bridge.contextIdentities.remove(contextHandle, identityHandle)
+    }
 
     /**
      * Close a context (admin action). Terminates the context for all members.
@@ -1575,7 +1593,10 @@ class ContextBridge internal constructor(
     suspend fun close(
         contextHandle: Long,
         identityHandle: Long,
-    ): Unit = bridge.ffiCall { bindings.contextClose(contextHandle, identityHandle) }
+    ) {
+        bridge.ffiCall { bindings.contextClose(contextHandle, identityHandle) }
+        bridge.contextIdentities.remove(contextHandle)
+    }
 
     /**
      * Send a message to a context.
@@ -2320,23 +2341,16 @@ class GovernanceBridgeOps internal constructor(
 /**
  * Broadcast operations bridge. Wraps broadcast-related FFI calls as suspend functions.
  *
- * Set [defaultIdentityHandle] to avoid passing the identity handle to every
- * publish call. When a publish method receives `identityHandle = null`, it
- * falls back to [defaultIdentityHandle]. If both are null, a
- * [BridgeException] is thrown. Callers typically set this once after
- * identity creation (SCP-294b).
+ * A publish method that receives `identityHandle = null` signs with the
+ * identity handle the context was created or joined with through
+ * [ContextBridge] on the same [CoroutineBridge] (story SCP-294). When the
+ * bridge holds none for the context, the publish throws [BridgeException]
+ * with `SCP-VALID-7004` before any FFI call.
  */
 class BroadcastBridgeOps internal constructor(
     private val bindings: BroadcastBindings,
     private val bridge: CoroutineBridge,
 ) {
-    /**
-     * Default identity handle used when publish methods receive a null
-     * `identityHandle`. Set this after identity creation to avoid passing
-     * the handle on every call (SCP-294b).
-     */
-    var defaultIdentityHandle: Long? = null
-
     /**
      * Subscribe a DID to a broadcast context.
      *
@@ -2373,14 +2387,20 @@ class BroadcastBridgeOps internal constructor(
      *
      * @param contextHandle Handle from context create or join.
      * @param identityHandle Handle from identity create or load for the
-     *   publishing author.
+     *   publishing author. Defaults to the identity handle the context was
+     *   created or joined with.
      * @param payload Raw message bytes.
+     * @throws BridgeException with `SCP-VALID-7004` if no identity handle is
+     *   passed and the bridge holds none for the context.
      */
     suspend fun publish(
         contextHandle: Long,
-        identityHandle: Long,
+        identityHandle: Long? = null,
         payload: ByteArray,
-    ): Unit = bridge.ffiCall { bindings.broadcastPublish(contextHandle, identityHandle, payload) }
+    ) {
+        val resolved = resolveIdentityHandle(contextHandle, identityHandle)
+        bridge.ffiCall { bindings.broadcastPublish(contextHandle, resolved, payload) }
+    }
 
     /**
      * Block a subscriber's read access in a broadcast context.
@@ -2472,12 +2492,12 @@ class BroadcastBridgeOps internal constructor(
      *
      * @param contextHandle Handle from context create or join.
      * @param identityHandle Handle from identity create or load for the publishing author.
-     *   Defaults to [defaultIdentityHandle] when null (SCP-294b).
+     *   Defaults to the identity handle the context was created or joined with.
      * @param asset The asset to publish (path, content type, body).
      * @param deployId Optional deploy ID to group assets into atomic deploys.
      * @return A [PublishResult] with blob ID and ETag.
-     * @throws BridgeException if no identity handle is provided and
-     *   [defaultIdentityHandle] is not set.
+     * @throws BridgeException with `SCP-VALID-7004` if no identity handle is
+     *   passed and the bridge holds none for the context.
      */
     suspend fun publishAsset(
         contextHandle: Long,
@@ -2490,7 +2510,7 @@ class BroadcastBridgeOps internal constructor(
         validateMimeType(asset.contentType)
         if (deployId != null) validateDeployId(deployId)
 
-        val resolved = resolveIdentityHandle(identityHandle)
+        val resolved = resolveIdentityHandle(contextHandle, identityHandle)
         val assetJson = serializeAsset(asset)
         val resultJson =
             bridge.ffiCall {
@@ -2507,13 +2527,13 @@ class BroadcastBridgeOps internal constructor(
      *
      * @param contextHandle Handle from context create or join.
      * @param identityHandle Handle from identity create or load for the publishing author.
-     *   Defaults to [defaultIdentityHandle] when null (SCP-294b).
+     *   Defaults to the identity handle the context was created or joined with.
      * @param assets The assets to publish.
      * @param deployId Optional deploy ID to group assets into atomic deploys.
      * @return A [BatchPublishResult] with per-asset results and the shared deploy ID.
-     * @throws BridgeException if no identity handle is provided and
-     *   [defaultIdentityHandle] is not set, or if any path/contentType/deployId
-     *   is invalid (SCP-297).
+     * @throws BridgeException with `SCP-VALID-7004` if no identity handle is
+     *   passed and the bridge holds none for the context, or if any
+     *   path/contentType/deployId is invalid (SCP-297).
      */
     suspend fun publishAssets(
         contextHandle: Long,
@@ -2528,7 +2548,7 @@ class BroadcastBridgeOps internal constructor(
         }
         if (deployId != null) validateDeployId(deployId)
 
-        val resolved = resolveIdentityHandle(identityHandle)
+        val resolved = resolveIdentityHandle(contextHandle, identityHandle)
         val assetsJson = serializeAssets(assets)
         val resultJson =
             bridge.ffiCall {
@@ -2538,14 +2558,18 @@ class BroadcastBridgeOps internal constructor(
     }
 
     /**
-     * Resolves the effective identity handle from an explicit value or the
-     * [defaultIdentityHandle] fallback (SCP-294b).
+     * Resolves the effective identity handle: [explicit] when passed, else the
+     * identity handle [contextHandle] was created or joined with on this
+     * bridge (story SCP-294).
      */
-    private fun resolveIdentityHandle(explicit: Long?): Long =
-        explicit ?: defaultIdentityHandle ?: throw BridgeException(
-            "identityHandle is required: pass it explicitly or set " +
-                "BroadcastBridgeOps.defaultIdentityHandle",
-            "SCP-IDENT-1060",
+    private fun resolveIdentityHandle(
+        contextHandle: Long,
+        explicit: Long?,
+    ): Long =
+        explicit ?: bridge.contextIdentities[contextHandle] ?: throw BridgeException(
+            "identityHandle is required: this bridge holds no identity that " +
+                "created or joined context handle $contextHandle",
+            "SCP-VALID-7004",
         )
 }
 

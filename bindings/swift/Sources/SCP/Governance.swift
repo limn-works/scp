@@ -916,19 +916,19 @@ public extension Context {
     ///
     /// - Parameters:
     ///   - identity: The identity of the author publishing the message.
+    ///     Defaults to the identity this context was created or joined with.
     ///   - payload: The raw message payload.
-    ///   - publishFn: Bridge function override for testing.
     /// - Throws: ``ScpError/Context(msg:code:)`` if the context is not
     ///   active or not a broadcast context.
     func broadcastPublish(
-        identity: Identity,
+        identity: Identity? = nil,
         payload: Data
     ) async throws {
         guard state == .active else {
             throw ScpError.Context(msg: "Context is not active", code: "SCP-CTX-2001")
         }
 
-        try await scp.broadcastPublish(handle: handle, identity: identity, payload: payload)
+        try await scp.broadcastPublish(handle: handle, identity: identity ?? self.identity, payload: payload)
     }
 
     /// Blocks a subscriber's read access in this broadcast context.
@@ -1078,7 +1078,7 @@ public extension Context {
     /// - Parameters:
     ///   - asset: The asset to publish (path, content type, body).
     ///   - identity: The identity of the author publishing the asset.
-    ///     Defaults to the context creator's identity (SCP-294b).
+    ///     Defaults to the identity this context was created or joined with.
     ///   - deployId: Optional deploy ID to group assets into atomic deploys.
     ///   - publishAssetFn: Bridge function override for testing.
     /// - Returns: A ``PublishResult`` with `blobId` and `etag`.
@@ -1114,7 +1114,7 @@ public extension Context {
     /// - Parameters:
     ///   - assets: The assets to publish.
     ///   - identity: The identity of the author publishing the assets.
-    ///     Defaults to the context creator's identity (SCP-294b).
+    ///     Defaults to the identity this context was created or joined with.
     ///   - deployId: Optional deploy ID to group assets into atomic deploys.
     ///   - publishAssetsFn: Bridge function override for testing.
     /// - Returns: An array of ``PublishResult`` values, one per asset.
