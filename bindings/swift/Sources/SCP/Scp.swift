@@ -721,6 +721,13 @@ public extension SCP {
     }
 
     /// Forwards to ``Scp/eventLogVerify`` on ``inner``.
+    ///
+    /// `claimJson` carries the head the caller trusts, every field required:
+    /// `{"type":"inclusion","leaf_index":u64,"tree_size":u64,"root":hex}` or
+    /// `{"type":"absence","event":hex of rmp_serde(Event),"tree_size":u64,"root":hex}`.
+    /// The bridge proves from its log at `tree_size` and verifies against
+    /// `root` (spec 07 §7.3.1; ADR-011 criteria 3 to 5); a missing or
+    /// malformed field throws `SCP-VALID-7022`.
     func eventLogVerify(handle: ContextHandle, claimJson: String) async throws -> Proof {
         try await inner.eventLogVerify(handle: handle, claimJson: claimJson)
     }

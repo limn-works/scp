@@ -300,6 +300,7 @@ export {
 // ---------------------------------------------------------------------------
 
 export type {
+  AbsenceClaim,
   AddressResolution,
   AssetEntry,
   AttestationSummary,
@@ -343,6 +344,7 @@ export type {
   GovernanceActionResult,
   GovernancePolicy,
   GradedChallenge,
+  InclusionClaim,
   InviteMemberOutcome,
   McpClientConfig,
   McpServerConfig,

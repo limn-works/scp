@@ -88,6 +88,7 @@ import type {
   ContextNodeLists,
   ContextParams,
   CreateChallengeConfig,
+  EventClaim,
   EventLogEntry,
   GovernanceActionResult,
   GradedChallenge,
@@ -125,6 +126,7 @@ import {
   encodeTestOutputs,
   encodeThresholdRequirements,
   evaluatorContextOf,
+  eventClaimJson,
   governanceActionResultFromBridge,
   memberRoleFromBridge,
 } from "./types";
@@ -3648,12 +3650,21 @@ export class SCP {
     }
   }
 
-  async eventLogVerify(context: Context, claimJson: string): Promise<unknown> {
+  /**
+   * Proves `claim` from the context's event log at the claim's `treeSize` and
+   * verifies the proof against the claim's `root`, a head the caller trusts
+   * (`07-trust-validation-and-capabilities.md` §7.3.1; ADR-011 criteria 3 to
+   * 5). Rejects with `SCP-VALID-7022` when `treeSize` exceeds the log,
+   * `leafIndex` is `treeSize` or more, or the event bytes are not canonical;
+   * with `SCP-CTX-2150` when an absence claim names an event the log holds
+   * at its `sequence`.
+   */
+  async eventLogVerify(context: Context, claim: EventClaim): Promise<unknown> {
     const handle = contextHandle("eventLogVerify", "context", context);
     try {
       return await (this.#native.eventLogVerify as (h: unknown, c: string) => Promise<unknown>)(
         handle,
-        claimJson,
+        eventClaimJson(claim),
       );
     } catch (err) {
       throw mapBridgeError(err);
