@@ -4,7 +4,7 @@
 //! callback flows in `scp_ffi_common::callback_custody`, driven by the
 //! software `FakeHost` and backed by a custody record store. Each bridge's
 //! `CallbackKeyCustody` is these flows with one closure per host callback, so
-//! the 25 tests cover the rules every bridge shares, the key-event key's
+//! the 30 tests cover the rules every bridge shares, the key-event key's
 //! (SCP-345) included. The `create_unwind` tests check, over the same flows,
 //! that a create whose identity entry fails to persist destroys the keys it
 //! minted (spec §17.3).
@@ -16,7 +16,8 @@ use scp_ffi_common::callback_custody::{
     self as flow, CallbackKeyRegistry, CustodyRecords, fake_host::FakeHost,
 };
 use scp_platform::traits::{
-    CustodyType, KeyCustody, KeyHandle, KeyType, PublicKey, SharedSecret, Signature,
+    CustodyType, KemSharedSecret, KeyCustody, KeyHandle, KeyType, PublicKey, SharedSecret,
+    Signature,
 };
 use scp_platform::{
     CustodyProbe, IndexedSignature, KeyEventSignError, KeyEventSigner, PlatformError,
@@ -170,6 +171,22 @@ impl KeyCustody for FakeHostCustody {
             key,
             peer_public,
             |id, peer| async move { h.dh_agree(&id, &peer) },
+            |id: String| async move { h.get_public_key(&id) },
+        )
+        .await
+    }
+
+    async fn decapsulate(
+        &self,
+        key: &KeyHandle,
+        enc: &[u8],
+    ) -> Result<KemSharedSecret, PlatformError> {
+        let h = &self.host;
+        flow::decapsulate(
+            &self.registry,
+            key,
+            enc,
+            |id, enc| async move { h.decapsulate(&id, &enc) },
             |id: String| async move { h.get_public_key(&id) },
         )
         .await

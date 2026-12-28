@@ -19,8 +19,9 @@ use scp_kel::{
 
 use crate::error::PlatformError;
 use crate::traits::{
-    CustodyType, KeyCustody, KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey, SharedSecret,
-    Signature, refuse_key_event_mint, sign_key_event_digest,
+    CustodyType, KemSharedSecret, KeyCustody, KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey,
+    SharedSecret, Signature, mlkem1024p384_decapsulate, mlkem1024p384_key_from_seed,
+    refuse_key_event_mint, sign_key_event_digest,
 };
 
 /// The error for using a key of type `actual` where `expected` is required.
@@ -35,12 +36,13 @@ struct KeyRecord {
     role: KeyRole,
 }
 
-/// Internal key storage. P-256 signing and HPKE keys share `p256_keys`; the
-/// handle's entry in `records` says which operations it permits and whether
-/// it may derive.
+/// Internal key storage. P-256 signing and HPKE keys share `p256_keys`, and
+/// MLKEM1024-P384 keys sit in `mlkem_keys`; the handle's entry in `records`
+/// says which operations it permits and whether it may derive.
 struct KeyStore {
     ed25519_keys: HashMap<u64, SigningKey>,
     p256_keys: HashMap<u64, P256SecretKey>,
+    mlkem_keys: HashMap<u64, MlKem1024P384PrivateKey>,
     records: HashMap<u64, KeyRecord>,
 }
 
@@ -49,6 +51,7 @@ impl KeyStore {
         Self {
             ed25519_keys: HashMap::new(),
             p256_keys: HashMap::new(),
+            mlkem_keys: HashMap::new(),
             records: HashMap::new(),
         }
     }
@@ -93,6 +96,13 @@ impl KeyStore {
             return Err(wrong_type(key_type, KeyType::P256KeyEvent));
         }
         sign_key_event_digest(self.p256_key(key_id)?, digest)
+    }
+
+    /// The generated MLKEM1024-P384 key behind `key_id`.
+    fn mlkem_key(&self, key_id: u64) -> Result<&MlKem1024P384PrivateKey, PlatformError> {
+        self.mlkem_keys
+            .get(&key_id)
+            .ok_or(PlatformError::KeyNotFound)
     }
 
     /// The generated P-256 key behind `key_id`.
@@ -253,6 +263,12 @@ impl InMemoryKeyCustody {
                 })?;
                 store.p256_keys.insert(handle.id(), key);
             }
+            KeyType::HpkeMlKem1024P384 => {
+                // The 32 RNG bytes are the key's seed (§9.5, "Keys from
+                // seeds"), so the stream position never depends on the key.
+                let key = mlkem1024p384_key_from_seed(&key_bytes)?;
+                store.mlkem_keys.insert(handle.id(), key);
+            }
         }
         store.record(handle, key_type, role);
         drop(store);
@@ -267,6 +283,7 @@ impl Default for InMemoryKeyCustody {
     }
 }
 
+use scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey;
 use scp_crypto::p256::P256SecretKey;
 use scp_crypto::pseudonym::{PseudonymVersion, derive_pseudonym};
 
@@ -311,7 +328,7 @@ impl KeyCustody for InMemoryKeyCustody {
                 KeyType::P256Signing => {
                     return crate::traits::sign_p256_digest(store.p256_key(key_id)?, data);
                 }
-                KeyType::HpkeP256 | KeyType::P256KeyEvent => {
+                KeyType::HpkeP256 | KeyType::P256KeyEvent | KeyType::HpkeMlKem1024P384 => {
                     return Err(wrong_type(key_type, KeyType::P256Signing));
                 }
             }
@@ -359,6 +376,9 @@ impl KeyCustody for InMemoryKeyCustody {
                         .to_uncompressed()
                         .to_vec(),
                 )),
+                KeyType::HpkeMlKem1024P384 => Ok(PublicKey::new(
+                    store.mlkem_key(key_id)?.public_key().as_bytes().to_vec(),
+                )),
             };
             drop(store);
             result
@@ -379,6 +399,9 @@ impl KeyCustody for InMemoryKeyCustody {
                 }
                 KeyType::P256Signing | KeyType::HpkeP256 | KeyType::P256KeyEvent => {
                     store.p256_keys.remove(&key_id);
+                }
+                KeyType::HpkeMlKem1024P384 => {
+                    store.mlkem_keys.remove(&key_id);
                 }
             }
             store.records.remove(&key_id);
@@ -403,9 +426,32 @@ impl KeyCustody for InMemoryKeyCustody {
                 KeyType::HpkeP256 => {
                     crate::traits::p256_dh_agree(store.p256_key(key_id)?, &peer_public)
                 }
-                KeyType::Ed25519 | KeyType::P256Signing | KeyType::P256KeyEvent => {
-                    Err(wrong_type(key_type, KeyType::HpkeP256))
+                KeyType::Ed25519
+                | KeyType::P256Signing
+                | KeyType::P256KeyEvent
+                | KeyType::HpkeMlKem1024P384 => Err(wrong_type(key_type, KeyType::HpkeP256)),
+            }
+        }
+    }
+
+    fn decapsulate(
+        &self,
+        key: &KeyHandle,
+        enc: &[u8],
+    ) -> impl Future<Output = Result<KemSharedSecret, PlatformError>> + Send {
+        let key_id = key.id();
+        let enc = enc.to_vec();
+        async move {
+            let store = self.store.lock().await;
+            let key_type = store.lookup_type(KeyHandle::new(key_id))?;
+            match key_type {
+                KeyType::HpkeMlKem1024P384 => {
+                    mlkem1024p384_decapsulate(store.mlkem_key(key_id)?, &enc)
                 }
+                KeyType::Ed25519
+                | KeyType::P256Signing
+                | KeyType::HpkeP256
+                | KeyType::P256KeyEvent => Err(wrong_type(key_type, KeyType::HpkeMlKem1024P384)),
             }
         }
     }

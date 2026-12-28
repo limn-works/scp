@@ -18,6 +18,8 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::error::PlatformError;
 
+pub use scp_crypto::mlkem1024p384::KemSharedSecret;
+
 // ---------------------------------------------------------------------------
 // Supporting types
 // ---------------------------------------------------------------------------
@@ -49,11 +51,17 @@ pub enum KeyType {
     /// [`KeyCustody::dh_agree`] and both pseudonym derivations refuse it. Its
     /// public key is the 33-byte compressed SEC1 point (SCP-345).
     P256KeyEvent,
+    /// MLKEM1024-P384 key-encapsulation key (HPKE KEM `0x0051`,
+    /// `09-security-model.md` §9.5). Custody holds its 32-byte seed; its
+    /// public key is the 1,665-byte encoding, and it only decapsulates
+    /// through [`KeyCustody::decapsulate`] (ADR-073 decision 7).
+    HpkeMlKem1024P384,
 }
 
 impl KeyType {
     /// The type's name in a host custody contract: `"ed25519"`, `"p256"`,
-    /// `"hpke-p256"` or `"p256-key-event"` (ADR-021, amended 2026-10-10).
+    /// `"hpke-p256"`, `"p256-key-event"` or `"hpke-mlkem1024-p384"` (ADR-021,
+    /// amended 2026-10-10; ADR-073 decision 7).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -61,6 +69,7 @@ impl KeyType {
             Self::P256Signing => "p256",
             Self::HpkeP256 => "hpke-p256",
             Self::P256KeyEvent => "p256-key-event",
+            Self::HpkeMlKem1024P384 => "hpke-mlkem1024-p384",
         }
     }
 
@@ -73,13 +82,15 @@ impl KeyType {
             "p256" => Some(Self::P256Signing),
             "hpke-p256" => Some(Self::HpkeP256),
             "p256-key-event" => Some(Self::P256KeyEvent),
+            "hpke-mlkem1024-p384" => Some(Self::HpkeMlKem1024P384),
             _ => None,
         }
     }
 
     /// The type's one-byte code in a `SqliteKeyCustody` key row and in a
     /// custody record (spec §17.3 `custody/record/{namespace}/{key_id}`):
-    /// `0` Ed25519, `2` P-256 signing, `3` HPKE P-256, `4` P-256 key event.
+    /// `0` Ed25519, `2` P-256 signing, `3` HPKE P-256, `4` P-256 key event,
+    /// `5` HPKE MLKEM1024-P384.
     /// Code 1 named the
     /// retired X25519 type and is never reused. `FileKeyCustody` keeps its own
     /// §17.8 bytes.
@@ -90,6 +101,7 @@ impl KeyType {
             Self::P256Signing => 2,
             Self::HpkeP256 => 3,
             Self::P256KeyEvent => 4,
+            Self::HpkeMlKem1024P384 => 5,
         }
     }
 
@@ -102,6 +114,7 @@ impl KeyType {
             2 => Some(Self::P256Signing),
             3 => Some(Self::HpkeP256),
             4 => Some(Self::P256KeyEvent),
+            5 => Some(Self::HpkeMlKem1024P384),
             _ => None,
         }
     }
@@ -608,7 +621,7 @@ impl WakeSignal {
 /// use scp_platform::{
 ///     CustodyProbe, CustodyType, IndexedSignature, KeyCustody, KeyEventSignError, KeyEventSigner,
 ///     KeyHandle, KeyType, MaybeSend, PlatformError, ProbeSignature, Pseudonym, PublicKey,
-///     SharedSecret, Signature, SigningChange,
+///     KemSharedSecret, SharedSecret, Signature, SigningChange,
 /// };
 ///
 /// struct Custody;
@@ -670,6 +683,14 @@ impl WakeSignal {
 ///         _peer_public: &[u8],
 ///     ) -> impl Future<Output = Result<SharedSecret, PlatformError>> + Send {
 ///         ready(Err(PlatformError::Unsupported("no agreement")))
+///     }
+///
+///     fn decapsulate(
+///         &self,
+///         _key: &KeyHandle,
+///         _enc: &[u8],
+///     ) -> impl Future<Output = Result<KemSharedSecret, PlatformError>> + Send {
+///         ready(Err(PlatformError::Unsupported("no decapsulation")))
 ///     }
 ///
 ///     fn derive_pseudonym(
@@ -702,7 +723,7 @@ impl WakeSignal {
 /// use scp_platform::{
 ///     CustodyProbe, CustodyType, IndexedSignature, KeyCustody, KeyEventSignError, KeyEventSigner,
 ///     KeyHandle, KeyType, MaybeSend, PlatformError, ProbeSignature, Pseudonym, PublicKey,
-///     SharedSecret, Signature, SigningChange,
+///     KemSharedSecret, SharedSecret, Signature, SigningChange,
 /// };
 ///
 /// struct Custody;
@@ -768,6 +789,14 @@ impl WakeSignal {
 ///         ready(Err(PlatformError::Unsupported("no agreement")))
 ///     }
 ///
+///     fn decapsulate(
+///         &self,
+///         _key: &KeyHandle,
+///         _enc: &[u8],
+///     ) -> impl Future<Output = Result<KemSharedSecret, PlatformError>> + Send {
+///         ready(Err(PlatformError::Unsupported("no decapsulation")))
+///     }
+///
 ///     fn derive_pseudonym(
 ///         &self,
 ///         _key: &KeyHandle,
@@ -798,7 +827,7 @@ impl WakeSignal {
 /// use scp_platform::{
 ///     CustodyProbe, CustodyType, IndexedSignature, KeyCustody, KeyEventSignError, KeyEventSigner,
 ///     KeyHandle, KeyType, MaybeSend, PlatformError, ProbeSignature, Pseudonym, PublicKey,
-///     SharedSecret, Signature, SigningChange,
+///     KemSharedSecret, SharedSecret, Signature, SigningChange,
 /// };
 ///
 /// struct Custody;
@@ -868,6 +897,14 @@ impl WakeSignal {
 ///         _peer_public: &[u8],
 ///     ) -> impl Future<Output = Result<SharedSecret, PlatformError>> + Send {
 ///         ready(Err(PlatformError::Unsupported("no agreement")))
+///     }
+///
+///     fn decapsulate(
+///         &self,
+///         _key: &KeyHandle,
+///         _enc: &[u8],
+///     ) -> impl Future<Output = Result<KemSharedSecret, PlatformError>> + Send {
+///         ready(Err(PlatformError::Unsupported("no decapsulation")))
 ///     }
 ///
 ///     fn derive_pseudonym(
@@ -1006,6 +1043,8 @@ pub trait KeyCustody: Send + Sync + scp_kel::KeyEventSigner<Member = KeyHandle> 
         key: &KeyHandle,
     ) -> impl Future<Output = Result<(), PlatformError>> + Send;
 
+    // Stub — see PQ-007: it deletes `dh_agree` once its last P-256 seal
+    // moves to MLKEM1024-P384; behavior is unchanged until then.
     /// Perform Diffie-Hellman key agreement with a [`KeyType::HpkeP256`]
     /// key. `peer_public` is exactly the 65-byte uncompressed SEC1 point
     /// (`0x04 || x || y`, RFC 9180 §7.1.1 `SerializePublicKey`), on the
@@ -1027,6 +1066,33 @@ pub trait KeyCustody: Send + Sync + scp_kel::KeyEventSigner<Member = KeyHandle> 
         key: &KeyHandle,
         peer_public: &[u8],
     ) -> impl Future<Output = Result<SharedSecret, PlatformError>> + Send;
+
+    /// Decapsulate `enc` under a [`KeyType::HpkeMlKem1024P384`] key: run the
+    /// KEM's `Decaps` inside the custody boundary and return its 32-byte
+    /// shared secret, which enters the HPKE key schedule unchanged
+    /// (`09-security-model.md` §9.5, ADR-073 decision 7). The private key
+    /// never leaves custody; the caller passes the secret to
+    /// `scp_protocol::crypto::hpke::mlkem1024p384::custody::open_with_shared_secret`.
+    ///
+    /// `enc` is checked before the KEM runs: it is exactly 1,665 bytes and its
+    /// last 97 bytes are a valid uncompressed P-384 point. ML-KEM-1024
+    /// decapsulation rejects implicitly, so a tampered `enc` yields a secret
+    /// under which the HPKE open fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError::KeyNotFound`] if the handle is invalid.
+    /// Returns [`PlatformError::WrongKeyType`] if the handle refers to any
+    /// other key type, a signing key among them.
+    /// Returns [`PlatformError::InvalidEnc`] if `enc` is not 1,665 bytes or its
+    /// P-384 part fails validation.
+    /// Returns [`PlatformError::Unsupported`] from a custody whose store runs
+    /// no ML-KEM-1024 and holds no seed for it.
+    fn decapsulate(
+        &self,
+        key: &KeyHandle,
+        enc: &[u8],
+    ) -> impl Future<Output = Result<KemSharedSecret, PlatformError>> + Send;
 
     /// Derive a deterministic, context-scoped pseudonym (v1, non-rotatable).
     ///
@@ -2484,6 +2550,56 @@ pub(crate) fn p256_dh_agree(
     Ok(SharedSecret::new(*shared))
 }
 
+/// Checks a wire `enc` for [`KeyCustody::decapsulate`].
+///
+/// It must be exactly 1,665 bytes, whose last 97 bytes are an uncompressed
+/// P-384 point on the curve and not the point at infinity
+/// (`09-security-model.md` §9.5). Every custody and
+/// bridge uses this one check before its KEM runs or its host is called.
+///
+/// # Errors
+///
+/// [`PlatformError::InvalidEnc`] with the KEM's reason.
+pub fn mlkem1024p384_enc(
+    enc: &[u8],
+) -> Result<scp_crypto::mlkem1024p384::MlKem1024P384Enc, PlatformError> {
+    scp_crypto::mlkem1024p384::MlKem1024P384Enc::from_bytes(enc).map_err(PlatformError::InvalidEnc)
+}
+
+/// Expands a stored or generated 32-byte seed into its
+/// [`KeyType::HpkeMlKem1024P384`] key (`09-security-model.md` §9.5, "Keys
+/// from seeds").
+///
+/// # Errors
+///
+/// [`PlatformError::CustodyError`] when the seed names no key (probability
+/// below 2^-190).
+pub fn mlkem1024p384_key_from_seed(
+    seed: &[u8; 32],
+) -> Result<scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey, PlatformError> {
+    let mut owned = Zeroizing::new([0u8; 32]);
+    owned.copy_from_slice(seed);
+    scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey::from_seed(&owned)
+        .map_err(|e| PlatformError::CustodyError(format!("MLKEM1024-P384 seed: {e}")))
+}
+
+/// Decapsulates `enc` under a software [`KeyType::HpkeMlKem1024P384`] key.
+///
+/// It runs after [`mlkem1024p384_enc`] accepts `enc`, and is the shared
+/// [`KeyCustody::decapsulate`] path of every software backend, and the one
+/// function a host custody without a KEM of its own calls through its bridge.
+///
+/// # Errors
+///
+/// [`PlatformError::InvalidEnc`] when `enc` fails [`mlkem1024p384_enc`].
+pub fn mlkem1024p384_decapsulate(
+    key: &scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey,
+    enc: &[u8],
+) -> Result<KemSharedSecret, PlatformError> {
+    let enc = mlkem1024p384_enc(enc)?;
+    Ok(scp_crypto::mlkem1024p384::decapsulate(key, &enc))
+}
+
 /// Rebuilds a persisted P-256 key from its 32-byte scalar, rejecting zero and
 /// values `>= n`.
 ///
@@ -2578,17 +2694,21 @@ pub const fn refuse_key_event_mint(key_type: KeyType) -> Result<(), PlatformErro
 /// Every key type, listed through an exhaustive match so a new variant
 /// fails to compile here until every key-type byte table covers it.
 #[cfg(test)]
-pub(crate) fn all_key_types() -> [KeyType; 4] {
+pub(crate) fn all_key_types() -> [KeyType; 5] {
     let all = [
         KeyType::Ed25519,
         KeyType::P256Signing,
         KeyType::HpkeP256,
         KeyType::P256KeyEvent,
+        KeyType::HpkeMlKem1024P384,
     ];
     for t in all {
         match t {
-            KeyType::Ed25519 | KeyType::P256Signing | KeyType::HpkeP256 | KeyType::P256KeyEvent => {
-            }
+            KeyType::Ed25519
+            | KeyType::P256Signing
+            | KeyType::HpkeP256
+            | KeyType::P256KeyEvent
+            | KeyType::HpkeMlKem1024P384 => {}
         }
     }
     all
@@ -2648,7 +2768,7 @@ mod tests {
         );
         assert_eq!(
             all_key_types().map(KeyType::storage_code),
-            [0, 2, 3, 4],
+            [0, 2, 3, 4, 5],
             "the SQLite rows already on disk fix these codes"
         );
     }

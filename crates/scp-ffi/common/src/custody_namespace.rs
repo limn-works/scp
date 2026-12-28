@@ -402,6 +402,7 @@ mod tests {
             KeyType::P256Signing,
             KeyType::HpkeP256,
             KeyType::P256KeyEvent,
+            KeyType::HpkeMlKem1024P384,
         ] {
             for role in [KeyRole::Operational, KeyRole::Identity] {
                 id += 1;

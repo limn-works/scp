@@ -15,7 +15,8 @@ use tokio::sync::Notify;
 
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::traits::{
-    CustodyType, KeyCustody, KeyHandle, KeyType, Pseudonym, PublicKey, SharedSecret, Signature,
+    CustodyType, KemSharedSecret, KeyCustody, KeyHandle, KeyType, Pseudonym, PublicKey,
+    SharedSecret, Signature,
 };
 use scp_platform::{
     CustodyProbe, IndexedSignature, KeyEventSignError, KeyEventSigner, PlatformError,
@@ -241,6 +242,17 @@ impl KeyCustody for DhCountingCustody {
             return Ok(SharedSecret::new(bytes));
         }
         Ok(shared)
+    }
+
+    /// Counts as a key agreement, as `dh_agree` does, and delegates.
+    async fn decapsulate(
+        &self,
+        key: &KeyHandle,
+        enc: &[u8],
+    ) -> Result<KemSharedSecret, PlatformError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.dh_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.decapsulate(key, enc).await
     }
 
     async fn derive_pseudonym(

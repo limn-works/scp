@@ -1475,7 +1475,12 @@ fn discovery_and_provenance_coverage() {
 // and ADR-029 §2 push-wake pull), exported under those names by all three
 // native bridges. Pure coverage expansion, not a swap for the removed
 // `economy_adjust_relay_price`.
-const MIN_PARITY_OPERATIONS: usize = 114;
+//
+// Subsequently RAISED 114 -> 116 by the two MLKEM1024-P384 custody-host
+// helpers (`mlkem1024p384_public_key` / `mlkem1024p384_decapsulate`, ADR-073
+// decision 7, story PQ-005), exported by all three native bridges. Pure
+// coverage expansion, not a swap for the removed `economy_adjust_relay_price`.
+const MIN_PARITY_OPERATIONS: usize = 116;
 
 // ---------------------------------------------------------------------------
 // Ratchet meta-tests — detect weakening of enforcement

@@ -125,10 +125,12 @@ impl From<&PlatformError> for StreamSignerCustodyCategory {
             // remaining variants (`StorageError`, `AttestationError`
             // and `PushError`, which belong to sibling platform traits, and
             // `PseudonymRejected` and `NotIdentityKey`, which only pseudonym
-            // derivation returns) are not expected from `sign`, but are mapped
+            // derivation returns, and `InvalidEnc`, which only `decapsulate`
+            // returns) are not expected from `sign`, but are mapped
             // conservatively rather than panicking or leaking their carried
             // string.
             PlatformError::CustodyError(_)
+            | PlatformError::InvalidEnc(_)
             | PlatformError::PseudonymRejected(_)
             | PlatformError::NotIdentityKey
             | PlatformError::StorageError(_)

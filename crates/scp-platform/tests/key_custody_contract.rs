@@ -9,9 +9,9 @@
 
 use core::future::{Future, ready};
 use scp_platform::{
-    CustodyProbe, CustodyType, IndexedSignature, KeyCustody, KeyEventSignError, KeyEventSigner,
-    KeyHandle, KeyType, MaybeSend, PlatformError, ProbeSignature, Pseudonym, PublicKey,
-    SharedSecret, Signature, SigningChange,
+    CustodyProbe, CustodyType, IndexedSignature, KemSharedSecret, KeyCustody, KeyEventSignError,
+    KeyEventSigner, KeyHandle, KeyType, MaybeSend, PlatformError, ProbeSignature, Pseudonym,
+    PublicKey, SharedSecret, Signature, SigningChange,
 };
 
 struct Custody;
@@ -84,6 +84,14 @@ impl KeyCustody for Custody {
         _peer_public: &[u8],
     ) -> impl Future<Output = Result<SharedSecret, PlatformError>> + Send {
         ready(Err(PlatformError::Unsupported("no agreement")))
+    }
+
+    fn decapsulate(
+        &self,
+        _key: &KeyHandle,
+        _enc: &[u8],
+    ) -> impl Future<Output = Result<KemSharedSecret, PlatformError>> + Send {
+        ready(Err(PlatformError::Unsupported("no decapsulation")))
     }
 
     fn derive_pseudonym(

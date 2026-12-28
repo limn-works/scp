@@ -70,7 +70,8 @@ use scp_platform::file::FileKeyCustody;
 #[cfg(feature = "testing")]
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::traits::{
-    CustodyType, KeyCustody, KeyHandle, KeyType, Pseudonym, PublicKey, SharedSecret, Signature,
+    CustodyType, KemSharedSecret, KeyCustody, KeyHandle, KeyType, Pseudonym, PublicKey,
+    SharedSecret, Signature,
 };
 use scp_platform::{
     CustodyProbe, IndexedSignature, KeyEventSignError, KeyEventSigner, ProbeSignature,
@@ -177,6 +178,14 @@ impl KeyCustody for OpaqueInMemoryKeyCustody {
         peer_public: &[u8],
     ) -> Result<SharedSecret, PlatformError> {
         self.0.dh_agree(key, peer_public).await
+    }
+
+    async fn decapsulate(
+        &self,
+        key: &KeyHandle,
+        enc: &[u8],
+    ) -> Result<KemSharedSecret, PlatformError> {
+        self.0.decapsulate(key, enc).await
     }
 
     async fn derive_pseudonym(
@@ -854,6 +863,26 @@ impl KeyCustody for CallbackKeyCustody {
         .await
     }
 
+    async fn decapsulate(
+        &self,
+        key: &KeyHandle,
+        enc: &[u8],
+    ) -> Result<KemSharedSecret, PlatformError> {
+        let p = &*self.provider;
+        scp_ffi_common::callback_custody::decapsulate(
+            &self.registry,
+            key,
+            enc,
+            |key_id, enc| async move {
+                p.decapsulate(key_id, enc)
+                    .await
+                    .map_err(host_err("decapsulate"))
+            },
+            |key_id| host_public_key(p, key_id),
+        )
+        .await
+    }
+
     async fn derive_pseudonym(
         &self,
         key: &KeyHandle,
@@ -1148,6 +1177,19 @@ impl KeyCustody for UniffiKeyCustody {
             Self::InMemory(kc) => kc.0.dh_agree(key, peer_public).await,
             Self::Callback(kc) => kc.dh_agree(key, peer_public).await,
             Self::File(kc) => kc.dh_agree(key, peer_public).await,
+        }
+    }
+
+    async fn decapsulate(
+        &self,
+        key: &KeyHandle,
+        enc: &[u8],
+    ) -> Result<KemSharedSecret, PlatformError> {
+        match self {
+            #[cfg(feature = "testing")]
+            Self::InMemory(kc) => kc.0.decapsulate(key, enc).await,
+            Self::Callback(kc) => kc.decapsulate(key, enc).await,
+            Self::File(kc) => kc.decapsulate(key, enc).await,
         }
     }
 
@@ -20886,6 +20928,10 @@ mod tests {
             Err(Self::refuse("dh_agree"))
         }
 
+        async fn decapsulate(&self, _key_id: String, _enc: Vec<u8>) -> Result<Vec<u8>, ScpError> {
+            Err(Self::refuse("decapsulate"))
+        }
+
         async fn derive_pseudonym(
             &self,
             _key_id: String,
@@ -27382,6 +27428,13 @@ mod tests {
             })
         }
 
+        async fn decapsulate(&self, _key_id: String, _enc: Vec<u8>) -> Result<Vec<u8>, ScpError> {
+            Err(ScpError::Context {
+                msg: "decapsulate not supported by SignOnlyCustody".to_owned(),
+                code: codes::CTX_2050.to_owned(),
+            })
+        }
+
         async fn derive_pseudonym(
             &self,
             _key_id: String,
@@ -33166,6 +33219,15 @@ mod tests {
                     }
                 })?;
             Ok(scp_crypto::p256::ecdh_p256(sk, &peer).to_vec())
+        }
+
+        async fn decapsulate(&self, key_id: String, _enc: Vec<u8>) -> Result<Vec<u8>, ScpError> {
+            // This host mints no MLKEM1024-P384 key; an unknown id is not found.
+            self.key_for(&key_id)?;
+            Err(ScpError::Crypto {
+                msg: format!("key {key_id} is not an MLKEM1024-P384 key"),
+                code: codes::CRYPTO_4001.to_owned(),
+            })
         }
 
         async fn derive_pseudonym(

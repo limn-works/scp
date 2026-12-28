@@ -98,6 +98,12 @@ impl crate::KeyCustodyProvider for FakeHostProvider {
             .map_err(|e| fake_host_err(&e))
     }
 
+    async fn decapsulate(&self, key_id: String, enc: Vec<u8>) -> Result<Vec<u8>, ScpError> {
+        self.host
+            .decapsulate(&key_id, &enc)
+            .map_err(|e| fake_host_err(&e))
+    }
+
     async fn derive_pseudonym(
         &self,
         key_id: String,

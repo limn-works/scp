@@ -1,6 +1,6 @@
 //! Key custody conformance test macro.
 //!
-//! The `key_custody_conformance` macro generates 24 test cases that validate
+//! The `key_custody_conformance` macro generates 30 test cases that validate
 //! any `KeyCustody` implementation against the
 //! protocol specification (ADR-006):
 //!
@@ -63,9 +63,23 @@
 //!     wraps a running context's storage key (`05-contexts.md` §5.16.2
 //!     item 8)
 //!
+//! The MLKEM1024-P384 cases (ADR-073 decision 7, `09-security-model.md` §9.5):
+//!
+//! 26. `mlkem1024p384_decapsulate_opens_seal` — a generated
+//!     `HpkeMlKem1024P384` key has a 1,665-byte public key, and an HPKE seal to
+//!     it opens under the shared secret `decapsulate` returns for its `enc`
+//! 27. `decapsulate_refuses_other_key_types` — an Ed25519, P-256 signing and
+//!     HPKE P-256 handle are each refused with `WrongKeyType`
+//! 28. `key_event_refuses_decapsulate` — a key-event handle is refused with
+//!     `WrongKeyType`
+//! 29. `decapsulate_refuses_malformed_enc` — an `enc` of 1,664 or 1,666 bytes,
+//!     and one whose P-384 part is not a point, are refused with `InvalidEnc`
+//! 30. `destroyed_mlkem1024p384_key_refuses_decapsulate` — after a destroy,
+//!     `decapsulate` and `public_key` are `KeyNotFound`
+//!
 //! See ADR-006 in `.docs/adrs/phase-1.md` for the platform adapter design.
 
-/// Generates 25 conformance tests for a `KeyCustody` implementation.
+/// Generates 30 conformance tests for a `KeyCustody` implementation.
 ///
 /// # Arguments
 ///
@@ -151,6 +165,148 @@ macro_rules! key_custody_conformance {
                     ),
                     "dh_agree with a key-event key must be WrongKeyType, got {:?}",
                     result.map(|_| ())
+                );
+            }
+
+            #[tokio::test]
+            async fn key_event_refuses_decapsulate() {
+                let custody = $factory;
+                let handle = custody
+                    .generate_key_event_keypair()
+                    .await
+                    .expect("generate_key_event_keypair should succeed");
+                // A well-formed enc, so only the key type can refuse.
+                let enc = $crate::conformance::key_custody::test_helpers::mlkem1024p384_enc();
+                let result = custody.decapsulate(&handle, &enc).await;
+                assert!(
+                    matches!(
+                        result,
+                        Err(PlatformError::WrongKeyType {
+                            expected: KeyType::HpkeMlKem1024P384,
+                            actual: KeyType::P256KeyEvent,
+                        })
+                    ),
+                    "decapsulate with a key-event key must be WrongKeyType, got {:?}",
+                    result.map(|_| ())
+                );
+            }
+
+            #[tokio::test]
+            async fn mlkem1024p384_decapsulate_opens_seal() {
+                let custody = $factory;
+                let handle = custody
+                    .generate_keypair(KeyType::HpkeMlKem1024P384)
+                    .await
+                    .expect("generate_keypair(HpkeMlKem1024P384) should succeed");
+                let public_key = custody
+                    .public_key(&handle)
+                    .await
+                    .expect("public_key should succeed");
+                assert_eq!(
+                    public_key.as_bytes().len(),
+                    1665,
+                    "an MLKEM1024-P384 public key is 1,665 bytes"
+                );
+                let (enc, ct) =
+                    $crate::conformance::key_custody::test_helpers::mlkem1024p384_seal(
+                        public_key.as_bytes(),
+                    );
+                let shared = custody
+                    .decapsulate(&handle, &enc)
+                    .await
+                    .expect("decapsulate should succeed");
+                assert_eq!(
+                    $crate::conformance::key_custody::test_helpers::mlkem1024p384_open(
+                        &shared, &ct
+                    ),
+                    $crate::conformance::key_custody::test_helpers::MLKEM1024P384_PLAINTEXT,
+                    "the seal must open under the shared secret decapsulate returns"
+                );
+            }
+
+            #[tokio::test]
+            async fn decapsulate_refuses_other_key_types() {
+                let custody = $factory;
+                let enc = $crate::conformance::key_custody::test_helpers::mlkem1024p384_enc();
+                for key_type in [KeyType::Ed25519, KeyType::P256Signing, KeyType::HpkeP256] {
+                    let handle = custody
+                        .generate_keypair(key_type)
+                        .await
+                        .expect("generate_keypair should succeed");
+                    let result = custody.decapsulate(&handle, &enc).await;
+                    assert!(
+                        matches!(
+                            &result,
+                            Err(PlatformError::WrongKeyType {
+                                expected: KeyType::HpkeMlKem1024P384,
+                                actual,
+                            }) if *actual == key_type
+                        ),
+                        "decapsulate with a {key_type:?} key must be WrongKeyType, got {:?}",
+                        result.map(|_| ())
+                    );
+                }
+            }
+
+            #[tokio::test]
+            async fn decapsulate_refuses_malformed_enc() {
+                let custody = $factory;
+                let handle = custody
+                    .generate_keypair(KeyType::HpkeMlKem1024P384)
+                    .await
+                    .expect("generate_keypair(HpkeMlKem1024P384) should succeed");
+                let enc = $crate::conformance::key_custody::test_helpers::mlkem1024p384_enc();
+                let mut long = enc.clone();
+                long.push(0);
+                for (label, bad, len) in [("short", &enc[1..], 1664usize), ("long", &long[..], 1666)]
+                {
+                    let result = custody.decapsulate(&handle, bad).await;
+                    assert!(
+                        matches!(
+                            result,
+                            Err(PlatformError::InvalidEnc(
+                                $crate::conformance::key_custody::test_helpers::KemError::EncLength(n)
+                            )) if n == len
+                        ),
+                        "a {label} enc must be InvalidEnc, got {:?}",
+                        result.map(|_| ())
+                    );
+                }
+                let mut off_curve = enc;
+                let last = off_curve.len() - 1;
+                off_curve[last] ^= 1;
+                let result = custody.decapsulate(&handle, &off_curve).await;
+                assert!(
+                    matches!(
+                        result,
+                        Err(PlatformError::InvalidEnc(
+                            $crate::conformance::key_custody::test_helpers::KemError::P384(_)
+                        ))
+                    ),
+                    "an enc whose P-384 part is not a point must be InvalidEnc, got {:?}",
+                    result.map(|_| ())
+                );
+            }
+
+            #[tokio::test]
+            async fn destroyed_mlkem1024p384_key_refuses_decapsulate() {
+                let custody = $factory;
+                let handle = custody
+                    .generate_keypair(KeyType::HpkeMlKem1024P384)
+                    .await
+                    .expect("generate_keypair(HpkeMlKem1024P384) should succeed");
+                custody
+                    .destroy_key(&handle)
+                    .await
+                    .expect("destroy_key should succeed");
+                let enc = $crate::conformance::key_custody::test_helpers::mlkem1024p384_enc();
+                assert_key_not_found(
+                    custody.decapsulate(&handle, &enc).await.map(|_| ()),
+                    "decapsulate with a destroyed MLKEM1024-P384 key",
+                );
+                assert_key_not_found(
+                    custody.public_key(&handle).await.map(|_| ()),
+                    "public_key of a destroyed MLKEM1024-P384 key",
                 );
             }
 
@@ -1034,6 +1190,79 @@ pub mod test_helpers {
         Ok(scp_crypto::p256::P256PublicKey::from_sec1(uncompressed)?
             .to_compressed()
             .to_vec())
+    }
+
+    /// The KEM's error, which [`scp_platform::PlatformError::InvalidEnc`]
+    /// carries, for the macro's expansions in crates with no `scp-crypto`
+    /// dependency.
+    pub use scp_crypto::mlkem1024p384::KemError;
+
+    /// The plaintext [`mlkem1024p384_seal`] seals.
+    pub const MLKEM1024P384_PLAINTEXT: &[u8] = b"scp key custody conformance";
+
+    /// The `info` of the conformance seal.
+    const MLKEM1024P384_INFO: &[u8] = b"scp-key-custody-conformance";
+
+    /// Seals [`MLKEM1024P384_PLAINTEXT`] with HPKE Base mode under
+    /// MLKEM1024-P384 (`09-security-model.md` §9.5) to `public_key`, returning
+    /// the 1,665-byte `enc` and the ciphertext.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `public_key` is not a valid MLKEM1024-P384 public key or the
+    /// random source fails.
+    #[must_use]
+    #[allow(clippy::expect_used)]
+    pub fn mlkem1024p384_seal(public_key: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let recipient = scp_crypto::mlkem1024p384::MlKem1024P384PublicKey::from_bytes(public_key)
+            .expect("an MLKEM1024-P384 public key");
+        let (enc, ct) = scp_protocol::crypto::hpke::mlkem1024p384::seal(
+            &recipient,
+            MLKEM1024P384_INFO,
+            b"",
+            MLKEM1024P384_PLAINTEXT,
+        )
+        .expect("seal");
+        (enc.as_bytes().to_vec(), ct)
+    }
+
+    /// Opens a [`mlkem1024p384_seal`] ciphertext under the shared secret a
+    /// custody's `decapsulate` returned.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the AEAD tag does not verify, which a wrong shared secret
+    /// causes.
+    #[must_use]
+    #[allow(clippy::expect_used)]
+    pub fn mlkem1024p384_open(
+        shared: &scp_crypto::mlkem1024p384::KemSharedSecret,
+        ct: &[u8],
+    ) -> Vec<u8> {
+        scp_protocol::crypto::hpke::mlkem1024p384::custody::open_with_shared_secret(
+            shared,
+            MLKEM1024P384_INFO,
+            b"",
+            ct,
+        )
+        .expect("the seal opens under the custody's shared secret")
+        .to_vec()
+    }
+
+    /// A well-formed 1,665-byte `enc`, encapsulated to a fresh key outside the
+    /// custody under test.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the random source fails.
+    #[must_use]
+    #[allow(clippy::expect_used)]
+    pub fn mlkem1024p384_enc() -> Vec<u8> {
+        let key = scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey::generate()
+            .expect("an MLKEM1024-P384 key");
+        let (enc, _) =
+            scp_crypto::mlkem1024p384::encapsulate(&key.public_key()).expect("encapsulate");
+        enc.as_bytes().to_vec()
     }
 
     /// A 65-byte uncompressed SEC1 encoding (`0x04 ‖ x ‖ y`) of a point that
