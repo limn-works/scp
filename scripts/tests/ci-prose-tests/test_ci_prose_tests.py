@@ -51,6 +51,19 @@ sys.exit(0 if all(ran) else 101)
 """
 
 
+# A stand-in for ci.yml: the filter that selects each job, by the files its tests read.
+WORKFLOW = """
+jobs:
+  changes:
+    steps:
+      - id: filter
+        with:
+          filters: |
+            rust-prose-protocol: ['.docs/spec.md', '.docs/adrs/**']
+            rust-prose-testing: ['.docs/spec.md']
+"""
+
+
 def git(root: Path, *arguments: str) -> None:
     identity = ("-c", "user.name=t", "-c", "user.email=t@example.com")
     subprocess.run(["git", "-C", root, *identity, *arguments], check=True, capture_output=True)
@@ -66,8 +79,10 @@ class ProseTests(unittest.TestCase):
         self.write(".docs/spec.md", "right")
         git(self.root, "init", "-q")
         self.commit()
-        self.write(".docs/other.md", "a change to prose alone")
+        self.write(".docs/adrs/one.md", "a change to prose the tests read")
         self.commit()
+        self.workflow = self.scratch / "ci.yml"
+        self.workflow.write_text(WORKFLOW)
         self.program = self.scratch / "a-1234"
         self.program.write_text(PROGRAM)
         self.program.chmod(0o755)
@@ -123,21 +138,41 @@ class ProseTests(unittest.TestCase):
             mock.patch.object(script.snapshot, "get", get),
             mock.patch.object(script.snapshot, "download", download),
         ):
-            return self.quietly(script.run, self.root, [JOB, *others])
+            return self.quietly(script.run, self.root, self.workflow, [JOB, *others])
 
     def test_a_prose_change_runs_only_the_tests_that_read_prose(self):
         self.assertEqual(self.save(), 0)
         self.assertIn("2 tests read prose", self.saved)
         self.assertEqual((self.root / ".docs/spec.md").read_text(), "right")
-        self.write("AGENTS.md", "new")
+        self.write(".docs/adrs/one.md", "new")
         self.commit()
         status, out, err = self.run_job()
         self.assertEqual((status, out), (0, "passed=true\n"))
         self.assertIn("a::reads", err)
         self.assertNotIn("a::plain", err)
 
+    def test_a_change_no_test_reads_runs_none_and_needs_no_archive(self):
+        self.write(".docs/other.md", "new")
+        self.commit()
+        with mock.patch.object(script, "find", side_effect=AssertionError("spent an API request")):
+            status, out, err = self.run_job("rust-test-prose-testing")
+        self.assertEqual((status, out), (0, "passed=true\n"))
+        self.assertNotIn("a::reads", err)
+        self.assertNotIn("compiling the tests instead", err)
+
+    def test_the_real_filter_of_each_job_can_be_read(self):
+        workflow = ROOT / ".github/workflows/ci.yml"
+        for job, path in ((JOB, ".docs/specs/25-test-vectors.md"), ("rust-test-prose-testing", ".docs/adrs/a.md")):
+            self.assertTrue(script.reads_a_change(workflow, job, [path]))
+            self.assertFalse(script.reads_a_change(workflow, job, [".docs/lessons/a.md"]))
+
     def test_one_job_without_an_archive_leaves_every_job_to_compile(self):
         self.save()
+        # Two commits, so that the last one edits the file both jobs read and leaves it right.
+        self.write(".docs/spec.md", "wrong")
+        self.commit()
+        self.write(".docs/spec.md", "right")
+        self.commit()
         status, out, err = self.run_job("rust-test-prose-testing")
         self.assertEqual((status, out), (0, "passed=false\n"))
         self.assertIn("a::reads", err)
@@ -157,7 +192,7 @@ class ProseTests(unittest.TestCase):
                 self.commit()
                 self.assertEqual(self.run_job()[:2], (0, "passed=false\n"))
                 # Nor does a prose change on top of it, whose files no archive holds.
-                self.write("AGENTS.md", "new")
+                self.write(".docs/adrs/one.md", "new")
                 self.commit()
                 self.assertEqual(self.run_job()[:2], (0, "passed=false\n"))
                 git(self.root, "reset", "-q", "--hard", "HEAD~2")
