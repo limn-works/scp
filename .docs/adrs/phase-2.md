@@ -658,7 +658,7 @@ pub struct OutletInterface {
 
    - **`expose_outlet(context: &ContextHandle, outlet_id: &OutletId, to_context: &ContextId) -> Result<OutletInterface, OutletError>`**: Initiates an outlet interface proposal from the source context. Requires admin capability.
    - **`accept_outlet_interface(context: &ContextHandle, interface: &OutletInterface) -> Result<(), OutletError>`**: Target context accepts the interface. Requires admin capability. Both `approved_by_source` and `approved_by_target` must be true before calls are permitted.
-   - **`invoke_cross_context(source_context: &ContextHandle, interface: &OutletInterface, input: serde_json::Value, invoker_did: &[u8; 32]) -> Result<serde_json::Value, OutletError>`**: Invokes an outlet across context boundaries. Source context governance checks outbound. Target context governance checks inbound. Both event logs record the call with provenance.
+   - **Cross-context invocation**: an outlet call across context boundaries runs only as the cross-context saga (`06-cross-context-communication.md` §6.2.4), unary or streaming. Source context governance checks outbound at Prepare-A. Target context governance checks inbound at Prepare-B. Both event logs record the call with provenance.
    - Rate limiting enforced per interface.
 
 7. **Stateful outlet sessions (spec section 6.2.1):**
@@ -688,7 +688,7 @@ pub struct OutletSession {
 | `mod.rs` | Module root, `OutletId` type, re-exports |
 | `registry.rs` | `OutletRegistration`, outlet storage per context, `register_outlet`, `update_outlet`, `verify_outlet` |
 | `invoke.rs` | `invoke_outlet`, input/output schema validation, outlet dispatch |
-| `interface.rs` | `OutletInterface`, `expose_outlet`, `accept_outlet_interface`, `invoke_cross_context`, rate limiting |
+| `interface.rs` | `OutletInterface`, `expose_outlet`, `accept_outlet_interface`, rate limiting |
 | `session.rs` | `OutletSession`, `create_session`, `invoke_session`, TTL cleanup task |
 | `schema.rs` | JSON Schema validation helpers, MCP compatibility utilities |
 | `lifecycle.rs` | `OutletRequest`, `OutletResponse`, `OutletCancel`, `OutletStatus`, timeout management, cancellation handling |
