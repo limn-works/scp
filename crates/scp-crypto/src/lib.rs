@@ -12,6 +12,15 @@
 //!   RFC 10073 (§9.5 "Composite signature").
 //! - [`mlkem1024p384`]: the MLKEM1024-P384 KEM of draft-ietf-hpke-pq-05
 //!   (§9.5 "HPKE").
+//! - [`slh_dsa`]: SLH-DSA-SHA2-192s (FIPS 205), the recovery-key signature
+//!   (§9.5 "Recovery signature").
+//! - [`signature_context`]: the [`SignatureContext`] every signing function
+//!   takes, one per kind of signing key (§9.5).
+//! - [`seed`]: the 32-byte seeds identity keys derive from (§9.5 "Keys from
+//!   seeds").
+//! - [`key_id`]: the `key_id` that names a signing key (§9.5 "`key_id`").
+//! - [`signature_field`]: the 4,732-byte signature field (§9.5 "The
+//!   signature field").
 //! - [`pseudonym`]: the software-custody pseudonym derivation (§9.10.4).
 //! - [`custody`]: the typed [`CustodyFailure`] a failed custody call carries.
 //! - [`signer`]: the curve-neutral [`ScpSigner`] trait and its object-safe
@@ -23,15 +32,21 @@
 
 pub mod composite;
 pub mod custody;
+pub mod key_id;
 pub mod mlkem1024p384;
 pub mod mlkem768;
 pub mod p256;
 pub mod p384;
 pub mod pseudonym;
+pub mod seed;
+pub mod signature_context;
+pub mod signature_field;
 pub mod signer;
+pub mod slh_dsa;
 pub mod webpush;
 
 pub use custody::{CustodyFailure, CustodyFailureKind};
+pub use signature_context::SignatureContext;
 #[cfg(any(test, feature = "testing"))]
 pub use signer::LocalEd25519Signer;
 pub use signer::{DynScpSigner, ScpSigner, SigAlg, SignError, SignFuture};

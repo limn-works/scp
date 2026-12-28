@@ -158,6 +158,7 @@ deny = [
         "openmls_rust_crypto",
     ], reason = "P-384 arithmetic stays in scp-crypto" },
     { crate = "ml-dsa", wrappers = ["scp-crypto"], reason = "ML-DSA arithmetic stays in scp-crypto (09-security-model.md §9.5, Composite signature)" },
+    { crate = "slh-dsa", wrappers = ["scp-crypto"], reason = "SLH-DSA arithmetic stays in scp-crypto (09-security-model.md §9.5, Recovery signature)" },
     { crate = "libcrux-ml-kem", wrappers = [
         "scp-crypto",
         # libcrux-kem reaches it only as the hpke-rs-libcrux test oracle's KEM.

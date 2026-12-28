@@ -131,6 +131,10 @@ p384
 pastey
 percent-encoding
 pin-project-lite
+# pkcs8 0.11.0, through slh-dsa (scp-crypto's SLH-DSA-SHA2-192s, 09-security-model.md
+# §9.5 "Recovery signature"), whose `alloc` encoders import it: DER key encoding
+# over der and spki, which this list already holds. It does no I/O.
+pkcs8
 pkg-config
 polyval
 portable-atomic
@@ -187,6 +191,10 @@ sha2
 shake
 shlex
 signature
+# slh-dsa 0.2.0, the edge scp-protocol -> scp-crypto -> slh-dsa: the RustCrypto
+# FIPS 205 SLH-DSA-SHA2-192s of the recovery-key signature (09-security-model.md
+# §9.5, ADR-073 decision 2). #![no_std]; hashing and tree arithmetic, no I/O.
+slh-dsa
 smallvec
 spki
 sponge-cursor

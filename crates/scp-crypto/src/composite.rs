@@ -60,6 +60,7 @@ use crate::p384::{
     P384Error, P384PublicKey, P384Scalar, SCALAR_LEN, UNCOMPRESSED_POINT_LEN, sign_low_s_der,
     verify_low_s_strict_der,
 };
+use crate::signature_context::SignatureContext;
 
 /// Length of the ML-DSA-87 part of a public key.
 pub const MLDSA87_PUBLIC_KEY_LEN: usize = 2592;
@@ -129,6 +130,10 @@ pub enum CompositeError {
     /// A context string was longer than [`MAX_CONTEXT_LEN`] bytes.
     #[error("composite context string must be at most {MAX_CONTEXT_LEN} bytes, got {0}")]
     ContextTooLong(usize),
+    /// The context was [`SignatureContext::Recovery`], which only an
+    /// SLH-DSA-SHA2-192s key signs under (§9.5 "Recovery signature").
+    #[error("the recovery context belongs to SLH-DSA-SHA2-192s, not the composite")]
+    RecoveryContext,
     /// A signature's length leaves no room for a DER of 8 to 104 bytes after
     /// the ML-DSA-87 part.
     #[error("composite signature length {0} is outside the accepted range")]
@@ -311,20 +316,20 @@ impl CompositeSigningKey {
     }
 
     /// Signs `message` under `context` (RFC 10073 §3.2). An MLS-layer
-    /// signature passes the empty context, and a signature over a §9.5.1
-    /// preimage the context string of the signing key's role (§9.5). The
-    /// P-384 part carries the low `s`.
+    /// signature passes [`SignatureContext::MlsSignContent`], and a signature
+    /// over a §9.5.1 preimage the context of the signing key's role (§9.5).
+    /// The P-384 part carries the low `s`.
     ///
     /// # Errors
     ///
-    /// [`CompositeError::ContextTooLong`] when `context` exceeds 255 bytes, and
-    /// [`CompositeError::SigningFailed`] when either algorithm fails.
+    /// [`CompositeError::RecoveryContext`] for [`SignatureContext::Recovery`],
+    /// and [`CompositeError::SigningFailed`] when either algorithm fails.
     pub fn sign(
         &self,
         message: &[u8],
-        context: &[u8],
+        context: SignatureContext,
     ) -> Result<CompositeSignature, CompositeError> {
-        let m_prime = message_representative(message, context)?;
+        let m_prime = message_representative(message, composite_context(context)?)?;
         // `expanded_key` is the boxed FIPS 204 key `SigningKey` signs with;
         // only it takes a context string and a caller's random source.
         let mldsa = self
@@ -360,7 +365,8 @@ impl CompositeSignature {
     }
 }
 
-/// Verifies a composite signature over `message` under `context` (§9.5).
+/// Verifies a composite signature over `message` under `context`, the context
+/// of the role the verifier resolved `key` in (§9.5).
 ///
 /// It accepts the signature only when the ML-DSA-87 part verifies, the DER of
 /// the P-384 part is the one DER encoding of its `(r, s)` with no byte after
@@ -368,11 +374,54 @@ impl CompositeSignature {
 ///
 /// # Errors
 ///
-/// [`CompositeError::ContextTooLong`], [`CompositeError::SignatureLength`],
+/// [`CompositeError::RecoveryContext`], [`CompositeError::SignatureLength`],
 /// [`CompositeError::MlDsaRejected`], [`CompositeError::MalformedDer`],
 /// [`CompositeError::HighS`], [`CompositeError::P384Rejected`], or
 /// [`CompositeError::P384`] when a DER integer is zero or not below `n`.
 pub fn verify(
+    key: &CompositePublicKey,
+    message: &[u8],
+    context: SignatureContext,
+    signature: &[u8],
+) -> Result<(), CompositeError> {
+    verify_under(key, message, composite_context(context)?, signature)
+}
+
+/// Verifies a composite signature under a context string given as bytes.
+///
+/// It serves a published vector whose context §9.5 does not register (RFC
+/// 10073 Appendix E). Test support only: every SCP verifier calls [`verify`].
+///
+/// # Errors
+///
+/// As [`verify`], with [`CompositeError::ContextTooLong`] in place of
+/// [`CompositeError::RecoveryContext`].
+#[cfg(any(test, feature = "testing"))]
+pub fn verify_with_context_bytes(
+    key: &CompositePublicKey,
+    message: &[u8],
+    context: &[u8],
+    signature: &[u8],
+) -> Result<(), CompositeError> {
+    verify_under(key, message, context, signature)
+}
+
+/// The context bytes of a composite signature: every registered context but
+/// the recovery one.
+const fn composite_context(context: SignatureContext) -> Result<&'static [u8], CompositeError> {
+    match context {
+        SignatureContext::Recovery => Err(CompositeError::RecoveryContext),
+        SignatureContext::MlsSignContent
+        | SignatureContext::Leaf
+        | SignatureContext::Root
+        | SignatureContext::Active
+        | SignatureContext::Host
+        | SignatureContext::Participation => Ok(context.as_bytes()),
+    }
+}
+
+/// [`verify`] under context bytes.
+fn verify_under(
     key: &CompositePublicKey,
     message: &[u8],
     context: &[u8],
@@ -429,11 +478,11 @@ mod tests {
     type BoxError = Box<dyn std::error::Error>;
     type TestResult = Result<(), BoxError>;
 
-    /// The context string of an MLS-layer signature: empty (§9.5).
-    const MLS_CONTEXT: &[u8] = b"";
+    /// The context of an MLS-layer signature: empty (§9.5).
+    const MLS_CONTEXT: SignatureContext = SignatureContext::MlsSignContent;
 
-    /// The context string of an MLS leaf key's §9.5.1 signature (§9.5).
-    const LEAF_CONTEXT: &[u8] = b"SCP-LEAF-SIGNATURE-V1";
+    /// The context of an MLS leaf key's §9.5.1 signature (§9.5).
+    const LEAF_CONTEXT: SignatureContext = SignatureContext::Leaf;
 
     /// Vector 153's message `m` (RFC 10073 Appendix E).
     const VECTOR_153_M: &[u8] = b"The quick brown fox jumps over the lazy dog.";
@@ -650,25 +699,57 @@ mod tests {
         Ok(())
     }
 
-    /// PQ-003 criterion 3: a signature under one context string fails under
-    /// another, and an MLS signature does not verify as a leaf signature.
+    /// PQ-003 criterion 3 and PQ-010 criterion 6: a signature under each
+    /// composite context verifies under that context alone. Under each other
+    /// composite context its ML-DSA-87 part fails, and the recovery context is
+    /// refused before any check, so an MLS signature does not verify as a leaf
+    /// signature and a root signature not as an `#active` one.
     #[test]
-    fn verify_rejects_other_context() -> TestResult {
+    fn verify_rejects_every_other_context() -> TestResult {
         let key = CompositeSigningKey::generate()?;
         let public = key.public_key();
-        let signature = key.sign(b"message", LEAF_CONTEXT)?.into_bytes();
-        verify(&public, b"message", LEAF_CONTEXT, &signature)?;
-        for other in [MLS_CONTEXT, b"SCP-LEAF-SIGNATURE-V2".as_slice()] {
-            assert_eq!(
-                verify(&public, b"message", other, &signature),
-                Err(CompositeError::MlDsaRejected)
-            );
+        let composite_contexts = SignatureContext::ALL
+            .into_iter()
+            .filter(|context| *context != SignatureContext::Recovery);
+        for signed_under in composite_contexts {
+            let signature = key.sign(b"message", signed_under)?.into_bytes();
+            verify(&public, b"message", signed_under, &signature)?;
+            for other in SignatureContext::ALL {
+                let expected = match other {
+                    _ if other == signed_under => continue,
+                    SignatureContext::Recovery => CompositeError::RecoveryContext,
+                    _ => CompositeError::MlDsaRejected,
+                };
+                assert_eq!(
+                    verify(&public, b"message", other, &signature),
+                    Err(expected),
+                    "signed under {signed_under:?}, verified under {other:?}"
+                );
+            }
         }
+        // A context one byte away from a registered one fails too.
+        let signature = key.sign(b"message", LEAF_CONTEXT)?.into_bytes();
+        assert_eq!(
+            verify_with_context_bytes(&public, b"message", b"SCP-LEAF-SIGNATURE-V2", &signature),
+            Err(CompositeError::MlDsaRejected)
+        );
+        Ok(())
+    }
+
+    /// The composite signs under no recovery context (§9.5 "Recovery
+    /// signature": only an SLH-DSA-SHA2-192s key signs under it).
+    #[test]
+    fn sign_refuses_recovery_context() -> TestResult {
+        let key = CompositeSigningKey::generate()?;
+        assert_eq!(
+            key.sign(b"message", SignatureContext::Recovery),
+            Err(CompositeError::RecoveryContext)
+        );
         Ok(())
     }
 
     /// A signature of a length no DER fits is refused before any parse, and a
-    /// context string over 255 bytes is refused by both signer and verifier.
+    /// context string over 255 bytes is refused by the verifier.
     #[test]
     fn verify_rejects_lengths_and_long_contexts() -> TestResult {
         let key = CompositeSigningKey::generate()?;
@@ -688,14 +769,13 @@ mod tests {
         );
         let context = [0u8; MAX_CONTEXT_LEN + 1];
         assert_eq!(
-            key.sign(b"message", &context),
+            verify_with_context_bytes(&public, b"message", &context, &signature),
             Err(CompositeError::ContextTooLong(256))
         );
         assert_eq!(
-            verify(&public, b"message", &context, &signature),
-            Err(CompositeError::ContextTooLong(256))
+            verify_with_context_bytes(&public, b"message", &context[..MAX_CONTEXT_LEN], &signature),
+            Err(CompositeError::MlDsaRejected)
         );
-        key.sign(b"message", &context[..MAX_CONTEXT_LEN])?;
         Ok(())
     }
 

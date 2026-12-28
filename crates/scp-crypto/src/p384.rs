@@ -178,6 +178,53 @@ impl P384Scalar {
     }
 }
 
+/// Length of the HKDF output the composite key's P-384 scalar reduces from
+/// (§9.5 "Keys from seeds": `p384_input`, 56 bytes).
+pub(crate) const WIDE_SCALAR_INPUT_LEN: usize = 56;
+
+/// The P-384 group order minus one, `n − 1`, as a 448-bit integer: the
+/// modulus of the FIPS 186-5 A.2.1 reduction in [`reduce_wide_scalar`].
+///
+/// `n = FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF
+/// 581A0DB248B0A77AECEC196ACCC52973` (SEC 2 §2.5.1).
+const N_MINUS_ONE_448: ::p384::elliptic_curve::bigint::NonZero<
+    ::p384::elliptic_curve::bigint::U448,
+> = ::p384::elliptic_curve::bigint::NonZero::<::p384::elliptic_curve::bigint::U448>::from_be_hex(
+    "0000000000000000\
+     FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF\
+     581A0DB248B0A77AECEC196ACCC52972",
+);
+
+/// The FIPS 186-5 A.2.1 reduction of §9.5 "Keys from seeds":
+/// `d = (int(p384_input) mod (n − 1)) + 1`, where `int` reads the 56 bytes
+/// big-endian. The input carries 64 bits more than `n`, so the bias from
+/// uniform is below 2^-64, and `d` lies in `[1, n − 1]` for every input.
+///
+/// Returns `d` as 48 big-endian bytes. Wiped: the `U448` and `U384`
+/// intermediates and the encoded result; the stack copies the bigint
+/// arithmetic makes are not.
+pub(crate) fn reduce_wide_scalar(
+    input: &zeroize::Zeroizing<[u8; WIDE_SCALAR_INPUT_LEN]>,
+) -> zeroize::Zeroizing<[u8; SCALAR_LEN]> {
+    use ::p384::elliptic_curve::bigint::{U384, U448};
+    use zeroize::Zeroize;
+
+    let mut wide = U448::from_be_slice(input.as_ref());
+    let mut reduced = wide.rem(&N_MINUS_ONE_448);
+    wide.zeroize();
+    // `reduced < n − 1 < 2^384`, so truncating to 384 bits is exact.
+    let mut narrow: U384 = reduced.resize();
+    reduced.zeroize();
+    let mut d = narrow.wrapping_add(&U384::ONE);
+    narrow.zeroize();
+    let mut encoded = d.to_be_bytes();
+    d.zeroize();
+    let mut out = zeroize::Zeroizing::new([0u8; SCALAR_LEN]);
+    out.copy_from_slice(encoded.as_ref());
+    encoded.zeroize();
+    out
+}
+
 /// `ECDH(scalar, peer)`: the 48-byte x-coordinate of `scalar · peer`
 /// (`ElementToSharedSecret` of draft-irtf-cfrg-concrete-hybrid-kems-04 §3.1.1).
 /// `peer` is a [`P384PublicKey`], so it passed point validation (§9.5 "Key
