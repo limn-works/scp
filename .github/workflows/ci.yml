@@ -7709,7 +7709,19 @@ jobs:
       # Pinned to a compatible range so a breaking upstream release cannot red
       # one required status check, matching a pytest pin in sdk-coverage.
       - run: pip install --require-hashes -r .github/requirements/pyyaml.txt
-      - run: bash scripts/tests/ci-gate/run-tests.sh --group rest
+      # One after another the three took 141 s, and each uses one of the four cores.
+      - name: Run the ci-gate assertions beside the two longest script suites
+        run: |
+          bash scripts/tests/ci-crate-snapshot/run-tests.sh > "$RUNNER_TEMP/ci-crate-snapshot.log" 2>&1 &
+          crate_snapshot=$!
+          bash scripts/tests/ci-await-artifact/run-tests.sh > "$RUNNER_TEMP/ci-await-artifact.log" 2>&1 &
+          await_artifact=$!
+          status=0
+          bash scripts/tests/ci-gate/run-tests.sh --group rest || status=1
+          wait "$crate_snapshot" || status=1
+          wait "$await_artifact" || status=1
+          cat "$RUNNER_TEMP/ci-crate-snapshot.log" "$RUNNER_TEMP/ci-await-artifact.log"
+          exit "$status"
       # A ci-gate assertion pins every release.yml job that uploads a
       # `-signed` artifact — sign-apple, sign-windows and sign-maven — to
       # running scripts/assert-nonempty-signing-set.sh before that upload.
@@ -7724,11 +7736,9 @@ jobs:
       - run: bash scripts/tests/ci-retry-hung-jobs/run-tests.sh
       # The criterion that decides whether the native-c-* jobs run.
       - run: bash scripts/tests/native-c-lock-change/run-tests.sh
-      - run: bash scripts/tests/ci-await-artifact/run-tests.sh
       - run: bash scripts/tests/ci-date-by-content/run-tests.sh
       - run: bash scripts/tests/ci-rustdoc-half/run-tests.sh
       - run: bash scripts/tests/ci-tested-commit/run-tests.sh
-      - run: bash scripts/tests/ci-crate-snapshot/run-tests.sh
       - run: bash scripts/tests/ci-prose-tests/run-tests.sh
       # Jobs rust-build, python-wheels, python-wheels-linux, typescript-napi,
       # swift-xcframework, kotlin-aar and cbindgen of build-matrix.yml upload each
