@@ -201,7 +201,7 @@ fn seed(text: &str) -> Result<Zeroizing<[u8; SEED_LEN]>, BoxError> {
 /// verifies.
 #[test]
 fn vector_158_composite_key_from_seed() -> TestResult {
-    let key = CompositeSeed::from_bytes(&seed(VECTOR_158_SEED)?).signing_key()?;
+    let key = CompositeSeed::from_bytes(&seed(VECTOR_158_SEED)?)?.signing_key()?;
     let public = key.public_key();
     assert_eq!(hex::encode(public.as_bytes()), VECTOR_158_PUBLIC_KEY);
     let signature = key.sign(M, SignatureContext::Active)?;
@@ -212,7 +212,7 @@ fn vector_158_composite_key_from_seed() -> TestResult {
 /// PQ-010 criterion 3: Vector 159's seed derives Vector 159's recovery key.
 #[test]
 fn vector_159_recovery_key_from_seed() -> TestResult {
-    let key = RecoverySeed::from_bytes(&seed(VECTOR_159_SEED)?).signing_key();
+    let key = RecoverySeed::from_bytes(&seed(VECTOR_159_SEED)?)?.signing_key();
     assert_eq!(
         hex::encode(key.public_key().as_bytes()),
         VECTOR_159_PUBLIC_KEY

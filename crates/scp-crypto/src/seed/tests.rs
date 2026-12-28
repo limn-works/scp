@@ -10,27 +10,32 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
 
-/// PQ-010 criterion 7: each seed type wipes its bytes on drop. The marker
-/// comes from `#[derive(ZeroizeOnDrop)]`, which writes the wiping `Drop`;
-/// the crate docs hold the `compile_fail` tests for `Debug` and `Serialize`.
+/// PQ-010 criterion 7: each seed type wipes its bytes on drop. Its own `Drop`
+/// writes the wipe and the marker states it; the crate docs hold the
+/// `compile_fail` tests for `Debug`, `Zeroize` and `Serialize`.
 #[test]
 fn seed_types_zeroize_on_drop() {
     assert_zeroize_on_drop::<CompositeSeed>();
     assert_zeroize_on_drop::<RecoverySeed>();
 }
 
-/// `zeroize` on a seed overwrites the bytes it holds, the call its `Drop`
-/// makes.
+/// `from_bytes` refuses the all-zero seed, which a wiped or never-filled
+/// buffer holds and whose keys anyone can derive.
 #[test]
-fn zeroize_clears_the_seed_bytes() {
-    let bytes = Zeroizing::new([0xa5; SEED_LEN]);
-    let mut composite = CompositeSeed::from_bytes(&bytes);
-    let mut recovery = RecoverySeed::from_bytes(&bytes);
-    assert_eq!(composite.as_bytes(), &[0xa5; SEED_LEN]);
-    composite.zeroize();
-    recovery.zeroize();
-    assert_eq!(composite.as_bytes(), &[0u8; SEED_LEN]);
-    assert_eq!(recovery.as_bytes(), &[0u8; SEED_LEN]);
+fn from_bytes_refuses_the_all_zero_seed() {
+    let zero = Zeroizing::new([0u8; SEED_LEN]);
+    assert!(matches!(
+        CompositeSeed::from_bytes(&zero),
+        Err(SeedError::AllZero)
+    ));
+    assert!(matches!(
+        RecoverySeed::from_bytes(&zero),
+        Err(SeedError::AllZero)
+    ));
+    let mut one = [0u8; SEED_LEN];
+    one[SEED_LEN - 1] = 1;
+    assert!(CompositeSeed::from_bytes(&Zeroizing::new(one)).is_ok());
+    assert!(RecoverySeed::from_bytes(&Zeroizing::new(one)).is_ok());
 }
 
 /// A drawn seed derives a key that signs and verifies, one seed derives one
@@ -40,7 +45,7 @@ fn generated_seeds_derive_working_keys() -> TestResult {
     let seed = CompositeSeed::generate()?;
     let key = seed.signing_key()?;
     assert_eq!(key.public_key(), seed.signing_key()?.public_key());
-    let stored = CompositeSeed::from_bytes(&Zeroizing::new(*seed.as_bytes()));
+    let stored = CompositeSeed::from_bytes(&Zeroizing::new(*seed.as_bytes()))?;
     assert_eq!(stored.signing_key()?.public_key(), key.public_key());
     assert_ne!(
         CompositeSeed::generate()?.signing_key()?.public_key(),

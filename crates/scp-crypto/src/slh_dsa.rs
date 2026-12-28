@@ -123,7 +123,10 @@ impl SlhDsaPublicKey {
 /// `slh_dsa::SigningKey` wipes `SK.seed` and `SK.prf` in its own `Drop` (its
 /// `zeroize` feature), and the key is boxed, so moving this value copies a
 /// pointer. Building the key leaves stack copies of the seeds that no `Drop`
-/// reaches. The type implements neither `Debug`, `Clone` nor `Serialize`, and
+/// reaches, and so does signing: the library holds the WOTS+ and FORS chain
+/// secrets it derives from `SK.seed` on the stack, and the HMAC-SHA-512 state
+/// keyed by `SK.prf` that computes the message randomizer, and wipes none of
+/// them. The type implements neither `Debug`, `Clone` nor `Serialize`, and
 /// no method returns its secret bytes.
 pub struct SlhDsaSigningKey {
     key: Box<SigningKey<Sha2_192s>>,
