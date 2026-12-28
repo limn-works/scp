@@ -350,7 +350,7 @@ fn release_caller_windows(
 ///    per-call amount rejects BEFORE any Class-S consume — velocity and the
 ///    hard rate limit are refunded and no nonce / budget / counter capacity is
 ///    spent.
-/// 2. [`CounterVerdict::consume_on`] — the counter-bearing caps (`max_calls` /
+/// 2. [`consume_caveat_counters`] — the counter-bearing caps (`max_calls` /
 ///    `amount_max_cumulative` / `rate_window`) of the invocation token and of
 ///    every ancestor in its chain that carries one (spec 07 §7.3.8 "Caveat
 ///    counters"), staged all-or-nothing on copies. Written as a Class-S mutation
@@ -593,14 +593,8 @@ pub async fn reserve_outlet_economy(
                     let caveats = match (caveat_binding, path) {
                         (_, ReservePath::CrossContextCaller { .. }) => CaveatLayer::run_at_target(),
                         (Some(binding), ReservePath::SameContext { .. }) => {
-                            let (counters, chain_staged) = CounterVerdict::consume_on(
-                                &counter_records,
-                                &binding.ucan_cid,
-                                &binding.caveats,
-                                &binding.ancestors,
-                                cost,
-                                now_secs,
-                            );
+                            let (counters, chain_staged) =
+                                consume_caveat_counters(&counter_records, binding, cost, now_secs);
                             staged = chain_staged;
                             // The §7.3.8 synchronous local caveat check, for
                             // the guard's value layer; it consumes nothing.
@@ -2314,6 +2308,34 @@ pub async fn settle_outlet_economy(
 // ---------------------------------------------------------------------------
 // §7.3.8 value-caveat counter enforcement (reserve-phase helpers)
 // ---------------------------------------------------------------------------
+
+/// Stages one invocation's consume on the counters of the binding's token and
+/// of every capped ancestor (spec 07 §7.3.8 "Caveat counters": a cap bounds
+/// its token's subtree), through the guard's counter verdict.
+///
+/// **All-or-nothing.** The consume runs on copies of `records`; the staged
+/// records come back only when every level admits, and the caller writes
+/// them inside a `commit_class_s_keep`-family closure (ADR-049 §9) only once
+/// every other layer admits too, so a coalesce-window crash cannot
+/// un-consume a cap. A refusal at any level stages nothing.
+fn consume_caveat_counters(
+    records: &HashMap<String, scp_protocol::trust::caveat_counters::CaveatCounters>,
+    binding: &InvocationCaveatBinding,
+    action_cost: Amount,
+    now_secs: u64,
+) -> (
+    CounterVerdict,
+    Vec<(String, scp_protocol::trust::caveat_counters::CaveatCounters)>,
+) {
+    CounterVerdict::consume_on(
+        records,
+        &binding.ucan_cid,
+        &binding.caveats,
+        &binding.ancestors,
+        action_cost,
+        now_secs,
+    )
+}
 
 /// Runs the invocation guard (spec §7.3.8 "The invocation guard") for the
 /// reserve over the verdicts the reserve computed: the value-caveat verdict and
