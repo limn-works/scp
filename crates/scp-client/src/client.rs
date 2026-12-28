@@ -52,11 +52,12 @@ use scp_protocol::envelope::outer::{BlobTtl, OuterEnvelope};
 #[cfg(any(test, feature = "testing"))]
 use scp_protocol::node::NodeListPointer;
 use scp_protocol::node::{AcceptedNodeList, Refresh};
-use scp_relay_client::{ClientMessage, RelayMessage};
+use scp_relay_client::{ClientMessage, NodeEvent, RelayMessage};
 use serde::{Deserialize, Serialize};
 use tls_codec::Serialize as TlsSerialize;
 use zeroize::Zeroizing;
 
+use crate::catch_up::{CatchUp, PageAnswer, hex_routing_id};
 use crate::context::PerContextState;
 use crate::crypto_state::{ContextCryptoState, Inbound, RecvChannel, SenderKeyDistribution};
 use crate::error::ClientError;
@@ -315,6 +316,10 @@ pub struct ScpClient {
     /// The embedder's timer, which times each node-list page and paces the
     /// cadence.
     timer: Arc<dyn NodeListTimer>,
+    /// The reconnect catch-up: the read mark per routing ID and the page
+    /// walks in flight (`09-security-model.md` §9.10.2, "The page walk").
+    /// The marks persist per context under [`Self::CATCH_UP_KEY_PREFIX`].
+    catch_up: CatchUp,
 }
 
 impl ScpClient {
@@ -401,6 +406,7 @@ impl ScpClient {
             node_inbox,
             node_list,
             timer: config.timer,
+            catch_up: CatchUp::default(),
         };
         client.restore_from_storage()?;
         if let NodeListReading::Pointer(reader) = &client.node_list {
@@ -1171,16 +1177,98 @@ impl ScpClient {
     }
 
     /// Re-drives a `SUBSCRIBE` for every routing id this client tracks — its local
-    /// pseudonym and each context's shared announcement channel.
+    /// pseudonym and each context's shared announcement channel — and starts the
+    /// reconnect catch-up walk of each (`09-security-model.md` §9.10.2, "The page
+    /// walk").
     ///
     /// The embedder MUST call this after the relay sink reconnects/resumes: because
     /// entry-time [`Self::subscribe`] is best-effort (it never fails context entry),
     /// a subscription enqueued while the sink was closed was silently dropped, and
-    /// this is how the client re-establishes delivery. Idempotent and best-effort —
-    /// safe to call any time the sink is (re)opened.
-    pub fn resubscribe_all(&self) {
-        for routing_id in self.routing_index.keys() {
-            self.subscribe(*routing_id);
+    /// this is how the client re-establishes delivery. The walk of a routing ID
+    /// sends `QUERY` pages of 1,000 from its persisted read mark less 5 seconds, or
+    /// from the first stored blob when it holds none, and
+    /// [`Self::handle_relay_frame`] drives each later page; a walk already in
+    /// flight restarts. Idempotent and best-effort — safe to call any time the sink
+    /// is (re)opened.
+    pub fn resubscribe_all(&mut self) {
+        let routing_ids: Vec<[u8; 32]> = self.routing_index.keys().copied().collect();
+        for routing_id in routing_ids {
+            self.subscribe(routing_id);
+            let query = self.catch_up.start(routing_id);
+            if !self.send_query(&query) {
+                self.catch_up.abandon(&routing_id);
+            }
+        }
+    }
+
+    /// Sends a catch-up `QUERY`, and returns whether the sink took it.
+    fn send_query(&self, query: &ClientMessage) -> bool {
+        query
+            .to_bytes()
+            .is_ok_and(|frame| self.relay_sink.send(frame).is_ok())
+    }
+
+    /// The routing IDs the index holds for `context_id`.
+    fn context_routing_ids(&self, context_id: &str) -> Vec<[u8; 32]> {
+        self.routing_index
+            .iter()
+            .filter(|(_, owner)| owner.as_str() == context_id)
+            .map(|(routing_id, _)| *routing_id)
+            .collect()
+    }
+
+    /// Writes the read marks of `context_id`'s routing IDs to storage.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::StorageBackend`] when the write fails. The live marks
+    /// stay raised; the stored ones stay lower, so a walk after a restart
+    /// re-reads blobs and skips none.
+    fn persist_read_marks(&self, context_id: &str) -> Result<(), ClientError> {
+        if !self.contexts.contains_key(context_id) {
+            return Ok(());
+        }
+        let record = self.catch_up.encode(&self.context_routing_ids(context_id));
+        self.storage
+            .put(&Self::catch_up_key(context_id), record)
+            .map_err(|e| {
+                ClientError::StorageBackend(format!(
+                    "persisting read marks for context '{context_id}': {e}"
+                ))
+            })
+    }
+
+    /// Applies a terminal answer to a catch-up page at `routing_id`: sends the
+    /// next page, or ends the walk and persists the raised mark.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::CatchUpPageFailed`] when the page failed, and
+    /// [`ClientError::StorageBackend`] when the raised mark cannot be written.
+    fn apply_page_answer(
+        &mut self,
+        routing_id: [u8; 32],
+        answer: PageAnswer,
+    ) -> Result<(), ClientError> {
+        match answer {
+            PageAnswer::Next(query) => {
+                if !self.send_query(&query) {
+                    self.catch_up.abandon(&routing_id);
+                }
+                Ok(())
+            }
+            PageAnswer::Done { high } => {
+                let raised = high.is_some_and(|high| self.catch_up.raise(routing_id, high));
+                match self.routing_index.get(&routing_id).cloned() {
+                    Some(context_id) if raised => self.persist_read_marks(&context_id),
+                    _ => Ok(()),
+                }
+            }
+            PageAnswer::Failed { page, reason } => Err(ClientError::CatchUpPageFailed {
+                routing_id: hex_routing_id(&routing_id),
+                page,
+                reason,
+            }),
         }
     }
 
@@ -1363,15 +1451,23 @@ impl ScpClient {
     ///
     /// A `BLOB` on an **unknown** routing id (not in the index — e.g. a late frame
     /// for a closed context) is dropped, not an error: the relay is an untrusted
-    /// pipe and may deliver frames this client no longer tracks. Non-`BLOB` relay
-    /// frames (`OK` / `EVENT` / `PONG`) are control acknowledgements with no driver
-    /// state to advance and are ignored; a relay [`RelayMessage::Err`] is surfaced
-    /// as a [`ClientError::Transport`] diagnostic so the embedder can log it.
+    /// pipe and may deliver frames this client no longer tracks.
+    ///
+    /// The `query_complete` `EVENT` of a catch-up page drives that routing id's
+    /// walk ([`Self::resubscribe_all`]): it sends the next page, or ends the walk
+    /// and persists the routing id's raised read mark. A `BLOB` read while no walk
+    /// of its routing id runs raises that mark (`09-security-model.md` §9.10.2,
+    /// "The point it last read"). Other non-`BLOB` node frames (`OK` / `EVENT` /
+    /// `PONG`) are control acknowledgements with no driver state to advance and are
+    /// ignored; any other relay [`RelayMessage::Err`] is surfaced as a
+    /// [`ClientError::Transport`] diagnostic so the embedder can log it.
     ///
     /// # Errors
     ///
     /// Returns [`ClientError::Codec`] if the frame or the wrapped envelope cannot
-    /// be deserialized, [`ClientError::Transport`] if the relay reported an error,
+    /// be deserialized, [`ClientError::CatchUpPageFailed`] if a catch-up page
+    /// failed, [`ClientError::StorageBackend`] if a raised read mark cannot be
+    /// written, [`ClientError::Transport`] if the node reported another error,
     /// or any error [`Self::receive_message`] raises for a resolved blob (a decrypt
     /// / membership / persist failure). A frame for an unknown routing id is NOT an
     /// error.
@@ -1380,73 +1476,40 @@ impl ScpClient {
             .map_err(|_| ClientError::Codec("a relay frame did not decode".to_owned()))?;
         match message {
             RelayMessage::Blob {
-                routing_id, blob, ..
+                routing_id,
+                blob_id,
+                stored_at,
+                blob,
+                ..
             } => {
                 // Resolve the routing id to the owning context. Unknown → drop.
                 let Some(context_id) = self.routing_index.get(&routing_id).cloned() else {
                     return Ok(());
                 };
-                // The channel is the routing id it arrived on: the shared
-                // `context_routing_id` carries pseudonym ANNOUNCEMENTS; this
-                // member's own pseudonym carries APP data. This selects the
-                // per-channel replay floor (§9.10.4 reorder — see `RecvChannel`).
-                let channel = if routing_id == context_routing_id(&context_id) {
-                    RecvChannel::Announcement
-                } else {
-                    RecvChannel::App
-                };
-                // The one ADR-002 envelope; its `encrypted_blob` is the MLS
-                // message (spec 23 §23.4.1). A malformed frame is refused here,
-                // before any MLS work.
-                let envelope = OuterEnvelope::unframe_mls_message(&blob)
-                    .map_err(|e| ClientError::Codec(format!("unframing relay blob: {e}")))?;
-                // The relay is an untrusted pipe: it may deliver a frame this client
-                // cannot process (a self-echo of its own publish; an out-of-order or
-                // too-early announcement before its sender key / at the wrong epoch;
-                // a replay; a content/channel mismatch; relay-injected junk that
-                // MLS-decrypts to garbage) or a stale frame for a closed context.
-                // Propagating those as `Err` would THROW into the tab's `onmessage`
-                // (a relay error-spam vector — M-C). Categorize instead:
-                match self.receive_on_channel(&context_id, &envelope.encrypted_blob, channel) {
-                    Ok(_) => Ok(()),
-                    // Stale routing_index entry for a closed context — benign. Kept a
-                    // SEPARATE arm from the `Ok` success case (identical body, distinct
-                    // meaning): merging an `Ok(_)` success with an `Err(UnknownContext)`
-                    // benign-drop into one pattern would mix the two categories and lose
-                    // this per-case rationale.
-                    #[allow(clippy::match_same_arms)]
-                    Err(ClientError::UnknownContext(_)) => Ok(()),
-                    // This member's own publish echoed back (relay has no publisher
-                    // exclusion) — expected, counted separately.
-                    Err(ClientError::Mls(MlsError::CannotDecryptOwnMessage)) => {
-                        self.dropped_self_echo += 1;
-                        Ok(())
-                    }
-                    // Any other DECRYPT-PATH failure on this KNOWN routing id (a junk
-                    // blob that MLS-decrypts to garbage → `Mls`/`Codec`; a
-                    // misdirected sender-key seal → `SenderKey`; a too-early/replayed
-                    // frame or content/channel mismatch → `Driver`/`ChannelContentMismatch`):
-                    // a benign DROP, counted for observability. Excluded (and thus
-                    // still propagated): a persist failure (`StorageBackend` / poison
-                    // / corrupt) is a REAL error, and an `UnsupportedMembershipChange`
-                    // (a Remove-bearing Commit) is a legitimate protocol event, not
-                    // decrypt junk — both must surface, not be silently swallowed.
-                    Err(
-                        ClientError::Mls(_)
-                        | ClientError::SenderKey(_)
-                        | ClientError::Codec(_)
-                        | ClientError::ChannelContentMismatch
-                        | ClientError::Driver(_),
-                    ) => {
-                        self.dropped_undecryptable += 1;
-                        Ok(())
-                    }
-                    // Persist/poison/storage failures + membership events surface.
-                    Err(e) => Err(e),
+                // A walk in flight here reads its cursor from every BLOB, a
+                // repeated one included; with none, a read BLOB raises the
+                // routing id's read mark (§9.10.2, "The point it last read").
+                let walking = self.catch_up.observe(&routing_id, (stored_at, blob_id));
+                self.receive_stored_blob(&context_id, routing_id, &blob)?;
+                if !walking && self.catch_up.raise(routing_id, stored_at) {
+                    self.persist_read_marks(&context_id)?;
                 }
+                Ok(())
             }
-            RelayMessage::Err { code, msg, .. } => {
-                Err(ClientError::Transport(relay_error_text(code, &msg)))
+            // The terminal answer to a catch-up page's QUERY.
+            RelayMessage::Event {
+                ref_id: Some(ref_id),
+                event: NodeEvent::QueryComplete { count },
+            } => match self.catch_up.complete(&ref_id, count) {
+                Some((routing_id, answer)) => self.apply_page_answer(routing_id, answer),
+                None => Ok(()),
+            },
+            RelayMessage::Err { ref_id, code, msg } => {
+                let reason = relay_error_text(code, &msg);
+                match ref_id.and_then(|ref_id| self.catch_up.fail(&ref_id, reason.clone())) {
+                    Some((routing_id, answer)) => self.apply_page_answer(routing_id, answer),
+                    None => Err(ClientError::Transport(reason)),
+                }
             }
             // OK / EVENT / PONG / BridgeData: control acknowledgements with no
             // driver state to advance in the participant message path.
@@ -1454,6 +1517,79 @@ impl ScpClient {
             | RelayMessage::Event { .. }
             | RelayMessage::Pong { .. }
             | RelayMessage::BridgeData { .. } => Ok(()),
+        }
+    }
+
+    /// Drives one stored blob a node delivered at `routing_id` of `context_id`
+    /// through [`Self::receive_on_channel`], benign-dropping what a node may
+    /// legitimately deliver and this client cannot process.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::handle_relay_frame`] for a resolved blob.
+    fn receive_stored_blob(
+        &mut self,
+        context_id: &str,
+        routing_id: [u8; 32],
+        blob: &[u8],
+    ) -> Result<(), ClientError> {
+        // The channel is the routing id it arrived on: the shared
+        // `context_routing_id` carries pseudonym ANNOUNCEMENTS; this
+        // member's own pseudonym carries APP data. This selects the
+        // per-channel replay floor (§9.10.4 reorder — see `RecvChannel`).
+        let channel = if routing_id == context_routing_id(context_id) {
+            RecvChannel::Announcement
+        } else {
+            RecvChannel::App
+        };
+        // The one ADR-002 envelope; its `encrypted_blob` is the MLS
+        // message (spec 23 §23.4.1). A malformed frame is refused here,
+        // before any MLS work.
+        let envelope = OuterEnvelope::unframe_mls_message(blob)
+            .map_err(|e| ClientError::Codec(format!("unframing relay blob: {e}")))?;
+        // The relay is an untrusted pipe: it may deliver a frame this client
+        // cannot process (a self-echo of its own publish; an out-of-order or
+        // too-early announcement before its sender key / at the wrong epoch;
+        // a replay; a content/channel mismatch; relay-injected junk that
+        // MLS-decrypts to garbage) or a stale frame for a closed context.
+        // Propagating those as `Err` would THROW into the tab's `onmessage`
+        // (a relay error-spam vector — M-C). Categorize instead:
+        match self.receive_on_channel(context_id, &envelope.encrypted_blob, channel) {
+            Ok(_) => Ok(()),
+            // Stale routing_index entry for a closed context — benign. Kept a
+            // SEPARATE arm from the `Ok` success case (identical body, distinct
+            // meaning): merging an `Ok(_)` success with an `Err(UnknownContext)`
+            // benign-drop into one pattern would mix the two categories and lose
+            // this per-case rationale.
+            #[allow(clippy::match_same_arms)]
+            Err(ClientError::UnknownContext(_)) => Ok(()),
+            // This member's own publish echoed back (relay has no publisher
+            // exclusion) — expected, counted separately.
+            Err(ClientError::Mls(MlsError::CannotDecryptOwnMessage)) => {
+                self.dropped_self_echo += 1;
+                Ok(())
+            }
+            // Any other DECRYPT-PATH failure on this KNOWN routing id (a junk
+            // blob that MLS-decrypts to garbage → `Mls`/`Codec`; a
+            // misdirected sender-key seal → `SenderKey`; a too-early/replayed
+            // frame or content/channel mismatch → `Driver`/`ChannelContentMismatch`):
+            // a benign DROP, counted for observability. Excluded (and thus
+            // still propagated): a persist failure (`StorageBackend` / poison
+            // / corrupt) is a REAL error, and an `UnsupportedMembershipChange`
+            // (a Remove-bearing Commit) is a legitimate protocol event, not
+            // decrypt junk — both must surface, not be silently swallowed.
+            Err(
+                ClientError::Mls(_)
+                | ClientError::SenderKey(_)
+                | ClientError::Codec(_)
+                | ClientError::ChannelContentMismatch
+                | ClientError::Driver(_),
+            ) => {
+                self.dropped_undecryptable += 1;
+                Ok(())
+            }
+            // Persist/poison/storage failures + membership events surface.
+            Err(e) => Err(e),
         }
     }
 
@@ -1823,6 +1959,13 @@ impl ScpClient {
         // obligation, not something this crate can enforce — see the
         // `scp-client-wasm` storage module docs.
         self.storage
+            .delete(&Self::catch_up_key(context_id))
+            .map_err(|e| {
+                ClientError::StorageBackend(format!(
+                    "deleting read marks for context '{context_id}': {e}"
+                ))
+            })?;
+        self.storage
             .delete(&Self::pending_key(context_id))
             .map_err(|e| {
                 ClientError::StorageBackend(format!(
@@ -1841,6 +1984,7 @@ impl ScpClient {
         // this context can be decrypted by this participant (forward secrecy —
         // ADR-057 lose-device-lose-history).
         self.pending_joins.remove(context_id);
+        self.catch_up.forget(&self.context_routing_ids(context_id));
         if let Some(mut state) = self.contexts.remove(context_id) {
             destroy_group(&mut state.crypto.mls_group)?;
         }
@@ -1990,6 +2134,11 @@ impl ScpClient {
     /// [`Self::join_context_encrypted`].
     const PENDING_KEY_PREFIX: &'static str = "scp-client/pending/";
 
+    /// Key prefix for a context's read marks: the highest `stored_at` read per
+    /// routing ID of the context (`09-security-model.md` §9.10.2, "The point it
+    /// last read").
+    const CATCH_UP_KEY_PREFIX: &'static str = "scp-client/catch-up/";
+
     /// The storage key holding `context_id`'s participant snapshot.
     fn ctx_key(context_id: &str) -> String {
         format!("{}{context_id}", Self::CTX_KEY_PREFIX)
@@ -1998,6 +2147,11 @@ impl ScpClient {
     /// The storage key holding `context_id`'s pending-join material.
     fn pending_key(context_id: &str) -> String {
         format!("{}{context_id}", Self::PENDING_KEY_PREFIX)
+    }
+
+    /// The storage key holding `context_id`'s read marks.
+    fn catch_up_key(context_id: &str) -> String {
+        format!("{}{context_id}", Self::CATCH_UP_KEY_PREFIX)
     }
 
     /// Writes `context_id`'s current state to storage as a single snapshot blob,
@@ -2076,6 +2230,7 @@ impl ScpClient {
             .map_err(|e| ClientError::StorageBackend(format!("listing persisted contexts: {e}")))?;
         let mut staged_contexts: Vec<(String, PerContextState)> =
             Vec::with_capacity(ctx_keys.len());
+        let mut staged_marks: Vec<Vec<u8>> = Vec::new();
         for key in ctx_keys {
             let context_id = key
                 .strip_prefix(Self::CTX_KEY_PREFIX)
@@ -2093,6 +2248,7 @@ impl ScpClient {
             }
             // Owner binding is verified inside `restore` against this client's DID.
             let state = snapshot.restore(self.signer.did())?;
+            staged_marks.extend(self.read_marks(&context_id)?);
             staged_contexts.push((context_id, state));
         }
 
@@ -2169,7 +2325,12 @@ impl ScpClient {
             ));
         }
 
+        // Decode every read-mark record before installing anything.
+        let catch_up = CatchUp::restore(&staged_marks)
+            .map_err(|e| ClientError::StorageCorrupt(format!("restoring read marks: {e}")))?;
+
         // All snapshots reconstructed + verified cleanly — commit atomically.
+        self.catch_up = catch_up;
         for (id, state) in staged_contexts {
             self.contexts.insert(id, state);
         }
@@ -2190,6 +2351,18 @@ impl ScpClient {
             self.install_local_routing(&context_id)?;
         }
         Ok(())
+    }
+
+    /// Reads `context_id`'s read-mark record, absent until a read raised a mark.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::StorageBackend`] when the read fails.
+    fn read_marks(&self, context_id: &str) -> Result<Option<Vec<u8>>, ClientError> {
+        let key = Self::catch_up_key(context_id);
+        self.storage
+            .get(&key)
+            .map_err(|e| ClientError::StorageBackend(format!("reading '{key}': {e}")))
     }
 
     /// Reads a key that `list_keys` just reported. A `None` here means the key

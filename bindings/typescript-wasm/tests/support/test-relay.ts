@@ -81,7 +81,9 @@ export class TestRelay {
     } else if (msg.op === "PUBLISH" && msg.routing_id && msg.blob) {
       this.#publish(msg.routing_id, msg.blob, msg.blob_ttl ?? 0, msg.recipient_hint);
     }
-    // Every other op (PING/UNSUBSCRIBE/…) is ignored, exactly like scp-relay-mock.
+    // Every other op (PING/UNSUBSCRIBE/QUERY/…) is ignored. scp-relay-mock answers
+    // QUERY from the blobs it stores; this relay stores none, so the catch-up
+    // walk `resubscribeAll` starts gets no answer and reads nothing.
   }
 
   #subscribe(conn: ConnId, routingId: Uint8Array): void {

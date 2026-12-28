@@ -3385,6 +3385,9 @@ impl GovernanceEngine for SingleAdminEngine {
 /// - Multiple `Revoke` for same DID with different scopes
 /// - Multiple `SuspendMember` for same DID
 /// - `SuspendMember` + `RestoreAccess` for same DID
+/// - `AddMember` + `RemoveMember` for the same DID, the pair the `member:X`
+///   conflict key of `07-trust-validation-and-capabilities.md` §7.3.1.1
+///   ("Conflicts") decides by anchor in the governance state
 ///
 /// # Arguments
 /// * `action_a` - The first governance action
@@ -3402,7 +3405,7 @@ pub fn actions_conflict(
     proposer_b: &DID,
 ) -> bool {
     use GovernanceAction::{
-        AddSigner, ChangeRole, ModifyCeiling, ModifyPruningPolicy, ModifyThreshold,
+        AddMember, AddSigner, ChangeRole, ModifyCeiling, ModifyPruningPolicy, ModifyThreshold,
         ReconfigureGovernance, RemoveMember, RemoveSigner, ResetMember, RestoreAccess,
         RevokeAccess, RotateContentKeys, SuspendAccess, SuspendCapability,
     };
@@ -3473,6 +3476,10 @@ pub fn actions_conflict(
         | (RestoreAccess { did: did_a, .. }, SuspendAccess { did: did_b, .. })
         | (RemoveMember { did: did_a, .. }, RestoreAccess { did: did_b, .. })
         | (RestoreAccess { did: did_a, .. }, RemoveMember { did: did_b, .. })
+        // An Add of X and a Remove of X both hold `member:X` (ADR-031 §7,
+        // spec 07 §7.3.1.1 "Conflicts").
+        | (AddMember { did: did_a, .. }, RemoveMember { did: did_b, .. })
+        | (RemoveMember { did: did_a, .. }, AddMember { did: did_b, .. })
         // ResetMember forces a group state reset — concurrent modifications
         // to the same member's access/membership state are unsafe (ADR-031 §7).
         | (ResetMember { did: did_a, .. }, RemoveMember { did: did_b, .. })

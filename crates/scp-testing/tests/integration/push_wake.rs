@@ -770,6 +770,49 @@ async fn the_second_wake_queries_since_the_stored_contact_minus_five_seconds() {
     relay.shutdown();
 }
 
+/// SCP-363, spec 09 §9.10.4.1: reconnect catch-up (Phase 1) queries the
+/// shared routing ID and the member's current routing ID, each from the last
+/// contact less 5 s, and returns the blob Alice addressed to Bob's routing ID.
+/// The catch-up before this queried the shared routing ID alone and missed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_catch_up_queries_the_shared_and_current_routing_ids() {
+    use scp_core::sync::hours_offline::SyncPhaseDriver;
+    let (relay, url) = start_relay().await;
+    let m = members("push-wake-catch-up-routing-ids", vec![url.clone()]).await;
+    m.publish_from_alice(&url).await;
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let transport = Arc::new(TransportManager::new(
+        url.clone(),
+        Box::new(RecordingAdapter {
+            inner: connect(&url).await,
+            queries: Arc::clone(&queries),
+        }),
+    ));
+    let tally = DeliveryTally::default();
+    let driver = scp_ffi_common::reconnect::RelayActorSyncDriver::new(
+        &transport,
+        &m.bob.manager,
+        DID::from(BOB_DID),
+        m.bob_signer(),
+        &tally,
+    );
+    let last_contact = now_secs() - 60;
+    let messages = driver
+        .relay_catch_up(&m.ctx_id, last_contact)
+        .await
+        .expect("the catch-up succeeds");
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    let shared = RoutingId::new(scp_core::context::context_routing_id(&m.ctx_id));
+    assert_eq!(
+        *queries.lock().unwrap(),
+        vec![
+            (shared, Some(last_contact - 5)),
+            (RoutingId::new(m.bob_pseudonym), Some(last_contact - 5)),
+        ]
+    );
+    relay.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_refeed_is_not_counted() {
     let (relay, url) = start_relay().await;

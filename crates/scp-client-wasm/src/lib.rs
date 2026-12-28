@@ -682,7 +682,10 @@ impl WasmScpClient {
     }
 
     /// Re-drives a `SUBSCRIBE` for every routing id this client tracks (its local
-    /// pseudonym and each held context's shared announcement channel).
+    /// pseudonym and each held context's shared announcement channel), and starts
+    /// each one's reconnect catch-up walk: `QUERY` pages from its persisted read
+    /// mark less 5 seconds, whose later pages [`WasmScpClient::handle_relay_frame`]
+    /// drives (`09-security-model.md` §9.10.2, "The page walk").
     ///
     /// The embedder MUST call this from the relay WebSocket's `onopen` on EVERY
     /// (re)connect. Entry-time subscription is best-effort and never fails context
@@ -693,7 +696,7 @@ impl WasmScpClient {
     /// best-effort: safe to call any time the socket is (re)opened; it never throws
     /// (a failed re-subscribe is retried on the next `onopen`).
     #[wasm_bindgen(js_name = "resubscribeAll")]
-    pub fn resubscribe_all(&self) {
+    pub fn resubscribe_all(&mut self) {
         self.inner.resubscribe_all();
     }
 

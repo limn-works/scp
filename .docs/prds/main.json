@@ -14373,7 +14373,7 @@
       "gate": "gate-node-order",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-protocol/src/context/governance/mod.rs",
         "crates/scp-runtime-governance/src/helpers.rs",
@@ -14421,18 +14421,18 @@
       "gate": "gate-message-lifetime",
       "priority": "P1",
       "severity": "major",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-ffi/common/src/reconnect.rs",
         "crates/scp-transport/src/native/client.rs",
         "crates/scp-transport/src/native/adapter.rs",
         "crates/scp-client/src/client.rs"
       ],
-      "description": "Spec 09 §9.10.2 'What a reconnecting device recovers' and spec 23 §23.3 state that a reconnecting device reads only one answer per routing ID and relay: a `QUERY` without a limit answers 100 blobs, a subscribe backfill answers 1,000, and nothing asks for the rest; the in-browser client subscribes without `since` and gets no backfill. With a 7-day blob TTL, a device offline for days can find more stored blobs than one answer holds. This story generalizes the (`stored_at`, `blob_id`) cursor that SCP-366 (the node public-record store) serves and SCP-368 (`NodeNetwork` and the node client) sends, which pages one routing ID's public records, to every catch-up path, so a reconnecting device reads every blob a relay still stores for its routing IDs.",
+      "description": "Spec 09 §9.10.2 'What a reconnecting device recovers' and spec 23 §23.3 state that a reconnecting device reads only one answer per routing ID and node: a `QUERY` without a limit answers 100 blobs, a subscribe backfill answers 1,000, and nothing asks for the rest; the in-browser client subscribes without `since` and gets no backfill. With a 7-day blob TTL, a device offline for days can find more stored blobs than one answer holds. This story generalizes the (`stored_at`, `blob_id`) cursor that SCP-366 (the node public-record store) serves and SCP-368 (`NodeNetwork` and the node client) sends, which pages one routing ID's public records, to every catch-up path, so a reconnecting device reads every blob a node still stores for its routing IDs. Spec 23 §23.3 states no blob paging; the rule lives in spec 09 §9.10.2.",
       "acceptanceCriteria": [
         "Native reconnect catch-up of a routing ID holding 2,500 stored blobs delivers all 2,500, each once, by repeated `QUERY` calls that advance the (`stored_at`, `blob_id`) cursor that SCP-366 (the node public-record store) serves and SCP-368 (`NodeNetwork` and the node client) sends",
         "250 blobs that share one `stored_at` are all delivered at a page limit of 100",
-        "Catch-up stops when a page returns fewer blobs than its limit, and a relay error mid-way returns a typed error that names the routing ID",
+        "Catch-up stops when a page returns fewer blobs than its limit, and a node error mid-way returns a typed error that names the routing ID",
         "The in-browser client, after a reconnect with a persisted last `stored_at`, receives every blob stored on its routing IDs since then, 2,500 blobs included",
         "Every routing ID the catch-up covers (shared, current and query-only, spec 09 §9.10.4.1) is paged"
       ],

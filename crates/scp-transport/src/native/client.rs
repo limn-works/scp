@@ -46,7 +46,8 @@ use zeroize::Zeroizing;
 use crate::backoff::ReconnectBackoff;
 use crate::error::TransportError;
 use crate::subscription::TransportSubscriptionMap;
-use scp_relay_client::{ClientMessage, RelayMessage};
+use scp_relay_client::page_walk::{self, PageCursor, PageStep};
+use scp_relay_client::{ClientMessage, NodeEvent, RelayMessage};
 
 /// Keepalive interval: client sends PING every 30 seconds.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
@@ -144,6 +145,36 @@ struct SubscriptionState {
     /// unchanged DID — the bug this flag closes. Ordinary `subscribe`/`query`
     /// leave it `false` and keep the dedup.
     bypass_dedup: bool,
+    /// The (`stored_at`, `blob_id`) pair of every `BLOB` received at this
+    /// routing ID while a catch-up page's `QUERY` is in flight here, or `None`
+    /// when none is. The page walk reads its cursor from these pairs, because
+    /// live `BLOB`s interleave with the page's and no `BLOB` names its `QUERY`
+    /// (`09-security-model.md` §9.10.2, "The page walk").
+    page_window: Option<Vec<PageCursor>>,
+}
+
+impl SubscriptionState {
+    /// Records a received BLOB's pair in the window of a catch-up page in
+    /// flight here, a repeated blob included (`09-security-model.md` §9.10.2,
+    /// "The page walk"), and returns whether the subscription bypasses the
+    /// `blob_id` dedup.
+    fn observe_blob(&mut self, pair: PageCursor) -> bool {
+        if let Some(window) = self.page_window.as_mut() {
+            window.push(pair);
+        }
+        self.bypass_dedup
+    }
+}
+
+/// Closes the catch-up page window at `rid` and returns its pairs, or `None`
+/// when no subscription holds `rid` or no window is open there.
+fn take_page_window(
+    subscriptions: &TransportSubscriptionMap<SubscriptionState>,
+    rid: &crate::traits::RoutingId,
+) -> Option<Vec<PageCursor>> {
+    subscriptions
+        .with_mut(rid, |sub| sub.page_window.take())
+        .flatten()
 }
 
 /// Shared inner state of the WebSocket client.
@@ -261,6 +292,63 @@ impl Drop for QueryScopeGuard {
         if let Ok(mut state) = self.inner.try_write() {
             state.pending.remove(&self.ref_id);
         }
+    }
+}
+
+/// What [`NativeRelayClient::send_query_collect_blobs`] read of one page.
+struct CollectedPage {
+    /// The page's BLOBs that reached the temporary subscription.
+    blobs: Vec<Vec<u8>>,
+    /// The pair of every BLOB received at the routing ID, the ones the
+    /// `blob_id` dedup kept from `blobs` included.
+    received: Vec<PageCursor>,
+    /// How the page ended.
+    end: PageEnd,
+}
+
+/// How a collected page ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageEnd {
+    /// The node's `query_complete`, with its `count`.
+    Complete(u32),
+    /// The page ended with no `query_complete`: the client stopped at the
+    /// page's `limit`, or another terminal answer, a dropped terminator, a
+    /// closed channel or the deadline ended it.
+    Cut,
+}
+
+impl PageEnd {
+    /// The end a terminal answer to the page's `QUERY` makes.
+    const fn of(answer: &RelayMessage) -> Self {
+        match answer {
+            RelayMessage::Event {
+                event: NodeEvent::QueryComplete { count },
+                ..
+            } => Self::Complete(*count),
+            _ => Self::Cut,
+        }
+    }
+}
+
+/// Closes a catch-up page's window on a live subscription on every exit of
+/// [`NativeRelayClient::query_page_at_subscription`], cancellation included.
+struct PageWindowGuard {
+    subscriptions: Arc<TransportSubscriptionMap<SubscriptionState>>,
+    rid: crate::traits::RoutingId,
+}
+
+impl PageWindowGuard {
+    /// Closes the window and returns its pairs, or `None` when the
+    /// subscription ended while the page was in flight.
+    fn close(self) -> Option<Vec<PageCursor>> {
+        take_page_window(&self.subscriptions, &self.rid)
+    }
+}
+
+impl Drop for PageWindowGuard {
+    fn drop(&mut self) {
+        self.subscriptions
+            .with_mut(&self.rid, |sub| sub.page_window = None);
     }
 }
 
@@ -505,8 +593,9 @@ impl NativeRelayClient {
                 // perturb the commit-after-success ordering below. A missing
                 // subscription defaults to `false` (the dedup applies), matching
                 // the ordinary subscribe/query path.
+                // The lookup also records the pair for a catch-up page here.
                 let bypass_dedup = subscriptions
-                    .with(&rid, |sub| sub.bypass_dedup)
+                    .with_mut(&rid, |sub| sub.observe_blob((*stored_at, *blob_id)))
                     .unwrap_or(false);
 
                 // 1. Deduplication check (read-only, no commit yet).
@@ -655,6 +744,26 @@ impl NativeRelayClient {
         }
     }
 
+    /// Serializes `msg` and writes it to the socket.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError::SendFailed`] on a serialize or write failure, and
+    /// [`TransportError::NotConnected`] with no socket.
+    async fn send_frame(&self, msg: &ClientMessage) -> Result<(), TransportError> {
+        let bytes = msg
+            .to_bytes()
+            .map_err(|e| TransportError::SendFailed(e.to_string()))?;
+        self.ws_sink
+            .lock()
+            .await
+            .as_mut()
+            .ok_or(TransportError::NotConnected)?
+            .send(Message::Binary(bytes))
+            .await
+            .map_err(|e| TransportError::SendFailed(e.to_string()))
+    }
+
     /// Sends a client message and waits for the correlated relay response.
     ///
     /// Assigns a unique `ref_id` to the message for request-response
@@ -692,19 +801,7 @@ impl NativeRelayClient {
             .pending
             .insert(ref_id.clone(), PendingRequest { tx });
 
-        // Serialize and send.
-        let bytes = msg
-            .to_bytes()
-            .map_err(|e| TransportError::SendFailed(e.to_string()))?;
-
-        self.ws_sink
-            .lock()
-            .await
-            .as_mut()
-            .ok_or(TransportError::NotConnected)?
-            .send(Message::Binary(bytes))
-            .await
-            .map_err(|e| TransportError::SendFailed(e.to_string()))?;
+        self.send_frame(&msg).await?;
 
         // Wait for the response with timeout.
         match tokio::time::timeout(Duration::from_secs(30), rx).await {
@@ -755,6 +852,7 @@ impl NativeRelayClient {
                     last_local_receive: None,
                     tx,
                     bypass_dedup: false,
+                    page_window: None,
                 },
             )
             .map_err(|e| TransportError::SubscriptionFailed(e.to_string()))?;
@@ -815,49 +913,36 @@ impl NativeRelayClient {
         }
     }
 
-    /// Sends a QUERY command and collects results.
+    /// Reads every envelope the node stores at `routing_id` after `since`,
+    /// by the catch-up page walk (`09-security-model.md` §9.10.2, "The page
+    /// walk"): `QUERY` pages of [`page_walk::CATCH_UP_PAGE_LIMIT`] blobs, each
+    /// after the previous page's (`stored_at`, `blob_id`) cursor, until a page
+    /// returns fewer blobs than its limit.
     ///
-    /// When a live subscription already exists for `routing_id`, the QUERY is
-    /// sent via [`send_request`](Self::send_request) and results flow through
-    /// that subscription (this returns an empty vec). Otherwise it collects over
-    /// a temporary subscription via [`send_query_collect_blobs`](Self::send_query_collect_blobs),
-    /// terminating on the `ref_id`-correlated `query_complete` (not a deadline),
-    /// and decodes each blob as an [`OuterEnvelope`] (undecodable blobs dropped).
+    /// When a live subscription holds `routing_id`, the pages' blobs flow
+    /// through that subscription, each once under the `blob_id` dedup, and
+    /// this returns an empty vec. Otherwise each page is collected over a
+    /// temporary subscription, terminated by the `ref_id`-correlated
+    /// `query_complete`, and each blob is decoded as an [`OuterEnvelope`]
+    /// (undecodable blobs dropped).
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::NotConnected`] if the client is not connected.
-    /// Returns [`TransportError::SendFailed`] if the relay responds with an
-    /// error.
+    /// [`TransportError::NotConnected`] if the client is not connected, and
+    /// [`TransportError::CatchUpPageFailed`], naming the routing ID and the
+    /// page, when a page's `QUERY` fails, the node answers it with `ERR`, or
+    /// the walk refuses the page.
     pub async fn query(
         &self,
         routing_id: &[u8; 32],
         since: Option<u64>,
     ) -> Result<Vec<OuterEnvelope>, TransportError> {
-        let rid = crate::traits::RoutingId::new(*routing_id);
-
-        // Check if there's already an active subscription for this `routing_id`.
-        if self.subscriptions.contains(&rid) {
-            // When there's an active subscription, just send the QUERY.
-            // Results will be delivered through the existing subscription.
-            let msg = ClientMessage::Query {
-                ref_id: None,
-                routing_id: *routing_id,
-                since,
-                after_blob: None,
-                limit: None,
-            };
-            let _response = self.send_request(msg).await?;
-            return Ok(Vec::new());
-        }
-
-        // Temp-subscription path: collect raw blobs — terminated by the
-        // ref_id-correlated `query_complete` (not a deadline) — then unframe each
-        // through the shared codec. A malformed frame is dropped here, once,
-        // with a warning, so no catch-up pass ever offers it to the actor.
         let blobs = self
-            .send_query_collect_blobs(routing_id, since, None, false)
+            .query_paged(routing_id, since, page_walk::CATCH_UP_PAGE_LIMIT)
             .await?;
+        // Unframe each blob through the shared codec. A malformed frame is
+        // dropped here, once, with a warning, so no catch-up pass ever offers
+        // it to the actor.
         Ok(blobs
             .iter()
             .filter_map(|blob| {
@@ -870,6 +955,136 @@ impl NativeRelayClient {
                 }
             })
             .collect())
+    }
+
+    /// The page walk of [`Self::query`] at page size `limit`, returning the
+    /// raw blobs it collected (none at a subscribed routing ID).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::query`].
+    pub(crate) async fn query_paged(
+        &self,
+        routing_id: &[u8; 32],
+        since: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<Vec<u8>>, TransportError> {
+        if !self.inner.read().await.connected {
+            return Err(TransportError::NotConnected);
+        }
+        let rid = crate::traits::RoutingId::new(*routing_id);
+        let mut collected: Vec<Vec<u8>> = Vec::new();
+        let mut cursor: Option<PageCursor> = None;
+        let mut page: u32 = 0;
+        loop {
+            let failed = |reason: String| TransportError::CatchUpPageFailed {
+                routing_id: hex::encode(routing_id),
+                page,
+                reason,
+            };
+            let (page_since, after_blob) = page_walk::query_fields(since, cursor);
+            let (count, received) = if self.subscriptions.contains(&rid) {
+                self.query_page_at_subscription(routing_id, page_since, after_blob, limit)
+                    .await
+                    .map_err(|e| failed(e.to_string()))?
+            } else {
+                let answer = self
+                    .send_query_collect_blobs(
+                        routing_id,
+                        page_since,
+                        after_blob,
+                        Some(limit),
+                        false,
+                    )
+                    .await
+                    .map_err(|e| failed(e.to_string()))?;
+                let count = match answer.end {
+                    PageEnd::Complete(count) => count,
+                    // The client stopped at `limit` blobs.
+                    PageEnd::Cut if answer.blobs.len() >= limit as usize => limit,
+                    PageEnd::Cut => {
+                        return Err(failed(
+                            "the page ended before its query_complete".to_owned(),
+                        ));
+                    }
+                };
+                collected.extend(answer.blobs);
+                (count, answer.received)
+            };
+            let step = page_walk::step_window(cursor, limit, count, &received)
+                .map_err(|e| failed(e.to_string()))?;
+            match step {
+                PageStep::Done => return Ok(collected),
+                PageStep::Next(next) => cursor = Some(next),
+            }
+            page = page.saturating_add(1);
+        }
+    }
+
+    /// Sends one catch-up `QUERY` page at a routing ID a live subscription
+    /// holds and returns the `count` of its `query_complete` with the pair of
+    /// every `BLOB` received at the routing ID until then. The blobs
+    /// themselves reach the subscription.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError::SubscriptionFailed`] when another page is in flight
+    /// at the routing ID or the subscription is gone, [`TransportError::RelayRejected`]
+    /// for an `ERR`, [`TransportError::ProtocolError`] for any answer other
+    /// than `query_complete`, or the request's own failure.
+    async fn query_page_at_subscription(
+        &self,
+        routing_id: &[u8; 32],
+        since: Option<u64>,
+        after_blob: Option<[u8; 32]>,
+        limit: u32,
+    ) -> Result<(u32, Vec<PageCursor>), TransportError> {
+        let rid = crate::traits::RoutingId::new(*routing_id);
+        let opened = self.subscriptions.with_mut(&rid, |sub| {
+            if sub.page_window.is_some() {
+                return false;
+            }
+            sub.page_window = Some(Vec::new());
+            true
+        });
+        if opened != Some(true) {
+            return Err(TransportError::SubscriptionFailed(
+                "a catch-up page needs the routing id's subscription and no other page in flight"
+                    .to_owned(),
+            ));
+        }
+        // Every exit, cancellation included, closes the window.
+        let window = PageWindowGuard {
+            subscriptions: Arc::clone(&self.subscriptions),
+            rid,
+        };
+        let response = self
+            .send_request(ClientMessage::Query {
+                ref_id: None,
+                routing_id: *routing_id,
+                since,
+                after_blob,
+                limit: Some(limit),
+            })
+            .await;
+        let received = window.close();
+        match response? {
+            RelayMessage::Event {
+                event: NodeEvent::QueryComplete { count },
+                ..
+            } => received.map(|pairs| (count, pairs)).ok_or_else(|| {
+                TransportError::SubscriptionFailed(
+                    "the subscription ended while the catch-up page was in flight".to_owned(),
+                )
+            }),
+            RelayMessage::Err { code, msg, .. } => Err(TransportError::RelayRejected {
+                code,
+                msg: sanitize_relay_text(&msg),
+            }),
+            _ => Err(TransportError::ProtocolError(
+                "unexpected response to a catch-up QUERY".to_owned(),
+            )),
+        }
     }
 
     /// Publishes a raw public-record blob at `routing_id` via PUBLISH (§3.10.2).
@@ -967,8 +1182,10 @@ impl NativeRelayClient {
             ));
         }
 
-        self.send_query_collect_blobs(routing_id, since, Some(limit), true)
-            .await
+        Ok(self
+            .send_query_collect_blobs(routing_id, since, None, Some(limit), true)
+            .await?
+            .blobs)
     }
 
     /// Sends a QUERY and collects the returned raw blob payloads over a
@@ -1010,9 +1227,10 @@ impl NativeRelayClient {
         &self,
         routing_id: &[u8; 32],
         since: Option<u64>,
+        after_blob: Option<[u8; 32]>,
         limit: Option<u32>,
         bypass_dedup: bool,
-    ) -> Result<Vec<Vec<u8>>, TransportError> {
+    ) -> Result<CollectedPage, TransportError> {
         let rid = crate::traits::RoutingId::new(*routing_id);
 
         // Assign the ref_id and register the terminator oneshot FIRST, under one
@@ -1043,6 +1261,7 @@ impl NativeRelayClient {
                 last_local_receive: None,
                 tx,
                 bypass_dedup,
+                page_window: Some(Vec::new()),
             },
         ) {
             self.inner.write().await.pending.remove(&ref_id);
@@ -1064,21 +1283,11 @@ impl NativeRelayClient {
             ref_id: None,
             routing_id: *routing_id,
             since,
-            after_blob: None,
+            after_blob,
             limit,
         };
         assign_ref_id(&mut msg, &ref_id);
-        let bytes = msg
-            .to_bytes()
-            .map_err(|e| TransportError::SendFailed(e.to_string()))?;
-        self.ws_sink
-            .lock()
-            .await
-            .as_mut()
-            .ok_or(TransportError::NotConnected)?
-            .send(Message::Binary(bytes))
-            .await
-            .map_err(|e| TransportError::SendFailed(e.to_string()))?;
+        self.send_frame(&msg).await?;
 
         // Collect BLOB payloads, terminating on the ref_id-correlated
         // query_complete/Err. The deadline is a backstop for a relay that never
@@ -1086,6 +1295,7 @@ impl NativeRelayClient {
         let mut blobs: Vec<Vec<u8>> = Vec::new();
         let cap = limit.map(|l| l as usize);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut end = PageEnd::Cut;
 
         loop {
             if cap.is_some_and(|c| blobs.len() >= c) {
@@ -1124,11 +1334,9 @@ impl NativeRelayClient {
                         // `biased` is ever removed, this `try_recv` (which stops at
                         // the first non-Blob message) could drop a trailing blob —
                         // keep the two coupled.
-                        Ok(_) => {
-                            while let Ok(SubscriptionMessage::Relay(RelayMessage::Blob {
-                                blob,
-                                ..
-                            })) = rx.try_recv()
+                        Ok(answer) => {
+                            end = PageEnd::of(&answer);
+                            while let Ok(SubscriptionMessage::Relay(RelayMessage::Blob { blob, .. })) = rx.try_recv()
                             {
                                 blobs.push(blob);
                                 if cap.is_some_and(|c| blobs.len() >= c) {
@@ -1152,7 +1360,12 @@ impl NativeRelayClient {
             }
         }
 
-        Ok(blobs)
+        let received = take_page_window(&self.subscriptions, &rid).unwrap_or_default();
+        Ok(CollectedPage {
+            blobs,
+            received,
+            end,
+        })
     }
 
     /// Returns whether the client is currently connected.
@@ -1342,7 +1555,6 @@ fn assign_ref_id(msg: &mut ClientMessage, ref_id: &str) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use scp_relay_client::NodeEvent;
 
     #[test]
     fn assign_ref_id_sets_publish_ref_id() {
@@ -1478,6 +1690,7 @@ mod tests {
                     last_local_receive: None,
                     tx,
                     bypass_dedup: false,
+                    page_window: None,
                 },
             )
             .unwrap();
@@ -1512,6 +1725,7 @@ mod tests {
                     last_local_receive: None,
                     tx,
                     bypass_dedup: true,
+                    page_window: None,
                 },
             )
             .unwrap();
@@ -1787,6 +2001,7 @@ mod tests {
                     last_local_receive: None,
                     tx: tx_a2,
                     bypass_dedup: false,
+                    page_window: None,
                 },
             )
             .unwrap();
@@ -2095,6 +2310,231 @@ mod tests {
         });
 
         url
+    }
+
+    /// One blob a paging test node stores: (`stored_at`, `blob_id`, blob).
+    type StoredBlob = (u64, [u8; 32], Vec<u8>);
+
+    /// `n` distinct blobs; blob `i` is stored at `stored_at(i)`.
+    fn stored_blobs(n: u32, stored_at: impl Fn(u32) -> u64) -> Vec<StoredBlob> {
+        let mut blobs: Vec<StoredBlob> = (0..n)
+            .map(|i| {
+                let blob = i.to_be_bytes().repeat(4);
+                let blob_id = *crate::traits::BlobId::from_sha256(&blob).as_bytes();
+                (stored_at(i), blob_id, blob)
+            })
+            .collect();
+        blobs.sort_unstable_by_key(|(at, id, _)| (*at, *id));
+        blobs
+    }
+
+    /// The answer of a node that pages honestly (`10-infrastructure-and-self-hosting.md`
+    /// §10.4.1): the stored blobs after the QUERY's cursor, ascending, at most
+    /// `limit` (default 100), then `query_complete` naming how many it sent.
+    fn honest_page(
+        stored: &[StoredBlob],
+        routing_id: [u8; 32],
+        msg: &ClientMessage,
+    ) -> Vec<RelayMessage> {
+        let ClientMessage::Query {
+            ref_id,
+            since,
+            after_blob,
+            limit,
+            ..
+        } = msg
+        else {
+            return Vec::new();
+        };
+        let cursor = crate::native::storage::QueryCursor::from_wire(*since, *after_blob).unwrap();
+        let limit = limit.unwrap_or(scp_relay_client::DEFAULT_QUERY_LIMIT) as usize;
+        let mut out: Vec<RelayMessage> = stored
+            .iter()
+            .filter(|(at, id, _)| cursor.admits(*at, id))
+            .take(limit)
+            .map(|(at, id, blob)| RelayMessage::Blob {
+                routing_id,
+                blob_id: *id,
+                recipient_hint: None,
+                blob_ttl: Some(3600),
+                stored_at: *at,
+                blob: blob.clone(),
+            })
+            .collect();
+        let count = u32::try_from(out.len()).unwrap();
+        out.push(RelayMessage::Event {
+            ref_id: ref_id.clone(),
+            event: NodeEvent::QueryComplete { count },
+        });
+        out
+    }
+
+    /// SCP-363: a catch-up of 2,500 blobs over pages of 1,000 returns every
+    /// blob once. Without the walk, one QUERY returns the first 1,000.
+    #[tokio::test]
+    async fn a_catch_up_walk_returns_all_2500_blobs_each_once() {
+        let routing_id = [0x31; 32];
+        let stored = Arc::new(stored_blobs(2_500, |i| 1_000 + u64::from(i / 7)));
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (node_stored, node_queries) = (Arc::clone(&stored), Arc::clone(&queries));
+        let url = start_scripted_relay(move |msg| {
+            if matches!(msg, ClientMessage::Query { .. }) {
+                node_queries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            honest_page(&node_stored, routing_id, msg)
+        })
+        .await;
+        let client = NativeRelayClient::connect(&url).await.unwrap();
+
+        let got = client
+            .query_paged(&routing_id, Some(999), page_walk::CATCH_UP_PAGE_LIMIT)
+            .await
+            .expect("the walk succeeds");
+        let expected: Vec<Vec<u8>> = stored.iter().map(|(_, _, b)| b.clone()).collect();
+        assert_eq!(got, expected, "every blob, once, in node order");
+        assert_eq!(queries.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// SCP-363: 250 blobs that share one `stored_at` all arrive at a page
+    /// limit of 100, because the cursor carries the `blob_id`. A walk that
+    /// advanced `since` alone would stop after the first 100.
+    #[tokio::test]
+    async fn blobs_that_share_one_stored_at_all_arrive_at_a_limit_of_100() {
+        let routing_id = [0x32; 32];
+        let stored = Arc::new(stored_blobs(250, |_| 5_000));
+        let node_stored = Arc::clone(&stored);
+        let url = start_scripted_relay(move |msg| honest_page(&node_stored, routing_id, msg)).await;
+        let client = NativeRelayClient::connect(&url).await.unwrap();
+
+        let got = client.query_paged(&routing_id, None, 100).await.unwrap();
+        let expected: Vec<Vec<u8>> = stored.iter().map(|(_, _, b)| b.clone()).collect();
+        assert_eq!(got, expected);
+    }
+
+    /// SCP-363: the walk stops at the first short page. 150 blobs at a limit
+    /// of 100 take two QUERYs: a full page and a page of 50.
+    #[tokio::test]
+    async fn the_walk_stops_at_a_short_page() {
+        let routing_id = [0x33; 32];
+        let stored = Arc::new(stored_blobs(150, |i| 10 + u64::from(i)));
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (node_stored, node_queries) = (Arc::clone(&stored), Arc::clone(&queries));
+        let url = start_scripted_relay(move |msg| {
+            if matches!(msg, ClientMessage::Query { .. }) {
+                node_queries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            honest_page(&node_stored, routing_id, msg)
+        })
+        .await;
+        let client = NativeRelayClient::connect(&url).await.unwrap();
+
+        let got = client.query_paged(&routing_id, None, 100).await.unwrap();
+        assert_eq!(got.len(), 150);
+        assert_eq!(
+            queries.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a page of 50 ends the walk"
+        );
+    }
+
+    /// SCP-363: an `ERR` on the second page ends the walk with a typed error
+    /// that names the routing ID and the page, and returns no blob.
+    #[tokio::test]
+    async fn a_node_error_mid_walk_names_the_routing_id() {
+        let routing_id = [0x34; 32];
+        let stored = Arc::new(stored_blobs(300, |i| 10 + u64::from(i)));
+        let node_stored = Arc::clone(&stored);
+        let url = start_scripted_relay(move |msg| match msg {
+            ClientMessage::Query {
+                ref_id,
+                after_blob: Some(_),
+                ..
+            } => vec![RelayMessage::Err {
+                ref_id: ref_id.clone(),
+                code: 5000,
+                msg: "backend unavailable".to_owned(),
+            }],
+            _ => honest_page(&node_stored, routing_id, msg),
+        })
+        .await;
+        let client = NativeRelayClient::connect(&url).await.unwrap();
+
+        let err = client
+            .query_paged(&routing_id, None, 100)
+            .await
+            .expect_err("the second page fails");
+        let TransportError::CatchUpPageFailed {
+            routing_id: named,
+            page,
+            ..
+        } = err
+        else {
+            panic!("expected CatchUpPageFailed, got {err:?}");
+        };
+        assert_eq!(named, hex::encode(routing_id));
+        assert_eq!(page, 1);
+    }
+
+    /// SCP-363: at a routing ID the client subscribes to, every page's blobs
+    /// reach the subscription, and a live BLOB of the node's newest blob
+    /// arrives inside each page's window. The cursor stays the page's
+    /// `count`-th pair, so every blob arrives, once under the dedup. A cursor
+    /// taken as the highest received pair would jump to the live blob after
+    /// the first page and skip blobs 100 to 248.
+    #[tokio::test]
+    async fn a_walk_at_a_subscribed_routing_id_delivers_every_blob_once() {
+        let routing_id = [0x35; 32];
+        let stored = Arc::new(stored_blobs(250, |i| 100 + u64::from(i)));
+        let node_stored = Arc::clone(&stored);
+        let url = start_scripted_relay(move |msg| match msg {
+            ClientMessage::Subscribe { ref_id, .. } | ClientMessage::Unsubscribe { ref_id, .. } => {
+                vec![RelayMessage::Ok {
+                    ref_id: ref_id.clone(),
+                    blob_id: None,
+                }]
+            }
+            ClientMessage::Query { .. } => {
+                let mut out = honest_page(&node_stored, routing_id, msg);
+                // A blob published live while the page is in flight: the
+                // node's last stored blob, delivered ahead of the page.
+                let (at, id, blob) = node_stored[node_stored.len() - 1].clone();
+                out.insert(
+                    0,
+                    RelayMessage::Blob {
+                        routing_id,
+                        blob_id: id,
+                        recipient_hint: None,
+                        blob_ttl: Some(3600),
+                        stored_at: at,
+                        blob,
+                    },
+                );
+                out
+            }
+            _ => Vec::new(),
+        })
+        .await;
+        let client = NativeRelayClient::connect(&url).await.unwrap();
+        let mut rx = client.subscribe(&routing_id, None).await.unwrap();
+        let reader = tokio::spawn(async move {
+            let mut seen: Vec<Vec<u8>> = Vec::new();
+            while let Some(msg) = rx.recv().await {
+                if let SubscriptionMessage::Relay(RelayMessage::Blob { blob, .. }) = msg {
+                    seen.push(blob);
+                }
+            }
+            seen
+        });
+
+        let returned = client.query_paged(&routing_id, None, 100).await.unwrap();
+        assert!(returned.is_empty(), "the blobs flow to the subscription");
+        client.unsubscribe(&routing_id).await.unwrap();
+        drop(client);
+        let mut seen = reader.await.unwrap();
+        seen.sort_unstable();
+        let mut expected: Vec<Vec<u8>> = stored.iter().map(|(_, _, b)| b.clone()).collect();
+        expected.sort_unstable();
+        assert_eq!(seen, expected, "every blob reaches the subscription once");
     }
 
     /// Builds a deterministic, decodable DID-record frame's raw bytes.

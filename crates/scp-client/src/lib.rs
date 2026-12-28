@@ -88,6 +88,7 @@
 //! `SenderKeyEpochAdvance`, block-triggered auto-rotation, and re-driving a push
 //! to a member that was offline during it.
 
+mod catch_up;
 mod client;
 mod context;
 mod crypto_state;
