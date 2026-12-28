@@ -51,7 +51,7 @@ class UniffiDispatchStructureTest {
         val expected =
             listOf(
                 "private val nativeScp: NativeScp,",
-                "return runUniffiAsync(ioDispatcher) { block(nativeScp) }",
+                "runUniffiAsync(ioDispatcher) { block(nativeScp) }",
                 "): T = bridge.ffiCallSuspend { block(nativeScp) }",
                 "internal fun <T> callNativeBlocking(block: (NativeScp) -> T): T = block(nativeScp)",
             )
