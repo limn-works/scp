@@ -1960,9 +1960,9 @@ jobs:
   # `cargo clippy --workspace` took 160 s in merge-queue run 52192252824 on a change to
   # scp-protocol. The bridges start after every other crate, and scp-ffi's tests alone took
   # the last 60 s. The bridges' two legs check their dependencies without those crates'
-  # tests. The other crates then took 117 s in merge-queue run 52220116626, where the
-  # crates above scp-runtime started 68 s in, so `workspace-runtime` lints those and
-  # `workspace` lints the crates scp-runtime is built from.
+  # tests. The other crates then took 117 s in merge-queue run 52220116626, where
+  # scp-runtime and the crates above it started 68 s in, so `workspace-runtime` lints
+  # those and scp-relay, and `workspace` lints every other crate that is not a bridge.
   # scripts/check-test-shard-features.py fails unless the legs lint every member once, with
   # the features `--workspace` resolves for it. Job rust-doctest is split the same way.
   #
@@ -2055,13 +2055,13 @@ jobs:
           shared-key: clippy-packages
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-      - name: Run clippy over the crates scp-runtime is built from
+      - name: Run clippy over the crates no other workspace leg lints
         if: matrix.leg == 'workspace'
         run: |
           PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           cargo clippy -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-mls -p scp-event-log -p scp-protocol -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-transport -p scp-client -p scp-relay-mock -p scp-client-wasm --features scp-dht/production-dht,scp-identity/production-dht,scp-runtime-core/outlet-capability-test-grant,scp-runtime-core/saga-witness-test-mint,scp-runtime-messaging/outlet-capability-test-grant,scp-transport/push-store,scp-transport/redb-blob,scp-transport/sqlite-blob,scp-transport/startup,scp-transport/testing,scp-transport/webpush --all-targets -- -D warnings
-      - name: Run clippy over scp-runtime and the crates that use it
+      - name: Run clippy over scp-runtime, the crates above it and scp-relay
         if: matrix.leg == 'workspace-runtime'
         run: |
           PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
