@@ -628,36 +628,48 @@ else
 fi
 }
 
-case_3() {
 # ── Case 3: the control ──────────────────────────────────────────────────────────────
-run_case passing "$PIN_CHANNEL" 0
-rc=$(cat "$WORK/passing/rc.txt")
+# Six cases, each of which runs one sixth of the gates, so that CI runs them on six runners:
+# all the gates on one took 94 to 124 s, about a minute longer than any other case.
+#
+#   $1 the case's name
+#   $2 the number of the sixth
+passing_part() {
+local name="case $1" part=$2 dir="passing-$2" rc expected
+FIX_ROUND_CHECK_GATE_PART="$part/6" run_case "$dir" "$PIN_CHANNEL" 0
+rc=$(cat "$WORK/$dir/rc.txt")
 if [[ $rc -eq 0 ]]; then
-    report "case 3 exits 0 when every step passes" 0 ""
+    report "$name exits 0 when every step passes" 0 ""
 else
-    report "case 3 exits 0 when every step passes" 1 "the script exited $rc; output tail: $(output_tail 6 "$WORK/passing/out.txt")"
+    report "$name exits 0 when every step passes" 1 "the script exited $rc; output tail: $(output_tail 6 "$WORK/$dir/out.txt")"
 fi
-if grep -q 'compile ok' "$WORK/passing/out.txt"; then
-    report "case 3 names the compile step as passing" 0 ""
+if grep -q 'compile ok' "$WORK/$dir/out.txt"; then
+    report "$name names the compile step as passing" 0 ""
 else
-    report "case 3 names the compile step as passing" 1 "the summary holds no 'compile ok': $(output_tail 3 "$WORK/passing/out.txt")"
+    report "$name names the compile step as passing" 1 "the summary holds no 'compile ok': $(output_tail 3 "$WORK/$dir/out.txt")"
 fi
-if grep -q 'format ok' "$WORK/passing/out.txt"; then
-    report "case 3 names the format step as passing" 0 ""
+if grep -q 'format ok' "$WORK/$dir/out.txt"; then
+    report "$name names the format step as passing" 0 ""
 else
-    report "case 3 names the format step as passing" 1 "the summary holds no 'format ok': $(output_tail 3 "$WORK/passing/out.txt")"
+    report "$name names the format step as passing" 1 "the summary holds no 'format ok': $(output_tail 3 "$WORK/$dir/out.txt")"
 fi
 # The expected count is read out of the runner's own GATES array rather than written here,
 # so this assertion reports a gate the array lost. Writing the literal would let a deletion
 # from that array satisfy this case: both halves of the `N/N` the runner prints come from
 # the array's own length, so a shorter array prints a shorter pair that still matches.
-GATE_COUNT=$(gate_paths | wc -l | tr -d ' ')
-if grep -q "gates $GATE_COUNT/$GATE_COUNT passed" "$WORK/passing/out.txt"; then
-    report "case 3 ran all $GATE_COUNT gates against this repository" 0 ""
+expected=$(gate_paths | awk -v part="$part" 'NR % 6 == part % 6' | wc -l | tr -d ' ')
+if [[ $expected -gt 0 ]] && grep -q "gates $expected/$expected of part $part/6 passed" "$WORK/$dir/out.txt"; then
+    report "$name ran all $expected gates of its sixth against this repository" 0 ""
 else
-    report "case 3 ran all $GATE_COUNT gates against this repository" 1 "the summary holds no 'gates $GATE_COUNT/$GATE_COUNT passed': $(output_tail 3 "$WORK/passing/out.txt")"
+    report "$name ran all $expected gates of its sixth against this repository" 1 "the summary holds no 'gates $expected/$expected of part $part/6 passed': $(output_tail 3 "$WORK/$dir/out.txt")"
 fi
 }
+case_3a() { passing_part 3a 1; }
+case_3b() { passing_part 3b 2; }
+case_3c() { passing_part 3c 3; }
+case_3d() { passing_part 3d 4; }
+case_3e() { passing_part 3e 5; }
+case_3f() { passing_part 3f 6; }
 
 case_5() {
 # ── Case 5: the format step's failure reaches the exit code ──────────────────────────
@@ -1858,17 +1870,16 @@ fi
 # ── Running the cases ─────────────────────────────────────────────────────────────────
 # Every case above builds its own stub directory under $WORK, and every fixture case its
 # own fixture and `<fixture>.harness` directory, so no case reads a file another case
-# writes and the cases run at the same time. Case 3 runs every gate in the runner's
-# GATES array against this repository, about 67 seconds on a CI runner when the gates
-# run one after another, so the other cases run beside it.
+# writes and the cases run at the same time. Cases 3a to 3f run the gates against this
+# repository and take the longest, so they come first and each of six shards runs one.
 #
-# CASES is every case in the order this file declares them, which is the order their
-# output prints in. UNITS groups them into the subshells that run concurrently: a unit
-# runs its cases in sequence in one subshell, and each case writes its output to its own
-# log. Case 23 reads NOT_RUN_PATHS, which case 22d computes, and case 25 reads LANE_SUITES,
-# which case 23 computes, so the three share a unit; every other case is a unit of its own.
-CASES=(1 2 3 5 6 4 7 8 9 10 11 12 13 13b 14 15 16 17 18 19 20 21 22 22b 22c 22d 23 24 25 26 27)
-UNITS=(1 2 3 5 6 4 7 8 9 10 11 12 13 13b 14 15 16 17 18 19 20 21 22 22b 22c "22d 23 25" 24 26 27)
+# CASES is every case in the order their output prints in. UNITS groups them into the
+# subshells that run concurrently: a unit runs its cases in sequence in one subshell, and
+# each case writes its output to its own log. Case 23 reads NOT_RUN_PATHS, which case 22d
+# computes, and case 25 reads LANE_SUITES, which case 23 computes, so the three share a
+# unit; every other case is a unit of its own.
+CASES=(3a 3b 3c 3d 3e 3f 1 2 5 6 4 7 8 9 10 11 12 13 13b 14 15 16 17 18 19 20 21 22 22b 22c 22d 23 24 25 26 27)
+UNITS=(3a 3b 3c 3d 3e 3f 1 2 5 6 4 7 8 9 10 11 12 13 13b 14 15 16 17 18 19 20 21 22 22b 22c "22d 23 25" 24 26 27)
 
 # A case function no list names would run in no unit and report nothing, and a case two
 # units name would run twice, so the lists are checked against the functions this file

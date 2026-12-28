@@ -1102,6 +1102,24 @@ gate_ran=0
 # failure reaches the same count and the same exit code. An unclassified `scripts/check-*`
 # file is a gate this run did not start and did not name, which is the one failure the
 # gate count cannot express.
+# scripts/tests/fix-round-check/run-tests.sh sets FIX_ROUND_CHECK_GATE_PART=K/N to run every
+# Nth gate from the Kth, so that CI spreads the gates over N runners. The summary names the
+# part, because the other gates did not run.
+part_gates=("${GATES[@]}")
+part_note=""
+if [[ -n ${FIX_ROUND_CHECK_GATE_PART:-} ]]; then
+    if [[ ! $FIX_ROUND_CHECK_GATE_PART =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] ||
+        ((BASH_REMATCH[1] > BASH_REMATCH[2] || BASH_REMATCH[2] > ${#GATES[@]})); then
+        printf 'fix-round-check: FIX_ROUND_CHECK_GATE_PART is %s, and it takes K/N with K from 1 to N and N at most %d.\n' "$FIX_ROUND_CHECK_GATE_PART" "${#GATES[@]}" >&2
+        exit 2
+    fi
+    part_gates=()
+    for index in "${!GATES[@]}"; do
+        ((index % BASH_REMATCH[2] == BASH_REMATCH[1] - 1)) && part_gates+=("${GATES[index]}")
+    done
+    part_note=" of part $FIX_ROUND_CHECK_GATE_PART"
+fi
+
 for f in scripts/check-*; do
     [[ -f $f ]] || continue
     classified=0
@@ -1113,7 +1131,7 @@ for f in scripts/check-*; do
     gate_failures=$((gate_failures + 1))
 done
 
-printf '\n── gates: %d enforcement scripts that compile nothing and take no build lock\n' "${#GATES[@]}"
+printf '\n── gates: %d enforcement scripts that compile nothing and take no build lock\n' "${#part_gates[@]}"
 
 # Run one gate and leave its output and exit code in $GATE_OUT, under the gate's own path.
 #
@@ -1141,7 +1159,7 @@ trap 'rm -rf "$GATE_OUT"' EXIT
 # Every gate reads the tree and writes nothing in it, so the gates run at once, one per
 # processor. The loop after this one reports them in the order GATES lists them.
 present_gates=()
-for g in "${GATES[@]}"; do
+for g in "${part_gates[@]}"; do
     [[ -f $g ]] && present_gates+=("$g")
 done
 if [[ ${#present_gates[@]} -gt 0 ]]; then
@@ -1151,7 +1169,7 @@ if [[ ${#present_gates[@]} -gt 0 ]]; then
         xargs -n 1 -P "$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf 4)" bash -c 'run_gate "$1"' run_gate
 fi
 
-for g in "${GATES[@]}"; do
+for g in "${part_gates[@]}"; do
     if [[ ! -f $g ]]; then
         printf '  MISSING %s — this list names a gate the repository does not hold.\n' "$g" >&2
         gate_failures=$((gate_failures + 1))
@@ -1175,9 +1193,9 @@ done
 gates_t1=$(date +%s)
 if [[ $gate_failures -gt 0 ]]; then
     FAILED=1
-    RAN+=("gates ${gate_ran}/${#GATES[@]} passed, $gate_failures FAILED $((gates_t1 - gates_t0))s")
+    RAN+=("gates ${gate_ran}/${#part_gates[@]}$part_note passed, $gate_failures FAILED $((gates_t1 - gates_t0))s")
 else
-    RAN+=("gates ${gate_ran}/${#GATES[@]} passed $((gates_t1 - gates_t0))s")
+    RAN+=("gates ${gate_ran}/${#part_gates[@]}$part_note passed $((gates_t1 - gates_t0))s")
 fi
 
 # ── The summary ──────────────────────────────────────────────────────────────────────

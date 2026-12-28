@@ -82,6 +82,10 @@ export const TEST_OUT_DIR = "tests/.wasm-test";
  * to `scp-protocol` compiled for 77 s with them optimized, 48 s of it in `scp-client`.
  * Every other setting stays the release profile's, so the dependencies compiled for the
  * shipped build serve this one too.
+ *
+ * With `SCP_WASM_TEST_OPTIMIZED=1` the test build optimizes them as the shipped build does,
+ * so the suite runs what the optimizer made of them. daily-builds.yml sets it. The stamp
+ * holds the argv, so the suite needs the same value the build had.
  */
 export const UNOPTIMIZED_IN_TESTS: readonly string[] = [
   "scp-protocol",
@@ -126,7 +130,8 @@ export function buildArgs(opts: WasmBuildOptions): string[] {
     // did:key / did:test fixtures for the offline two-party e2e exchange. The
     // production build omits this so no non-production DID format ships.
     args.push("--features", "testing");
-    for (const crate of UNOPTIMIZED_IN_TESTS) {
+    const optimized = process.env.SCP_WASM_TEST_OPTIMIZED === "1";
+    for (const crate of optimized ? [] : UNOPTIMIZED_IN_TESTS) {
       args.push("--config", `profile.release.package.${crate}.opt-level=0`);
     }
   }
