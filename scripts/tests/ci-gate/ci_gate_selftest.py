@@ -7363,7 +7363,7 @@ def offline_dockerfile_instructions(text: str) -> list[tuple[str, str]]:
 # check_dockerfile_stage_args holds ci.yml to these values.
 DOCKERFILE_STAGE_ARGS = {
     "TARGETARCH": ("amd64", "arm64"),
-    "NODE_BUILDER_BASE": ("relay-builder", "cooked"),
+    "NODE_BUILDER_BASE": ("relay-builder", "sources"),
 }
 
 
@@ -7425,10 +7425,11 @@ def check_docker_legs(doc: dict) -> None:
         inputs = next(
             step["with"] for step in job["steps"] if str(step.get("uses") or "").startswith(DOCKER_BUILD_ACTIONS)
         )
+        # `build-seed` holds libraries and no program, so replacing it builds each binary still.
         if str(inputs.get("build-contexts") or "").split() != [
-            "${{", "matrix.replaced", "}}=${{", "runner.temp", "}}/placeholder"
+            "${{", "matrix.replaced", "}}=${{", "runner.temp", "}}/placeholder", "build-seed=target"
         ]:
-            found.append("build-contexts replaces other than the leg's one stage")
+            found.append("build-contexts replaces other than the leg's one stage and the seed")
         if "NODE_BUILDER_BASE=${{ matrix.node-builder-base }}" not in str(inputs.get("build-args")).splitlines():
             found.append("the build ignores the leg's node-builder-base")
         if {(leg["placeholder"], leg["replaced"]) for leg in legs} != copied or len(legs) != len(copied):
@@ -7451,10 +7452,10 @@ def check_docker_legs(doc: dict) -> None:
     mutant = copy.deepcopy(doc)
     for step in mutant["jobs"]["docker-image"]["steps"]:
         if "build-contexts" in (step.get("with") or {}):
-            step["with"]["build-contexts"] += "\nrelay-builder=${{ runner.temp }}/placeholder"
+            step["with"]["build-contexts"] += "relay-builder=${{ runner.temp }}/placeholder"
     check(
         "a docker-image step that replaces a second stage is reported",
-        gaps(mutant) == ["build-contexts replaces other than the leg's one stage"],
+        gaps(mutant) == ["build-contexts replaces other than the leg's one stage and the seed"],
     )
 
 
@@ -16076,8 +16077,8 @@ def check_verified_downloads(documents: list[tuple[Path, dict]]) -> None:
         "a FROM by tag": "FROM rust:slim-bookworm\n",
         "a FROM by tag with a platform": "FROM --platform=$BUILDPLATFORM debian:12 AS base\n",
         "a stage argument that defaults to an image": (
-            f"ARG NODE_BUILDER_BASE=rust:latest\nFROM alpine{digest} AS cooked\n"
-            "FROM cooked AS relay-builder\nFROM ${NODE_BUILDER_BASE}\n"
+            f"ARG NODE_BUILDER_BASE=rust:latest\nFROM alpine{digest} AS sources\n"
+            "FROM sources AS relay-builder\nFROM ${NODE_BUILDER_BASE}\n"
         ),
         "a FROM of an argument no table lists": (
             f"ARG BASE=deps\nFROM alpine{digest} AS deps\nFROM ${{BASE}}\n"
