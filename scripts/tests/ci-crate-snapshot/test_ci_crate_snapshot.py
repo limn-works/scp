@@ -849,7 +849,9 @@ class Workflows(unittest.TestCase):
                 found["-".join([job_id, *map(str, leg.values())])] = (job["runs-on"], groups)
         for row in self.rows:
             with self.subTest(name=row["name"]):
-                self.assertEqual(found[row["name"]], (row["os"], [row["group"]] if row["group"] else []))
+                # No cache entry holds what a compiler other than the pinned one built.
+                groups = [row["group"]] if row["group"] and "toolchain-file" not in row else []
+                self.assertEqual(found[row["name"]], (row["os"], groups))
 
     def test_every_leg_compiles_on_the_toolchain_its_snapshot_does(self):
         def pinned_by(steps, action="./.github/actions/rust-toolchain"):

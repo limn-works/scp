@@ -8307,7 +8307,7 @@ def check_pinned_python(documents: list[tuple[Path, dict]]) -> None:
     mutated = copy.deepcopy(ci)
     mutated["env"].pop("PYO3_PYTHON", None)
     reported("ci.yml without its workflow-level PYO3_PYTHON", "ci.yml", mutated,
-             "ci.yml:rust-clippy, Run clippy over the workspace: compiles pyo3 with "
+             "ci.yml:rust-clippy, Run clippy over the PyO3 bridge and the code the bridges share: compiles pyo3 with "
              "PYO3_PYTHON unset")
 
     mutated = copy.deepcopy(ci)

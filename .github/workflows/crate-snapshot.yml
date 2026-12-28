@@ -193,7 +193,8 @@ jobs:
           components: clippy
           targets: ${{ matrix.group == 'wasm32' && 'wasm32-unknown-unknown' || matrix.group == 'android-x86_64-testing' && 'x86_64-linux-android' || '' }}
       - uses: ./.github/actions/rust-cache
-        if: matrix.group != 'android-x86_64-testing'
+        # rust-test's legs restore no entry: none holds what their nightly compiled.
+        if: matrix.group != 'android-x86_64-testing' && !matrix.toolchain-file
         with:
           shared-key: ${{ matrix.group }}
           save-if: false

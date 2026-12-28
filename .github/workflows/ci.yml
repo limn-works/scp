@@ -128,14 +128,14 @@ env:
 # `.github/workflows/cache-warm.yml`, which compiles every command each reader below
 # compiles:
 #
-#   workspace-debug   `target/debug` under build mode — rust-test (every leg),
-#                     fail-closed-pre-rotation, both rust-test-prose jobs,
+#   workspace-debug   `target/debug` under build mode — fail-closed-pre-rotation,
+#                     both rust-test-prose jobs,
 #                     rust-test-napi-production, rust-shipped-napi-addon,
 #                     rust-build-pyo3-production, rust-test-pyo3-production,
 #                     rust-build-pyo3-wheel-features,
 #                     rust-build-uniffi-production, rust-build-uniffi-library, rust-doctest and uniffi-cdylib-linux.
 #   workspace-check   `target/debug` under check mode and the workspace feature
-#                     resolution — rust-clippy's `workspace` leg and rust-doc, whose
+#                     resolution — rust-clippy's `workspace` legs and rust-doc, whose
 #                     `cargo doc` compiles its dependency units in check mode as well.
 #   clippy-packages   `target/debug` under check mode and the feature resolution of
 #                     each `-p` command rust-clippy's six `packages-*` legs run. None of
@@ -432,6 +432,8 @@ jobs:
             # file a second time.
             lock:
               - 'Cargo.lock'
+              # rust-test's compiler: a new one makes every archived crate useless to it.
+              - '.github/ci-nightly/**'
             toolchain:
               - 'rust-toolchain.toml'
               # This file itself. Every job a filter in this workflow guards takes its
@@ -2026,7 +2028,7 @@ jobs:
       - uses: ./.github/actions/crate-snapshot-finish
       # Writes the `workspace-check` group. The `--workspace` sweep compiles every
       # dependency in check mode, to an `.rmeta` under a metadata hash that includes
-      # the mode, so the `workspace-debug` entry rust-test writes under build mode
+      # the mode, so the `workspace-debug` entry written under build mode
       # holds nothing this leg can restore: reading that entry gave this job the
       # registry and a `Checking` line for every one of the ~650 dependencies on every
       # run. This leg is the one that compiles the most of `target/debug` in check
@@ -2361,10 +2363,6 @@ jobs:
           toolchain-file: .github/ci-nightly/rust-toolchain.toml
           directory: .
       - uses: ./.github/actions/crate-snapshot-finish
-      - uses: ./.github/actions/rust-cache
-        with:
-          shared-key: workspace-debug
-          save-if: false
       - uses: ./.github/actions/cargo-fetch
       - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
         with:

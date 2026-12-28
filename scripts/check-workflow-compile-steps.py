@@ -1663,7 +1663,7 @@ UNCACHED_TARGET_DIRS = {
         "cache-warm.yml's workspace-debug and gradle jobs; the build costs 25-33 s each "
         "time. Naming the directory in this group would add the tool's dependency "
         "artifacts (449 MB in a local macOS debug build) to an entry every "
-        "workspace-debug reader downloads on every run, rust-test's legs among them, "
+        "workspace-debug reader downloads on every run, "
         "and lift the Actions cache over the 9 GB steady state its budget holds. The "
         "android-x86_64-testing group holds the directory, because uniffi-cdylib-android "
         "builds the tool on every run"
