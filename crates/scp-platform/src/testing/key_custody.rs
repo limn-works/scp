@@ -19,10 +19,11 @@ use scp_kel::{
 
 use crate::error::PlatformError;
 use crate::traits::{
-    CustodyType, KemSharedSecret, KeyCustody, KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey,
-    SharedSecret, Signature, mlkem1024p384_decapsulate, mlkem1024p384_key_from_seed,
-    refuse_key_event_mint, sign_key_event_digest,
+    CustodyType, KeyCustody, KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey, SharedSecret,
+    Signature, mlkem1024p384_decapsulate, mlkem1024p384_key_from_seed, refuse_key_event_mint,
+    sign_key_event_digest,
 };
+use scp_crypto::mlkem1024p384::KemSharedSecret;
 
 /// The error for using a key of type `actual` where `expected` is required.
 const fn wrong_type(actual: KeyType, expected: KeyType) -> PlatformError {

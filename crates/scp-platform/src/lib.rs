@@ -133,11 +133,11 @@ pub use store_value::{
 };
 pub use traits::{
     ArtifactRefusal, BackupArtifact, BackupCeremony, BackupCeremonyError, BackupRequest,
-    CustodyType, DeviceAttestation, DeviceAttestationToken, ENCRYPTED_BACKUP_BYTES,
-    KemSharedSecret, KeyCustody, KeyHandle, KeyRole, KeyType, NextSetCustody, NextSetCustodyError,
-    NextSetKeyHandle, PassphraseSource, PreRotationCustody, PreRotationCustodyError,
-    PreRotationCustodyKind, PreRotationKeyHandle, Pseudonym, PublicKey, Push, PushToken,
-    RestoreMaterial, RestorePurpose, SHAMIR_SHARE_BYTES, SHAMIR_SHARE_COUNT, SHAMIR_THRESHOLD,
-    SharedSecret, Signature, Storage, WakeSignal, mlkem1024p384_decapsulate, mlkem1024p384_enc,
-    mlkem1024p384_key_from_seed, refuse_key_event_mint, require_derive_source,
+    CustodyType, DeviceAttestation, DeviceAttestationToken, ENCRYPTED_BACKUP_BYTES, KeyCustody,
+    KeyHandle, KeyRole, KeyType, NextSetCustody, NextSetCustodyError, NextSetKeyHandle,
+    PassphraseSource, PreRotationCustody, PreRotationCustodyError, PreRotationCustodyKind,
+    PreRotationKeyHandle, Pseudonym, PublicKey, Push, PushToken, RestoreMaterial, RestorePurpose,
+    SHAMIR_SHARE_BYTES, SHAMIR_SHARE_COUNT, SHAMIR_THRESHOLD, SharedSecret, Signature, Storage,
+    WakeSignal, mlkem1024p384_decapsulate, mlkem1024p384_enc, mlkem1024p384_key_from_seed,
+    refuse_key_event_mint, require_derive_source,
 };

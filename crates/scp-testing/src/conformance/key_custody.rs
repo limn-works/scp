@@ -265,7 +265,7 @@ macro_rules! key_custody_conformance {
                         matches!(
                             result,
                             Err(PlatformError::InvalidEnc(
-                                $crate::conformance::key_custody::test_helpers::KemError::EncLength(n)
+                                ::scp_crypto::mlkem1024p384::KemError::EncLength(n)
                             )) if n == len
                         ),
                         "a {label} enc must be InvalidEnc, got {:?}",
@@ -280,7 +280,7 @@ macro_rules! key_custody_conformance {
                     matches!(
                         result,
                         Err(PlatformError::InvalidEnc(
-                            $crate::conformance::key_custody::test_helpers::KemError::P384(_)
+                            ::scp_crypto::mlkem1024p384::KemError::P384(_)
                         ))
                     ),
                     "an enc whose P-384 part is not a point must be InvalidEnc, got {:?}",
@@ -1191,11 +1191,6 @@ pub mod test_helpers {
             .to_compressed()
             .to_vec())
     }
-
-    /// The KEM's error, which [`scp_platform::PlatformError::InvalidEnc`]
-    /// carries, for the macro's expansions in crates with no `scp-crypto`
-    /// dependency.
-    pub use scp_crypto::mlkem1024p384::KemError;
 
     /// The plaintext [`mlkem1024p384_seal`] seals.
     pub const MLKEM1024P384_PLAINTEXT: &[u8] = b"scp key custody conformance";

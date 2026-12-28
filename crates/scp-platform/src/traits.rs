@@ -18,7 +18,7 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::error::PlatformError;
 
-pub use scp_crypto::mlkem1024p384::KemSharedSecret;
+use scp_crypto::mlkem1024p384::KemSharedSecret;
 
 // ---------------------------------------------------------------------------
 // Supporting types
@@ -618,10 +618,11 @@ impl WakeSignal {
 ///
 /// ```compile_fail,E0046
 /// use core::future::{Future, ready};
+/// use scp_crypto::mlkem1024p384::KemSharedSecret;
 /// use scp_platform::{
 ///     CustodyProbe, CustodyType, IndexedSignature, KeyCustody, KeyEventSignError, KeyEventSigner,
 ///     KeyHandle, KeyType, MaybeSend, PlatformError, ProbeSignature, Pseudonym, PublicKey,
-///     KemSharedSecret, SharedSecret, Signature, SigningChange,
+///     SharedSecret, Signature, SigningChange,
 /// };
 ///
 /// struct Custody;
@@ -720,10 +721,11 @@ impl WakeSignal {
 ///
 /// ```compile_fail,E0046
 /// use core::future::{Future, ready};
+/// use scp_crypto::mlkem1024p384::KemSharedSecret;
 /// use scp_platform::{
 ///     CustodyProbe, CustodyType, IndexedSignature, KeyCustody, KeyEventSignError, KeyEventSigner,
 ///     KeyHandle, KeyType, MaybeSend, PlatformError, ProbeSignature, Pseudonym, PublicKey,
-///     KemSharedSecret, SharedSecret, Signature, SigningChange,
+///     SharedSecret, Signature, SigningChange,
 /// };
 ///
 /// struct Custody;
@@ -824,10 +826,11 @@ impl WakeSignal {
 ///
 /// ```
 /// use core::future::{Future, ready};
+/// use scp_crypto::mlkem1024p384::KemSharedSecret;
 /// use scp_platform::{
 ///     CustodyProbe, CustodyType, IndexedSignature, KeyCustody, KeyEventSignError, KeyEventSigner,
 ///     KeyHandle, KeyType, MaybeSend, PlatformError, ProbeSignature, Pseudonym, PublicKey,
-///     KemSharedSecret, SharedSecret, Signature, SigningChange,
+///     SharedSecret, Signature, SigningChange,
 /// };
 ///
 /// struct Custody;

@@ -63,6 +63,7 @@ use scp_identity::DidCache;
 use scp_identity::dht::IdentityError;
 use scp_identity::resolver::{DualLayerResolver, NoOpRelayQuerier};
 
+use scp_crypto::mlkem1024p384::KemSharedSecret;
 use scp_did::DidDocument as CoreDidDocument;
 use scp_identity::{DidDht, DidMethod, dht::ScpIdentity};
 use scp_platform::error::PlatformError;
@@ -70,8 +71,7 @@ use scp_platform::file::FileKeyCustody;
 #[cfg(feature = "testing")]
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::traits::{
-    CustodyType, KemSharedSecret, KeyCustody, KeyHandle, KeyType, Pseudonym, PublicKey,
-    SharedSecret, Signature,
+    CustodyType, KeyCustody, KeyHandle, KeyType, Pseudonym, PublicKey, SharedSecret, Signature,
 };
 use scp_platform::{
     CustodyProbe, IndexedSignature, KeyEventSignError, KeyEventSigner, ProbeSignature,

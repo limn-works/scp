@@ -13,10 +13,10 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use tokio::sync::Notify;
 
+use scp_crypto::mlkem1024p384::KemSharedSecret;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::traits::{
-    CustodyType, KemSharedSecret, KeyCustody, KeyHandle, KeyType, Pseudonym, PublicKey,
-    SharedSecret, Signature,
+    CustodyType, KeyCustody, KeyHandle, KeyType, Pseudonym, PublicKey, SharedSecret, Signature,
 };
 use scp_platform::{
     CustodyProbe, IndexedSignature, KeyEventSignError, KeyEventSigner, PlatformError,

@@ -21,13 +21,13 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use scp_crypto::mlkem1024p384::KemSharedSecret;
 use scp_platform::error::PlatformError;
 use scp_platform::file::FileKeyCustody;
 #[cfg(feature = "testing")]
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::traits::{
-    CustodyType, KemSharedSecret, KeyCustody, KeyHandle, KeyType, Pseudonym, PublicKey,
-    SharedSecret, Signature,
+    CustodyType, KeyCustody, KeyHandle, KeyType, Pseudonym, PublicKey, SharedSecret, Signature,
 };
 use scp_platform::{
     CustodyProbe, IndexedSignature, KeyEventSignError, KeyEventSigner, ProbeSignature,

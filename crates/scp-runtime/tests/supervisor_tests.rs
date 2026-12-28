@@ -13224,7 +13224,7 @@ impl scp_platform::traits::KeyCustody for LockCheckingCustody {
         &self,
         key: &scp_platform::KeyHandle,
         enc: &[u8],
-    ) -> Result<scp_platform::traits::KemSharedSecret, scp_platform::PlatformError> {
+    ) -> Result<scp_crypto::mlkem1024p384::KemSharedSecret, scp_platform::PlatformError> {
         self.check("decapsulate");
         self.inner.decapsulate(key, enc).await
     }

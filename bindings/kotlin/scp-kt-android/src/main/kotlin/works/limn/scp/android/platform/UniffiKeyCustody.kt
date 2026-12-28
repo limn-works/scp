@@ -63,7 +63,7 @@ class UniffiKeyCustody(private val inner: AndroidKeyCustody) : uniffi.scp.KeyCus
             KeyType.P256 -> CustodyKeyType.P256
             KeyType.HPKE_P256 -> CustodyKeyType.HPKE_P256
             KeyType.P256_KEY_EVENT -> CustodyKeyType.P256_KEY_EVENT
-            KeyType.HPKE_MLKEM1024_P384 -> CustodyKeyType.HPKE_MLKEM1024_P384
+            KeyType.HPKE_MLKEM1024_P384 -> CustodyKeyType.HPKE_ML_KEM1024_P384
         }
         val role = when (inner.roleOf(keyId)) {
             KeyRole.IDENTITY -> CustodyKeyRole.IDENTITY
@@ -88,7 +88,7 @@ class UniffiKeyCustody(private val inner: AndroidKeyCustody) : uniffi.scp.KeyCus
             CustodyKeyType.P256 -> KeyType.P256
             CustodyKeyType.HPKE_P256 -> KeyType.HPKE_P256
             CustodyKeyType.P256_KEY_EVENT -> KeyType.P256_KEY_EVENT
-            CustodyKeyType.HPKE_MLKEM1024_P384 -> KeyType.HPKE_MLKEM1024_P384
+            CustodyKeyType.HPKE_ML_KEM1024_P384 -> KeyType.HPKE_MLKEM1024_P384
         }
         val androidRole = when (role) {
             CustodyKeyRole.IDENTITY -> KeyRole.IDENTITY

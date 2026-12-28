@@ -171,9 +171,9 @@ class UniffiKeyCustodyTest {
     @Test
     fun `an MLKEM1024-P384 key decapsulates, survives a new instance and is destroyed`() {
         runTest {
-            val id = provider.generateKeypair(CustodyKeyType.HPKE_MLKEM1024_P384, CustodyKeyRole.OPERATIONAL)
+            val id = provider.generateKeypair(CustodyKeyType.HPKE_ML_KEM1024_P384, CustodyKeyRole.OPERATIONAL)
             val reported = provider.getPublicKey(id)
-            assertEquals(CustodyKeyType.HPKE_MLKEM1024_P384, reported.keyType)
+            assertEquals(CustodyKeyType.HPKE_ML_KEM1024_P384, reported.keyType)
             assertEquals(CustodyKeyRole.OPERATIONAL, reported.role)
             assertEquals(1665, reported.publicKey.size)
             assertEquals("software", provider.custodyType(id))
@@ -201,7 +201,7 @@ class UniffiKeyCustodyTest {
                 val error = cryptoError { provider.decapsulate(other, ByteArray(1665)) }
                 assertEquals("SCP-CRYPTO-4060", error.code, "$type")
             }
-            val id = provider.generateKeypair(CustodyKeyType.HPKE_MLKEM1024_P384, CustodyKeyRole.OPERATIONAL)
+            val id = provider.generateKeypair(CustodyKeyType.HPKE_ML_KEM1024_P384, CustodyKeyRole.OPERATIONAL)
             for (size in listOf(0, 1664, 1666)) {
                 assertEquals("SCP-VALID-7005", cryptoError { provider.decapsulate(id, ByteArray(size)) }.code, "$size")
             }

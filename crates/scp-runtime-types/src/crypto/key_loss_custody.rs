@@ -12,10 +12,10 @@
 //! key after `dh_agree` used it (an invitation open among them). [`KeyLoss`]
 //! names each of those steps.
 
+use scp_crypto::mlkem1024p384::KemSharedSecret;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::traits::{
-    CustodyType, KemSharedSecret, KeyCustody, KeyHandle, KeyType, Pseudonym, PublicKey,
-    SharedSecret, Signature,
+    CustodyType, KeyCustody, KeyHandle, KeyType, Pseudonym, PublicKey, SharedSecret, Signature,
 };
 use scp_platform::{
     CustodyProbe, IndexedSignature, KeyEventSignError, KeyEventSigner, PlatformError,

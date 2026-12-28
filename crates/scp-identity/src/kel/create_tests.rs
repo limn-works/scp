@@ -247,7 +247,7 @@ impl KeyCustody for RecordingKeyCustody {
         &self,
         key: &KeyHandle,
         enc: &[u8],
-    ) -> Result<scp_platform::traits::KemSharedSecret, PlatformError> {
+    ) -> Result<scp_crypto::mlkem1024p384::KemSharedSecret, PlatformError> {
         self.inner.decapsulate(key, enc).await
     }
 

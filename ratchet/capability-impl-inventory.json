@@ -497,6 +497,7 @@
       "impl_count": 1,
       "methods": [
         "custody_type",
+        "decapsulate",
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
@@ -520,6 +521,7 @@
       "impl_count": 1,
       "methods": [
         "custody_type",
+        "decapsulate",
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
@@ -608,6 +610,7 @@
       "impl_count": 1,
       "methods": [
         "custody_type",
+        "decapsulate",
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
@@ -631,6 +634,7 @@
       "impl_count": 1,
       "methods": [
         "custody_type",
+        "decapsulate",
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
@@ -724,6 +728,7 @@
       "impl_count": 1,
       "methods": [
         "custody_type",
+        "decapsulate",
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
@@ -746,6 +751,7 @@
       "impl_count": 1,
       "methods": [
         "custody_type",
+        "decapsulate",
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
@@ -768,6 +774,7 @@
       "impl_count": 1,
       "methods": [
         "custody_type",
+        "decapsulate",
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
@@ -1222,6 +1229,7 @@
       "impl_count": 1,
       "methods": [
         "custody_type",
+        "decapsulate",
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
@@ -1350,6 +1358,7 @@
       "impl_count": 1,
       "methods": [
         "custody_type",
+        "decapsulate",
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
@@ -1430,6 +1439,7 @@
       "impl_count": 1,
       "methods": [
         "custody_type",
+        "decapsulate",
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
@@ -1819,6 +1829,7 @@
       "impl_count": 1,
       "methods": [
         "custody_type",
+        "decapsulate",
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",
@@ -1849,6 +1860,7 @@
       "impl_count": 1,
       "methods": [
         "custody_type",
+        "decapsulate",
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "destroy_key",

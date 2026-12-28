@@ -21,9 +21,10 @@ use zeroize::Zeroizing;
 use super::SqliteStorage;
 use crate::error::PlatformError;
 use crate::traits::{
-    CustodyType, KemSharedSecret, KeyCustody, KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey,
-    SharedSecret, Signature, Storage,
+    CustodyType, KeyCustody, KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey, SharedSecret,
+    Signature, Storage,
 };
+use scp_crypto::mlkem1024p384::KemSharedSecret;
 use scp_crypto::pseudonym::{PseudonymVersion, derive_pseudonym};
 
 /// Storage key prefix for persisted key material.

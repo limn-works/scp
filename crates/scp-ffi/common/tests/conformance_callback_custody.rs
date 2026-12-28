@@ -12,12 +12,12 @@
 #![cfg(all(feature = "custody", feature = "testing"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use scp_crypto::mlkem1024p384::KemSharedSecret;
 use scp_ffi_common::callback_custody::{
     self as flow, CallbackKeyRegistry, CustodyRecords, fake_host::FakeHost,
 };
 use scp_platform::traits::{
-    CustodyType, KemSharedSecret, KeyCustody, KeyHandle, KeyType, PublicKey, SharedSecret,
-    Signature,
+    CustodyType, KeyCustody, KeyHandle, KeyType, PublicKey, SharedSecret, Signature,
 };
 use scp_platform::{
     CustodyProbe, IndexedSignature, KeyEventSignError, KeyEventSigner, PlatformError,

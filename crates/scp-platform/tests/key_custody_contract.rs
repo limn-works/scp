@@ -8,10 +8,11 @@
 //! the rustdoc twin because `cargo nextest` runs no doctests.
 
 use core::future::{Future, ready};
+use scp_crypto::mlkem1024p384::KemSharedSecret;
 use scp_platform::{
-    CustodyProbe, CustodyType, IndexedSignature, KemSharedSecret, KeyCustody, KeyEventSignError,
-    KeyEventSigner, KeyHandle, KeyType, MaybeSend, PlatformError, ProbeSignature, Pseudonym,
-    PublicKey, SharedSecret, Signature, SigningChange,
+    CustodyProbe, CustodyType, IndexedSignature, KeyCustody, KeyEventSignError, KeyEventSigner,
+    KeyHandle, KeyType, MaybeSend, PlatformError, ProbeSignature, Pseudonym, PublicKey,
+    SharedSecret, Signature, SigningChange,
 };
 
 struct Custody;

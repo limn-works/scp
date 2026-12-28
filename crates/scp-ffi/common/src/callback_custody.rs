@@ -42,6 +42,7 @@ use std::sync::{Arc, Mutex};
 
 use ed25519_dalek::VerifyingKey;
 use rand_core::RngCore;
+use scp_crypto::mlkem1024p384::KemSharedSecret;
 use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
 use scp_crypto::p256::{
     COMPRESSED_POINT_LEN, P256PublicKey, SIGNATURE_LEN, UNCOMPRESSED_POINT_LEN, der_to_raw,
@@ -49,8 +50,7 @@ use scp_crypto::p256::{
 };
 use scp_platform::error::PlatformError;
 use scp_platform::traits::{
-    KemSharedSecret, KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey, SharedSecret, Signature,
-    Storage,
+    KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey, SharedSecret, Signature, Storage,
 };
 use scp_platform::{
     CustodyProbe, CustodyRecord, CustodyRecordStore, IndexedSignature, KeyEventSignError,

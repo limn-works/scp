@@ -202,9 +202,10 @@ use zeroize::Zeroizing;
 use crate::error::PlatformError;
 use crate::file_lock::ExclusiveFileLock;
 use crate::traits::{
-    CustodyType, KemSharedSecret, KeyCustody, KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey,
-    SharedSecret, Signature,
+    CustodyType, KeyCustody, KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey, SharedSecret,
+    Signature,
 };
+use scp_crypto::mlkem1024p384::KemSharedSecret;
 
 // ---------------------------------------------------------------------------
 // Constants

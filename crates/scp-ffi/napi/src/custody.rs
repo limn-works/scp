@@ -25,6 +25,7 @@ use std::fmt;
 use napi::bindgen_prelude::Function;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
+use scp_crypto::mlkem1024p384::KemSharedSecret;
 use scp_ffi_common::callback_custody::{self as flow, CallbackKeyRegistry, HostPublicKey};
 use scp_ffi_common::custody_file::{FileCustodyError, FileCustodyInputs};
 use scp_ffi_common::custody_request::{
@@ -34,8 +35,8 @@ use scp_platform::error::PlatformError;
 #[cfg(feature = "testing")]
 use scp_platform::file::FileKeyCustody;
 use scp_platform::traits::{
-    CustodyType, KemSharedSecret, KeyCustody, KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey,
-    SharedSecret, Signature,
+    CustodyType, KeyCustody, KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey, SharedSecret,
+    Signature,
 };
 use scp_platform::{
     CustodyProbe, IndexedSignature, KeyEventSignError, KeyEventSigner, ProbeSignature,
