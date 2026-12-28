@@ -271,7 +271,6 @@ scp-client/default	real-backend	an empty `default` list; it compiles nothing
 scp-clock/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
 scp-core/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
 scp-crypto/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
-scp-crypto/mlkem768	real-backend	ML-KEM-768 (`scp_crypto::mlkem768`, `dep:libcrux-ml-kem`), the post-quantum half of the X25519MLKEM768 key exchange every node TLS connection uses (spec 09 §9.13); scp-transport enables it
 scp-dht/default	real-backend	an empty `default` list; it compiles nothing
 scp-dht/production-dht	real-backend	the mainline DHT client: `dep:mainline`, `dep:reqwest`, `dep:z-base-32`, `dep:tracing`
 scp-did/default	real-backend	an empty `default` list; it compiles nothing
