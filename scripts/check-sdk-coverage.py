@@ -122,6 +122,18 @@ ALIASES: dict[tuple[str, str], dict[str, list[str]]] = {
         "typescript": ["p256SoftwarePseudonymPoint"],
         "swift": ["p256SoftwarePseudonymPoint"],
     },
+    # MLKEM1024-P384 custody-host helpers (ADR-073 decision 7) are free
+    # functions named without a domain prefix in every SDK.
+    ("Crypto", "mlkem1024p384_public_key"): {
+        "python": ["mlkem1024p384_public_key"],
+        "typescript": ["mlkem1024p384PublicKey"],
+        "swift": ["mlkem1024p384PublicKey"],
+    },
+    ("Crypto", "mlkem1024p384_decapsulate"): {
+        "python": ["mlkem1024p384_decapsulate"],
+        "typescript": ["mlkem1024p384Decapsulate"],
+        "swift": ["mlkem1024p384Decapsulate"],
+    },
     # Identity attestations carry the "Link" infix across all SDKs.
     ("Identity", "create_attestation"): {
         "python": ["create_identity_link_attestation"],

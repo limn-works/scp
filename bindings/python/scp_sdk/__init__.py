@@ -206,6 +206,8 @@ from scp_sdk.scp import (
     SqlitePassphraseStorage,
     SqliteStorage,
     StorageConfig,
+    mlkem1024p384_decapsulate,
+    mlkem1024p384_public_key,
     p256_pseudonym_point,
     p256_software_pseudonym_point,
 )
@@ -570,6 +572,8 @@ __all__ = [
     "media_join_session",
     "media_send_signaling",
     "media_verify_sender_attribution",
+    "mlkem1024p384_decapsulate",
+    "mlkem1024p384_public_key",
     "normalize_address",
     "p256_pseudonym_point",
     "p256_software_pseudonym_point",

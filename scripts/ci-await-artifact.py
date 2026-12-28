@@ -29,8 +29,13 @@ A file in DIRECTORY that the artifact does not hold stays, except under a SUBDIR
 that `--exact` names, where it is removed, so an earlier build's file cannot stand in for
 one the producer failed to upload.
 
+When the artifact holds one file and its name ends in `.tar.zst`, the script unpacks that
+archive, whose members are the files. Compressing the 345 MB library of the macOS bridge
+takes zstd 0.4 s, and upload-artifact's own zip 10 s.
+
 Reads GITHUB_API_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT and GH_TOKEN,
-whose token needs `actions: read`. Runs on the standard library alone.
+whose token needs `actions: read`. Runs on the standard library alone, and
+`zstd` for such an archive.
 """
 
 import argparse
@@ -41,18 +46,24 @@ import io
 import json
 import os
 import pathlib
+import subprocess
 import sys
+import tarfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from collections.abc import Iterator
 
 ARTIFACT_POLL_SECONDS = float(os.environ.get("CI_AWAIT_POLL_SECONDS", "3"))
+# Between retries of a failed request. Apart from the poll, so that a job that polls more
+# often still outlasts an outage of the same length.
+RETRY_SECONDS = float(os.environ.get("CI_AWAIT_RETRY_SECONDS", "3"))
 # Once found, the producer is read less often than the artifact: its status only matters
 # when it fails, and each of its steps changes the answer, which then counts against the
 # request limit.
-JOB_POLL_SECONDS = 10 * ARTIFACT_POLL_SECONDS
+JOB_POLL_SECONDS = 10 * RETRY_SECONDS
 # GitHub answered 502 to 80 or more jobs a page on the second attempt of a run with about
 # 130 jobs, and took 4 s for 30.
 JOBS_PER_PAGE = 30
@@ -60,7 +71,7 @@ TRANSIENT_STATUSES = frozenset((429, 500, 502, 503, 504))
 CONNECTION_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException)
 # How many failures of the artifact service send a wait to the API.
 SERVICE_FAILURES = 3
-LONGEST_PAUSE_SECONDS = 20 * ARTIFACT_POLL_SECONDS
+LONGEST_PAUSE_SECONDS = 20 * RETRY_SECONDS
 
 
 def is_rate_limit(error: urllib.error.HTTPError) -> bool:
@@ -126,7 +137,7 @@ class Api:
         """The artifact archive, checked against the digest GitHub recorded at upload."""
         problem = ""
         for attempt in range(4):
-            time.sleep(attempt * ARTIFACT_POLL_SECONDS)
+            time.sleep(attempt * RETRY_SECONDS)
             try:
                 with self._open(url) as response:
                     data = response.read()
@@ -214,25 +225,45 @@ def find_job(api: Api, run_path: str, attempt: str, name: str) -> dict | None:
         page += 1
 
 
+def files_of(data: bytes) -> Iterator[tuple[str, bytes]]:
+    """Each file of an artifact, or of the one `.tar.zst` archive it holds, with its content."""
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        entries = [entry for entry in archive.infolist() if not entry.is_dir()]
+        if len(entries) != 1 or not entries[0].filename.endswith(".tar.zst"):
+            for entry in entries:
+                yield entry.filename, archive.read(entry)
+            return
+        packed = archive.read(entries[0])
+    unpacked = subprocess.run(["zstd", "-q", "-d", "-c"], input=packed, stdout=subprocess.PIPE, check=False)
+    if unpacked.returncode:
+        raise SystemExit(f"::error::zstd exited {unpacked.returncode} reading {entries[0].filename}")
+    with tarfile.open(fileobj=io.BytesIO(unpacked.stdout)) as members:
+        for member in members:
+            if member.isdir():
+                continue
+            content = members.extractfile(member) if member.isfile() else None
+            if content is None:
+                raise SystemExit(f"::error::the archive holds {member.name}, which is not a regular file")
+            yield member.name, content.read()
+
+
 def unpack(data: bytes, into: pathlib.Path, exact: list[str]) -> tuple[int, int, int]:
     """Write each archived file that differs on disk; remove the others under `exact`."""
     written = kept = removed = 0
     archived = set()
     root = into.resolve()
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        for entry in archive.infolist():
-            if entry.is_dir():
-                continue
-            target = (root / entry.filename).resolve()
-            if not target.is_relative_to(root):
-                raise SystemExit(f"::error::the artifact names a path outside {into}: {entry.filename}")
-            archived.add(target)
-            content = archive.read(entry)
-            if target.is_file() and target.read_bytes() == content:
-                kept += 1
-                continue
-            archive.extract(entry, root)
-            written += 1
+    for name, content in files_of(data):
+        target = (root / name).resolve()
+        if not target.is_relative_to(root):
+            raise SystemExit(f"::error::the artifact names a path outside {into}: {name}")
+        archived.add(target)
+        if target.is_file() and target.read_bytes() == content:
+            kept += 1
+            continue
+        folder, _, _ = str(target).rpartition(os.sep)
+        os.makedirs(folder, exist_ok=True)
+        target.write_bytes(content)
+        written += 1
     if written + kept == 0:
         raise SystemExit("::error::the artifact holds no file")
     for directory in exact:
@@ -309,10 +340,11 @@ def main() -> int:
             return 1
         time.sleep(ARTIFACT_POLL_SECONDS)
 
-    waited = time.monotonic() - started
+    found = time.monotonic()
     data = api.download(artifact["archive_download_url"], artifact["digest"])
+    downloaded = time.monotonic()
     written, kept, removed = unpack(data, arguments.into, arguments.exact)
-    print(f"{arguments.name}: waited {waited:.0f} s, wrote {written} file(s), {kept} already up to date, removed {removed}")
+    print(f"{arguments.name}: waited {found - started:.0f} s, downloaded in {downloaded - found:.1f} s, unpacked in {time.monotonic() - downloaded:.1f} s, wrote {written} file(s), {kept} already up to date, removed {removed}")
     return 0
 
 

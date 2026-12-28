@@ -197,13 +197,14 @@ function requireCustody(method: string, custody: unknown): void {
   }
 }
 
-/** The eight methods of {@link KeyCustodyProvider}. */
+/** The nine methods of {@link KeyCustodyProvider}. */
 const PROVIDER_METHODS = [
   "generateKeypair",
   "sign",
   "getPublicKey",
   "destroyKey",
   "dhAgree",
+  "decapsulate",
   "derivePseudonym",
   "deriveRotatablePseudonym",
   "custodyType",
@@ -211,7 +212,7 @@ const PROVIDER_METHODS = [
 
 /**
  * The native adapter for `provider`, after checking that it is present and
- * complete. The adapter always supplies all eight closures, so a provider
+ * complete. The adapter always supplies all nine closures, so a provider
  * missing a method would otherwise surface only later as a native "oneshot
  * canceled" failure; this rejects it first with a typed error.
  */
@@ -420,6 +421,9 @@ type NativeAddon = RawNativeAddon & {
   // P-256 pseudonym point helpers (§9.10.4.A), module-level free functions.
   p256PseudonymPoint?: unknown;
   p256SoftwarePseudonymPoint?: unknown;
+  // MLKEM1024-P384 custody-host helpers (ADR-073 decision 7).
+  mlkem1024p384PublicKey?: unknown;
+  mlkem1024p384Decapsulate?: unknown;
 };
 
 /**
@@ -868,10 +872,17 @@ export interface KeyPackageReservation {
 
 /**
  * The type of a custody key: Ed25519, `"p256"` (ECDSA P-256 signing),
- * `"hpke-p256"` (P-256 ECDH for HPKE) or `"p256-key-event"` (ECDSA P-256
- * that signs only key-event-log changes and custody probes, spec §9.7.4.1).
+ * `"hpke-p256"` (P-256 ECDH for HPKE), `"p256-key-event"` (ECDSA P-256
+ * that signs only key-event-log changes and custody probes, spec §9.7.4.1)
+ * or `"hpke-mlkem1024-p384"` (the MLKEM1024-P384 HPKE KEM, ADR-073
+ * decision 7).
  */
-export type CustodyKeyType = "ed25519" | "p256" | "hpke-p256" | "p256-key-event";
+export type CustodyKeyType =
+  | "ed25519"
+  | "p256"
+  | "hpke-p256"
+  | "p256-key-event"
+  | "hpke-mlkem1024-p384";
 
 /**
  * The role a custody key was minted in: `"identity"` (the only source a
@@ -963,8 +974,9 @@ export interface KeyCustodyProvider {
    * Return the type, public key and role of `keyId`. `keyType` is the type
    * the key was generated with.
    * `publicKey` is 32 bytes for Ed25519, the 33-byte compressed
-   * SEC1 point for `"p256"` and `"p256-key-event"`, and the 65-byte
-   * uncompressed SEC1 point for `"hpke-p256"`. The bridge rejects a length
+   * SEC1 point for `"p256"` and `"p256-key-event"`, the 65-byte
+   * uncompressed SEC1 point for `"hpke-p256"`, and the 1,665-byte KEM
+   * encoding for `"hpke-mlkem1024-p384"`. The bridge rejects a length
    * that does not match the stated type. A provider that holds no key
    * for `keyId` throws a `KeyNotFoundError` (or any error whose `code` is
    * `"SCP-CRYPTO-4006"`), which callers receive as key-not-found.
@@ -990,6 +1002,17 @@ export interface KeyCustodyProvider {
    * x-coordinate.
    */
   dhAgree(keyId: string, peerPublic: Uint8Array): Uint8Array;
+  /**
+   * Return the 32-byte KEM shared secret of `enc` (ADR-073 decision 7). Only
+   * an `"hpke-mlkem1024-p384"` key decapsulates: it receives the 1,665-byte
+   * `enc` whose P-384 part the bridge already validated. No platform key
+   * store runs this KEM, so an implementation stores the key's 32-byte seed
+   * under its platform store (spec §17.8) and answers through
+   * {@link mlkem1024p384PublicKey} and {@link mlkem1024p384Decapsulate}. A
+   * provider that cannot hold the key throws; the bridge reports the custody
+   * error `SCP-CRYPTO-4060`.
+   */
+  decapsulate(keyId: string, enc: Uint8Array): Uint8Array;
   /**
    * Derive the context-scoped P-256 pseudonym point of identity key `keyId`
    * (spec §9.10.4, §9.10.4.A) and return its 33 compressed bytes and nothing
@@ -1074,6 +1097,36 @@ export function p256SoftwarePseudonymPoint(
     "p256SoftwarePseudonymPoint",
   );
   return __p256HostInvokeForTests((i, c) => native(i, c, epoch), [ikm, contextId]);
+}
+
+/**
+ * Returns the 1,665-byte MLKEM1024-P384 public key of a 32-byte HPKE key
+ * `seed`, for a provider's {@link KeyCustodyProvider.getPublicKey} on an
+ * `"hpke-mlkem1024-p384"` key (ADR-073 decision 7).
+ *
+ * @throws {ValidationError} `SCP-VALID-7005` when `seed` is not 32 bytes.
+ */
+export function mlkem1024p384PublicKey(seed: Uint8Array): Uint8Array {
+  return __p256HostInvokeForTests(
+    nativeFreeFn<(...a: number[][]) => number[]>("mlkem1024p384PublicKey"),
+    [seed],
+  );
+}
+
+/**
+ * Returns the 32-byte KEM shared secret of `enc` under a 32-byte HPKE key
+ * `seed`, for a provider's {@link KeyCustodyProvider.decapsulate} (ADR-073
+ * decision 7). The `number[]` copies of `seed` and of the secret are wiped.
+ *
+ * @throws {CryptoError} `SCP-CRYPTO-4076` when `enc` is not 1,665 bytes or
+ *   its P-384 part is not a point (checked before `seed` is read).
+ * @throws {ValidationError} `SCP-VALID-7005` when `seed` is not 32 bytes.
+ */
+export function mlkem1024p384Decapsulate(seed: Uint8Array, enc: Uint8Array): Uint8Array {
+  return __p256HostInvokeForTests(
+    nativeFreeFn<(...a: number[][]) => number[]>("mlkem1024p384Decapsulate"),
+    [seed, enc],
+  );
 }
 
 // ---------------------------------------------------------------------------

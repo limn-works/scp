@@ -9,6 +9,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -29,6 +30,22 @@ def archive(files: dict[str, bytes]) -> bytes:
         for name, content in files.items():
             out.writestr(name, content)
     return buffer.getvalue()
+
+
+def packed(files: dict[str, bytes], *, link: str = "") -> bytes:
+    """An artifact that holds one `.tar.zst` archive of `files`, and a symbolic link when named."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as out:
+        for name, content in files.items():
+            member = tarfile.TarInfo(name)
+            member.size = len(content)
+            out.addfile(member, io.BytesIO(content))
+        if link:
+            member = tarfile.TarInfo(link)
+            member.type, member.linkname = tarfile.SYMTYPE, "/etc/passwd"
+            out.addfile(member)
+    done = subprocess.run(["zstd", "-q", "-c"], input=buffer.getvalue(), stdout=subprocess.PIPE, check=True)
+    return archive({"bridge.tar.zst": done.stdout})
 
 
 class GitHub(http.server.ThreadingHTTPServer):
@@ -170,6 +187,7 @@ class AwaitArtifact(unittest.TestCase):
             "ARTIFACT_SERVICE_TOKEN": service,
             "GH_TOKEN": "secret",
             "CI_AWAIT_POLL_SECONDS": "0.02",
+            "CI_AWAIT_RETRY_SECONDS": "0.02",
         }
         command = [sys.executable, str(SCRIPT), "--name", "lib", "--producer", PRODUCER, "--into", str(self.into), *extra]
         return subprocess.run(command, env=environment, capture_output=True, text=True, timeout=30, check=False)
@@ -256,6 +274,31 @@ class AwaitArtifact(unittest.TestCase):
         result = self.run_script(GitHub(data=archive({"../escaped": b"1"})))
         self.assertEqual(result.returncode, 1)
         self.assertFalse((self.into.parent / "escaped").exists())
+
+    def test_unpacks_an_archive_packed_with_zstd(self):
+        self.into.mkdir()
+        (self.into / "lib").mkdir()
+        (self.into / "lib/stale").write_bytes(b"1")
+        (self.into / "same").write_bytes(b"1")
+        os.utime(self.into / "same", (1000, 1000))
+        gh = GitHub(data=packed({"same": b"1", "lib/slice/new.a": b"2"}))
+        result = self.run_script(gh, "--exact", "lib")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        files = {str(p.relative_to(self.into)): p.read_bytes() for p in self.into.rglob("*") if p.is_file()}
+        self.assertEqual(files, {"same": b"1", "lib/slice/new.a": b"2"})
+        self.assertEqual((self.into / "same").stat().st_mtime, 1000)
+
+    def test_rejects_what_an_archive_packed_with_zstd_must_not_hold(self):
+        cases = {
+            "a path outside": packed({"../escaped": b"1"}),
+            "a symbolic link": packed({}, link="link"),
+            "bytes zstd cannot read": archive({"bridge.tar.zst": b"not zstd"}),
+        }
+        for name, data in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.run_script(GitHub(data=data)).returncode, 1)
+                self.assertFalse((self.into.parent / "escaped").exists())
+                self.assertFalse((self.into / "link").is_symlink())
 
     def test_rejects_an_empty_archive(self):
         result = self.run_script(GitHub(data=archive({})))

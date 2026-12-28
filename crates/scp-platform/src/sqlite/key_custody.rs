@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey;
 use scp_crypto::p256::P256SecretKey;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
@@ -23,6 +24,7 @@ use crate::traits::{
     CustodyType, KeyCustody, KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey, SharedSecret,
     Signature, Storage,
 };
+use scp_crypto::mlkem1024p384::KemSharedSecret;
 use scp_crypto::pseudonym::{PseudonymVersion, derive_pseudonym};
 
 /// Storage key prefix for persisted key material.
@@ -60,6 +62,16 @@ struct SqliteKeyStore {
     /// P-256 signing, HPKE and key-event keys, indexed by handle ID;
     /// `records` says which.
     p256_keys: HashMap<u64, P256SecretKey>,
+    /// MLKEM1024-P384 keys expanded from their stored seeds, indexed by
+    /// handle ID.
+    mlkem_keys: HashMap<u64, MlKem1024P384PrivateKey>,
+}
+
+/// A key [`SqliteKeyCustody::generate`] minted, before it is cached.
+enum Minted {
+    Ed25519(Zeroizing<[u8; 32]>),
+    P256(P256SecretKey),
+    MlKem(MlKem1024P384PrivateKey),
 }
 
 impl SqliteKeyStore {
@@ -93,6 +105,13 @@ impl SqliteKeyStore {
         crate::traits::sign_key_event_digest(self.p256_key(key_id)?, digest)
     }
 
+    /// The stored MLKEM1024-P384 key behind `key_id`.
+    fn mlkem_key(&self, key_id: u64) -> Result<&MlKem1024P384PrivateKey, PlatformError> {
+        self.mlkem_keys
+            .get(&key_id)
+            .ok_or(PlatformError::KeyNotFound)
+    }
+
     /// The stored P-256 key behind `key_id`.
     fn p256_key(&self, key_id: u64) -> Result<&P256SecretKey, PlatformError> {
         self.p256_keys
@@ -112,8 +131,8 @@ impl SqliteKeyStore {
 ///
 /// Each key is stored under `custody/keys/{handle_id}` as a 34-byte blob:
 /// `[key_type_byte || role_byte || 32_bytes_private_key]`, where the type
-/// byte is 0 (Ed25519), 2 (P-256 signing), 3 (P-256 HPKE) or 4 (P-256 key
-/// event) and
+/// byte is 0 (Ed25519), 2 (P-256 signing), 3 (P-256 HPKE), 4 (P-256 key
+/// event) or 5 (MLKEM1024-P384, whose 32 bytes are the KEM's seed) and
 /// the role byte is 0 (operational) or 1 (identity, the only
 /// pseudonym-derivation source). A P-256 scalar that is zero or not below
 /// `n`, and any other length, type or role, fails the load. The handle counter is persisted
@@ -145,6 +164,7 @@ impl SqliteKeyCustody {
     pub async fn new(storage: SqliteStorage) -> Result<Self, PlatformError> {
         let mut ed25519_keys = HashMap::new();
         let mut p256_keys = HashMap::new();
+        let mut mlkem_keys = HashMap::new();
         let mut records = HashMap::new();
         let mut max_id: u64 = 0;
 
@@ -215,6 +235,11 @@ impl SqliteKeyCustody {
                         .map_err(|e| PlatformError::StorageError(format!("key {id}: {e}")))?;
                     p256_keys.insert(id, key);
                 }
+                KeyType::HpkeMlKem1024P384 => {
+                    let key = crate::traits::mlkem1024p384_key_from_seed(&key_bytes)
+                        .map_err(|e| PlatformError::StorageError(format!("key {id}: {e}")))?;
+                    mlkem_keys.insert(id, key);
+                }
             }
             records.insert(id, KeyRecord { key_type, role });
             // key_bytes automatically zeroed on drop via Zeroizing
@@ -229,6 +254,7 @@ impl SqliteKeyCustody {
                 records,
                 ed25519_keys,
                 p256_keys,
+                mlkem_keys,
             }),
             next_id: AtomicU64::new(next_id),
         })
@@ -268,20 +294,30 @@ impl SqliteKeyCustody {
 
     /// Mints and persists a key of `key_type` in `role`.
     async fn generate(&self, key_type: KeyType, role: KeyRole) -> Result<KeyHandle, PlatformError> {
-        let p256_key = match key_type {
+        let minted = match key_type {
             KeyType::P256Signing | KeyType::HpkeP256 | KeyType::P256KeyEvent => {
-                Some(crate::traits::generate_p256_os_rng()?)
+                Minted::P256(crate::traits::generate_p256_os_rng()?)
             }
-            KeyType::Ed25519 => None,
-        };
-        let key_bytes = p256_key.as_ref().map_or_else(
-            || {
+            KeyType::Ed25519 => {
                 let mut key_bytes = Zeroizing::new([0u8; 32]);
                 rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, key_bytes.as_mut());
-                key_bytes
-            },
-            P256SecretKey::to_scalar_bytes,
-        );
+                Minted::Ed25519(key_bytes)
+            }
+            KeyType::HpkeMlKem1024P384 => {
+                Minted::MlKem(MlKem1024P384PrivateKey::generate().map_err(|e| {
+                    PlatformError::CustodyError(format!("MLKEM1024-P384 generation: {e}"))
+                })?)
+            }
+        };
+        let key_bytes = match &minted {
+            Minted::Ed25519(key_bytes) => key_bytes.clone(),
+            Minted::P256(key) => key.to_scalar_bytes(),
+            Minted::MlKem(key) => {
+                let mut seed = Zeroizing::new([0u8; 32]);
+                seed.copy_from_slice(key.seed());
+                seed
+            }
+        };
         let handle = self.next_handle().await?;
 
         // Persist to storage before adding to cache.
@@ -289,18 +325,16 @@ impl SqliteKeyCustody {
             .await?;
 
         let mut store = self.store.lock().await;
-        match (key_type, p256_key) {
-            (KeyType::Ed25519, _) => {
+        match minted {
+            Minted::Ed25519(key_bytes) => {
                 let signing_key = SigningKey::from_bytes(&key_bytes);
                 store.ed25519_keys.insert(handle.id(), signing_key);
             }
-            (KeyType::P256Signing | KeyType::HpkeP256 | KeyType::P256KeyEvent, Some(key)) => {
+            Minted::P256(key) => {
                 store.p256_keys.insert(handle.id(), key);
             }
-            (KeyType::P256Signing | KeyType::HpkeP256 | KeyType::P256KeyEvent, None) => {
-                return Err(PlatformError::CustodyError(
-                    "P-256 key generation produced no key".into(),
-                ));
+            Minted::MlKem(key) => {
+                store.mlkem_keys.insert(handle.id(), key);
             }
         }
         store
@@ -414,7 +448,7 @@ impl KeyCustody for SqliteKeyCustody {
                 KeyType::P256Signing => {
                     return crate::traits::sign_p256_digest(store.p256_key(key_id)?, data);
                 }
-                KeyType::HpkeP256 | KeyType::P256KeyEvent => {
+                KeyType::HpkeP256 | KeyType::P256KeyEvent | KeyType::HpkeMlKem1024P384 => {
                     return Err(wrong_type(kt, KeyType::P256Signing));
                 }
             }
@@ -461,6 +495,9 @@ impl KeyCustody for SqliteKeyCustody {
                         .to_uncompressed()
                         .to_vec(),
                 )),
+                KeyType::HpkeMlKem1024P384 => Ok(PublicKey::new(
+                    store.mlkem_key(key_id)?.public_key().as_bytes().to_vec(),
+                )),
             }
         }
     }
@@ -479,6 +516,9 @@ impl KeyCustody for SqliteKeyCustody {
                 }
                 KeyType::P256Signing | KeyType::HpkeP256 | KeyType::P256KeyEvent => {
                     store.p256_keys.remove(&key_id);
+                }
+                KeyType::HpkeMlKem1024P384 => {
+                    store.mlkem_keys.remove(&key_id);
                 }
             }
             store.records.remove(&key_id);
@@ -506,9 +546,35 @@ impl KeyCustody for SqliteKeyCustody {
                 KeyType::HpkeP256 => {
                     crate::traits::p256_dh_agree(store.p256_key(key_id)?, &peer_public)
                 }
-                KeyType::Ed25519 | KeyType::P256Signing | KeyType::P256KeyEvent => {
-                    Err(wrong_type(kt, KeyType::HpkeP256))
-                }
+                KeyType::Ed25519
+                | KeyType::P256Signing
+                | KeyType::P256KeyEvent
+                | KeyType::HpkeMlKem1024P384 => Err(wrong_type(kt, KeyType::HpkeP256)),
+            }
+        }
+    }
+
+    fn decapsulate(
+        &self,
+        key: &KeyHandle,
+        enc: &[u8],
+    ) -> impl Future<Output = Result<KemSharedSecret, PlatformError>> + Send {
+        let key_id = key.id();
+        // The enc is checked before any key is read (§9.5).
+        let enc = crate::traits::mlkem1024p384_enc(enc);
+        async move {
+            let enc = enc?;
+            let store = self.store.lock().await;
+            let kt = Self::lookup_type(&store, KeyHandle::new(key_id))?;
+            match kt {
+                KeyType::HpkeMlKem1024P384 => Ok(crate::traits::mlkem1024p384_decapsulate(
+                    store.mlkem_key(key_id)?,
+                    &enc,
+                )),
+                KeyType::Ed25519
+                | KeyType::P256Signing
+                | KeyType::HpkeP256
+                | KeyType::P256KeyEvent => Err(wrong_type(kt, KeyType::HpkeMlKem1024P384)),
             }
         }
     }
@@ -1012,6 +1078,52 @@ mod tests {
         };
         let pk = scp_crypto::p256::P256PublicKey::from_sec1(public.as_bytes()).unwrap();
         scp_crypto::p256::verify_prehash_strict(&pk, &change.digest(), &signature).unwrap();
+    }
+
+    /// An MLKEM1024-P384 key persists as storage code 5 holding its seed and,
+    /// after a reopen, decapsulates an encapsulation to its public key to the
+    /// sender's shared secret. Fails if the reload maps code 5 elsewhere or
+    /// rebuilds another key from the seed.
+    #[tokio::test]
+    async fn mlkem1024p384_key_round_trips_through_reopen_and_decapsulates() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [0x42u8; 32];
+        let (handle, public);
+        {
+            let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
+            let custody = SqliteKeyCustody::new(storage).await.unwrap();
+            handle = custody
+                .generate_keypair(KeyType::HpkeMlKem1024P384)
+                .await
+                .unwrap();
+            public = custody.public_key(&handle).await.unwrap();
+            assert_eq!(
+                public.as_bytes().len(),
+                scp_crypto::mlkem1024p384::PUBLIC_KEY_LEN
+            );
+        }
+        let storage = SqliteStorage::new(&test_fence(), dir.path(), &key).unwrap();
+        let row = storage
+            .retrieve(&format!("{KEY_PREFIX}{}", handle.id()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row[0], 5);
+        let custody = SqliteKeyCustody::new(storage).await.unwrap();
+        assert_eq!(custody.public_key(&handle).await.unwrap(), public);
+        let recipient =
+            scp_crypto::mlkem1024p384::MlKem1024P384PublicKey::from_bytes(public.as_bytes())
+                .unwrap();
+        let (enc, sent) = scp_crypto::mlkem1024p384::encapsulate(&recipient).unwrap();
+        let opened = custody.decapsulate(&handle, enc.as_bytes()).await.unwrap();
+        assert_eq!(opened.as_bytes(), sent.as_bytes());
+        assert!(matches!(
+            custody.sign(&handle, &[0u8; 32]).await,
+            Err(PlatformError::WrongKeyType {
+                expected: KeyType::P256Signing,
+                actual: KeyType::HpkeMlKem1024P384,
+            })
+        ));
     }
 
     #[tokio::test]

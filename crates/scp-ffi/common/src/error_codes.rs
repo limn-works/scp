@@ -1085,6 +1085,17 @@ pub const CRYPTO_4074: &str = scp_protocol::error_codes::CRYPTO_4074;
 /// Defined once in [`scp_protocol::error_codes`], which the browser client
 /// also reads.
 pub const CRYPTO_4075: &str = scp_protocol::error_codes::CRYPTO_4075;
+/// A KEM `enc` is malformed (`09-security-model.md` §9.5).
+///
+/// The `enc` handed to a custody's `decapsulate`, or to the
+/// `mlkem1024p384_decapsulate` host helper, is not 1,665 bytes, or its P-384
+/// part is not a point (ADR-073 decision 7).
+///
+/// Maps from `PlatformError::InvalidEnc` and `MlKemHostError::InvalidEnc`.
+///
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const CRYPTO_4076: &str = scp_protocol::error_codes::CRYPTO_4076;
 
 // -------------------------------------------------------------------------
 // Transport (SCP-TRANS- 5000--5999)
@@ -2099,9 +2110,11 @@ pub const fn custody_failure_class(kind: scp_crypto::CustodyFailureKind) -> Cust
     match kind {
         Kind::PseudonymRejected | Kind::AttestationFailed => CustodyFailureClass::Identity,
         Kind::StorageClosed | Kind::StorageLockHeld => CustodyFailureClass::Validation,
-        Kind::KeyNotFound | Kind::TimedOut | Kind::Unsupported | Kind::Failed => {
-            CustodyFailureClass::Crypto
-        }
+        Kind::KeyNotFound
+        | Kind::TimedOut
+        | Kind::Unsupported
+        | Kind::InvalidEnc
+        | Kind::Failed => CustodyFailureClass::Crypto,
         Kind::PushWakePayloadInvalid
         | Kind::PushRegistrationRejected
         | Kind::PushVerifierUnavailable
@@ -2126,6 +2139,7 @@ pub const fn is_key_custody_failure(kind: scp_crypto::CustodyFailureKind) -> boo
         | Kind::Failed => true,
         Kind::StorageClosed
         | Kind::StorageLockHeld
+        | Kind::InvalidEnc
         | Kind::AttestationFailed
         | Kind::PushWakePayloadInvalid
         | Kind::PushRegistrationRejected

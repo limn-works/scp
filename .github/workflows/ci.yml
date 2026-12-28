@@ -769,9 +769,10 @@ jobs:
             swift:
               - 'bindings/swift/**'
               # Jobs swift-build-test and bridge-parity-swift wait for their bridge
-              # artifact with this script.
+              # artifact with the first script, and date their sources with the second.
               - 'scripts/ci-await-artifact.py'
               - '.github/actions/artifact-service/**'
+              - 'scripts/ci-date-by-content.py'
               - 'crates/scp-ffi/uniffi/**'
               # scp-alloc is linked into every shipped artifact (its crate root
               # carries `use scp_alloc as _;`), so a change there changes what
@@ -4901,16 +4902,22 @@ jobs:
       # and each path stale. On a cache hit no build ran, so the step checks presence
       # alone. ScpBindings.swift is tracked, so on a hit the checkout supplies it and
       # the presence check cannot detect a restore that left it out.
-      - name: Verify the build wrote every uploaded output
+      #
+      # The step packs what it checked, because the upload's own compression took 10 s for
+      # the library and zstd takes under 1 s. scripts/ci-await-artifact.py unpacks it.
+      - name: Verify the build wrote every uploaded output, and pack them
         env:
           ARTIFACT_CACHE_HIT: ${{ steps.artifact-cache.outputs.cache-hit }}
+          PACKED_OUTPUTS: |
+            bindings/swift/ScpFFI.xcframework
+            bindings/swift/Headers
+            bindings/swift/Sources/SCP/Internal/ScpBindings.swift
+          # Without it, macOS tar adds a `._` file beside each file that has attributes.
+          COPYFILE_DISABLE: "1"
         run: |
           set -euo pipefail
           marker="$RUNNER_TEMP/xcframework-build-start"
-          for output in \
-            bindings/swift/ScpFFI.xcframework \
-            bindings/swift/Headers \
-            bindings/swift/Sources/SCP/Internal/ScpBindings.swift; do
+          for output in $PACKED_OUTPUTS; do
             if [ ! -e "$output" ] && [ "${ARTIFACT_CACHE_HIT:-}" = true ]; then
               echo "::error::the cache restore reported a hit without writing $output"
               exit 1
@@ -4927,22 +4934,22 @@ jobs:
               exit 1
             fi
           done
+          # Unquoted: one argument per path.
+          # shellcheck disable=SC2086
+          tar --use-compress-program 'zstd -q -T0' -cf "$RUNNER_TEMP/swift-xcframework-dev.tar.zst" $PACKED_OUTPUTS
       - name: Upload XCFramework and generated bindings
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          # Three outputs, all under bindings/swift, which upload-artifact takes as
-          # the artifact root: the binary target Package.swift names by path, the C
-          # header and module map the script regenerates, and the Swift bindings
+          # One archive of three outputs, under their repository paths: the binary
+          # target Package.swift names by path, the C header and module map the script regenerates, and the Swift bindings
           # uniffi-bindgen emits. ScpBindings.swift is tracked, and a `--dev` build
           # regenerates it over the tracked copy with the `testing`-gated surface the
           # parity harness calls (`signed_at_override`), so a consumer that kept the
           # checkout's copy would compile against a narrower API than the dylib
           # exports.
           name: swift-xcframework-dev
-          path: |
-            bindings/swift/ScpFFI.xcframework
-            bindings/swift/Headers
-            bindings/swift/Sources/SCP/Internal/ScpBindings.swift
+          path: ${{ runner.temp }}/swift-xcframework-dev.tar.zst
+          compression-level: 0
           retention-days: 30
           if-no-files-found: error
       - name: Save the XCFramework under its input key
@@ -5047,6 +5054,8 @@ jobs:
         with:
           name: pyo3-module-macos
           path: bindings/python/scp_sdk/_scp_core*.so
+          # The upload takes 5 s at the default level, 6.
+          compression-level: 1
           retention-days: 30
           if-no-files-found: error
       - name: Save the PyO3 module under its input key
@@ -6754,6 +6763,8 @@ jobs:
     # version that does not resolve or compile fails before the merge queue.
     env:
       SCP_SWIFT_OMIT_DOCC_PLUGIN: ${{ github.event_name == 'merge_group' && '1' || '0' }}
+      # scripts/ci-await-artifact.py reads it; its own default is 3.
+      CI_AWAIT_POLL_SECONDS: "1"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # The Swift toolchain is the one the runner image ships, not a pinned download:
@@ -6773,6 +6784,19 @@ jobs:
             bindings/swift/Sources/SCP/Internal/ScpBindings.swift
           key: bridge-artifact-v1-xcframework-${{ runner.os }}-${{ runner.arch }}-none
           restore-keys: bridge-artifact-v1-xcframework-${{ runner.os }}-${{ runner.arch }}-
+      # swift-build-cache.yml compiles this package on `main` and saves what the compiler
+      # wrote, without the bridge library or anything linked against it. The compiler skips
+      # a source whose modification time is the one its last build recorded, and that
+      # workflow and the step below both date the sources by their content, so exactly the
+      # sources that differ compile again.
+      - name: Restore the Swift build of main
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: bindings/swift/.build
+          key: swift-build-v1-package-${{ runner.os }}-${{ runner.arch }}-none
+          restore-keys: swift-build-v1-package-${{ runner.os }}-${{ runner.arch }}-
+      - name: Date the Swift sources by content
+        run: python3 scripts/ci-date-by-content.py bindings/swift/Sources bindings/swift/Tests bindings/swift/Package.swift bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/Sources bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/Package.swift
       # `--build-tests` compiles the library and the test bundle in one pass. A plain
       # `swift build` first left `swift test` to plan again and recompile the module.
       #
@@ -6790,18 +6814,46 @@ jobs:
           ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
           ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
         run: |
-          # The linked bundles go, so the build below must link this run's library
-          # whether or not SwiftPM tracks the static library as an input of the link.
-          find bindings/swift/.build -name '*.xctest' -prune -exec rm -rf {} + 2>/dev/null || true
+          touch "$RUNNER_TEMP/before-artifact"
           python3 scripts/ci-await-artifact.py --name swift-xcframework-dev \
-            --producer "Bridge artifact / Swift XCFramework (macOS)" --into bindings/swift \
-            --exact ScpFFI.xcframework --exact Headers
+            --producer "Bridge artifact / Swift XCFramework (macOS)" --into . \
+            --exact bindings/swift/ScpFFI.xcframework --exact bindings/swift/Headers
+          # The linked bundles go when this run's framework or bindings differ from what it linked,
+          # so the build below must link this run's library whether or not SwiftPM tracks
+          # the static library as an input of the link.
+          if [ -n "$(find bindings/swift/ScpFFI.xcframework bindings/swift/Headers bindings/swift/Sources -newer "$RUNNER_TEMP/before-artifact" -print -quit)" ]; then
+            find bindings/swift/.build -name '*.xctest' -prune -exec rm -rf {} + 2>/dev/null || true
+          fi
+      # Suite "node start is macOS-only" runs check-node-start-platform.sh for both
+      # platforms, which starts two compilers and took 17 s where every other test took
+      # 7 s. They run beside the build here, against this run's bindings.
+      - name: Start the node start platform checks
+        working-directory: bindings/swift
+        run: |
+          for platform in macos ios; do
+            (
+              status=0
+              bash check-node-start-platform.sh "$platform" > "$RUNNER_TEMP/node-start-$platform.log" 2>&1 || status=$?
+              echo "$status" > "$RUNNER_TEMP/node-start-$platform.partial"
+              mv "$RUNNER_TEMP/node-start-$platform.partial" "$RUNNER_TEMP/node-start-$platform.status"
+            ) > /dev/null 2>&1 &
+          done
       - name: Build Swift package
         working-directory: bindings/swift
         run: swift build --build-tests
       - name: Run Swift tests
         working-directory: bindings/swift
-        run: swift test --skip-build
+        run: swift test --skip-build --skip NodeStartPlatformTests
+      - name: Report the node start platform checks
+        timeout-minutes: 5
+        run: |
+          failed=0
+          for platform in macos ios; do
+            until [ -f "$RUNNER_TEMP/node-start-$platform.status" ]; do sleep 0.2; done
+            cat "$RUNNER_TEMP/node-start-$platform.log"
+            [ "$(cat "$RUNNER_TEMP/node-start-$platform.status")" = 0 ] || failed=1
+          done
+          exit "$failed"
 
   # ── Native C sources on release targets ────────────────────────────
   # The bundled SQLCipher and OpenSSL C sources compile on every target a pull
@@ -7446,6 +7498,12 @@ jobs:
       contents: read
       # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
       actions: read
+    # Leaves the DocC plugin out of bindings/swift/Package.swift, which this runner depends
+    # on. SwiftPM fetched it before each build here, about 10 s; job swift-build-test
+    # builds the package with it on a pull request.
+    env:
+      SCP_SWIFT_OMIT_DOCC_PLUGIN: "1"
+      CI_AWAIT_POLL_SECONDS: "1"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -7472,6 +7530,19 @@ jobs:
           python -m venv .venv
           source .venv/bin/activate
           pip install --require-hashes -r .github/requirements/python-test.txt
+      # swift-build-cache.yml compiles this package on `main` and saves what the compiler
+      # wrote, without the bridge library or anything linked against it. The compiler skips
+      # a source whose modification time is the one its last build recorded, and that
+      # workflow and the step below both date the sources by their content, so exactly the
+      # sources that differ compile again.
+      - name: Restore the Swift build of main
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/.build
+          key: swift-build-v1-parity-runner-${{ runner.os }}-${{ runner.arch }}-none
+          restore-keys: swift-build-v1-parity-runner-${{ runner.os }}-${{ runner.arch }}-
+      - name: Date the Swift sources by content
+        run: python3 scripts/ci-date-by-content.py bindings/swift/Sources bindings/swift/Tests bindings/swift/Package.swift bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/Sources bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/Package.swift
       # A failure here says nothing about this change: the bindings are another
       # commit's. The build after the wait is the one that decides.
       - name: Compile the runner against the last run's XCFramework while this run's is built
@@ -7486,12 +7557,16 @@ jobs:
           ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
           ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
         run: |
-          # The linked runner goes, so the build below must link this run's library
-          # whether or not SwiftPM tracks the static library as an input of the link.
-          rm -f bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/.build/debug/swift-bridge-runner
+          touch "$RUNNER_TEMP/before-artifact"
           python3 scripts/ci-await-artifact.py --name swift-xcframework-dev \
-            --producer "Bridge artifact / Swift XCFramework (macOS)" --into bindings/swift \
-            --exact ScpFFI.xcframework --exact Headers
+            --producer "Bridge artifact / Swift XCFramework (macOS)" --into . \
+            --exact bindings/swift/ScpFFI.xcframework --exact bindings/swift/Headers
+          # The linked runner goes when this run's framework or bindings differ from what it linked,
+          # so the build below must link this run's library whether or not SwiftPM tracks
+          # the static library as an input of the link.
+          if [ -n "$(find bindings/swift/ScpFFI.xcframework bindings/swift/Headers bindings/swift/Sources -newer "$RUNNER_TEMP/before-artifact" -print -quit)" ]; then
+            rm -f bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/.build/debug/swift-bridge-runner
+          fi
       # Debug, not release: the runner only decodes JSON-RPC frames and calls the UniFFI
       # bindings, whose work runs in the prebuilt Rust static library, and no parity
       # case asserts on timing, so an optimized Swift build buys nothing for its
@@ -7616,6 +7691,7 @@ jobs:
       # The criterion that decides whether the native-c-* jobs run.
       - run: bash scripts/tests/native-c-lock-change/run-tests.sh
       - run: bash scripts/tests/ci-await-artifact/run-tests.sh
+      - run: bash scripts/tests/ci-date-by-content/run-tests.sh
       - run: bash scripts/tests/ci-tested-commit/run-tests.sh
       - run: bash scripts/tests/ci-crate-snapshot/run-tests.sh
       - run: bash scripts/tests/ci-prose-tests/run-tests.sh

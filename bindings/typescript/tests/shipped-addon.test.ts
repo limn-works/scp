@@ -66,6 +66,7 @@ function recordingProvider(calls: string[]): KeyCustodyProvider {
     getPublicKey: refuse("getPublicKey"),
     destroyKey: refuse("destroyKey"),
     dhAgree: refuse("dhAgree"),
+    decapsulate: refuse("decapsulate"),
     derivePseudonym: refuse("derivePseudonym"),
     deriveRotatablePseudonym: refuse("deriveRotatablePseudonym"),
     custodyType: refuse("custodyType"),

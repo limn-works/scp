@@ -40,6 +40,13 @@ enum class KeyType(val wire: String) {
      * signs as a [P256] key after a restart.
      */
     P256_KEY_EVENT("p256-key-event"),
+
+    /**
+     * MLKEM1024-P384 HPKE key (ADR-073 decision 7): decapsulates only. No Android key store
+     * runs ML-KEM, so its 32-byte seed sits in the adapter's EncryptedSharedPreferences under
+     * the Keystore AES-256-GCM master key (spec 17 §17.8); the public key is 1,665 bytes.
+     */
+    HPKE_MLKEM1024_P384("hpke-mlkem1024-p384"),
     ;
 
     /** Whether this type is an ECDSA P-256 key, signing or key event, held in Keystore. */
@@ -392,7 +399,8 @@ interface KeyCustodyProvider {
      *
      * @param keyHandle Handle to any key type.
      * @return The raw 32-byte key (Ed25519), the 33-byte compressed SEC1 point (P-256),
-     *   or the 65-byte uncompressed SEC1 point (HPKE P-256).
+     *   the 65-byte uncompressed SEC1 point (HPKE P-256), or the 1,665-byte MLKEM1024-P384
+     *   public key.
      * @throws ScpException with code `SCP-CRYPTO-4006` if key not found.
      */
     fun publicKey(keyHandle: KeyHandle): ByteArray
@@ -442,6 +450,23 @@ interface KeyCustodyProvider {
      *   [peerPublic] of the wrong length or off the curve.
      */
     fun dhAgree(keyHandle: KeyHandle, peerPublic: ByteArray): ByteArray
+
+    /**
+     * Decapsulate an MLKEM1024-P384 HPKE encapsulation (ADR-073 decision 7).
+     *
+     * No method of this interface returns the private key. The returned secret is a [ByteArray]
+     * that [AndroidKeyCustody] does not wipe; the caller owns it.
+     *
+     * @param keyHandle Handle to an MLKEM1024-P384 key. Every other key type is refused.
+     * @param enc The 1,665-byte encapsulation.
+     * @return The 32-byte KEM shared secret.
+     * @throws ScpException with code `SCP-CRYPTO-4076` if [enc] is malformed, checked before
+     *   any key is read.
+     * @throws ScpException with code `SCP-CRYPTO-4006` if no key sits under [keyHandle].
+     * @throws ScpException with code `SCP-CRYPTO-4060` for a key of another type or a store
+     *   failure.
+     */
+    fun decapsulate(keyHandle: KeyHandle, enc: ByteArray): ByteArray
 
     /**
      * Derive a deterministic, context-scoped pseudonym and return its point.

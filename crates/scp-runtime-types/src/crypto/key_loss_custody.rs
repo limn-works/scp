@@ -12,6 +12,7 @@
 //! key after `dh_agree` used it (an invitation open among them). [`KeyLoss`]
 //! names each of those steps.
 
+use scp_crypto::mlkem1024p384::KemSharedSecret;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::traits::{
     CustodyType, KeyCustody, KeyHandle, KeyType, Pseudonym, PublicKey, SharedSecret, Signature,
@@ -135,6 +136,23 @@ impl KeyCustody for KeyLossCustody {
             return Err(PlatformError::KeyNotFound);
         }
         let shared = self.inner.dh_agree(key, peer_public).await?;
+        if matches!(self.loss, KeyLoss::AfterDhAgree) {
+            self.inner.destroy_key(key).await?;
+        }
+        Ok(shared)
+    }
+
+    /// Loses the key at the same steps as `dh_agree`, the operation it
+    /// replaces once PQ-007 moves the seals.
+    async fn decapsulate(
+        &self,
+        key: &KeyHandle,
+        enc: &[u8],
+    ) -> Result<KemSharedSecret, PlatformError> {
+        if matches!(self.loss, KeyLoss::OnDhAgree) {
+            return Err(PlatformError::KeyNotFound);
+        }
+        let shared = self.inner.decapsulate(key, enc).await?;
         if matches!(self.loss, KeyLoss::AfterDhAgree) {
             self.inner.destroy_key(key).await?;
         }

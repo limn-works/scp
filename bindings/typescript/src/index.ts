@@ -255,6 +255,8 @@ export type {
   StorageConfig,
 } from "./scp";
 export {
+  mlkem1024p384Decapsulate,
+  mlkem1024p384PublicKey,
   p256PseudonymPoint,
   p256SoftwarePseudonymPoint,
   SCP,

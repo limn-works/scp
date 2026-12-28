@@ -138,5 +138,6 @@ pub use traits::{
     PassphraseSource, PreRotationCustody, PreRotationCustodyError, PreRotationCustodyKind,
     PreRotationKeyHandle, Pseudonym, PublicKey, Push, PushToken, RestoreMaterial, RestorePurpose,
     SHAMIR_SHARE_BYTES, SHAMIR_SHARE_COUNT, SHAMIR_THRESHOLD, SharedSecret, Signature, Storage,
-    WakeSignal, refuse_key_event_mint, require_derive_source,
+    WakeSignal, mlkem1024p384_decapsulate, mlkem1024p384_enc, mlkem1024p384_key_from_seed,
+    refuse_key_event_mint, require_derive_source,
 };

@@ -13220,6 +13220,15 @@ impl scp_platform::traits::KeyCustody for LockCheckingCustody {
         self.inner.dh_agree(key, peer_public).await
     }
 
+    async fn decapsulate(
+        &self,
+        key: &scp_platform::KeyHandle,
+        enc: &[u8],
+    ) -> Result<scp_crypto::mlkem1024p384::KemSharedSecret, scp_platform::PlatformError> {
+        self.check("decapsulate");
+        self.inner.decapsulate(key, enc).await
+    }
+
     async fn derive_pseudonym(
         &self,
         key: &scp_platform::KeyHandle,

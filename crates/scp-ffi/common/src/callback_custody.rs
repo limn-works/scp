@@ -9,8 +9,8 @@
 //! - The host's `get_public_key` answers with a typed [`HostPublicKey`]: the
 //!   key's [`KeyType`], its public key, and the [`KeyRole`] the host minted it
 //!   in. [`registered_key`] requires the exact length for the stated type
-//!   (Ed25519 32, P-256 signing and P-256 key event 33, HPKE P-256 65) and a
-//!   valid key. The bridge never infers a type from a length.
+//!   (Ed25519 32, P-256 signing and P-256 key event 33, HPKE P-256 65,
+//!   MLKEM1024-P384 1,665) and a valid key. The bridge never infers a type from a length.
 //! - A [`CustodyRecordStore`] fixes the type and role each key was minted
 //!   with (ADR-021, spec §17.3 `custody/record/{namespace}/{key_id}`). Every
 //!   mint writes its record before it returns. An unrecorded handle is
@@ -42,6 +42,8 @@ use std::sync::{Arc, Mutex};
 
 use ed25519_dalek::VerifyingKey;
 use rand_core::RngCore;
+use scp_crypto::mlkem1024p384::KemSharedSecret;
+use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
 use scp_crypto::p256::{
     COMPRESSED_POINT_LEN, P256PublicKey, SIGNATURE_LEN, UNCOMPRESSED_POINT_LEN, der_to_raw,
     normalize_low_s, verify_prehash_strict,
@@ -69,7 +71,8 @@ pub struct HostPublicKey {
     pub key_type: KeyType,
     /// The public key: 32 bytes (Ed25519), the 33-byte compressed SEC1 point
     /// ([`KeyType::P256Signing`], [`KeyType::P256KeyEvent`]), or the 65-byte
-    /// uncompressed SEC1 point ([`KeyType::HpkeP256`]).
+    /// uncompressed SEC1 point ([`KeyType::HpkeP256`]), or the 1,665-byte
+    /// encoding ([`KeyType::HpkeMlKem1024P384`]).
     pub public_key: Vec<u8>,
     /// The role the key was minted in.
     pub role: KeyRole,
@@ -118,6 +121,8 @@ pub enum RegisteredKey {
     HpkeP256(P256PublicKey),
     /// A P-256 key-event key and its public key.
     P256KeyEvent(P256PublicKey),
+    /// An MLKEM1024-P384 HPKE key and its public key.
+    HpkeMlKem1024P384(MlKem1024P384PublicKey),
 }
 
 impl RegisteredKey {
@@ -129,6 +134,7 @@ impl RegisteredKey {
             Self::P256Signing(_) => KeyType::P256Signing,
             Self::HpkeP256(_) => KeyType::HpkeP256,
             Self::P256KeyEvent(_) => KeyType::P256KeyEvent,
+            Self::HpkeMlKem1024P384(_) => KeyType::HpkeMlKem1024P384,
         }
     }
 
@@ -141,6 +147,7 @@ impl RegisteredKey {
             Self::Ed25519(vk) => vk.to_bytes().to_vec(),
             Self::P256Signing(pk) | Self::P256KeyEvent(pk) => pk.to_compressed().to_vec(),
             Self::HpkeP256(pk) => pk.to_uncompressed().to_vec(),
+            Self::HpkeMlKem1024P384(pk) => pk.as_bytes().to_vec(),
         }
     }
 
@@ -585,9 +592,10 @@ async fn required_record<R: RecordSource>(
 /// Validates a host's `get_public_key` answer.
 ///
 /// The public key must have exactly the stated type's length (Ed25519 32,
-/// P-256 signing and key event 33, HPKE P-256 65) and be a valid key: a
-/// non-weak Ed25519 point, or a P-256 point on the curve that is not the
-/// identity.
+/// P-256 signing and key event 33, HPKE P-256 65, MLKEM1024-P384 1,665) and
+/// be a valid key: a non-weak Ed25519 point, a P-256 point on the curve that
+/// is not the identity, or an MLKEM1024-P384 key that passes
+/// `MlKem1024P384PublicKey::from_bytes` (`09-security-model.md` §9.5).
 ///
 /// # Errors
 ///
@@ -608,6 +616,13 @@ pub fn registered_key(
         KeyType::P256KeyEvent => Ok(RegisteredKey::P256KeyEvent(p256_public_key(
             method, key_type, bytes,
         )?)),
+        KeyType::HpkeMlKem1024P384 => MlKem1024P384PublicKey::from_bytes(bytes)
+            .map(RegisteredKey::HpkeMlKem1024P384)
+            .map_err(|e| {
+                PlatformError::CustodyError(format!(
+                    "KeyCustodyProvider.{method} returned an invalid MLKEM1024-P384 public key: {e}"
+                ))
+            }),
         KeyType::Ed25519 => {
             let raw: [u8; 32] = bytes.try_into().map_err(|_| {
                 PlatformError::CustodyError(format!(
@@ -644,7 +659,7 @@ pub fn p256_public_key(
     let expected_len = match key_type {
         KeyType::P256Signing | KeyType::P256KeyEvent => COMPRESSED_POINT_LEN,
         KeyType::HpkeP256 => UNCOMPRESSED_POINT_LEN,
-        KeyType::Ed25519 => {
+        KeyType::Ed25519 | KeyType::HpkeMlKem1024P384 => {
             return Err(PlatformError::CustodyError(format!(
                 "{key_type:?} is not a P-256 key type"
             )));
@@ -1092,9 +1107,9 @@ where
         RegisteredKey::Ed25519(vk) => {
             ed25519_host_signature(&vk, data, host_sign(key_id, data.to_vec()).await?)
         }
-        k @ (RegisteredKey::HpkeP256(_) | RegisteredKey::P256KeyEvent(_)) => {
-            Err(k.wrong_type(KeyType::P256Signing))
-        }
+        k @ (RegisteredKey::HpkeP256(_)
+        | RegisteredKey::P256KeyEvent(_)
+        | RegisteredKey::HpkeMlKem1024P384(_)) => Err(k.wrong_type(KeyType::P256Signing)),
     }
 }
 
@@ -1277,7 +1292,8 @@ where
         RegisteredKey::HpkeP256(_) => p256_peer_for_host(peer_public)?.to_vec(),
         k @ (RegisteredKey::Ed25519(_)
         | RegisteredKey::P256Signing(_)
-        | RegisteredKey::P256KeyEvent(_)) => {
+        | RegisteredKey::P256KeyEvent(_)
+        | RegisteredKey::HpkeMlKem1024P384(_)) => {
             return Err(k.wrong_type(KeyType::HpkeP256));
         }
     };
@@ -1285,6 +1301,65 @@ where
     Ok(SharedSecret::new(crate::custody_parse::expect_32(
         "dh_agree", &shared,
     )?))
+}
+
+/// `KeyCustody::decapsulate` over a host provider (ADR-073 decision 7).
+///
+/// `enc` must pass [`scp_platform::mlkem1024p384_enc`] (1,665 bytes, a valid
+/// P-384 part) first, before the key's record is read or the host is called,
+/// as in every custody (§9.5), so a host receives exactly a well-formed
+/// `enc`. A key-event key's record is [`PlatformError::WrongKeyType`] with no
+/// host call, and so is every key type but MLKEM1024-P384. The host must return exactly 32 bytes, which are
+/// zeroized once copied.
+///
+/// # Errors
+///
+/// Any host error; [`PlatformError::WrongKeyType`],
+/// [`PlatformError::InvalidEnc`] or [`PlatformError::CustodyError`] as above
+/// and in [`resolve`].
+pub async fn decapsulate<R: RecordSource, H, HF, P, PF>(
+    registry: &CallbackKeyRegistry<R>,
+    key: &KeyHandle,
+    enc: &[u8],
+    host_decapsulate: H,
+    host_get_public_key: P,
+) -> Result<KemSharedSecret, PlatformError>
+where
+    H: FnOnce(String, Vec<u8>) -> HF,
+    HF: Future<Output = Result<Vec<u8>, PlatformError>>,
+    P: Fn(String) -> PF + Sync,
+    PF: Future<Output = Result<HostPublicKey, PlatformError>>,
+{
+    let enc = scp_platform::mlkem1024p384_enc(enc)?;
+    let record = required_record(registry, key).await?;
+    refuse_key_event_record(record, KeyType::HpkeMlKem1024P384)?;
+    match resolve_recorded(registry, key, record, &host_get_public_key)
+        .await?
+        .0
+        .key
+    {
+        RegisteredKey::HpkeMlKem1024P384(_) => {}
+        k @ (RegisteredKey::Ed25519(_)
+        | RegisteredKey::P256Signing(_)
+        | RegisteredKey::HpkeP256(_)
+        | RegisteredKey::P256KeyEvent(_)) => {
+            return Err(k.wrong_type(KeyType::HpkeMlKem1024P384));
+        }
+    }
+    let shared = zeroize::Zeroizing::new(
+        host_decapsulate(key.id().to_string(), enc.as_bytes().to_vec()).await?,
+    );
+    if shared.len() != 32 {
+        return Err(PlatformError::CustodyError(format!(
+            "KeyCustodyProvider.decapsulate returned {} bytes, expected 32",
+            shared.len()
+        )));
+    }
+    // Copied straight into the wiped array, so no unwiped copy of the
+    // secret is left on the stack.
+    let mut secret = zeroize::Zeroizing::new([0u8; 32]);
+    secret.copy_from_slice(&shared);
+    Ok(KemSharedSecret::from_bytes(secret))
 }
 
 /// `KeyCustody::destroy_key` over a host provider.
@@ -1413,6 +1488,7 @@ where
         (KeyType::P256Signing, KeyRole::Operational),
         (KeyType::HpkeP256, KeyRole::Operational),
         (KeyType::P256KeyEvent, KeyRole::Operational),
+        (KeyType::HpkeMlKem1024P384, KeyRole::Operational),
     ];
     let mut seen = std::collections::HashSet::new();
     for _ in 0..rounds {
@@ -1484,8 +1560,8 @@ pub fn close_for_reopen<T>(slot: &mut Option<Arc<T>>) -> Result<(), ReopenRefusa
     }
 }
 
-/// A software host for bridge tests: Ed25519, P-256 signing, HPKE P-256
-/// and P-256 key-event keys, answering the host callbacks the way a conforming platform keystore
+/// A software host for bridge tests: Ed25519, P-256 signing, HPKE P-256,
+/// P-256 key-event and MLKEM1024-P384 keys, answering the host callbacks the way a conforming platform keystore
 /// does.
 ///
 /// It signs P-256 digests with a high `s` in DER, so a test proves the
@@ -1574,6 +1650,9 @@ pub mod fake_host {
         Ed25519(ed25519_dalek::SigningKey),
         P256(P256SecretKey),
         HpkeP256(P256SecretKey),
+        /// A seed the host stores, decapsulated through the Rust helper a
+        /// host without a KEM of its own calls (ADR-073 decision 7).
+        MlKem(scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey),
     }
 
     fn p256_copy(key: &P256SecretKey) -> Result<P256SecretKey, PlatformError> {
@@ -1595,6 +1674,8 @@ pub mod fake_host {
         calls: Mutex<HashMap<&'static str, usize>>,
         /// The peer bytes of the most recent `dh_agree` call.
         pub last_peer: Mutex<Option<Vec<u8>>>,
+        /// The `enc` bytes of the most recent `decapsulate` call.
+        pub last_enc: Mutex<Option<Vec<u8>>>,
     }
 
     /// The secret scalar the fake host mints for key id `id`: one byte
@@ -1673,6 +1754,9 @@ pub mod fake_host {
                 }
                 KeyType::P256Signing | KeyType::P256KeyEvent => HostKey::P256(p256()?),
                 KeyType::HpkeP256 => HostKey::HpkeP256(p256()?),
+                KeyType::HpkeMlKem1024P384 => {
+                    HostKey::MlKem(scp_platform::mlkem1024p384_key_from_seed(&scalar)?)
+                }
             };
             locked(&self.roles)?.insert(id.to_string(), role);
             locked(&self.types)?.insert(id.to_string(), key_type);
@@ -1706,6 +1790,7 @@ pub mod fake_host {
                     HostKey::Ed25519(sk) => sk.verifying_key().to_bytes().to_vec(),
                     HostKey::P256(sk) => sk.public_key().to_compressed().to_vec(),
                     HostKey::HpkeP256(sk) => sk.public_key().to_uncompressed().to_vec(),
+                    HostKey::MlKem(sk) => sk.public_key().as_bytes().to_vec(),
                 };
                 Ok(HostPublicKey {
                     key_type,
@@ -1734,7 +1819,7 @@ pub mod fake_host {
                         .map_err(|e| PlatformError::CustodyError(e.to_string()))?;
                     Ok(der(&raw[..32], &negate(&raw[32..])))
                 }
-                HostKey::HpkeP256(_) => Err(PlatformError::CustodyError(
+                HostKey::HpkeP256(_) | HostKey::MlKem(_) => Err(PlatformError::CustodyError(
                     "an HPKE key does not sign".into(),
                 )),
             })
@@ -1760,6 +1845,29 @@ pub mod fake_host {
             let peer = P256PublicKey::from_sec1(peer)
                 .map_err(|e| PlatformError::CustodyError(e.to_string()))?;
             Ok(ecdh_p256(&key, &peer).to_vec())
+        }
+
+        /// `decapsulate`: the KEM shared secret of `enc` under an
+        /// MLKEM1024-P384 key, through the helper a bridge exports to hosts.
+        ///
+        /// # Errors
+        ///
+        /// An unknown key id, a key that is not MLKEM1024-P384, or an `enc`
+        /// the helper refuses.
+        pub fn decapsulate(&self, key_id: &str, enc: &[u8]) -> Result<Vec<u8>, PlatformError> {
+            self.count("decapsulate");
+            *locked(&self.last_enc)? = Some(enc.to_vec());
+            self.with_key(key_id, |key| match key {
+                HostKey::MlKem(sk) => Ok(scp_platform::mlkem1024p384_decapsulate(
+                    sk,
+                    &scp_platform::mlkem1024p384_enc(enc)?,
+                )
+                .as_bytes()
+                .to_vec()),
+                _ => Err(PlatformError::CustodyError(
+                    "fake host decapsulates with MLKEM1024-P384 keys only".into(),
+                )),
+            })
         }
 
         /// `derive_pseudonym` / `derive_rotatable_pseudonym`: the §9.10.4.A
@@ -2346,6 +2454,87 @@ mod tests {
             );
             assert_eq!(host.calls("dh_agree"), 1, "{case} reached the host");
         }
+    }
+
+    /// An MLKEM1024-P384 decapsulation hands the host exactly the 1,665-byte
+    /// `enc` and returns the host's 32 bytes; a malformed `enc` and a signing
+    /// key never reach the host, and a host answer of another length is
+    /// refused. Fails if the adapter forwards an unchecked `enc`, skips the
+    /// type check, or trusts a short host answer.
+    #[tokio::test]
+    async fn mlkem1024p384_decapsulate_passes_exactly_the_checked_enc_to_the_host() {
+        let host = super::fake_host::FakeHost::default();
+        let key_id = host
+            .generate_keypair(KeyType::HpkeMlKem1024P384, KeyRole::Operational)
+            .unwrap();
+        let handle = KeyHandle::new(key_id.parse().unwrap());
+        let signing_id = host
+            .generate_keypair(KeyType::P256Signing, KeyRole::Operational)
+            .unwrap();
+        let signing = KeyHandle::new(signing_id.parse().unwrap());
+        let (registry, _store) = seeded(&[
+            (
+                handle.id(),
+                KeyType::HpkeMlKem1024P384,
+                KeyRole::Operational,
+            ),
+            (signing.id(), KeyType::P256Signing, KeyRole::Operational),
+        ])
+        .await;
+        let host_dec = |id: String, enc: Vec<u8>| {
+            let answer = host.decapsulate(&id, &enc);
+            async move { answer }
+        };
+        let host_lookup = |id: String| {
+            let answer = host.get_public_key(&id);
+            async move { answer }
+        };
+
+        let public = scp_crypto::mlkem1024p384::MlKem1024P384PublicKey::from_bytes(
+            &host.get_public_key(&key_id).unwrap().public_key,
+        )
+        .unwrap();
+        let (enc, sent) = scp_crypto::mlkem1024p384::encapsulate(&public).unwrap();
+        let shared = decapsulate(&registry, &handle, enc.as_bytes(), host_dec, &host_lookup)
+            .await
+            .unwrap();
+        assert_eq!(shared.as_bytes(), sent.as_bytes());
+        assert_eq!(host.calls("decapsulate"), 1);
+        assert_eq!(
+            host.last_enc.lock().unwrap().as_deref(),
+            Some(enc.as_bytes().as_slice()),
+            "the host saw exactly the 1,665-byte enc"
+        );
+
+        assert!(matches!(
+            decapsulate(
+                &registry,
+                &handle,
+                &enc.as_bytes()[..1664],
+                no_host2,
+                &host_lookup
+            )
+            .await,
+            Err(PlatformError::InvalidEnc(_))
+        ));
+        assert!(matches!(
+            decapsulate(&registry, &signing, enc.as_bytes(), no_host2, &host_lookup).await,
+            Err(PlatformError::WrongKeyType {
+                expected: KeyType::HpkeMlKem1024P384,
+                actual: KeyType::P256Signing,
+            })
+        ));
+        assert_eq!(
+            host.calls("decapsulate"),
+            1,
+            "no refused call reached the host"
+        );
+
+        let short = |_: String, _: Vec<u8>| std::future::ready(Ok(vec![7u8; 31]));
+        assert!(matches!(
+            decapsulate(&registry, &handle, enc.as_bytes(), short, &host_lookup).await,
+            Err(PlatformError::CustodyError(_))
+        ));
     }
 
     /// Every entry point resolves a recorded handle the cache lacks the same

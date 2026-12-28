@@ -64,6 +64,10 @@ const PYO3_OUTLET_STREAM: &str = include_str!("../../../../crates/scp-ffi/src/ou
 // P-256 custody-host helpers (§9.10.4, §9.5): module-level free functions each
 // bridge exports from its own `p256_host.rs`.
 const PYO3_P256_HOST: &str = include_str!("../../../../crates/scp-ffi/src/p256_host.rs");
+// MLKEM1024-P384 custody-host helpers (ADR-073 decision 7): module-level free
+// functions each bridge exports from its own `mlkem1024p384_host.rs`.
+const PYO3_MLKEM1024P384_HOST: &str =
+    include_str!("../../../../crates/scp-ffi/src/mlkem1024p384_host.rs");
 const PYO3_PUSH: &str = include_str!("../../../../crates/scp-ffi/src/push.rs");
 // SQLite page-cache configuration (§17.6): a module-level free function each
 // bridge exports from its own `sqlite_page_cache.rs`.
@@ -87,6 +91,8 @@ const UNIFFI_SCP: &str = include_str!("../../../../crates/scp-ffi/uniffi/src/scp
 const UNIFFI_OUTLET_STREAM: &str =
     include_str!("../../../../crates/scp-ffi/uniffi/src/outlet_stream.rs");
 const UNIFFI_P256_HOST: &str = include_str!("../../../../crates/scp-ffi/uniffi/src/p256_host.rs");
+const UNIFFI_MLKEM1024P384_HOST: &str =
+    include_str!("../../../../crates/scp-ffi/uniffi/src/mlkem1024p384_host.rs");
 const UNIFFI_PUSH: &str = include_str!("../../../../crates/scp-ffi/uniffi/src/push.rs");
 const UNIFFI_SQLITE_PAGE_CACHE: &str =
     include_str!("../../../../crates/scp-ffi/uniffi/src/sqlite_page_cache.rs");
@@ -113,6 +119,8 @@ const NAPI_SCP: &str = include_str!("../../../../crates/scp-ffi/napi/src/scp.rs"
 // methods on the `Server` type — added in Batch 2 (#1543).
 const NAPI_SERVER: &str = include_str!("../../../../crates/scp-ffi/napi/src/server.rs");
 const NAPI_P256_HOST: &str = include_str!("../../../../crates/scp-ffi/napi/src/p256_host.rs");
+const NAPI_MLKEM1024P384_HOST: &str =
+    include_str!("../../../../crates/scp-ffi/napi/src/mlkem1024p384_host.rs");
 const NAPI_PUSH: &str = include_str!("../../../../crates/scp-ffi/napi/src/push.rs");
 const NAPI_SQLITE_PAGE_CACHE: &str =
     include_str!("../../../../crates/scp-ffi/napi/src/sqlite_page_cache.rs");
@@ -668,6 +676,7 @@ fn uniffi_has_operation(canonical: &str) -> bool {
             || source_has_fn(UNIFFI_SCP, name)
             || source_has_fn(UNIFFI_OUTLET_STREAM, name)
             || source_has_fn(UNIFFI_P256_HOST, name)
+            || source_has_fn(UNIFFI_MLKEM1024P384_HOST, name)
             || source_has_fn(UNIFFI_PUSH, name)
             || source_has_fn(UNIFFI_SQLITE_PAGE_CACHE, name)
     })
@@ -703,6 +712,7 @@ fn pyo3_sources() -> Vec<&'static str> {
         PYO3_SERVER,
         PYO3_OUTLET_STREAM,
         PYO3_P256_HOST,
+        PYO3_MLKEM1024P384_HOST,
         PYO3_PUSH,
         PYO3_SQLITE_PAGE_CACHE,
     ]
@@ -726,6 +736,7 @@ fn napi_sources() -> Vec<&'static str> {
         NAPI_SCP,
         NAPI_SERVER,
         NAPI_P256_HOST,
+        NAPI_MLKEM1024P384_HOST,
         NAPI_PUSH,
         NAPI_SQLITE_PAGE_CACHE,
     ]
@@ -1475,7 +1486,12 @@ fn discovery_and_provenance_coverage() {
 // and ADR-029 §2 push-wake pull), exported under those names by all three
 // native bridges. Pure coverage expansion, not a swap for the removed
 // `economy_adjust_relay_price`.
-const MIN_PARITY_OPERATIONS: usize = 114;
+//
+// Subsequently RAISED 114 -> 116 by the two MLKEM1024-P384 custody-host
+// helpers (`mlkem1024p384_public_key` / `mlkem1024p384_decapsulate`, ADR-073
+// decision 7, story PQ-005), exported by all three native bridges. Pure
+// coverage expansion, not a swap for the removed `economy_adjust_relay_price`.
+const MIN_PARITY_OPERATIONS: usize = 116;
 
 // ---------------------------------------------------------------------------
 // Ratchet meta-tests — detect weakening of enforcement
@@ -1628,12 +1644,13 @@ fn every_alias_resolves_to_a_real_fn_or_exemption() {
                     || source_has_fn(UNIFFI_SCP, name)
                     || source_has_fn(UNIFFI_OUTLET_STREAM, name)
                     || source_has_fn(UNIFFI_P256_HOST, name)
+                    || source_has_fn(UNIFFI_MLKEM1024P384_HOST, name)
                     || source_has_fn(UNIFFI_PUSH, name)
                     || source_has_fn(UNIFFI_SQLITE_PAGE_CACHE, name)
             });
             if !any_resolves {
                 phantom.push(format!(
-                    "uniffi:{} — none of the declared aliases {:?} resolve to `fn <name>(` in crates/scp-ffi/uniffi/src/{{bridge,server,scp,outlet_stream,p256_host,push,sqlite_page_cache}}.rs",
+                    "uniffi:{} — none of the declared aliases {:?} resolve to `fn <name>(` in crates/scp-ffi/uniffi/src/{{bridge,server,scp,outlet_stream,p256_host,mlkem1024p384_host,push,sqlite_page_cache}}.rs",
                     op.canonical, op.uniffi
                 ));
             }
