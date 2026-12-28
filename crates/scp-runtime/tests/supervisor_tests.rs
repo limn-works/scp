@@ -383,6 +383,21 @@ async fn event_log_summary_without_a_provider_is_not_initialized() {
     );
 }
 
+/// A supervisor with no key resolver refuses the attestation check that
+/// `invite_member` runs before it seals (`09-security-model.md` §9.7.1, the
+/// adder) with `NotInitialized`, and constructs no resolver of its own.
+#[tokio::test]
+async fn verify_key_package_attestation_without_a_key_resolver_is_not_initialized() {
+    let s = test_supervisor();
+    let refused = s
+        .verify_key_package_attestation(&DID::from("did:dht:z6MkInvitee"), b"not a key package")
+        .await;
+    assert!(
+        matches!(refused, Err(ContextError::NotInitialized(_))),
+        "a supervisor with no key resolver must not verify an attestation, got {refused:?}"
+    );
+}
+
 // ---------------------------------------------------------------
 // Outlet streaming (spec §5.4.5) — pump semaphore + per-context
 // admission-tracker registry (chunk 3d).
