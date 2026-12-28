@@ -155,8 +155,9 @@ Test security properties beyond no-panic. Mix of raw bytes and structured `Arbit
 | `fuzz_outer_envelope_roundtrip` | B1 | Raw bytes | I1, deser→reser→deser value equality + canonical hash stability |
 | `fuzz_sender_header_roundtrip` | B1 | Raw bytes | I1, parse→build→parse identity |
 | `fuzz_chunk_envelope` | B2 | Raw bytes | I1, I2 (`total_chunks` allocation bounds) |
-| `fuzz_merkle_proof` | B3 | Arbitrary (`ArbMerkleProof`) | I1, I2, single-bit flip in sibling hash changes result |
+| `fuzz_merkle_proof` | B3 | Raw bytes (a real log) | I1, I2, single-bit flip in sibling hash changes result, relabelling the index fails |
 | `fuzz_merkle_proof_random` | B3 | Arbitrary (`ArbInclusionProof`) | I1 (no panic on adversarially random proofs) |
+| `fuzz_absence_proof` | B3 | Raw bytes (a real log) | I1, I2 (honest absence proofs verify), I3 (no mutation of the proof or of the event bytes verifies the absence of a present event) |
 | `fuzz_canonical_hash_differential` | B2 | Arbitrary (`ArbCanonicalHashInput`) | I1, I10 (different `InnerEnvelopeParams` → different hash) |
 | `fuzz_aad_differential` | B2 | Arbitrary (`ArbAadInput`) | I1, I9 (different `(context_id, sender_did)` → different AAD) |
 | `fuzz_signing_canonical_hash_differential` | B2 | Arbitrary (`ArbCanonicalHashInput`) | I1, I3 (sign-then-verify consistency: signing hash == verification hash) |
