@@ -59,26 +59,6 @@ env:
   PYO3_PYTHON: python3.12
 
 jobs:
-  # One queue commit in six changes only prose, which no leg compiles, and `main`'s archives
-  # stay good for it. Compiling them again took 187 runner minutes beside the queue's own jobs.
-  changed:
-    name: See whether the commit changes more than prose
-    if: github.event_name == 'merge_group'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      only-prose: ${{ steps.diff.outputs.only-prose }}
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - id: diff
-        env:
-          BASE: ${{ github.event.merge_group.base_sha }}
-        # Without an answer every leg compiles.
-        run: |
-          git fetch --quiet --depth=1 origin "$BASE" &&
-            only_prose="$(python3 scripts/ci-prose-tests.py only-prose "$BASE")" || only_prose=unknown
-          echo "only-prose=$only_prose" | tee -a "$GITHUB_OUTPUT"
-
   snapshot:
     name: Snapshot ${{ matrix.name }}
     needs: changed
@@ -302,6 +282,27 @@ jobs:
 
   # Every job that restores an archive in the background restores this one too, in place of
   # the 8 to 10 s rustup takes. clippy is in it so that one archive serves all of them.
+  # One queue commit in six changes only prose, which no leg compiles, and `main`'s archives
+  # stay good for it. Compiling them again took 187 runner minutes beside the queue's own jobs.
+  changed:
+    name: See whether the commit changes more than prose
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      only-prose: ${{ steps.diff.outputs.only-prose }}
+    steps:
+      - *bounded-git
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - id: diff
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
+        # Without an answer every leg compiles.
+        run: |
+          git fetch --quiet --depth=1 origin "$BASE" &&
+            only_prose="$(python3 scripts/ci-prose-tests.py only-prose "$BASE")" || only_prose=unknown
+          echo "only-prose=$only_prose" | tee -a "$GITHUB_OUTPUT"
+
   toolchain:
     name: Snapshot the toolchain (${{ matrix.os }}, ${{ matrix.toolchain-file }})
     needs: changed
