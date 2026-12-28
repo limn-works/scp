@@ -118,6 +118,7 @@ pub fn conflict_keys(action: &GovernanceAction) -> Vec<GovernanceConflictKey> {
         | GovernanceAction::ModifyThreshold { .. }
         | GovernanceAction::EstablishOutletInterface { .. }
         | GovernanceAction::ResetMember { .. }
+        | GovernanceAction::ResolveConflict { .. }
         | GovernanceAction::PromoteContext
         | GovernanceAction::RotateContentKeys { .. }
         | GovernanceAction::ReconfigureGovernance { .. }
@@ -1663,6 +1664,7 @@ impl GovernanceState {
             | GovernanceAction::ModifyPruningPolicy { .. }
             | GovernanceAction::EstablishOutletInterface { .. }
             | GovernanceAction::ResetMember { .. }
+            | GovernanceAction::ResolveConflict { .. }
             | GovernanceAction::RotateContentKeys { .. }
             | GovernanceAction::ApproveSpend { .. }
             | GovernanceAction::ProposeContextMigration { .. }

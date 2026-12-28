@@ -96,6 +96,8 @@ fn every_event_type() -> Vec<EventType> {
         GovernanceVoteCast,
         GovernanceVoteWithdrawn,
         GovernanceProposalResolved,
+        GovernanceConflictDetected,
+        GovernanceConflictResolved,
         GovernanceDeadlockRecovery,
         GovernanceActionExecuted,
         ProvenanceAttached,

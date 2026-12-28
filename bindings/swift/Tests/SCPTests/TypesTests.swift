@@ -31,7 +31,7 @@ private let rustActionResultNames = [
     "MemberAdded", "MemberRemoved", "RoleChanged", "OutletRegistered", "OutletRemoved",
     "CeilingModified", "ContextClosed", "TtlExtended", "PruningPolicyModified",
     "AdminTransferred", "SignerAdded", "SignerRemoved", "ThresholdModified",
-    "ChildContextCreated", "OutletInterfaceEstablished", "MemberReset",
+    "ChildContextCreated", "OutletInterfaceEstablished", "MemberReset", "ConflictResolved",
     "ContextPromoted", "MemberSuspended", "AccessRevoked", "AccessRestored",
     "ContentKeysRotated", "GovernanceReconfigured", "SubscriberBanned", "SubscriberUnbanned",
     "Executed", "MigrationProposed", "MigrationCancelled", "ContextTombstoned"

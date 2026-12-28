@@ -486,9 +486,8 @@ pub const fn event_type_tag(event_type: &EventType) -> u16 {
         EventType::GovernanceVoteCast => 26,
         EventType::GovernanceVoteWithdrawn => 27,
         EventType::GovernanceProposalResolved => 28,
-        // 29 and 30 retired: the governance conflict-detected and
-        // conflict-resolved events, withdrawn with the governance freeze
-        // (ADR-031 §7 amendment 2026-10-17).
+        EventType::GovernanceConflictDetected => 29,
+        EventType::GovernanceConflictResolved => 30,
         EventType::GovernanceDeadlockRecovery => 31,
         EventType::GovernanceActionExecuted => 32,
         // Provenance event types (issue #586)
@@ -1330,14 +1329,12 @@ mod tests {
     //   - `Checkpoint` and `KeyPositionRecorded` (ADR-066) occupy 79 and 80;
     //   - tag 16 is retired (`AbsenceProofRequested`, ADR-011 amendment
     //     2026-12-27);
-    //   - tags 29 and 30 are retired (the governance conflict-detected and
-    //     conflict-resolved events, ADR-031 §7 amendment 2026-10-17);
-    //   - all 77 tags are distinct.
+    //   - all 79 tags are distinct.
     // -----------------------------------------------------------------------
 
     /// The complete `EventType` taxonomy in ADR declaration order, used to
     /// cross-check against `event_type_tag`.
-    const ALL_EVENT_TYPES: [EventType; 77] = [
+    const ALL_EVENT_TYPES: [EventType; 79] = [
         EventType::ContextCreated,
         EventType::ContextClosing,
         EventType::ContextClosed,
@@ -1367,6 +1364,8 @@ mod tests {
         EventType::GovernanceVoteCast,
         EventType::GovernanceVoteWithdrawn,
         EventType::GovernanceProposalResolved,
+        EventType::GovernanceConflictDetected,
+        EventType::GovernanceConflictResolved,
         EventType::GovernanceDeadlockRecovery,
         EventType::GovernanceActionExecuted,
         EventType::ProvenanceAttached,
@@ -1420,18 +1419,17 @@ mod tests {
     #[test]
     fn all_event_type_tags_are_distinct() {
         let mut tags: Vec<u16> = ALL_EVENT_TYPES.iter().map(event_type_tag).collect();
-        assert_eq!(tags.len(), 77, "taxonomy must enumerate all 77 variants");
+        assert_eq!(tags.len(), 79, "taxonomy must enumerate all 79 variants");
         tags.sort_unstable();
         tags.dedup();
         assert_eq!(
             tags.len(),
-            77,
-            "all 77 EventType tags must be distinct (no two variants share a tag)"
+            79,
+            "all 79 EventType tags must be distinct (no two variants share a tag)"
         );
-        // Tags 16 (AbsenceProofRequested removed), 29 and 30
-        // (the governance conflict-detected and conflict-resolved events removed)
-        // and 59 (PseudonymAnnounced removed) are retired; the tag space is
-        // therefore 0..=80 minus {16, 29, 30, 59}. These are the only gaps.
+        // Tags 16 (AbsenceProofRequested removed) and 59 (PseudonymAnnounced
+        // removed) are retired; the tag space is therefore 0..=80 minus
+        // {16, 59}. These are the only gaps.
         assert!(
             !tags.contains(&59),
             "tag 59 is retired and must not be reused (PseudonymAnnounced removal)"
@@ -1439,10 +1437,6 @@ mod tests {
         assert!(
             !tags.contains(&16),
             "tag 16 is retired and must not be reused (AbsenceProofRequested removal)"
-        );
-        assert!(
-            !tags.contains(&29) && !tags.contains(&30),
-            "tags 29 and 30 are retired and must not be reused (governance conflict events removal)"
         );
     }
 
@@ -1480,6 +1474,8 @@ mod tests {
         assert_eq!(event_type_tag(&EventType::GovernanceVoteCast), 26);
         assert_eq!(event_type_tag(&EventType::GovernanceVoteWithdrawn), 27);
         assert_eq!(event_type_tag(&EventType::GovernanceProposalResolved), 28);
+        assert_eq!(event_type_tag(&EventType::GovernanceConflictDetected), 29);
+        assert_eq!(event_type_tag(&EventType::GovernanceConflictResolved), 30);
         assert_eq!(event_type_tag(&EventType::GovernanceDeadlockRecovery), 31);
         assert_eq!(event_type_tag(&EventType::GovernanceActionExecuted), 32);
         assert_eq!(event_type_tag(&EventType::EconomicPolicyApplied), 33);

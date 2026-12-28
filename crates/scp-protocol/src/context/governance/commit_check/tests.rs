@@ -1618,3 +1618,61 @@ fn error_text_escapes_the_strings_a_commit_carries() {
         assert!(!text.contains('\u{1b}'), "{text:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// The governance freeze's action and event types fail closed
+// ---------------------------------------------------------------------------
+
+fn resolve_conflict() -> GovernanceAction {
+    GovernanceAction::ResolveConflict {
+        proposal_a: [0x0A; 32],
+        proposal_b: [0x0B; 32],
+        resolution: crate::context::governance::ConflictResolution::InvalidateBoth,
+    }
+}
+
+#[test]
+fn an_executing_resolve_conflict_is_rejected() -> TestResult {
+    let world = roster(majority())?;
+    let commit = executing(&world, 1, &resolve_conflict(), &[1, 2, 5], Vec::new())?;
+    assert_rejects!(
+        commit.check(&world),
+        CommitCheckError::Execution(NotExecutable::ResolveConflictWithdrawn)
+    );
+    Ok(())
+}
+
+/// A body carrying one context leaf of `event_type`, with no proposal.
+fn assert_freeze_leaf_rejected(event_type: EventType) -> TestResult {
+    let world = roster(majority())?;
+    let leaves = ctx_leaves(
+        &world,
+        Actor::Identity(id(1)),
+        vec![membership_spec(event_type, 3, "member")?],
+    )?;
+    let mut commit = Commit::empty(&world, 1)?;
+    commit.body = Some(GovernanceBody::NoProposal {
+        leaves: bytes(&leaves),
+        reset_requests: Vec::new(),
+    });
+    assert_rejects!(
+        commit.check(&world),
+        CommitCheckError::FreezeLeaf { index: 0, event_type: found } if found == event_type
+    );
+    Ok(())
+}
+
+#[test]
+fn a_governance_conflict_detected_leaf_is_rejected() -> TestResult {
+    assert_freeze_leaf_rejected(EventType::GovernanceConflictDetected)
+}
+
+#[test]
+fn a_governance_conflict_resolved_leaf_is_rejected() -> TestResult {
+    assert_freeze_leaf_rejected(EventType::GovernanceConflictResolved)
+}
+
+#[test]
+fn a_governance_freeze_expired_leaf_is_rejected() -> TestResult {
+    assert_freeze_leaf_rejected(EventType::GovernanceFreezeExpired)
+}

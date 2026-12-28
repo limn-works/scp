@@ -793,6 +793,8 @@ pub fn merge_consequence_events(
             | EventType::GovernanceVoteWithdrawn
             | EventType::GovernanceProposalResolved
             | EventType::GovernanceDeadlockRecovery
+            | EventType::GovernanceConflictDetected
+            | EventType::GovernanceConflictResolved
             | EventType::GovernanceActionExecuted
             | EventType::AccessRevoked
             | EventType::ConsequenceTriggered

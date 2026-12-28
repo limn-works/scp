@@ -216,6 +216,15 @@ pub enum CommitCheckError {
         /// The removed leaf.
         leaf_index: u32,
     },
+    /// A body leaf of a governance-freeze event type (tags 29, 30 and 51),
+    /// which ADR-066's consequences withdraw from the protocol.
+    #[error("leaf {index} is a {event_type:?} leaf of the withdrawn governance freeze")]
+    FreezeLeaf {
+        /// The leaf's position in the body.
+        index: usize,
+        /// Its event type.
+        event_type: EventType,
+    },
     /// The committer leaf is not in the epoch-`E` tree.
     #[error("the committer leaf {leaf_index} is not in the epoch-E tree")]
     NoCommitterLeaf {
@@ -1300,13 +1309,23 @@ fn identifier(text: &str) -> Result<Identifier, CommitCheckError> {
         .map_err(|_| GovernanceStateError::NotAMember(text.to_owned()).into())
 }
 
+/// Decodes a body's leaves, refusing the event types of the governance
+/// freeze, which ADR-066's consequences withdraw from the protocol.
 fn decode_leaves(leaves: &[Vec<u8>]) -> Result<Vec<ReceivedLeaf>, CommitCheckError> {
     leaves
         .iter()
         .enumerate()
         .map(|(index, bytes)| {
-            ReceivedLeaf::decode(bytes)
-                .map_err(|source| CommitCheckError::LeafUndecodable { index, source })
+            let leaf = ReceivedLeaf::decode(bytes)
+                .map_err(|source| CommitCheckError::LeafUndecodable { index, source })?;
+            match leaf.event_type() {
+                event_type @ (EventType::GovernanceConflictDetected
+                | EventType::GovernanceConflictResolved
+                | EventType::GovernanceFreezeExpired) => {
+                    Err(CommitCheckError::FreezeLeaf { index, event_type })
+                }
+                _ => Ok(leaf),
+            }
         })
         .collect()
 }

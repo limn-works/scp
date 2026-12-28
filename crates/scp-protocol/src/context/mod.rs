@@ -106,12 +106,12 @@ pub use governance::child_params::{
     ChildParamsField,
 };
 pub use governance::{
-    AccessScope, CheckpointAttestationStatus, CosignedCheckpoint, GovernanceAction,
-    GovernanceContext, GovernanceEngine, GovernanceError, GovernanceEvent, GovernanceModelConfig,
-    GovernancePolicyError, GovernanceProposal, GovernanceReconfigAction, KeyResolver, ProposalId,
-    ProposalStatus, ProposeIntent, RejectionReason, SignedVote, VoteIntent, VoteRule, VoteType,
-    actions_conflict, compute_proposal_id, signed_vote, verify_proposal_votes, verify_vote,
-    vote_signing_digest,
+    AccessScope, CheckpointAttestationStatus, ConflictResolution, CosignedCheckpoint,
+    GovernanceAction, GovernanceContext, GovernanceEngine, GovernanceError, GovernanceEvent,
+    GovernanceModelConfig, GovernancePolicyError, GovernanceProposal, GovernanceReconfigAction,
+    KeyResolver, ProposalId, ProposalStatus, ProposeIntent, RejectionReason, SignedVote,
+    VoteIntent, VoteRule, VoteType, actions_conflict, compute_proposal_id, signed_vote,
+    verify_proposal_votes, verify_vote, vote_signing_digest,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use governance::{GovernanceEngineRawKey, sign_vote};
@@ -431,8 +431,8 @@ pub enum ContextError {
     /// refuses the proposer: the `governance:propose` capability check (on the
     /// checked path only; the unchecked path skips it), the presence-only
     /// check, the proposer-eligibility gate (pending removal, participation
-    /// threshold, earned-capacity limit), and the governance engine's
-    /// proposer check (`GovernanceEngine::check_proposer`).
+    /// threshold, earned-capacity limit), the governance-freeze gate, and the
+    /// governance engine's proposer check (`GovernanceEngine::check_proposer`).
     /// It runs before the engine's `propose` call records the proposal, so no
     /// proposal is recorded and none reaches a vote or execution. The NAPI and `PyO3` context-parameter
     /// parsers raise all three declarations before they call the runtime,

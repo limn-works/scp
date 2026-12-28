@@ -1558,3 +1558,22 @@ fn the_recorded_create_child_context_holds_its_child_params_and_executes() -> Te
     assert_eq!(executable.record.child_params, Some(child));
     Ok(())
 }
+
+/// Intake refuses a `ResolveConflict` proposal: the governance freeze's
+/// action is not a protocol governance action.
+#[test]
+fn a_resolve_conflict_proposal_is_refused() -> TestResult {
+    let world = majority_world()?;
+    let (mut intake, _) = intake();
+    let action = GovernanceAction::ResolveConflict {
+        proposal_a: [0x0A; 32],
+        proposal_b: [0x0B; 32],
+        resolution: crate::context::governance::ConflictResolution::InvalidateBoth,
+    };
+    let result = submit(&mut intake, &world, 5, &proposal(5, &action, 0)?)?;
+    assert!(
+        matches!(result, Err(IntakeError::ResolveConflictWithdrawn)),
+        "{result:?}"
+    );
+    Ok(())
+}

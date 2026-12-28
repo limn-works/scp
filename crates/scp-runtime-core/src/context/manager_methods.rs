@@ -270,6 +270,7 @@ pub fn snapshot_context(ctx: &PerContextState) -> ContextSnapshot {
         budget_tracker: ctx.governance.budget_tracker.clone(),
         approved_proposals: ctx.governance.approved_proposals.clone(),
         next_proposal_seq: ctx.governance.next_proposal_seq,
+        governance_freeze: ctx.governance.freeze,
         mls_epoch: ctx.epoch.mls_epoch,
         epoch_coordination_records: ctx.epoch.coordinator.records().to_vec(),
         grace_entries,

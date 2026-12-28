@@ -281,6 +281,8 @@ pub const fn event_type_label(event_type: &scp_event_log::EventType) -> &'static
         EventType::GovernanceVoteCast => "GovernanceVoteCast",
         EventType::GovernanceVoteWithdrawn => "GovernanceVoteWithdrawn",
         EventType::GovernanceProposalResolved => "GovernanceProposalResolved",
+        EventType::GovernanceConflictDetected => "GovernanceConflictDetected",
+        EventType::GovernanceConflictResolved => "GovernanceConflictResolved",
         EventType::GovernanceDeadlockRecovery => "GovernanceDeadlockRecovery",
         EventType::GovernanceActionExecuted => "GovernanceActionExecuted",
         EventType::ProvenanceAttached => "ProvenanceAttached",
@@ -732,7 +734,7 @@ mod tests {
 
     /// Every `EventType` with the label bridges surface as `event_type` and
     /// SDKs compare against variant names.
-    const EVENT_TYPE_LABELS: [(scp_event_log::EventType, &str); 77] = {
+    const EVENT_TYPE_LABELS: [(scp_event_log::EventType, &str); 79] = {
         use scp_event_log::EventType;
         [
             (EventType::ContextCreated, "ContextCreated"),
@@ -775,6 +777,14 @@ mod tests {
             (
                 EventType::GovernanceProposalResolved,
                 "GovernanceProposalResolved",
+            ),
+            (
+                EventType::GovernanceConflictDetected,
+                "GovernanceConflictDetected",
+            ),
+            (
+                EventType::GovernanceConflictResolved,
+                "GovernanceConflictResolved",
             ),
             (
                 EventType::GovernanceDeadlockRecovery,
@@ -863,7 +873,7 @@ mod tests {
         ]
     };
 
-    /// Pins all 77 labels and checks that no two event types share one.
+    /// Pins all 79 labels and checks that no two event types share one.
     #[test]
     fn every_event_type_has_its_pinned_label() {
         let mut seen = std::collections::HashSet::new();

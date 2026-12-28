@@ -967,6 +967,7 @@ _RUST_ACTION_RESULT_NAMES = (
     "ChildContextCreated",
     "OutletInterfaceEstablished",
     "MemberReset",
+    "ConflictResolved",
     "ContextPromoted",
     "MemberSuspended",
     "AccessRevoked",

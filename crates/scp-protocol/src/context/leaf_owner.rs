@@ -268,6 +268,8 @@ pub const fn classify_leaf(leaf: &Event) -> LeafOwner<'_> {
         | EventType::GovernanceVoteCast
         | EventType::GovernanceVoteWithdrawn
         | EventType::GovernanceProposalResolved
+        | EventType::GovernanceConflictDetected
+        | EventType::GovernanceConflictResolved
         | EventType::ProvenanceAttached
         | EventType::ProvenanceReceived
         | EventType::GovernanceFreezeExpired

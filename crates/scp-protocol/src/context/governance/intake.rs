@@ -139,6 +139,11 @@ pub enum IntakeError {
     /// The voter may not vote on the proposal's action (§5.9.1 check 4).
     #[error("the voter may not vote on this action")]
     VoterLacksVote,
+    /// A `ResolveConflict`, the action of the governance freeze that ADR-066's
+    /// consequences withdraw from the protocol; no running context executes
+    /// one.
+    #[error("ResolveConflict is not a protocol governance action")]
+    ResolveConflictWithdrawn,
     /// The governance model's table refuses the action (ADR-031 §6), or
     /// another context rule does.
     #[error(transparent)]
@@ -205,6 +210,10 @@ pub enum NotExecutable {
     /// Commit recorded (§5.9 invariant 5).
     #[error("the proposal was not recorded by an earlier Commit")]
     NotRecorded,
+    /// A `ResolveConflict`, the action of the governance freeze that ADR-066's
+    /// consequences withdraw from the protocol.
+    #[error("ResolveConflict is not a protocol governance action")]
+    ResolveConflictWithdrawn,
     /// The action conflicts under spec 07 §7.3.1.1 "Conflicts".
     #[error("the action conflicts: {0:?}")]
     Conflict(GovernanceConflict),
@@ -687,6 +696,9 @@ fn check_proposal(
         return Err(IntakeError::ProposerLacksPropose);
     }
     let action = record.action.clone().into_action();
+    if matches!(action, GovernanceAction::ResolveConflict { .. }) {
+        return Err(IntakeError::ResolveConflictWithdrawn);
+    }
     action.check_model(msg.state.model())?;
     if let GovernanceAction::SetEconomicPolicy { policy } = &action {
         check_economic_policy_form(policy)?;
@@ -727,6 +739,9 @@ pub(crate) fn check_execution(
     }
     if !state.holds(proposer, &Capability::GovernancePropose) {
         return Err(NotExecutable::ProposerLacksPropose);
+    }
+    if matches!(action, GovernanceAction::ResolveConflict { .. }) {
+        return Err(NotExecutable::ResolveConflictWithdrawn);
     }
     action.check_model(state.model())?;
     match action {

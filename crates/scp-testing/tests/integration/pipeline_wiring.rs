@@ -4835,7 +4835,8 @@ fn migration_bootstrap_reserve() -> Option<String> {
 /// ADR-049 Decision 9: a migration's busy `bootstrap_spawn_lock` or
 /// destination claim is decided before the propose or vote that executes it
 /// records anything. Each path reserves the migration's bootstrap ahead of
-/// each record it precedes (the proposal and its rate-limit timestamp, the precheck's deadline resolution, or the vote),
+/// each record it precedes (the freeze resolution, the proposal and its
+/// rate-limit timestamp, the precheck's deadline resolution, or the vote),
 /// with no await before the first of them, and hands the reservation to the execution, which drops it when the
 /// action does not execute, so a retryable `ActorBusy` leaves nothing
 /// behind. The direct-execute path reserves before its replay marker, and
@@ -4849,6 +4850,7 @@ fn a_migration_takes_the_bootstrap_lock_before_its_proposal_or_vote_is_recorded(
             "propose_governance_action_inner",
             0,
             &[
+                "check_and_resolve_expired_freezes(cell,",
                 ".engine_mut().propose_signed(",
                 ".proposal_timestamps_mut()",
             ][..],

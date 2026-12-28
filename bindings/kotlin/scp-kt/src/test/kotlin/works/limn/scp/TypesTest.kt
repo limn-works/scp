@@ -84,6 +84,7 @@ private val rustActionResultNames =
         "ChildContextCreated",
         "OutletInterfaceEstablished",
         "MemberReset",
+        "ConflictResolved",
         "ContextPromoted",
         "MemberSuspended",
         "AccessRevoked",

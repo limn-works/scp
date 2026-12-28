@@ -74,6 +74,7 @@ fn import_test_snapshot(
         read_exclusion_list: HashSet::new(),
         approved_proposals: HashMap::new(),
         next_proposal_seq: 0,
+        governance_freeze: None,
         mls_epoch: 0,
         epoch_coordination_records: Vec::new(),
         grace_entries: Vec::new(),
