@@ -161,9 +161,8 @@ scp_runtime_types::pub_under_testing! {
         /// Remote members' DHKEM(P-256) wrapping public keys: `(did, pubkey)`
         /// pairs, each a validated uncompressed point (§9.5, checked on decode).
         pub(crate) member_wrapping_keys: Vec<(String, scp_protocol::crypto::hpke::p256::P256Point)>,
-        /// The MLS signer (`SignatureKeyPair`) serialized via serde to bytes.
-        /// `SignatureKeyPair` does not derive `Clone` without the `clonable`
-        /// feature, so we serialize it separately and store the blob here.
+        /// The MLS leaf signer ([`scp_mls::LeafSigner`]) serialized via serde
+        /// to bytes, its seed and its public key.
         pub(crate) signer_bytes: Zeroizing<Vec<u8>>,
         /// The group's pending leaf signers (§17.9.1), each encoded as
         /// `signer_bytes` is, beside the signer and under the same protection:
@@ -469,8 +468,8 @@ impl OwnedMlsCryptoState {
     /// Teardown of a born-but-never-seeded payload's secrets on a
     /// creation-rollback path. A bare drop zeroizes every value in
     /// the group's in-memory `OpenMLS` provider storage (`scp_mls::InMemoryMlsProvider`
-    /// wipes on drop); the Ed25519 signer zeroizes on drop (`OpenMLS` `SignatureKeyPair` holds its
-    /// private key in `SecretVLBytes`), and [`scp_mls::group::destroy_group`]
+    /// wipes on drop); the leaf signer zeroizes on drop (`LeafSigner` holds its
+    /// seed in `Zeroizing`), and [`scp_mls::group::destroy_group`]
     /// drops both. The
     /// [`SenderKey`] zeroizes on its own `ZeroizeOnDrop` when the payload drops.
     /// Every caller drops the payload right after this call, so the call is
@@ -875,7 +874,14 @@ impl NodeMlsFactory {
         let kp_in = scp_mls::wire::parse_key_package_in(bytes)
             .map_err(|e| ContextError::InvalidKeyPackage(format!("TLS deserialization: {e}")))?;
 
-        // Validate ciphersuite and signature.
+        // Validate ciphersuite and signature; another suite is refused with
+        // the typed suite error before openmls validates it.
+        scp_mls::require_key_package_suite(&kp_in).map_err(|e| match e {
+            scp_mls::MlsError::UnsupportedCiphersuite { expected, got } => {
+                ContextError::UnsupportedKeyPackageSuite { expected, got }
+            }
+            other => ContextError::InvalidKeyPackage(other.to_string()),
+        })?;
         let provider = scp_mls::InMemoryMlsProvider::default();
         let verified = kp_in
             .validate(provider.crypto(), ProtocolVersion::Mls10)
@@ -1109,9 +1115,10 @@ impl NodeMlsFactory {
             })?;
 
         // `ScpMlsGroup::from_parts` runs the restore checks (spec 09 §9.5): the
-        // loaded group runs `SCP_CIPHERSUITE`, the signer and each pending leaf
-        // signer are P-256 pairs whose public key is scalar·G, and the signer's
-        // key is the own leaf's signature key. SCP migrates no state from
+        // loaded group runs `SCP_CIPHERSUITE`, and the signer's key is the own
+        // leaf's signature key. `decode_signers` above already refused a signer
+        // or pending leaf signer whose seed does not derive its composite
+        // public key. SCP migrates no state from
         // another suite, so any failure fails the restore closed. The signer and
         // the pending leaf signers stay beside the group, never in the
         // provider's key store.
@@ -1311,7 +1318,6 @@ impl MlsCryptoSnapshot {
 )]
 mod tests {
     use super::*;
-    use openmls_basic_credential::SignatureKeyPair;
     use scp_clock::{SystemClock, TestClock};
     use scp_mls::group::generate_key_package;
     use tls_codec::Serialize as TlsSerializeTrait;
@@ -1539,6 +1545,40 @@ mod tests {
         assert!(result.is_ok(), "add_member failed: {result:?}");
     }
 
+    /// The eager join gate refuses a `KeyPackage` whose `cipher_suite` names
+    /// `0x0002` with the typed suite error, before openmls validates it
+    /// (`09-security-model.md` §9.5).
+    #[test]
+    fn validate_key_package_refuses_another_suite() {
+        let bob_cred = ScpCredential::new(
+            "did:dht:z6MkBobBobBobBobBobBobBobBobBobBobBobBobBo".to_string(),
+            None,
+            SigningKeyId::Active,
+        )
+        .unwrap();
+        let (bob_kp_bundle, _bob_signer, _bob_provider) = generate_key_package(
+            &bob_cred,
+            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &SystemClock,
+        )
+        .unwrap();
+        let mut kp_bytes = bob_kp_bundle
+            .key_package()
+            .tls_serialize_detached()
+            .unwrap();
+        // `KeyPackage`: version (2) ‖ `cipher_suite` (2).
+        assert_eq!(kp_bytes[2..4], 0xF014u16.to_be_bytes());
+        kp_bytes[2..4].copy_from_slice(&0x0002u16.to_be_bytes());
+        let provider = NodeMlsFactory::new(TEST_DID.to_string(), Arc::new(SystemClock));
+        match provider.validate_key_package(&bob_cred.did, Some(&kp_bytes)) {
+            Err(ContextError::UnsupportedKeyPackageSuite {
+                expected: 0xF014,
+                got: 0x0002,
+            }) => {}
+            other => panic!("expected the typed suite refusal, got {other:?}"),
+        }
+    }
+
     #[test]
     fn validate_key_package_rejects_expired_lifetime_at_gate() {
         use scp_clock::TestClock;
@@ -1762,7 +1802,7 @@ mod tests {
         assert_eq!(
             inner.ciphersuite(),
             SCP_CIPHERSUITE,
-            "must use MLS_128_DHKEMP256_AES128GCM_SHA256_P256"
+            "must use the SCP suite 0xF014"
         );
     }
 
@@ -2744,41 +2784,46 @@ mod tests {
         }
     }
 
-    /// A snapshot whose P-256 signer carries a public key that is not
-    /// `scalar · G` fails the signer check on restore.
+    /// The stored form of a leaf signer: its seed and its public key.
+    #[derive(serde::Serialize)]
+    struct StoredSigner<'a> {
+        private: &'a [u8],
+        public: &'a [u8],
+    }
+
+    /// A snapshot whose composite signer carries a public key its seed does
+    /// not derive fails the signer check on restore.
     #[test]
     fn build_restored_owned_rejects_mismatched_signer() {
         let provider = make_provider();
         let ctx_id = make_context_id();
         let mut snapshot = exported_snapshot(&provider, &ctx_id);
-        let key = scp_crypto::p256::P256SecretKey::from_seed(
-            scp_crypto::p256::SeedLabel::TestVectorKey,
-            &[3; 32],
-        );
-        let other = scp_crypto::p256::P256SecretKey::from_seed(
-            scp_crypto::p256::SeedLabel::TestVectorKey,
-            &[4; 32],
-        );
-        let tampered = SignatureKeyPair::from_raw(
-            SCP_CIPHERSUITE.signature_algorithm(),
-            key.to_scalar_bytes().to_vec(),
-            other.public_key().to_uncompressed().to_vec(),
-        );
-        snapshot.signer_bytes = Zeroizing::new(rmp_serde::to_vec(&tampered).unwrap());
+        let other = scp_mls::LeafSigner::generate().unwrap();
+        let tampered = StoredSigner {
+            private: &[3; 32],
+            public: other.public(),
+        };
+        snapshot.signer_bytes = Zeroizing::new(rmp_serde::to_vec_named(&tampered).unwrap());
+        // The composite signer form is checked as it decodes, before the
+        // group loads: a seed that does not derive the stored public key is
+        // refused there with the typed signer defect.
         let err = restore_error(&snapshot);
-        assert!(err.contains("restored group: invalid MLS signer"), "{err}");
+        assert_eq!(
+            err,
+            scp_mls::MlsError::InvalidSigner(scp_mls::SignerDefect::PublicKeyMismatch).to_string()
+        );
     }
 
-    /// A snapshot whose signer is a valid P-256 pair but not the key of the
-    /// group's own leaf fails the restore closed: the group would sign with a
-    /// key no member can verify.
+    /// A snapshot whose signer is a valid composite pair but not the key of
+    /// the group's own leaf fails the restore closed: the group would sign
+    /// with a key no member can verify.
     #[test]
     fn build_restored_owned_rejects_signer_that_is_not_the_leaf_key() {
         let provider = make_provider();
         let ctx_id = make_context_id();
         let mut snapshot = exported_snapshot(&provider, &ctx_id);
-        let foreign = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm()).unwrap();
-        snapshot.signer_bytes = Zeroizing::new(rmp_serde::to_vec(&foreign).unwrap());
+        let foreign = scp_mls::LeafSigner::generate().unwrap();
+        snapshot.signer_bytes = Zeroizing::new(rmp_serde::to_vec_named(&foreign).unwrap());
         let err = restore_error(&snapshot);
         assert!(
             err.contains("signer public key is not the own leaf's signature key"),
@@ -2786,50 +2831,25 @@ mod tests {
         );
     }
 
-    /// A snapshot of a ciphersuite-1 group (X25519 / Ed25519) fails
-    /// the restore closed with the ciphersuite error, which runs before the
-    /// signer check: without it the Ed25519 signer would surface as
-    /// a signer error instead, and this test fails.
+    /// A snapshot whose stored group names another suite fails the restore
+    /// closed with the ciphersuite error, which runs before the signer
+    /// check. The fixture rewrites the suite's name in every stored entry,
+    /// since no provider builds a group under another suite.
     #[test]
-    fn build_restored_owned_rejects_cs1_group() {
-        use openmls::prelude::{
-            BasicCredential, Ciphersuite, CredentialWithKey, MlsGroupCreateConfig,
-        };
+    fn build_restored_owned_rejects_a_group_under_another_suite() {
+        const OURS: &[u8] = b"SCP_256_MLKEM1024P384_AES256GCM_SHA384_MLDSA87P384";
+        const THEIRS: &[u8] = b"MLS_256_DHKEMP384_AES256GCM_SHA384_P384";
         let provider = make_provider();
         let ctx_id = make_context_id();
         let mut snapshot = exported_snapshot(&provider, &ctx_id);
-
-        // A live cs1 group, built without `SCP_CIPHERSUITE`. Deliberate
-        // negative fixture: SCP never creates such a group.
-        let cs1 = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
-        let cs1_provider = scp_mls::InMemoryMlsProvider::default();
-        let signer = SignatureKeyPair::new(cs1.signature_algorithm()).unwrap();
-        let credential =
-            scp_mls::ScpCredential::new(TEST_DID.to_owned(), None, scp_did::SigningKeyId::Active)
-                .unwrap();
-        let credential_with_key = CredentialWithKey {
-            credential: BasicCredential::new(credential.to_bytes().unwrap()).into(),
-            signature_key: signer.to_public_vec().into(),
-        };
-        let config = MlsGroupCreateConfig::builder()
-            .ciphersuite(cs1)
-            .use_ratchet_tree_extension(true)
-            .build();
-        let group = MlsGroup::new(&cs1_provider, &signer, &config, credential_with_key).unwrap();
-
-        snapshot.mls_storage_entries = Zeroizing::new(
-            cs1_provider
-                .storage()
-                .values()
-                .read()
-                .unwrap()
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-        );
-        snapshot.group_id = group.group_id().as_slice().to_vec();
-        snapshot.signer_bytes = Zeroizing::new(rmp_serde::to_vec(&signer).unwrap());
-
+        let mut rewritten = 0;
+        for (_, value) in snapshot.mls_storage_entries.iter_mut() {
+            while let Some(at) = value.windows(OURS.len()).position(|w| w == OURS) {
+                value.splice(at..at + OURS.len(), THEIRS.iter().copied());
+                rewritten += 1;
+            }
+        }
+        assert!(rewritten > 0, "the stored group names its suite");
         let err = restore_error(&snapshot);
         assert!(
             err.starts_with("restored group: unsupported MLS ciphersuite"),

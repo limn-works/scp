@@ -4,7 +4,7 @@ Every SCP context maps to exactly one MLS (Messaging Layer Security, RFC 9420)
 group. SCP layers its own concerns on top of `OpenMLS`: DID-bearing
 credentials, per-author sender keys, HPKE wrapping-key distribution, epoch
 grace windows, and fail-closed commit broadcast. The single ciphersuite is
-`MLS_128_DHKEMP256_AES128GCM_SHA256_P256` (ciphersuite 2, §9.5) — no
+`SCP_256_MLKEM1024P384_AES256GCM_SHA384_MLDSA87P384` (`0xF014`, §9.5) — no
 negotiation; a group or snapshot on any other suite is rejected.
 
 ## Where the code lives — sync core vs async bridge (ADR-057)

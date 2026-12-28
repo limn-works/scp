@@ -17129,9 +17129,11 @@ impl Supervisor {
         //     before any verification. `execute_add_member` validates the
         //     KeyPackage again in-actor; this pass is the attestation gate.
         // 2. The verified leaf's `0xFF01` is the HPKE recipient (§9.16.1).
-        let recipient = self
-            .verify_key_package_attestation(&invitee_did, &invitee_key_package)
-            .await?;
+        // Boxed: the verification holds the 0xF014 KeyPackage's keys, which
+        // would otherwise put this future past clippy's `large_futures` bound.
+        let recipient =
+            Box::pin(self.verify_key_package_attestation(&invitee_did, &invitee_key_package))
+                .await?;
 
         // 3. Drive the member-add THROUGH THE CONTEXT ACTOR's governance gate
         //    (structural — replaces the prior off-mailbox `deps.crypto.add_member`
@@ -17892,7 +17894,7 @@ impl Supervisor {
                     //    with `state` (the `SenderKey` zeroizes via `ZeroizeOnDrop`; the
                     //    `ScpMlsGroup`'s signer zeroizes on both the bare drop and the
                     //    explicit `dispose_secrets`/`destroy_group` rollback branches,
-                    //    since `SignatureKeyPair` holds its private key in `SecretVLBytes`).
+                    //    since `LeafSigner` holds its seed in `Zeroizing`).
                     //    Double-birth / durable-divergence is guarded by the whole
                     //    entrypoint running under the global `bootstrap_spawn_lock`
                     //    together with Precheck A (live-actor) + Precheck D (durable
@@ -18107,9 +18109,9 @@ impl Supervisor {
                     // The timed future is CANCELLED at the elapse, dropping any in-flight
                     // seeded `state` (and with it the owned crypto). This outer arm cannot
                     // reach into the cancelled future to `dispose_secrets`, so the born
-                    // crypto is bare-dropped here: the `SenderKey` and the OpenMLS Ed25519
-                    // signer zeroize on drop (`SignatureKeyPair` holds its private key in
-                    // `SecretVLBytes`), and the group's provider-storage values zeroize
+                    // crypto is bare-dropped here: the `SenderKey` and the leaf
+                    // signer zeroize on drop (`LeafSigner` holds its seed in
+                    // `Zeroizing`), and the group's provider-storage values zeroize
                     // on drop. There
                     // is no provider-resident crypto to tear down (#2148 birth-into-actor).
                     // `first_state` below puts back any record step 4 wrote: a no-op when

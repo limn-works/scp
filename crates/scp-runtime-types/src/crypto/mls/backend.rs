@@ -11,8 +11,8 @@
 //! The split strictly preserves RFC 9420 conformance: every method maps to a
 //! single `OpenMLS` primitive with no SCP orchestration in between. The SCP
 //! ciphersuite is fixed to
-//! [`MLS_128_DHKEMP256_AES128GCM_SHA256_P256`](scp_mls::group::SCP_CIPHERSUITE)
-//! (ciphersuite 2, §9.5).
+//! [`SCP_256_MLKEM1024P384_AES256GCM_SHA384_MLDSA87P384`](scp_mls::group::SCP_CIPHERSUITE)
+//! (`0xF014`, §9.5).
 //!
 //! # Method contracts
 //!

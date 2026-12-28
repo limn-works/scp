@@ -4,11 +4,11 @@
 
 use std::sync::Arc;
 
+use crate::leaf_key::LeafSigner;
 use openmls::prelude::{
     BasicCredential, CredentialType, CredentialWithKey, Extension, KeyPackage, LeafNodeParameters,
     RequiredCapabilitiesExtension, UnknownExtension,
 };
-use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider as _;
 use scp_clock::SystemClock;
 use scp_crypto::SigAlg;
@@ -116,7 +116,7 @@ fn capabilities_without(drop_proposal: Option<u16>, drop_extension: Option<u16>)
 
 /// A `KeyPackage` whose leaf declares `capabilities` and carries `0xFF01`.
 fn key_package_with(capabilities: Capabilities) -> Result<KeyPackage, BoxError> {
-    let signer = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm())?;
+    let signer = LeafSigner::new(SCP_CIPHERSUITE.signature_algorithm())?;
     let credential = LeafCredential {
         identifier: Identifier::from_bytes(rand::random()),
         role: LeafRole::Active,

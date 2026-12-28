@@ -313,7 +313,7 @@
       "gate": "gate-pq-groups",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-mls/src/provider.rs",
         "crates/scp-mls/src/group.rs",
@@ -328,12 +328,12 @@
         "scripts/gen-test-vectors-p256.py",
         "scripts/check-test-vectors-p256.py"
       ],
-      "description": "ADR-073 decision 10 and `09-security-model.md` §9.5: `SCP_256_MLKEM1024P384_AES256GCM_SHA384_MLDSA87P384`, value `0xF014`, with signature scheme `0xFE14`. OpenMLS lists its suites in `openmls_traits`, so SCP pins a copy of that crate with one added suite and one added signature scheme. The provider answers the suite's KEM and signature calls from PQ-003 and PQ-004. The story also changes the `0xFF01` and `0xFF03` extension layouts to the new key sizes, and the governance leaf block's key to 32 bytes under AES-256-GCM. A human approves the `deny.toml` change before it merges. File locations and type names are indicators.",
+      "description": "ADR-073 decision 10 and `09-security-model.md` §9.5: `SCP_256_MLKEM1024P384_AES256GCM_SHA384_MLDSA87P384`, value `0xF014`, with signature scheme `0xFE14`. OpenMLS lists its suites in `openmls_traits`, so SCP pins a copy of that crate with one added suite and one added signature scheme. The provider answers the suite's KEM and signature calls from PQ-003 and PQ-004. The story also builds the `0xFF03` codec and verifier for the composite body, and changes the governance leaf block's key to 32 bytes under AES-256-GCM. The `0xFF01` key moves to 1,665 bytes in PQ-007, with the seals that encrypt to it, and the runtime mints the composite `0xFF03` body in PQ-014, with the `#active` signer. A human approves the `deny.toml` change before it merges. File locations and type names are indicators.",
       "acceptanceCriteria": [
         "A group of three members under `0xF014` creates, adds, updates, removes and exchanges messages, and a member that offers any other suite is refused",
         "`grep -rn 'MLS_128_DHKEMP256' crates/ bindings/` returns 0",
         "A leaf's `signature_key` is 2,689 bytes, and a Commit, a LeafNode and a KeyPackage whose signature is changed to high-`s` form are each refused: one test each",
-        "The `0xFF01` extension carries 1,665 bytes and the `0xFF03` body is the 7,482 bytes `09-security-model.md` §9.5.2 fixes, which repeat no key the leaf or KeyPackage carries, and its preimage holds `init_key_hash`; a vector fixes the preimage and the body",
+        "The `scp-mls` attestation module encodes, decodes and verifies the `0xFF03` body of `09-security-model.md` §9.5.2 for a composite `active_key`: a `key_package` leaf's `#active` body is 7,482 bytes, repeats no key the leaf or KeyPackage carries, and its preimage holds `init_key_hash`; `25-test-vectors.md` Vector 37 fixes the preimage and the body. The `0xFF01` key's 1,665 bytes are PQ-007's, and the runtime minting this body is PQ-014's",
         "The governance leaf block is AES-256-GCM under a 32-byte `SCP-GOVERNANCE-LEAF-V1` exporter key, and the block stays 32,805 bytes",
         "A generated KeyPackage encodes in at most 25,726 bytes, so `MAX_PUBLISHED_KEY_PACKAGES` (10) fit one set frame",
         "The browser client in `scp-client-wasm` joins a group under `0xF014`",
@@ -378,6 +378,7 @@
       "severity": "critical",
       "status": "pending",
       "files": [
+        "crates/scp-mls/src/wrapping_extension.rs",
         "crates/scp-protocol/src/crypto/envelope_seal.rs",
         "crates/scp-protocol/src/crypto/sender_keys/key_protocol_verify.rs",
         "crates/scp-protocol/src/crypto/sender_keys/broadcast.rs",
@@ -421,6 +422,7 @@
         "Each HPKE vector of `25-test-vectors.md` prints values under the new suite, and `test_vectors.rs` asserts them",
         "After the last seal moves, this story deletes `KeyCustody::dh_agree` from the trait, every custody, bridge, SDK custody provider and caller: `git grep -n 'dh_agree\\|dhAgree' -- crates bindings` prints nothing",
         "After the last seal moves, this story deletes the P-256 HPKE key type, and the encrypted key file refuses type byte `0x04` (`17-persistence-and-storage.md` §17.8)",
+        "The `0xFF01` extension carries 1,665 bytes: its `wrapping_key` is an MLKEM1024-P384 public key, and its decoder refuses another length. The stub PQ-006 leaves in `crates/scp-mls/src/wrapping_extension.rs` names this criterion",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
       "actionItems": [
@@ -784,6 +786,7 @@
         "P-256 signing remains only in the VAPID token: `grep -rn 'sign_bounded_p256\\|verify_prehash_strict' crates/` returns 0",
         "The context misconduct attestation (`07-trust-validation-and-capabilities.md` §7.4.2) signs and verifies under the composite with `SCP-ACTIVE-SIGNATURE-V1` in its 4,900-byte form, RCTX-061's tests pass against it, and Vector 140 prints a composite signature",
         "Each vector of `25-test-vectors.md` that carried a P-256 signature of these families prints a composite one, and `test_vectors.rs` asserts it",
+        "The runtime mints the ten-field `0xFF03` body of `09-security-model.md` §9.5.2, 7,482 bytes for a `key_package` leaf, under the composite `#active` key, through the codec PQ-006 builds in `crates/scp-mls/src/keypackage_attestation/composite.rs`; a minted KeyPackage passes that module's verifier and `Supervisor::invite_member` admits it. The stub PQ-006 leaves in `crates/scp-runtime-core/src/crypto/mls/attestation_signer.rs` names this criterion",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
       "actionItems": [

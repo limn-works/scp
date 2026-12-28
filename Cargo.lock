@@ -2316,11 +2316,8 @@ checksum = "4be42d67c937d00753051516e656707f224cda1263552184de618ee0769a68de"
 dependencies = [
  "hpke-rs-crypto",
  "hpke-rs-libcrux",
- "hpke-rs-rust-crypto",
  "libcrux-sha3",
- "serde",
  "subtle",
- "tls_codec",
  "zeroize",
 ]
 
@@ -2866,7 +2863,6 @@ dependencies = [
  "libcrux-curve25519",
  "libcrux-p256",
  "rand 0.10.2",
- "tls_codec",
 ]
 
 [[package]]
@@ -2962,7 +2958,6 @@ dependencies = [
  "libcrux-sha3",
  "libcrux-traits",
  "rand 0.10.2",
- "tls_codec",
 ]
 
 [[package]]
@@ -3716,31 +3711,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "openmls_rust_crypto"
-version = "0.6.0"
-source = "git+https://github.com/openmls/openmls?rev=be248d4b1306d87a641ce24ed0ffcab2b27967f6#be248d4b1306d87a641ce24ed0ffcab2b27967f6"
-dependencies = [
- "aes-gcm 0.11.1",
- "chacha20poly1305",
- "ed25519-dalek",
- "getrandom 0.4.3",
- "hkdf 0.13.0",
- "hmac 0.13.0",
- "hpke-rs",
- "hpke-rs-crypto",
- "hpke-rs-rust-crypto",
- "openmls_memory_storage",
- "openmls_traits",
- "p256",
- "p384",
- "rand_chacha 0.10.0",
- "rand_core 0.10.0",
- "sha2 0.11.0",
- "thiserror 2.0.21",
- "tls_codec",
-]
-
-[[package]]
 name = "openmls_serialization_helpers"
 version = "0.1.0"
 source = "git+https://github.com/openmls/openmls?rev=be248d4b1306d87a641ce24ed0ffcab2b27967f6#be248d4b1306d87a641ce24ed0ffcab2b27967f6"
@@ -3754,7 +3724,6 @@ dependencies = [
 [[package]]
 name = "openmls_traits"
 version = "0.6.0"
-source = "git+https://github.com/openmls/openmls?rev=be248d4b1306d87a641ce24ed0ffcab2b27967f6#be248d4b1306d87a641ce24ed0ffcab2b27967f6"
 dependencies = [
  "maybe-async",
  "serde",
@@ -4991,8 +4960,7 @@ dependencies = [
  "getrandom 0.2.17",
  "getrandom 0.4.3",
  "hex",
- "hkdf 0.12.4",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "libcrux-ml-kem",
  "libcrux-sha3",
  "ml-dsa",
@@ -5004,6 +4972,7 @@ dependencies = [
  "scp-crypto",
  "serde_json",
  "sha2 0.10.9",
+ "sha2 0.11.0",
  "slh-dsa",
  "thiserror 2.0.21",
  "zeroize",
@@ -5336,14 +5305,16 @@ dependencies = [
 name = "scp-mls"
 version = "0.1.0-beta.2"
 dependencies = [
+ "aes-gcm 0.10.3",
  "ed25519-dalek",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
  "hex",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
  "openmls",
  "openmls_basic_credential",
  "openmls_memory_storage",
- "openmls_rust_crypto",
  "openmls_traits",
  "proptest",
  "rand 0.8.8",
@@ -5554,7 +5525,6 @@ dependencies = [
  "metrics",
  "metrics-util",
  "openmls",
- "openmls_basic_credential",
  "rand 0.8.8",
  "rmp-serde",
  "rmpv",
@@ -5645,7 +5615,6 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "openmls",
- "openmls_basic_credential",
  "openmls_traits",
  "polyval 0.6.2",
  "proptest",
@@ -6061,7 +6030,6 @@ dependencies = [
  "hyper",
  "openmls",
  "openmls_basic_credential",
- "openmls_rust_crypto",
  "openmls_traits",
  "proc-macro2",
  "quote",

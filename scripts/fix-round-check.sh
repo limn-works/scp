@@ -540,6 +540,9 @@ wide_list=""
 # here: the sibling-feature line, the reverse-dependency line, the three
 # scripts/check-examples-compile.sh lines, the wasm line and the workspace-wide-input line.
 UNRUN_LANES=(
+    # An entry of its own, so a pull request that edits another `scripts/` entry does not
+    # rewrite it; the loop below prints every entry a changed path matches, in any order.
+    "scripts/|scripts/check-vendor-copy.py --self-test, which the docs-checks job of .github/workflows/ci.yml runs"
     "bindings/python/|ruff and pytest, which the python-lint and python-test jobs of .github/workflows/ci.yml run"
     "bindings/typescript/|biome, tsc and bun test, which the typescript-check job of .github/workflows/ci.yml runs"
     "bindings/typescript-wasm/|the wasm build and its lint, which the typescript-wasm-check job of .github/workflows/ci.yml runs"
@@ -1003,6 +1006,7 @@ GATES=(
     scripts/check-test-shard-features.py
     scripts/check-test-vectors-p256.py
     scripts/check-toolchain-wiring.sh
+    scripts/check-vendor-copy.py
     scripts/check-vendored-openssl-scope.sh
     scripts/check-wiping-allocator.sh
     scripts/check-workflow-compile-steps.py

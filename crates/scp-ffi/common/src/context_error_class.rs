@@ -76,7 +76,9 @@ pub fn classify_context_error(e: &ContextError) -> ContextErrorClass<'_> {
         ContextError::AttestationSignerNotActiveKey => K::Crypto(codes::CRYPTO_4066),
         // §9.7.1: a KeyPackage that fails validation or attestation, whatever
         // the reason, is one code in every binding.
-        ContextError::InvalidKeyPackage(_) => K::Crypto(codes::CRYPTO_4067),
+        ContextError::InvalidKeyPackage(_) | ContextError::UnsupportedKeyPackageSuite { .. } => {
+            K::Crypto(codes::CRYPTO_4067)
+        }
         ContextError::ClassArm(error) => {
             K::Crypto(scp_protocol::error_codes::class_arm_error_code(error))
         }
@@ -586,6 +588,13 @@ mod tests {
     fn a_rejected_key_package_carries_its_own_crypto_code() {
         assert_eq!(
             classify_context_error(&ContextError::InvalidKeyPackage("x".into())),
+            ContextErrorClass::Crypto(codes::CRYPTO_4067)
+        );
+        assert_eq!(
+            classify_context_error(&ContextError::UnsupportedKeyPackageSuite {
+                expected: 0xF014,
+                got: 0x0002,
+            }),
             ContextErrorClass::Crypto(codes::CRYPTO_4067)
         );
     }

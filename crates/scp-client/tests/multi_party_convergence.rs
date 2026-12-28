@@ -598,7 +598,7 @@ fn remove_commit_is_rejected_fail_closed_without_skew() {
         add_member, add_member_with_convergent_timestamp, create_group, generate_key_package,
         remove_member,
     };
-    use scp_mls::{ScpCredential, SignatureKeyPair};
+    use scp_mls::{LeafSigner, ScpCredential};
     use tls_codec::Serialize as TlsSerialize;
 
     // The raw Alice group and Bob's client share a real-time base so every
@@ -651,7 +651,7 @@ fn remove_commit_is_rejected_fail_closed_without_skew() {
     // can reach the remove scenario.
     let (carol_wrapping_public, _carol_wrapping_secret) =
         scp_protocol::crypto::sender_keys::generate_wrapping_keypair();
-    let (carol_bundle, _carol_signer, _carol_provider): (_, SignatureKeyPair, _) =
+    let (carol_bundle, _carol_signer, _carol_provider): (_, LeafSigner, _) =
         generate_key_package(&carol_cred, carol_wrapping_public.as_bytes(), &SystemClock)
             .expect("carol key package");
     let carol_kp_in = scp_mls::wire::parse_key_package_in(

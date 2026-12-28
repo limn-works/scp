@@ -357,10 +357,9 @@ mod tests {
         .unwrap();
 
         let provider = crate::InMemoryMlsProvider::default();
-        let signer = openmls_basic_credential::SignatureKeyPair::new(
-            crate::group::SCP_CIPHERSUITE.signature_algorithm(),
-        )
-        .unwrap();
+        let signer =
+            crate::leaf_key::LeafSigner::new(crate::group::SCP_CIPHERSUITE.signature_algorithm())
+                .unwrap();
         let bob_kp = KeyPackage::builder()
             .leaf_node_capabilities(Capabilities::new(
                 None,

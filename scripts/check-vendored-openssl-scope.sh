@@ -73,7 +73,10 @@ VENDOR_CRATE="openssl-src"
 SQLCIPHER_FEATURE="bundled-sqlcipher-vendored-openssl"
 FEATURE_GRAPH_GATE="$REPO_ROOT/scripts/check-shipped-feature-graph.sh"
 # Every Cargo workspace root in this repository, as a directory relative to its root.
-WORKSPACE_ROOTS=(. scaffolds/relay scaffolds/rust-client templates/cross-context-bridge templates/personal-relay tools/uniffi-bindgen fuzz)
+# `vendor/openmls_traits` is SCP's copy of openmls_traits, which the repository carries by
+# ADR-073 (decision 10 and Consequences; `vendor/openmls_traits/SCP-COPY.md`). The root
+# `[workspace]` excludes it, so cargo makes that one manifest a workspace root of its own.
+WORKSPACE_ROOTS=(. scaffolds/relay scaffolds/rust-client templates/cross-context-bridge templates/personal-relay tools/uniffi-bindgen fuzz vendor/openmls_traits)
 # The WORKSPACE_ROOTS entries absence does not resolve. `fuzz` builds libFuzzer harnesses
 # that no release, scaffold or template ships.
 NOT_SHIPPED_ROOTS=(fuzz)

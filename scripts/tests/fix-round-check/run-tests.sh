@@ -1212,6 +1212,31 @@ else
 fi
 }
 
+case_27() {
+# ── Case 27: every UNRUN_LANES entry of one prefix prints ───────────────────────────
+#
+# UNRUN_LANES may hold several entries for one directory, each on its own line, so a
+# pull request that adds a suite adds a line instead of rewriting another's. A branch that
+# changed a file under `scripts/` gets a NOT CHECKED line for each `scripts/` entry.
+#
+# The mutation it kills: a loop that stops at the first entry a path matches prints one
+# of the two lines, and every other assertion in this file still passes.
+FIXTURE27="$WORK/scripts-edit"
+build_fixture "$FIXTURE27"
+fixture_commit "$FIXTURE27" scripts/fixture-helper.py
+run_fixture "$FIXTURE27"
+if grep -qF 'under scripts/: this run started none of the suites that .github/workflows/ci.yml runs over this directory' "$FIXTURE27.harness/out.txt"; then
+    report "case 27 prints the first scripts/ entry" 0 ""
+else
+    report "case 27 prints the first scripts/ entry" 1 "the output holds no NOT CHECKED line for it: $(output_tail 6 "$FIXTURE27.harness/out.txt")"
+fi
+if grep -qF 'under scripts/: this run started none of scripts/check-vendor-copy.py --self-test, which the docs-checks job' "$FIXTURE27.harness/out.txt"; then
+    report "case 27 prints the second scripts/ entry" 0 ""
+else
+    report "case 27 prints the second scripts/ entry" 1 "the output holds no NOT CHECKED line for it: $(output_tail 6 "$FIXTURE27.harness/out.txt")"
+fi
+}
+
 case_18() {
 # ── Case 18: a file moved from one crate to another ──────────────────────────────────
 #
@@ -1842,8 +1867,8 @@ fi
 # runs its cases in sequence in one subshell, and each case writes its output to its own
 # log. Case 23 reads NOT_RUN_PATHS, which case 22d computes, and case 25 reads LANE_SUITES,
 # which case 23 computes, so the three share a unit; every other case is a unit of its own.
-CASES=(1 2 3 5 6 4 7 8 9 10 11 12 13 13b 14 15 16 17 18 19 20 21 22 22b 22c 22d 23 24 25 26)
-UNITS=(1 2 3 5 6 4 7 8 9 10 11 12 13 13b 14 15 16 17 18 19 20 21 22 22b 22c "22d 23 25" 24 26)
+CASES=(1 2 3 5 6 4 7 8 9 10 11 12 13 13b 14 15 16 17 18 19 20 21 22 22b 22c 22d 23 24 25 26 27)
+UNITS=(1 2 3 5 6 4 7 8 9 10 11 12 13 13b 14 15 16 17 18 19 20 21 22 22b 22c "22d 23 25" 24 26 27)
 
 # A case function no list names would run in no unit and report nothing, and a case two
 # units name would run twice, so the lists are checked against the functions this file

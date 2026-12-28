@@ -12257,6 +12257,55 @@ def tracked_paths() -> list[str]:
     return [path for path in proc.stdout.decode().split("\0") if path]
 
 
+# CRITERION for the vendored-copy route: every Cargo root patches openmls_traits to
+# `vendor/openmls_traits`, so every lane that compiles the workspace compiles it. A
+# tracked path under `vendor/` is routed when each output that guards such a lane
+# (VENDOR_COMPILING_OUTPUTS) selects it, so a pull request that changes the copy alone
+# runs them.
+VENDOR_COMPILING_OUTPUTS = ("rust", "python", "typescript", "typescript-wasm", "kotlin", "swift")
+
+
+def vendor_unrouted(doc: dict, paths: list[str]) -> list[str]:
+    """Each `output: path` pair where a compiling output does not select a vendored path."""
+    gaps = []
+    vendored = [path for path in paths if path.startswith("vendor/")]
+    for output in VENDOR_COMPILING_OUTPUTS:
+        patterns = output_patterns(doc, output)
+        if isinstance(patterns, str):
+            gaps.append(patterns)
+            continue
+        gaps += [f"{output}: {path}" for path in vendored if not pattern_covers(patterns, path)]
+    return gaps
+
+
+def check_vendor_copy_routed(doc: dict, paths: list[str]) -> None:
+    check(
+        "git ls-files lists the vendored openmls_traits copy",
+        "vendor/openmls_traits/src/types.rs" in paths,
+    )
+    gaps = vendor_unrouted(doc, paths)
+    check(
+        "ci.yml: every compiling output selects every path under vendor/",
+        not gaps,
+        f"{len(gaps)} unrouted: {gaps[:20]}",
+    )
+    # Control: a toolchain filter without 'vendor/**' leaves the copy unrouted.
+    mutant = copy.deepcopy(doc)
+    step = next(
+        step
+        for step in mutant["jobs"]["changes"]["steps"]
+        if str(step.get("uses") or "").startswith("dorny/paths-filter")
+    )
+    filters = load_yaml(step["with"]["filters"])
+    check("filter toolchain lists 'vendor/**' for the mutant", "vendor/**" in filters["toolchain"])
+    filters["toolchain"] = [entry for entry in filters["toolchain"] if entry != "vendor/**"]
+    step["with"]["filters"] = yaml.safe_dump(filters)
+    check(
+        "a toolchain filter that drops vendor/** leaves vendor/openmls_traits/src/types.rs unrouted",
+        "rust: vendor/openmls_traits/src/types.rs" in vendor_unrouted(mutant, paths),
+    )
+
+
 def check_every_path_routed(doc: dict) -> None:
     paths = tracked_paths()
     check("git ls-files lists this checkout's own ci.yml", ".github/workflows/ci.yml" in paths)
@@ -12298,6 +12347,7 @@ def check_every_path_routed(doc: dict) -> None:
         "a `code` filter that drops .docs/migration/** reports .docs/migration/phase-4.md",
         ".docs/migration/phase-4.md" in unrouted_paths(mutant, paths),
     )
+    check_vendor_copy_routed(doc, paths)
     sources = crate_sources(paths)
     reads = rust_test_reads(sources, paths)
     # Controls for the scan: a read on one line, a read whose literal continues past a

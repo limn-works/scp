@@ -12,7 +12,7 @@
 //! After it, [`select_signer`] makes the held key pair whose public key is the
 //! own leaf's `signature_key` the group's signer, and drops every pending
 //! key pair that no pending own Commit or Update proposal still carries. A
-//! dropped `SignatureKeyPair` zeroizes its private key (a
+//! dropped `LeafSigner` zeroizes its private key (a
 //! `tls_codec::SecretVLBytes`). A group that holds no pending signer merges
 //! as before: its signer already is its own leaf's key.
 

@@ -40,6 +40,7 @@ pub const SCP_WRAPPING_KEY_EXTENSION_TYPE: u16 = 0xFF01;
 
 /// Size of the `scp_wrapping_key` payload in bytes: a SEC1 uncompressed P-256
 /// point.
+// Stub — see PQ-007: the `0xFF01` key becomes a 1,665-byte MLKEM1024-P384 key.
 pub const P256_WRAPPING_KEY_SIZE: usize = 65;
 
 /// Creates an `Extension::Unknown` containing the `scp_wrapping_key` extension

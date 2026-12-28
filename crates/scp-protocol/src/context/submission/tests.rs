@@ -754,6 +754,36 @@ fn submission_encode_refuses_over_max_item_bytes() {
     assert_eq!(submission.submission_hash(), Err(expected));
 }
 
+/// `submission_len` is the length `encode` writes, and refuses one byte
+/// past `MAX_ITEM_BYTES` and a sum past `usize::MAX`, as `encode` does.
+///
+/// Mutant: `submission_len` without `check_item_len` passes the bound.
+#[test]
+fn submission_len_is_the_encoded_length_and_refuses_past_the_bound() -> Result<(), SubmissionError>
+{
+    let submission = Submission {
+        kind: SubmissionKind::Commit(CommitClass::Arrival),
+        genesis_hash: GENESIS,
+        sender: Identifier::from_bytes(SENDER),
+        leaf_index: 3,
+        sender_seq: 9,
+        side: vec![0x0a; 12],
+        mls: vec![0x0b; 300],
+    };
+    assert_eq!(
+        submission_len(submission.side.len(), submission.mls.len()),
+        Ok(submission.encode()?.as_slice().len())
+    );
+    let at_bound = MAX_ITEM_BYTES - SUBMISSION_FIXED_LEN - 12;
+    assert_eq!(submission_len(12, at_bound), Ok(MAX_ITEM_BYTES));
+    assert_eq!(
+        submission_len(12, at_bound + 1),
+        Err(ItemTooLong(MAX_ITEM_BYTES + 1))
+    );
+    assert_eq!(submission_len(usize::MAX, 1), Err(ItemTooLong(usize::MAX)));
+    Ok(())
+}
+
 /// A context Commit item whose `side` alone is `MAX_ITEM_BYTES` bytes
 /// encodes past the bound.
 #[test]

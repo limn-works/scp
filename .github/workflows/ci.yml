@@ -504,6 +504,11 @@ jobs:
               - '.github/ci-nightly/**'
             toolchain:
               - 'rust-toolchain.toml'
+              # SCP's copy of openmls_traits (`vendor/openmls_traits/SCP-COPY.md`). Every
+              # Cargo root patches openmls_traits to it, so every Rust lane, the wasm
+              # builds and the bridges compile it; listing it here, in the filter every
+              # output but `fuzz` ORs in, runs each of them when the copy alone changes.
+              - 'vendor/**'
               # This file itself. Every job a filter in this workflow guards takes its
               # command, its feature list, its matrix and its cache group from this file:
               # pyo3-module runs `maturin develop`, napi-addon runs
@@ -874,6 +879,8 @@ jobs:
               # this build, and `cargo check --locked` is the one check that
               # sees fuzz/Cargo.lock fall behind it.
               - 'crates/**/Cargo.toml'
+              # fuzz/Cargo.toml patches openmls_traits to SCP's copy.
+              - 'vendor/**'
             # Every path a job compiles, executes, or feeds a gate as input, written as
             # the complement of prose rather than as `'**'` minus exclusions. A pull
             # request that changes only prose (`.docs/**` outside `.docs/migration/`,
@@ -886,6 +893,7 @@ jobs:
             # check until someone classifies it.
             code:
               - 'crates/**'
+              - 'vendor/**'
               - 'bindings/**'
               - 'scripts/**'
               - 'fuzz/**'
@@ -2506,6 +2514,10 @@ jobs:
       #                             how to write and work names a heading its spec carries.
       #   check-doc-includes        a `[mirror]` site of the identity-substrate plan holds the
       #                             bytes of the fragment its directive names.
+      #   check-vendor-copy         vendor/openmls_traits, SCP's copy of openmls_traits
+      #                             (ADR-073 decision 10), matches the SHA-256 tables of its
+      #                             SCP-COPY.md file by file. `cargo fmt` and clippy skip the
+      #                             copy, so this is the one check that sees an edit to it.
       #   check-test-vectors-p256   scripts/gen-test-vectors-p256.py emits every keyed byte
       #                             spec 25 and the Rust files that cite it hold, and spec 25
       #                             holds every value the generator emits. The generator
@@ -2536,6 +2548,7 @@ jobs:
             'python3.12 scripts/check-doc-citations.py --self-test; python3.12 scripts/check-doc-citations.py' \
             'python3.12 scripts/check-doc-includes.py --self-test; python3.12 scripts/check-doc-includes.py' \
             '[.docs/specs/25-test-vectors.md] python3.12 scripts/check-test-vectors-p256.py --self-test --scan' \
+            'python3.12 scripts/check-vendor-copy.py --self-test; python3.12 scripts/check-vendor-copy.py' \
             '[.docs/standards/sdk-capability-matrix.json] python3.12 scripts/check-sdk-coverage.py' \
             '[.docs/standards/sdk-capability-matrix.json .docs/standards/call-invariants-baseline.json] python3.12 scripts/check-call-invariants.py' \
             'bash scripts/check-agent-verdict-criterion.sh; bash scripts/tests/agent-verdict-criterion/run-tests.sh' \

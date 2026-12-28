@@ -237,12 +237,15 @@ fn is_all_zero(bytes: &[u8; SEED_LEN]) -> bool {
 }
 
 /// HKDF-SHA384 (RFC 5869) with an empty salt, which HMAC pads to the same
-/// key as `HashLen` zero bytes. The HKDF and HMAC state the crates hold is
-/// not wiped, as the crate manifest records.
+/// key as `HashLen` zero bytes, through [`crate::kdf`], whose PRK and HMAC
+/// states wipe on drop.
 fn hkdf_sha384(seed: &[u8; SEED_LEN], info: &[u8], out: &mut [u8]) {
-    let hkdf = hkdf::Hkdf::<sha2::Sha384>::new(None, seed);
-    // Every output here is at most 72 bytes, within 255 · HashLen.
-    let Ok(()) = hkdf.expand(info, out) else {
+    let Ok(prk) = crate::kdf::hkdf_sha384_extract(&[], seed) else {
+        unreachable!("HMAC-SHA384 accepts keys of any length")
+    };
+    // A 48-byte PRK is HashLen, and every output here is at most 72 bytes,
+    // within 255 · HashLen.
+    let Ok(()) = crate::kdf::hkdf_sha384_expand(prk.as_slice(), &[info], out) else {
         unreachable!("at most 72 bytes is within 255 * HashLen")
     };
 }

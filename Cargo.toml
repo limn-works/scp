@@ -1,5 +1,8 @@
 [workspace]
 resolver = "2"
+# `vendor/openmls_traits` is SCP's copy of an upstream crate (its `SCP-COPY.md`),
+# reached only through the openmls patch block below; it is no member.
+exclude = ["vendor"]
 members = [
     "crates/scp-alloc",
     "crates/scp-sqlite-pools",
@@ -205,7 +208,7 @@ p256 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh"
 # of Apple's App Attest issuer signatures, the ECDSA part of the composite
 # signature, and the ECDH part of the MLKEM1024-P384 KEM. P-384 now signs and
 # agrees keys. The same 0.14 generation as p256, already in the graph through
-# hpke-rs-rust-crypto and openmls. `ecdsa` enables the curve arithmetic and
+# hpke-rs-rust-crypto and openmls_basic_credential. `ecdsa` enables the curve arithmetic and
 # ECDSA; `ecdh` the Diffie-Hellman the KEM's group part runs.
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh"] }
 # ML-DSA-87 (FIPS 204), the post-quantum part of the composite signature
@@ -243,7 +246,7 @@ uuid = { version = "1", features = ["v4", "v7"] }
 # openmls itself names that crate only under `#[cfg(test)]` and
 # `#[cfg(feature = "libcrux-provider")]`. No SCP crate enables it, and
 # every SCP call site takes a provider: `scp-mls`'s `InMemoryMlsProvider` wraps
-# `openmls_rust_crypto::RustCrypto` (crates/scp-mls/src/provider.rs) and takes its
+# `scp_mls::ScpMlsCrypto` (crates/scp-mls/src/crypto_provider.rs) and takes its
 # randomness from `scp_mls::provider::OsRand`, a stateless operating-system source. Enabling it
 # compiled 23 libcrux crates, 2 hax crates, `openmls_libcrux_crypto` and
 # `hpke-rs-libcrux` into every build, and carried eleven RUSTSEC advisories that
@@ -251,7 +254,6 @@ uuid = { version = "1", features = ["v4", "v7"] }
 openmls = { version = "0.9" }
 openmls_traits = "0.6"
 openmls_basic_credential = "0.6"
-openmls_rust_crypto = "0.6"
 openmls_memory_storage = "0.6"
 rmp = "0.8"
 rmp-serde = "1"
@@ -539,14 +541,24 @@ opt-level = 3
 # `fuzz/Cargo.toml`, `scaffolds/relay`, `scaffolds/rust-client`,
 # `templates/cross-context-bridge` and `templates/personal-relay`. Each has its own
 # `[workspace]`, so a patch here does not reach them.
-# Release swap: once an openmls release carries the RustCrypto 0.14 move, delete
-# this block from all six Cargo roots and the openmls `allow-git` entry in
-# `deny.toml`, and raise the openmls requirements if that release changes their
-# versions (openmls 0.10, openmls_traits 0.7).
+# Release swap: once an openmls release carries the RustCrypto 0.14 move, drop
+# the openmls git entries of this block from all six Cargo roots and the openmls
+# `allow-git` entry in `deny.toml`, and raise the openmls requirements if that
+# release changes their versions (openmls 0.10, openmls_traits 0.7). Keep the
+# `openmls_traits` path entries in both `[patch]` tables: SCP's suite `0xF014` and
+# scheme `0xFE14` exist only in the copy (ADR-073 decision 10 and Consequences),
+# until an upstream release lists them; `vendor/openmls_traits/SCP-COPY.md` states
+# that exit condition.
 [patch.crates-io]
 openmls = { git = "https://github.com/openmls/openmls", rev = "be248d4b1306d87a641ce24ed0ffcab2b27967f6" }
-openmls_traits = { git = "https://github.com/openmls/openmls", rev = "be248d4b1306d87a641ce24ed0ffcab2b27967f6" }
+openmls_traits = { path = "vendor/openmls_traits" }
 openmls_basic_credential = { git = "https://github.com/openmls/openmls", rev = "be248d4b1306d87a641ce24ed0ffcab2b27967f6" }
-openmls_rust_crypto = { git = "https://github.com/openmls/openmls", rev = "be248d4b1306d87a641ce24ed0ffcab2b27967f6" }
 openmls_memory_storage = { git = "https://github.com/openmls/openmls", rev = "be248d4b1306d87a641ce24ed0ffcab2b27967f6" }
 openmls_serialization_helpers = { git = "https://github.com/openmls/openmls", rev = "be248d4b1306d87a641ce24ed0ffcab2b27967f6" }
+
+# openmls's crates name `openmls_traits` by path inside their own repository, so
+# cargo resolves that edge in the git source; this block points it at SCP's copy
+# as well, so one `openmls_traits` exists in the graph (ADR-073 decision 10 and
+# Consequences).
+[patch."https://github.com/openmls/openmls"]
+openmls_traits = { path = "vendor/openmls_traits" }

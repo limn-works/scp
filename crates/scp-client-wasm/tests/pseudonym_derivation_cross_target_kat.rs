@@ -158,10 +158,9 @@ fn pseudonym_derivation_matches_golden_vectors() {
 // ---------------------------------------------------------------------------
 // C2 — the FULL `ScpMlsGroup::derive_pseudonym` serde-extraction path, driven on
 // BOTH native and wasm32. The KAT above pins the raw `derive_pseudonym`
-// recipe; this exercises the driver's actual reach into the openmls
-// `SignatureKeyPair` (recovering the 32-byte P-256 scalar, the S0 ikm, through the type's serde
-// form — the step whose wasm32 32-bit-`usize` behavior the byte-parity claim
-// depends on). The MLS key is random, so this is not a fixed-byte golden; instead
+// recipe; this exercises the driver's actual reach into the
+// `LeafSigner` (recovering its 32-byte composite seed, the S0 ikm — the step
+// whose wasm32 32-bit-`usize` behavior the byte-parity claim depends on). The MLS key is random, so this is not a fixed-byte golden; instead
 // it pins determinism + context-separation + restore-stability of the serde path
 // on each target (a `usize`/serde divergence would break one of these).
 // Byte-truth is TRANSITIVE, not direct: C2 never compares native vs wasm bytes (the
@@ -193,12 +192,12 @@ fn mls_group_derive_pseudonym_serde_path_is_stable_cross_target() {
     .expect("create group");
     let ctx = b"scp-mls-derive-serde-path-kat";
 
-    // Determinism: the serde scalar extraction recovers the same scalar each call.
+    // Determinism: the seed read recovers the same seed each call.
     let p1 = group.derive_pseudonym(ctx).expect("derive p1");
     let p2 = group.derive_pseudonym(ctx).expect("derive p2");
     assert_eq!(
         p1, p2,
-        "derive_pseudonym is deterministic (serde scalar extraction stable) on this target"
+        "derive_pseudonym is deterministic (seed read stable) on this target"
     );
     assert_ne!(p1, [0u8; 32], "a real pseudonym routing id is non-zero");
 
@@ -217,6 +216,6 @@ fn mls_group_derive_pseudonym_serde_path_is_stable_cross_target() {
             .derive_pseudonym(ctx)
             .expect("derive after restore"),
         p1,
-        "serde scalar extraction is stable across a state restore on this target"
+        "the seed read is stable across a state restore on this target"
     );
 }

@@ -555,6 +555,11 @@ impl FoundingConfirmation {
     }
 }
 
+/// The length of a close notice's `leaf_key`: the 32-byte AES-256-GCM key
+/// of the governance leaf block (`07-trust-validation-and-capabilities.md`
+/// §7.3.1.1, "Encryption").
+pub const CLOSE_NOTICE_LEAF_KEY_LEN: usize = 32;
+
 /// What a close notice is built from (§5.16.7, "Close notice").
 pub struct CloseNoticeConfig<'a> {
     /// The closing Commit's chain entry with its full record-signature set.
@@ -563,7 +568,7 @@ pub struct CloseNoticeConfig<'a> {
     pub item: ItemBytes<'a>,
     /// The sending epoch's governance leaf key, which opens only the
     /// closing Commit's leaf block.
-    pub leaf_key: Zeroizing<[u8; 16]>,
+    pub leaf_key: Zeroizing<[u8; CLOSE_NOTICE_LEAF_KEY_LEN]>,
     /// The committer's leaf index in the sending epoch.
     pub sender_leaf_index: u32,
     /// The assignment in force at `entry`'s position for each operator that
@@ -574,7 +579,7 @@ pub struct CloseNoticeConfig<'a> {
 /// A close notice (§5.16.7, "Close notice"):
 ///
 /// ```text
-/// close_notice = BE32(len(e)) ‖ e ‖ BE32(len(i)) ‖ i ‖ leaf_key (16) ‖ BE32(sender_leaf_index)
+/// close_notice = BE32(len(e)) ‖ e ‖ BE32(len(i)) ‖ i ‖ leaf_key (32) ‖ BE32(sender_leaf_index)
 ///                ‖ BE32(m) ‖ m × assignment
 /// ```
 ///
@@ -588,7 +593,7 @@ pub struct CloseNoticeConfig<'a> {
 pub struct CloseNotice {
     entry: ReceivedChainEntry,
     item: Vec<u8>,
-    leaf_key: Zeroizing<[u8; 16]>,
+    leaf_key: Zeroizing<[u8; CLOSE_NOTICE_LEAF_KEY_LEN]>,
     sender_leaf_index: u32,
     assignments: AssignmentList,
 }
@@ -686,7 +691,12 @@ impl CloseNotice {
         let entry = self.entry.encode();
         let assignments = self.assignment_field();
         let mut out = Zeroizing::new(Vec::with_capacity(
-            4 + entry.len() + 4 + self.item.len() + 16 + 4 + assignments.len(),
+            4 + entry.len()
+                + 4
+                + self.item.len()
+                + CLOSE_NOTICE_LEAF_KEY_LEN
+                + 4
+                + assignments.len(),
         ));
         write_entry(&mut out, &entry);
         // `new` and `decode` bound the item by `MAX_ITEM_BYTES`, which fits a `BE32`.
@@ -721,7 +731,7 @@ impl CloseNotice {
 
     /// The sending epoch's governance leaf key.
     #[must_use]
-    pub fn leaf_key(&self) -> &[u8; 16] {
+    pub fn leaf_key(&self) -> &[u8; CLOSE_NOTICE_LEAF_KEY_LEN] {
         &self.leaf_key
     }
 
@@ -748,7 +758,7 @@ impl CloseNotice {
 ///
 /// ```compile_fail,E0599
 /// use scp_protocol::context::head_route::ReceivedCloseNotice;
-/// fn key(notice: &ReceivedCloseNotice) -> &[u8; 16] {
+/// fn key(notice: &ReceivedCloseNotice) -> &[u8; 32] {
 ///     notice.leaf_key()
 /// }
 /// ```
@@ -764,7 +774,7 @@ impl CloseNotice {
 /// use scp_protocol::context::head_route::{
 ///     CloseNotice, CloseNoticeCheck, HeadRouteError, ReceivedCloseNotice,
 /// };
-/// fn key(check: &CloseNoticeCheck<'_>, notice: ReceivedCloseNotice) -> Result<[u8; 16], HeadRouteError> {
+/// fn key(check: &CloseNoticeCheck<'_>, notice: ReceivedCloseNotice) -> Result<[u8; 32], HeadRouteError> {
 ///     let notice: CloseNotice = check.check(notice)?;
 ///     Ok(*notice.leaf_key())
 /// }
@@ -824,7 +834,7 @@ pub(crate) fn close_notice_head_fields(record: &[u8]) -> Option<[&[u8]; 2]> {
     let mut reader = Reader::new(record);
     let entry = reader.var()?;
     reader.var()?;
-    reader.take(16 + 4)?;
+    reader.take(CLOSE_NOTICE_LEAF_KEY_LEN + 4)?;
     let assignments = reader.rest();
     let count = usize::try_from(u32::from_be_bytes(*assignments.first_chunk::<4>()?)).ok()?;
     (assignments.len() == HOST_ASSIGNMENT_LEN.checked_mul(count)?.checked_add(4)?)

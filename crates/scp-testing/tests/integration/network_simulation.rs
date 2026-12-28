@@ -167,7 +167,7 @@ async fn end_to_end_network_demo() {
     );
     println!("    epoch:      {}", alice_group.epoch().unwrap());
     println!("    members:    {}", alice_group.members().unwrap().len());
-    println!("    ciphersuite: MLS_128_DHKEMP256_AES128GCM_SHA256_P256");
+    println!("    ciphersuite: SCP_256_MLKEM1024P384_AES256GCM_SHA384_MLDSA87P384");
     println!();
 
     // Bob joins.

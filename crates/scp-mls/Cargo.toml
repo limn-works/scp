@@ -38,8 +38,6 @@ scp-crypto = { path = "../scp-crypto", version = "=0.1.0-beta.2" }
 # only under `#[cfg(target_arch = "wasm32")]`.
 openmls = { workspace = true }
 openmls_traits = { workspace = true }
-openmls_basic_credential = { workspace = true }
-openmls_rust_crypto = { workspace = true }
 openmls_memory_storage = { workspace = true }
 tls_codec = "0.5"
 # `lifetime.rs` passes a `web_time::SystemTime` to `Lifetime::validate_with_time` so SCP's temporal rule cannot drift from openmls's; version matches openmls 0.9.0's `web-time = "1.1"`.
@@ -55,6 +53,11 @@ rmp-serde = { workspace = true }
 # (keypackage_attestation.rs). Workspace-pinned 0.10, wasm32-safe (the same dep
 # scp-protocol uses on the wasm path).
 sha2 = { workspace = true }
+# SHA-384 and AES-256-GCM of the suite `0xF014` (`crypto_provider.rs`; 09
+# §9.5); the versions scp-protocol already compiles.
+# HKDF-SHA384 and HMAC-SHA384 of the suite come from `scp_crypto::kdf`, whose
+# HMAC states wipe on drop.
+aes-gcm = { workspace = true }
 zeroize = { workspace = true, features = ["serde"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -79,6 +82,10 @@ getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] 
 uuid = { version = "1", features = ["v4", "js"] }
 
 [dev-dependencies]
+# HKDF-SHA384 and HMAC-SHA384 computed outside the provider, for the
+# provider's equivalence test.
+hkdf = { workspace = true }
+hmac = { workspace = true }
 scp-clock = { workspace = true, features = ["testing"] }
 # The shared valid-P-256-point test fixture (`scp_crypto::p256::testing`).
 scp-crypto = { path = "../scp-crypto", features = ["testing"] }

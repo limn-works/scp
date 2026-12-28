@@ -47,13 +47,13 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::crypto_provider::ScpMlsCrypto;
+use crate::leaf_key::LeafSigner;
 use openmls::prelude::{
     BasicCredential, Capabilities, CredentialType, CredentialWithKey, Extension, Extensions,
     KeyPackage, LeafNode, LeafNodeParameters, MlsGroup, MlsGroupCreateConfig, NewSignerBundle,
     Proposal, ProposalType, UnknownExtension,
 };
-use openmls_basic_credential::SignatureKeyPair;
-use openmls_rust_crypto::RustCrypto;
 use openmls_traits::OpenMlsProvider;
 use openmls_traits::crypto::OpenMlsCrypto as _;
 use openmls_traits::random::OpenMlsRand;
@@ -175,12 +175,8 @@ impl Subject {
 }
 
 /// A copy of `signer`, so two groups sign under one leaf key.
-fn copy_signer(signer: &SignatureKeyPair) -> SignatureKeyPair {
-    SignatureKeyPair::from_raw(
-        signer.signature_scheme(),
-        signer.private().to_vec(),
-        signer.to_public_vec(),
-    )
+fn copy_signer(signer: &LeafSigner) -> LeafSigner {
+    signer.clone()
 }
 
 /// Mints a `KeyPackage` for `identifier` through `port`, under `clock`.
@@ -279,18 +275,24 @@ impl Fixture {
         ];
 
         let x_wrapping = wrapping_key();
-        let x_minted = minted(&x_log.identifier, &x_port, &x_wrapping, &SystemClock).await?;
+        let x_minted = Box::pin(minted(
+            &x_log.identifier,
+            &x_port,
+            &x_wrapping,
+            &SystemClock,
+        ))
+        .await?;
         let x_key_package = x_minted.bundle.key_package().clone();
         let forge_group = forge_group(&x_log.identifier, copy_signer(&x_minted.leaf_signer))?;
 
         let host_wrapping = wrapping_key();
-        let (context_leaf, x_group) = found_and_join(
+        let (context_leaf, x_group) = Box::pin(found_and_join(
             &host_identifier,
             &host_port,
             &host_wrapping,
             x_key_package.clone(),
             x_minted,
-        )
+        ))
         .await?;
 
         let logs = Logs {
@@ -447,7 +449,7 @@ pub(super) fn credential(identifier: &Identifier, role: LeafRole) -> TestResult<
     .to_bytes()?)
 }
 
-fn credential_with_key(credential: &[u8], signer: &SignatureKeyPair) -> CredentialWithKey {
+fn credential_with_key(credential: &[u8], signer: &LeafSigner) -> CredentialWithKey {
     CredentialWithKey {
         credential: BasicCredential::new(credential.to_vec()).into(),
         signature_key: signer.to_public_vec().into(),
@@ -457,7 +459,7 @@ fn credential_with_key(credential: &[u8], signer: &SignatureKeyPair) -> Credenti
 /// The one-member group forged replacements are built in: its own leaf is
 /// under `signer` and names `identifier`, and its group context carries no
 /// `RequiredCapabilities`.
-fn forge_group(identifier: &Identifier, signer: SignatureKeyPair) -> TestResult<ScpMlsGroup> {
+fn forge_group(identifier: &Identifier, signer: LeafSigner) -> TestResult<ScpMlsGroup> {
     let provider = InMemoryMlsProvider::default();
     let config = MlsGroupCreateConfig::builder()
         .ciphersuite(SCP_CIPHERSUITE)
@@ -972,12 +974,18 @@ fn other_point() -> [u8; 65] {
     wrapping_key()
 }
 
+/// A fresh composite key, which no leaf of a test holds.
 fn other_signature_key(attestation: &mut LeafAttestation) {
-    attestation.leaf_signature_key = other_point();
+    if let Ok(signer) = crate::leaf_key::LeafSigner::generate() {
+        attestation.leaf_signature_key = *signer.public();
+    }
 }
 
+/// A fresh MLKEM1024-P384 key, which no leaf of a test holds.
 fn other_encryption_key(attestation: &mut LeafAttestation) {
-    attestation.leaf_encryption_key = other_point();
+    if let Ok(key) = scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey::generate() {
+        attestation.leaf_encryption_key = *key.public_key().as_bytes();
+    }
 }
 
 fn expires_at_issued(attestation: &mut LeafAttestation) {
@@ -1061,11 +1069,11 @@ impl Fixture {
         broken: Option<Break>,
     ) -> TestResult<KeyPackage> {
         let forge = self.forge(subject, broken)?;
-        let signer = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm())?;
+        let signer = LeafSigner::new(SCP_CIPHERSUITE.signature_algorithm())?;
         let lifetime = key_package_lifetime(&SystemClock);
         let build = |tape: &Tape, ff03: Option<&[u8]>| -> TestResult<(KeyPackage, Keys)> {
             let storage = InMemoryMlsStorage::default();
-            let crypto = RustCrypto::default();
+            let crypto = ScpMlsCrypto;
             let provider = TapeProvider {
                 crypto: &crypto,
                 rand: tape,
@@ -1132,7 +1140,7 @@ impl Fixture {
         kind: Replacement,
     ) -> TestResult<LeafNode> {
         let forge = self.forge(subject, broken)?;
-        let new_signer = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm())?;
+        let new_signer = LeafSigner::new(SCP_CIPHERSUITE.signature_algorithm())?;
         let lifetime = key_package_lifetime(&SystemClock);
         let build = |tape: &Tape, ff03: Option<&[u8]>| -> TestResult<(LeafNode, Keys)> {
             let mut copy = ScpMlsGroup::deserialize_state(&self.forge_group.serialize_state()?)?;
@@ -1276,21 +1284,27 @@ fn leaf_extensions(
 
 /// The keys a built leaf holds; `init_key` is the `KeyPackage`'s, or the
 /// leaf's `encryption_key` on a leaf with no `KeyPackage`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Keys {
-    signature: [u8; 65],
-    encryption: [u8; 65],
-    init: [u8; 65],
+    signature: [u8; crate::keypackage_attestation::LEAF_SIGNATURE_KEY_SIZE],
+    encryption: [u8; crate::keypackage_attestation::HPKE_PUBLIC_KEY_SIZE],
+    init: [u8; crate::keypackage_attestation::HPKE_PUBLIC_KEY_SIZE],
 }
 
 impl Keys {
     fn of(leaf: &LeafNode, key_package: Option<&KeyPackage>) -> TestResult<Self> {
         let encryption = leaf_encryption_key(leaf.encryption_key())?;
         Ok(Self {
-            signature: <[u8; 65]>::try_from(leaf.signature_key().as_slice())?,
+            signature: <[u8; crate::keypackage_attestation::LEAF_SIGNATURE_KEY_SIZE]>::try_from(
+                leaf.signature_key().as_slice(),
+            )?,
             encryption,
             init: match key_package {
-                Some(key_package) => <[u8; 65]>::try_from(key_package.hpke_init_key().as_slice())?,
+                Some(key_package) => {
+                    <[u8; crate::keypackage_attestation::HPKE_PUBLIC_KEY_SIZE]>::try_from(
+                        key_package.hpke_init_key().as_slice(),
+                    )?
+                }
                 None => encryption,
             },
         })
@@ -1299,14 +1313,14 @@ impl Keys {
 
 /// The index of the draw from which the HPKE key pair whose public key is
 /// `public` derives.
-fn draw_of(draws: &[Vec<u8>], public: &[u8; 65]) -> TestResult<usize> {
-    let crypto = RustCrypto::default();
+fn draw_of(draws: &[Vec<u8>], public: &[u8]) -> TestResult<usize> {
+    let crypto = ScpMlsCrypto;
     draws
         .iter()
         .position(|draw| {
             crypto
                 .derive_hpke_keypair(SCP_CIPHERSUITE.hpke_config(), draw)
-                .is_ok_and(|pair| pair.public.as_slice() == public.as_slice())
+                .is_ok_and(|pair| pair.public.as_slice() == public)
         })
         .ok_or_else(|| "no draw derives the key".into())
 }
@@ -1375,13 +1389,13 @@ impl OpenMlsRand for Tape {
 
 /// The provider of one forge build.
 struct TapeProvider<'a> {
-    crypto: &'a RustCrypto,
+    crypto: &'a ScpMlsCrypto,
     rand: &'a Tape,
     storage: &'a InMemoryMlsStorage,
 }
 
 impl OpenMlsProvider for TapeProvider<'_> {
-    type CryptoProvider = RustCrypto;
+    type CryptoProvider = ScpMlsCrypto;
     type RandProvider = Tape;
     type StorageProvider = InMemoryMlsStorage;
 
