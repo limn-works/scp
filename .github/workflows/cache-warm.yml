@@ -684,11 +684,8 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           cargo test --no-run -p scp-transport --features combined,local-cache
-          cargo nextest run --no-run -p scp-transport --features sqlite-blob,redb-blob,startup
-          cargo nextest run --no-run -p scp-transport --features quic,http3,udp,coap,nostr,webrtc
-          cargo nextest run --no-run -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --test nostr_roundtrip
-          cargo nextest run --no-run -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --test webrtc_roundtrip
-          cargo nextest run --no-run -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --lib
+          cargo test --no-run -p scp-transport --features sqlite-blob,redb-blob,startup --lib --tests
+          cargo test --no-run -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --lib --tests
           cargo nextest run --no-run -p scp-platform --features apple,sync,sqlite,filesystem,file,encrypting,testing --lib
           cargo nextest run --no-run -p scp-platform --features apple,sync,sqlite,filesystem,file,encrypting,testing
           cargo nextest run --no-run -p scp-sqlite-pools
