@@ -38,7 +38,7 @@
 
 ## How `OwnedIdentityDid` is held today
 
-`OwnedIdentityDid` (`crates/scp-runtime/src/context/supervisor/identity_capability.rs`)
+`OwnedIdentityDid` (`crates/scp-runtime-core/src/context/supervisor/identity_capability.rs`)
 proves that an actor's identity owns the actor. Three layers hold it, with different reach:
 
 - **Type system, against all outsiders.** The `did` field is private and the minting
