@@ -28,7 +28,8 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use openmls::prelude::KeyPackageBundle;
 use scp_clock::Clock;
@@ -38,7 +39,7 @@ use scp_mls::group::{
     join_group_from_bytes,
 };
 use scp_mls::{
-    InMemoryMlsProvider, MlsError, ScpCredential, SignatureKeyPair, restore_pending_join,
+    InMemoryMlsProvider, LeafSigner, MlsError, ScpCredential, restore_pending_join,
     serialize_pending_join,
 };
 use scp_protocol::context::context_routing_id;
@@ -57,7 +58,7 @@ use serde::{Deserialize, Serialize};
 use tls_codec::Serialize as TlsSerialize;
 use zeroize::Zeroizing;
 
-use crate::catch_up::{CatchUp, PageAnswer, hex_routing_id};
+use crate::catch_up::{CatchUp, OWED_WALK_RETRY, PageAnswer, hex_routing_id};
 use crate::context::PerContextState;
 use crate::crypto_state::{ContextCryptoState, Inbound, RecvChannel, SenderKeyDistribution};
 use crate::error::ClientError;
@@ -68,7 +69,7 @@ use crate::node_list::{
 use crate::relay_sink::RelaySink;
 use crate::signer::Signer;
 use crate::snapshot::ContextSnapshot;
-use crate::storage::Storage;
+use crate::storage::{Claim, PutIf, Storage, revision};
 use scp_relay_client::relay_error_text;
 
 /// Pending join material a prospective member retains between generating its
@@ -80,7 +81,7 @@ use scp_relay_client::relay_error_text;
 /// Welcome. This struct holds that retained half, keyed by context id on the
 /// client.
 struct PendingJoin {
-    signer: SignatureKeyPair,
+    signer: LeafSigner,
     provider: InMemoryMlsProvider,
     /// The stable wrapping public key embedded in this join's published
     /// `KeyPackage` leaf (§9.16.1). Adopted into the joined context's crypto state
@@ -236,6 +237,70 @@ pub enum ContextStatus {
     Absent,
 }
 
+/// A client's hold of its store (`17-persistence-and-storage.md` §17.6,
+/// "Browser Clients Run Storage In-Process"): taken with [`Storage::claim`]
+/// when the client is built, and given back when the client closes or
+/// drops. Every storage access of the client goes through [`Self::held`],
+/// so a closed client reads and writes nothing.
+struct StoreHold {
+    storage: Arc<dyn Storage>,
+    /// Whether this client still holds the store.
+    held: AtomicBool,
+}
+
+impl StoreHold {
+    /// Takes `storage` for one client.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::StoreHeld`] when another holder holds it, and
+    /// [`ClientError::StorageBackend`] when the store cannot be reached.
+    fn take(storage: Arc<dyn Storage>) -> Result<Self, ClientError> {
+        match storage
+            .claim()
+            .map_err(|e| ClientError::StorageBackend(format!("claiming the store: {e}")))?
+        {
+            Claim::Taken => Ok(Self {
+                storage,
+                held: AtomicBool::new(true),
+            }),
+            Claim::Held => Err(ClientError::StoreHeld),
+        }
+    }
+
+    /// The store, while this client holds it.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::ClientClosed`] once the client gave the store back.
+    fn held(&self) -> Result<&dyn Storage, ClientError> {
+        if self.held.load(Ordering::Acquire) {
+            Ok(self.storage.as_ref())
+        } else {
+            Err(ClientError::ClientClosed)
+        }
+    }
+
+    /// Gives the store back; the first call releases it, later ones change
+    /// nothing.
+    fn release(&self) {
+        if self.held.swap(false, Ordering::AcqRel) {
+            self.storage.release();
+        }
+    }
+}
+
+impl Drop for StoreHold {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Hands `query` to `sink`, and returns whether the sink took it.
+fn send_query(sink: &dyn RelaySink, query: &ClientMessage) -> bool {
+    query.to_bytes().is_ok_and(|frame| sink.send(frame).is_ok())
+}
+
 /// What [`ScpClient::new`] takes.
 pub struct ScpClientConfig {
     /// This participant's on-device DID identity.
@@ -262,7 +327,9 @@ pub struct ScpClient {
     /// here). The driver writes one participant snapshot (and one pending-join
     /// blob) per context here after each state-mutating op, and restores them all
     /// by key-prefix enumeration in [`Self::new`] when a tab reopens (ADR-057 T2).
-    storage: Arc<dyn Storage>,
+    /// The client holds the store alone from build to close
+    /// (`17-persistence-and-storage.md` §17.6).
+    storage: StoreHold,
     /// Hardened time source. Used for committer-assigned event-log leaf
     /// timestamps; in a browser this is the hardened clock (ADR-057
     /// Prerequisite 1), never an un-captured `Date.now()`.
@@ -319,7 +386,18 @@ pub struct ScpClient {
     /// The reconnect catch-up: the read mark per routing ID and the page
     /// walks in flight (`09-security-model.md` §9.10.2, "The page walk").
     /// The marks persist per context under [`Self::CATCH_UP_KEY_PREFIX`].
-    catch_up: CatchUp,
+    /// Shared with the timer task that walks an owed routing ID again
+    /// ([`Self::schedule_owed_walk`]).
+    catch_up: Arc<Mutex<CatchUp>>,
+    /// The revision ([`revision`]) of the bytes this client last read or
+    /// wrote under each key it writes only conditionally: a context's
+    /// snapshot, its read marks and its pending join. A key with no entry is
+    /// one the client read absent. Every such write lands only over the named revision, so
+    /// a client that read an older snapshot or older marks never replaces a
+    /// newer one another holder of the store wrote
+    /// (`17-persistence-and-storage.md` §17.6, "Browser Clients Run Storage
+    /// In-Process").
+    revisions: HashMap<String, [u8; 32]>,
 }
 
 impl ScpClient {
@@ -381,9 +459,12 @@ impl ScpClient {
         config: ScpClientConfig,
         reading: impl FnOnce(NodeListReaderConfig) -> Result<NodeListReading, crate::NodeListReadError>,
     ) -> Result<Self, ClientError> {
+        // The store is taken before anything reads it, so a second holder
+        // reads nothing and builds no client (§17.6).
+        let storage = StoreHold::take(config.storage)?;
         let node_inbox = NodeInbox::new();
         let node_list = reading(NodeListReaderConfig {
-            storage: Arc::clone(&config.storage),
+            storage: Arc::clone(&storage.storage),
             clock: Arc::clone(&config.clock),
             source: NodeSocketSource::new(NodeSocketSourceConfig {
                 inbox: node_inbox.clone(),
@@ -395,7 +476,7 @@ impl ScpClient {
         })?;
         let mut client = Self {
             signer: config.signer,
-            storage: config.storage,
+            storage,
             clock: config.clock,
             relay_sink: config.relay_sink,
             contexts: HashMap::new(),
@@ -406,7 +487,8 @@ impl ScpClient {
             node_inbox,
             node_list,
             timer: config.timer,
-            catch_up: CatchUp::default(),
+            catch_up: Arc::new(Mutex::new(CatchUp::default())),
+            revisions: HashMap::new(),
         };
         client.restore_from_storage()?;
         if let NodeListReading::Pointer(reader) = &client.node_list {
@@ -424,8 +506,11 @@ impl ScpClient {
     /// next refresh, and every later refresh fails with
     /// [`ClientError::ClientClosed`]. A client whose build carries no
     /// pointer holds no socket and runs no cadence; its later refreshes
-    /// fail with [`ClientError::ClientClosed`] too. Calling it again
-    /// changes nothing.
+    /// fail with [`ClientError::ClientClosed`] too. The close gives the
+    /// client's store back ([`Storage::release`]), so another client can
+    /// take it, and every later operation that reads or writes the store
+    /// fails with [`ClientError::ClientClosed`]. Calling it again changes
+    /// nothing.
     ///
     /// A close on one thread and a refresh on another do not interleave:
     /// the close waits for a page that is starting to send its QUERY, so
@@ -437,6 +522,7 @@ impl ScpClient {
             // No reader opened a socket on this inbox, so none is returned.
             NodeListReading::Absent(_) => drop(self.node_inbox.close()),
         }
+        self.storage.release();
     }
 
     /// The node list this client holds, or `None` where it holds none or
@@ -733,16 +819,14 @@ impl ScpClient {
         })
         .map(Zeroizing::new)
         .map_err(|e| ClientError::StorageCorrupt(format!("serializing pending join: {e}")))?;
-        self.storage
-            .put(
-                &Self::pending_key(context_id),
-                std::mem::take(&mut *pending_blob),
-            )
-            .map_err(|e| {
-                ClientError::StorageBackend(format!(
-                    "persisting pending join for context '{context_id}': {e}"
-                ))
-            })?;
+        // The write lands only over the pending join this client last read or
+        // wrote, so no holder replaces another's key material; a refusal
+        // returns no KeyPackage.
+        self.put_superseding(
+            Self::pending_key(context_id),
+            Some(std::mem::take(&mut *pending_blob)),
+            &format!("pending join for context '{context_id}'"),
+        )?;
 
         self.pending_joins.insert(
             context_id.to_owned(),
@@ -1035,13 +1119,11 @@ impl ScpClient {
         // so restore skips the stale blob and `close_context` clears it), never a
         // consumed KeyPackage with no context to show for it.
         self.persist_context(context_id)?;
-        self.storage
-            .delete(&Self::pending_key(context_id))
-            .map_err(|e| {
-                ClientError::StorageBackend(format!(
-                    "deleting consumed pending join for context '{context_id}': {e}"
-                ))
-            })?;
+        self.put_superseding(
+            Self::pending_key(context_id),
+            None,
+            &format!("consumed pending join for context '{context_id}'"),
+        )?;
 
         // Derive this joiner's per-context pseudonym, register + subscribe to its
         // routing id and the shared announcement channel, then announce it so every
@@ -1194,18 +1276,53 @@ impl ScpClient {
         let routing_ids: Vec<[u8; 32]> = self.routing_index.keys().copied().collect();
         for routing_id in routing_ids {
             self.subscribe(routing_id);
-            let query = self.catch_up.start(routing_id);
+            let query = self.catch_up().start(routing_id);
             if !self.send_query(&query) {
-                self.catch_up.abandon(&routing_id);
+                self.catch_up().abandon(&routing_id);
+                self.schedule_owed_walk(routing_id);
             }
         }
     }
 
     /// Sends a catch-up `QUERY`, and returns whether the sink took it.
     fn send_query(&self, query: &ClientMessage) -> bool {
-        query
-            .to_bytes()
-            .is_ok_and(|frame| self.relay_sink.send(frame).is_ok())
+        send_query(self.relay_sink.as_ref(), query)
+    }
+
+    /// The catch-up state, locked.
+    fn catch_up(&self) -> MutexGuard<'_, CatchUp> {
+        // A poisoned lock cannot tear the marks: every update is one insert.
+        self.catch_up.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Walks `routing_id` again [`OWED_WALK_RETRY`] from now when it is owed
+    /// and no walk of it is in flight or scheduled (`09-security-model.md`
+    /// §9.10.2, "The point it last read"). The timer task sends the walk's
+    /// first `QUERY` unless a reconnect walked the routing ID meanwhile;
+    /// when the sink refuses it the connection is down, and the next
+    /// reconnect's [`Self::resubscribe_all`] walks it.
+    fn schedule_owed_walk(&self, routing_id: [u8; 32]) {
+        if !self.catch_up().schedule(routing_id) {
+            return;
+        }
+        let catch_up = Arc::downgrade(&self.catch_up);
+        let sink = Arc::clone(&self.relay_sink);
+        let wait = self.timer.sleep(OWED_WALK_RETRY);
+        self.timer.spawn(Box::pin(async move {
+            wait.await;
+            let Some(catch_up) = catch_up.upgrade() else {
+                return;
+            };
+            // The lock spans the start and the send, so no reconnect's walk
+            // starts between them.
+            let mut held = catch_up.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(query) = held.retry(routing_id)
+                && !send_query(sink.as_ref(), &query)
+            {
+                held.abandon(&routing_id);
+            }
+            drop(held);
+        }));
     }
 
     /// The routing IDs the index holds for `context_id`.
@@ -1217,58 +1334,118 @@ impl ScpClient {
             .collect()
     }
 
-    /// Writes the read marks of `context_id`'s routing IDs to storage.
+    /// Writes the read marks of `context_id`'s routing IDs to storage, over
+    /// the record this client last read or wrote there.
     ///
     /// # Errors
     ///
     /// [`ClientError::StorageBackend`] when the write fails. The live marks
     /// stay raised; the stored ones stay lower, so a walk after a restart
-    /// re-reads blobs and skips none.
-    fn persist_read_marks(&self, context_id: &str) -> Result<(), ClientError> {
+    /// re-reads blobs and skips none. [`ClientError::StorageSuperseded`] when
+    /// another holder of the store wrote the record after this client read
+    /// it: that holder reads the context too, so the store keeps its marks,
+    /// and the context is poisoned, as its snapshot write would be.
+    fn persist_read_marks(&mut self, context_id: &str) -> Result<(), ClientError> {
         if !self.contexts.contains_key(context_id) {
             return Ok(());
         }
-        let record = self.catch_up.encode(&self.context_routing_ids(context_id));
-        self.storage
-            .put(&Self::catch_up_key(context_id), record)
-            .map_err(|e| {
-                ClientError::StorageBackend(format!(
-                    "persisting read marks for context '{context_id}': {e}"
-                ))
-            })
+        let routing_ids = self.context_routing_ids(context_id);
+        let record = self.catch_up().encode(&routing_ids);
+        let outcome = self.put_superseding(
+            Self::catch_up_key(context_id),
+            Some(record),
+            &format!("read marks for context '{context_id}'"),
+        );
+        if matches!(outcome, Err(ClientError::StorageSuperseded { .. }))
+            && let Some(state) = self.contexts.get_mut(context_id)
+        {
+            state.poisoned = true;
+        }
+        outcome
     }
 
-    /// Applies a terminal answer to a catch-up page at `routing_id`: sends the
-    /// next page, or ends the walk and persists the raised mark.
+    /// Writes `value` under `key`, or deletes the key where `value` is
+    /// `None`, only over the bytes this client last read or wrote there
+    /// ([`Storage::put_if`]), and records the new revision when it lands.
+    /// `what` names the record in a backend error.
     ///
     /// # Errors
     ///
-    /// [`ClientError::CatchUpPageFailed`] when the page failed, and
-    /// [`ClientError::StorageBackend`] when the raised mark cannot be written.
+    /// [`ClientError::StorageBackend`] when the backend fails,
+    /// [`ClientError::ClientClosed`] once the client gave its store back, and
+    /// [`ClientError::StorageSuperseded`] when another holder of the store
+    /// wrote `key` after this client read it; the store then keeps that
+    /// holder's value.
+    fn put_superseding(
+        &mut self,
+        key: String,
+        value: Option<Vec<u8>>,
+        what: &str,
+    ) -> Result<(), ClientError> {
+        let written = value.as_deref().map(revision);
+        match self
+            .storage
+            .held()?
+            .put_if(&key, self.revisions.get(&key), value)
+            .map_err(|e| ClientError::StorageBackend(format!("persisting {what}: {e}")))?
+        {
+            PutIf::Written => {
+                match written {
+                    Some(written) => self.revisions.insert(key, written),
+                    None => self.revisions.remove(&key),
+                };
+                Ok(())
+            }
+            PutIf::Refused { stored } => {
+                // A stored snapshot holds key material; wipe this copy.
+                drop(stored.map(Zeroizing::new));
+                Err(ClientError::StorageSuperseded { key })
+            }
+        }
+    }
+
+    /// Applies a terminal answer to a catch-up page at `routing_id`: sends the
+    /// next page and persists the mark the completed page raised, or ends the
+    /// walk and persists the raised mark.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::CatchUpPageFailed`] when the page failed, and the
+    /// errors of [`Self::persist_read_marks`] when the raised mark cannot be
+    /// written.
     fn apply_page_answer(
         &mut self,
         routing_id: [u8; 32],
         answer: PageAnswer,
     ) -> Result<(), ClientError> {
         match answer {
-            PageAnswer::Next(query) => {
+            PageAnswer::Next { query, raised } => {
                 if !self.send_query(&query) {
-                    self.catch_up.abandon(&routing_id);
+                    self.catch_up().abandon(&routing_id);
+                    self.schedule_owed_walk(routing_id);
                 }
-                Ok(())
-            }
-            PageAnswer::Done { high } => {
-                let raised = high.is_some_and(|high| self.catch_up.raise(routing_id, high));
                 match self.routing_index.get(&routing_id).cloned() {
                     Some(context_id) if raised => self.persist_read_marks(&context_id),
                     _ => Ok(()),
                 }
             }
-            PageAnswer::Failed { page, reason } => Err(ClientError::CatchUpPageFailed {
-                routing_id: hex_routing_id(&routing_id),
-                page,
-                reason,
-            }),
+            PageAnswer::Done { high } => {
+                let raised = high.is_some_and(|high| self.catch_up().raise(routing_id, high));
+                // A walk that read a blob it failed to process stays owed.
+                self.schedule_owed_walk(routing_id);
+                match self.routing_index.get(&routing_id).cloned() {
+                    Some(context_id) if raised => self.persist_read_marks(&context_id),
+                    _ => Ok(()),
+                }
+            }
+            PageAnswer::Failed { page, reason } => {
+                self.schedule_owed_walk(routing_id);
+                Err(ClientError::CatchUpPageFailed {
+                    routing_id: hex_routing_id(&routing_id),
+                    page,
+                    reason,
+                })
+            }
         }
     }
 
@@ -1459,10 +1636,12 @@ impl ScpClient {
     /// The `query_complete` `EVENT` of a catch-up page drives that routing id's
     /// walk ([`Self::resubscribe_all`]): it sends the next page, or ends the walk
     /// and persists the routing id's raised read mark. A `BLOB` read while no walk
-    /// of its routing id runs raises that mark (`09-security-model.md` §9.10.2,
-    /// "The point it last read"). Other non-`BLOB` node frames (`OK` / `EVENT` /
-    /// `PONG`) are control acknowledgements with no driver state to advance and are
-    /// ignored; any other relay [`RelayMessage::Err`] is surfaced as a
+    /// of its routing id is owed raises that mark (`09-security-model.md` §9.10.2,
+    /// "The point it last read"): a walk is owed from its start until it ends at
+    /// a short page, so a walk that failed keeps the mark at its last completed
+    /// page until a later reconnect walks the routing id again. Other non-`BLOB`
+    /// node frames (`OK` / `EVENT` / `PONG`) are control acknowledgements with no
+    /// driver state to advance and are ignored; any other relay [`RelayMessage::Err`] is surfaced as a
     /// [`ClientError::Transport`] diagnostic so the embedder can log it.
     ///
     /// # Errors
@@ -1490,11 +1669,20 @@ impl ScpClient {
                     return Ok(());
                 };
                 // A walk in flight here reads its cursor from every BLOB, a
-                // repeated one included; with none, a read BLOB raises the
-                // routing id's read mark (§9.10.2, "The point it last read").
-                let walking = self.catch_up.observe(&routing_id, (stored_at, blob_id));
-                self.receive_stored_blob(&context_id, routing_id, &blob)?;
-                if !walking && self.catch_up.raise(routing_id, stored_at) {
+                // repeated one included. A read BLOB raises the routing id's
+                // read mark only while no walk of it is owed, so a walk that
+                // failed or never sent its QUERY keeps the mark below the
+                // blobs it did not read, and a BLOB this client fails to
+                // process holds the mark below it until a walk reads it
+                // again (§9.10.2, "The point it last read").
+                self.catch_up().observe(&routing_id, (stored_at, blob_id));
+                if let Err(e) = self.receive_stored_blob(&context_id, routing_id, &blob) {
+                    self.catch_up().hold(routing_id, stored_at);
+                    self.schedule_owed_walk(routing_id);
+                    return Err(e);
+                }
+                let raised = self.catch_up().raise_live(routing_id, stored_at);
+                if raised {
                     self.persist_read_marks(&context_id)?;
                 }
                 Ok(())
@@ -1503,13 +1691,19 @@ impl ScpClient {
             RelayMessage::Event {
                 ref_id: Some(ref_id),
                 event: NodeEvent::QueryComplete { count },
-            } => match self.catch_up.complete(&ref_id, count) {
-                Some((routing_id, answer)) => self.apply_page_answer(routing_id, answer),
-                None => Ok(()),
-            },
+            } => {
+                // Bound first: the lock must not span the answer's handling.
+                let completed = self.catch_up().complete(&ref_id, count);
+                match completed {
+                    Some((routing_id, answer)) => self.apply_page_answer(routing_id, answer),
+                    None => Ok(()),
+                }
+            }
             RelayMessage::Err { ref_id, code, msg } => {
                 let reason = relay_error_text(code, &msg);
-                match ref_id.and_then(|ref_id| self.catch_up.fail(&ref_id, reason.clone())) {
+                let failed =
+                    ref_id.and_then(|ref_id| self.catch_up().fail(&ref_id, reason.clone()));
+                match failed {
                     Some((routing_id, answer)) => self.apply_page_answer(routing_id, answer),
                     None => Err(ClientError::Transport(reason)),
                 }
@@ -1964,33 +2158,31 @@ impl ScpClient {
         // alone leaves a non-uniform fault as a gap). Both are the embedder's
         // obligation, not something this crate can enforce — see the
         // `scp-client-wasm` storage module docs.
-        self.storage
-            .delete(&Self::catch_up_key(context_id))
-            .map_err(|e| {
-                ClientError::StorageBackend(format!(
-                    "deleting read marks for context '{context_id}': {e}"
-                ))
-            })?;
-        self.storage
-            .delete(&Self::pending_key(context_id))
-            .map_err(|e| {
-                ClientError::StorageBackend(format!(
-                    "deleting pending join for context '{context_id}': {e}"
-                ))
-            })?;
-        self.storage
-            .delete(&Self::ctx_key(context_id))
-            .map_err(|e| {
-                ClientError::StorageBackend(format!(
-                    "deleting snapshot for context '{context_id}': {e}"
-                ))
-            })?;
+        //
+        // Each delete lands only over the record this client last read or
+        // wrote ([`Self::put_superseding`]), so a close never removes a
+        // record another holder advanced; a refusal poisons the context.
+        for (key, what) in [
+            (Self::catch_up_key(context_id), "read marks"),
+            (Self::pending_key(context_id), "pending join"),
+            (Self::ctx_key(context_id), "snapshot"),
+        ] {
+            let outcome =
+                self.put_superseding(key, None, &format!("{what} for context '{context_id}'"));
+            if matches!(outcome, Err(ClientError::StorageSuperseded { .. }))
+                && let Some(state) = self.contexts.get_mut(context_id)
+            {
+                state.poisoned = true;
+            }
+            outcome?;
+        }
         // Durable state is gone; tear down in-memory state. Destroying the MLS
         // group releases the group key schedule, after which no further message in
         // this context can be decrypted by this participant (forward secrecy —
         // ADR-057 lose-device-lose-history).
         self.pending_joins.remove(context_id);
-        self.catch_up.forget(&self.context_routing_ids(context_id));
+        let routing_ids = self.context_routing_ids(context_id);
+        self.catch_up().forget(&routing_ids);
         if let Some(mut state) = self.contexts.remove(context_id) {
             destroy_group(&mut state.crypto.mls_group)?;
         }
@@ -2183,8 +2375,10 @@ impl ScpClient {
     /// Returns [`ClientError::UnknownContext`] if the context is not held,
     /// [`ClientError::Mls`] if the MLS state cannot be serialized,
     /// [`ClientError::StorageCorrupt`] if the snapshot cannot be serialized, or
-    /// [`ClientError::StorageBackend`] if the backend write fails. Every failure
-    /// but `UnknownContext` poisons the context.
+    /// [`ClientError::StorageBackend`] if the backend write fails, or
+    /// [`ClientError::StorageSuperseded`] if another holder of the store wrote
+    /// the snapshot after this client read it. Every failure but
+    /// `UnknownContext` poisons the context.
     fn persist_context(&mut self, context_id: &str) -> Result<(), ClientError> {
         let outcome = self.build_and_put(context_id);
         if outcome.is_err() {
@@ -2204,7 +2398,11 @@ impl ScpClient {
     /// (with its key material) is zeroized on drop before the blob leaves for
     /// storage. Pure "do the write" half of [`Self::persist_context`]; the poison
     /// bookkeeping lives in the caller.
-    fn build_and_put(&self, context_id: &str) -> Result<(), ClientError> {
+    ///
+    /// The write lands only over the snapshot this client last read or wrote
+    /// ([`Self::put_superseding`]), so a client holding an older snapshot of
+    /// the context never rolls the stored one back to an older state.
+    fn build_and_put(&mut self, context_id: &str) -> Result<(), ClientError> {
         let mut blob = {
             let state = self
                 .contexts
@@ -2212,11 +2410,11 @@ impl ScpClient {
                 .ok_or_else(|| ClientError::UnknownContext(context_id.to_owned()))?;
             ContextSnapshot::capture(context_id, self.signer.did(), state)?.to_bytes()?
         };
-        self.storage
-            .put(&Self::ctx_key(context_id), std::mem::take(&mut *blob))
-            .map_err(|e| {
-                ClientError::StorageBackend(format!("persisting context '{context_id}': {e}"))
-            })
+        self.put_superseding(
+            Self::ctx_key(context_id),
+            Some(std::mem::take(&mut *blob)),
+            &format!("context '{context_id}'"),
+        )
     }
 
     /// Reconstructs every persisted context and pending join for this identity
@@ -2232,17 +2430,20 @@ impl ScpClient {
         // --- Contexts: enumerate by prefix, reconstruct + verify, stage. ---
         let ctx_keys = self
             .storage
+            .held()?
             .list_keys(Self::CTX_KEY_PREFIX)
             .map_err(|e| ClientError::StorageBackend(format!("listing persisted contexts: {e}")))?;
         let mut staged_contexts: Vec<(String, PerContextState)> =
             Vec::with_capacity(ctx_keys.len());
         let mut staged_marks: Vec<Vec<u8>> = Vec::new();
+        let mut staged_revisions: Vec<(String, [u8; 32])> = Vec::new();
         for key in ctx_keys {
             let context_id = key
                 .strip_prefix(Self::CTX_KEY_PREFIX)
                 .unwrap_or(&key)
                 .to_owned();
             let blob = self.read_listed_key(&key)?;
+            staged_revisions.push((key.clone(), revision(&blob)));
             let snapshot = ContextSnapshot::from_bytes(&blob)?;
             // The blob is keyed by context id; its embedded id must match, or the
             // backend returned the wrong blob (key collision / backend bug).
@@ -2254,7 +2455,10 @@ impl ScpClient {
             }
             // Owner binding is verified inside `restore` against this client's DID.
             let state = snapshot.restore(self.signer.did())?;
-            staged_marks.extend(self.read_marks(&context_id)?);
+            if let Some(marks) = self.read_marks(&context_id)? {
+                staged_revisions.push((Self::catch_up_key(&context_id), revision(&marks)));
+                staged_marks.push(marks);
+            }
             staged_contexts.push((context_id, state));
         }
 
@@ -2266,6 +2470,7 @@ impl ScpClient {
             staged_contexts.iter().map(|(id, _)| id.as_str()).collect();
         let pending_keys = self
             .storage
+            .held()?
             .list_keys(Self::PENDING_KEY_PREFIX)
             .map_err(|e| ClientError::StorageBackend(format!("listing pending joins: {e}")))?;
         let mut staged_pending: Vec<(String, PendingJoin)> = Vec::with_capacity(pending_keys.len());
@@ -2274,61 +2479,15 @@ impl ScpClient {
                 .strip_prefix(Self::PENDING_KEY_PREFIX)
                 .unwrap_or(&key)
                 .to_owned();
+            let blob = self.read_listed_key(&key)?;
+            // Every listed record's revision is staged, a stale one's too,
+            // so a later conditional delete of it lands.
+            staged_revisions.push((key.clone(), revision(&blob)));
             if restored_ids.contains(context_id.as_str()) {
                 continue;
             }
-            let blob = self.read_listed_key(&key)?;
-            // Unwrap the scp-client pending envelope (the scp-mls blob + the
-            // published wrapping keypair). The wrapping secret moves out below,
-            // leaving zeros in `persisted`'s slot; `persisted` wipes the blob
-            // when it drops at the end of this iteration.
-            let mut persisted: PersistedPendingJoin =
-                rmp_serde::from_slice(&blob).map_err(|e| {
-                    ClientError::StorageCorrupt(format!(
-                        "deserializing pending join under key '{key}': {e}"
-                    ))
-                })?;
-            // `restore_pending_join` returns the identity + context the blob was
-            // bound to at capture; verify BOTH here, fail closed. A swapped blob
-            // that belongs to another identity is an identity confusion
-            // (StorageIdentityMismatch); one whose embedded context id disagrees
-            // with its storage key is a corrupt/mislabeled blob (StorageCorrupt).
-            let (provider, signer, bound_owner_did, bound_context_id) =
-                restore_pending_join(&persisted.mls_blob)?;
-            if bound_owner_did != self.signer.did() {
-                return Err(ClientError::StorageIdentityMismatch(format!(
-                    "pending join under key '{key}' is bound to identity \
-                     '{bound_owner_did}', not this client '{}'",
-                    self.signer.did()
-                )));
-            }
-            if bound_context_id != context_id {
-                return Err(ClientError::StorageCorrupt(format!(
-                    "pending join under key '{key}' carries a different context id \
-                     '{bound_context_id}'"
-                )));
-            }
-            // §9.5: the persisted wrapping secret must be a valid P-256 scalar whose
-            // public key is exactly the persisted point, or the completed join would
-            // open with a key no peer seals to. Fail closed.
-            scp_crypto::p256::check_keypair(
-                &persisted.wrapping_secret,
-                persisted.wrapping_public.as_bytes(),
-            )
-            .map_err(|e| {
-                ClientError::StorageCorrupt(format!(
-                    "pending join under key '{key}' carries an invalid wrapping keypair: {e}"
-                ))
-            })?;
-            staged_pending.push((
-                context_id,
-                PendingJoin {
-                    signer,
-                    provider,
-                    wrapping_public: persisted.wrapping_public,
-                    wrapping_secret: std::mem::take(&mut persisted.wrapping_secret),
-                },
-            ));
+            let pending = self.restore_pending_blob(&key, &context_id, &blob)?;
+            staged_pending.push((context_id, pending));
         }
 
         // Decode every read-mark record before installing anything.
@@ -2336,7 +2495,8 @@ impl ScpClient {
             .map_err(|e| ClientError::StorageCorrupt(format!("restoring read marks: {e}")))?;
 
         // All snapshots reconstructed + verified cleanly — commit atomically.
-        self.catch_up = catch_up;
+        *self.catch_up() = catch_up;
+        self.revisions.extend(staged_revisions);
         for (id, state) in staged_contexts {
             self.contexts.insert(id, state);
         }
@@ -2359,6 +2519,71 @@ impl ScpClient {
         Ok(())
     }
 
+    /// Decodes and verifies the pending join `blob` read under `key` for
+    /// `context_id`: bound to this client's identity and to `context_id`, with
+    /// a wrapping keypair that matches.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::StorageCorrupt`] for a blob that does not decode, names
+    /// another context or carries a bad keypair, and
+    /// [`ClientError::StorageIdentityMismatch`] for one bound to another
+    /// identity.
+    fn restore_pending_blob(
+        &self,
+        key: &str,
+        context_id: &str,
+        blob: &[u8],
+    ) -> Result<PendingJoin, ClientError> {
+        // Unwrap the scp-client pending envelope (the scp-mls blob + the
+        // published wrapping keypair). The wrapping secret moves out below,
+        // leaving zeros in `persisted`'s slot; `persisted` wipes the blob
+        // when this function returns.
+        let mut persisted: PersistedPendingJoin = rmp_serde::from_slice(blob).map_err(|e| {
+            ClientError::StorageCorrupt(format!(
+                "deserializing pending join under key '{key}': {e}"
+            ))
+        })?;
+        // `restore_pending_join` returns the identity + context the blob was
+        // bound to at capture; verify BOTH here, fail closed. A swapped blob
+        // that belongs to another identity is an identity confusion
+        // (StorageIdentityMismatch); one whose embedded context id disagrees
+        // with its storage key is a corrupt/mislabeled blob (StorageCorrupt).
+        let (provider, signer, bound_owner_did, bound_context_id) =
+            restore_pending_join(&persisted.mls_blob)?;
+        if bound_owner_did != self.signer.did() {
+            return Err(ClientError::StorageIdentityMismatch(format!(
+                "pending join under key '{key}' is bound to identity \
+                 '{bound_owner_did}', not this client '{}'",
+                self.signer.did()
+            )));
+        }
+        if bound_context_id != context_id {
+            return Err(ClientError::StorageCorrupt(format!(
+                "pending join under key '{key}' carries a different context id \
+                 '{bound_context_id}'"
+            )));
+        }
+        // §9.5: the persisted wrapping secret must be a valid P-256 scalar whose
+        // public key is exactly the persisted point, or the completed join would
+        // open with a key no peer seals to. Fail closed.
+        scp_crypto::p256::check_keypair(
+            &persisted.wrapping_secret,
+            persisted.wrapping_public.as_bytes(),
+        )
+        .map_err(|e| {
+            ClientError::StorageCorrupt(format!(
+                "pending join under key '{key}' carries an invalid wrapping keypair: {e}"
+            ))
+        })?;
+        Ok(PendingJoin {
+            signer,
+            provider,
+            wrapping_public: persisted.wrapping_public,
+            wrapping_secret: std::mem::take(&mut persisted.wrapping_secret),
+        })
+    }
+
     /// Reads `context_id`'s read-mark record, absent until a read raised a mark.
     ///
     /// # Errors
@@ -2367,6 +2592,7 @@ impl ScpClient {
     fn read_marks(&self, context_id: &str) -> Result<Option<Vec<u8>>, ClientError> {
         let key = Self::catch_up_key(context_id);
         self.storage
+            .held()?
             .get(&key)
             .map_err(|e| ClientError::StorageBackend(format!("reading '{key}': {e}")))
     }
@@ -2377,6 +2603,7 @@ impl ScpClient {
     /// benign absence — restore is all-or-nothing.
     fn read_listed_key(&self, key: &str) -> Result<Vec<u8>, ClientError> {
         self.storage
+            .held()?
             .get(key)
             .map_err(|e| ClientError::StorageBackend(format!("reading '{key}': {e}")))?
             .ok_or_else(|| {

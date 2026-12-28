@@ -164,7 +164,7 @@ fn policy_preimage(policy: ValidatedSybilPolicy<'_>) -> Result<Vec<u8>, Canonica
 /// cannot build one.
 ///
 /// ```compile_fail,E0451
-/// let forged = scp_protocol::trust::device_attestation::digest::BindingDigest {
+/// let forged = scp_participant::trust::device_attestation::digest::BindingDigest {
 ///     digest: [0; 32],
 ///     subject: scp_did::Identifier::ZERO,
 /// };
@@ -174,7 +174,7 @@ fn policy_preimage(policy: ValidatedSybilPolicy<'_>) -> Result<Vec<u8>, Canonica
 /// literal above fails on the private fields alone.
 ///
 /// ```
-/// use scp_protocol::trust::device_attestation::digest::BindingDigest;
+/// use scp_participant::trust::device_attestation::digest::BindingDigest;
 /// fn bytes(d: &BindingDigest) -> [u8; 32] {
 ///     *d.as_bytes()
 /// }

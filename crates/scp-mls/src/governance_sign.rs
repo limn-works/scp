@@ -2,7 +2,7 @@
 //! (`05-contexts.md` §5.9.1; `09-security-model.md` §9.5.2; SCP-407
 //! criterion 5).
 //!
-//! The leaf key is the group's own `signature_key`; its scalar never leaves
+//! The leaf key is the group's own `signature_key`; its seed never leaves
 //! this crate. A receiver verifies the record with
 //! `scp_protocol::context::governance::in_group`.
 
@@ -21,23 +21,19 @@ use crate::group::ScpMlsGroup;
 /// # Errors
 ///
 /// [`MlsError::TreeKey`] with [`TreeKeyError::LeafKeyHashMismatch`] when
-/// `preimage.leaf_key_hash` does not name the group's own leaf key, or with
-/// [`TreeKeyError::PreimageUnencodable`] when the preimage cannot be built;
-/// the [`ScpMlsGroup::sign_leaf_digest`] errors.
+/// `preimage.leaf_key_hash` does not name the group's own leaf key; the
+/// [`ScpMlsGroup::sign_leaf_record`] errors.
 pub fn sign_leaf_vote(
     group: &ScpMlsGroup,
     preimage: &VotePreimage<'_>,
 ) -> Result<VoteRecord, MlsError> {
     require_own_leaf(group, preimage.leaf_key_hash)?;
-    let digest = preimage
-        .signing_digest()
-        .map_err(|_| MlsError::TreeKey(TreeKeyError::PreimageUnencodable))?;
     Ok(VoteRecord {
         voter_did: *preimage.voter_did,
         vote: preimage.vote,
         leaf_key_hash: *preimage.leaf_key_hash,
         expires_epoch: preimage.expires_epoch,
-        signature: group.sign_leaf_digest(&digest)?,
+        signature: group.sign_leaf_record()?,
     })
 }
 
@@ -53,16 +49,13 @@ pub fn sign_leaf_proposal(
     child_params: Option<ChildParams>,
 ) -> Result<ProposalRecord, MlsError> {
     require_own_leaf(group, preimage.leaf_key_hash)?;
-    let digest = preimage
-        .signing_digest()
-        .map_err(|_| MlsError::TreeKey(TreeKeyError::PreimageUnencodable))?;
     Ok(ProposalRecord {
         proposer_did: *preimage.proposer_did,
         action: preimage.action.clone(),
         anchor_seq: preimage.anchor_seq,
         expires_epoch: preimage.expires_epoch,
         leaf_key_hash: *preimage.leaf_key_hash,
-        signature: group.sign_leaf_digest(&digest)?,
+        signature: group.sign_leaf_record()?,
         child_params,
     })
 }

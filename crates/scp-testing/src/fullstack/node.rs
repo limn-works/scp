@@ -723,16 +723,14 @@ impl FullStackNode {
         //    add + broadcasts the epoch Commit), and the returned Welcome is
         //    signed + HPKE-sealed into a §5.12.3 bundle with this node's #active
         //    key.
-        let outcome = self
-            .manager
-            .invite_member(
-                context_id.to_owned(),
-                self.did.clone(),
-                DID::from(member_did),
-                kp_bytes,
-                &scp_core::context::actor::CommandSigner::local_ed25519(self.signing_key.clone()),
-            )
-            .await?;
+        let outcome = Box::pin(self.manager.invite_member(
+            context_id.to_owned(),
+            self.did.clone(),
+            DID::from(member_did),
+            kp_bytes,
+            &scp_core::context::actor::CommandSigner::local_ed25519(self.signing_key.clone()),
+        ))
+        .await?;
         let InviteMemberOutcome::Sealed { bundle, .. } = outcome;
 
         // 5. Deposit the sealed invitation (+ reservation id) for the joiner to

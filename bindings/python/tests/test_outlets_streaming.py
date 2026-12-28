@@ -30,7 +30,9 @@ from scp_sdk.errors import (
     ContextError,
     InvalidGrant,
     OutletError,
-    ProtocolError,
+    OutletExecutionError,
+    OutletInputError,
+    OutletProtocolError,
     StreamAlreadyClosed,
     StreamGap,
     UcanPermissionError,
@@ -248,9 +250,11 @@ class TestCredit:
             Credit("10")  # type: ignore[arg-type]
 
     def test_invalid_grant_hierarchy(self) -> None:
-        assert issubclass(InvalidGrant, ProtocolError)
-        assert issubclass(ProtocolError, OutletError)
-        assert issubclass(StreamAlreadyClosed, ProtocolError)
+        # Spec 05 §5.4.4: a caller-supplied grant out of range is an Input failure.
+        assert issubclass(InvalidGrant, OutletInputError)
+        assert issubclass(OutletProtocolError, OutletError)
+        assert issubclass(StreamAlreadyClosed, OutletProtocolError)
+        assert issubclass(StreamGap, OutletExecutionError)
 
     def test_credit_equality_and_repr(self) -> None:
         assert Credit(4) == Credit(4)
@@ -367,7 +371,7 @@ class TestStreaming:
         # Sender drops without a terminal chunk (poll_next -> None).
         native = _FakeNative([_data(0, {"n": 1})])
         handle = _invoke(native)
-        with pytest.raises(ProtocolError):
+        with pytest.raises(OutletProtocolError):
             await handle
 
     async def test_caller_did_override(self) -> None:
@@ -527,7 +531,7 @@ class TestConcurrentConsumer:
         first = asyncio.ensure_future(handle.__anext__())
         await asyncio.sleep(0)  # yield so `first` sets _draining and suspends
 
-        with pytest.raises(ProtocolError):
+        with pytest.raises(OutletProtocolError):
             await handle.__anext__()  # second concurrent driver -> loud failure
 
         await first  # let the legitimate first driver finish

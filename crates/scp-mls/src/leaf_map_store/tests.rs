@@ -170,13 +170,13 @@ impl Pair {
         let host_port = Port::new();
         let host_identifier = Identifier::from_bytes(rand::random());
         let ext = context_extension()?;
-        let group = found_attested_group(ContextLeafFounding {
+        let group = Box::pin(found_attested_group(ContextLeafFounding {
             leaf_operator: &host_identifier,
             wrapping_key: &wrapping_key(),
             context_extension: &ext,
             clock: &SystemClock,
             host_signer: &host_port,
-        })
+        }))
         .await?;
         install_leaf_map(&group, &KeyPositions::default())?;
         let mut host = Member {
@@ -185,7 +185,7 @@ impl Pair {
             port: host_port,
         };
         let mut logs = Vec::new();
-        let bob = add(&mut host, &mut logs, &[]).await?;
+        let bob = Box::pin(add(&mut host, &mut logs, &[])).await?;
         Ok(Self { host, bob, logs })
     }
 
@@ -430,7 +430,7 @@ fn attested_map(
             LeafMapEntry {
                 identifier: *key.identifier,
                 active_key: *key.active_key,
-                signature_key: leaf.signature_key().as_slice().try_into()?,
+                signature_key: Box::new(leaf.signature_key().as_slice().try_into()?),
                 status: status(key.identifier),
                 closed: false,
             },
@@ -445,14 +445,14 @@ fn stored(group: &ScpMlsGroup, epoch: u64) -> TestResult<Vec<(u32, LeafMapEntry)
     let map = maps
         .iter()
         .find(|(e, _)| *e == epoch)
-        .map(|(_, map)| map.iter().map(|(i, e)| (i, *e)).collect())
+        .map(|(_, map)| map.iter().map(|(i, e)| (i, e.clone())).collect())
         .ok_or("no map")?;
     Ok(map)
 }
 
 /// The entries of `map`.
 fn entries_of(map: &LeafMap) -> Vec<(u32, LeafMapEntry)> {
-    map.iter().map(|(i, e)| (i, *e)).collect()
+    map.iter().map(|(i, e)| (i, e.clone())).collect()
 }
 
 /// The storage key of `group`'s map of `epoch`.
@@ -1015,7 +1015,7 @@ async fn the_context_leaf_has_no_entry() -> TestResult {
             read_leaf_maps(group)?
                 .iter()
                 .find(|(epoch, _)| *epoch == 1)
-                .and_then(|(_, map)| map.entry(host_leaf).copied()),
+                .and_then(|(_, map)| map.entry(host_leaf).cloned()),
             None
         );
     }

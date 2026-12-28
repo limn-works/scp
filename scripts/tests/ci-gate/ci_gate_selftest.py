@@ -10142,7 +10142,14 @@ RUST_TEST_SHARDS = (
         "serde_json/unbounded_depth,scp-core/outlet-capability-test-grant,"
         "tokio/test-util,scp-runtime/outlet-capability-test-grant,"
         "scp-runtime/saga-witness-test-mint,scp-platform/filesystem,"
-        "scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing"
+        "scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing --partition count:1/2"
+    ),
+    (
+        f"{NEXTEST} -p scp-testing --features openmls_basic_credential/test-utils,"
+        "serde_json/unbounded_depth,scp-core/outlet-capability-test-grant,"
+        "tokio/test-util,scp-runtime/outlet-capability-test-grant,"
+        "scp-runtime/saga-witness-test-mint,scp-platform/filesystem,"
+        "scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing --partition count:2/2"
     ),
     (
         f"{NEXTEST} -p scp-platform --features scp-platform/file,scp-platform/filesystem,scp-platform/sqlite"
@@ -10161,7 +10168,15 @@ RUST_TEST_SHARDS = (
         "scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p "
         "scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,"
         "scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,"
-        "scp-sqlite-pools/testing"
+        "scp-sqlite-pools/testing --partition count:1/2"
+    ),
+    (
+        f"{NEXTEST} -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p "
+        "scp-kel -p scp-dht -p scp-identity -p scp-event-log -p scp-participant -p "
+        "scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p "
+        "scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,"
+        "scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,"
+        "scp-sqlite-pools/testing --partition count:2/2"
     ),
     (
         f"{NEXTEST} -p scp-transport -p scp-media --features "
@@ -10219,7 +10234,8 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
         ("rust-clippy",),
         ("merge_group", "pull_request"),
         (
-            "cargo clippy -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-testing -p scp-core -p scp-mls -p scp-event-log -p scp-protocol -p scp-participant -p scp-runtime -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-node -p scp-transport -p scp-mcp -p scp-media -p scp-client -p scp-relay-mock -p scp-client-wasm -p scp-relay --features scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint --all-targets -- -D warnings",
+            "cargo clippy -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-mls -p scp-event-log -p scp-protocol -p scp-participant -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-transport -p scp-client -p scp-relay-mock -p scp-client-wasm --features scp-dht/production-dht,scp-identity/production-dht,scp-runtime-core/outlet-capability-test-grant,scp-runtime-core/saga-witness-test-mint,scp-runtime-messaging/outlet-capability-test-grant,scp-transport/push-store,scp-transport/redb-blob,scp-transport/sqlite-blob,scp-transport/startup,scp-transport/testing,scp-transport/webpush --all-targets -- -D warnings",
+            "cargo clippy -p scp-testing -p scp-core -p scp-runtime -p scp-node -p scp-mcp -p scp-media -p scp-relay --features scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint --all-targets -- -D warnings",
             "cargo clippy -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,scp-ffi/outlet-capability-test-grant --all-targets -- -D warnings",
             "cargo clippy -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant --all-targets -- -D warnings",
             "bash scripts/check-examples-compile.sh --part 1/3",
@@ -10323,7 +10339,8 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
         ("pull_request",),
         (
             "cargo test --doc -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-testing -p scp-core -p scp-mls -p scp-event-log -p scp-protocol -p scp-participant -p scp-runtime -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-node -p scp-transport -p scp-mcp -p scp-media -p scp-client -p scp-relay-mock -p scp-client-wasm -p scp-relay --features scp-runtime-core/context-store,scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-node/cloud-blobs,scp-relay/cloud-blobs",
-            "cargo test --doc -p scp-ffi -p scp-ffi-common -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant",
+            "cargo test --doc -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,scp-ffi/outlet-capability-test-grant",
+            "cargo test --doc -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant",
             f"cargo doc --workspace --no-deps --document-private-items --features {DOC_FEATURES}",
         ),
     ),
@@ -12240,6 +12257,55 @@ def tracked_paths() -> list[str]:
     return [path for path in proc.stdout.decode().split("\0") if path]
 
 
+# CRITERION for the vendored-copy route: every Cargo root patches openmls_traits to
+# `vendor/openmls_traits`, so every lane that compiles the workspace compiles it. A
+# tracked path under `vendor/` is routed when each output that guards such a lane
+# (VENDOR_COMPILING_OUTPUTS) selects it, so a pull request that changes the copy alone
+# runs them.
+VENDOR_COMPILING_OUTPUTS = ("rust", "python", "typescript", "typescript-wasm", "kotlin", "swift")
+
+
+def vendor_unrouted(doc: dict, paths: list[str]) -> list[str]:
+    """Each `output: path` pair where a compiling output does not select a vendored path."""
+    gaps = []
+    vendored = [path for path in paths if path.startswith("vendor/")]
+    for output in VENDOR_COMPILING_OUTPUTS:
+        patterns = output_patterns(doc, output)
+        if isinstance(patterns, str):
+            gaps.append(patterns)
+            continue
+        gaps += [f"{output}: {path}" for path in vendored if not pattern_covers(patterns, path)]
+    return gaps
+
+
+def check_vendor_copy_routed(doc: dict, paths: list[str]) -> None:
+    check(
+        "git ls-files lists the vendored openmls_traits copy",
+        "vendor/openmls_traits/src/types.rs" in paths,
+    )
+    gaps = vendor_unrouted(doc, paths)
+    check(
+        "ci.yml: every compiling output selects every path under vendor/",
+        not gaps,
+        f"{len(gaps)} unrouted: {gaps[:20]}",
+    )
+    # Control: a toolchain filter without 'vendor/**' leaves the copy unrouted.
+    mutant = copy.deepcopy(doc)
+    step = next(
+        step
+        for step in mutant["jobs"]["changes"]["steps"]
+        if str(step.get("uses") or "").startswith("dorny/paths-filter")
+    )
+    filters = load_yaml(step["with"]["filters"])
+    check("filter toolchain lists 'vendor/**' for the mutant", "vendor/**" in filters["toolchain"])
+    filters["toolchain"] = [entry for entry in filters["toolchain"] if entry != "vendor/**"]
+    step["with"]["filters"] = yaml.safe_dump(filters)
+    check(
+        "a toolchain filter that drops vendor/** leaves vendor/openmls_traits/src/types.rs unrouted",
+        "rust: vendor/openmls_traits/src/types.rs" in vendor_unrouted(mutant, paths),
+    )
+
+
 def check_every_path_routed(doc: dict) -> None:
     paths = tracked_paths()
     check("git ls-files lists this checkout's own ci.yml", ".github/workflows/ci.yml" in paths)
@@ -12281,6 +12347,7 @@ def check_every_path_routed(doc: dict) -> None:
         "a `code` filter that drops .docs/migration/** reports .docs/migration/phase-4.md",
         ".docs/migration/phase-4.md" in unrouted_paths(mutant, paths),
     )
+    check_vendor_copy_routed(doc, paths)
     sources = crate_sources(paths)
     reads = rust_test_reads(sources, paths)
     # Controls for the scan: a read on one line, a read whose literal continues past a

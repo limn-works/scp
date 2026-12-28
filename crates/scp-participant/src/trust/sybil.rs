@@ -711,7 +711,7 @@ pub enum SybilPolicyError {
 /// that takes it never runs on a policy §9.3.1 calls invalid.
 ///
 /// ```compile_fail,E0451
-/// # use scp_protocol::trust::sybil::{ContextSybilPolicy, ValidatedSybilPolicy};
+/// # use scp_participant::trust::sybil::{ContextSybilPolicy, ValidatedSybilPolicy};
 /// let policy = ContextSybilPolicy::casual();
 /// let validated = ValidatedSybilPolicy { policy: &policy };
 /// ```
@@ -719,7 +719,7 @@ pub enum SybilPolicyError {
 /// The positive control: [`ContextSybilPolicy::validated`] returns one.
 ///
 /// ```
-/// # use scp_protocol::trust::sybil::{ContextSybilPolicy, SybilPolicyError, ValidatedSybilPolicy};
+/// # use scp_participant::trust::sybil::{ContextSybilPolicy, SybilPolicyError, ValidatedSybilPolicy};
 /// # fn main() -> Result<(), SybilPolicyError> {
 /// let policy = ContextSybilPolicy::casual();
 /// let validated: ValidatedSybilPolicy<'_> = policy.validated()?;

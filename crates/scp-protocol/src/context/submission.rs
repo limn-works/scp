@@ -64,13 +64,38 @@ impl From<ItemTooLong> for SubmissionError {
 /// [`ItemBytes::new`], `ItemBuf::new`, `ItemBuf::output`, the close-notice
 /// decoder, and the context-record decoder's phase-payload and
 /// baseline-field length prefixes, each before it reads a byte the length
-/// counts, and the baseline body's check of its own kind-0x11 item length,
-/// call it.
+/// counts, the baseline body's check of its own kind-0x11 item length, and
+/// [`submission_len`], call it.
 pub(crate) const fn check_item_len(len: usize) -> Result<(), ItemTooLong> {
     if len > MAX_ITEM_BYTES {
         return Err(ItemTooLong(len));
     }
     Ok(())
+}
+
+/// The length of the submission whose `side` is `side_len` bytes and whose
+/// `mls` is `mls_len` bytes (§5.16.5 "Submission").
+///
+/// A member client refuses a submission it would build before it builds
+/// it. A sum past
+/// `usize::MAX` counts as `usize::MAX` bytes.
+///
+/// # Errors
+///
+/// [`ItemTooLong`] for a submission longer than [`MAX_ITEM_BYTES`], which
+/// a running context refuses with reason 11.
+pub const fn submission_len(side_len: usize, mls_len: usize) -> Result<usize, ItemTooLong> {
+    let len = match SUBMISSION_FIXED_LEN.checked_add(side_len) {
+        Some(with_side) => match with_side.checked_add(mls_len) {
+            Some(len) => len,
+            None => usize::MAX,
+        },
+        None => usize::MAX,
+    };
+    match check_item_len(len) {
+        Ok(()) => Ok(len),
+        Err(error) => Err(error),
+    }
 }
 
 /// Bytes no longer than [`MAX_ITEM_BYTES`], the only input an item decoder

@@ -18,10 +18,18 @@
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Context } from "../src/context";
-import { ContextError, mapBridgeError, ScpError, ValidationError } from "../src/errors";
+import {
+  ContextError,
+  mapBridgeError,
+  mapSagaError,
+  OutletAuthorizationError,
+  ScpError,
+  ValidationError,
+} from "../src/errors";
 import type { BridgeContextHandle } from "../src/internal/bridge";
 import { __getNativeScp, SCP } from "../src/scp";
 import type { Relay } from "../src/server";
@@ -57,6 +65,8 @@ function rfc6962Root(leaves: readonly Buffer[]): Buffer {
 
 /** The repository root, three levels above this file. */
 const REPO = fileURLToPath(new URL("../../../", import.meta.url));
+/** The cross-SDK outlet error fixtures (spec 05 §5.4.4). */
+const OUTLET_FIXTURES = join(REPO, "tests/conformance/vectors/outlet_error_fixtures.json");
 
 /** The bridge fixtures directory, relative to the repository root. */
 const FIXTURES = "crates/scp-ffi/common/tests/fixtures";
@@ -3706,9 +3716,11 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     // operator's signature over the outlet (spec 05 §5.4 "Registration and its
     // policy", SCP-342). With the interface established in A, the saga then
     // passes the producer's gates and aborts at B's Prepare-B, which finds no
-    // outlet in B's registry (SCP-SAGA-13016).
+    // outlet in B's registry. A caller holding no stem on the outlet receives
+    // that refusal as SCP-OUTLET-6110 `authorization.denied` (spec 05 §5.4.4
+    // "Cross-context wrapping").
     // -----------------------------------------------------------------------
-    test("a RegisterOutlet proposal refuses with SCP-OUTLET-6036 and the saga aborts at Prepare-B with SCP-SAGA-13016", async () => {
+    test("a RegisterOutlet proposal refuses with SCP-OUTLET-6036 and the saga's Prepare-B refusal reaches the caller as SCP-OUTLET-6110", async () => {
       const owner = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctxA = await createCallerContext(owner);
       const ctxB = await createTargetContext(owner);
@@ -3726,8 +3738,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         owner.did,
       );
 
-      await expect(
-        nativeSaga()(
+      let refused: unknown;
+      try {
+        await nativeSaga()(
           ctxA,
           ctxB.contextId,
           owner.did,
@@ -3737,8 +3750,26 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
           nowMsBigInt(),
           1,
           undefined,
-        ),
-      ).rejects.toThrow(/SCP-SAGA-13016/);
+        );
+      } catch (e) {
+        refused = e;
+      }
+      // The addon raises the fixture's napi envelope around the `bridge--exact`
+      // message, byte for byte, and the SDK reads it as the authorization class.
+      const fixtures = JSON.parse(readFileSync(OUTLET_FIXTURES, "utf8")) as {
+        bridge_envelopes: { napi: string };
+        bridge_messages: { name: string; code: string; message: string }[];
+      };
+      const exact = fixtures.bridge_messages.find((m) => m.name === "bridge--exact");
+      expect(exact?.code).toBe("SCP-OUTLET-6110");
+      expect((refused as Error).message).toBe(
+        fixtures.bridge_envelopes.napi
+          .replace("{code}", exact?.code ?? "")
+          .replace("{message}", exact?.message ?? ""),
+      );
+      const mapped = mapSagaError(refused);
+      expect(mapped).toBeInstanceOf(OutletAuthorizationError);
+      expect((mapped as OutletAuthorizationError).slug).toBe("authorization.denied");
     });
   });
 

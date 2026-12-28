@@ -7,7 +7,7 @@
 //!
 //! A replacement keeps the identity of the leaf it replaces: both mints copy
 //! `identifier` and `role` from the own leaf's attestation, and take neither
-//! from an input. Each draws a new leaf `SignatureKeyPair` (§9.7.1 check
+//! from an input. Each draws a new leaf `LeafSigner` (§9.7.1 check
 //! 4a) and builds through `openmls`'s new-signer Update and Commit.
 //!
 //! An Update or Commit leaf has no `Lifetime` (RFC 9420 §7.2), so the
@@ -42,8 +42,8 @@
 //!
 //! No production path calls these functions; SCP-406 wires them.
 
+use crate::leaf_key::LeafSigner;
 use openmls::prelude::*;
-use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider;
 use scp_clock::Clock;
 use scp_crypto::p256::P256PublicKey;
@@ -235,7 +235,7 @@ pub fn merge_attested_commit(group: &mut ScpMlsGroup) -> Result<(), MlsError> {
 
 /// The new leaf's signer, credential and wrapping key.
 struct ReplacementLeaf {
-    signer: SignatureKeyPair,
+    signer: LeafSigner,
     credential: Vec<u8>,
     wrapping_key: [u8; 65],
 }
@@ -296,7 +296,7 @@ fn plan_replacement<S: AttestationSigner>(
         role: replaced.role,
     }
     .to_bytes()?;
-    let signer = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm())
+    let signer = LeafSigner::new(SCP_CIPHERSUITE.signature_algorithm())
         .map_err(|e| MlsError::UpdateFailed(format!("new leaf signer: {e}")))?;
     Ok(ReplacementPlan {
         identifier: replaced.identifier,
@@ -319,7 +319,7 @@ fn scratch_copy(group: &ScpMlsGroup) -> Result<ScpMlsGroup, MlsError> {
 /// Puts `built`'s group and storage in place of `group`'s, and holds
 /// `signer`, the new leaf's, in `group`; `built` then holds the old state,
 /// which zeroizes when it drops here. The group's signer is not moved.
-fn install(group: &mut ScpMlsGroup, mut built: ScpMlsGroup, signer: SignatureKeyPair) {
+fn install(group: &mut ScpMlsGroup, mut built: ScpMlsGroup, signer: LeafSigner) {
     core::mem::swap(&mut group.group, &mut built.group);
     core::mem::swap(&mut group.provider, &mut built.provider);
     group.pending_signers.hold(signer);
@@ -368,7 +368,7 @@ fn draft_from(
     aad: Vec<u8>,
     rand_error: fn(RecordedRandError) -> MlsError,
 ) -> Result<ReplacementDraft, MlsError> {
-    if built.signature_key != signer_key(&plan.leaf.signer)? {
+    if built.signature_key != signer_key(&plan.leaf.signer) {
         return Err(MlsError::KeyPackageMintNonDeterministic);
     }
     Ok(ReplacementDraft {

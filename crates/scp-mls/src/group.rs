@@ -13,14 +13,15 @@
 //!
 //! # Ciphersuite
 //!
-//! All groups use `MLS_128_DHKEMP256_AES128GCM_SHA256_P256` — no
-//! ciphersuite negotiation. See ADR-001 for the rationale.
+//! All groups use [`SCP_CIPHERSUITE`], SCP's own suite `0xF014` — no
+//! ciphersuite negotiation. See ADR-001 and ADR-073 decision 10.
 
 use crate::InMemoryMlsProvider;
 use crate::convergent_timestamp::encode_convergent_timestamp_aad;
 use crate::credential::ScpCredential;
 use crate::error::{MlsError, SignerDefect};
 use crate::governance_leaf_block::{COMMIT_PADDING_MULTIPLE, GovernanceLeafBlockInput, seal_block};
+use crate::leaf_key::LeafSigner;
 use crate::lifetime::{
     key_package_lifetime, validate_key_package_lifetime_for_add, validate_own_join_leaf_lifetime,
     validate_tree_leaf_lifetime_ranges,
@@ -28,27 +29,27 @@ use crate::lifetime::{
 use openmls::group::GroupContext;
 use openmls::messages::group_info::GroupInfo;
 use openmls::prelude::*;
-use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider;
 use scp_clock::Clock;
 use scp_protocol::context::ActorContextExtension;
-use scp_protocol::crypto::canonical::PreimageDigest;
 use tls_codec::Serialize as TlsSerializeTrait;
 
-/// The single ciphersuite used by all SCP MLS groups.
+/// The single ciphersuite used by all SCP MLS groups (`09-security-model.md`
+/// §9.5; ADR-073 decision 10).
 ///
-/// `MLS_128_DHKEMP256_AES128GCM_SHA256_P256` (RFC 9420 code point `0x0002`)
-/// provides:
-/// - DHKEM(P-256, HKDF-SHA256) for key exchange
-/// - AES-128-GCM for authenticated encryption
-/// - SHA-256 for hashing
-/// - ECDSA P-256 with SHA-256 for digital signatures
+/// `SCP_256_MLKEM1024P384_AES256GCM_SHA384_MLDSA87P384`, value `0xF014` in the
+/// RFC 9420 §17.1 private-use range:
+/// - MLKEM1024-P384 (HPKE KEM `0x0051`) with HKDF-SHA384 for key agreement
+/// - AES-256-GCM for authenticated encryption
+/// - SHA-384 for hashing
+/// - the composite `id-MLDSA87-ECDSA-P384-SHA512` signature, TLS scheme
+///   `0xFE14`, for every leaf signature
 ///
-/// 09 §9.5 names P-256 as SCP's one curve for signatures and key agreement.
-///
-/// No ciphersuite negotiation is supported. This eliminates downgrade attacks
-/// and simplifies the implementation. See ADR-001 for the rationale.
-pub const SCP_CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMP256_AES128GCM_SHA256_P256;
+/// No ciphersuite negotiation is supported: [`crate::crypto_provider::ScpMlsCrypto`]
+/// supports this suite alone, so no group under another suite can be created,
+/// joined or read. See ADR-001 and ADR-073 for the rationale.
+pub const SCP_CIPHERSUITE: Ciphersuite =
+    Ciphersuite::SCP_256_MLKEM1024P384_AES256GCM_SHA384_MLDSA87P384;
 
 /// Past epochs whose message secrets every SCP group keeps, for the 30-second
 /// sender-key grace window (§9.16.2, §9.7, ADR-001 criterion 6).
@@ -101,7 +102,7 @@ pub(crate) fn set_padding(
 pub(crate) fn build_own_commit<T>(
     group: &mut ScpMlsGroup,
     aad: Vec<u8>,
-    build: impl FnOnce(&mut MlsGroup, &InMemoryMlsProvider, &SignatureKeyPair) -> Result<T, MlsError>,
+    build: impl FnOnce(&mut MlsGroup, &InMemoryMlsProvider, &LeafSigner) -> Result<T, MlsError>,
 ) -> Result<T, MlsError> {
     let signer = group.signer.as_ref().ok_or(MlsError::GroupDestroyed)?;
     let g = group.group.as_mut().ok_or(MlsError::GroupDestroyed)?;
@@ -138,127 +139,60 @@ pub(crate) fn build_own_commit<T>(
 ///
 /// [`MlsError::UnsupportedCiphersuite`] naming both code points.
 pub fn require_scp_ciphersuite(ciphersuite: Ciphersuite) -> Result<(), MlsError> {
-    if ciphersuite == SCP_CIPHERSUITE {
+    require_scp_ciphersuite_code(u16::from(ciphersuite))
+}
+
+/// [`require_scp_ciphersuite`] on an RFC 9420 code point.
+fn require_scp_ciphersuite_code(code: u16) -> Result<(), MlsError> {
+    if code == u16::from(SCP_CIPHERSUITE) {
         Ok(())
     } else {
         Err(MlsError::UnsupportedCiphersuite {
             expected: u16::from(SCP_CIPHERSUITE),
-            got: u16::from(ciphersuite),
+            got: code,
         })
     }
 }
 
-/// Capacity of the one buffer [`extract_p256_scalar`] encodes a signer into.
-/// The named `MessagePack` encoding of a P-256 `SignatureKeyPair` is under 300
-/// bytes, so the buffer never reallocates.
-const SIGNER_ENCODING_CAPACITY: usize = 512;
-
-/// Reads and checks the 32-byte P-256 private scalar of an MLS
-/// `SignatureKeyPair`.
+/// Refuses a parsed peer `KeyPackage` under another suite with
+/// [`MlsError::UnsupportedCiphersuite`], before openmls validates it.
 ///
-/// `openmls_basic_credential::SignatureKeyPair` stores an
-/// `ECDSA_SECP256R1_SHA256` key as the 32-byte big-endian scalar
-/// (`SigningKey::to_bytes`) and the 65-byte uncompressed public point (see its
-/// `SignatureKeyPair::new`). Its `private()` accessor is `test-utils`-gated, so
-/// this production path reads both halves back through the type's own `serde`
-/// derive, the name-tagged `MessagePack` form the snapshot path already writes
-/// (see `snapshot.rs`). A unit test cross-checks the result against the
-/// `test-utils` `private()` accessor, so an upstream serde-shape change fails
-/// loudly.
-///
-/// Checks, in order: the scheme is `SCP_CIPHERSUITE`'s signature scheme, the
-/// private key is 32 bytes, the public key is 65 bytes, and
-/// [`scp_crypto::p256::check_keypair`] passes, which rejects a zero scalar, a
-/// scalar at or above `n`, and a public key that is not `scalar·G`. Every
-/// restore site calls this, so a tampered or foreign signer fails closed.
-///
-/// The serialized bytes and the extracted `Vec`s are zeroized on every path;
-/// the scalar is returned in [`Zeroizing`](zeroize::Zeroizing).
+/// The suite is read from the re-encoded `KeyPackage` (`version` (2) then
+/// `cipher_suite` (2), RFC 9420 §10), which carries the suite openmls parsed.
+/// Every path that validates a peer's `KeyPackage` calls it first.
 ///
 /// # Errors
 ///
-/// [`MlsError::InvalidSigner`] with the [`SignerDefect`] that failed.
-pub(crate) fn extract_p256_scalar(
-    signer: &SignatureKeyPair,
-) -> Result<zeroize::Zeroizing<[u8; 32]>, MlsError> {
-    use zeroize::Zeroize as _;
-
-    // The upstream `private` field is a `SecretVLBytes` that serializes through
-    // `secret_bytes_as_vec` as a bare byte sequence, and `public` is a plain
-    // `Vec<u8>` (neither uses `serde_bytes`), so both round-trip through
-    // `rmp_serde` as u8 sequences. `signature_scheme` is ignored here; the
-    // public accessor checks it.
-    #[derive(serde::Deserialize)]
-    struct P256ScalarExtract {
-        private: Vec<u8>,
-        public: Vec<u8>,
-    }
-
-    let expected_scheme = SCP_CIPHERSUITE.signature_algorithm();
-    if signer.signature_scheme() != expected_scheme {
-        return Err(MlsError::InvalidSigner(SignerDefect::WrongScheme {
-            expected: format!("{expected_scheme:?}"),
-            got: format!("{:?}", signer.signature_scheme()),
-        }));
-    }
-
-    // Encode into one buffer allocated up front: a growing `Vec` frees each
-    // outgrown buffer, holding part of the scalar, without wiping it. The
-    // named encoding of a P-256 pair is under 300 bytes.
-    let mut serialized = zeroize::Zeroizing::new(Vec::with_capacity(SIGNER_ENCODING_CAPACITY));
-    rmp_serde::encode::write_named(&mut *serialized, signer)
-        .map_err(|e| MlsError::InvalidSigner(SignerDefect::Unreadable(e.to_string())))?;
-    if serialized.capacity() != SIGNER_ENCODING_CAPACITY {
-        // The buffer reallocated, so an unwiped fragment may already be in
-        // freed memory; refuse rather than report a clean extraction.
-        return Err(MlsError::InvalidSigner(SignerDefect::Unreadable(format!(
-            "signer encoding outgrew its {SIGNER_ENCODING_CAPACITY}-byte buffer"
-        ))));
-    }
-    let extract: Result<P256ScalarExtract, _> = rmp_serde::from_slice(&serialized);
-    drop(serialized);
-    let mut extract =
-        extract.map_err(|e| MlsError::InvalidSigner(SignerDefect::Unreadable(e.to_string())))?;
-
-    let outcome = check_extracted(&extract.private, &extract.public);
-    extract.private.zeroize();
-    extract.public.zeroize();
-    outcome
+/// [`MlsError::UnsupportedCiphersuite`] for another suite, and
+/// [`MlsError::AddMemberFailed`] when the `KeyPackage` does not re-encode.
+pub fn require_key_package_suite(key_package: &KeyPackageIn) -> Result<(), MlsError> {
+    let encoded = key_package
+        .tls_serialize_detached()
+        .map_err(|e| MlsError::AddMemberFailed(format!("key package encoding: {e}")))?;
+    let code = encoded
+        .get(2..4)
+        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+        .map(u16::from_be_bytes)
+        .ok_or_else(|| MlsError::AddMemberFailed("key package has no cipher_suite".to_string()))?;
+    require_scp_ciphersuite_code(code)
 }
 
-/// Checks that `signer` is a P-256 pair SCP can sign with.
-///
-/// The pair must use the `SCP_CIPHERSUITE` signature scheme, a 32-byte scalar
-/// in `[1, n)`, and a 65-byte public key equal to `scalar·G`. Every site
-/// outside this crate that restores or accepts a signer calls this; the scalar
-/// never leaves the crate.
+/// Validates a peer's `KeyPackage` after [`require_key_package_suite`], so no
+/// signature or extension check runs on one under another suite.
 ///
 /// # Errors
 ///
-/// [`MlsError::InvalidSigner`] with the [`SignerDefect`] that failed.
-pub fn check_p256_signer(signer: &SignatureKeyPair) -> Result<(), MlsError> {
-    extract_p256_scalar(signer).map(drop)
-}
-
-/// The length and key-pair checks of [`extract_p256_scalar`], split out so
-/// the extracted `Vec`s are zeroized on every return path of the caller.
-fn check_extracted(
-    private: &[u8],
-    public: &[u8],
-) -> Result<zeroize::Zeroizing<[u8; 32]>, MlsError> {
-    let mut scalar = zeroize::Zeroizing::new([0u8; 32]);
-    if private.len() != scalar.len() {
-        return Err(MlsError::InvalidSigner(SignerDefect::PrivateKeyLength(
-            private.len(),
-        )));
-    }
-    scalar.copy_from_slice(private);
-    let public: &[u8; 65] = public
-        .try_into()
-        .map_err(|_| MlsError::InvalidSigner(SignerDefect::PublicKeyLength(public.len())))?;
-    scp_crypto::p256::check_keypair(&scalar, public)
-        .map_err(|e| MlsError::InvalidSigner(SignerDefect::KeyPair(e)))?;
-    Ok(scalar)
+/// The errors of [`require_key_package_suite`], and
+/// [`MlsError::AddMemberFailed`] when openmls refuses the `KeyPackage`.
+fn validate_key_package_in(
+    key_package: KeyPackageIn,
+    crypto: &impl openmls_traits::crypto::OpenMlsCrypto,
+    protocol_version: ProtocolVersion,
+) -> Result<KeyPackage, MlsError> {
+    require_key_package_suite(&key_package)?;
+    key_package
+        .validate(crypto, protocol_version)
+        .map_err(|e| MlsError::AddMemberFailed(format!("key package validation: {e}")))
 }
 
 /// The leaf signers a replacement mint drew that the group does not sign
@@ -272,7 +206,7 @@ fn check_extracted(
 /// holds none, or receives one from [`crate::snapshot::decode_signers`], which
 /// decodes the set a snapshot stored. Each holds a private key, so the type
 /// has no `Debug` and no `Clone`, and each key zeroizes when it drops.
-pub struct PendingSigners(pub(crate) Vec<SignatureKeyPair>);
+pub struct PendingSigners(pub(crate) Vec<LeafSigner>);
 
 impl PendingSigners {
     /// No pending signer.
@@ -282,12 +216,12 @@ impl PendingSigners {
     }
 
     /// The pending signers a snapshot stored.
-    pub(crate) const fn from_restored(signers: Vec<SignatureKeyPair>) -> Self {
+    pub(crate) const fn from_restored(signers: Vec<LeafSigner>) -> Self {
         Self(signers)
     }
 
     /// The pending signers, for the snapshot.
-    pub(crate) fn as_slice(&self) -> &[SignatureKeyPair] {
+    pub(crate) fn as_slice(&self) -> &[LeafSigner] {
         &self.0
     }
 
@@ -297,7 +231,7 @@ impl PendingSigners {
     }
 
     /// Holds `signer` until a merge selects or drops it.
-    pub(crate) fn hold(&mut self, signer: SignatureKeyPair) {
+    pub(crate) fn hold(&mut self, signer: LeafSigner) {
         self.0.push(signer);
     }
 
@@ -333,7 +267,7 @@ pub struct ScpMlsGroup {
     /// key is a `tls_codec::SecretVLBytes`, which zeroizes on drop, so taking the
     /// signer out wipes the key material at destruction rather than when the
     /// wrapper is dropped.
-    pub(crate) signer: Option<SignatureKeyPair>,
+    pub(crate) signer: Option<LeafSigner>,
     /// The leaf signers a replacement mint drew for a leaf that a pending own
     /// Commit or Update proposal carries (`crate::leaf_signer`). Every merge
     /// selects the signer from `signer` and these, and drops the rest.
@@ -361,7 +295,7 @@ impl ScpMlsGroup {
         &self.provider
     }
 
-    /// Returns a reference to the local member's `SignatureKeyPair`.
+    /// Returns a reference to the local member's `LeafSigner`.
     ///
     /// Crate-internal: a snapshot reads the signer only beside the pending
     /// leaf signers, through
@@ -372,17 +306,17 @@ impl ScpMlsGroup {
     /// Returns [`MlsError::GroupDestroyed`] if the group has been destroyed
     /// (destruction takes and drops the signer, and the signer zeroizes its
     /// private key on drop).
-    pub(crate) fn signer_key_pair(&self) -> Result<&SignatureKeyPair, MlsError> {
+    pub(crate) fn signer_key_pair(&self) -> Result<&LeafSigner, MlsError> {
         self.signer.as_ref().ok_or(MlsError::GroupDestroyed)
     }
 
     /// Derives this member's per-context **pseudonym routing id** (32 bytes,
     /// §9.10.4: `SHA-256("scp-pseudonym-routing-v1:" || P-256 pseudonym point)`)
-    /// over the wasm-held MLS `SignatureKeyPair` (ADR-057 Option A, §9.10.4.A interim
+    /// over the wasm-held MLS `LeafSigner` (ADR-057 Option A, §9.10.4.A interim
     /// deviation).
     ///
     /// The browser has no identity key inside wasm; the only wasm-held signing key
-    /// is this per-context MLS P-256 signing keypair. So — per the Alec 2026-07-16
+    /// is this per-context MLS leaf key. So — per the Alec 2026-07-16
     /// ruling (ADR-057 planning-session-10, Option A) — the browser derives its
     /// pseudonym over the MLS key via the single shared
     /// [`scp_crypto::pseudonym::derive_pseudonym`] recipe. This is
@@ -392,9 +326,8 @@ impl ScpMlsGroup {
     /// record it) and is a documented, human-ruled deviation from §9.10.4.A,
     /// pending the key-to-WebCrypto move that unifies the key boundary.
     ///
-    /// The private scalar NEVER leaves this method: it is extracted with
-    /// `extract_p256_scalar`, fed to the derivation as the 32-byte ikm, and
-    /// dropped (zeroized) here. Only the
+    /// The leaf key's 32-byte composite seed NEVER leaves this method: it is
+    /// read through the signer and fed to the derivation as the ikm. Only the
     /// resulting routing id (a routing address, not a secret) is returned.
     ///
     /// `context_id` is the raw context-id bytes. This derives the **v1 (static)**
@@ -406,18 +339,15 @@ impl ScpMlsGroup {
     /// # Errors
     ///
     /// Returns [`MlsError::GroupDestroyed`] if the group (and thus the signer) has
-    /// been destroyed, or [`MlsError::PseudonymDerivationFailed`] if the signer
-    /// fails `extract_p256_scalar` (a fail-closed guard against a non-P-256 or
-    /// malformed signer; SCP groups are P-256-only per [`SCP_CIPHERSUITE`]).
+    /// been destroyed.
     pub fn derive_pseudonym(&self, context_id: &[u8]) -> Result<[u8; 32], MlsError> {
-        let signer = self.signer_key_pair()?;
-        // The ikm is the MLS signer's 32-byte P-256 scalar (§9.10.4.A interim).
-        let ikm = extract_p256_scalar(signer)
-            .map_err(|e| MlsError::PseudonymDerivationFailed(format!("P-256 MLS signer: {e}")))?;
+        // The ikm is the MLS leaf key's 32-byte composite seed (§9.10.4.A
+        // interim), which never leaves this method.
+        let ikm = self.signer_key_pair()?.seed();
         // v1 (static) derivation: v2 epoch-scoped (rotatable) pseudonyms
         // (§9.10.4.1) are not yet driven by the transport slice.
         let pseudonym = scp_crypto::pseudonym::derive_pseudonym(
-            &ikm,
+            ikm,
             context_id,
             scp_crypto::pseudonym::PseudonymVersion::Static,
         );
@@ -429,8 +359,7 @@ impl ScpMlsGroup {
     ///
     /// Used by the snapshot restore, the native runtime's persistent provider
     /// (ADR-057) and the Welcome join. The checks, in order: the group runs
-    /// [`SCP_CIPHERSUITE`], the signer and each of `pending` pass
-    /// [`check_p256_signer`], and the signer's public key is the group's own
+    /// [`SCP_CIPHERSUITE`] and the signer's public key is the group's own
     /// leaf signature key (spec 09 §9.5). `pending` is required: it holds the
     /// leaf signers of the group's pending own Commit and Update proposals
     /// (`17-persistence-and-storage.md` §17.9.1), [`PendingSigners::none`]
@@ -454,14 +383,13 @@ impl ScpMlsGroup {
     pub fn from_parts(
         mut group: MlsGroup,
         provider: InMemoryMlsProvider,
-        signer: SignatureKeyPair,
+        signer: LeafSigner,
         pending: PendingSigners,
     ) -> Result<Self, MlsError> {
         require_scp_ciphersuite(group.ciphersuite())?;
-        check_p256_signer(&signer)?;
-        for pending_signer in pending.as_slice() {
-            check_p256_signer(pending_signer)?;
-        }
+        // A `LeafSigner` exists only once its seed derived its public key
+        // (`LeafSigner::from_raw`), so the signer and each pending one is a
+        // composite key SCP can sign with.
         let own_leaf = group
             .own_leaf_node()
             .ok_or(MlsError::InvalidSigner(SignerDefect::NoOwnLeaf))?;
@@ -489,16 +417,12 @@ impl ScpMlsGroup {
     pub const fn from_parts_unchecked(
         group: MlsGroup,
         provider: InMemoryMlsProvider,
-        signer: SignatureKeyPair,
+        signer: LeafSigner,
     ) -> Self {
         Self::assemble(group, provider, signer)
     }
 
-    const fn assemble(
-        group: MlsGroup,
-        provider: InMemoryMlsProvider,
-        signer: SignatureKeyPair,
-    ) -> Self {
+    const fn assemble(group: MlsGroup, provider: InMemoryMlsProvider, signer: LeafSigner) -> Self {
         Self {
             group: Some(group),
             provider,
@@ -553,51 +477,41 @@ impl ScpMlsGroup {
     }
 
     /// The `leaf_key_hash` of the group's own leaf: SHA-256 of the signer's
-    /// 65-byte uncompressed `signature_key` (`05-contexts.md` §5.9.1).
+    /// 2,689-byte composite `signature_key` (`05-contexts.md` §5.9.1).
     ///
     /// # Errors
     ///
-    /// [`MlsError::GroupDestroyed`] after destruction, and
-    /// [`MlsError::InvalidSigner`] when the signer's public key is not 65
-    /// bytes.
+    /// [`MlsError::GroupDestroyed`] after destruction.
     pub fn own_leaf_key_hash(&self) -> Result<[u8; 32], MlsError> {
-        let public: &[u8; 65] = self.signer_key_pair()?.public().try_into().map_err(|_| {
-            MlsError::InvalidSigner(SignerDefect::PublicKeyLength(
-                self.signer_key_pair().map_or(0, |s| s.public().len()),
-            ))
-        })?;
         Ok(scp_protocol::context::governance::wire::leaf_key_hash(
-            public,
+            self.signer_key_pair()?.public(),
         ))
     }
 
-    /// Signs `digest`, a §9.5.1 canonical hash, under the group's own leaf
-    /// key: the low-`s` RFC 6979 P-256 signature of a governance proposal
-    /// or vote (`05-contexts.md` §5.9.1).
-    ///
-    /// The leaf key also signs MLS content, whose `SignContent` begins with
-    /// `MLS 1.0 `; a [`PreimageDigest`] is only ever an SCP canonical hash
-    /// under an `SCP-` separator, so this signs no MLS structure. It is
-    /// private to this crate, and only [`crate::governance_sign`] calls it.
+    /// The leaf-key signature of a governance proposal or vote record
+    /// (`05-contexts.md` §5.9.1). It takes no digest: a composite signature
+    /// covers the record's whole §9.5.1 preimage (§9.5), which PQ-008's
+    /// record form carries. It is private to this crate, and only
+    /// [`crate::governance_sign`] calls it.
     ///
     /// # Errors
     ///
     /// [`MlsError::GroupDestroyed`] after destruction, and
-    /// [`MlsError::InvalidSigner`] when the signer is not a P-256 pair SCP
-    /// can sign with.
-    pub(crate) fn sign_leaf_digest(&self, digest: &PreimageDigest) -> Result<[u8; 64], MlsError> {
-        let scalar = extract_p256_scalar(self.signer_key_pair()?)?;
-        let key = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&scalar)
-            .map_err(|e| MlsError::InvalidSigner(SignerDefect::KeyPair(e)))?;
-        scp_crypto::p256::sign_prehash_rfc6979(&key, digest.as_bytes())
-            .map_err(|e| MlsError::InvalidSigner(SignerDefect::KeyPair(e)))
+    /// [`MlsError::LeafRecordSigningPending`] otherwise.
+    pub(crate) fn sign_leaf_record(&self) -> Result<[u8; 64], MlsError> {
+        // Stub — see PQ-008. The leaf key is the composite key of suite
+        // `0xF014`, and a proposal or vote record still holds a 64-byte P-256
+        // signature; PQ-008 changes both records to composite signatures over
+        // the full §9.5.1 preimage under `SCP-LEAF-SIGNATURE-V1`.
+        self.signer_key_pair()?;
+        Err(MlsError::LeafRecordSigningPending)
     }
 }
 
 /// Creates a new MLS group with the creator as the sole member.
 ///
 /// The group uses [`SCP_CIPHERSUITE`]
-/// (`MLS_128_DHKEMP256_AES128GCM_SHA256_P256`) and starts at epoch 0.
+/// (`0xF014`) and starts at epoch 0.
 /// The creator's identity is embedded in the group via an [`ScpCredential`]
 /// containing their DID and optional UCAN token, and the creator's `LeafNode`
 /// carries the `scp_wrapping_key` extension (`0xFF01`) with `wrapping_pubkey`,
@@ -771,12 +685,12 @@ fn create_group_inner(
     let provider = InMemoryMlsProvider::default();
 
     // Generate a P-256 signing key pair for the creator.
-    let signer = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm())
+    let signer = LeafSigner::new(SCP_CIPHERSUITE.signature_algorithm())
         .map_err(|e| MlsError::GroupCreationFailed(format!("signature key generation: {e}")))?;
 
     // The signer is NOT written into the provider's storage. Every openmls
     // operation SCP calls takes the signer as an argument, and nothing reads a
-    // stored `SignatureKeyPair` back, so a stored copy would only be a second
+    // stored `LeafSigner` back, so a stored copy would only be a second
     // copy of the private key.
 
     // Serialize the SCP credential into the MLS BasicCredential identity field.
@@ -965,9 +879,8 @@ pub(crate) fn add_member_with_aad(
     aad: impl FnOnce(&ScpMlsGroup) -> Result<Vec<u8>, MlsError>,
 ) -> Result<AddMemberResult, MlsError> {
     // Validate the key package.
-    let verified_key_package = key_package
-        .validate(group.provider.crypto(), ProtocolVersion::Mls10)
-        .map_err(|e| MlsError::AddMemberFailed(format!("key package validation: {e}")))?;
+    let verified_key_package =
+        validate_key_package_in(key_package, group.provider.crypto(), ProtocolVersion::Mls10)?;
 
     // The leaf's own checks before openmls builds a Commit (spec 09 §9.16.1):
     // the `Lifetime` re-check against the injected hardened clock (ADR-057
@@ -1180,10 +1093,8 @@ pub fn key_package_in_did(
     // A fresh in-memory provider supplies the crypto backend for validation;
     // it holds no group state and is discarded.
     let provider = InMemoryMlsProvider::default();
-    let verified = key_package
-        .clone()
-        .validate(provider.crypto(), protocol_version)
-        .map_err(|e| MlsError::AddMemberFailed(format!("key package validation: {e}")))?;
+    let verified =
+        validate_key_package_in(key_package.clone(), provider.crypto(), protocol_version)?;
 
     // SECURITY (ADR-057 §Prereq-1): mirror the hardened-clock re-validation
     // `add_member` performs, so the DID this function authenticates belongs to a
@@ -1343,9 +1254,8 @@ pub fn reset_member(
     block: &GovernanceLeafBlockInput<'_>,
     clock: &dyn Clock,
 ) -> Result<ResetMemberResult, MlsError> {
-    let verified_key_package = key_package
-        .validate(group.provider.crypto(), ProtocolVersion::Mls10)
-        .map_err(|e| MlsError::AddMemberFailed(format!("key package validation: {e}")))?;
+    let verified_key_package =
+        validate_key_package_in(key_package, group.provider.crypto(), ProtocolVersion::Mls10)?;
     let admitted = crate::admission::admit_added_leaf(
         &verified_key_package,
         crate::admission::LifetimeCheck::Adder(clock),
@@ -1434,7 +1344,7 @@ pub fn destroy_group(group: &mut ScpMlsGroup) -> Result<(), MlsError> {
     //   - MlsGroup: tree secrets, epoch key schedules, ratchet state, zeroized on
     //     drop: openmls's `Secret` and `AeadKey`, and `openmls_traits`
     //     0.6.0's `HpkePrivateKey`, hold a `tls_codec::SecretVLBytes`
-    //   - SignatureKeyPair: P-256 private scalar, zeroized on drop by `SecretVLBytes`
+    //   - LeafSigner: the 32-byte composite seed, zeroized on drop
     drop(group.group.take());
     drop(group.signer.take());
     group.pending_signers.clear();
@@ -1480,7 +1390,7 @@ pub fn destroy_group(group: &mut ScpMlsGroup) -> Result<(), MlsError> {
 ///
 /// # Returns
 ///
-/// A tuple of (`KeyPackageBundle`, `SignatureKeyPair`, `InMemoryMlsProvider`).
+/// A tuple of (`KeyPackageBundle`, `LeafSigner`, `InMemoryMlsProvider`).
 /// The `KeyPackageBundle` contains the public `KeyPackage` that should be
 /// published, plus private keys stored in the provider. The provider and
 /// signer must be retained by the participant to later join a group via a
@@ -1496,7 +1406,7 @@ pub fn generate_key_package(
     credential: &ScpCredential,
     wrapping_pubkey: &[u8; 65],
     clock: &dyn Clock,
-) -> Result<(KeyPackageBundle, SignatureKeyPair, InMemoryMlsProvider), MlsError> {
+) -> Result<(KeyPackageBundle, LeafSigner, InMemoryMlsProvider), MlsError> {
     generate_key_package_inner(
         credential,
         Some(wrapping_leaf_extensions(wrapping_pubkey)?),
@@ -1515,7 +1425,7 @@ pub fn generate_key_package(
 pub fn generate_key_package_without_wrapping_key(
     credential: &ScpCredential,
     clock: &dyn Clock,
-) -> Result<(KeyPackageBundle, SignatureKeyPair, InMemoryMlsProvider), MlsError> {
+) -> Result<(KeyPackageBundle, LeafSigner, InMemoryMlsProvider), MlsError> {
     generate_key_package_inner(credential, None, clock)
 }
 
@@ -1565,7 +1475,7 @@ pub fn generate_key_package_with_context_params(
     credential: &ScpCredential,
     wrapping_pubkey: &[u8; 65],
     clock: &dyn Clock,
-) -> Result<(KeyPackageBundle, SignatureKeyPair, InMemoryMlsProvider), MlsError> {
+) -> Result<(KeyPackageBundle, LeafSigner, InMemoryMlsProvider), MlsError> {
     // The leaf declares `scp_leaf_capabilities`, whose 0xFF02 entry satisfies
     // valn0502 for a context group, and carries the 0xFF01 leaf extension.
     generate_key_package_inner(
@@ -1586,10 +1496,10 @@ fn generate_key_package_inner(
     credential: &ScpCredential,
     leaf_node_extensions: Option<Extensions<LeafNode>>,
     clock: &dyn Clock,
-) -> Result<(KeyPackageBundle, SignatureKeyPair, InMemoryMlsProvider), MlsError> {
+) -> Result<(KeyPackageBundle, LeafSigner, InMemoryMlsProvider), MlsError> {
     let provider = InMemoryMlsProvider::default();
 
-    let signer = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm())
+    let signer = LeafSigner::new(SCP_CIPHERSUITE.signature_algorithm())
         .map_err(|e| MlsError::KeyPackageGenerationFailed(format!("signer generation: {e}")))?;
 
     let credential_bytes = credential.to_bytes()?;
@@ -1671,7 +1581,7 @@ fn generate_key_package_inner(
 pub fn join_group(
     welcome: &MlsMessageOut,
     provider: InMemoryMlsProvider,
-    signer: SignatureKeyPair,
+    signer: LeafSigner,
     own_clock: &dyn Clock,
 ) -> Result<ScpMlsGroup, MlsError> {
     let serialized = welcome
@@ -1723,7 +1633,7 @@ pub fn join_group(
 pub fn join_group_from_bytes(
     welcome_bytes: &[u8],
     provider: InMemoryMlsProvider,
-    signer: SignatureKeyPair,
+    signer: LeafSigner,
     own_clock: &dyn Clock,
 ) -> Result<ScpMlsGroup, MlsError> {
     let welcome_in = crate::wire::parse_mls_message_in(welcome_bytes)
@@ -1736,6 +1646,9 @@ pub fn join_group_from_bytes(
             "message is not a Welcome".to_string(),
         ));
     };
+    // A Welcome under another suite fails with the typed error before
+    // openmls reads its secrets (§9.5: SCP pins one suite).
+    require_scp_ciphersuite(welcome.ciphersuite())?;
 
     // The join config must MIRROR create_group's MlsGroupCreateConfig, or a
     // member that joined via Welcome would build subtly different group state
@@ -1972,7 +1885,7 @@ pub fn group_holding_carol_leaf_over_max_range() -> Result<(ScpMlsGroup, u64), M
 
     let suffix = "OverRangeLeaf";
     let carol_provider = InMemoryMlsProvider::default();
-    let carol_signer = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm())
+    let carol_signer = LeafSigner::new(SCP_CIPHERSUITE.signature_algorithm())
         .map_err(|e| MlsError::KeyPackageGenerationFailed(e.to_string()))?;
     let carol_cwk = CredentialWithKey {
         credential: BasicCredential::new(fixture_credential("Carol", suffix)?.to_bytes()?).into(),
@@ -2039,6 +1952,9 @@ pub fn propose_add_member_bare(
 }
 
 #[cfg(test)]
+mod high_s_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use scp_clock::SystemClock;
@@ -2057,13 +1973,9 @@ mod tests {
         .unwrap()
     }
 
-    /// The `test-utils` `private()` accessor is the ground-truth private scalar.
-    /// `derive_pseudonym` recovers that SAME scalar via the production serde path
-    /// (`extract_p256_scalar`) and feeds it to the shared derivation, so the two
-    /// must agree byte-for-byte. This pins the serde-extraction step against the
-    /// upstream `SignatureKeyPair` shape: an upstream serde change (or a wrong
-    /// scalar length) breaks this test loudly rather than silently deriving a
-    /// different pseudonym. (ADR-057 Option A, §9.10.4.A.)
+    /// `derive_pseudonym` feeds the leaf key's 32-byte composite seed to the
+    /// shared derivation, so deriving from that seed directly gives the same
+    /// routing id. (ADR-057 Option A, §9.10.4.A.)
     #[test]
     #[allow(clippy::unwrap_used)]
     fn derive_pseudonym_matches_direct_private_seed_derivation() {
@@ -2080,10 +1992,7 @@ mod tests {
 
         // Ground truth: read the seed directly through the test-utils accessor and
         // derive independently via the shared recipe.
-        let signer = group.signer_key_pair().unwrap();
-        // The SCP MLS signer is P-256, so `private()` is the 32-byte scalar.
-        let seed: [u8; 32] = signer.private().try_into().unwrap();
-        assert_eq!(*extract_p256_scalar(signer).unwrap(), seed);
+        let seed = group.signer_key_pair().unwrap().seed().clone();
         let point = scp_crypto::pseudonym::derive_pseudonym(
             &seed,
             context_id,
@@ -2172,140 +2081,99 @@ mod tests {
         ));
     }
 
-    /// `extract_p256_scalar` over signers built with
-    /// `SignatureKeyPair::from_raw`. Each row fails a different check:
-    ///
-    /// | row | input | rejected by |
-    /// |---|---|---|
-    /// | ED25519 scheme | a valid P-256 scalar and its real public key | scheme check |
-    /// | 31-byte scalar | truncated valid scalar | length check |
-    /// | zero scalar | `[0; 32]` | `check_keypair` (`InvalidScalar`) |
-    /// | `0xff` scalar | `[0xff; 32]` (above `n`) | `check_keypair` (`InvalidScalar`) |
-    /// | tampered public key | valid scalar, another key's point | `check_keypair` (`VerificationFailed`) |
-    /// | valid pair | scalar and its point | accepted, returns the scalar |
-    ///
-    /// Removing the scheme check flips the ED25519 row. Removing
-    /// `check_keypair` flips the zero, `0xff` and tampered rows. The 31-byte
-    /// row would also be caught by the `[u8; 32]` conversion, so no length-check
-    /// mutant is claimed for it.
+    /// A Welcome whose `cipher_suite` names `0x0002` in place of `0xF014`
+    /// is refused, and a Welcome built the same way and left unchanged joins
+    /// (`09-security-model.md` §9.5: no group runs under another suite).
     #[test]
-    fn extract_p256_scalar_rejects_each_invalid_signer() -> Result<(), Box<dyn std::error::Error>> {
-        use scp_crypto::p256::{P256Error, P256SecretKey};
-        let key = P256SecretKey::from_seed(scp_crypto::p256::SeedLabel::TestVectorKey, &[7; 32]);
-        let scalar = key.to_scalar_bytes();
-        let public = key.public_key().to_uncompressed().to_vec();
-        let other = P256SecretKey::from_seed(scp_crypto::p256::SeedLabel::TestVectorKey, &[8; 32])
-            .public_key()
-            .to_uncompressed()
-            .to_vec();
-        let p256 = SignatureScheme::ECDSA_SECP256R1_SHA256;
-        let defect = |scheme, private: &[u8], public: &[u8]| {
-            let signer = SignatureKeyPair::from_raw(scheme, private.to_vec(), public.to_vec());
-            match extract_p256_scalar(&signer) {
-                Err(MlsError::InvalidSigner(d)) => Some(d),
-                _ => None,
-            }
+    fn join_rejects_a_welcome_under_another_suite() -> Result<(), Box<dyn std::error::Error>> {
+        use tls_codec::Serialize as _;
+        let welcome = || -> Result<_, Box<dyn std::error::Error>> {
+            let alice_cred = test_credential("alice");
+            let mut alice = create_group(
+                &alice_cred,
+                &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
+                &SystemClock,
+            )?;
+            let bob_cred = test_credential("bob");
+            let (bundle, signer, provider) = generate_key_package(
+                &bob_cred,
+                &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+                &SystemClock,
+            )?;
+            let add = add_member(
+                &mut alice,
+                bundle.key_package().clone().into(),
+                &EMPTY_BLOCK,
+                &SystemClock,
+            )?;
+            Ok((add.welcome.tls_serialize_detached()?, signer, provider))
         };
-
+        let (mut foreign, signer, provider) = welcome()?;
+        // `MLSMessage`: version (2) ‖ wire_format (2) ‖ `Welcome.cipher_suite` (2).
+        assert_eq!(foreign[4..6], 0xF014u16.to_be_bytes());
+        foreign[4..6].copy_from_slice(&0x0002u16.to_be_bytes());
         assert!(matches!(
-            defect(SignatureScheme::ED25519, &scalar[..], &public),
-            Some(SignerDefect::WrongScheme { .. })
+            join_group_from_bytes(&foreign, provider, signer, &SystemClock),
+            Err(MlsError::UnsupportedCiphersuite {
+                expected: 0xF014,
+                got: 0x0002
+            })
         ));
-        assert_eq!(
-            defect(p256, &scalar[..31], &public),
-            Some(SignerDefect::PrivateKeyLength(31))
-        );
-        assert_eq!(
-            defect(p256, &[0; 32], &public),
-            Some(SignerDefect::KeyPair(P256Error::InvalidScalar))
-        );
-        assert_eq!(
-            defect(p256, &[0xff; 32], &public),
-            Some(SignerDefect::KeyPair(P256Error::InvalidScalar))
-        );
-        assert_eq!(
-            defect(p256, &scalar[..], &other),
-            Some(SignerDefect::KeyPair(P256Error::VerificationFailed))
-        );
-        let valid = SignatureKeyPair::from_raw(p256, scalar.to_vec(), public);
-        assert_eq!(*extract_p256_scalar(&valid)?, *scalar);
+        let (unchanged, signer, provider) = welcome()?;
+        let joined = join_group_from_bytes(&unchanged, provider, signer, &SystemClock)?;
+        assert_eq!(joined.inner()?.ciphersuite(), SCP_CIPHERSUITE);
         Ok(())
     }
 
-    /// The named encoding of a signer `SignatureKeyPair::new` generates for
-    /// the cs2 scheme fits the one preallocated buffer, so extraction never
-    /// reallocates a buffer holding the scalar. Shrinking
-    /// `SIGNER_ENCODING_CAPACITY` below the encoding makes extraction fail.
+    /// A `KeyPackage` whose `cipher_suite` names `0x0002` is refused with the
+    /// typed suite error before openmls validates it, by `add_member` and by
+    /// `key_package_in_did`; the same `KeyPackage` left unchanged is admitted.
     #[test]
-    fn production_signer_encoding_fits_the_extraction_buffer()
-    -> Result<(), Box<dyn std::error::Error>> {
-        for _ in 0..16 {
-            let signer = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm())?;
-            assert_eq!(extract_p256_scalar(&signer)?.len(), 32);
-            let encoded = zeroize::Zeroizing::new(rmp_serde::to_vec_named(&signer)?);
-            assert!(
-                encoded.len() <= SIGNER_ENCODING_CAPACITY,
-                "encoding is {} bytes",
-                encoded.len()
-            );
-        }
-        Ok(())
-    }
-
-    /// A Welcome into a ciphersuite-1 group, built with openmls directly
-    /// (SCP never creates such a group), and the joiner's provider and signer.
-    fn cs1_welcome()
-    -> Result<(Vec<u8>, InMemoryMlsProvider, SignatureKeyPair), Box<dyn std::error::Error>> {
-        let cs1 = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
-        let member = |name: &str| -> Result<_, Box<dyn std::error::Error>> {
-            let provider = InMemoryMlsProvider::default();
-            let signer = SignatureKeyPair::new(cs1.signature_algorithm())?;
-            let credential_with_key = CredentialWithKey {
-                credential: BasicCredential::new(test_credential(name).to_bytes()?).into(),
-                signature_key: signer.to_public_vec().into(),
-            };
-            Ok((provider, signer, credential_with_key))
-        };
-        let (alice_provider, alice_signer, alice_cred) = member("alice")?;
-        let (bob_provider, bob_signer, bob_cred) = member("bob")?;
-        let config = MlsGroupCreateConfig::builder()
-            .ciphersuite(cs1)
-            .use_ratchet_tree_extension(true)
-            .build();
-        let mut alice = MlsGroup::new(&alice_provider, &alice_signer, &config, alice_cred)?;
-        let bob_kp = KeyPackage::builder().build(cs1, &bob_provider, &bob_signer, bob_cred)?;
-        let (_commit, welcome, _group_info) = alice.add_members(
-            &alice_provider,
-            &alice_signer,
-            core::slice::from_ref(bob_kp.key_package()),
+    fn key_package_under_another_suite_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let alice_cred = test_credential("alice");
+        let mut alice = create_group(
+            &alice_cred,
+            &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
+            &SystemClock,
         )?;
-        Ok((welcome.tls_serialize_detached()?, bob_provider, bob_signer))
-    }
-
-    /// Joining a ciphersuite-1 group through a Welcome fails with the
-    /// ciphersuite error. Without the ciphersuite check in `from_parts`, the
-    /// Ed25519 signer check would fail instead and this test goes red.
-    #[test]
-    fn join_rejects_a_cs1_welcome() -> Result<(), Box<dyn std::error::Error>> {
-        let (welcome, provider, signer) = cs1_welcome()?;
-        let result = join_group_from_bytes(&welcome, provider, signer, &SystemClock);
-        assert!(
+        let bob_cred = test_credential("bob");
+        let (bundle, _signer, _provider) = generate_key_package(
+            &bob_cred,
+            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &SystemClock,
+        )?;
+        let mut foreign = bundle.key_package().tls_serialize_detached()?;
+        // `KeyPackage`: version (2) ‖ `cipher_suite` (2).
+        assert_eq!(foreign[2..4], 0xF014u16.to_be_bytes());
+        foreign[2..4].copy_from_slice(&0x0002u16.to_be_bytes());
+        let foreign = crate::wire::parse_key_package_in(&foreign)?;
+        let refused = |r: Result<(), MlsError>| {
             matches!(
-                result,
+                r,
                 Err(MlsError::UnsupportedCiphersuite {
-                    expected: 2,
-                    got: 1
+                    expected: 0xF014,
+                    got: 0x0002
                 })
-            ),
-            "got {:?}",
-            result.err()
-        );
+            )
+        };
+        assert!(refused(
+            key_package_in_did(&foreign, ProtocolVersion::Mls10, &SystemClock).map(drop)
+        ));
+        assert!(refused(
+            add_member(&mut alice, foreign, &EMPTY_BLOCK, &SystemClock).map(drop)
+        ));
+        add_member(
+            &mut alice,
+            bundle.key_package().clone().into(),
+            &EMPTY_BLOCK,
+            &SystemClock,
+        )?;
         Ok(())
     }
 
     /// Takes a freshly created group apart into the parts `from_parts` takes.
     fn created_parts()
-    -> Result<(MlsGroup, InMemoryMlsProvider, SignatureKeyPair), Box<dyn std::error::Error>> {
+    -> Result<(MlsGroup, InMemoryMlsProvider, LeafSigner), Box<dyn std::error::Error>> {
         let mut created = create_group(
             &test_credential("alice"),
             &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("alice").did),
@@ -2326,7 +2194,7 @@ mod tests {
     fn from_parts_rejects_a_signer_that_is_not_the_leaf_key()
     -> Result<(), Box<dyn std::error::Error>> {
         let (group, provider, _own) = created_parts()?;
-        let foreign = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm())?;
+        let foreign = LeafSigner::new(SCP_CIPHERSUITE.signature_algorithm())?;
         let result = ScpMlsGroup::from_parts(group, provider, foreign, PendingSigners::none());
         assert!(
             matches!(
@@ -2398,23 +2266,11 @@ mod tests {
         Ok(())
     }
 
-    /// `check_p256_signer` rejects an Ed25519 signer and accepts a P-256 one.
+    /// Every group SCP creates signs with the composite scheme `0xFE14`, and
+    /// its own leaf `signature_key` is the 2,689-byte composite public key
+    /// (`09-security-model.md` §9.5).
     #[test]
-    fn check_p256_signer_accepts_only_p256() -> Result<(), Box<dyn std::error::Error>> {
-        let ed = SignatureKeyPair::new(SignatureScheme::ED25519)?;
-        assert!(matches!(
-            check_p256_signer(&ed),
-            Err(MlsError::InvalidSigner(SignerDefect::WrongScheme { .. }))
-        ));
-        let p256 = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm())?;
-        check_p256_signer(&p256)?;
-        Ok(())
-    }
-
-    /// Every group SCP creates signs with the cs2 scheme, and its own leaf
-    /// signature key is a 65-byte uncompressed P-256 point.
-    #[test]
-    fn create_group_signs_with_p256_leaf_key() -> Result<(), Box<dyn std::error::Error>> {
+    fn create_group_signs_with_composite_leaf_key() -> Result<(), Box<dyn std::error::Error>> {
         let group = create_group(
             &test_credential("alice"),
             &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("alice").did),
@@ -2423,12 +2279,12 @@ mod tests {
         let signer = group.signer_key_pair()?;
         assert_eq!(
             signer.signature_scheme(),
-            SignatureScheme::ECDSA_SECP256R1_SHA256
+            SignatureScheme::MLDSA87_ECDSA_P384
         );
         let members = group.members()?;
         let leaf_key = members[0].signature_key.as_slice();
-        assert_eq!(leaf_key.len(), 65);
-        assert_eq!(leaf_key[0], 0x04);
+        assert_eq!(leaf_key.len(), 2689);
+        assert_eq!(leaf_key, signer.public());
         Ok(())
     }
 
@@ -2704,7 +2560,7 @@ mod tests {
             "create_group must not copy the signer into provider storage"
         );
 
-        let (_bundle, signer, provider) = generate_key_package(
+        let (_bundle, _signer, provider) = generate_key_package(
             &cred,
             &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
             &SystemClock,
@@ -2766,11 +2622,13 @@ mod tests {
         // Control for the `SignatureKeyPair::store` entry: the call is
         // disallowed, and the provider's storage refuses it and stores nothing
         // (persistence spec §17.9).
+        let basic =
+            openmls_basic_credential::SignatureKeyPair::new(SignatureScheme::ED25519).unwrap();
         #[expect(
             clippy::disallowed_methods,
             reason = "control for the lint and the refusal: stores the signer on purpose"
         )]
-        let stored = signer.store(provider.storage());
+        let stored = basic.store(provider.storage());
         assert!(matches!(
             stored,
             Err(crate::provider::InMemoryMlsStorageError::SignerStorageForbidden)
@@ -2786,8 +2644,8 @@ mod tests {
         )]
         let written = openmls_traits::storage::StorageProvider::write_signature_key_pair(
             direct.storage(),
-            &signer.id(),
-            &signer,
+            &basic.id(),
+            &basic,
         );
         assert!(matches!(
             written,
@@ -3105,7 +2963,7 @@ mod tests {
         let real_now = SystemClock.now_secs();
         let cred = test_credential("dave");
         let provider = InMemoryMlsProvider::default();
-        let signer = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm()).unwrap();
+        let signer = LeafSigner::new(SCP_CIPHERSUITE.signature_algorithm()).unwrap();
         let cwk = CredentialWithKey {
             credential: BasicCredential::new(cred.to_bytes().unwrap()).into(),
             signature_key: signer.to_public_vec().into(),
@@ -3173,8 +3031,7 @@ mod tests {
     fn welcome_without_update(
         creator: &mut ScpMlsGroup,
         joiner: &str,
-    ) -> Result<(MlsMessageOut, SignatureKeyPair, InMemoryMlsProvider), Box<dyn std::error::Error>>
-    {
+    ) -> Result<(MlsMessageOut, LeafSigner, InMemoryMlsProvider), Box<dyn std::error::Error>> {
         let (bundle, signer, provider) = generate_key_package(
             &test_credential(joiner),
             &scp_crypto::p256::testing::uncompressed_point_for(&test_credential(joiner).did),
@@ -3327,7 +3184,7 @@ mod tests {
         not_after: u64,
     ) -> Result<Result<ScpMlsGroup, MlsError>, Box<dyn std::error::Error>> {
         let provider = InMemoryMlsProvider::default();
-        let signer = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm())?;
+        let signer = LeafSigner::new(SCP_CIPHERSUITE.signature_algorithm())?;
         let credential_with_key = CredentialWithKey {
             credential: BasicCredential::new(test_credential("alice").to_bytes()?).into(),
             signature_key: signer.to_public_vec().into(),
@@ -3422,7 +3279,7 @@ mod tests {
     struct BobWelcome {
         welcome: MlsMessageOut,
         provider: InMemoryMlsProvider,
-        signer: SignatureKeyPair,
+        signer: LeafSigner,
         lifetime: Lifetime,
     }
 
@@ -3499,7 +3356,7 @@ mod tests {
         use crate::lifetime::KEY_PACKAGE_LIFETIME_MAX_RANGE_SECS;
         let real_now = SystemClock.now_secs();
         let bob_provider = InMemoryMlsProvider::default();
-        let bob_signer = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm())?;
+        let bob_signer = LeafSigner::new(SCP_CIPHERSUITE.signature_algorithm())?;
         let bob_cwk = CredentialWithKey {
             credential: BasicCredential::new(test_credential("bob").to_bytes()?).into(),
             signature_key: bob_signer.to_public_vec().into(),

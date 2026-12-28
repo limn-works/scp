@@ -397,8 +397,13 @@ artifact_excluded_offenders() {
 #
 # ADDING AN ENTRY IS THE REVIEWABLE ACT. A crate reaches a shipped binary only by
 # being named here, so read what it implements before adding it.
+#
+# `openmls_traits` is SCP's copy of upstream openmls_traits 0.6.0 with one added
+# suite and signature scheme (ADR-073 decision 10; `vendor/openmls_traits/SCP-COPY.md`),
+# which every Cargo root patches in by path. The owner approved the entry on 2026-12-28.
 # ---------------------------------------------------------------------------
 PERMITTED_CRATES="$(cat <<'EOF'
+openmls_traits
 scp-alloc
 scp-client
 scp-clock

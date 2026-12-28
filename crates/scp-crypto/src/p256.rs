@@ -304,16 +304,11 @@ impl P256SecretKey {
     ///
     /// The reduction is the one [`from_seed`](Self::from_seed) uses.
     ///
-    /// Wiped: the key's scalar on drop, the 48-byte `okm` (`Zeroizing`), and
-    /// the `U384` and `U256` reduction intermediates. Not wiped: the 32-byte
-    /// `prk`, which hkdf 0.12's `Hkdf::new` returns from Extract and drops;
-    /// the HMAC-SHA256 state keyed by `prk` inside the `Hkdf` value (hmac 0.12
-    /// and sha2 0.10 do not zeroize), whose inner and outer midstates
-    /// recompute `okm` and so `d`; the HMAC block buffer that held the seed
-    /// during Extract; the `T(1)` and `T(2)` Expand blocks inside hkdf; and the
-    /// stack copies of the `NonZeroScalar` moved by value into the signing
-    /// key. The tracking issue "Secret HKDF derivations leave unwiped PRK and
-    /// HMAC state" owns the fix for this and every other secret HKDF path.
+    /// Wiped: the key's scalar on drop, the 48-byte `okm` (`Zeroizing`), the
+    /// `U384` and `U256` reduction intermediates, and the PRK, the HMAC states
+    /// and the Expand blocks ([`crate::kdf`]). Not wiped: the stack copies
+    /// [`crate::kdf`] names, and those of the `NonZeroScalar` moved by value
+    /// into the signing key.
     #[must_use]
     pub fn from_participation_seed(seed: &[u8; 32], context_id: &str) -> Self {
         Self::from_nonzero_scalar(wide48_to_scalar(&participation_signer_okm(
@@ -350,23 +345,18 @@ impl P256SecretKey {
 /// is below 2^-128. There is no reject-and-retry and no direct reduction of the
 /// 32-byte seed, both of which §9.10.4 forbids.
 ///
-/// Wiped: the 48-byte `scalar_input` (`Zeroizing`) and the `U384` and `U256`
-/// reduction intermediates. Not wiped: the HMAC-SHA256 state keyed by the seed
-/// itself inside the hkdf 0.12 `Hkdf` value (`from_prk(seed)`; hmac 0.12 and
-/// sha2 0.10 do not zeroize), whose midstates recompute `scalar_input` and so
-/// `d`; the `T(1)` and `T(2)` Expand blocks inside hkdf; and the copies of the
-/// returned `NonZeroScalar` left on the stack when it moves by value. The
-/// tracking issue "Secret HKDF derivations leave unwiped PRK and HMAC state"
-/// owns the fix.
+/// Wiped: the 48-byte `scalar_input` (`Zeroizing`), the `U384` and `U256`
+/// reduction intermediates, and the HMAC states and Expand blocks
+/// ([`crate::kdf`]). Not wiped: the stack copies [`crate::kdf`] names, and
+/// those of the returned `NonZeroScalar` left on the stack when it moves by
+/// value.
 #[must_use]
 pub(crate) fn seed_to_scalar(label: SeedLabel, seed: &[u8; 32]) -> NonZeroScalar {
-    // A 32-byte PRK is `HashLen`, and 48 ≤ 255 · HashLen, so neither call fails.
-    let Ok(hkdf) = hkdf::Hkdf::<sha2::Sha256>::from_prk(seed) else {
-        unreachable!("a 32-byte PRK is HashLen")
-    };
+    // A 32-byte PRK is `HashLen`, and 48 ≤ 255 · HashLen, so the call cannot
+    // fail.
     let mut okm = Zeroizing::new([0u8; 48]);
-    let Ok(()) = hkdf.expand(label.as_bytes(), okm.as_mut()) else {
-        unreachable!("48 bytes is within 255 * HashLen")
+    let Ok(()) = crate::kdf::hkdf_sha256_expand(seed, &[label.as_bytes()], okm.as_mut()) else {
+        unreachable!("a 32-byte PRK is HashLen, and 48 bytes is within 255 * HashLen")
     };
     wide48_to_scalar(&okm)
 }
@@ -378,10 +368,13 @@ fn participation_signer_okm(seed: &[u8; 32], context_id: &str) -> Zeroizing<[u8;
     use sha2::Digest as _;
 
     let salt = sha2::Sha256::digest(PARTICIPATION_SIGNER_SALT_LABEL);
-    let hkdf = hkdf::Hkdf::<sha2::Sha256>::new(Some(salt.as_slice()), seed);
+    let Ok(prk) = crate::kdf::hkdf_sha256_extract(salt.as_slice(), seed) else {
+        unreachable!("HMAC-SHA256 accepts keys of any length")
+    };
     let mut okm = Zeroizing::new([0u8; 48]);
     // 48 ≤ 255 · HashLen, so the expansion cannot fail.
-    let Ok(()) = hkdf.expand_multi_info(
+    let Ok(()) = crate::kdf::hkdf_sha256_expand(
+        prk.as_slice(),
         &[PARTICIPATION_SIGNER_INFO_PREFIX, context_id.as_bytes()],
         okm.as_mut(),
     ) else {

@@ -1175,6 +1175,11 @@ pub(crate) fn map_saga_error(err: scp_core::context::supervisor::SagaError) -> S
             code: parts.code,
             contended_context,
         },
+        // The target's outlet failed: report it as every other outlet error
+        // is reported (spec 05 §5.4.4 "Cross-context wrapping").
+        SagaErrorKind::OutletFailed { error } => {
+            ScpPyError::from(scp_core::context::ContextError::Outlet(error))
+        }
     }
 }
 
@@ -1417,13 +1422,7 @@ fn outlet_invoke_cross_context_saga_impl(
                         "validated_input": echo_input,
                     }))
                 },
-                |h| {
-                    h(value).map_err(|e| {
-                        format!(
-                            "cross-context saga outlet handler for '{outlet_id_for_echo}' failed: {e}"
-                        )
-                    })
-                },
+                |h| h(value).map_err(|_| scp_ffi_common::saga_errors::outlet_handler_failure()),
             )
         }
     };

@@ -6,11 +6,15 @@
 //! the leaf belongs to, names the role that signed it (`#active` on a
 //! member's leaf, `#host` on a context leaf) and carries that signer's
 //! compressed P-256 key, `active_key`, with its algorithm byte at preimage
-//! positions 7 and 8. The signature covers the §9.5.1 canonical hash of the
+//! positions 7 and 8. The leaf keys at positions 2 to 4 have the `0xF014`
+//! sizes; the wrapping key at position 5 is still a P-256 point. The signature covers the §9.5.1 canonical hash of the
 //! ten fields under `"SCP-KEYPACKAGE-ATTESTATION-V1:"`. The extension body
 //! is the ten fields in preimage order, without the separator, followed by
-//! the raw 64-byte `r ‖ s` signature. Spec 25 §25.23 Vector 37 pins the
-//! bytes.
+//! the raw 64-byte `r ‖ s` signature.
+//!
+//! [`crate::keypackage_attestation::composite`] is the form §9.5.2 fixes.
+// Stub — see PQ-014: the runtime mints the composite form under the composite
+// `#active` key, and this P-256 form goes.
 //!
 //! The module sits beside the eight-field
 //! [`KeyPackageAttestation`](crate::keypackage_attestation::KeyPackageAttestation)
@@ -35,8 +39,15 @@ use crate::keypackage_attestation::{
 /// (`03-identity.md` §3.1).
 const IDENTIFIER_TEXT_LEN: usize = 56;
 
-/// Bytes of an uncompressed SEC1 P-256 point (fields 2 to 5).
-const POINT_LEN: usize = 65;
+/// Bytes of the leaf `signature_key`, a composite public key (field 2).
+const SIGNATURE_KEY_LEN: usize = crate::keypackage_attestation::LEAF_SIGNATURE_KEY_SIZE;
+
+/// Bytes of an MLKEM1024-P384 public key (fields 3 and 4).
+const HPKE_KEY_LEN: usize = crate::keypackage_attestation::HPKE_PUBLIC_KEY_SIZE;
+
+/// Bytes of an uncompressed SEC1 P-256 point (field 5).
+// Stub — see PQ-007: the wrapping key becomes an MLKEM1024-P384 key.
+const POINT_LEN: usize = crate::keypackage_attestation::WRAPPING_KEY_SIZE;
 
 /// Bytes of a compressed SEC1 P-256 point (field 7).
 const COMPRESSED_POINT_LEN: usize = 33;
@@ -90,19 +101,18 @@ pub struct LeafAttestation {
     /// Field 1: the attested identity, encoded as its 56-byte `scp:` text
     /// form under a 4-byte length prefix.
     pub identifier: Identifier,
-    /// Field 2: the leaf `signature_key`, a 65-byte uncompressed P-256
-    /// point (RFC 9420 §5.1.2).
-    pub leaf_signature_key: [u8; 65],
-    /// Field 3: the leaf's ratchet-tree `encryption_key`, a 65-byte
-    /// DHKEM(P-256) key (RFC 9420 §7.2).
-    pub leaf_encryption_key: [u8; 65],
+    /// Field 2: the leaf `signature_key`, a composite public key (§9.5).
+    pub leaf_signature_key: [u8; SIGNATURE_KEY_LEN],
+    /// Field 3: the leaf's ratchet-tree `encryption_key`, an MLKEM1024-P384
+    /// key (RFC 9420 §7.2).
+    pub leaf_encryption_key: [u8; HPKE_KEY_LEN],
     /// Field 4: the `KeyPackage` `init_key`; on a leaf with no
     /// `KeyPackage` (a context leaf, an Update leaf) it carries
     /// `leaf_encryption_key`.
-    pub init_key: [u8; 65],
+    pub init_key: [u8; HPKE_KEY_LEN],
     /// Field 5: the value of the leaf's `scp_wrapping_key` (`0xFF01`)
     /// extension (§9.16.1).
-    pub wrapping_key: [u8; 65],
+    pub wrapping_key: [u8; POINT_LEN],
     /// Field 6: the role that signed, `#active` or `#host`.
     pub role: LeafRole,
     /// Field 7: the compressed SEC1 P-256 key that signed this attestation.
@@ -171,8 +181,9 @@ pub enum LeafAttestationDecodeError {
     /// Field 6 is neither `#active` nor `#host`.
     #[error("leaf attestation signing_key_id is neither #active nor #host")]
     RoleUnknown,
-    /// One of fields 2 to 5 is not an uncompressed P-256 point.
-    #[error("leaf attestation {field:?} is not an uncompressed P-256 point")]
+    /// Field 2 is not a composite public key, field 3 or 4 not an
+    /// MLKEM1024-P384 key, or field 5 not an uncompressed P-256 point.
+    #[error("leaf attestation {field:?} is not a public key of its kind")]
     InvalidPoint {
         /// The field that holds no point.
         field: LeafAttestationField,
@@ -212,7 +223,9 @@ impl LeafAttestation {
             domain.len()
                 + 4
                 + text.len()
-                + 4 * POINT_LEN
+                + SIGNATURE_KEY_LEN
+                + 2 * HPKE_KEY_LEN
+                + POINT_LEN
                 + 4
                 + role.len()
                 + COMPRESSED_POINT_LEN
@@ -235,8 +248,7 @@ impl LeafAttestation {
         out
     }
 
-    /// The §9.5.1 signing preimage: the separator and the ten fields. Spec
-    /// 25 Vector 37's is 411 bytes.
+    /// The §9.5.1 signing preimage: the separator and the ten fields.
     fn signing_preimage(&self) -> Vec<u8> {
         self.fields_bytes(SCP_KEYPACKAGE_ATTESTATION_DOMAIN)
     }
@@ -250,8 +262,7 @@ impl LeafAttestation {
     }
 
     /// The `0xFF03` extension body: the ten fields in preimage order, with
-    /// no separator, then the 64-byte signature. Spec 25 Vector 37's is 445
-    /// bytes.
+    /// no separator, then the 64-byte signature.
     #[must_use]
     pub fn to_extension_body(&self) -> Vec<u8> {
         let mut body = self.fields_bytes(b"");
@@ -285,9 +296,9 @@ impl LeafAttestation {
             .and_then(|text| Identifier::from_str(text).ok())
             .ok_or(E::IdentifierNotCanonical)?;
 
-        let leaf_signature_key = reader.point(F::LeafSignatureKey)?;
-        let leaf_encryption_key = reader.point(F::LeafEncryptionKey)?;
-        let init_key = reader.point(F::InitKey)?;
+        let leaf_signature_key = reader.composite_key(F::LeafSignatureKey)?;
+        let leaf_encryption_key = reader.hpke_key(F::LeafEncryptionKey)?;
+        let init_key = reader.hpke_key(F::InitKey)?;
         let wrapping_key = reader.point(F::WrappingKey)?;
 
         let role_len = usize::try_from(reader.u32(F::Role)?).map_err(|_| E::RoleUnknown)?;
@@ -410,6 +421,26 @@ impl<'a> Reader<'a> {
 
     fn u32(&mut self, field: LeafAttestationField) -> Result<u32, LeafAttestationDecodeError> {
         self.array::<4>(field).map(u32::from_be_bytes)
+    }
+
+    fn composite_key(
+        &mut self,
+        field: LeafAttestationField,
+    ) -> Result<[u8; SIGNATURE_KEY_LEN], LeafAttestationDecodeError> {
+        let bytes = self.array::<SIGNATURE_KEY_LEN>(field)?;
+        scp_crypto::composite::CompositePublicKey::from_bytes(&bytes)
+            .map_err(|_| LeafAttestationDecodeError::InvalidPoint { field })?;
+        Ok(bytes)
+    }
+
+    fn hpke_key(
+        &mut self,
+        field: LeafAttestationField,
+    ) -> Result<[u8; HPKE_KEY_LEN], LeafAttestationDecodeError> {
+        let bytes = self.array::<HPKE_KEY_LEN>(field)?;
+        scp_crypto::mlkem1024p384::MlKem1024P384PublicKey::from_bytes(&bytes)
+            .map_err(|_| LeafAttestationDecodeError::InvalidPoint { field })?;
+        Ok(bytes)
     }
 
     fn point(

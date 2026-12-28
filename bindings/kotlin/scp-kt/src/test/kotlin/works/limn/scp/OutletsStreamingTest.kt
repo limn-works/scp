@@ -320,9 +320,13 @@ class CreditTest {
     }
 
     @Test
-    fun `InvalidGrant and StreamAlreadyClosed are protocol-class`() {
-        assertTrue(InvalidGrant("x") is OutletProtocolException)
-        assertTrue(StreamAlreadyClosed("x") is OutletProtocolException)
+    fun `InvalidGrant is input-class and StreamAlreadyClosed is protocol-class`() {
+        val grant: OutletError = InvalidGrant(0u)
+        assertTrue(grant is OutletInputError)
+        assertEquals(OutletErrorClass.INPUT, grant.errorClass)
+        val closed: OutletError = StreamAlreadyClosed("x")
+        assertTrue(closed is OutletProtocolError)
+        assertEquals("protocol.stream-already-closed", closed.slug)
     }
 }
 
@@ -422,11 +426,11 @@ class StreamingTest {
         }
 
     @Test
-    fun `stream without End raises OutletProtocolException`() =
+    fun `stream without End raises OutletProtocolError`() =
         runTest {
             val native = FakeNative(listOf(dataChunk(0, obj("n", 1))))
             val handle = invoke(native)
-            assertFailsWith<OutletProtocolException> { handle.aggregate() }
+            assertFailsWith<OutletProtocolError> { handle.aggregate() }
         }
 
     @Test
@@ -513,7 +517,7 @@ class SharedDrainTest {
             native.firstPollStarted.await()
 
             // Second CONCURRENT driver: the shared drain is single-consumer.
-            assertFailsWith<OutletProtocolException> { handle.asFlow().first() }
+            assertFailsWith<OutletProtocolError> { handle.asFlow().first() }
 
             gate.complete(Unit)
             job.join()
@@ -703,8 +707,8 @@ class BridgeErrorTranslationTest {
 
 class ChunkParsingTest {
     @Test
-    fun `malformed chunk raises ScpException Outlet`() {
-        assertFailsWith<ScpException.Outlet> {
+    fun `malformed chunk raises OutletProtocolError`() {
+        assertFailsWith<OutletProtocolError> {
             OutletStreamChunk.fromBridgeBytes("not json".encodeToByteArray())
         }
     }

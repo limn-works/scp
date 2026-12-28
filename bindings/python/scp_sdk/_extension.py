@@ -34,7 +34,7 @@ import importlib.util
 import os
 from typing import Any
 
-from scp_sdk.errors import ValidationError, _native_error_to_sdk
+from scp_sdk.errors import ValidationError, _bridge_cause, _native_error_to_sdk
 
 #: Import path maturin installs the compiled extension at (see pyproject.toml
 #: ``module-name``).
@@ -143,9 +143,14 @@ def _translating(value: Any, root: type[Exception]) -> Any:
     are, so ``isinstance`` checks, constructors and data reads see the native
     object. A call through the wrapper that raises an instance of ``root``,
     the extension's root exception, raises the SDK class
-    :func:`~scp_sdk.errors._native_error_to_sdk` selects, chained to the native
-    exception. Any other exception, such as a ``TypeError`` for a wrong
-    argument or an exception a Python callback raised, passes unchanged.
+    :func:`~scp_sdk.errors._native_error_to_sdk` selects. Its ``__cause__`` is
+    the native exception only when that exception holds no email and no DID
+    (:func:`~scp_sdk.errors._bridge_cause`), and it is raised outside the
+    ``except`` block, so ``__context__`` never holds the native exception
+    either: the SDK error's chain carries no text the redactor removed
+    (``.docs/standards/sdk-common.md``, outlet error contract). Any other
+    exception, such as a ``TypeError`` for a wrong argument or an exception a
+    Python callback raised, passes unchanged.
     """
     if isinstance(value, type) or not callable(value):
         return value
@@ -155,7 +160,9 @@ def _translating(value: Any, root: type[Exception]) -> Any:
         try:
             return value(*args, **kwargs)
         except root as exc:
-            raise _native_error_to_sdk(exc) from exc
+            translated = _native_error_to_sdk(exc)
+            cause = _bridge_cause(exc)
+        raise translated from cause
 
     return call
 

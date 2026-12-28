@@ -71,7 +71,7 @@ pub enum DeviceAttestationPlatform {
 /// are private, and the accessors read them.
 ///
 /// ```compile_fail,E0451
-/// # use scp_protocol::trust::device_attestation::{
+/// # use scp_participant::trust::device_attestation::{
 /// #     DeviceAttestationPlatform, VerifiedDeviceAttestation,
 /// # };
 /// let forged = VerifiedDeviceAttestation {
@@ -86,7 +86,7 @@ pub enum DeviceAttestationPlatform {
 /// struct literal above fails on field privacy alone.
 ///
 /// ```
-/// # use scp_protocol::trust::device_attestation::{
+/// # use scp_participant::trust::device_attestation::{
 /// #     DeviceAttestationPlatform, VerifiedDeviceAttestation,
 /// # };
 /// fn read(v: &VerifiedDeviceAttestation) -> (DeviceAttestationPlatform, &str, [u8; 32], u64) {

@@ -17,8 +17,8 @@
 
 use std::sync::Arc;
 
+use crate::leaf_key::LeafSigner;
 use openmls::prelude::*;
-use openmls_basic_credential::SignatureKeyPair;
 use scp_clock::Clock;
 
 use crate::InMemoryMlsProvider;
@@ -44,7 +44,7 @@ pub struct KeyPackageEntry {
     /// key material stored in the provider.
     pub bundle: KeyPackageBundle,
     /// The P-256 signing key pair associated with this key package.
-    pub signer: SignatureKeyPair,
+    pub signer: LeafSigner,
     /// The MLS provider holding the cryptographic state for this key package.
     pub provider: InMemoryMlsProvider,
 }
@@ -183,7 +183,7 @@ impl KeyPackageBuffer {
     /// Generates key packages until the buffer reaches `min_buffer` size.
     ///
     /// Each generated key package uses the buffer's credential and the SCP
-    /// ciphersuite (`MLS_128_DHKEMP256_AES128GCM_SHA256_P256`).
+    /// ciphersuite (`0xF014`, [`crate::group::SCP_CIPHERSUITE`]).
     ///
     /// # Errors
     ///

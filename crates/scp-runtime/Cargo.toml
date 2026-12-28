@@ -65,7 +65,6 @@ tempfile = "3"
 # The context host tests pass the connection fence their sealed stores open
 # under (`context::host::testing::TestStoreHost`).
 scp-sqlite-pools = { path = "../scp-sqlite-pools" }
-openmls_basic_credential = { workspace = true, features = ["test-utils"] }
 metrics-util = "0.19"
 arc-swap = { workspace = true }
 async-trait = { workspace = true }

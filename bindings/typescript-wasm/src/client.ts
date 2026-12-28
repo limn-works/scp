@@ -277,6 +277,9 @@ export class ScpBrowserClient implements Disposable {
    * automatically, use {@link connect} instead.
    *
    * Requires {@link initScp} to have completed.
+   *
+   * @throws {StorageError} `SCP-STORAGE-8018` when another client holds
+   * `options.storage`; close that client first.
    */
   static create(options: ScpBrowserClientCreateOptions): ScpBrowserClient {
     assertInitialized();
@@ -296,11 +299,10 @@ export class ScpBrowserClient implements Disposable {
         "SCP-VALID-7026",
       );
     }
-    const inner = new WasmScpClient(
-      options.custody,
-      options.storage,
-      options.socket,
-      options.nodeSockets,
+    // A store another client holds refuses the build with `SCP-STORAGE-8018`.
+    const inner = call(
+      () =>
+        new WasmScpClient(options.custody, options.storage, options.socket, options.nodeSockets),
     );
     return new ScpBrowserClient(inner);
   }
@@ -329,7 +331,15 @@ export class ScpBrowserClient implements Disposable {
       options.createWebSocket ? { createWebSocket: options.createWebSocket } : {},
     );
     // Phase 2: the wasm client over the socket-as-JsSocket.
-    const inner = new WasmScpClient(options.custody, options.storage, socket, nodeSockets);
+    let inner: WasmScpClient;
+    try {
+      inner = new WasmScpClient(options.custody, options.storage, socket, nodeSockets);
+    } catch (e) {
+      // A store another client holds refuses the build with `SCP-STORAGE-8018`;
+      // the transport built for it closes.
+      socket.close();
+      throw mapBridgeError(e);
+    }
     const client = new ScpBrowserClient(inner, socket, nodeSockets);
     // The handlers hold the client weakly: an open node socket keeps its
     // handlers alive, and they must not keep a dropped client alive.
@@ -439,6 +449,10 @@ export class ScpBrowserClient implements Disposable {
    * @throws {ContextError} `SCP-CTX-2158` while another refresh runs.
    * @throws {ContextError} `SCP-CTX-2159` once the client is closed.
    * @throws {StorageError} `SCP-STORAGE-8010` when the list cannot be persisted.
+   * @throws {StorageError} `SCP-STORAGE-8017` when the stored node list is not
+   *   the one this client last read or wrote, which only a store that admits a
+   *   second holder lets happen; the client then holds the stored list, and its
+   *   next refresh starts from it.
    */
   async refreshNodeList(): Promise<NodeListRefresh | null> {
     let report: WasmNodeListRefresh | null;
@@ -593,8 +607,11 @@ export class ScpBrowserClient implements Disposable {
    * every node socket is closed through the port, and every later refresh
    * rejects with `SCP-CTX-2159`. A client built by {@link connect} also
    * detaches its node-socket port's handlers and closes its managed relay
-   * transport. Does not destroy context state — use {@link closeContext} for
-   * that. Closing twice does nothing more; `using` calls it on scope exit.
+   * transport. The close gives the client's storage back, so another client
+   * can be built over it (`17-persistence-and-storage.md` §17.6), and every
+   * later call that reads or writes the store throws `SCP-CTX-2159`. Does not
+   * destroy context state — use {@link closeContext} for that. Closing twice
+   * does nothing more; `using` calls it on scope exit.
    */
   close(): void {
     this.#inner.close();

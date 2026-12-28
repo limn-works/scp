@@ -55,13 +55,14 @@ from scp_sdk.errors import (
     ContextError,
     InvalidGrant,
     OutletError,
-    ProtocolError,
+    OutletProtocolError,
     ScpError,
     StreamAlreadyClosed,
     StreamGap,
     ValidationError,
     _bridge_cause,
     _coded_bridge_error,
+    _outlet_error_for_code,
     _require_type,
     _saga_terminal_from_bridge,
 )
@@ -96,7 +97,12 @@ def _translate_bridge_error(exc: Exception) -> Exception:
     passed through, so a money-moving rejection (e.g. a non-invoker
     grant/cancel/recover) surfaces ``.code == "SCP-PERM-3001"`` rather than the
     receiving SDK class's generic default. An unbracketed bridge message carries
-    no recoverable code, so the SDK class default applies. An SDK
+    no recoverable code, so the SDK class default applies. A code in
+    ``SCP-OUTLET-6100..6179`` builds the spec 05 §5.4.4 class subclass only
+    when the whole bridge text is ``[<code>] <class>: <slug>``, and the generic
+    :class:`~scp_sdk.errors.OutletError` otherwise, as
+    :func:`~scp_sdk.errors._coded_bridge_error` does.
+    An SDK
     :class:`~scp_sdk.errors.ScpError`, which :mod:`scp_sdk._extension` has
     already translated, is returned as it is.
     """
@@ -106,6 +112,11 @@ def _translate_bridge_error(exc: Exception) -> Exception:
     message = str(exc)
     match = _LEADING_BRIDGE_CODE.match(message)
     code = match.group(1) if match is not None else None
+    if code is not None:
+        # A spec 05 §5.4.4 outlet code builds its class subclass.
+        classed = _outlet_error_for_code(message, message, code)
+        if classed is not None:
+            return classed
     return sdk_cls(message, code)
 
 
@@ -733,24 +744,24 @@ class OutletStreamChunk:
         """Parse the JSON-serialized ``OutletStreamChunk`` returned by
         ``outlet_stream_poll_next``.
 
-        Raises :class:`~scp_sdk.errors.OutletError` if the bytes are not a
+        Raises :class:`~scp_sdk.errors.OutletProtocolError` if the bytes are not a
         well-formed chunk (a bridge/transport invariant violation).
         """
         try:
             obj = json.loads(raw)
         except (ValueError, TypeError) as exc:
-            raise OutletError(
+            raise OutletProtocolError(
                 f"malformed outlet stream chunk from bridge: {exc}",
                 code="SCP-OUTLET-6100",
             ) from exc
         if not isinstance(obj, dict):
-            raise OutletError(
+            raise OutletProtocolError(
                 "malformed outlet stream chunk from bridge: expected an object",
                 code="SCP-OUTLET-6100",
             )
         payload = obj.get("payload")
         if not isinstance(payload, dict) or "@type" not in payload:
-            raise OutletError(
+            raise OutletProtocolError(
                 "malformed outlet stream chunk from bridge: missing payload/@type",
                 code="SCP-OUTLET-6100",
             )
@@ -840,7 +851,7 @@ class InvocationHandle:
 
     A stream has a single consumer: draining it from two coroutines
     concurrently (e.g. two ``async for`` loops, or ``await`` racing iteration)
-    raises :class:`~scp_sdk.errors.ProtocolError` on the second driver rather
+    raises :class:`~scp_sdk.errors.OutletProtocolError` on the second driver rather
     than silently splitting the chunk sequence between them.
 
     Two control-plane methods extend the handle:
@@ -935,7 +946,7 @@ class InvocationHandle:
         if self._closed:
             raise StopAsyncIteration
         if self._draining:
-            raise ProtocolError(
+            raise OutletProtocolError(
                 "InvocationHandle is already being drained by another consumer; "
                 "an outlet stream has a single shared drain — do not iterate or "
                 "await it from two coroutines concurrently",
@@ -989,10 +1000,7 @@ class InvocationHandle:
                         execution_time_ms=int(chunk.payload.get("execution_time_ms", 0)),
                     )
                 elif chunk.kind == "error":
-                    self._error = OutletError(
-                        str(chunk.payload.get("message", "outlet stream error")),
-                        code=str(chunk.payload.get("code", "SCP-OUTLET-6000")),
-                    )
+                    self._error = _terminal_chunk_error(chunk.payload)
             return chunk
         finally:
             self._draining = False
@@ -1007,7 +1015,7 @@ class InvocationHandle:
         full iteration), the captured :class:`Aggregate` is returned without
         re-draining. A terminal ``Error`` chunk raises the typed
         :class:`~scp_sdk.errors.OutletError` it carried; a stream that ends
-        without an ``End`` chunk raises :class:`~scp_sdk.errors.ProtocolError`.
+        without an ``End`` chunk raises :class:`~scp_sdk.errors.OutletProtocolError`.
 
         The returned ``value`` matches the outlet's ``aggregate_schema``:
         conformance is enforced executor-side at ``End`` emission (§5.4.5), so
@@ -1022,7 +1030,7 @@ class InvocationHandle:
         if self._error is not None:
             raise self._error
         if self._aggregate is None:
-            raise ProtocolError(
+            raise OutletProtocolError(
                 "outlet stream closed without an End chunk",
                 code="SCP-OUTLET-6100",
             )
@@ -1115,6 +1123,22 @@ def _as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _terminal_chunk_error(payload: dict[str, Any]) -> OutletError:
+    """The SDK error a terminal ``Error`` chunk carries (§5.4.5).
+
+    The chunk's message goes through the one bridge-text rule
+    (``.docs/standards/sdk-common.md``, outlet error contract): a code in
+    ``SCP-OUTLET-6100..6179`` builds the spec 05 §5.4.4 class subclass only
+    when the message is exactly ``[<code>] <class>: <slug>``. An operator
+    message, and any code outside that range, builds the generic
+    :class:`~scp_sdk.errors.OutletError`, with its message redacted.
+    """
+    message = str(payload.get("message", "outlet stream error"))
+    code = str(payload.get("code", "SCP-OUTLET-6000"))
+    classed = _outlet_error_for_code(message, message, code)
+    return classed if classed is not None else OutletError(message, code=code)
+
+
 #: The code a malformed bridge reply carries: a ``Protocol``-class outlet
 #: violation (spec 05 §5.4.4).
 _PROTOCOL_VIOLATION_CODE: Final = "SCP-OUTLET-6100"
@@ -1195,18 +1219,18 @@ def _parse_input_json(input_json: object, where: str) -> dict[str, Any]:
 
 def _id_from_bridge(make: Callable[[str], _T], raw: object, what: str) -> _T:
     """Wrap a bridge-returned id in its SDK type, refusing an empty or
-    non-string value with :class:`~scp_sdk.errors.ProtocolError`
+    non-string value with :class:`~scp_sdk.errors.OutletProtocolError`
     ``SCP-OUTLET-6100``."""
     if not isinstance(raw, str) or raw == "":
-        raise ProtocolError(
+        raise OutletProtocolError(
             f"the bridge returned {what} {raw!r}; expected a non-empty string",
             code=_PROTOCOL_VIOLATION_CODE,
         )
     return make(raw)
 
 
-def _malformed_terms(detail: str) -> ProtocolError:
-    return ProtocolError(
+def _malformed_terms(detail: str) -> OutletProtocolError:
+    return OutletProtocolError(
         f"malformed outlet registration terms from bridge: {detail}",
         code=_PROTOCOL_VIOLATION_CODE,
     )
@@ -1224,7 +1248,7 @@ def _parse_registered_at(value: object) -> int:
 
     Accepts only ASCII digits with no sign and no leading zero except
     ``"0"``, at most ``2**64 - 1``; anything else raises
-    :class:`~scp_sdk.errors.ProtocolError` ``SCP-OUTLET-6100``.
+    :class:`~scp_sdk.errors.OutletProtocolError` ``SCP-OUTLET-6100``.
     """
     if not isinstance(value, str) or _DECIMAL_U64.fullmatch(value) is None:
         raise _malformed_terms(f"'registered_at' must be a decimal string, got {value!r}")
@@ -1244,7 +1268,7 @@ class RegisteredOutlet:
     named fields are read from it. ``terms["registered_at"]`` holds the same
     parsed ``int`` as :attr:`registered_at`, not the bridge's decimal string.
     A field missing or mistyped in the JSON
-    raises :class:`~scp_sdk.errors.ProtocolError` (``SCP-OUTLET-6100``),
+    raises :class:`~scp_sdk.errors.OutletProtocolError` (``SCP-OUTLET-6100``),
     never a default.
     """
 
@@ -1881,7 +1905,7 @@ class StreamingSagaHandle:
     ``ContextError`` for an unknown / evicted ``saga_id`` on a poll.
 
     A stream has a single consumer: draining it from two coroutines
-    concurrently raises :class:`~scp_sdk.errors.ProtocolError` on the second
+    concurrently raises :class:`~scp_sdk.errors.OutletProtocolError` on the second
     driver rather than silently splitting the chunk sequence.
     """
 
@@ -1971,7 +1995,7 @@ class StreamingSagaHandle:
         if self._closed:
             raise StopAsyncIteration
         if self._draining:
-            raise ProtocolError(
+            raise OutletProtocolError(
                 "StreamingSagaHandle is already being drained by another consumer; "
                 "a cross-context streaming saga has a single shared drain — do not "
                 "iterate or await it from two coroutines concurrently",
@@ -2017,10 +2041,7 @@ class StreamingSagaHandle:
                         execution_time_ms=int(chunk.payload.get("execution_time_ms", 0)),
                     )
                 elif chunk.kind == "error":
-                    self._error = OutletError(
-                        str(chunk.payload.get("message", "outlet stream error")),
-                        code=str(chunk.payload.get("code", "SCP-OUTLET-6000")),
-                    )
+                    self._error = _terminal_chunk_error(chunk.payload)
             return chunk
         finally:
             self._draining = False
@@ -2036,7 +2057,7 @@ class StreamingSagaHandle:
         re-draining. A terminal ``Error`` chunk raises the typed
         :class:`~scp_sdk.errors.OutletError` it carried; a stream that ends
         without an ``End`` chunk (an abnormal sender-drop) raises
-        :class:`~scp_sdk.errors.ProtocolError`.
+        :class:`~scp_sdk.errors.OutletProtocolError`.
         """
         while not self._closed:
             try:
@@ -2046,7 +2067,7 @@ class StreamingSagaHandle:
         if self._error is not None:
             raise self._error
         if self._aggregate is None:
-            raise ProtocolError(
+            raise OutletProtocolError(
                 "cross-context streaming saga closed without an End chunk",
                 code="SCP-OUTLET-6100",
             )

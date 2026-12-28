@@ -185,7 +185,8 @@ pub enum ClientError {
     /// will ever see, permanently forking this member's Merkle root from the
     /// group's. Every operation that would advance or expose the diverged state
     /// therefore refuses it. There are two mutually-exclusive terminal paths:
-    /// - **RECOVER** — discard this client and build a fresh one via
+    /// - **RECOVER** — close or drop this client, which gives its store back,
+    ///   and build a fresh one via
     ///   [`ScpClient::new`](crate::ScpClient::new) over the same storage; restore
     ///   rebuilds the context from its last *durable* snapshot, unpoisoned by
     ///   construction. The durable snapshot is preserved.
@@ -213,6 +214,34 @@ pub enum ClientError {
         /// The id of the diverged context.
         context_id: String,
     },
+
+    /// A conditional write ([`Storage::put_if`](crate::Storage::put_if)) was
+    /// refused: the record under the named key is not the one this client
+    /// last read or wrote, which only an adapter that admits a second holder
+    /// lets happen (`17-persistence-and-storage.md` §17.6, "Browser Clients
+    /// Run Storage In-Process"). The store keeps the stored value. A refused
+    /// context snapshot, read-mark or pending-join write also **poisons** the
+    /// context ([`ClientError::ContextPoisoned`]), and a client built over
+    /// the store after this one closes restores the stored snapshot; a
+    /// refused node-list write leaves the reader holding the stored state.
+    ///
+    /// Surfaced as `SCP-STORAGE-8017`.
+    #[error("another holder of the store wrote '{key}' after this client read it")]
+    StorageSuperseded {
+        /// The storage key whose write was refused.
+        key: String,
+    },
+
+    /// Another holder holds the client's store ([`Storage::claim`](crate::Storage::claim)
+    /// answered [`Claim::Held`](crate::Claim::Held)): another client over the
+    /// same store, or, for a browser store, another tab or worker over the
+    /// same database (`17-persistence-and-storage.md` §17.6, "Browser Clients
+    /// Run Storage In-Process"). No client is built, so this holder reads and
+    /// writes nothing.
+    ///
+    /// Surfaced as `SCP-STORAGE-8018`.
+    #[error("another holder holds this client's store")]
+    StoreHeld,
 
     /// The build's `NODE_LIST_POINTER` breaks a bootstrap rule of
     /// `09-security-model.md` §9.6.3 "The record", or its
@@ -246,6 +275,7 @@ impl From<NodeListReadError> for ClientError {
                 Self::ReleasePointerRefused(refusal)
             }
             NodeListReadError::Closed => Self::ClientClosed,
+            NodeListReadError::Superseded(key) => Self::StorageSuperseded { key },
         }
     }
 }

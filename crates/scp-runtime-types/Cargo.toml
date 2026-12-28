@@ -23,7 +23,6 @@ testing = ["scp-crypto/testing", "scp-protocol/testing", "scp-platform/testing",
 [dependencies]
 openmls = { workspace = true }
 openmls_traits = { workspace = true }
-openmls_basic_credential = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

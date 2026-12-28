@@ -1,0 +1,40 @@
+# SCP's copy of openmls_traits 0.6.0 at openmls commit
+# be248d4b1306d87a641ce24ed0ffcab2b27967f6 (the commit the root Cargo.toml pins).
+# `src/types.rs` adds SCP's MLS suite
+# `SCP_256_MLKEM1024P384_AES256GCM_SHA384_MLDSA87P384` (`0xF014`), the TLS
+# signature scheme `MLDSA87_ECDSA_P384` (`0xFE14`) that suite signs with, and
+# lists the `MlKem1024P384` HPKE KEM (`0x0051`) without the draft feature
+# (ADR-073 decision 10 and Consequences; `09-security-model.md` §9.5). This file writes out the
+# four values upstream inherits from its workspace, and `LICENSE` is upstream's
+# root licence. `SCP-COPY.md` names the upstream checksums and holds the whole
+# difference. The root `[workspace]` excludes `vendor/`, so this crate inherits
+# nothing from SCP's workspace.
+[package]
+name = "openmls_traits"
+version = "0.6.0"
+authors = ["OpenMLS Authors"]
+edition = "2021"
+rust-version = "1.94.0"
+description = "Traits used by OpenMLS"
+license = "MIT"
+documentation = "https://docs.rs/openmls_traits"
+repository = "https://github.com/openmls/openmls/tree/main/traits"
+readme = "README.md"
+
+[lib]
+path = "src/traits.rs"
+
+[features]
+# The storage traits are sync by default. `async` switches them to async.
+async = []
+test-utils = []
+crypto-debug = [] # ☣️ Enable logging of sensitive cryptographic information
+extensions-draft = []
+draft-ietf-mls-pq-ciphersuites = []
+virtual-clients-draft = ["extensions-draft"]
+targeted-messages-draft = []
+
+[dependencies]
+serde = { version = "^1.0", features = ["derive"] }
+tls_codec = { version = "0.5", features = ["derive", "serde", "mls"] }
+maybe-async = "0.2.11"

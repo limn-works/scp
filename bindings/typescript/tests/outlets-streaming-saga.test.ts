@@ -22,7 +22,7 @@ import type { Context } from "../src/context";
 import {
   ContextError,
   OutletError,
-  ProtocolError,
+  OutletProtocolError,
   SagaAbortedError,
   StreamGap,
   UcanPermissionError,
@@ -327,7 +327,7 @@ describe("StreamingSagaHandle — terminals", () => {
     const fake = new FakeSagaNative([data(0, {})]); // no End, then null
     const handle = openSaga(fake);
     const err = await handle.aggregate().catch((e) => e);
-    expect(err).toBeInstanceOf(ProtocolError);
+    expect(err).toBeInstanceOf(OutletProtocolError);
   });
 });
 
@@ -336,7 +336,7 @@ describe("StreamingSagaHandle — terminals", () => {
 // ---------------------------------------------------------------------------
 
 describe("StreamingSagaHandle — single consumer + validation", () => {
-  it("rejects a second concurrent drain with ProtocolError", async () => {
+  it("rejects a second concurrent drain with OutletProtocolError", async () => {
     // A poll that never resolves keeps the first drain in-flight so the second
     // observes the #draining guard.
     const fake = new FakeSagaNative([]);
@@ -351,7 +351,7 @@ describe("StreamingSagaHandle — single consumer + validation", () => {
     const handle = openSaga(fake);
     const first = handle.next();
     const second = await handle.next().catch((e) => e);
-    expect(second).toBeInstanceOf(ProtocolError);
+    expect(second).toBeInstanceOf(OutletProtocolError);
     release();
     await first;
   });

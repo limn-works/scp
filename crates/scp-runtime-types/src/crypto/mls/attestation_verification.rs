@@ -176,7 +176,20 @@ mod tests {
         calls.try_iter().collect()
     }
 
-    /// A fresh 65-byte uncompressed P-256 point for a leaf key position.
+    /// A fresh 2,689-byte composite leaf signature key.
+    fn fresh_signature_key() -> [u8; scp_mls::LEAF_SIGNATURE_KEY_LEN] {
+        *scp_mls::LeafSigner::generate().unwrap().public()
+    }
+
+    /// A fresh 1,665-byte MLKEM1024-P384 HPKE public key.
+    fn fresh_hpke_key() -> [u8; scp_crypto::mlkem1024p384::PUBLIC_KEY_LEN] {
+        *scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey::generate()
+            .unwrap()
+            .public_key()
+            .as_bytes()
+    }
+
+    /// A fresh 65-byte uncompressed P-256 point for the wrapping key.
     fn fresh_leaf() -> [u8; 65] {
         scp_crypto::p256::P256SecretKey::from_seed(
             scp_crypto::p256::SeedLabel::TestVectorKey,
@@ -206,7 +219,12 @@ mod tests {
         attestation_role: SigningKeyId,
         key: &SigningKey,
     ) -> Fx {
-        let (sig, enc, wrapping, init) = (fresh_leaf(), fresh_leaf(), fresh_leaf(), fresh_leaf());
+        let (sig, enc, wrapping, init) = (
+            fresh_signature_key(),
+            fresh_hpke_key(),
+            fresh_leaf(),
+            fresh_hpke_key(),
+        );
         let mut att = KeyPackageAttestation {
             did: did.to_owned(),
             leaf_signature_key: sig,

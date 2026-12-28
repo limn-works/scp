@@ -1162,24 +1162,23 @@ mod operations {
             mls_storage(),
             crate::test_support::test_domain_handlers(),
         );
-        let (_reservation, kp) = sup
-            .reserve_key_package(DID::from(did), &signer(did))
+        let (_reservation, kp) = Box::pin(sup.reserve_key_package(DID::from(did), &signer(did)))
             .await
             .expect("reserve a key package");
         kp
     }
 
     async fn invite(node: &Node, did: &str) {
-        node.sup
-            .invite_member(
-                node.ctx.clone(),
-                DID::from(ALICE),
-                DID::from(did),
-                key_package(did).await,
-                &signer(ALICE),
-            )
-            .await
-            .expect("alice adds the member");
+        let key_package = Box::pin(key_package(did)).await;
+        Box::pin(node.sup.invite_member(
+            node.ctx.clone(),
+            DID::from(ALICE),
+            DID::from(did),
+            key_package,
+            &signer(ALICE),
+        ))
+        .await
+        .expect("alice adds the member");
     }
 
     /// Alice's node with Bob and Carol added while the relay was up, every

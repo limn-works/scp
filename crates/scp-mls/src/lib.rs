@@ -17,8 +17,9 @@
 //!
 //! # Ciphersuite
 //!
-//! All groups use `MLS_128_DHKEMP256_AES128GCM_SHA256_P256` (no
-//! ciphersuite negotiation). See ADR-001 for the rationale.
+//! All groups use SCP's own suite
+//! `SCP_256_MLKEM1024P384_AES256GCM_SHA384_MLDSA87P384` (`0xF014`), with no
+//! ciphersuite negotiation (09 §9.5). See ADR-001 and ADR-073 decision 10.
 //!
 //! # Modules
 //!
@@ -30,7 +31,7 @@
 //! - [`ratchet`] — Update proposals and MLS message serialization.
 //! - [`key_package`] — Single-use `KeyPackage` buffer management.
 //! - [`key_position_commit`] — Commits a member's `KeyHistoryAdvance`s, packed
-//!   to the smallest blob size among its nodes (spec 09 §9.7.1).
+//!   within the two per-Commit limits (spec 09 §9.7.1).
 //! - [`lifetime`] — `KeyPackage` `Lifetime` minting/validation via the injected
 //!   [`scp_clock::Clock`] (ADR-057 Prereq-1).
 //! - [`wrapping_extension`] — `scp_wrapping_key` `LeafNode` extension helpers.
@@ -78,6 +79,7 @@ pub mod capability_checks;
 pub mod context_extension;
 pub mod convergent_timestamp;
 pub mod credential;
+pub mod crypto_provider;
 pub mod encrypt;
 pub mod epoch_grace;
 pub mod error;
@@ -89,6 +91,7 @@ pub mod key_position_commit;
 pub mod keypackage_attestation;
 pub mod leaf_attestation;
 pub mod leaf_checks;
+pub mod leaf_key;
 pub mod leaf_map_store;
 mod leaf_signer;
 pub mod lifetime;
@@ -142,20 +145,20 @@ pub use leaf_checks::{
 pub use context_extension::{
     extract_context_params, group_context_extensions, make_context_params_extension,
 };
+pub use crypto_provider::ScpMlsCrypto;
 pub use group::{
     AddMemberResult, PendingSigners, RemoveMemberResult, SCP_CIPHERSUITE, ScpMlsGroup, add_member,
-    add_member_with_convergent_timestamp, check_p256_signer, create_group,
-    create_group_with_context, destroy_group, generate_key_package,
-    generate_key_package_with_context_params, join_group, key_package_in_did, remove_member,
-    require_scp_ciphersuite,
+    add_member_with_convergent_timestamp, create_group, create_group_with_context, destroy_group,
+    generate_key_package, generate_key_package_with_context_params, join_group, key_package_in_did,
+    remove_member, require_key_package_suite, require_scp_ciphersuite,
 };
+pub use leaf_key::{LEAF_SIGNATURE_KEY_LEN, LEAF_SIGNATURE_SCHEME, LeafSigner};
 pub use lifetime::{
     KEY_PACKAGE_LIFETIME_MARGIN_SECS, KEY_PACKAGE_LIFETIME_MAX_RANGE_SECS,
     KEY_PACKAGE_LIFETIME_SECS, KEY_PACKAGE_MIN_NOT_BEFORE_AGE_SECS,
     KEY_PACKAGE_MIN_REMAINING_LIFETIME_SECS, key_package_lifetime, validate_key_package_lifetime,
     validate_key_package_lifetime_for_add,
 };
-pub use openmls_basic_credential::SignatureKeyPair;
 // The snapshot STRUCTS (`MlsGroupSnapshot`, `PendingJoinSnapshot`) are NOT
 // re-exported: they have private fields, no public constructor, and appear in no
 // public signature (serde reaches them through the free fns / methods, which does

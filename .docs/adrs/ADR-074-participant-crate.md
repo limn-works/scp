@@ -1,6 +1,6 @@
 # ADR-074: One Participant's Own Judgments Live in scp-participant
 
-**Status:** Proposed 2026-12-28. Alec wrote "I explicitly told you that every second counts." about build-time savings that had been set aside, this split among them. Asked how the split is delimited, he wrote "Create a clear semantic name that makes it obvious what goes into which crate". The name and the rule below are Claude's answer to that.
+**Status:** Accepted 2026-12-28. Alec wrote "I explicitly told you that every second counts." about build-time savings that had been set aside, this split among them. Asked how the split is delimited, he wrote "Create a clear semantic name that makes it obvious what goes into which crate". The name and the rule below are Claude's answer to that. He then chose "Approve and merge when green" for the pull request and its two enforcement changes, the permitted-crate entry and the public `current_active`.
 
 ## Context
 

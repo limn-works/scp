@@ -173,7 +173,7 @@ pub enum DecryptedContent {
 ///
 /// The returned [`MlsMessageOut`] is a fully encrypted MLS message that
 /// includes:
-/// - AES-128-GCM encryption of the plaintext
+/// - AES-256-GCM encryption of the plaintext
 /// - A membership tag HMAC proving the sender holds the current epoch secrets
 /// - An automatically assigned generation number for replay prevention
 ///
@@ -967,7 +967,7 @@ mod tests {
         add_member, add_member_with_convergent_timestamp, create_group, generate_key_package,
         join_group, propose_add_member_bare,
     };
-    use openmls_basic_credential::SignatureKeyPair;
+    use crate::leaf_key::LeafSigner;
     use scp_clock::{Clock, SystemClock, TestClock};
 
     /// The empty governance leaf block every test Commit here carries.
@@ -1224,8 +1224,7 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     fn public_handshake_group() -> ScpMlsGroup {
         let provider = crate::InMemoryMlsProvider::default();
-        let signer =
-            SignatureKeyPair::new(crate::group::SCP_CIPHERSUITE.signature_algorithm()).unwrap();
+        let signer = LeafSigner::new(crate::group::SCP_CIPHERSUITE.signature_algorithm()).unwrap();
         let credential_with_key = CredentialWithKey {
             credential: BasicCredential::new(test_credential("alice").to_bytes().unwrap()).into(),
             signature_key: signer.to_public_vec().into(),
@@ -1785,8 +1784,7 @@ mod tests {
         use crate::lifetime::KEY_PACKAGE_LIFETIME_MAX_RANGE_SECS;
         let real_now = SystemClock.now_secs();
         let provider = crate::provider::InMemoryMlsProvider::default();
-        let signer =
-            SignatureKeyPair::new(crate::group::SCP_CIPHERSUITE.signature_algorithm()).unwrap();
+        let signer = LeafSigner::new(crate::group::SCP_CIPHERSUITE.signature_algorithm()).unwrap();
         let cwk = CredentialWithKey {
             credential: BasicCredential::new(test_credential("carol").to_bytes().unwrap()).into(),
             signature_key: signer.to_public_vec().into(),

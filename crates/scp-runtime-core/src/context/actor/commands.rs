@@ -2997,6 +2997,11 @@ pub struct PreparedBFields {
     /// ungated outlet. The streaming open builds its §7.3.8 check and counter
     /// reservation from it (spec 06 §6.2.0.1, the streaming paragraph).
     pub caveat_binding: Option<scp_protocol::trust::caveats::InvocationCaveatBinding>,
+    /// The caller's stems, `outlet_query:{id}` and `outlet_call:{id}`, on the
+    /// target outlet as Prepare-B established them. The caller's wrap of an
+    /// outlet error the target returns reads them for the query-oracle
+    /// collapse (spec 05 §5.4.4 "Cross-context wrapping").
+    pub stem_holding: scp_protocol::context::outlets::errors::OutletStemHolding,
 }
 
 /// Carrier for a §6.2.4 saga POLICY rejection that rides the Prepare-phase

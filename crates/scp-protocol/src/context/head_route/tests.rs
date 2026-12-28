@@ -499,7 +499,7 @@ fn listed(assignments: &[HostAssignment]) -> TestResult<AssignmentList> {
     Ok(AssignmentList::new(assignments.to_vec())?)
 }
 
-const LEAF_KEY: [u8; 16] = [0xa7; 16];
+const LEAF_KEY: [u8; 32] = [0xa7; 32];
 
 fn build_notice(
     entry: ReceivedChainEntry,
@@ -1524,7 +1524,7 @@ fn close_notice_chunk_opens_under_no_head_route_label() -> TestResult {
 
 /// Spec 25 Vector 112's `entry_digest_3`.
 const VECTOR_112_ENTRY_DIGEST_3: &str =
-    "2a4f1f1e65c4b838d93b2d62c63364d86229de2db5000d25ff0e203560d5a67a";
+    "214185b9004f2fa4da943bb56adaef871474dcb2a06c8c99728ebd87da3a5ead";
 
 /// Spec 25 Vector 101's member operator, "genesis operator member".
 const VECTOR_101_MEMBER: &str = "142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40";
@@ -1567,7 +1567,7 @@ fn head_record_matches_vector_121() -> TestResult {
     assert_eq!(fields.key_state_head, fixture("member genesis head"));
     assert_eq!(
         hex::encode(fields.head_digest()),
-        "05b0648423f5dcc5057697530286113b198cfee8c9b013826d89b80934436792"
+        "d3ea0d36ffb5d336257ef4e3ba6113a58936308006516e327cb9d8e2908fb354"
     );
     assert_eq!(
         record.entry().encode(),
@@ -1664,9 +1664,9 @@ fn mls_opaque(data: &[u8]) -> TestResult<Vec<u8>> {
 
 /// Vector 112's item, rebuilt as the generator builds it from the printed
 /// block body and additional data and the fixtures.
-fn vector_112_item(leaf_key: &[u8; 16]) -> TestResult<Vec<u8>> {
+fn vector_112_item(leaf_key: &[u8; 32]) -> TestResult<Vec<u8>> {
     use aes_gcm::aead::{Aead, Payload};
-    use aes_gcm::{Aes128Gcm, KeyInit, Nonce};
+    use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
     let body = spec_bytes("block body (265 bytes):")?;
     let aad = spec_bytes("block additional data:")?;
     let group_id = spec_bytes("group_id:")?;
@@ -1674,7 +1674,7 @@ fn vector_112_item(leaf_key: &[u8; 16]) -> TestResult<Vec<u8>> {
     plaintext.extend_from_slice(&body);
     plaintext.resize(32_768, 0);
     let nonce = &Sha256::digest(b"SCP test vector governance leaf nonce")[..12];
-    let sealed_block = Aes128Gcm::new(leaf_key.into())
+    let sealed_block = Aes256Gcm::new(leaf_key.into())
         .encrypt(
             Nonce::from_slice(nonce),
             Payload {
@@ -1682,7 +1682,7 @@ fn vector_112_item(leaf_key: &[u8; 16]) -> TestResult<Vec<u8>> {
                 aad: &aad,
             },
         )
-        .map_err(|_| "AES-128-GCM refused the block")?;
+        .map_err(|_| "AES-256-GCM refused the block")?;
     let mut block = b"SCPG\x01".to_vec();
     block.extend_from_slice(nonce);
     block.extend_from_slice(&u32::try_from(sealed_block.len())?.to_be_bytes());
@@ -1711,20 +1711,21 @@ fn vector_112_item(leaf_key: &[u8; 16]) -> TestResult<Vec<u8>> {
 /// and the notice sealed as `0x00 ‖ notice` under CLOSE.
 #[test]
 fn close_notice_matches_vector_112() -> TestResult {
-    let mut leaf_key = Zeroizing::new([0u8; 16]);
-    leaf_key.copy_from_slice(&Sha256::digest(b"SCP test vector governance leaf key")[..16]);
+    let leaf_key = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(
+        b"SCP test vector governance leaf key",
+    )));
     let item = vector_112_item(&leaf_key)?;
     assert_eq!(item.len(), 32_975);
     let mut item_preimage = b"SCP-CONTEXT-ITEM-V1:\x10".to_vec();
     item_preimage.extend_from_slice(&item);
     assert_eq!(
         hex::encode(Sha256::digest(&item_preimage)),
-        "b853b3c143a3a94613bdf6dce0b248a72b0d1b0303f491573553f3eea5665b07"
+        "43cbed597bf2c3c84bbc7067d3816acccfd3a0ad31260b363a82e9a029ea32a1"
     );
     let entry_bytes = spec_bytes("chain entry (430 bytes):")?;
     assert_eq!(
         hex::encode(Sha256::digest(&entry_bytes)),
-        "142be34bc6496671166ba5f74771311628d6d590cff308e6637f290245b34ace"
+        "70d9df3851b65a0d9a4a31b89dd5b3fcf9ce7a782b8e6304e2ee292ffc716bb9"
     );
     let entry = ReceivedChainEntry::decode(&entry_bytes)?;
     assert_eq!(hex::encode(entry.entry_digest()), VECTOR_112_ENTRY_DIGEST_3);
@@ -1740,10 +1741,10 @@ fn close_notice_matches_vector_112() -> TestResult {
         assignments: assignments.clone(),
     })?;
     let bytes = notice.encode();
-    assert_eq!(bytes.len(), 33_841);
+    assert_eq!(bytes.len(), 33_857);
     assert_eq!(
         hex::encode(Sha256::digest(&bytes)),
-        "624e5821d8ca623829baaa6066478628868cca6030b7604fa20f61f434d49252"
+        "2f75a08106057da89f9c856b85303090166ef76d8bd53a14bb6c4d9d223ca773"
     );
     let decoded = CloseNotice::decode(&bytes)?;
     assert_eq!(decoded.entry(), &entry);
@@ -1752,10 +1753,10 @@ fn close_notice_matches_vector_112() -> TestResult {
     assert_eq!(decoded.sender_leaf_index(), 0);
     assert_eq!(decoded.assignments(), &assignments[..]);
     let sealed = sealed_single(SealLabel::Close, "close notice seal salt", &bytes)?;
-    assert_eq!(sealed.len(), 33_890);
+    assert_eq!(sealed.len(), 33_906);
     assert_eq!(
         hex::encode(Sha256::digest(&sealed)),
-        "86052e087d2476878c483a0bb19b2adfae7af6968b9b113bc5cfa1b3fa35aa3d"
+        "cd857b19e84be5479a2b09349bbf65f8224a057bd958854ae655d67ef9747efc"
     );
     Ok(())
 }

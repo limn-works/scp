@@ -128,14 +128,14 @@ const CREDENTIAL_ID_LEN: usize = 32;
 /// type, and a struct literal fails before field privacy applies:
 ///
 /// ```compile_fail,E0603
-/// use scp_protocol::trust::device_attestation::app_attest::AppAttestRoot;
+/// use scp_participant::trust::device_attestation::app_attest::AppAttestRoot;
 /// ```
 ///
 /// The positive control: the parent module is public, so the `use` above
 /// fails on the private `app_attest` module alone.
 ///
 /// ```
-/// use scp_protocol::trust::device_attestation::VerifiedDeviceAttestation;
+/// use scp_participant::trust::device_attestation::VerifiedDeviceAttestation;
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct AppAttestRoot<'a> {

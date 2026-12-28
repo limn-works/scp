@@ -69,6 +69,14 @@ pub enum SagaErrorKind {
         /// The shared context id that forced serialization.
         contended_context: String,
     },
+    /// The target's outlet failed at Commit-B and the saga aborted; the
+    /// caller receives the outlet error its context wrapped (spec 05 §5.4.4
+    /// "Cross-context wrapping"). Each bridge reports it as the outlet error
+    /// a [`scp_core::context::ContextError::Outlet`] reports.
+    OutletFailed {
+        /// The wrapped outlet error.
+        error: Box<scp_protocol::context::outlets::errors::OutletErrorSurface>,
+    },
 }
 
 /// The neutral, bridge-agnostic decomposition of a [`SagaError`] terminal.
@@ -107,6 +115,8 @@ pub struct SagaErrorParts {
 ///   `code = SCP-SAGA-13066`.
 /// - `SupervisorShutDown { message }` → `kind = Aborted { retry_after_ms: None }`,
 ///   `code = SCP-CTX-2138`.
+/// - `OutletFailed { error }` → `kind = OutletFailed { error }`, `code` the
+///   outlet error's own `SCP-OUTLET-*` code.
 #[must_use]
 pub fn decompose_saga_error(err: SagaError) -> SagaErrorParts {
     match err {
@@ -149,7 +159,31 @@ pub fn decompose_saga_error(err: SagaError) -> SagaErrorParts {
             code: codes::CTX_2138.to_owned(),
             message,
         },
+        SagaError::OutletFailed { error } => SagaErrorParts {
+            message: format!("[{}] {}: {}", error.code, error.class.as_wire(), error.slug),
+            code: error.code.clone(),
+            kind: SagaErrorKind::OutletFailed { error },
+        },
     }
+}
+
+/// The outlet error a failed cross-context outlet handler returns.
+///
+/// It is `SCP-OUTLET-6130` `execution.handler-panic`, the error a failed
+/// handler raises on the single-context invocation path. The handler's own text stays on the target's side: a structured outlet
+/// error carries no prose across the context boundary (spec 05 §5.4.4).
+#[must_use]
+pub fn outlet_handler_failure() -> Box<scp_protocol::context::outlets::errors::OutletErrorSurface> {
+    use scp_protocol::context::outlets::error_codes::{
+        CODE_EXECUTION_FAULT, SLUG_EXECUTION_HANDLER_PANIC,
+    };
+    Box::new(
+        scp_protocol::context::outlets::errors::OutletErrorSurface::from_code(
+            CODE_EXECUTION_FAULT,
+            SLUG_EXECUTION_HANDLER_PANIC,
+            None,
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -287,6 +321,39 @@ mod tests {
             parts.kind,
             SagaErrorKind::Busy {
                 contended_context: "ctx-shared-99".to_owned(),
+            }
+        );
+    }
+
+    /// An outlet failure keeps the outlet error's own code and the
+    /// `[<code>] <class>: <slug>` message the SDKs read the class and slug
+    /// from, and carries the wrapped error whole.
+    #[test]
+    fn outlet_failed_keeps_the_outlet_code_and_surface() {
+        use scp_protocol::context::outlets::error_codes::{
+            CODE_EXECUTION_FAULT, SLUG_EXECUTION_HANDLER_PANIC,
+        };
+        use scp_protocol::context::outlets::errors::{
+            OutletErrorSurface, OutletStemHolding, wrap_cross_context_error,
+        };
+        let wrapped = wrap_cross_context_error(
+            &[0xaa; 32],
+            OutletErrorSurface::from_code(CODE_EXECUTION_FAULT, SLUG_EXECUTION_HANDLER_PANIC, None),
+            OutletStemHolding::One,
+            &|_| true,
+        );
+        let parts = decompose_saga_error(SagaError::OutletFailed {
+            error: Box::new(wrapped.clone()),
+        });
+        assert_eq!(parts.code, CODE_EXECUTION_FAULT);
+        assert_eq!(
+            parts.message,
+            format!("[{CODE_EXECUTION_FAULT}] execution: {SLUG_EXECUTION_HANDLER_PANIC}")
+        );
+        assert_eq!(
+            parts.kind,
+            SagaErrorKind::OutletFailed {
+                error: Box::new(wrapped),
             }
         );
     }

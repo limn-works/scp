@@ -150,7 +150,7 @@ final class OutletNamespaceTests: XCTestCase {
 
     /// A terms JSON with a missing or mistyped field, or a `registered_at`
     /// that breaks the one parse rule, is `ScpError.Outlet` `SCP-OUTLET-6100`,
-    /// never a default and never the streaming `OutletError`.
+    /// never a default and never an `OutletError`.
     func testGetRefusesMalformedTerms() async throws {
         let malformed = [
             "not json",

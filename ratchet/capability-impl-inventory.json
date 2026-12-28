@@ -16,6 +16,7 @@
   "_how_to_update": "Run SCP_UPDATE_CAPABILITY_INVENTORY=1 cargo test -p scp-testing --features testing --test capability_nullifiers -- capability_impl_inventory_matches_the_baseline --exact. The rewrite copies the scan and carries a classification only to a record identical to a baseline record, methods and count included. Every other production record is written UNCLASSIFIED, and every new include, impl macro or invocation is written with an empty reason or UNCLASSIFIED; the parser rejects both, so the rewrite fails until a human reads the code and records the decision. A difference in the registry or a frozen list writes nothing and fails: a human edits that list here. A nullifier has no representable classification.",
   "frozen_lists": {
     "permitted_crates": [
+      "openmls_traits",
       "scp-alloc",
       "scp-client",
       "scp-clock",
@@ -145,10 +146,13 @@
       "gating": "production",
       "impl_count": 1,
       "methods": [
+        "claim",
         "delete",
         "get",
         "list_keys",
-        "put"
+        "put",
+        "put_if",
+        "release"
       ],
       "reason": "the participant driver's ephemeral key/value store; ADR-062 row \"Participant-driver client storage\"",
       "trait": "Storage",

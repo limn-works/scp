@@ -393,7 +393,7 @@ else
             if docker_builds_by_name "$f"; then
                 require_assertion "$f"
             fi
-        done <<< "$tree_files"
+        done < <(grep -E '(Docker|Container)file' <<< "$tree_files")
     fi
 
     while IFS= read -r doc; do

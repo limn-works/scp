@@ -10,12 +10,21 @@ below fail when SDK code reaches the extension another way.
 from __future__ import annotations
 
 import ast
+import traceback
 from pathlib import Path
 
 import pytest
 
 from scp_sdk._extension import MappedNative, _translating
-from scp_sdk.errors import SagaAbortedError, ScpError, StorageError, ValidationError
+from scp_sdk.errors import (
+    REDACTED,
+    SagaAbortedError,
+    ScpError,
+    StorageError,
+    ValidationError,
+    _bridge_cause,
+    _coded_bridge_error,
+)
 
 _SDK_ROOT = Path(__file__).resolve().parents[1] / "scp_sdk"
 
@@ -62,6 +71,79 @@ def test_a_saga_terminal_keeps_its_datum() -> None:
         MappedNative(_Native(), _NativeRoot).abort()
     assert caught.value.code == "SCP-SAGA-13050"
     assert caught.value.retry_after_ms == 250
+
+
+_CALLER_DID = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
+_OWNER_EMAIL = "alice@example.com"
+
+
+class _ContextDoubleError(_NativeRoot):
+    """Stands in for ``_scp_core.ContextError``, which carries outlet codes."""
+
+
+class _NativeLeaking:
+    """A native object whose refusals carry a DID and an email, as a
+    re-validation refusal or an operator's outlet text can."""
+
+    def outlet_refuse(self) -> None:
+        raise _ContextDoubleError(
+            f"[SCP-OUTLET-6110] context error: refused {_CALLER_DID} owned by {_OWNER_EMAIL}"
+        )
+
+    def saga_abort(self) -> None:
+        raise _SagaAbortedDoubleError(
+            f"[SCP-SAGA-13013] saga aborted: caller_did '{_CALLER_DID}' by {_OWNER_EMAIL}",
+            "SCP-SAGA-13013",
+            None,
+        )
+
+
+def _chain(err: BaseException) -> list[BaseException]:
+    """``err`` and every exception reachable through ``__cause__`` and ``__context__``."""
+    seen: list[BaseException] = []
+    pending: list[BaseException | None] = [err]
+    while pending:
+        link = pending.pop()
+        if link is None or any(link is s for s in seen):
+            continue
+        seen.append(link)
+        pending.extend((link.__cause__, link.__context__))
+    return seen
+
+
+@pytest.mark.parametrize("method", ["outlet_refuse", "saga_abort"])
+def test_a_refusal_holding_a_did_chains_no_exception_holding_it(method: str) -> None:
+    native = MappedNative(_NativeLeaking(), _NativeRoot)
+    with pytest.raises(ScpError) as caught:
+        getattr(native, method)()
+    err = caught.value
+    assert err.__cause__ is None
+    assert err.__context__ is None
+    printed = [
+        "".join(traceback.format_exception(err)),
+        *(repr(link) for link in _chain(err)),
+        *(str(arg) for link in _chain(err) for arg in link.args),
+    ]
+    for text in printed:
+        assert _CALLER_DID not in text
+        assert "did:key:" not in text
+        assert _OWNER_EMAIL not in text
+    assert REDACTED in str(err)
+
+
+def test_a_wrapper_rethrowing_a_redacted_refusal_chains_nothing_holding_it() -> None:
+    """A namespace's ``raise ... from _bridge_cause(exc)`` over the redacted
+    SDK error keeps the chain free of the native text as well."""
+    native = MappedNative(_NativeLeaking(), _NativeRoot)
+    with pytest.raises(ScpError) as caught:
+        try:
+            native.outlet_refuse()
+        except ScpError as exc:
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
+    rendered = "".join(traceback.format_exception(caught.value))
+    assert _CALLER_DID not in rendered
+    assert _OWNER_EMAIL not in rendered
+    assert all(_OWNER_EMAIL not in repr(link) for link in _chain(caught.value))
 
 
 def test_an_exception_outside_the_native_root_passes_unchanged() -> None:

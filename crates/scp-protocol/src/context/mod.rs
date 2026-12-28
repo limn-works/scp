@@ -180,7 +180,7 @@ pub use submission::{
     MlsMessageHeader, MlsSender, ReceiptSubject, ReseatRequest, SUBMISSION_VERSION, SUBMIT_AD_LEN,
     SUBMIT_AD_TAG, SUBSCRIBER_SUBMIT_TAG, SenderRole, SideError, SideField, Submission,
     SubmissionError, SubmissionField, SubmissionKind, SubmitAd, SubmitAdFields, SubscriberEnvelope,
-    SubscriberEnvelopeFields, SubscriberSignatureError, UnsignedSubscriberEnvelope,
+    SubscriberEnvelopeFields, SubscriberSignatureError, UnsignedSubscriberEnvelope, submission_len,
 };
 pub use templates::{TemplateError, template_params, validate_against_template};
 
@@ -645,6 +645,17 @@ pub enum ContextError {
     /// A key package validation failed.
     #[error("invalid key package: {0}")]
     InvalidKeyPackage(String),
+
+    /// A peer `KeyPackage` names a ciphersuite other than SCP's, refused
+    /// before it is validated: the same refusal `scp_mls` reports as its
+    /// `UnsupportedCiphersuite`, with the same two code points.
+    #[error("unsupported MLS ciphersuite {got:#06x}, expected {expected:#06x}")]
+    UnsupportedKeyPackageSuite {
+        /// The ciphersuite SCP requires, as its RFC 9420 code point.
+        expected: u16,
+        /// The ciphersuite the `KeyPackage` names.
+        got: u16,
+    },
 
     /// A governance action would exceed a protocol-level collection size limit
     /// (§5.9). The message includes the limit value for debuggability.

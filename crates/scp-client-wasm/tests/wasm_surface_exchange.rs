@@ -206,9 +206,15 @@ mod native_host {
         let bob_kp = bob
             .generate_key_package_for_join(CTX.to_owned())
             .expect("Bob key package");
+        // `KeyPackage`: version (2) ‖ cipher_suite (2): the browser offers
+        // SCP's suite `0xF014` (`09-security-model.md` §9.5).
+        assert_eq!(bob_kp[2..4], 0xF014u16.to_be_bytes());
         let add = alice
             .add_member(CTX.to_owned(), bob_kp)
             .expect("Alice adds Bob");
+        // `MLSMessage`: version (2) ‖ wire_format (2) ‖ `Welcome.cipher_suite`
+        // (2): the browser joins a group under `0xF014`.
+        assert_eq!(add.welcome()[4..6], 0xF014u16.to_be_bytes());
         let bob_dists = bob
             .join_context_encrypted(
                 CTX.to_owned(),
@@ -452,10 +458,21 @@ mod wasm_tests {
 
     #[wasm_bindgen(inline_js = "export function makeMapStore() { \
         const m = new Map(); \
+        const r = new Map(); \
+        let held = false; \
+        const same = (a, b) => a === undefined ? b === undefined \
+            : b !== undefined && a.length === b.length && a.every((x, i) => x === b[i]); \
         return { \
             get(k) { return m.has(k) ? m.get(k) : undefined; }, \
-            set(k, v) { m.set(k, v); }, \
-            delete(k) { m.delete(k); }, \
+            set(k, v, rev) { m.set(k, v); r.set(k, rev); }, \
+            putIf(k, expected, v, rev) { \
+                if (!same(expected, r.get(k))) { return false; } \
+                if (v === undefined) { m.delete(k); r.delete(k); } else { m.set(k, v); r.set(k, rev); } \
+                return true; \
+            }, \
+            claim() { if (held) { return false; } held = true; return true; }, \
+            release() { held = false; }, \
+            delete(k) { m.delete(k); r.delete(k); }, \
             listKeys(prefix) { const out = []; for (const k of m.keys()) { if (k.startsWith(prefix)) out.push(k); } return out; } \
         }; \
     }")]
@@ -490,6 +507,63 @@ mod wasm_tests {
         store.delete("scp-client/ctx/a").unwrap();
         assert_eq!(store.get("scp-client/ctx/a").unwrap(), None);
         assert_eq!(store.list_keys("scp-client/ctx/").unwrap().len(), 1);
+    }
+
+    /// `putIf` lands only over the revision the adapter names, and the
+    /// adapter passes the SHA-256 of every value it stores, through `set`
+    /// as well as `putIf`; a refusal returns the stored value unchanged.
+    ///
+    /// Mutant: the adapter passes no revision through `set`; the conditional
+    /// write over the `set` value is refused.
+    #[wasm_bindgen_test]
+    fn put_if_lands_only_over_the_named_revision() {
+        use scp_client::{PutIf, revision};
+        let store = JsStorageAdapter::new(make_map_store());
+        store.put("scp-client/ctx/a", vec![1]).unwrap();
+        assert_eq!(
+            store
+                .put_if("scp-client/ctx/a", Some(&revision(&[1])), Some(vec![2]))
+                .unwrap(),
+            PutIf::Written
+        );
+        assert_eq!(
+            store
+                .put_if("scp-client/ctx/a", Some(&revision(&[1])), Some(vec![3]))
+                .unwrap(),
+            PutIf::Refused {
+                stored: Some(vec![2])
+            }
+        );
+        assert_eq!(
+            store
+                .put_if("scp-client/ctx/b", None, Some(vec![4]))
+                .unwrap(),
+            PutIf::Written
+        );
+        assert_eq!(store.get("scp-client/ctx/a").unwrap(), Some(vec![2]));
+        // A conditional delete passes no value and no revision.
+        assert_eq!(
+            store
+                .put_if("scp-client/ctx/a", Some(&revision(&[2])), None)
+                .unwrap(),
+            PutIf::Written
+        );
+        assert_eq!(store.get("scp-client/ctx/a").unwrap(), None);
+    }
+
+    /// The adapter forwards `claim` and `release`: a second claim of a held
+    /// store answers `Held` until the holder releases it.
+    ///
+    /// Mutant: the adapter answers `Taken` without calling the JS `claim`;
+    /// the second claim takes a held store.
+    #[wasm_bindgen_test]
+    fn claim_reaches_the_js_store() {
+        use scp_client::Claim;
+        let store = JsStorageAdapter::new(make_map_store());
+        assert_eq!(store.claim().unwrap(), Claim::Taken);
+        assert_eq!(store.claim().unwrap(), Claim::Held);
+        store.release();
+        assert_eq!(store.claim().unwrap(), Claim::Taken);
     }
 
     #[wasm_bindgen_test]

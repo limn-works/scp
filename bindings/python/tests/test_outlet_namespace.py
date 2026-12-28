@@ -37,7 +37,7 @@ from scp_sdk.context import Context
 from scp_sdk.errors import (
     ContextError,
     OutletError,
-    ProtocolError,
+    OutletProtocolError,
     SagaAbortedError,
     ValidationError,
 )
@@ -235,7 +235,7 @@ class TestRegister:
         scp, native = _scp_and_native()
         native.outlet_register.return_value = ""
 
-        with pytest.raises(ProtocolError) as refused:
+        with pytest.raises(OutletProtocolError) as refused:
             await _ctx(scp).outlets.register(_definition())
 
         assert refused.value.code == "SCP-OUTLET-6100"
@@ -384,7 +384,7 @@ class TestGetAndList:
         scp, native = _scp_and_native()
         native.outlet_get.return_value = raw
 
-        with pytest.raises(ProtocolError) as refused:
+        with pytest.raises(OutletProtocolError) as refused:
             await _ctx(scp).outlets.get(_OUTLET)
 
         assert refused.value.code == "SCP-OUTLET-6100"
@@ -429,7 +429,7 @@ class TestGetAndList:
             json.dumps(_terms("pantry_update", kind="Tool")),
         ]
 
-        with pytest.raises(ProtocolError) as refused:
+        with pytest.raises(OutletProtocolError) as refused:
             await _ctx(scp).outlets.list()
 
         assert refused.value.code == "SCP-OUTLET-6100"
@@ -509,7 +509,7 @@ class TestSessions:
         scp, native = _scp_and_native()
         native.outlet_session_create.return_value = ""
 
-        with pytest.raises(ProtocolError) as refused:
+        with pytest.raises(OutletProtocolError) as refused:
             await _ctx(scp).outlets.sessions.open(_OUTLET, _TARGET)
 
         assert refused.value.code == "SCP-OUTLET-6100"

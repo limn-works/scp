@@ -994,7 +994,11 @@ pub const CRYPTO_4066: &str = "SCP-CRYPTO-4066";
 /// (including an attestation naming another role). A joiner's own reserved
 /// `KeyPackage` that fails at join reports this code too.
 ///
-/// Maps from `ContextError::InvalidKeyPackage`.
+/// A `KeyPackage` under a ciphersuite other than SCP's reports this code
+/// too.
+///
+/// Maps from `ContextError::InvalidKeyPackage` and
+/// `ContextError::UnsupportedKeyPackageSuite`.
 pub const CRYPTO_4067: &str = "SCP-CRYPTO-4067";
 /// A leaf's `0xFF03` attestation body does not decode (spec 09 §9.5.2).
 ///
