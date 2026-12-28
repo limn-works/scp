@@ -32,34 +32,31 @@ use crate::http::NodeState;
 
 /// Returns the list of transports advertised in `.well-known/scp`.
 ///
-/// WebSocket is always included (it is the baseline SCP transport).
-/// Additional transports are advertised only when this node actually serves
-/// them, so the document never advertises a transport the binary does not run:
+/// A transport is named only when this process runs its listener, so the
+/// document never advertises a transport nothing serves (spec §10.14.3 item 1):
 ///
-/// - `"quic"` -> advertised only when a QUIC listener is started, i.e. the
-///   `quic` feature is enabled **and** a TLS certificate was provisioned
-///   (`quic_listening == true`). In no-domain (plaintext) mode QUIC is not
-///   served, so it is not advertised — closing the advertise-but-don't-serve
-///   gap (spec §10.14.3 item 1).
-/// - `http3` feature -> `"webtransport"`
-/// - `udp` feature -> `"udp-dtls"`
+/// - `"websocket"` -> always: the public listener serves it, and the node does
+///   not serve without that listener (spec §10.5.1, mandatory baseline).
+/// - `"quic"` -> only when the QUIC listener bound and started
+///   (`quic_listening == true`). In no-domain (plaintext) mode, or after a
+///   failed UDP bind, QUIC is not served and is not advertised.
+///
+/// The node runs no WebTransport session listener (spec §10.15.2), no UDP/DTLS
+/// listener (§10.16) and no CoAP endpoint (§10.16.2), so it never names
+/// `"webtransport"`, `"udp-dtls"` or `"coap"`. The node's HTTP/3 listener (the
+/// `http3` feature) answers `.well-known/scp` and returns 404 for every other
+/// path, so it is not a WebTransport listener. No cargo feature adds a
+/// transport here.
 ///
 /// See spec §10.5.1 and §10.14.3.
 #[must_use]
 fn advertised_transports(quic_listening: bool) -> Vec<String> {
-    #[allow(unused_mut)]
     let mut transports = vec!["websocket".to_owned()];
     // `quic_listening` is only ever `true` when the `quic` feature is enabled
     // (the field that feeds it is gated), so this reflects the running listener.
     if quic_listening {
         transports.push("quic".to_owned());
     }
-    #[cfg(feature = "http3")]
-    transports.push("webtransport".to_owned());
-    #[cfg(feature = "udp")]
-    transports.push("udp-dtls".to_owned());
-    #[cfg(feature = "coap")]
-    transports.push("coap".to_owned());
     transports
 }
 
@@ -192,89 +189,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn advertised_transports_always_includes_websocket() {
-        let transports = advertised_transports(false);
-        assert!(
-            transports.contains(&"websocket".to_owned()),
-            "websocket must always be present in advertised transports"
-        );
-        // WebSocket is always the first entry.
-        assert_eq!(transports[0], "websocket");
-    }
-
-    #[test]
-    fn advertised_transports_excludes_quic_when_not_listening() {
-        // Regardless of the compile-time feature, a node that is not running a
-        // QUIC listener must not advertise quic (§10.14.3 item 1: no
-        // advertise-but-don't-serve).
-        let transports = advertised_transports(false);
-        assert!(
-            !transports.contains(&"quic".to_owned()),
-            "quic must not be advertised when no QUIC listener is running"
-        );
-    }
-
-    #[test]
-    fn advertised_transports_includes_quic_when_listening() {
-        // When a QUIC listener is running, quic must be advertised so clients
-        // can discover and prefer it (§10.5.1).
-        let transports = advertised_transports(true);
-        assert!(
-            transports.contains(&"quic".to_owned()),
-            "quic must be advertised when a QUIC listener is running"
-        );
-    }
-
-    #[test]
-    #[cfg(not(feature = "http3"))]
-    fn advertised_transports_excludes_webtransport_without_feature() {
-        let transports = advertised_transports(false);
-        assert!(
-            !transports.contains(&"webtransport".to_owned()),
-            "webtransport must not be advertised without the http3 feature flag"
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "http3")]
-    fn advertised_transports_includes_webtransport_with_feature() {
-        let transports = advertised_transports(false);
-        assert!(
-            transports.contains(&"webtransport".to_owned()),
-            "webtransport must be advertised when the http3 feature flag is enabled"
-        );
-    }
-
-    #[test]
-    #[cfg(not(feature = "udp"))]
-    fn advertised_transports_excludes_udp_dtls_without_feature() {
-        let transports = advertised_transports(false);
-        assert!(
-            !transports.contains(&"udp-dtls".to_owned()),
-            "udp-dtls must not be advertised without the udp feature flag"
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "udp")]
-    fn advertised_transports_includes_udp_dtls_with_feature() {
-        let transports = advertised_transports(false);
-        assert!(
-            transports.contains(&"udp-dtls".to_owned()),
-            "udp-dtls must be advertised when the udp feature flag is enabled"
-        );
-    }
-
-    #[test]
-    #[cfg(not(any(feature = "http3", feature = "udp", feature = "coap")))]
-    fn advertised_transports_not_listening_is_websocket_only() {
-        // With no other transport features and no QUIC listener, only websocket
-        // should be advertised.
-        let transports = advertised_transports(false);
+    fn advertised_transports_without_running_listeners_is_websocket_only() {
+        // No QUIC listener runs, and no other listener exists in the node, so
+        // the document names only the baseline. A transport added by a cargo
+        // feature alone (`http3`, or any other) breaks this equality in the
+        // build that enables the feature.
         assert_eq!(
-            transports,
+            advertised_transports(false),
             vec!["websocket".to_owned()],
-            "without any transport features and no QUIC listener, only websocket should be advertised"
+            "a node with no QUIC listener running must advertise websocket alone"
+        );
+    }
+
+    #[test]
+    fn advertised_transports_names_quic_only_while_its_listener_runs() {
+        // The running QUIC listener adds exactly `quic`, after the baseline
+        // (§10.5.1, §10.14.3 item 1).
+        assert_eq!(
+            advertised_transports(true),
+            vec!["websocket".to_owned(), "quic".to_owned()],
+            "a running QUIC listener must add quic and nothing else"
         );
     }
 }

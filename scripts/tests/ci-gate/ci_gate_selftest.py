@@ -10215,7 +10215,7 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
                 "--all-targets -- -D warnings"
             ),
             (
-                "cargo clippy -p scp-node --features quic,http3,udp,coap,upnp,testing --all-targets "
+                "cargo clippy -p scp-node --features quic,http3,upnp,testing --all-targets "
                 "-- -D warnings"
             ),
             (
@@ -10281,8 +10281,7 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
             'cargo nextest run --no-tests=fail -p scp-transport --features push-store --lib store_without_testing_has_only_the_sqlite_arm',
             'cargo nextest run --no-tests=fail -p scp-node --features quic,testing --test quic_listener',
             'cargo nextest run --no-tests=fail -p scp-node --features quic,testing --test quic_cross_transport',
-            "cargo nextest run --no-tests=fail -p scp-node --features http3,udp,testing --lib -E 'test(=well_known::tests::advertised_transports_includes_webtransport_with_feature)'",
-            "cargo nextest run --no-tests=fail -p scp-node --features http3,udp,testing --lib -E 'test(=well_known::tests::advertised_transports_includes_udp_dtls_with_feature)'",
+            "cargo nextest run --no-tests=fail -p scp-node --features http3,testing --lib -E 'test(=well_known::tests::advertised_transports_without_running_listeners_is_websocket_only)'",
             "cargo nextest run --no-tests=fail -p scp-node --features http3,testing --lib -E 'test(=http::tests::http3_well_known_carries_the_key_and_cors_star)'",
             'cargo nextest run --no-tests=fail -p scp-node --features cloud-blobs,testing --test storage_backend_selection',
             'cargo nextest run --no-tests=fail -p scp-relay --features cloud-blobs --test storage_backend',

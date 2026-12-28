@@ -386,7 +386,7 @@ cargo clippy --workspace --all-targets --features scp-ffi-uniffi/testing,scp-ffi
 
 # Lint the optional network transports, which --workspace leaves off.
 cargo clippy -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --all-targets -- -D warnings
-cargo clippy -p scp-node --features quic,http3,udp,coap,upnp,testing --all-targets -- -D warnings
+cargo clippy -p scp-node --features quic,http3,upnp,testing --all-targets -- -D warnings
 
 # Lint scp-platform's and scp-testing's optional features.
 cargo clippy -p scp-platform --features apple,sync,sqlite,filesystem,file,encrypting,testing --all-targets -- -D warnings
