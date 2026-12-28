@@ -192,6 +192,29 @@ export interface JsKeyCustody {
  * crash-safety obligation — join/close ordering). A durable-write fault surfaces
  * on a LATER call as a throw (`[SCP-STORAGE-8010]`). The browser defaults are
  * {@link IndexedDbStorage} (durable) and {@link InMemoryStorage} (ephemeral).
+ *
+ * Every value arrives with its revision, the SHA-256 of its bytes, which the
+ * driver computes; the store keeps it beside the value and never hashes. The
+ * driver writes and deletes each record a later value supersedes (a context's
+ * snapshot, its read marks, its pending join, the node-list state) through
+ * {@link JsStorage.putIf}, which lands only over the revision the driver last
+ * read or wrote.
+ *
+ * ## One holder per store (`17-persistence-and-storage.md` §17.6)
+ *
+ * Every adapter MUST admit one holder at a time through {@link JsStorage.claim},
+ * counting every holder that can reach its data: another client over the same
+ * object, and, for data that outlives the object, every other tab, worker and
+ * page over the same data. The driver claims the store when a client is built
+ * and builds none while `claim` answers `false`. This is the only rule that
+ * keeps two holders from each releasing output derived from one single-use
+ * state (a sender-key generation, an MLS message key, a KeyPackage private
+ * key): the facade answers a write before a durable store confirms it, so a
+ * conditional write cannot tell a holder in time that another holder moved
+ * the state. {@link IndexedDbStorage} meets the rule with an exclusive Web
+ * Locks lock named after its database, taken at open; {@link InMemoryStorage}'s
+ * data is the object itself. {@link checkJsStorageConformance} checks an
+ * adapter against both rules with two holders.
  */
 export interface JsStorage {
   /**
@@ -201,10 +224,43 @@ export interface JsStorage {
    */
   get(key: string): Uint8Array | undefined;
 
-  /** Stores `value` under `key`, replacing any existing value. Throws on fault/quota. */
-  set(key: string, value: Uint8Array): void;
+  /**
+   * Stores `value` and its `revision` under `key`, replacing any existing value.
+   * Throws on fault/quota.
+   */
+  set(key: string, value: Uint8Array, revision: Uint8Array): void;
 
-  /** Removes the value under `key`. Idempotent. Throws on fault. */
+  /**
+   * Stores `value` and its `revision` under `key`, or deletes the key where both
+   * are `undefined`, only while the revision kept beside the key's value equals
+   * `expected`, or the key is absent where `expected` is `undefined`, and
+   * returns whether it did; a refusal changes nothing. It answers from the data
+   * the store's one holder sees. A store whose durable copy another holder
+   * could reach MUST compare again in the durable transaction that writes the
+   * value, and fail closed on a durable refusal as on a durable-write fault.
+   * Throws on fault/quota.
+   */
+  putIf(
+    key: string,
+    expected: Uint8Array | undefined,
+    value: Uint8Array | undefined,
+    revision: Uint8Array | undefined,
+  ): boolean;
+
+  /**
+   * Takes the store for one holder and returns `true`, or returns `false` while
+   * another holder holds it (see the interface doc). Throws when the store
+   * cannot be reached.
+   */
+  claim(): boolean;
+
+  /**
+   * Gives back the hold {@link claim} took, so a later claim can take the store.
+   * Never throws; releasing a store nobody holds changes nothing.
+   */
+  release(): void;
+
+  /** Removes the value and the revision under `key`. Idempotent. Throws on fault. */
   delete(key: string): void;
 
   /** Every key starting with `prefix`, in unspecified order. Throws on fault. */

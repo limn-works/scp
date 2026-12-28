@@ -28,8 +28,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use scp_client::{
-    ClientError, ContextStatus, LocalSigner, MemoryStorage, RelaySink, ScpClient, ScpClientConfig,
-    Storage,
+    Claim, ClientError, ContextStatus, LocalSigner, MemoryStorage, PutIf, RelaySink, ScpClient,
+    ScpClientConfig, Storage,
 };
 use scp_clock::{Clock, SystemClock, TestClock};
 use scp_protocol::context::context_routing_id;
@@ -489,11 +489,25 @@ impl Storage for FaultOnGet {
     fn put(&self, key: &str, value: Vec<u8>) -> Result<(), String> {
         self.inner.put(key, value)
     }
+    fn put_if(
+        &self,
+        key: &str,
+        expected: Option<&[u8; 32]>,
+        value: Option<Vec<u8>>,
+    ) -> Result<PutIf, String> {
+        self.inner.put_if(key, expected, value)
+    }
     fn delete(&self, key: &str) -> Result<(), String> {
         self.inner.delete(key)
     }
     fn list_keys(&self, prefix: &str) -> Result<Vec<String>, String> {
         self.inner.list_keys(prefix)
+    }
+    fn claim(&self) -> Result<Claim, String> {
+        self.inner.claim()
+    }
+    fn release(&self) {
+        self.inner.release();
     }
 }
 
@@ -526,11 +540,30 @@ impl Storage for GatedFailOnPut {
         }
         self.inner.put(key, value)
     }
+    fn put_if(
+        &self,
+        key: &str,
+        expected: Option<&[u8; 32]>,
+        value: Option<Vec<u8>>,
+    ) -> Result<PutIf, String> {
+        // The gate fails writes of a value; a conditional delete passes, as
+        // `delete` does.
+        if value.is_some() && self.fail.load(Ordering::SeqCst) {
+            return Err("injected backend write failure".to_owned());
+        }
+        self.inner.put_if(key, expected, value)
+    }
     fn delete(&self, key: &str) -> Result<(), String> {
         self.inner.delete(key)
     }
     fn list_keys(&self, prefix: &str) -> Result<Vec<String>, String> {
         self.inner.list_keys(prefix)
+    }
+    fn claim(&self) -> Result<Claim, String> {
+        self.inner.claim()
+    }
+    fn release(&self) {
+        self.inner.release();
     }
 }
 
@@ -1024,4 +1057,201 @@ fn pending_join_with_32_byte_wrapping_public_fails_construction_closed() {
         }
         other => panic!("expected StorageCorrupt, got {other:?}"),
     }
+}
+
+/// Two holders of one store, as two tabs, a page and a worker, or two
+/// clients in one tab over one database, at one sender-key state: the holder
+/// that took the store sends, and the second holder's build fails with
+/// `StoreHeld` before it reads or writes anything (`17-persistence-and-storage.md`
+/// §17.6, "Browser Clients Run Storage In-Process"). So at most one of the
+/// two sends from that state leaves: Bob receives the first holder's message,
+/// the store holds the first holder's snapshot, and once the first holder
+/// closes, the next holder restores that snapshot and its send is a new
+/// message Bob also receives, not a second one from the used state.
+///
+/// Mutant: `StoreHold::take` ignores `Claim::Held`; the second build
+/// succeeds over the held store and the test panics at the expected refusal.
+#[test]
+fn a_second_holder_of_one_store_sends_nothing() {
+    let relay = Relay::new();
+    let shared: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let (mut alice, mut bob) = converge(
+        &relay,
+        Arc::clone(&shared),
+        seed(0),
+        Arc::new(MemoryStorage::new()),
+        seed(100),
+    );
+    let key = format!("scp-client/ctx/{CTX}");
+    let converged = shared.get(&key).expect("the store reads");
+    let _ = relay.drain_publish_log();
+
+    // The second holder arrives while the first holds the store.
+    let refused = expect_construction_error_as(ALICE_DID, Arc::clone(&shared));
+    assert!(
+        matches!(refused, ClientError::StoreHeld),
+        "the second holder is refused: {refused:?}"
+    );
+    assert_eq!(
+        shared.get(&key).expect("the store reads"),
+        converged,
+        "the refused holder changed nothing"
+    );
+
+    alice
+        .client
+        .send_message(CTX, b"from the first holder")
+        .expect("the holder of the store sends");
+    let first = last_app_ciphertext(&relay, alice.conn, CTX);
+    let received = bob
+        .client
+        .receive_message(CTX, &first)
+        .expect("bob receives");
+    assert!(received.application);
+    let advanced = shared.get(&key).expect("the store reads");
+    assert_ne!(advanced, converged, "the send persisted the advanced state");
+
+    // The first holder closes, and with it gives the store back.
+    alice.client.close();
+    assert!(
+        matches!(
+            alice.client.send_message(CTX, b"after close"),
+            Err(ClientError::ClientClosed)
+        ),
+        "a closed client writes nothing"
+    );
+    assert_eq!(shared.get(&key).expect("the store reads"), advanced);
+    let _ = relay.drain_publish_log();
+
+    let mut next = party_over(&relay, ALICE_DID, Arc::clone(&shared), seed(2));
+    assert_eq!(next.client.context_status(CTX), ContextStatus::Live);
+    next.client
+        .send_message(CTX, b"from the next holder")
+        .expect("the next holder sends from the advanced state");
+    let second = last_app_ciphertext(&relay, next.conn, CTX);
+    let received = bob
+        .client
+        .receive_message(CTX, &second)
+        .expect("bob receives a new message, not a replay of the used state");
+    assert!(received.application);
+    let texts: Vec<Vec<u8>> = bob
+        .client
+        .drain_events(CTX)
+        .expect("bob drains")
+        .into_iter()
+        .filter_map(|event| match event {
+            ContextEvent::MessageReceived { payload, .. } => Some(payload.as_slice().to_vec()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            b"from the first holder".to_vec(),
+            b"from the next holder".to_vec()
+        ]
+    );
+}
+
+/// A store that breaks the one-holder rule: its claim admits every holder.
+/// Only the conditional write then stands between two holders' records.
+struct AdmitsEveryHolder(MemoryStorage);
+
+impl Storage for AdmitsEveryHolder {
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.0.get(key)
+    }
+    fn put(&self, key: &str, value: Vec<u8>) -> Result<(), String> {
+        self.0.put(key, value)
+    }
+    fn put_if(
+        &self,
+        key: &str,
+        expected: Option<&[u8; 32]>,
+        value: Option<Vec<u8>>,
+    ) -> Result<PutIf, String> {
+        self.0.put_if(key, expected, value)
+    }
+    fn delete(&self, key: &str) -> Result<(), String> {
+        self.0.delete(key)
+    }
+    fn list_keys(&self, prefix: &str) -> Result<Vec<String>, String> {
+        self.0.list_keys(prefix)
+    }
+    fn claim(&self) -> Result<Claim, String> {
+        Ok(Claim::Taken)
+    }
+    fn release(&self) {}
+}
+
+/// Over a store that admits two holders (`17-persistence-and-storage.md`
+/// §17.6, "Browser Clients Run Storage In-Process"), the pending-join write
+/// and the deletes of `close_context` land only over the record the writing
+/// holder last read or wrote. The second holder's `KeyPackage` write is refused
+/// with `StorageSuperseded`, returns no `KeyPackage`, and leaves the first
+/// holder's pending join in place; a holder that read an older snapshot
+/// cannot delete the newer one by closing the context, and the refusal
+/// poisons its copy.
+///
+/// Mutant: `generate_key_package_for_join` or `close_context` writes with
+/// `put` and `delete`; the second holder overwrites the first's pending
+/// private key, or the stale close deletes the newer snapshot.
+#[test]
+fn a_holder_writes_and_deletes_only_over_what_it_read() {
+    let relay = Relay::new();
+    let pending_store: Arc<dyn Storage> = Arc::new(AdmitsEveryHolder(MemoryStorage::new()));
+    let mut first = client_over(&relay, BOB_DID, Arc::clone(&pending_store), seed(100));
+    let mut second = client_over(&relay, BOB_DID, Arc::clone(&pending_store), seed(100));
+    let pending_key = format!("scp-client/pending/{CTX}");
+    first
+        .generate_key_package_for_join(CTX)
+        .expect("the first holder writes its pending join");
+    let pending = pending_store.get(&pending_key).expect("the store reads");
+    assert!(pending.is_some());
+    assert!(
+        matches!(
+            second.generate_key_package_for_join(CTX),
+            Err(ClientError::StorageSuperseded { .. })
+        ),
+        "the second holder's pending join is refused"
+    );
+    assert_eq!(
+        pending_store.get(&pending_key).expect("the store reads"),
+        pending,
+        "the first holder's pending private key stays"
+    );
+
+    let shared: Arc<dyn Storage> = Arc::new(AdmitsEveryHolder(MemoryStorage::new()));
+    let (mut alice, mut bob) = converge(
+        &relay,
+        Arc::clone(&shared),
+        seed(0),
+        Arc::new(MemoryStorage::new()),
+        seed(100),
+    );
+    let mut stale = party_over(&relay, ALICE_DID, Arc::clone(&shared), seed(1));
+    alice
+        .client
+        .send_message(CTX, b"advances the snapshot")
+        .expect("alice sends");
+    let ciphertext = last_app_ciphertext(&relay, alice.conn, CTX);
+    bob.client
+        .receive_message(CTX, &ciphertext)
+        .expect("bob receives");
+    let key = format!("scp-client/ctx/{CTX}");
+    let advanced = shared.get(&key).expect("the store reads");
+    assert!(advanced.is_some());
+    assert!(
+        matches!(
+            stale.client.close_context(CTX),
+            Err(ClientError::StorageSuperseded { .. })
+        ),
+        "the stale holder's delete is refused"
+    );
+    assert_eq!(
+        shared.get(&key).expect("the store reads"),
+        advanced,
+        "the newer snapshot stays"
+    );
+    assert_eq!(stale.client.context_status(CTX), ContextStatus::Poisoned);
 }

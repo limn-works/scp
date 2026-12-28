@@ -109,7 +109,7 @@ use scp_relay_client::{
 use sha2::{Digest, Sha256};
 
 use crate::relay_sink::RelaySink;
-use crate::storage::Storage;
+use crate::storage::{PutIf, Storage, revision};
 
 /// The id the client minted for one node socket.
 ///
@@ -775,6 +775,15 @@ pub enum NodeListReadError {
     /// this, and so does every later one.
     #[error("the client was closed")]
     Closed,
+    /// Another holder of the client's store wrote the node-list state after
+    /// this reader read it, so the store refused the refresh's write; the
+    /// reader now holds the stored state, and its next refresh starts from
+    /// it (`17-persistence-and-storage.md` §17.6, "Browser Clients Run
+    /// Storage In-Process").
+    #[error(
+        "another holder of the store wrote the node-list state '{0}' after this reader read it"
+    )]
+    Superseded(String),
 }
 
 /// What [`NodeListReader::from_release`] takes.
@@ -941,7 +950,7 @@ pub struct NodeListReader {
     clock: Arc<dyn Clock>,
     source: NodeSocketSource,
     pointer: NodeListPointer,
-    state: Mutex<NodeListState>,
+    state: Mutex<HeldState>,
     load_refusal: Option<PersistedListError>,
     dropped_record: Option<NodeListRejection>,
 }
@@ -952,6 +961,13 @@ impl std::fmt::Debug for NodeListReader {
             .field("pointer", &self.pointer)
             .finish_non_exhaustive()
     }
+}
+
+/// The state a reader holds, with the revision of the bytes it last read or
+/// wrote under its storage key, `None` where it read the key absent.
+struct HeldState {
+    state: NodeListState,
+    revision: Option<[u8; 32]>,
 }
 
 /// The storage key of the state held for the node-list context
@@ -1024,6 +1040,30 @@ impl NodeListReader {
             .storage
             .get(&state_key(pointer.genesis_hash()))
             .map_err(NodeListReadError::StorageBackend)?;
+        let (held, load_refusal, dropped_record) = Self::decode_stored(stored.as_deref(), &pointer);
+        Ok(Self {
+            storage: config.storage,
+            clock: config.clock,
+            source: config.source,
+            pointer,
+            state: Mutex::new(held),
+            load_refusal,
+            dropped_record,
+        })
+    }
+
+    /// The state the stored bytes hold for `pointer`, with their revision:
+    /// no list where none is stored, or where the bytes do not decode for
+    /// the pointer, and then why. The revision is that of the bytes either
+    /// way, so the next write replaces bytes that do not decode.
+    fn decode_stored(
+        stored: Option<&[u8]>,
+        pointer: &NodeListPointer,
+    ) -> (
+        HeldState,
+        Option<PersistedListError>,
+        Option<NodeListRejection>,
+    ) {
         let decoded = stored.map_or_else(
             || {
                 Ok(DecodedListState {
@@ -1031,38 +1071,34 @@ impl NodeListReader {
                     dropped: None,
                 })
             },
-            |bytes| NodeListState::decode(&bytes, &pointer),
+            |bytes| NodeListState::decode(bytes, pointer),
         );
-        let (state, load_refusal, dropped_record) = match decoded {
+        let (state, refusal, dropped) = match decoded {
             Ok(decoded) => (decoded.state, None, decoded.dropped),
             Err(refusal) => (NodeListState::default(), Some(refusal), None),
         };
-        Ok(Self {
-            storage: config.storage,
-            clock: config.clock,
-            source: config.source,
-            pointer,
-            state: Mutex::new(state),
-            load_refusal,
-            dropped_record,
-        })
+        let held = HeldState {
+            state,
+            revision: stored.map(revision),
+        };
+        (held, refusal, dropped)
     }
 
-    fn lock_state(&self) -> MutexGuard<'_, NodeListState> {
+    fn lock_state(&self) -> MutexGuard<'_, HeldState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The list the reader accepted, or `None` where it holds none.
     #[must_use]
     pub fn node_list(&self) -> Option<AcceptedNodeList> {
-        self.lock_state().adopted().cloned()
+        self.lock_state().state.adopted().cloned()
     }
 
     /// The state held, as persisted: the adopted list, and each operator's
     /// floor.
     #[must_use]
     pub fn held(&self) -> NodeListState {
-        self.lock_state().clone()
+        self.lock_state().state.clone()
     }
 
     /// The pointer this reader accepts node lists under.
@@ -1097,7 +1133,10 @@ impl NodeListReader {
     /// list through the source, one page at a time as a [`RefreshRun`]
     /// names them, each raced against `timer`'s sleep for the deadline the
     /// run names, runs the acceptance procedure, closes the node sockets,
-    /// and persists the resulting state before the reader acts on it.
+    /// and persists the resulting state before the reader acts on it. The
+    /// write lands only over the state the refresh started from
+    /// ([`Storage::put_if`]), so a holder of the store that read an older
+    /// record and older operator floors never replaces newer ones.
     /// [`ScpClient`](crate::ScpClient) runs it on every launch and once per
     /// `SELF_OBSERVATION_INTERVAL`.
     ///
@@ -1108,13 +1147,19 @@ impl NodeListReader {
     /// client was closed, a refresh in flight then included, and
     /// [`NodeListReadError::StorageBackend`] when the state cannot be
     /// written; the reader then keeps the state it held before the refresh.
+    /// [`NodeListReadError::Superseded`] when another holder of the store
+    /// wrote the state after this reader read it; the reader then holds the
+    /// stored state.
     pub async fn refresh_node_list(
         &self,
         timer: &dyn NodeListTimer,
     ) -> Result<Refresh<NodePageError>, NodeListReadError> {
         self.source.inbox.begin_refresh()?;
         let _scope = RefreshScope(&self.source);
-        let mut state = self.held();
+        let (mut state, base) = {
+            let held = self.lock_state();
+            (held.state.clone(), held.revision)
+        };
         let mut run = RefreshRun::new(&self.pointer, &state);
         while let Some(request) = run.next_request(timer.now()) {
             let answer = Deadlined {
@@ -1135,11 +1180,29 @@ impl NodeListReader {
         self.source.close();
         let now = SystemTime::UNIX_EPOCH + Duration::from_millis(self.clock.now_millis());
         let report = run.finish(&mut state, now);
-        self.storage
-            .put(&state_key(self.pointer.genesis_hash()), state.encode())
-            .map_err(NodeListReadError::StorageBackend)?;
-        *self.lock_state() = state;
-        Ok(report)
+        let key = state_key(self.pointer.genesis_hash());
+        let bytes = state.encode();
+        let written = revision(&bytes);
+        match self
+            .storage
+            .put_if(&key, base.as_ref(), Some(bytes))
+            .map_err(NodeListReadError::StorageBackend)?
+        {
+            PutIf::Written => {
+                *self.lock_state() = HeldState {
+                    state,
+                    revision: Some(written),
+                };
+                Ok(report)
+            }
+            PutIf::Refused { stored } => {
+                // The stored state is the newer one: hold it, never the
+                // result computed from the state this refresh read.
+                let (held, _, _) = Self::decode_stored(stored.as_deref(), &self.pointer);
+                *self.lock_state() = held;
+                Err(NodeListReadError::Superseded(key))
+            }
+        }
     }
 }
 

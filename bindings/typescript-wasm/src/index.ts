@@ -15,7 +15,7 @@
  * import { ScpBrowserClient, WebCryptoCustody, IndexedDbStorage } from "@limn-works/scp-ts-wasm";
  *
  * const custody = WebCryptoCustody.create({ did: myDid });
- * const storage = await IndexedDbStorage.open();
+ * const storage = await IndexedDbStorage.open({ locks: navigator.locks });
  * const client = await ScpBrowserClient.connect({ custody, storage, url: "wss://relay.example" });
  *
  * client.createContext("my-context");
@@ -29,6 +29,11 @@
 // defaults; D1/D4 injected-port model).
 export { InMemoryStorage } from "./adapters/in-memory-storage";
 export { IndexedDbStorage, type IndexedDbStorageOptions } from "./adapters/indexeddb-storage";
+// The check every storage adapter passes, an embedder's own included.
+export {
+  checkJsStorageConformance,
+  type JsStorageHolders,
+} from "./adapters/storage-conformance";
 
 // The three platform-port interfaces (embedders implement these to inject their
 // own custody / storage / socket on Deno / Workers / edge).
