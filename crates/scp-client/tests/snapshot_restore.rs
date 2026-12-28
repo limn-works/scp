@@ -28,8 +28,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use scp_client::{
-    ClientError, ContextStatus, LocalSigner, MemoryStorage, RelaySink, ScpClient, ScpClientConfig,
-    Storage,
+    ClientError, ContextStatus, LocalSigner, MemoryStorage, PutIf, RelaySink, ScpClient,
+    ScpClientConfig, Storage,
 };
 use scp_clock::{Clock, SystemClock, TestClock};
 use scp_protocol::context::context_routing_id;
@@ -489,6 +489,14 @@ impl Storage for FaultOnGet {
     fn put(&self, key: &str, value: Vec<u8>) -> Result<(), String> {
         self.inner.put(key, value)
     }
+    fn put_if(
+        &self,
+        key: &str,
+        expected: Option<&[u8; 32]>,
+        value: Vec<u8>,
+    ) -> Result<PutIf, String> {
+        self.inner.put_if(key, expected, value)
+    }
     fn delete(&self, key: &str) -> Result<(), String> {
         self.inner.delete(key)
     }
@@ -525,6 +533,17 @@ impl Storage for GatedFailOnPut {
             return Err("injected backend write failure".to_owned());
         }
         self.inner.put(key, value)
+    }
+    fn put_if(
+        &self,
+        key: &str,
+        expected: Option<&[u8; 32]>,
+        value: Vec<u8>,
+    ) -> Result<PutIf, String> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err("injected backend write failure".to_owned());
+        }
+        self.inner.put_if(key, expected, value)
     }
     fn delete(&self, key: &str) -> Result<(), String> {
         self.inner.delete(key)
@@ -1024,4 +1043,79 @@ fn pending_join_with_32_byte_wrapping_public_fails_construction_closed() {
         }
         other => panic!("expected StorageCorrupt, got {other:?}"),
     }
+}
+
+/// Two clients of one identity over one store, as two tabs over one database:
+/// the stale holder read the converged snapshot, the other then advanced the
+/// context. The stale holder's send cannot write its older state over the
+/// newer stored snapshot (`17-persistence-and-storage.md` §17.6, "Browser
+/// Clients Run Storage In-Process"): it fails with `StorageSuperseded` before
+/// any fan-out, its context is poisoned, the store keeps the newer snapshot,
+/// and a client rebuilt over the store holds it.
+///
+/// Mutant: `build_and_put` writes with `put`; the stale send lands and the
+/// stored snapshot moves back to the stale holder's state.
+#[test]
+fn a_stale_holder_cannot_roll_the_stored_snapshot_back() {
+    let relay = Relay::new();
+    let shared: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let (mut alice, _bob) = converge(
+        &relay,
+        Arc::clone(&shared),
+        seed(0),
+        Arc::new(MemoryStorage::new()),
+        seed(100),
+    );
+    let key = format!("scp-client/ctx/{CTX}");
+    let mut stale = party_over(&relay, ALICE_DID, Arc::clone(&shared), seed(1));
+
+    alice
+        .client
+        .send_message(CTX, b"newer state")
+        .expect("the current holder sends");
+    let newer = shared
+        .get(&key)
+        .expect("the store reads")
+        .expect("the snapshot is stored");
+    let _ = relay.drain_publish_log();
+
+    let refused = stale.client.send_message(CTX, b"stale state");
+    assert!(
+        matches!(&refused, Err(ClientError::StorageSuperseded { key: k }) if *k == key),
+        "the stale write is refused: {refused:?}"
+    );
+    assert!(
+        relay
+            .drain_publish_log()
+            .iter()
+            .all(|publish| publish.conn != stale.conn),
+        "a refused persist precedes the fan-out"
+    );
+    assert_eq!(stale.client.context_status(CTX), ContextStatus::Poisoned);
+    assert_eq!(
+        shared.get(&key).expect("the store reads"),
+        Some(newer.clone()),
+        "the store keeps the newer snapshot"
+    );
+
+    // The current holder still writes over its own snapshot.
+    alice
+        .client
+        .send_message(CTX, b"still current")
+        .expect("the current holder keeps writing");
+    let latest = shared
+        .get(&key)
+        .expect("the store reads")
+        .expect("the snapshot is stored");
+    assert_ne!(latest, newer);
+
+    let rebuilt = client_over(&relay, ALICE_DID, Arc::clone(&shared), seed(2));
+    assert_eq!(rebuilt.context_status(CTX), ContextStatus::Live);
+    assert_eq!(
+        rebuilt.mls_epoch(CTX).expect("the rebuilt context is live"),
+        alice
+            .client
+            .mls_epoch(CTX)
+            .expect("the current holder is live"),
+    );
 }

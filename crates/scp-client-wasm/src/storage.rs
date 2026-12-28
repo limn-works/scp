@@ -5,9 +5,25 @@
 //! wrapper injects, backed by a browser key/value store (`IndexedDB`, or
 //! wa-sqlite/OPFS). The deleted extern exposed `get`/`set`/`delete` plus
 //! `listKeys`/`exists`; the driver's [`scp_client::Storage`] trait needs
-//! `get`/`put`/`delete`/`list_keys` (out-of-band snapshot persistence + reopen
+//! `get`/`put`/`put_if`/`delete`/`list_keys` (out-of-band snapshot persistence,
+//! the conditional write of a record a later value supersedes, and reopen
 //! enumeration — ADR-057 component 3, T2), so the adapter binds exactly those
-//! four and nothing speculative.
+//! five and nothing speculative.
+//!
+//! # Several holders of one store
+//!
+//! Two tabs that name one `IndexedDB` database hold one durable store, each
+//! behind its own in-memory mirror. A context's snapshot, its read marks and
+//! the node-list state are written only through `putIf`
+//! (`17-persistence-and-storage.md` §17.6, "Browser Clients Run Storage
+//! In-Process"): the adapter passes the revision the driver last read or
+//! wrote (`expected`) and the new value's revision, the SHA-256 of its bytes
+//! ([`scp_client::revision`]), and `set` passes the revision of its value too,
+//! so the store keeps a revision beside every value and never hashes. The
+//! store answers `putIf` against its mirror at once and compares again in the
+//! durable transaction that writes the value; a durable refusal fails the
+//! store closed like a durable-write fault, and re-opening it loads the newer
+//! value.
 //!
 //! # Synchronous-facade embedder contract (ADR-057 T2)
 //!
@@ -104,7 +120,7 @@ pub use wasm_impl::{JsStorage, JsStorageAdapter};
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_impl {
-    use scp_client::Storage;
+    use scp_client::{PutIf, Storage, revision};
     use wasm_bindgen::prelude::*;
 
     #[wasm_bindgen]
@@ -136,7 +152,28 @@ mod wasm_impl {
         /// Handing over an owned copy makes the contract sound for any embedder,
         /// not only one that defensively copies.
         #[wasm_bindgen(method, catch, js_name = "set")]
-        fn set(this: &JsStorage, key: &str, value: Vec<u8>) -> Result<(), JsValue>;
+        fn set(
+            this: &JsStorage,
+            key: &str,
+            value: Vec<u8>,
+            revision: Vec<u8>,
+        ) -> Result<(), JsValue>;
+
+        /// Stores `value`, with its `revision`, under `key` only while the
+        /// revision stored beside the key's value is `expected`, or the key is
+        /// absent where `expected` is `undefined`; returns whether it stored
+        /// it. A refusal changes nothing. The store compares against its
+        /// mirror at once and again in the durable transaction that writes
+        /// the value, and a durable refusal fails the store closed. Throws on
+        /// storage access failure.
+        #[wasm_bindgen(method, catch, js_name = "putIf")]
+        fn put_if(
+            this: &JsStorage,
+            key: &str,
+            expected: Option<Vec<u8>>,
+            value: Vec<u8>,
+            revision: Vec<u8>,
+        ) -> Result<bool, JsValue>;
 
         /// Removes the value stored under `key`. Idempotent. Throws on storage
         /// access failure.
@@ -197,7 +234,31 @@ mod wasm_impl {
             // Move the owned bytes into JS: wasm-bindgen hands the JS `set` a
             // detached `Uint8Array` copy (not a wasm-memory view), so an embedder
             // that retains the array cannot alias reused wasm memory.
-            self.inner.set(key, value).map_err(|e| js_err("set", &e))
+            let revision = revision(&value).to_vec();
+            self.inner
+                .set(key, value, revision)
+                .map_err(|e| js_err("set", &e))
+        }
+
+        fn put_if(
+            &self,
+            key: &str,
+            expected: Option<&[u8; 32]>,
+            value: Vec<u8>,
+        ) -> Result<PutIf, String> {
+            let revision = revision(&value).to_vec();
+            let written = self
+                .inner
+                .put_if(key, expected.map(|e| e.to_vec()), value, revision)
+                .map_err(|e| js_err("putIf", &e))?;
+            if written {
+                return Ok(PutIf::Written);
+            }
+            // The store is single-threaded under this adapter, so the value
+            // read now is the one the refusal compared against.
+            Ok(PutIf::Refused {
+                stored: self.get(key)?,
+            })
         }
 
         fn delete(&self, key: &str) -> Result<(), String> {

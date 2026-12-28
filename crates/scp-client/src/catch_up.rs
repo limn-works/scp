@@ -7,11 +7,14 @@
 //! when it holds none. The client subscribes to every routing ID it walks
 //! over the same socket, so the page's `BLOB`s interleave with live ones and
 //! the cursor comes from [`scp_relay_client::page_walk::step_window`]. A walk
-//! raises its routing ID's mark only when it ends; a live `BLOB` raises the
-//! mark only while no walk of its routing ID runs, so a walk a crash cuts
-//! short starts again from the mark before it.
+//! raises its routing ID's mark to each completed page's cursor and, when it
+//! ends, to the highest `stored_at` it read. A live `BLOB` raises the mark
+//! only while no walk of its routing ID is owed: a walk is owed from its
+//! start until it ends at a short page, so a walk that an error, an unsent
+//! `QUERY` or a crash ends early leaves the mark at its last completed page,
+//! and the next reconnect walks again from there.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use scp_relay_client::ClientMessage;
 use scp_relay_client::page_walk::{self, CATCH_UP_PAGE_LIMIT, PageCursor, PageStep};
@@ -43,14 +46,20 @@ struct Walk {
 
 /// What a terminal answer did to a walk.
 pub enum PageAnswer {
-    /// Send this `QUERY` for the walk's next page.
-    Next(ClientMessage),
+    /// Send `query` for the walk's next page.
+    Next {
+        /// The next page's `QUERY`.
+        query: ClientMessage,
+        /// Whether the completed page raised the routing ID's mark.
+        raised: bool,
+    },
     /// The walk ended; raise the routing ID's mark to `high`.
     Done {
         /// The highest `stored_at` the walk received.
         high: Option<u64>,
     },
-    /// The page failed; the walk ended and the mark stays where it was.
+    /// The page failed; the walk ended, stays owed, and the mark stays at
+    /// the last completed page.
     Failed {
         /// The failed page's index.
         page: u32,
@@ -66,6 +75,9 @@ pub struct CatchUp {
     marks: HashMap<[u8; 32], u64>,
     /// The walk in flight, per routing ID.
     walks: HashMap<[u8; 32], Walk>,
+    /// The routing IDs whose walk started and has not ended at a short
+    /// page: a live `BLOB` there raises no mark.
+    owed: HashSet<[u8; 32]>,
     /// The number the next page's `ref` carries.
     next_ref: u64,
 }
@@ -88,12 +100,24 @@ impl CatchUp {
         };
         let query = page_query(routing_id, &walk);
         self.walks.insert(routing_id, walk);
+        self.owed.insert(routing_id);
         query
     }
 
-    /// Drops the walk of `routing_id`, whose `QUERY` never left.
+    /// Drops the walk of `routing_id`, whose `QUERY` never left; the walk
+    /// stays owed.
     pub fn abandon(&mut self, routing_id: &[u8; 32]) {
         self.walks.remove(routing_id);
+    }
+
+    /// Raises the mark of `routing_id` to the `stored_at` of a live `BLOB`
+    /// read there, unless a walk of the routing ID is owed, and returns
+    /// whether the mark rose.
+    pub fn raise_live(&mut self, routing_id: [u8; 32], stored_at: u64) -> bool {
+        if self.owed.contains(&routing_id) {
+            return false;
+        }
+        self.raise(routing_id, stored_at)
     }
 
     /// Records a `BLOB` received at `routing_id` for the walk in flight there,
@@ -122,15 +146,21 @@ impl CatchUp {
         let (routing_id, mut walk) = self.take_walk(ref_id)?;
         let answer =
             match page_walk::step_window(walk.cursor, CATCH_UP_PAGE_LIMIT, count, &walk.received) {
-                Ok(PageStep::Done) => PageAnswer::Done { high: walk.high },
+                Ok(PageStep::Done) => {
+                    self.owed.remove(&routing_id);
+                    PageAnswer::Done { high: walk.high }
+                }
                 Ok(PageStep::Next(cursor)) => {
+                    // Every stored blob at or below the cursor is read, so
+                    // the mark may rise to it before the walk ends.
+                    let raised = self.raise(routing_id, cursor.0);
                     walk.cursor = Some(cursor);
                     walk.page = walk.page.saturating_add(1);
                     walk.received.clear();
                     walk.ref_id = self.fresh_ref();
                     let query = page_query(routing_id, &walk);
                     self.walks.insert(routing_id, walk);
-                    PageAnswer::Next(query)
+                    PageAnswer::Next { query, raised }
                 }
                 Err(e) => PageAnswer::Failed {
                     page: walk.page,
@@ -154,7 +184,7 @@ impl CatchUp {
     }
 
     /// Raises the mark of `routing_id` to `stored_at`, and returns whether it
-    /// rose.
+    /// rose. A live `BLOB` goes through [`Self::raise_live`].
     pub fn raise(&mut self, routing_id: [u8; 32], stored_at: u64) -> bool {
         let mark = self.marks.entry(routing_id).or_insert(0);
         if stored_at > *mark {
@@ -218,6 +248,7 @@ impl CatchUp {
         for routing_id in routing_ids {
             self.marks.remove(routing_id);
             self.walks.remove(routing_id);
+            self.owed.remove(routing_id);
         }
     }
 
@@ -311,7 +342,13 @@ mod tests {
         for i in 0..CATCH_UP_PAGE_LIMIT {
             catch_up.observe(&rid, (200, id(i)));
         }
-        let Some((_, PageAnswer::Next(next))) = catch_up.complete(&ref_id, CATCH_UP_PAGE_LIMIT)
+        let Some((
+            _,
+            PageAnswer::Next {
+                query: next,
+                raised,
+            },
+        )) = catch_up.complete(&ref_id, CATCH_UP_PAGE_LIMIT)
         else {
             return Err("a full page asks for the next".to_owned());
         };
@@ -320,16 +357,61 @@ mod tests {
             (since, after),
             (Some(200), Some(id(CATCH_UP_PAGE_LIMIT - 1)))
         );
+        assert!(raised);
         assert_eq!(
             catch_up.encode(&[rid]),
-            [rid.as_slice(), &100u64.to_be_bytes()].concat(),
-            "the mark waits for the walk to end"
+            [rid.as_slice(), &200u64.to_be_bytes()].concat(),
+            "a completed page raises the mark to its cursor"
         );
         assert!(matches!(
             catch_up.complete(&next_ref, 0),
             Some((_, PageAnswer::Done { high: Some(200) }))
         ));
         assert!(catch_up.fail("catch-up-999", "e".to_owned()).is_none());
+        Ok(())
+    }
+
+    /// A live `BLOB` raises no mark while a walk of its routing ID is owed:
+    /// after a failed page, after an abandoned first page, and until a walk
+    /// ends at a short page. Then it raises the mark again.
+    ///
+    /// Mutant: `fail` (or `abandon`) also clears `owed`; the live `BLOB` at
+    /// 700 raises the mark past the blobs the failed walk never read.
+    #[test]
+    fn a_live_blob_raises_no_mark_while_a_walk_is_owed() -> Result<(), String> {
+        let rid = [9; 32];
+        let mut catch_up = CatchUp::default();
+        assert!(catch_up.raise_live(rid, 100), "no walk was ever owed");
+
+        let (first_ref, _, _) = fields(&catch_up.start(rid))?;
+        assert!(!catch_up.raise_live(rid, 650), "a walk in flight is owed");
+        assert!(matches!(
+            catch_up.fail(&first_ref, "rate limited".to_owned()),
+            Some((_, PageAnswer::Failed { page: 0, .. }))
+        ));
+        assert!(!catch_up.raise_live(rid, 700), "a failed walk stays owed");
+
+        let _ = catch_up.start(rid);
+        catch_up.abandon(&rid);
+        assert!(
+            !catch_up.raise_live(rid, 800),
+            "an abandoned walk stays owed"
+        );
+        assert_eq!(
+            catch_up.encode(&[rid]),
+            [rid.as_slice(), &100u64.to_be_bytes()].concat()
+        );
+
+        let (ref_id, since, _) = fields(&catch_up.start(rid))?;
+        assert_eq!(since, Some(95), "the next walk starts below the old mark");
+        assert!(matches!(
+            catch_up.complete(&ref_id, 0),
+            Some((_, PageAnswer::Done { high: None }))
+        ));
+        assert!(
+            catch_up.raise_live(rid, 900),
+            "a walk that ended is not owed"
+        );
         Ok(())
     }
 

@@ -452,10 +452,17 @@ mod wasm_tests {
 
     #[wasm_bindgen(inline_js = "export function makeMapStore() { \
         const m = new Map(); \
+        const r = new Map(); \
+        const same = (a, b) => a === undefined ? b === undefined \
+            : b !== undefined && a.length === b.length && a.every((x, i) => x === b[i]); \
         return { \
             get(k) { return m.has(k) ? m.get(k) : undefined; }, \
-            set(k, v) { m.set(k, v); }, \
-            delete(k) { m.delete(k); }, \
+            set(k, v, rev) { m.set(k, v); r.set(k, rev); }, \
+            putIf(k, expected, v, rev) { \
+                if (!same(expected, r.get(k))) { return false; } \
+                m.set(k, v); r.set(k, rev); return true; \
+            }, \
+            delete(k) { m.delete(k); r.delete(k); }, \
             listKeys(prefix) { const out = []; for (const k of m.keys()) { if (k.startsWith(prefix)) out.push(k); } return out; } \
         }; \
     }")]
@@ -490,6 +497,38 @@ mod wasm_tests {
         store.delete("scp-client/ctx/a").unwrap();
         assert_eq!(store.get("scp-client/ctx/a").unwrap(), None);
         assert_eq!(store.list_keys("scp-client/ctx/").unwrap().len(), 1);
+    }
+
+    /// `putIf` lands only over the revision the adapter names, and the
+    /// adapter passes the SHA-256 of every value it stores, through `set`
+    /// as well as `putIf`; a refusal returns the stored value unchanged.
+    ///
+    /// Mutant: the adapter passes no revision through `set`; the conditional
+    /// write over the `set` value is refused.
+    #[wasm_bindgen_test]
+    fn put_if_lands_only_over_the_named_revision() {
+        use scp_client::{PutIf, revision};
+        let store = JsStorageAdapter::new(make_map_store());
+        store.put("scp-client/ctx/a", vec![1]).unwrap();
+        assert_eq!(
+            store
+                .put_if("scp-client/ctx/a", Some(&revision(&[1])), vec![2])
+                .unwrap(),
+            PutIf::Written
+        );
+        assert_eq!(
+            store
+                .put_if("scp-client/ctx/a", Some(&revision(&[1])), vec![3])
+                .unwrap(),
+            PutIf::Refused {
+                stored: Some(vec![2])
+            }
+        );
+        assert_eq!(
+            store.put_if("scp-client/ctx/b", None, vec![4]).unwrap(),
+            PutIf::Written
+        );
+        assert_eq!(store.get("scp-client/ctx/a").unwrap(), Some(vec![2]));
     }
 
     #[wasm_bindgen_test]

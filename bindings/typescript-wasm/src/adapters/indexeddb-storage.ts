@@ -47,11 +47,26 @@
  * store**: a fresh {@link open} re-preloads the durable prefix (all mutations up
  * to, but not including, the first failed op) into a clean, un-poisoned instance.
  *
+ * ## Several tabs over one database: the conditional write
+ *
+ * Two tabs that name one database share the durable store, each behind its own
+ * mirror. The store keeps the revision the driver passes beside every value (in
+ * a second object store, `<storeName>-revisions`), and the driver writes each
+ * record a later value supersedes through {@link putIf}
+ * (`17-persistence-and-storage.md` §17.6, "Browser Clients Run Storage
+ * In-Process"). `putIf` compares against this tab's mirror at once, then the
+ * write-behind flush compares again against the durable revision in the same
+ * readwrite transaction that writes the value. A durable mismatch means another
+ * tab wrote the key after this tab read it: the transaction aborts, nothing is
+ * written, and the refusal poisons the chain exactly as a durable-write fault
+ * does, so this tab fails closed and a re-open loads the other tab's value.
+ *
  * Restore fail-closed (corrupt / foreign / unreadable snapshot) is the DRIVER's
  * job (`SCP-STORAGE-8011/8012`) over the faithful bytes this adapter serves; a
  * preload read fault fails the {@link open} construction outright.
  */
 
+import { sameRevision } from "./revision";
 import type { JsStorage } from "./types";
 
 /** Options for {@link IndexedDbStorage.open}. */
@@ -69,11 +84,28 @@ export interface IndexedDbStorageOptions {
 
 /** A queued write-behind mutation, applied to IndexedDB in FIFO order. */
 type WriteOp =
-  | { readonly kind: "put"; readonly key: string; readonly value: Uint8Array }
+  | {
+      readonly kind: "put";
+      readonly key: string;
+      readonly value: Uint8Array;
+      readonly revision: Uint8Array;
+    }
+  | {
+      readonly kind: "putIf";
+      readonly key: string;
+      readonly expected: Uint8Array | undefined;
+      readonly value: Uint8Array;
+      readonly revision: Uint8Array;
+    }
   | {
       readonly kind: "delete";
       readonly key: string;
     };
+
+/** The object store that keeps each value's revision, beside `storeName`. */
+function revisionStoreName(storeName: string): string {
+  return `${storeName}-revisions`;
+}
 
 function promisifyRequest<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -86,6 +118,8 @@ export class IndexedDbStorage implements JsStorage {
   readonly #db: IDBDatabase;
   readonly #storeName: string;
   readonly #mirror: Map<string, Uint8Array>;
+  /** The revision kept beside each mirrored value. */
+  readonly #revisions: Map<string, Uint8Array>;
 
   /** The serialized write-behind chain — guarantees FIFO durable ordering. */
   #flushChain: Promise<void> = Promise.resolve();
@@ -101,10 +135,16 @@ export class IndexedDbStorage implements JsStorage {
    */
   #chainPoisoned = false;
 
-  private constructor(db: IDBDatabase, storeName: string, mirror: Map<string, Uint8Array>) {
+  private constructor(
+    db: IDBDatabase,
+    storeName: string,
+    mirror: Map<string, Uint8Array>,
+    revisions: Map<string, Uint8Array>,
+  ) {
     this.#db = db;
     this.#storeName = storeName;
     this.#mirror = mirror;
+    this.#revisions = revisions;
   }
 
   /**
@@ -125,7 +165,8 @@ export class IndexedDbStorage implements JsStorage {
 
     const db = await IndexedDbStorage.#openDatabase(factory, dbName, storeName);
     const mirror = await IndexedDbStorage.#preload(db, storeName);
-    return new IndexedDbStorage(db, storeName, mirror);
+    const revisions = await IndexedDbStorage.#preload(db, revisionStoreName(storeName));
+    return new IndexedDbStorage(db, storeName, mirror, revisions);
   }
 
   static #openDatabase(
@@ -137,8 +178,10 @@ export class IndexedDbStorage implements JsStorage {
       const request = factory.open(dbName, 1);
       request.onupgradeneeded = () => {
         const db = request.result;
-        if (!db.objectStoreNames.contains(storeName)) {
-          db.createObjectStore(storeName);
+        for (const name of [storeName, revisionStoreName(storeName)]) {
+          if (!db.objectStoreNames.contains(name)) {
+            db.createObjectStore(name);
+          }
         }
       };
       request.onsuccess = () => resolve(request.result);
@@ -167,15 +210,40 @@ export class IndexedDbStorage implements JsStorage {
     return this.#mirror.get(key);
   }
 
-  set(key: string, value: Uint8Array): void {
+  set(key: string, value: Uint8Array, revision: Uint8Array): void {
     this.#throwIfFaulted();
     this.#mirror.set(key, value);
-    this.#enqueue({ kind: "put", key, value });
+    this.#revisions.set(key, revision);
+    this.#enqueue({ kind: "put", key, value, revision });
+  }
+
+  /**
+   * Stores `value` under `key` only while this tab's mirror holds the revision
+   * `expected` there (the key absent where `expected` is `undefined`), and
+   * returns whether it did. The write-behind flush compares again against the
+   * durable revision in the transaction that writes the value; a durable
+   * mismatch fails this instance closed (see the class doc).
+   */
+  putIf(
+    key: string,
+    expected: Uint8Array | undefined,
+    value: Uint8Array,
+    revision: Uint8Array,
+  ): boolean {
+    this.#throwIfFaulted();
+    if (!sameRevision(expected, this.#revisions.get(key))) {
+      return false;
+    }
+    this.#mirror.set(key, value);
+    this.#revisions.set(key, revision);
+    this.#enqueue({ kind: "putIf", key, expected, value, revision });
+    return true;
   }
 
   delete(key: string): void {
     this.#throwIfFaulted();
     this.#mirror.delete(key);
+    this.#revisions.delete(key);
     this.#enqueue({ kind: "delete", key });
   }
 
@@ -237,16 +305,45 @@ export class IndexedDbStorage implements JsStorage {
 
   #runOp(op: WriteOp): Promise<void> {
     return new Promise((resolve, reject) => {
-      const tx = this.#db.transaction(this.#storeName, "readwrite");
+      const revisionsName = revisionStoreName(this.#storeName);
+      const tx = this.#db.transaction([this.#storeName, revisionsName], "readwrite");
       const store = tx.objectStore(this.#storeName);
+      const revisions = tx.objectStore(revisionsName);
+      let refused = false;
       if (op.kind === "put") {
         store.put(op.value, op.key);
+        revisions.put(op.revision, op.key);
+      } else if (op.kind === "putIf") {
+        // The read, the compare and the write run in one readwrite
+        // transaction, which IndexedDB serializes against every other tab's.
+        const stored = revisions.get(op.key);
+        stored.onsuccess = () => {
+          const current = stored.result === undefined ? undefined : toBytes(stored.result);
+          if (!sameRevision(op.expected, current)) {
+            refused = true;
+            tx.abort();
+            return;
+          }
+          store.put(op.value, op.key);
+          revisions.put(op.revision, op.key);
+        };
       } else {
         store.delete(op.key);
+        revisions.delete(op.key);
       }
+      // A refusal aborts the transaction; report it as the refusal it is,
+      // whichever of the two events fires first.
+      const fail = (fallback: string) =>
+        reject(
+          refused
+            ? new Error(
+                `another holder of the store wrote '${op.key}' after this one read it; re-open the store`,
+              )
+            : (tx.error ?? new Error(fallback)),
+        );
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB write failed"));
-      tx.onabort = () => reject(tx.error ?? new Error("IndexedDB write aborted"));
+      tx.onerror = () => fail("IndexedDB write failed");
+      tx.onabort = () => fail("IndexedDB write aborted");
     });
   }
 }

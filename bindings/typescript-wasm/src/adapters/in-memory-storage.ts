@@ -12,10 +12,12 @@
  * contract directly — no write-behind mirror is needed.
  */
 
+import { sameRevision } from "./revision";
 import type { JsStorage } from "./types";
 
 export class InMemoryStorage implements JsStorage {
   readonly #map = new Map<string, Uint8Array>();
+  readonly #revisions = new Map<string, Uint8Array>();
 
   /** Returns the value under `key`, or `undefined` if absent. Never throws. */
   get(key: string): Uint8Array | undefined {
@@ -26,13 +28,32 @@ export class InMemoryStorage implements JsStorage {
    * Stores `value` under `key`. The wasm boundary already hands over an owned
    * `Uint8Array` copy detached from wasm memory, so it is retained directly.
    */
-  set(key: string, value: Uint8Array): void {
+  set(key: string, value: Uint8Array, revision: Uint8Array): void {
     this.#map.set(key, value);
+    this.#revisions.set(key, revision);
   }
 
-  /** Removes the value under `key`. Idempotent. */
+  /**
+   * Stores `value` under `key` only while the key's revision is `expected`
+   * (absent where `expected` is `undefined`); returns whether it stored it.
+   */
+  putIf(
+    key: string,
+    expected: Uint8Array | undefined,
+    value: Uint8Array,
+    revision: Uint8Array,
+  ): boolean {
+    if (!sameRevision(expected, this.#revisions.get(key))) {
+      return false;
+    }
+    this.set(key, value, revision);
+    return true;
+  }
+
+  /** Removes the value and the revision under `key`. Idempotent. */
   delete(key: string): void {
     this.#map.delete(key);
+    this.#revisions.delete(key);
   }
 
   /** Every key starting with `prefix`, in insertion order. */

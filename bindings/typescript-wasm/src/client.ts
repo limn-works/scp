@@ -439,6 +439,9 @@ export class ScpBrowserClient implements Disposable {
    * @throws {ContextError} `SCP-CTX-2158` while another refresh runs.
    * @throws {ContextError} `SCP-CTX-2159` once the client is closed.
    * @throws {StorageError} `SCP-STORAGE-8010` when the list cannot be persisted.
+   * @throws {StorageError} `SCP-STORAGE-8017` when another tab over the same
+   *   database wrote the node list after this client read it; the client then
+   *   holds the stored list, and its next refresh starts from it.
    */
   async refreshNodeList(): Promise<NodeListRefresh | null> {
     let report: WasmNodeListRefresh | null;

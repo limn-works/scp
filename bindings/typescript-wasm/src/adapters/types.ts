@@ -192,6 +192,14 @@ export interface JsKeyCustody {
  * crash-safety obligation — join/close ordering). A durable-write fault surfaces
  * on a LATER call as a throw (`[SCP-STORAGE-8010]`). The browser defaults are
  * {@link IndexedDbStorage} (durable) and {@link InMemoryStorage} (ephemeral).
+ *
+ * Every value arrives with its revision, the SHA-256 of its bytes, which the
+ * driver computes; the store keeps it beside the value and never hashes. Two
+ * tabs that name one database hold one store, so the driver writes each record
+ * a later value supersedes (a context's snapshot, its read marks, the node-list
+ * state) through {@link JsStorage.putIf}, which lands only over the revision
+ * the driver last read or wrote (`17-persistence-and-storage.md` §17.6,
+ * "Browser Clients Run Storage In-Process").
  */
 export interface JsStorage {
   /**
@@ -201,10 +209,28 @@ export interface JsStorage {
    */
   get(key: string): Uint8Array | undefined;
 
-  /** Stores `value` under `key`, replacing any existing value. Throws on fault/quota. */
-  set(key: string, value: Uint8Array): void;
+  /**
+   * Stores `value` and its `revision` under `key`, replacing any existing value.
+   * Throws on fault/quota.
+   */
+  set(key: string, value: Uint8Array, revision: Uint8Array): void;
 
-  /** Removes the value under `key`. Idempotent. Throws on fault. */
+  /**
+   * Stores `value` and its `revision` under `key` only while the revision kept
+   * beside the key's value equals `expected`, or the key is absent where
+   * `expected` is `undefined`, and returns whether it stored it; a refusal
+   * changes nothing. A store whose durable copy other tabs share MUST compare
+   * again in the durable transaction that writes the value, and fail closed on
+   * a durable refusal as on a durable-write fault. Throws on fault/quota.
+   */
+  putIf(
+    key: string,
+    expected: Uint8Array | undefined,
+    value: Uint8Array,
+    revision: Uint8Array,
+  ): boolean;
+
+  /** Removes the value and the revision under `key`. Idempotent. Throws on fault. */
   delete(key: string): void;
 
   /** Every key starting with `prefix`, in unspecified order. Throws on fault. */

@@ -214,6 +214,24 @@ pub enum ClientError {
         context_id: String,
     },
 
+    /// A conditional write ([`Storage::put_if`](crate::Storage::put_if)) was
+    /// refused: another holder of the client's store (another tab over one
+    /// database, or another client over one store) wrote the record under
+    /// the named key after this client read it (`17-persistence-and-storage.md`
+    /// §17.6, "Browser Clients Run Storage In-Process"). The store keeps the
+    /// newer value. A refused context snapshot or read-mark write also
+    /// **poisons** the context ([`ClientError::ContextPoisoned`]), and
+    /// reconstructing the client from the store restores the stored
+    /// snapshot; a refused node-list write leaves the reader holding the
+    /// stored state.
+    ///
+    /// Surfaced as `SCP-STORAGE-8017`.
+    #[error("another holder of the store wrote '{key}' after this client read it")]
+    StorageSuperseded {
+        /// The storage key whose write was refused.
+        key: String,
+    },
+
     /// The build's `NODE_LIST_POINTER` breaks a bootstrap rule of
     /// `09-security-model.md` §9.6.3 "The record", or its
     /// `min_list_sequence` is 0, so the client does not start (§9.6.4).
@@ -246,6 +264,7 @@ impl From<NodeListReadError> for ClientError {
                 Self::ReleasePointerRefused(refusal)
             }
             NodeListReadError::Closed => Self::ClientClosed,
+            NodeListReadError::Superseded(key) => Self::StorageSuperseded { key },
         }
     }
 }

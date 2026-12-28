@@ -139,8 +139,9 @@ fn a_finished_walk_raises_the_mark_the_next_walk_starts_from() -> Result<(), Str
 }
 
 /// SCP-363: an `ERR` on a walk's second page ends that walk with
-/// `CatchUpPageFailed` naming the routing ID, and the mark stays where it
-/// was, so the next walk re-reads the first page's blobs.
+/// `CatchUpPageFailed` naming the routing ID, and the mark stays at the
+/// first page's cursor, so the next walk starts 5 s below it and reads the
+/// second page's blobs (§9.10.2, "The point it last read").
 #[test]
 fn a_node_error_mid_walk_names_the_routing_id_and_keeps_the_mark() -> Result<(), String> {
     let relay = Relay::new();
@@ -185,8 +186,85 @@ fn a_node_error_mid_walk_names_the_routing_id_and_keeps_the_mark() -> Result<(),
     relay.pump(&mut [&mut party]);
     assert_eq!(
         relay.drain_delivered(party.conn).len(),
-        1_200,
-        "the failed walk raised no mark, so the next walk reads every blob again"
+        205,
+        "the first page raised the mark to its cursor at 1,999, so the next walk \
+         reads from 1,994 on: the second page and the 5 s overlap"
+    );
+    Ok(())
+}
+
+/// A walk whose second page fails, then a live `BLOB`, then a reconnect from
+/// the persisted mark: every stored blob reaches the client once, apart from
+/// the blobs of the 5 s below the first page's cursor that §9.10.2 re-reads,
+/// and the live one, which the reconnect walk reads again. The live `BLOB`
+/// arrived while the failed walk was owed, so it raised no mark past the
+/// blobs the walk never read.
+///
+/// Without the owed walk, the live `BLOB` at 5,000 raises and persists the
+/// mark, the reconnect walks from 4,995, and the second page's 200 blobs
+/// never arrive.
+#[test]
+fn a_failed_walk_then_a_live_blob_loses_no_stored_blob() -> Result<(), String> {
+    let relay = Relay::new();
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let signer = Arc::new(LocalSigner::active(DID));
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new(SystemClock.now_secs()));
+    let shared = context_routing_id(CTX);
+
+    let mut first = relay.party_with(
+        Arc::clone(&signer),
+        Arc::clone(&storage),
+        Arc::clone(&clock),
+    );
+    first
+        .client
+        .create_context(CTX)
+        .map_err(|e| e.to_string())?;
+    relay.pump(&mut [&mut first]);
+    let stored: Vec<[u8; 32]> = (0..1_200)
+        .map(|i| Ok(relay.store_at(shared, 1_000 + u64::from(i), junk(i)?)))
+        .collect::<Result<_, String>>()?;
+
+    // Two routing IDs each take one first page; the shared one's second page
+    // is the third QUERY, and the node refuses it.
+    relay.fail_queries_after(first.conn, 2);
+    first.client.resubscribe_all();
+    let mut failed = false;
+    while let Some(frame) = relay.next_frame(first.conn) {
+        failed |= matches!(
+            first.client.handle_relay_frame(&frame),
+            Err(ClientError::CatchUpPageFailed { page: 1, .. })
+        );
+    }
+    assert!(failed, "the second page fails the walk");
+    let mut delivered = relay.drain_delivered(first.conn);
+
+    let live = relay.publish_at(shared, 5_000, junk(5_000)?);
+    relay.pump(&mut [&mut first]);
+    delivered.extend(relay.drain_delivered(first.conn));
+    assert_eq!(delivered.last(), Some(&live), "the live BLOB is read");
+    drop(first);
+
+    let mut restored = relay.party_with(signer, storage, clock);
+    restored.client.resubscribe_all();
+    relay.pump(&mut [&mut restored]);
+    delivered.extend(relay.drain_delivered(restored.conn));
+
+    let counts = tally(&delivered);
+    for (i, id) in stored.iter().enumerate() {
+        // The first page's cursor is at 1,999, so the reconnect walk starts
+        // after 1,994 and re-reads 1,995 to 1,999 (i 995 to 999).
+        let expected = if (995..1_000).contains(&i) { 2 } else { 1 };
+        assert_eq!(
+            counts.get(id),
+            Some(&expected),
+            "stored blob {i} arrives {expected} time(s)"
+        );
+    }
+    assert_eq!(
+        counts.get(&live),
+        Some(&2),
+        "the live BLOB is read live and again by the reconnect walk"
     );
     Ok(())
 }

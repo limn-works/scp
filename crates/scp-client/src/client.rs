@@ -68,7 +68,7 @@ use crate::node_list::{
 use crate::relay_sink::RelaySink;
 use crate::signer::Signer;
 use crate::snapshot::ContextSnapshot;
-use crate::storage::Storage;
+use crate::storage::{PutIf, Storage, revision};
 use scp_relay_client::relay_error_text;
 
 /// Pending join material a prospective member retains between generating its
@@ -320,6 +320,15 @@ pub struct ScpClient {
     /// walks in flight (`09-security-model.md` §9.10.2, "The page walk").
     /// The marks persist per context under [`Self::CATCH_UP_KEY_PREFIX`].
     catch_up: CatchUp,
+    /// The revision ([`revision`]) of the bytes this client last read or
+    /// wrote under each key it writes only conditionally: a context's
+    /// snapshot and its read marks. A key with no entry is one the client
+    /// read absent. Every such write lands only over the named revision, so
+    /// a client that read an older snapshot or older marks never replaces a
+    /// newer one another holder of the store wrote
+    /// (`17-persistence-and-storage.md` §17.6, "Browser Clients Run Storage
+    /// In-Process").
+    revisions: HashMap<String, [u8; 32]>,
 }
 
 impl ScpClient {
@@ -407,6 +416,7 @@ impl ScpClient {
             node_list,
             timer: config.timer,
             catch_up: CatchUp::default(),
+            revisions: HashMap::new(),
         };
         client.restore_from_storage()?;
         if let NodeListReading::Pointer(reader) = &client.node_list {
@@ -1217,45 +1227,92 @@ impl ScpClient {
             .collect()
     }
 
-    /// Writes the read marks of `context_id`'s routing IDs to storage.
+    /// Writes the read marks of `context_id`'s routing IDs to storage, over
+    /// the record this client last read or wrote there.
     ///
     /// # Errors
     ///
     /// [`ClientError::StorageBackend`] when the write fails. The live marks
     /// stay raised; the stored ones stay lower, so a walk after a restart
-    /// re-reads blobs and skips none.
-    fn persist_read_marks(&self, context_id: &str) -> Result<(), ClientError> {
+    /// re-reads blobs and skips none. [`ClientError::StorageSuperseded`] when
+    /// another holder of the store wrote the record after this client read
+    /// it: that holder reads the context too, so the store keeps its marks,
+    /// and the context is poisoned, as its snapshot write would be.
+    fn persist_read_marks(&mut self, context_id: &str) -> Result<(), ClientError> {
         if !self.contexts.contains_key(context_id) {
             return Ok(());
         }
         let record = self.catch_up.encode(&self.context_routing_ids(context_id));
-        self.storage
-            .put(&Self::catch_up_key(context_id), record)
-            .map_err(|e| {
-                ClientError::StorageBackend(format!(
-                    "persisting read marks for context '{context_id}': {e}"
-                ))
-            })
+        let outcome = self.put_superseding(
+            Self::catch_up_key(context_id),
+            record,
+            &format!("read marks for context '{context_id}'"),
+        );
+        if matches!(outcome, Err(ClientError::StorageSuperseded { .. }))
+            && let Some(state) = self.contexts.get_mut(context_id)
+        {
+            state.poisoned = true;
+        }
+        outcome
     }
 
-    /// Applies a terminal answer to a catch-up page at `routing_id`: sends the
-    /// next page, or ends the walk and persists the raised mark.
+    /// Writes `value` under `key` only over the bytes this client last read
+    /// or wrote there ([`Storage::put_if`]), and records the new revision
+    /// when it lands. `what` names the record in a backend error.
     ///
     /// # Errors
     ///
-    /// [`ClientError::CatchUpPageFailed`] when the page failed, and
-    /// [`ClientError::StorageBackend`] when the raised mark cannot be written.
+    /// [`ClientError::StorageBackend`] when the backend fails, and
+    /// [`ClientError::StorageSuperseded`] when another holder of the store
+    /// wrote `key` after this client read it; the store then keeps that
+    /// holder's value.
+    fn put_superseding(
+        &mut self,
+        key: String,
+        value: Vec<u8>,
+        what: &str,
+    ) -> Result<(), ClientError> {
+        let written = revision(&value);
+        match self
+            .storage
+            .put_if(&key, self.revisions.get(&key), value)
+            .map_err(|e| ClientError::StorageBackend(format!("persisting {what}: {e}")))?
+        {
+            PutIf::Written => {
+                self.revisions.insert(key, written);
+                Ok(())
+            }
+            PutIf::Refused { stored } => {
+                // A stored snapshot holds key material; wipe this copy.
+                drop(stored.map(Zeroizing::new));
+                Err(ClientError::StorageSuperseded { key })
+            }
+        }
+    }
+
+    /// Applies a terminal answer to a catch-up page at `routing_id`: sends the
+    /// next page and persists the mark the completed page raised, or ends the
+    /// walk and persists the raised mark.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::CatchUpPageFailed`] when the page failed, and the
+    /// errors of [`Self::persist_read_marks`] when the raised mark cannot be
+    /// written.
     fn apply_page_answer(
         &mut self,
         routing_id: [u8; 32],
         answer: PageAnswer,
     ) -> Result<(), ClientError> {
         match answer {
-            PageAnswer::Next(query) => {
+            PageAnswer::Next { query, raised } => {
                 if !self.send_query(&query) {
                     self.catch_up.abandon(&routing_id);
                 }
-                Ok(())
+                match self.routing_index.get(&routing_id).cloned() {
+                    Some(context_id) if raised => self.persist_read_marks(&context_id),
+                    _ => Ok(()),
+                }
             }
             PageAnswer::Done { high } => {
                 let raised = high.is_some_and(|high| self.catch_up.raise(routing_id, high));
@@ -1456,10 +1513,12 @@ impl ScpClient {
     /// The `query_complete` `EVENT` of a catch-up page drives that routing id's
     /// walk ([`Self::resubscribe_all`]): it sends the next page, or ends the walk
     /// and persists the routing id's raised read mark. A `BLOB` read while no walk
-    /// of its routing id runs raises that mark (`09-security-model.md` §9.10.2,
-    /// "The point it last read"). Other non-`BLOB` node frames (`OK` / `EVENT` /
-    /// `PONG`) are control acknowledgements with no driver state to advance and are
-    /// ignored; any other relay [`RelayMessage::Err`] is surfaced as a
+    /// of its routing id is owed raises that mark (`09-security-model.md` §9.10.2,
+    /// "The point it last read"): a walk is owed from its start until it ends at
+    /// a short page, so a walk that failed keeps the mark at its last completed
+    /// page until a later reconnect walks the routing id again. Other non-`BLOB`
+    /// node frames (`OK` / `EVENT` / `PONG`) are control acknowledgements with no
+    /// driver state to advance and are ignored; any other relay [`RelayMessage::Err`] is surfaced as a
     /// [`ClientError::Transport`] diagnostic so the embedder can log it.
     ///
     /// # Errors
@@ -1487,11 +1546,13 @@ impl ScpClient {
                     return Ok(());
                 };
                 // A walk in flight here reads its cursor from every BLOB, a
-                // repeated one included; with none, a read BLOB raises the
-                // routing id's read mark (§9.10.2, "The point it last read").
-                let walking = self.catch_up.observe(&routing_id, (stored_at, blob_id));
+                // repeated one included. A read BLOB raises the routing id's
+                // read mark only while no walk of it is owed, so a walk that
+                // failed or never sent its QUERY keeps the mark below the
+                // blobs it did not read (§9.10.2, "The point it last read").
+                self.catch_up.observe(&routing_id, (stored_at, blob_id));
                 self.receive_stored_blob(&context_id, routing_id, &blob)?;
-                if !walking && self.catch_up.raise(routing_id, stored_at) {
+                if self.catch_up.raise_live(routing_id, stored_at) {
                     self.persist_read_marks(&context_id)?;
                 }
                 Ok(())
@@ -1984,6 +2045,8 @@ impl ScpClient {
         // this context can be decrypted by this participant (forward secrecy —
         // ADR-057 lose-device-lose-history).
         self.pending_joins.remove(context_id);
+        self.revisions.remove(&Self::catch_up_key(context_id));
+        self.revisions.remove(&Self::ctx_key(context_id));
         self.catch_up.forget(&self.context_routing_ids(context_id));
         if let Some(mut state) = self.contexts.remove(context_id) {
             destroy_group(&mut state.crypto.mls_group)?;
@@ -2177,8 +2240,10 @@ impl ScpClient {
     /// Returns [`ClientError::UnknownContext`] if the context is not held,
     /// [`ClientError::Mls`] if the MLS state cannot be serialized,
     /// [`ClientError::StorageCorrupt`] if the snapshot cannot be serialized, or
-    /// [`ClientError::StorageBackend`] if the backend write fails. Every failure
-    /// but `UnknownContext` poisons the context.
+    /// [`ClientError::StorageBackend`] if the backend write fails, or
+    /// [`ClientError::StorageSuperseded`] if another holder of the store wrote
+    /// the snapshot after this client read it. Every failure but
+    /// `UnknownContext` poisons the context.
     fn persist_context(&mut self, context_id: &str) -> Result<(), ClientError> {
         let outcome = self.build_and_put(context_id);
         if outcome.is_err() {
@@ -2198,7 +2263,11 @@ impl ScpClient {
     /// (with its key material) is zeroized on drop before the blob leaves for
     /// storage. Pure "do the write" half of [`Self::persist_context`]; the poison
     /// bookkeeping lives in the caller.
-    fn build_and_put(&self, context_id: &str) -> Result<(), ClientError> {
+    ///
+    /// The write lands only over the snapshot this client last read or wrote
+    /// ([`Self::put_superseding`]), so a client holding an older snapshot of
+    /// the context never rolls the stored one back to an older state.
+    fn build_and_put(&mut self, context_id: &str) -> Result<(), ClientError> {
         let mut blob = {
             let state = self
                 .contexts
@@ -2206,11 +2275,11 @@ impl ScpClient {
                 .ok_or_else(|| ClientError::UnknownContext(context_id.to_owned()))?;
             ContextSnapshot::capture(context_id, self.signer.did(), state)?.to_bytes()?
         };
-        self.storage
-            .put(&Self::ctx_key(context_id), std::mem::take(&mut *blob))
-            .map_err(|e| {
-                ClientError::StorageBackend(format!("persisting context '{context_id}': {e}"))
-            })
+        self.put_superseding(
+            Self::ctx_key(context_id),
+            std::mem::take(&mut *blob),
+            &format!("context '{context_id}'"),
+        )
     }
 
     /// Reconstructs every persisted context and pending join for this identity
@@ -2231,12 +2300,14 @@ impl ScpClient {
         let mut staged_contexts: Vec<(String, PerContextState)> =
             Vec::with_capacity(ctx_keys.len());
         let mut staged_marks: Vec<Vec<u8>> = Vec::new();
+        let mut staged_revisions: Vec<(String, [u8; 32])> = Vec::new();
         for key in ctx_keys {
             let context_id = key
                 .strip_prefix(Self::CTX_KEY_PREFIX)
                 .unwrap_or(&key)
                 .to_owned();
             let blob = self.read_listed_key(&key)?;
+            staged_revisions.push((key.clone(), revision(&blob)));
             let snapshot = ContextSnapshot::from_bytes(&blob)?;
             // The blob is keyed by context id; its embedded id must match, or the
             // backend returned the wrong blob (key collision / backend bug).
@@ -2248,7 +2319,10 @@ impl ScpClient {
             }
             // Owner binding is verified inside `restore` against this client's DID.
             let state = snapshot.restore(self.signer.did())?;
-            staged_marks.extend(self.read_marks(&context_id)?);
+            if let Some(marks) = self.read_marks(&context_id)? {
+                staged_revisions.push((Self::catch_up_key(&context_id), revision(&marks)));
+                staged_marks.push(marks);
+            }
             staged_contexts.push((context_id, state));
         }
 
@@ -2331,6 +2405,7 @@ impl ScpClient {
 
         // All snapshots reconstructed + verified cleanly — commit atomically.
         self.catch_up = catch_up;
+        self.revisions.extend(staged_revisions);
         for (id, state) in staged_contexts {
             self.contexts.insert(id, state);
         }

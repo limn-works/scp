@@ -1847,3 +1847,76 @@ fn a_close_on_another_thread_waits_for_the_query_being_sent() -> TestResult {
     assert_eq!(nodes.opens().len(), 1);
     Ok(())
 }
+
+/// Two readers over one store, as two tabs over one database: the stale
+/// reader read record 1; the current reader then adopted record 2 and
+/// persisted it with the operator floors. The stale reader's refresh, served
+/// only record 1, cannot write record 1 over record 2
+/// (`17-persistence-and-storage.md` §17.6, "Browser Clients Run Storage
+/// In-Process"): the store refuses it, the stale reader then holds the stored
+/// state, and a reader rebuilt over the store holds record 2 and the floors
+/// the current reader persisted.
+///
+/// Mutant: `refresh_node_list` writes with `put`; the stale reader persists
+/// record 1, and the next launch admits the superseded list.
+#[test]
+fn a_stale_reader_cannot_write_an_older_node_list_over_a_newer_one() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(&a)?;
+    let pointer = ctx.pointer(&[NODE])?;
+    let routing = node_list_routing_id(&ctx.genesis_hash());
+    let old_nodes = Scripted::default();
+    serve_log(&old_nodes, NODE, &a)?;
+    old_nodes.serve(NODE, routing, ctx.record(&a, 1, &[LISTED_A])?);
+    let new_nodes = Scripted::default();
+    serve_log(&new_nodes, NODE, &a)?;
+    new_nodes.serve(NODE, routing, ctx.record(&a, 1, &[LISTED_A])?);
+    new_nodes.serve(NODE, routing, ctx.record(&a, 2, &[LISTED_A, LISTED_B])?);
+    let sequence =
+        |reader: &NodeListReader| reader.node_list().map(|list| list.record().sequence());
+
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let (first_client, first) = browser(&old_nodes, &storage, pointer.clone(), Vec::new())?;
+    drive(
+        first.refresh_node_list(&ManualTimer::default()),
+        &first_client,
+        &old_nodes,
+    )??;
+    assert_eq!(sequence(&first), Some(1));
+
+    let (stale_client, stale) = browser(&old_nodes, &storage, pointer.clone(), Vec::new())?;
+    assert_eq!(sequence(&stale), Some(1), "the stale reader read record 1");
+    let (current_client, current) = browser(&new_nodes, &storage, pointer.clone(), Vec::new())?;
+    drive(
+        current.refresh_node_list(&ManualTimer::default()),
+        &current_client,
+        &new_nodes,
+    )??;
+    assert_eq!(sequence(&current), Some(2));
+    let newer = current.held();
+
+    let refused = drive(
+        stale.refresh_node_list(&ManualTimer::default()),
+        &stale_client,
+        &old_nodes,
+    )?;
+    assert!(
+        matches!(refused, Err(NodeListReadError::Superseded(_))),
+        "the stale write is refused"
+    );
+    assert_eq!(
+        stale.held(),
+        newer,
+        "the stale reader holds the stored state"
+    );
+
+    let (_rebuilt_client, rebuilt) = browser(&old_nodes, &storage, pointer, Vec::new())?;
+    assert!(rebuilt.load_refusal().is_none());
+    assert_eq!(
+        rebuilt.held(),
+        newer,
+        "the store keeps record 2 and its floors"
+    );
+    assert_eq!(sequence(&rebuilt), Some(2));
+    Ok(())
+}
