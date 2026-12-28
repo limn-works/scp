@@ -729,9 +729,9 @@ async fn invariant_4_receipt_local_buffer_and_convergent_log_merkle_proof() {
     assert_eq!(tree::event_count(&log), 2);
 
     // Merkle inclusion proof verifies for the convergent membership event.
-    let proof = prove_inclusion(&log, 0).unwrap();
+    let proof = prove_inclusion(&log, 0, 2).unwrap();
     assert!(
-        verify_inclusion(&proof),
+        verify_inclusion(&proof, &tree::root(&log)),
         "Merkle inclusion proof should verify for the convergent member-joined event"
     );
 
@@ -1756,9 +1756,9 @@ fn integration_merkle_tree_with_economic_events() {
 
     // Every leaf has a valid inclusion proof.
     for i in 0..3 {
-        let proof = prove_inclusion(&log, i).unwrap();
+        let proof = prove_inclusion(&log, i, 3).unwrap();
         assert!(
-            verify_inclusion(&proof),
+            verify_inclusion(&proof, &tree::root(&log)),
             "inclusion proof for leaf {i} should verify"
         );
     }

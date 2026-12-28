@@ -540,33 +540,39 @@ fn parse_event_query_filter(
     Ok(query_filter)
 }
 
-/// Verifies a claim against the context event log.
+/// Verifies a claim against the context event log, at the head the caller
+/// supplies.
 ///
-/// Generates and verifies a Merkle proof for the given claim. Supports
-/// both inclusion proofs (proving an event IS in the log) and absence
-/// proofs (proving an event is NOT in the log).
+/// The bridge proves the claim from its log at the claim's `tree_size` and
+/// verifies the proof against the claim's `root`, so `verified` checks the
+/// context's log against the caller's head, never against itself
+/// (`07-trust-validation-and-capabilities.md` §7.3.1; ADR-011 criteria 3 to 5).
 ///
 /// # Arguments
 ///
 /// * `context_id` -- The ID of the context whose event log to verify
 ///   against.
-/// * `claim` -- A Python dict describing the claim to verify:
-///   - `"type"` (str): `"inclusion"` or `"absence"`.
-///   - `"leaf_index"` (int): For inclusion proofs, the event's position.
-///   - `"event_hash"` (str): For absence proofs, the hex-encoded hash
-///     of the event to prove absent.
+/// * `claim` -- A Python dict; every field is required:
+///   - inclusion: `{"type": "inclusion", "leaf_index": int, "tree_size": int,
+///     "root": hex}`;
+///   - absence: `{"type": "absence", "event": hex of rmp_serde(Event),
+///     "tree_size": int, "root": hex}`.
 ///
 /// # Returns
 ///
-/// A [`PyProof`] with the verification result, proof type, and details.
+/// A [`PyProof`] with the verification result, proof type, and details:
+/// inclusion `{leaf_index, tree_size, leaf_hash, path}`, absence
+/// `{sequence, tree_size, occupant}`.
 ///
 /// # Errors
 ///
-/// Raises `ContextError` if the context is not connected to the runtime
-/// or if the verification fails (empty log, invalid index, etc.).
+/// Raises `ValidationError` (`SCP-VALID-7022`) for a missing or malformed
+/// field, a `tree_size` past the log, a `leaf_index` at or past `tree_size`,
+/// or event bytes that are not canonical; `ContextError` (`SCP-CTX-2150`) for
+/// an absence claim on a present event, and (`SCP-CTX-2151`) for an inclusion
+/// claim on an empty log.
 ///
 /// See ADR-013 §7.
-#[allow(clippy::too_many_lines)] // Proof generation with match arms is inherently verbose.
 fn event_log_verify_impl(
     bi: &PyBridgeInstance,
     py: Python<'_>,
@@ -576,15 +582,13 @@ fn event_log_verify_impl(
     use crate::types::py_dict_to_json;
     validate::validate_context_id(context_id)?;
 
-    // Parse the claim dict.
     let claim_json = py_dict_to_json(claim)?;
-
-    let claim_type = claim_json
-        .get("type")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            ScpPyError::validation("claim must include 'type' field ('inclusion' or 'absence')")
-        })?;
+    let claim = scp_ffi_common::event_log::parse_verify_claim(&claim_json).map_err(|message| {
+        ScpPyError::ValidationError {
+            message,
+            code: codes::VALID_7022.to_owned(),
+        }
+    })?;
 
     // With a supervisor attached, its log is the context's log of record:
     // the bridge-local proof tree is synced from it before proving, and a
@@ -608,126 +612,15 @@ fn event_log_verify_impl(
         }
     }
 
-    match claim_type {
-        "inclusion" => {
-            let leaf_index = claim_json
-                .get("leaf_index")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| {
-                    ScpPyError::validation("inclusion claim must include 'leaf_index' (integer)")
-                })?;
-
-            // Generate and verify the inclusion proof via scp-core.
-            let proof_result = crate::runtime::with_context(bi, context_id, |rt| {
-                let proof = scp_event_log::proof::prove_inclusion(&rt.event_log, leaf_index)
-                    .map_err(|e| {
-                        ScpPyError::event_log_failure(format!("inclusion proof failed: {e}"), &e)
-                    })?;
-                let verified = scp_event_log::proof::verify_inclusion(&proof);
-
-                let path_steps: Vec<serde_json::Value> = proof
-                    .path
-                    .iter()
-                    .map(|step| {
-                        let direction = match step.direction {
-                            scp_event_log::proof::Direction::Left => "left",
-                            scp_event_log::proof::Direction::Right => "right",
-                        };
-                        serde_json::json!({
-                            "sibling_hash": encode_hex(&step.sibling_hash),
-                            "direction": direction,
-                        })
-                    })
-                    .collect();
-
-                let details = serde_json::json!({
-                    "leaf_index": proof.leaf_index,
-                    "leaf_hash": encode_hex(&proof.leaf_hash),
-                    "root": encode_hex(&proof.root),
-                    "path": path_steps,
-                    "path_length": proof.path.len(),
-                });
-
-                Ok((verified, details))
-            })?;
-
-            let (verified, details_json) = proof_result;
-            let details = json_to_py_dict(py, &details_json)?;
-
-            Ok(PyProof {
-                verified,
-                proof_type: "inclusion".to_owned(),
-                details,
-            })
-        }
-        "absence" => {
-            let event_hash_hex = claim_json
-                .get("event_hash")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    ScpPyError::validation("absence claim must include 'event_hash' (hex string)")
-                })?;
-
-            // Decode the hex event hash.
-            let event_hash = decode_hex_hash(event_hash_hex)
-                .map_err(|e| ScpPyError::validation(format!("invalid event_hash: {e}")))?;
-
-            // Generate the absence proof via scp-core.
-            let proof_result =
-                crate::runtime::with_context(bi, context_id, |rt| {
-                    let proof = scp_event_log::proof::prove_absence(&rt.event_log, &event_hash)
-                        .map_err(|e| {
-                            ScpPyError::event_log_failure(format!("absence proof failed: {e}"), &e)
-                        })?;
-
-                    let lower = proof.lower.as_ref().map(|lwp| {
-                        serde_json::json!({
-                            "leaf_hash": encode_hex(&lwp.leaf_hash),
-                            "leaf_index": lwp.leaf_index,
-                        })
-                    });
-
-                    let upper = proof.upper.as_ref().map(|uwp| {
-                        serde_json::json!({
-                            "leaf_hash": encode_hex(&uwp.leaf_hash),
-                            "leaf_index": uwp.leaf_index,
-                        })
-                    });
-
-                    // Verify the neighbor inclusion proofs.
-                    let lower_verified = proof.lower.as_ref().is_none_or(|lwp| {
-                        scp_event_log::proof::verify_inclusion(&lwp.inclusion_proof)
-                    });
-                    let upper_verified = proof.upper.as_ref().is_none_or(|uwp| {
-                        scp_event_log::proof::verify_inclusion(&uwp.inclusion_proof)
-                    });
-                    let verified = lower_verified && upper_verified;
-
-                    let details = serde_json::json!({
-                        "query_hash": encode_hex(&proof.query_hash),
-                        "root": encode_hex(&proof.root),
-                        "leaf_count": proof.leaf_count,
-                        "lower": lower,
-                        "upper": upper,
-                    });
-
-                    Ok((verified, details))
-                })?;
-
-            let (verified, details_json) = proof_result;
-            let details = json_to_py_dict(py, &details_json)?;
-
-            Ok(PyProof {
-                verified,
-                proof_type: "absence".to_owned(),
-                details,
-            })
-        }
-        other => Err(ScpPyError::validation(format!(
-            "unsupported claim type '{other}': expected 'inclusion' or 'absence'"
-        ))
-        .into()),
-    }
+    let outcome = crate::runtime::with_context(bi, context_id, |rt| {
+        scp_ffi_common::event_log::verify_claim(&rt.event_log, &claim)
+            .map_err(|e| ScpPyError::event_log_failure(format!("event log proof failed: {e}"), &e))
+    })?;
+    Ok(PyProof {
+        verified: outcome.verified,
+        proof_type: outcome.proof_type.to_owned(),
+        details: json_to_py_dict(py, &outcome.details)?,
+    })
 }
 
 /// Generates a signed consistency checkpoint from the current event log state.
@@ -830,15 +723,6 @@ async fn sign_checkpoint(
     .map_err(|e| ScpPyError::checkpoint_error(&e))
 }
 
-/// Decodes a hex string into a 32-byte hash.
-fn decode_hex_hash(hex_str: &str) -> Result<[u8; 32], String> {
-    let bytes = hex::decode(hex_str).map_err(|e| format!("hex decode error: {e}"))?;
-    let arr: [u8; 32] = bytes
-        .try_into()
-        .map_err(|v: Vec<u8>| format!("expected 32 bytes, got {}", v.len()))?;
-    Ok(arr)
-}
-
 // ---------------------------------------------------------------------------
 // PyScp methods — migrated from #[pyfunction] exports (Phase 4 PR 4, #1549).
 // ---------------------------------------------------------------------------
@@ -884,32 +768,19 @@ impl crate::scp::PyScp {
         event_log_query_impl(bi, py, context_id, filter)
     }
 
-    /// Verifies a claim against the context event log.
+    /// Verifies a claim against the context event log, at the head (tree
+    /// size and Merkle root) the caller supplies.
     ///
-    /// Generates and verifies a Merkle proof for the given claim. Supports
-    /// both inclusion proofs (proving an event IS in the log) and absence
-    /// proofs (proving an event is NOT in the log).
+    /// The claim dict, every field required: inclusion
+    /// `{"type": "inclusion", "leaf_index": int, "tree_size": int,
+    /// "root": hex}`, or absence `{"type": "absence", "event": hex of
+    /// rmp_serde(Event), "tree_size": int, "root": hex}`. A missing or
+    /// malformed field, a `tree_size` past the log, or non-canonical event
+    /// bytes raise `SCP-VALID-7022`; an absence claim on a present event
+    /// raises `SCP-CTX-2150` (`07-trust-validation-and-capabilities.md`
+    /// §7.3.1; ADR-011 criteria 3 to 5).
     ///
-    /// # Arguments
-    ///
-    /// * `context_id` -- The ID of the context whose event log to verify
-    ///   against.
-    /// * `claim` -- A Python dict describing the claim to verify:
-    ///   - `"type"` (str): `"inclusion"` or `"absence"`.
-    ///   - `"leaf_index"` (int): For inclusion proofs, the event's position.
-    ///   - `"event_hash"` (str): For absence proofs, the hex-encoded hash
-    ///     of the event to prove absent.
-    ///
-    /// # Returns
-    ///
-    /// A [`PyProof`] with the verification result, proof type, and details.
-    ///
-    /// # Errors
-    ///
-    /// Raises `ContextError` if the context is not connected to the runtime
-    /// or if the verification fails (empty log, invalid index, etc.).
-    ///
-    /// See ADR-013 §7.
+    /// See [`event_log_verify_impl`] and ADR-013 §7.
     #[pyo3(name = "event_log_verify")]
     pub fn event_log_verify(
         &self,

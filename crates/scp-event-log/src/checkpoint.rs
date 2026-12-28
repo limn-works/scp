@@ -38,7 +38,7 @@ use subtle::ConstantTimeEq;
 use scp_clock::Clock;
 
 use super::{ContextId, DID, Ed25519Signature, EventLog, EventLogError, EventLogSigner};
-use crate::proof::{self, Direction, InclusionProof, ProofStep};
+use crate::proof::{self, InclusionProof, TreeNodes};
 use crate::tree;
 
 // ---------------------------------------------------------------------------
@@ -462,8 +462,9 @@ pub struct PrunedInclusionProof {
     pub leaf_hash: [u8; 32],
     /// The leaf index in the log.
     pub leaf_index: u64,
-    /// Merkle proof path (sibling hashes + directions).
-    pub path: Vec<ProofStep>,
+    /// The RFC 6962 audit path of the leaf in the tree of
+    /// `checkpoint_event_count` leaves (ADR-011 criterion 3).
+    pub path: Vec<[u8; 32]>,
     /// The checkpoint Merkle root this proof verifies against.
     pub checkpoint_root: [u8; 32],
     /// The checkpoint event count (number of events at checkpoint time).
@@ -630,13 +631,14 @@ impl TruncatedEventLog {
                 count: self.pruned_event_count,
             });
         }
-        // leaf_index validated against pruned_leaf_hashes.len().
-        #[allow(clippy::cast_possible_truncation)]
-        let idx = leaf_index as usize;
+        let out_of_bounds = EventLogError::LeafIndexOutOfBounds {
+            index: leaf_index,
+            count: self.pruned_event_count,
+        };
+        let idx = usize::try_from(leaf_index).map_err(|_| out_of_bounds)?;
         let leaf_hash = self.pruned_leaf_hashes[idx];
-
-        // Build proof path from the pruned tree.
-        let path = build_proof_path(idx, &self.pruned_leaf_hashes, &self.pruned_tree_layers);
+        let path = TreeNodes::new(&self.pruned_leaf_hashes, &self.pruned_tree_layers)
+            .audit_path(idx, self.pruned_leaf_hashes.len());
 
         Ok(PrunedInclusionProof {
             leaf_hash,
@@ -657,7 +659,11 @@ impl TruncatedEventLog {
     /// Returns [`EventLogError::LeafIndexOutOfBounds`] if the index is out
     /// of range for the tail log.
     pub fn prove_tail_inclusion(&self, tail_index: u64) -> Result<InclusionProof, EventLogError> {
-        proof::prove_inclusion(&self.tail_log, tail_index)
+        proof::prove_inclusion(
+            &self.tail_log,
+            tail_index,
+            tree::event_count(&self.tail_log),
+        )
     }
 
     /// Generates a [`CheckpointedProof`] for an event in the pruned region.
@@ -684,25 +690,24 @@ impl TruncatedEventLog {
 
 /// Verifies a pruned inclusion proof against a checkpoint Merkle root.
 ///
-/// Recomputes the root from the leaf hash and proof path, then checks that
-/// the computed root matches the proof's `checkpoint_root`.
+/// Verifies the path under RFC 9162 §2.1.3.2 at leaf index `leaf_index` and
+/// tree size `checkpoint_event_count` against `checkpoint_root`, so each
+/// step's side comes from the index and the size (ADR-011 criterion 5).
 ///
 /// This is a **pure function** -- no access to the event log is needed.
 ///
 /// See ADR-030 §4b in `.docs/adrs/phase-6.md`.
 #[must_use]
 pub fn verify_pruned_inclusion(proof: &PrunedInclusionProof) -> bool {
-    let mut current_hash = proof.leaf_hash;
-
-    for step in &proof.path {
-        current_hash = match step.direction {
-            Direction::Left => hash_pair(&step.sibling_hash, &current_hash),
-            Direction::Right => hash_pair(&current_hash, &step.sibling_hash),
-        };
-    }
-
-    // Constant-time comparison to prevent timing side-channels.
-    current_hash.ct_eq(&proof.checkpoint_root).into()
+    proof::verify_inclusion(
+        &InclusionProof {
+            leaf_index: proof.leaf_index,
+            tree_size: proof.checkpoint_event_count,
+            leaf_hash: proof.leaf_hash,
+            path: proof.path.clone(),
+        },
+        &proof.checkpoint_root,
+    )
 }
 
 /// Verifies a checkpointed proof (pruned proof + checkpoint).
@@ -1057,59 +1062,6 @@ async fn sign_checkpoint_snapshot(
         timestamp,
         signature,
     })
-}
-
-/// Builds a Merkle proof path from a leaf to the root using pre-computed
-/// leaf hashes and tree layers.
-fn build_proof_path(
-    leaf_idx: usize,
-    leaves: &[[u8; 32]],
-    tree_layers: &[Vec<[u8; 32]>],
-) -> Vec<ProofStep> {
-    if leaves.len() <= 1 {
-        return Vec::new();
-    }
-
-    let mut path = Vec::new();
-    let mut idx = leaf_idx;
-
-    // First level: siblings are in the leaf layer.
-    let sibling_idx = idx ^ 1;
-    if sibling_idx < leaves.len() {
-        let direction = if idx.is_multiple_of(2) {
-            Direction::Right
-        } else {
-            Direction::Left
-        };
-        path.push(ProofStep {
-            sibling_hash: leaves[sibling_idx],
-            direction,
-        });
-    }
-    // Odd node at the end: no proof step needed -- node is promoted
-    // directly to the next level per RFC 6962.
-
-    idx /= 2;
-
-    // Remaining levels: siblings are in tree_layers.
-    for layer in tree_layers.iter().take(tree_layers.len().saturating_sub(1)) {
-        let sibling_idx = idx ^ 1;
-        if sibling_idx < layer.len() {
-            let direction = if idx.is_multiple_of(2) {
-                Direction::Right
-            } else {
-                Direction::Left
-            };
-            path.push(ProofStep {
-                sibling_hash: layer[sibling_idx],
-                direction,
-            });
-        }
-        // Odd node: no proof step needed -- promoted directly per RFC 6962.
-        idx /= 2;
-    }
-
-    path
 }
 
 /// Recomputes the interior tree layers from a set of leaf hashes.
@@ -2132,6 +2084,22 @@ mod tests {
         assert!(!verify_pruned_inclusion(&proof));
     }
 
+    /// A pruned proof's path is index-bound: the path of leaf 3 presented
+    /// as leaf 2 fails (ADR-011 criterion 5, amended 2026-12-27).
+    #[tokio::test]
+    async fn pruned_proof_relabelled_to_another_index_fails()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (log, _, did) = build_log(7);
+        let signer = TestSigner::new();
+        let checkpoint = generate_checkpoint(&log, &did, 1, &signer).await?;
+        let truncated = TruncatedEventLog::from_log_and_checkpoint(&log, checkpoint)?;
+        let mut proof = truncated.prove_pruned_inclusion(3)?;
+        assert!(verify_pruned_inclusion(&proof));
+        proof.leaf_index = 2;
+        assert!(!verify_pruned_inclusion(&proof));
+        Ok(())
+    }
+
     // -------------------------------------------------------------------
     // 13. Pruned proof rejects out-of-bounds index
     // -------------------------------------------------------------------
@@ -2247,7 +2215,7 @@ mod tests {
         for i in 0..7 {
             let proof = truncated.prove_tail_inclusion(i).unwrap();
             assert!(
-                proof::verify_inclusion(&proof),
+                proof::verify_inclusion(&proof, &tree::root(truncated.tail_log())),
                 "tail proof failed for index {i}",
             );
         }

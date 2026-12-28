@@ -231,8 +231,15 @@ pub(crate) fn event_log_query_on(
 }
 
 /// Per-bridge-instance implementation of [`Scp::event_log_verify`](crate::scp::Scp::event_log_verify).
+///
+/// The claim JSON carries the head the caller trusts, every field required:
+/// `{"type":"inclusion","leaf_index":u64,"tree_size":u64,"root":hex}` or
+/// `{"type":"absence","event":hex of rmp_serde(Event),"tree_size":u64,"root":hex}`.
+/// The bridge proves from its synced log at `tree_size` and verifies against
+/// `root` (`scp_ffi_common::event_log::verify_claim`; spec 07 §7.3.1;
+/// ADR-011 criteria 3 to 5). A missing or malformed field, a `tree_size`
+/// past the log, or non-canonical event bytes fail with `SCP-VALID-7022`.
 #[allow(clippy::needless_pass_by_value)] // napi-rs requires owned String
-#[allow(clippy::too_many_lines)] // Proof generation with match arms is inherently verbose.
 pub(crate) fn event_log_verify_on(
     bi: &NapiBridgeInstance,
     handle: &NapiContextHandle,
@@ -244,17 +251,15 @@ pub(crate) fn event_log_verify_on(
     let claim: serde_json::Value =
         serde_json::from_str(&claim_json).map_err(|e| ScpNapiError::Validation {
             message: format!("claim_json is not valid JSON: {e}"),
-            code: codes::VALID_7000.to_owned(),
+            code: codes::VALID_7022.to_owned(),
         })?;
 
-    let claim_type = claim
-        .get("type")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| ScpNapiError::Validation {
-            message: "claim must include 'type' field ('inclusion' or 'absence')".to_owned(),
-            code: codes::VALID_7000.to_owned(),
+    let claim = scp_ffi_common::event_log::parse_verify_claim(&claim).map_err(|message| {
+        napi::Error::from(ScpNapiError::Validation {
+            message,
+            code: codes::VALID_7022.to_owned(),
         })
-        .map_err(napi::Error::from)?;
+    })?;
 
     let context_id = handle.context_id();
 
@@ -292,128 +297,17 @@ pub(crate) fn event_log_verify_on(
         .map_err(napi::Error::from)?;
     }
 
-    match claim_type {
-        "inclusion" => {
-            let leaf_index = claim
-                .get("leaf_index")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| ScpNapiError::Validation {
-                    message: "inclusion claim must include 'leaf_index' (integer)".to_owned(),
-                    code: codes::VALID_7000.to_owned(),
-                })
-                .map_err(napi::Error::from)?;
-
-            let (verified, details_json) = crate::runtime::with_context(bi, &context_id, |rt| {
-                let proof = scp_event_log::proof::prove_inclusion(&rt.core.event_log, leaf_index)
-                    .map_err(|e| {
-                    ScpNapiError::event_log_failure(format!("inclusion proof failed: {e}"), &e)
-                })?;
-                let verified = scp_event_log::proof::verify_inclusion(&proof);
-
-                let path_steps: Vec<serde_json::Value> = proof
-                    .path
-                    .iter()
-                    .map(|step| {
-                        let direction = match step.direction {
-                            scp_event_log::proof::Direction::Left => "left",
-                            scp_event_log::proof::Direction::Right => "right",
-                        };
-                        serde_json::json!({
-                            "sibling_hash": hex::encode(step.sibling_hash),
-                            "direction": direction,
-                        })
-                    })
-                    .collect();
-
-                let details = serde_json::json!({
-                    "leaf_index": proof.leaf_index,
-                    "leaf_hash": hex::encode(proof.leaf_hash),
-                    "root": hex::encode(proof.root),
-                    "path": path_steps,
-                    "path_length": proof.path.len(),
-                });
-
-                Ok((verified, details.to_string()))
-            })
-            .map_err(napi::Error::from)?;
-
-            Ok(NapiProof {
-                verified,
-                proof_type: "inclusion".to_owned(),
-                details_json,
-            })
-        }
-        "absence" => {
-            let event_hash_hex = claim
-                .get("event_hash")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| ScpNapiError::Validation {
-                    message: "absence claim must include 'event_hash' (hex string)".to_owned(),
-                    code: codes::VALID_7000.to_owned(),
-                })
-                .map_err(napi::Error::from)?;
-
-            let event_hash = decode_hex_hash(event_hash_hex).map_err(|e| {
-                napi::Error::from(ScpNapiError::Validation {
-                    message: format!("invalid event_hash: {e}"),
-                    code: codes::VALID_7000.to_owned(),
-                })
-            })?;
-
-            let (verified, details_json) = crate::runtime::with_context(bi, &context_id, |rt| {
-                let proof = scp_event_log::proof::prove_absence(&rt.core.event_log, &event_hash)
-                    .map_err(|e| {
-                        ScpNapiError::event_log_failure(format!("absence proof failed: {e}"), &e)
-                    })?;
-
-                let lower = proof.lower.as_ref().map(|lwp| {
-                    serde_json::json!({
-                        "leaf_hash": hex::encode(lwp.leaf_hash),
-                        "leaf_index": lwp.leaf_index,
-                    })
-                });
-
-                let upper = proof.upper.as_ref().map(|uwp| {
-                    serde_json::json!({
-                        "leaf_hash": hex::encode(uwp.leaf_hash),
-                        "leaf_index": uwp.leaf_index,
-                    })
-                });
-
-                let lower_verified = proof
-                    .lower
-                    .as_ref()
-                    .is_none_or(|lwp| scp_event_log::proof::verify_inclusion(&lwp.inclusion_proof));
-                let upper_verified = proof
-                    .upper
-                    .as_ref()
-                    .is_none_or(|uwp| scp_event_log::proof::verify_inclusion(&uwp.inclusion_proof));
-                let verified = lower_verified && upper_verified;
-
-                let details = serde_json::json!({
-                    "query_hash": hex::encode(proof.query_hash),
-                    "root": hex::encode(proof.root),
-                    "leaf_count": proof.leaf_count,
-                    "lower": lower,
-                    "upper": upper,
-                });
-
-                Ok((verified, details.to_string()))
-            })
-            .map_err(napi::Error::from)?;
-
-            Ok(NapiProof {
-                verified,
-                proof_type: "absence".to_owned(),
-                details_json,
-            })
-        }
-        other => Err(ScpNapiError::Validation {
-            message: format!("unsupported claim type '{other}': expected 'inclusion' or 'absence'"),
-            code: codes::VALID_7000.to_owned(),
-        }
-        .into()),
-    }
+    let outcome = crate::runtime::with_context(bi, &context_id, |rt| {
+        scp_ffi_common::event_log::verify_claim(&rt.core.event_log, &claim).map_err(|e| {
+            ScpNapiError::event_log_failure(format!("event log proof failed: {e}"), &e)
+        })
+    })
+    .map_err(napi::Error::from)?;
+    Ok(NapiProof {
+        verified: outcome.verified,
+        proof_type: outcome.proof_type.to_owned(),
+        details_json: outcome.details.to_string(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -592,29 +486,6 @@ fn validate_non_negative_epoch(epoch: f64) -> napi::Result<u64> {
     Ok(epoch as u64)
 }
 
-/// Decodes a hex string into a 32-byte hash.
-///
-/// Used by absence proof verification to decode the `event_hash` field from
-/// the claim JSON. Rejects strings that are not exactly 64 hex characters
-/// (32 bytes).
-#[allow(dead_code)] // Will be used when event_log_verify is wired to scp-core.
-pub(crate) fn decode_hex_hash(hex: &str) -> Result<[u8; 32], String> {
-    if hex.len() != 64 {
-        return Err(format!(
-            "expected 64 hex characters (32 bytes), got {}",
-            hex.len()
-        ));
-    }
-
-    let mut bytes = [0u8; 32];
-    for (i, chunk) in hex.as_bytes().chunks(2).enumerate() {
-        let s = std::str::from_utf8(chunk).map_err(|_| "invalid UTF-8 in hex string".to_owned())?;
-        bytes[i] =
-            u8::from_str_radix(s, 16).map_err(|e| format!("hex decode error at byte {i}: {e}"))?;
-    }
-    Ok(bytes)
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -624,30 +495,6 @@ pub(crate) fn decode_hex_hash(hex: &str) -> Result<[u8; 32], String> {
 mod tests {
     use super::*;
     use scp_ffi_common::error_codes as codes;
-
-    // -----------------------------------------------------------------------
-    // decode_hex_hash
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn decode_hex_hash_valid_32_bytes() {
-        // 64 hex characters representing 32 zero bytes.
-        let hex = "0".repeat(64);
-        let result = decode_hex_hash(&hex).unwrap();
-        assert_eq!(result, [0u8; 32]);
-    }
-
-    #[test]
-    fn decode_hex_hash_valid_nonzero() {
-        // Known 32-byte value encoded as hex.
-        let mut expected = [0u8; 32];
-        expected[0] = 0xab;
-        expected[1] = 0xcd;
-        expected[31] = 0xef;
-        let hex = format!("abcd{}ef", "00".repeat(29));
-        let result = decode_hex_hash(&hex).unwrap();
-        assert_eq!(result, expected);
-    }
 
     // -----------------------------------------------------------------------
     // Missing-signing-custody → SCP-IDENT-1017
@@ -771,7 +618,13 @@ mod tests {
             let handle = crate::context::context_create_on(&bi, &creator, params)
                 .await
                 .expect("context_create should succeed");
-            let claim = r#"{"type":"inclusion","leaf_index":0}"#.to_owned();
+            let claim = serde_json::json!({
+                "type": "inclusion",
+                "leaf_index": 0,
+                "tree_size": 1,
+                "root": "ab".repeat(32),
+            })
+            .to_string();
             let running = event_log_query_on(&bi, &handle, None);
             assert!(
                 running.as_ref().is_ok_and(|events| !events.is_empty()),
@@ -800,51 +653,6 @@ mod tests {
                 );
             }
         });
-    }
-
-    #[test]
-    fn decode_hex_hash_rejects_short_input() {
-        // 62 hex chars (31 bytes) — too short.
-        let hex = "ab".repeat(31);
-        let result = decode_hex_hash(&hex);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            err.contains("expected 64 hex characters"),
-            "error should mention expected length, got: {err}"
-        );
-    }
-
-    #[test]
-    fn decode_hex_hash_rejects_long_input() {
-        // 66 hex chars (33 bytes) — too long.
-        let hex = "ab".repeat(33);
-        let result = decode_hex_hash(&hex);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            err.contains("expected 64 hex characters"),
-            "error should mention expected length, got: {err}"
-        );
-    }
-
-    #[test]
-    fn decode_hex_hash_rejects_non_hex_characters() {
-        // 64 characters but containing 'gg' which is not valid hex.
-        let hex = format!("gg{}", "00".repeat(31));
-        let result = decode_hex_hash(&hex);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            err.contains("hex decode error"),
-            "error should mention hex decode failure, got: {err}"
-        );
-    }
-
-    #[test]
-    fn decode_hex_hash_rejects_empty_input() {
-        let result = decode_hex_hash("");
-        assert!(result.is_err());
     }
 
     // -----------------------------------------------------------------------

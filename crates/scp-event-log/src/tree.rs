@@ -41,8 +41,7 @@ pub const GENESIS_PREV_HASH: [u8; 32] = [0u8; 32];
 ///    (RFC 6962 Section 2.1 leaf domain separation).
 /// 5. Appends the leaf hash and incrementally updates affected interior
 ///    nodes — O(log n) per append.
-/// 6. Inserts into the sorted leaf index.
-/// 7. Returns the leaf index (position in the log).
+/// 6. Returns the leaf index (position in the log).
 ///
 /// # Errors
 ///
@@ -88,10 +87,7 @@ pub fn append(log: &mut EventLog, event: &Event) -> Result<u64, EventLogError> {
     log.leaves.push(leaf_hash);
     incremental_update(log);
 
-    // 6. Insert into sorted index.
-    log.sorted_leaves.insert((leaf_hash, leaf_index));
-
-    // 7. Store the full event payload for retrieval (#303, #330).
+    // 6. Store the full event payload for retrieval (#303, #330).
     log.push_event(event.clone());
 
     Ok(leaf_index)
@@ -193,10 +189,7 @@ pub fn append_unsigned_event(log: &mut EventLog, event: &Event) -> Result<u64, E
     log.leaves.push(leaf_hash);
     incremental_update(log);
 
-    // 5. Insert into sorted index.
-    log.sorted_leaves.insert((leaf_hash, leaf_index));
-
-    // 6. Store the full event payload for retrieval (#303, #330).
+    // 5. Store the full event payload for retrieval (#303, #330).
     log.push_event(event.clone());
 
     Ok(leaf_index)
@@ -424,7 +417,8 @@ pub const fn event_type_tag(event_type: &EventType) -> u16 {
         EventType::OutletInterfaceEstablished => 13,
         EventType::GovernanceAction => 14,
         EventType::ConsistencyCheckpoint => 15,
-        EventType::AbsenceProofRequested => 16,
+        // 16 retired: AbsenceProofRequested, withdrawn with the rate limit it
+        // recorded (ADR-011 amendment 2026-12-27).
         EventType::MemberBlocked => 17,
         EventType::KeyEpochAdvance => 18,
         EventType::MediaSessionStarted => 19,
@@ -717,9 +711,6 @@ mod tests {
         let leaf1_hash = leaf_hash_from_event(&event1);
         let expected_root = hash_pair(&leaf0_hash, &leaf1_hash);
         assert_eq!(root(&log), expected_root);
-
-        // Verify sorted index has both leaves.
-        assert_eq!(log.sorted_leaves().len(), 2);
     }
 
     // -----------------------------------------------------------------------
@@ -942,47 +933,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // sorted leaf index is maintained
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn sorted_leaf_index_maintained() {
-        let (verifying_key, signing_key) = test_keypair();
-        let did = did_from_pubkey(&verifying_key);
-        let mut log = EventLog::new("ctx-test".to_owned());
-
-        let mut prev_hash = GENESIS_PREV_HASH;
-        for i in 0..5u64 {
-            let event = sign_event(
-                EventType::MessageSent,
-                &did,
-                1_000_000 + i,
-                i,
-                format!("msg {i}").into_bytes(),
-                prev_hash,
-                &signing_key,
-            );
-
-            append(&mut log, &event).unwrap();
-
-            let leaf_hash = leaf_hash_from_event(&event);
-            prev_hash = leaf_hash;
-        }
-
-        // Sorted index should have 5 entries.
-        assert_eq!(log.sorted_leaves().len(), 5);
-
-        // Verify entries are sorted by hash.
-        let entries: Vec<_> = log.sorted_leaves().iter().copied().collect();
-        for i in 1..entries.len() {
-            assert!(
-                entries[i - 1].0 <= entries[i].0,
-                "sorted index is not sorted"
-            );
-        }
-    }
-
-    // -----------------------------------------------------------------------
     // all 21 event types are valid
     // -----------------------------------------------------------------------
 
@@ -1009,7 +959,6 @@ mod tests {
             EventType::OutletInterfaceEstablished,
             EventType::GovernanceAction,
             EventType::ConsistencyCheckpoint,
-            EventType::AbsenceProofRequested,
             EventType::MemberBlocked,
             EventType::KeyEpochAdvance,
             EventType::MediaSessionStarted,
@@ -1325,12 +1274,14 @@ mod tests {
     //   - the 2 ADR-011 Amendment §6 cross-context-saga variants occupy 76..=77;
     //   - `PseudonymRotationPolicyModified` (ADR-031 amendment) occupies 78;
     //   - `Checkpoint` and `KeyPositionRecorded` (ADR-066) occupy 79 and 80;
-    //   - all 80 tags are distinct.
+    //   - tag 16 is retired (`AbsenceProofRequested`, ADR-011 amendment
+    //     2026-12-27);
+    //   - all 79 tags are distinct.
     // -----------------------------------------------------------------------
 
     /// The complete `EventType` taxonomy in ADR declaration order, used to
     /// cross-check against `event_type_tag`.
-    const ALL_EVENT_TYPES: [EventType; 80] = [
+    const ALL_EVENT_TYPES: [EventType; 79] = [
         EventType::ContextCreated,
         EventType::ContextClosing,
         EventType::ContextClosed,
@@ -1347,7 +1298,6 @@ mod tests {
         EventType::OutletInterfaceEstablished,
         EventType::GovernanceAction,
         EventType::ConsistencyCheckpoint,
-        EventType::AbsenceProofRequested,
         EventType::MemberBlocked,
         EventType::KeyEpochAdvance,
         EventType::MediaSessionStarted,
@@ -1416,19 +1366,24 @@ mod tests {
     #[test]
     fn all_event_type_tags_are_distinct() {
         let mut tags: Vec<u16> = ALL_EVENT_TYPES.iter().map(event_type_tag).collect();
-        assert_eq!(tags.len(), 80, "taxonomy must enumerate all 80 variants");
+        assert_eq!(tags.len(), 79, "taxonomy must enumerate all 79 variants");
         tags.sort_unstable();
         tags.dedup();
         assert_eq!(
             tags.len(),
-            80,
-            "all 80 EventType tags must be distinct (no two variants share a tag)"
+            79,
+            "all 79 EventType tags must be distinct (no two variants share a tag)"
         );
-        // Tag 59 is intentionally retired (PseudonymAnnounced removed); the tag
-        // space is therefore 0..=80 minus {59}. This is the only gap.
+        // Tags 16 (AbsenceProofRequested removed) and 59 (PseudonymAnnounced
+        // removed) are retired; the tag space is therefore 0..=80 minus
+        // {16, 59}. These are the only gaps.
         assert!(
             !tags.contains(&59),
             "tag 59 is retired and must not be reused (PseudonymAnnounced removal)"
+        );
+        assert!(
+            !tags.contains(&16),
+            "tag 16 is retired and must not be reused (AbsenceProofRequested removal)"
         );
     }
 
@@ -1454,7 +1409,6 @@ mod tests {
         assert_eq!(event_type_tag(&EventType::OutletInterfaceEstablished), 13);
         assert_eq!(event_type_tag(&EventType::GovernanceAction), 14);
         assert_eq!(event_type_tag(&EventType::ConsistencyCheckpoint), 15);
-        assert_eq!(event_type_tag(&EventType::AbsenceProofRequested), 16);
         assert_eq!(event_type_tag(&EventType::MemberBlocked), 17);
         assert_eq!(event_type_tag(&EventType::KeyEpochAdvance), 18);
         assert_eq!(event_type_tag(&EventType::MediaSessionStarted), 19);

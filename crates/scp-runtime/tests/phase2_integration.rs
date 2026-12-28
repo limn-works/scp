@@ -799,8 +799,8 @@ async fn phase2_end_to_end_integration() {
         assert_ne!(*leaf, [0u8; 32], "leaf {i} should not be zero");
     }
 
-    // The sorted leaf index is also preserved.
-    assert_eq!(alice_log.sorted_leaves().len(), 7);
+    // The leaf count is preserved.
+    assert_eq!(tree::event_count(&alice_log), 7);
 
     // -----------------------------------------------------------------------
     // Step 12: Throughout -- relay reliability is tracked, and relay sets

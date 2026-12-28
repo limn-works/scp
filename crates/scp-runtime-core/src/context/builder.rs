@@ -589,7 +589,8 @@ pub trait ContextEventLogProvider: Send + Sync {
         leaf_index: u64,
     ) -> Result<scp_event_log::proof::InclusionProof, ContextError> {
         let log = self.rebuild_event_log_for_proof(context_id)?;
-        scp_event_log::proof::prove_inclusion(&log, leaf_index)
+        let tree_size = scp_event_log::tree::event_count(&log);
+        scp_event_log::proof::prove_inclusion(&log, leaf_index, tree_size)
             .map_err(|e| ContextError::EventLogFailed(e.to_string()))
     }
 

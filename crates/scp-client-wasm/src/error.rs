@@ -755,6 +755,14 @@ mod tests {
                 EventLogError::LeafIndexOutOfBounds { index: 9, count: 1 },
                 "SCP-VALID-7022",
             ),
+            (
+                EventLogError::TreeSizeBeyondLog {
+                    tree_size: 9,
+                    len: 7,
+                },
+                "SCP-VALID-7022",
+            ),
+            (EventLogError::ClaimEventNotCanonical, "SCP-VALID-7022"),
             (EventLogError::EmptyLog, "SCP-CTX-2151"),
             (EventLogError::AbsenceProofForPresentEvent, "SCP-CTX-2150"),
             (
@@ -780,6 +788,8 @@ mod tests {
                 | EventLogError::SerializationFailed(_)
                 | EventLogError::SequenceMismatch { .. }
                 | EventLogError::LeafIndexOutOfBounds { .. }
+                | EventLogError::TreeSizeBeyondLog { .. }
+                | EventLogError::ClaimEventNotCanonical
                 | EventLogError::EmptyLog
                 | EventLogError::AbsenceProofForPresentEvent
                 | EventLogError::Custody(_)

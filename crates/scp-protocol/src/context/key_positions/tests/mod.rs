@@ -83,7 +83,6 @@ fn every_event_type() -> Vec<EventType> {
         OutletInterfaceEstablished,
         GovernanceAction,
         ConsistencyCheckpoint,
-        AbsenceProofRequested,
         MemberBlocked,
         KeyEpochAdvance,
         MediaSessionStarted,

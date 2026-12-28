@@ -1308,7 +1308,8 @@ impl ContextEventLogProvider for MerkleEventLogProvider {
         // Build the proof directly against the provider's own canonical tree
         // via `with_log` — no replay, no second tree (the proof seam).
         self.with_log(context_id, |log| {
-            scp_event_log::proof::prove_inclusion(log, leaf_index)
+            let tree_size = scp_event_log::tree::event_count(log);
+            scp_event_log::proof::prove_inclusion(log, leaf_index, tree_size)
                 .map_err(|e| scp_protocol::context::ContextError::EventLogFailed(e.to_string()))
         })
         .unwrap_or_else(|| {

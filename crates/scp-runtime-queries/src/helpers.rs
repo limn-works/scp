@@ -814,10 +814,15 @@ pub fn prove_event_consistency(
         .prove_event_consistency(&context_id_bytes, old_size)
 }
 
-/// Verifies a Merkle inclusion proof. Pure function — no state needed.
+/// Verifies a Merkle inclusion proof against the caller-supplied `root` of the
+/// tree of `proof.tree_size` leaves (ADR-011 criterion 5). Pure function — no
+/// state needed.
 #[must_use]
-pub fn verify_event_inclusion(proof: &scp_event_log::proof::InclusionProof) -> bool {
-    scp_event_log::proof::verify_inclusion(proof)
+pub fn verify_event_inclusion(
+    proof: &scp_event_log::proof::InclusionProof,
+    root: &[u8; 32],
+) -> bool {
+    scp_event_log::proof::verify_inclusion(proof, root)
 }
 
 /// Verifies a Merkle consistency proof. Pure function — no state needed.

@@ -1,68 +1,43 @@
 //! Merkle inclusion and absence proofs for the event log.
 //!
-//! Provides three core operations:
+//! - [`prove_inclusion`] -- the RFC 6962 audit path of a leaf in the tree of
+//!   the log's first `tree_size` leaves (RFC 9162 §2.1.3.1).
+//! - [`verify_inclusion`] -- RFC 9162 §2.1.3.2 against a root the caller
+//!   supplies: each step's side comes from the leaf index and the tree size,
+//!   never from the proof.
+//! - [`prove_absence`] and [`verify_absence`] -- an event, named by its exact
+//!   bytes `rmp_serde(Event)`, is not a leaf of the log, by the inclusion
+//!   proof of the leaf at the event's `sequence`
+//!   (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of absence").
 //!
-//! - [`prove_inclusion`] -- Generate a Merkle path from a leaf to the root.
-//! - [`prove_absence`] -- Prove that a hash is NOT in the log using sorted
-//!   leaf neighbors.
-//! - [`verify_inclusion`] -- Verify an inclusion proof without access to the
-//!   log (pure function).
-//!
-//! Proof sizes are O(log n) where n is the number of leaves. Absence proofs
-//! reveal exactly two leaf hashes (the sorted neighbors of the query hash).
-//!
-//! See ADR-011 in `.docs/adrs/phase-2.md` for the full design.
+//! See ADR-011 criteria 3 to 5 and their 2026-12-27 amendment in
+//! `.docs/adrs/phase-2.md`.
 
 use subtle::ConstantTimeEq;
 
-use super::{EventLog, EventLogError};
+use super::{Event, EventLog, EventLogError};
 use crate::tree;
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
-/// Direction indicator for a proof step.
+/// An RFC 6962 inclusion proof: the audit path of the leaf at `leaf_index` in
+/// the tree of the first `tree_size` leaves (RFC 9162 §2.1.3.1), nearest
+/// sibling first.
 ///
-/// Indicates whether the sibling hash is to the left or right of the node
-/// on the path being verified.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Direction {
-    /// The sibling is to the left (our node is the right child).
-    Left,
-    /// The sibling is to the right (our node is the left child).
-    Right,
-}
-
-/// A single step in a Merkle inclusion proof path.
-///
-/// Each step contains the sibling hash at a given tree level and indicates
-/// whether that sibling is to the left or right of the path node.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ProofStep {
-    /// The hash of the sibling node at this tree level.
-    pub sibling_hash: [u8; 32],
-    /// Whether the sibling is to the left or right of the path node.
-    pub direction: Direction,
-}
-
-/// A Merkle inclusion proof: the path from a leaf to the root.
-///
-/// The proof consists of sibling hashes at each tree level with direction
-/// indicators. Proof size is O(log n) where n is the number of leaves.
-///
-/// See ADR-011 acceptance criterion 3.
+/// The proof carries no root: [`verify_inclusion`] checks it against the root
+/// its caller holds (ADR-011 criterion 3).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InclusionProof {
     /// The index of the leaf in the append-order log.
     pub leaf_index: u64,
-    /// The SHA-256 hash of the leaf.
+    /// The number of leaves of the tree the path climbs.
+    pub tree_size: u64,
+    /// The RFC 6962 leaf hash of the leaf.
     pub leaf_hash: [u8; 32],
-    /// The Merkle path from the leaf to the root: sibling hashes with
-    /// direction indicators at each level.
-    pub path: Vec<ProofStep>,
-    /// The Merkle root at the time the proof was generated.
-    pub root: [u8; 32],
+    /// The audit path, nearest sibling first.
+    pub path: Vec<[u8; 32]>,
 }
 
 /// A Merkle consistency proof: proves that the log at `old_size` is a prefix
@@ -103,252 +78,263 @@ pub struct EventWithProof {
     pub inclusion_proof: InclusionProof,
 }
 
-/// A leaf hash paired with its inclusion proof, used in absence proofs.
+/// A proof that an event is not a leaf of the log of a given head
+/// (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of absence").
 ///
-/// See ADR-011 acceptance criterion 4.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LeafWithProof {
-    /// The SHA-256 hash of the leaf.
-    pub leaf_hash: [u8; 32],
-    /// The index of the leaf in the append-order log.
-    pub leaf_index: u64,
-    /// The inclusion proof for this leaf.
-    pub inclusion_proof: InclusionProof,
-}
-
-/// An absence proof: proves that a given hash is NOT in the log.
-///
-/// Uses the sorted leaf hash approach: finds the two adjacent leaf hashes
-/// that bracket the query hash in sorted order, and provides inclusion
-/// proofs for both. A verifier confirms that both neighbors are in the tree,
-/// that they are truly adjacent in sorted order, and that the query hash
-/// falls between them.
-///
-/// **Privacy:** Reveals exactly two leaf hashes (the sorted neighbors).
-///
-/// See ADR-011 acceptance criterion 4.
+/// See ADR-011 criterion 4.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AbsenceProof {
-    /// The event hash being proven absent.
-    pub query_hash: [u8; 32],
-    /// The greatest leaf hash less than `query_hash` in sorted order,
-    /// with its inclusion proof. `None` if `query_hash` is less than all
-    /// leaf hashes.
-    pub lower: Option<LeafWithProof>,
-    /// The least leaf hash greater than `query_hash` in sorted order,
-    /// with its inclusion proof. `None` if `query_hash` is greater than
-    /// all leaf hashes.
-    pub upper: Option<LeafWithProof>,
-    /// The Merkle root at the time of the proof.
-    pub root: [u8; 32],
-    /// Total number of leaves in the log.
-    pub leaf_count: u64,
+    /// The inclusion proof of the leaf at the event's `sequence`; none exactly
+    /// when that `sequence` is the tree size or more.
+    pub occupant: Option<InclusionProof>,
 }
 
 // ---------------------------------------------------------------------------
 // Public operations
 // ---------------------------------------------------------------------------
 
-/// Generates a Merkle inclusion proof for the leaf at `leaf_index`.
-///
-/// The proof consists of sibling hashes at each tree level from the leaf
-/// up to the root, along with direction indicators. The proof size is
-/// O(log n) where n is the number of leaves.
+/// Generates the inclusion proof of the leaf at `leaf_index` in the tree of
+/// the log's first `tree_size` leaves.
 ///
 /// # Errors
 ///
-/// Returns [`EventLogError::LeafIndexOutOfBounds`] if `leaf_index` is
-/// greater than or equal to the number of leaves.
-/// Returns [`EventLogError::EmptyLog`] if the log has no events.
+/// Returns [`EventLogError::EmptyLog`] if the log has no leaf,
+/// [`EventLogError::TreeSizeBeyondLog`] if `tree_size` exceeds the log, and
+/// [`EventLogError::LeafIndexOutOfBounds`] if `leaf_index` is `tree_size` or
+/// more.
 ///
-/// See ADR-011 acceptance criterion 3.
-pub fn prove_inclusion(log: &EventLog, leaf_index: u64) -> Result<InclusionProof, EventLogError> {
-    let leaf_count = tree::event_count(log);
-
-    if leaf_count == 0 {
+/// See ADR-011 criterion 3.
+pub fn prove_inclusion(
+    log: &EventLog,
+    leaf_index: u64,
+    tree_size: u64,
+) -> Result<InclusionProof, EventLogError> {
+    let len = tree::event_count(log);
+    if len == 0 {
         return Err(EventLogError::EmptyLog);
     }
-
-    if leaf_index >= leaf_count {
-        return Err(EventLogError::LeafIndexOutOfBounds {
-            index: leaf_index,
-            count: leaf_count,
-        });
+    if tree_size > len {
+        return Err(EventLogError::TreeSizeBeyondLog { tree_size, len });
     }
-
-    let leaves = log.leaves();
-    #[allow(clippy::cast_possible_truncation)] // leaf_index < leaf_count which fits in leaves.len()
-    let leaf_idx_usize = leaf_index as usize;
-    let leaf_hash = leaves[leaf_idx_usize];
-    let current_root = tree::root(log);
-
-    // Single-leaf tree: no path steps needed.
-    if leaf_count == 1 {
-        return Ok(InclusionProof {
-            leaf_index,
-            leaf_hash,
-            path: Vec::new(),
-            root: current_root,
-        });
+    let out_of_bounds = EventLogError::LeafIndexOutOfBounds {
+        index: leaf_index,
+        count: tree_size,
+    };
+    if leaf_index >= tree_size {
+        return Err(out_of_bounds);
     }
-
-    let tree_layers = log.tree_layers();
-    let mut path = Vec::new();
-    let mut idx = leaf_idx_usize;
-
-    // Walk from the leaf layer upward through each interior layer.
-    // At each level, determine the sibling and direction.
-
-    // First level: siblings are in the leaf layer.
-    let sibling_idx = idx ^ 1; // Toggle the last bit to get sibling.
-    if sibling_idx < leaves.len() {
-        let direction = if idx.is_multiple_of(2) {
-            Direction::Right
-        } else {
-            Direction::Left
-        };
-        path.push(ProofStep {
-            sibling_hash: leaves[sibling_idx],
-            direction,
-        });
-    }
-    // Odd node at the end: no proof step needed -- node is promoted
-    // directly to the next level per RFC 6962.
-
-    // Move to the parent index for the next level.
-    idx /= 2;
-
-    // Remaining levels: siblings are in tree_layers.
-    for layer in tree_layers.iter().take(tree_layers.len().saturating_sub(1)) {
-        let sibling_idx = idx ^ 1;
-        if sibling_idx < layer.len() {
-            let direction = if idx.is_multiple_of(2) {
-                Direction::Right
-            } else {
-                Direction::Left
-            };
-            path.push(ProofStep {
-                sibling_hash: layer[sibling_idx],
-                direction,
-            });
-        }
-        // Odd node: no proof step needed -- node is promoted directly
-        // per RFC 6962.
-        idx /= 2;
-    }
-
+    let (Ok(index), Ok(size)) = (usize::try_from(leaf_index), usize::try_from(tree_size)) else {
+        return Err(out_of_bounds);
+    };
+    let nodes = TreeNodes::new(log.leaves(), log.tree_layers());
     Ok(InclusionProof {
         leaf_index,
-        leaf_hash,
-        path,
-        root: current_root,
+        tree_size,
+        leaf_hash: log.leaves()[index],
+        path: nodes.audit_path(index, size),
     })
 }
 
-/// Generates an absence proof for `event_hash`, proving it is NOT in the log.
+/// Verifies an inclusion proof against `root`, which the caller supplies,
+/// under RFC 9162 §2.1.3.2.
 ///
-/// Uses the sorted leaf hash approach: finds the two adjacent leaf hashes
-/// that bracket `event_hash` in sorted order and generates inclusion proofs
-/// for both.
+/// Each step's side comes from `proof.leaf_index` and `proof.tree_size`, so a
+/// path presented as another index or another tree size fails. Returns false
+/// when the index is the tree size or more, when the path is longer or
+/// shorter than the index and size fix, or when the computed root differs
+/// from `root`, compared in constant time.
+///
+/// See ADR-011 criterion 5.
+#[must_use]
+pub fn verify_inclusion(proof: &InclusionProof, root: &[u8; 32]) -> bool {
+    if proof.leaf_index >= proof.tree_size {
+        return false;
+    }
+    let mut fn_ = proof.leaf_index;
+    let mut sn = proof.tree_size - 1;
+    let mut r = proof.leaf_hash;
+    for p in &proof.path {
+        if sn == 0 {
+            return false;
+        }
+        if fn_ & 1 == 1 || fn_ == sn {
+            r = hash_pair(p, &r);
+            while fn_ & 1 == 0 && fn_ != 0 {
+                fn_ >>= 1;
+                sn >>= 1;
+            }
+        } else {
+            r = hash_pair(&r, p);
+        }
+        fn_ >>= 1;
+        sn >>= 1;
+    }
+    sn == 0 && bool::from(r.ct_eq(root))
+}
+
+/// Generates the proof that `event` is not a leaf of the log's first
+/// `tree_size` leaves (`07-trust-validation-and-capabilities.md` §7.3.1,
+/// "Proof of absence").
+///
+/// `event` is the exact bytes `rmp_serde(Event)`. The proof is the inclusion
+/// proof of the leaf at the event's `sequence`, or empty when that `sequence`
+/// is `tree_size` or more.
 ///
 /// # Errors
 ///
-/// Returns [`EventLogError::AbsenceProofForPresentEvent`] if `event_hash`
-/// IS in the log.
-/// Returns [`EventLogError::EmptyLog`] if the log has no events.
+/// Returns [`EventLogError::TreeSizeBeyondLog`] if `tree_size` exceeds the
+/// log, [`EventLogError::ClaimEventNotCanonical`] if `event` is not
+/// `rmp_serde` of the `Event` it decodes to, and
+/// [`EventLogError::AbsenceProofForPresentEvent`] if the leaf at the event's
+/// `sequence` is the event.
 ///
-/// See ADR-011 acceptance criterion 4.
-pub fn prove_absence(log: &EventLog, event_hash: &[u8; 32]) -> Result<AbsenceProof, EventLogError> {
-    let leaf_count = tree::event_count(log);
-
-    if leaf_count == 0 {
-        return Err(EventLogError::EmptyLog);
+/// See ADR-011 criterion 4.
+pub fn prove_absence(
+    log: &EventLog,
+    event: &[u8],
+    tree_size: u64,
+) -> Result<AbsenceProof, EventLogError> {
+    let len = tree::event_count(log);
+    if tree_size > len {
+        return Err(EventLogError::TreeSizeBeyondLog { tree_size, len });
     }
-
-    let sorted = log.sorted_leaves();
-    let current_root = tree::root(log);
-
-    // Check if the hash is actually present. Use a range query starting
-    // from (event_hash, 0) to find any entry with this hash.
-    let exact_match = sorted
-        .range((*event_hash, 0)..=(*event_hash, u64::MAX))
-        .next();
-
-    if exact_match.is_some() {
+    let sequence = decode_canonical_event(event)?.sequence;
+    if sequence >= tree_size {
+        return Ok(AbsenceProof { occupant: None });
+    }
+    let occupant = prove_inclusion(log, sequence, tree_size)?;
+    if bool::from(occupant.leaf_hash.ct_eq(&tree::rfc6962_leaf_hash(event))) {
         return Err(EventLogError::AbsenceProofForPresentEvent);
     }
-
-    // Find the lower neighbor (greatest hash less than event_hash).
-    // We query for everything less than (event_hash, 0).
-    let lower = sorted
-        .range(..(*event_hash, 0))
-        .next_back()
-        .map(|(hash, index)| (*hash, *index));
-
-    // Find the upper neighbor (least hash greater than event_hash).
-    // We query for everything greater than (event_hash, u64::MAX).
-    let upper = sorted
-        .range((*event_hash, u64::MAX)..)
-        .next()
-        .map(|(hash, index)| (*hash, *index));
-
-    // Generate inclusion proofs for the neighbors.
-    let lower_proof = lower
-        .map(|(hash, index)| -> Result<LeafWithProof, EventLogError> {
-            let inclusion_proof = prove_inclusion(log, index)?;
-            Ok(LeafWithProof {
-                leaf_hash: hash,
-                leaf_index: index,
-                inclusion_proof,
-            })
-        })
-        .transpose()?;
-
-    let upper_proof = upper
-        .map(|(hash, index)| -> Result<LeafWithProof, EventLogError> {
-            let inclusion_proof = prove_inclusion(log, index)?;
-            Ok(LeafWithProof {
-                leaf_hash: hash,
-                leaf_index: index,
-                inclusion_proof,
-            })
-        })
-        .transpose()?;
-
     Ok(AbsenceProof {
-        query_hash: *event_hash,
-        lower: lower_proof,
-        upper: upper_proof,
-        root: current_root,
-        leaf_count,
+        occupant: Some(occupant),
     })
 }
 
-/// Verifies a Merkle inclusion proof.
+/// Verifies that `event` is not a leaf of the log at the caller's head.
 ///
-/// Recomputes the root hash by walking from the leaf hash up through the
-/// proof path, combining with sibling hashes at each level. Returns `true`
-/// if the computed root matches the proof's stated root.
+/// The head is `tree_size` leaves and Merkle root `root`, both of which the
+/// caller supplies from a head it trusts
+/// (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of absence").
 ///
-/// This is a **pure function** -- no access to the event log is needed.
-/// Any third party can verify an inclusion proof.
+/// Accepts only when `event` is `rmp_serde` of the `Event` it decodes to, and
+/// then either that event's `sequence` is `tree_size` or more and the proof is
+/// empty, or the occupant's leaf index is that `sequence`, its tree size is
+/// `tree_size`, it verifies against `root`, and its leaf hash differs from
+/// `SHA-256(0x00 ‖ event)`.
 ///
-/// See ADR-011 acceptance criterion 5.
+/// See ADR-011 criterion 4.
 #[must_use]
-pub fn verify_inclusion(proof: &InclusionProof) -> bool {
-    let mut current_hash = proof.leaf_hash;
+pub fn verify_absence(event: &[u8], proof: &AbsenceProof, tree_size: u64, root: &[u8; 32]) -> bool {
+    let Ok(decoded) = decode_canonical_event(event) else {
+        return false;
+    };
+    match &proof.occupant {
+        None => decoded.sequence >= tree_size,
+        Some(occupant) => {
+            decoded.sequence < tree_size
+                && occupant.leaf_index == decoded.sequence
+                && occupant.tree_size == tree_size
+                && verify_inclusion(occupant, root)
+                && !bool::from(occupant.leaf_hash.ct_eq(&tree::rfc6962_leaf_hash(event)))
+        }
+    }
+}
 
-    for step in &proof.path {
-        current_hash = match step.direction {
-            // Sibling is on the left: hash(sibling || current).
-            Direction::Left => hash_pair(&step.sibling_hash, &current_hash),
-            // Sibling is on the right: hash(current || sibling).
-            Direction::Right => hash_pair(&current_hash, &step.sibling_hash),
-        };
+/// Decodes `event`, refusing bytes that are not canonical `rmp_serde(Event)`.
+///
+/// The bytes must be exactly `rmp_serde` of the `Event` they decode to, so a
+/// re-encoding of a present event never passes as absent
+/// (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of absence",
+/// first condition).
+///
+/// # Errors
+///
+/// Returns [`EventLogError::ClaimEventNotCanonical`] if `event` does not
+/// decode to an `Event` or is not that event's `rmp_serde` encoding.
+pub fn decode_canonical_event(event: &[u8]) -> Result<Event, EventLogError> {
+    let decoded: Event =
+        rmp_serde::from_slice(event).map_err(|_| EventLogError::ClaimEventNotCanonical)?;
+    let encoded = rmp_serde::to_vec(&decoded)
+        .map_err(|e| EventLogError::SerializationFailed(e.to_string()))?;
+    if encoded == event {
+        Ok(decoded)
+    } else {
+        Err(EventLogError::ClaimEventNotCanonical)
+    }
+}
+
+/// The complete-subtree nodes of an RFC 6962 tree: the leaf layer and the
+/// interior layers [`EventLog`] keeps, where the node at level `l` and index
+/// `j` is the root of leaves `j·2^l` to `(j+1)·2^l − 1` whenever all of them
+/// exist.
+pub(crate) struct TreeNodes<'a> {
+    leaves: &'a [[u8; 32]],
+    layers: &'a [Vec<[u8; 32]>],
+}
+
+impl<'a> TreeNodes<'a> {
+    /// The nodes over `leaves` and the interior `layers` built from them.
+    pub(crate) const fn new(leaves: &'a [[u8; 32]], layers: &'a [Vec<[u8; 32]>]) -> Self {
+        Self { leaves, layers }
     }
 
-    // Constant-time comparison to prevent timing side-channels.
-    current_hash.ct_eq(&proof.root).into()
+    /// The root of the `2^level` leaves from `start`, which is a multiple of
+    /// `2^level`, read from the stored layer when it holds the node.
+    fn complete(&self, level: u32, start: usize) -> [u8; 32] {
+        if level == 0 {
+            return self.leaves[start];
+        }
+        let stored = usize::try_from(level - 1)
+            .ok()
+            .and_then(|layer| self.layers.get(layer))
+            .and_then(|layer| layer.get(start >> level));
+        if let Some(node) = stored {
+            return *node;
+        }
+        let half = 1usize << (level - 1);
+        hash_pair(
+            &self.complete(level - 1, start),
+            &self.complete(level - 1, start + half),
+        )
+    }
+
+    /// RFC 6962 `MTH(D[start:end])`, `start < end`, `start` aligned to the
+    /// largest power of two the range splits at.
+    fn subtree_root(&self, start: usize, end: usize) -> [u8; 32] {
+        let n = end - start;
+        if n.is_power_of_two() {
+            return self.complete(n.trailing_zeros(), start);
+        }
+        let k = 1usize << (n - 1).ilog2();
+        hash_pair(
+            &self.subtree_root(start, start + k),
+            &self.subtree_root(start + k, end),
+        )
+    }
+
+    /// RFC 9162 §2.1.3.1 `PATH(m, D[n])`, nearest sibling first, for
+    /// `m < n ≤ leaves.len()`.
+    pub(crate) fn audit_path(&self, m: usize, n: usize) -> Vec<[u8; 32]> {
+        let mut path = Vec::new();
+        self.push_path(m, 0, n, &mut path);
+        path
+    }
+
+    fn push_path(&self, m: usize, start: usize, end: usize, path: &mut Vec<[u8; 32]>) {
+        let n = end - start;
+        if n <= 1 {
+            return;
+        }
+        let k = 1usize << (n - 1).ilog2();
+        if m < k {
+            self.push_path(m, start, start + k, path);
+            path.push(self.subtree_root(start + k, end));
+        } else {
+            self.push_path(m - k, start + k, end, path);
+            path.push(self.subtree_root(start, start + k));
+        }
+    }
 }
 
 /// Generates a consistency proof between two tree sizes (CT-style per RFC 6962).
@@ -485,7 +471,7 @@ pub fn query_events(
     let mut results = Vec::with_capacity(capacity);
     for seq in start..end {
         let event = log.get_event(seq)?.clone();
-        let inclusion_proof = prove_inclusion(log, seq)?;
+        let inclusion_proof = prove_inclusion(log, seq, total)?;
         results.push(EventWithProof {
             event,
             inclusion_proof,
@@ -546,352 +532,6 @@ mod tests {
     /// Helper: build a log with `n` events and return the log and leaf hashes.
     fn build_log(n: u64) -> (EventLog, Vec<[u8; 32]>) {
         build_test_log(n)
-    }
-
-    // -------------------------------------------------------------------
-    // prove_inclusion: first leaf
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn prove_inclusion_first_leaf() {
-        let (log, leaf_hashes) = build_log(5);
-        let proof = prove_inclusion(&log, 0).unwrap();
-
-        assert_eq!(proof.leaf_index, 0);
-        assert_eq!(proof.leaf_hash, leaf_hashes[0]);
-        assert_eq!(proof.root, tree::root(&log));
-        assert!(verify_inclusion(&proof));
-    }
-
-    // -------------------------------------------------------------------
-    // prove_inclusion: middle leaf
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn prove_inclusion_middle_leaf() {
-        let (log, leaf_hashes) = build_log(7);
-        let proof = prove_inclusion(&log, 3).unwrap();
-
-        assert_eq!(proof.leaf_index, 3);
-        assert_eq!(proof.leaf_hash, leaf_hashes[3]);
-        assert_eq!(proof.root, tree::root(&log));
-        assert!(verify_inclusion(&proof));
-    }
-
-    // -------------------------------------------------------------------
-    // prove_inclusion: last leaf
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn prove_inclusion_last_leaf() {
-        let (log, leaf_hashes) = build_log(8);
-        let last_index = leaf_hashes.len() - 1;
-        let proof = prove_inclusion(&log, last_index as u64).unwrap();
-
-        assert_eq!(proof.leaf_index, last_index as u64);
-        assert_eq!(proof.leaf_hash, leaf_hashes[last_index]);
-        assert_eq!(proof.root, tree::root(&log));
-        assert!(verify_inclusion(&proof));
-    }
-
-    // -------------------------------------------------------------------
-    // prove_inclusion: single-leaf tree
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn prove_inclusion_single_leaf() {
-        let (log, leaf_hashes) = build_log(1);
-        let proof = prove_inclusion(&log, 0).unwrap();
-
-        assert_eq!(proof.leaf_index, 0);
-        assert_eq!(proof.leaf_hash, leaf_hashes[0]);
-        assert!(proof.path.is_empty());
-        assert_eq!(proof.root, leaf_hashes[0]);
-        assert!(verify_inclusion(&proof));
-    }
-
-    // -------------------------------------------------------------------
-    // prove_inclusion: all leaves in a larger tree
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn prove_inclusion_all_leaves_in_larger_tree() {
-        let (log, leaf_hashes) = build_log(10);
-        for i in 0..leaf_hashes.len() as u64 {
-            let proof = prove_inclusion(&log, i).unwrap();
-            assert_eq!(proof.leaf_index, i);
-            assert_eq!(proof.leaf_hash, leaf_hashes[usize::try_from(i).unwrap()]);
-            assert_eq!(proof.root, tree::root(&log));
-            assert!(
-                verify_inclusion(&proof),
-                "inclusion proof failed for leaf {i}"
-            );
-        }
-    }
-
-    // -------------------------------------------------------------------
-    // prove_inclusion: proof size is O(log n)
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn prove_inclusion_proof_size_is_logarithmic() {
-        let (log, _) = build_log(16);
-        let proof = prove_inclusion(&log, 0).unwrap();
-        // 16 leaves => 4 levels => 4 proof steps (log2(16) = 4).
-        assert_eq!(proof.path.len(), 4);
-
-        let (log, _) = build_log(8);
-        let proof = prove_inclusion(&log, 0).unwrap();
-        // 8 leaves => 3 levels => 3 proof steps.
-        assert_eq!(proof.path.len(), 3);
-    }
-
-    // -------------------------------------------------------------------
-    // verify_inclusion: tampered sibling hash fails
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn verify_inclusion_fails_with_tampered_sibling() {
-        let (log, _) = build_log(5);
-        let mut proof = prove_inclusion(&log, 2).unwrap();
-
-        // Tamper with the first sibling hash.
-        proof.path[0].sibling_hash = [0xFF; 32];
-
-        assert!(!verify_inclusion(&proof));
-    }
-
-    // -------------------------------------------------------------------
-    // verify_inclusion: tampered leaf hash fails
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn verify_inclusion_fails_with_tampered_leaf_hash() {
-        let (log, _) = build_log(5);
-        let mut proof = prove_inclusion(&log, 2).unwrap();
-
-        // Tamper with the leaf hash.
-        proof.leaf_hash = [0xAA; 32];
-
-        assert!(!verify_inclusion(&proof));
-    }
-
-    // -------------------------------------------------------------------
-    // verify_inclusion: tampered root fails
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn verify_inclusion_fails_with_tampered_root() {
-        let (log, _) = build_log(5);
-        let mut proof = prove_inclusion(&log, 2).unwrap();
-
-        // Tamper with the root.
-        proof.root = [0xBB; 32];
-
-        assert!(!verify_inclusion(&proof));
-    }
-
-    // -------------------------------------------------------------------
-    // prove_inclusion: out-of-bounds index returns error
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn prove_inclusion_rejects_out_of_bounds_index() {
-        let (log, _) = build_log(5);
-        let result = prove_inclusion(&log, 5);
-        assert!(result.is_err());
-        match result {
-            Err(EventLogError::LeafIndexOutOfBounds { index, count }) => {
-                assert_eq!(index, 5);
-                assert_eq!(count, 5);
-            }
-            other => panic!("expected LeafIndexOutOfBounds, got {other:?}"),
-        }
-    }
-
-    // -------------------------------------------------------------------
-    // prove_inclusion: empty log returns error
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn prove_inclusion_rejects_empty_log() {
-        let log = EventLog::new("ctx-empty".to_owned());
-        let result = prove_inclusion(&log, 0);
-        assert!(result.is_err());
-        match result {
-            Err(EventLogError::EmptyLog) => {}
-            other => panic!("expected EmptyLog, got {other:?}"),
-        }
-    }
-
-    // -------------------------------------------------------------------
-    // prove_absence: hash not in log returns valid proof
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn prove_absence_for_missing_hash() {
-        let (log, _) = build_log(5);
-        let missing_hash = [0x42; 32];
-        let proof = prove_absence(&log, &missing_hash).unwrap();
-
-        assert_eq!(proof.query_hash, missing_hash);
-        assert_eq!(proof.root, tree::root(&log));
-        assert_eq!(proof.leaf_count, 5);
-
-        // At least one of lower/upper should exist (the log is not empty).
-        assert!(proof.lower.is_some() || proof.upper.is_some());
-
-        // Verify the inclusion proofs for the neighbors.
-        if let Some(ref lower) = proof.lower {
-            assert!(verify_inclusion(&lower.inclusion_proof));
-            assert!(lower.leaf_hash < missing_hash);
-        }
-        if let Some(ref upper) = proof.upper {
-            assert!(verify_inclusion(&upper.inclusion_proof));
-            assert!(upper.leaf_hash > missing_hash);
-        }
-    }
-
-    // -------------------------------------------------------------------
-    // prove_absence: hash at extremes (below all / above all)
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn prove_absence_below_all_leaves() {
-        let (log, _) = build_log(5);
-        // [0x00; 32] is very likely below all leaf hashes (SHA-256 outputs).
-        let low_hash = [0x00; 32];
-        let proof = prove_absence(&log, &low_hash).unwrap();
-
-        assert_eq!(proof.query_hash, low_hash);
-        // lower should be None (nothing below), upper should exist.
-        assert!(proof.lower.is_none());
-        assert!(proof.upper.is_some());
-        if let Some(ref upper) = proof.upper {
-            assert!(verify_inclusion(&upper.inclusion_proof));
-        }
-    }
-
-    #[test]
-    fn prove_absence_above_all_leaves() {
-        let (log, _) = build_log(5);
-        // [0xFF; 32] is very likely above all leaf hashes.
-        let high_hash = [0xFF; 32];
-        let proof = prove_absence(&log, &high_hash).unwrap();
-
-        assert_eq!(proof.query_hash, high_hash);
-        // upper should be None (nothing above), lower should exist.
-        assert!(proof.lower.is_some());
-        assert!(proof.upper.is_none());
-        if let Some(ref lower) = proof.lower {
-            assert!(verify_inclusion(&lower.inclusion_proof));
-        }
-    }
-
-    // -------------------------------------------------------------------
-    // prove_absence: hash that IS in log returns error
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn prove_absence_rejects_present_hash() {
-        let (log, leaf_hashes) = build_log(5);
-        // Try to prove absence of a hash that IS in the log.
-        let result = prove_absence(&log, &leaf_hashes[2]);
-        assert!(result.is_err());
-        match result {
-            Err(EventLogError::AbsenceProofForPresentEvent) => {}
-            other => panic!("expected AbsenceProofForPresentEvent, got {other:?}"),
-        }
-    }
-
-    // -------------------------------------------------------------------
-    // prove_absence: empty log returns error
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn prove_absence_rejects_empty_log() {
-        let log = EventLog::new("ctx-empty".to_owned());
-        let hash = [0x42; 32];
-        let result = prove_absence(&log, &hash);
-        assert!(result.is_err());
-        match result {
-            Err(EventLogError::EmptyLog) => {}
-            other => panic!("expected EmptyLog, got {other:?}"),
-        }
-    }
-
-    // -------------------------------------------------------------------
-    // verify_inclusion: true for valid proof, false for tampered
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn verify_inclusion_true_for_valid_false_for_tampered() {
-        let (log, _) = build_log(8);
-
-        // Valid proof.
-        let proof = prove_inclusion(&log, 4).unwrap();
-        assert!(verify_inclusion(&proof));
-
-        // Tamper with a sibling hash in the middle of the path.
-        let mut tampered = proof;
-        if tampered.path.len() > 1 {
-            tampered.path[1].sibling_hash = [0xDE; 32];
-        }
-        assert!(!verify_inclusion(&tampered));
-    }
-
-    // -------------------------------------------------------------------
-    // prove_inclusion: power-of-two tree sizes (2, 4, 8, 16)
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn prove_inclusion_power_of_two_sizes() {
-        for size in [2, 4, 8, 16] {
-            let (log, _) = build_log(size);
-            for i in 0..size {
-                let proof = prove_inclusion(&log, i).unwrap();
-                assert!(verify_inclusion(&proof), "failed for size={size}, leaf={i}");
-            }
-        }
-    }
-
-    // -------------------------------------------------------------------
-    // prove_inclusion: non-power-of-two tree sizes (3, 5, 6, 7, 9, 13)
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn prove_inclusion_non_power_of_two_sizes() {
-        for size in [3, 5, 6, 7, 9, 13] {
-            let (log, _) = build_log(size);
-            for i in 0..size {
-                let proof = prove_inclusion(&log, i).unwrap();
-                assert!(verify_inclusion(&proof), "failed for size={size}, leaf={i}");
-            }
-        }
-    }
-
-    // -------------------------------------------------------------------
-    // prove_absence: neighbors are truly adjacent in sorted order
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn prove_absence_neighbors_are_adjacent() {
-        let (log, _) = build_log(10);
-        let missing_hash = [0x80; 32]; // Likely in the middle of the hash space.
-        let proof = prove_absence(&log, &missing_hash).unwrap();
-
-        // Collect all sorted leaf hashes.
-        let sorted: Vec<[u8; 32]> = log.sorted_leaves().iter().map(|(h, _)| *h).collect();
-
-        if let Some(ref lower) = proof.lower
-            && let Some(ref upper) = proof.upper
-        {
-            // Verify that lower and upper are indeed adjacent: no leaf
-            // hash exists between them.
-            let lower_pos = sorted.iter().position(|h| *h == lower.leaf_hash).unwrap();
-            let upper_pos = sorted.iter().position(|h| *h == upper.leaf_hash).unwrap();
-            assert_eq!(upper_pos, lower_pos + 1, "neighbors are not adjacent");
-        }
     }
 
     // -------------------------------------------------------------------
@@ -1077,7 +717,7 @@ mod tests {
         for (i, result) in results.iter().enumerate() {
             let expected_seq = 3 + i as u64;
             assert_eq!(result.event.sequence, expected_seq);
-            assert!(verify_inclusion(&result.inclusion_proof));
+            assert!(verify_inclusion(&result.inclusion_proof, &tree::root(&log)));
         }
     }
 
@@ -1095,7 +735,7 @@ mod tests {
         assert_eq!(results.len(), 5);
         for (i, result) in results.iter().enumerate() {
             assert_eq!(result.event.sequence, i as u64);
-            assert!(verify_inclusion(&result.inclusion_proof));
+            assert!(verify_inclusion(&result.inclusion_proof, &tree::root(&log)));
         }
     }
 
@@ -1117,5 +757,541 @@ mod tests {
         let log = EventLog::new("ctx-empty".to_owned());
         let result = query_events(&log, 0, 1);
         assert!(matches!(result.unwrap_err(), EventLogError::EmptyLog));
+    }
+}
+
+#[cfg(test)]
+mod absence_tests {
+    //! Index-bound inclusion and absence by position
+    //! (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of
+    //! absence"; `25-test-vectors.md` §25.8 Vectors 156 and 157).
+
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+    use crate::test_helpers::build_test_log;
+    use crate::{EventPayload, EventType};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// RFC 6962 `MTH(D[n])`, test-local.
+    fn reference_root(leaves: &[[u8; 32]]) -> [u8; 32] {
+        match leaves.len() {
+            0 => Sha256::digest(b"").into(),
+            1 => leaves[0],
+            n => {
+                let k = 1usize << (n - 1).ilog2();
+                hash_pair(&reference_root(&leaves[..k]), &reference_root(&leaves[k..]))
+            }
+        }
+    }
+
+    /// RFC 9162 §2.1.3.1 `PATH(m, D[n])`, test-local.
+    fn reference_path(m: usize, leaves: &[[u8; 32]]) -> Vec<[u8; 32]> {
+        let n = leaves.len();
+        if n <= 1 {
+            return Vec::new();
+        }
+        let k = 1usize << (n - 1).ilog2();
+        if m < k {
+            let mut path = reference_path(m, &leaves[..k]);
+            path.push(reference_root(&leaves[k..]));
+            path
+        } else {
+            let mut path = reference_path(m - k, &leaves[k..]);
+            path.push(reference_root(&leaves[..k]));
+            path
+        }
+    }
+
+    fn hash32(hex_str: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+        let bytes = hex::decode(hex_str)?;
+        <[u8; 32]>::try_from(bytes.as_slice()).map_err(Into::into)
+    }
+
+    /// Vector 157's actor identifier.
+    const V157_ACTOR: &str = "scp:gweyicxangesw4cafjfvafnt2cusxvt7nxked4z6356q4fzkmqoa";
+
+    fn v157_event(sequence: u64, timestamp: u64, prev_hash: [u8; 32]) -> Event {
+        Event {
+            event_type: EventType::MessageSent,
+            actor_did: crate::DID(V157_ACTOR.to_owned()),
+            timestamp,
+            sequence,
+            payload: EventPayload {
+                data: format!("message {sequence}").into_bytes(),
+            },
+            prev_hash,
+            signature: Vec::new(),
+        }
+    }
+
+    /// Vector 157's 7-leaf log, its events' bytes, and its leaf hashes.
+    type V157Log = (EventLog, Vec<Vec<u8>>, Vec<[u8; 32]>);
+
+    fn v157_log() -> Result<V157Log, EventLogError> {
+        let mut log = EventLog::new("ctx-vector-157".to_owned());
+        let mut events = Vec::new();
+        let mut leaves = Vec::new();
+        let mut prev = tree::GENESIS_PREV_HASH;
+        for sequence in 0..7 {
+            let event = v157_event(sequence, 1_700_000_000 + sequence, prev);
+            tree::append_unsigned_event(&mut log, &event)?;
+            prev = tree::leaf_hash(&event)?;
+            leaves.push(prev);
+            events.push(
+                rmp_serde::to_vec(&event)
+                    .map_err(|e| EventLogError::SerializationFailed(e.to_string()))?,
+            );
+        }
+        Ok((log, events, leaves))
+    }
+
+    fn event_bytes(event: &Event) -> Result<Vec<u8>, EventLogError> {
+        rmp_serde::to_vec(event).map_err(|e| EventLogError::SerializationFailed(e.to_string()))
+    }
+
+    /// E1 of Vector 157: leaf 3 with `timestamp` + 1.
+    fn v157_e1(leaves: &[[u8; 32]]) -> Result<Vec<u8>, EventLogError> {
+        event_bytes(&v157_event(3, 1_700_000_004, leaves[2]))
+    }
+
+    #[test]
+    fn inclusion_path_matches_rfc9162_for_every_index_up_to_64() -> TestResult {
+        let (log, leaves) = build_test_log(64);
+        for n in 1..=64usize {
+            let root = reference_root(&leaves[..n]);
+            for i in 0..n {
+                let proof = prove_inclusion(&log, i as u64, n as u64)?;
+                assert_eq!(proof.path, reference_path(i, &leaves[..n]), "n={n} i={i}");
+                assert_eq!(proof.leaf_hash, leaves[i]);
+                assert!(verify_inclusion(&proof, &root), "n={n} i={i}");
+            }
+        }
+        // A log whose length is the tree size: the right edge comes from
+        // the incomplete nodes of its own layers.
+        for n in 1..=17u64 {
+            let (log, leaves) = build_test_log(n);
+            let root = tree::root(&log);
+            assert_eq!(root, reference_root(&leaves));
+            for i in 0..n {
+                let proof = prove_inclusion(&log, i, n)?;
+                assert!(verify_inclusion(&proof, &root), "n={n} i={i}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inclusion_rejects_path_relabelled_to_another_index() -> TestResult {
+        let (log, _) = build_test_log(7);
+        let root = tree::root(&log);
+        let mut proof = prove_inclusion(&log, 3, 7)?;
+        assert!(verify_inclusion(&proof, &root));
+        proof.leaf_index = 2;
+        assert!(!verify_inclusion(&proof, &root));
+        Ok(())
+    }
+
+    #[test]
+    fn inclusion_rejects_wrong_tree_size() -> TestResult {
+        let (log, _) = build_test_log(8);
+        let root_7 = prove_root(&log, 7);
+        let mut proof = prove_inclusion(&log, 3, 7)?;
+        assert!(verify_inclusion(&proof, &root_7));
+        proof.tree_size = 8;
+        assert!(!verify_inclusion(&proof, &root_7));
+        assert!(!verify_inclusion(&proof, &tree::root(&log)));
+        Ok(())
+    }
+
+    fn prove_root(log: &EventLog, n: usize) -> [u8; 32] {
+        reference_root(&log.leaves()[..n])
+    }
+
+    #[test]
+    fn inclusion_rejects_index_at_or_past_size() -> TestResult {
+        let (log, _) = build_test_log(7);
+        let root = tree::root(&log);
+        let mut proof = prove_inclusion(&log, 6, 7)?;
+        proof.leaf_index = 7;
+        assert!(!verify_inclusion(&proof, &root));
+        proof.leaf_index = 8;
+        assert!(!verify_inclusion(&proof, &root));
+        assert!(matches!(
+            prove_inclusion(&log, 7, 7),
+            Err(EventLogError::LeafIndexOutOfBounds { index: 7, count: 7 })
+        ));
+        assert!(matches!(
+            prove_inclusion(&log, 0, 8),
+            Err(EventLogError::TreeSizeBeyondLog {
+                tree_size: 8,
+                len: 7
+            })
+        ));
+        assert!(matches!(
+            prove_inclusion(&EventLog::new("ctx".to_owned()), 0, 0),
+            Err(EventLogError::EmptyLog)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn inclusion_rejects_extra_or_missing_path_hash() -> TestResult {
+        let (log, _) = build_test_log(7);
+        let root = tree::root(&log);
+        let proof = prove_inclusion(&log, 2, 7)?;
+        assert!(verify_inclusion(&proof, &root));
+        let mut longer = proof.clone();
+        longer.path.push([0u8; 32]);
+        assert!(!verify_inclusion(&longer, &root));
+        let mut shorter = proof;
+        shorter.path.pop();
+        assert!(!verify_inclusion(&shorter, &root));
+        Ok(())
+    }
+
+    #[test]
+    fn inclusion_at_historical_size_verifies_against_that_root() -> TestResult {
+        let (log, leaves) = build_test_log(13);
+        let proof = prove_inclusion(&log, 4, 9)?;
+        assert!(verify_inclusion(&proof, &reference_root(&leaves[..9])));
+        assert!(!verify_inclusion(&proof, &tree::root(&log)));
+        Ok(())
+    }
+
+    #[test]
+    fn absence_of_event_whose_slot_holds_another_leaf_verifies() -> TestResult {
+        let (log, _, leaves) = v157_log()?;
+        let root = tree::root(&log);
+        let e1 = v157_e1(&leaves)?;
+        let proof = prove_absence(&log, &e1, 7)?;
+        let occupant = proof
+            .occupant
+            .as_ref()
+            .ok_or("E1's proof has an occupant")?;
+        assert_eq!(occupant.leaf_index, 3);
+        assert_eq!(occupant.leaf_hash, leaves[3]);
+        assert!(verify_absence(&e1, &proof, 7, &root));
+        Ok(())
+    }
+
+    #[test]
+    fn absence_of_event_past_size_verifies_with_empty_proof() -> TestResult {
+        let (log, _, leaves) = v157_log()?;
+        let root = tree::root(&log);
+        let e2 = event_bytes(&v157_event(9, 1_700_000_009, leaves[6]))?;
+        let proof = prove_absence(&log, &e2, 7)?;
+        assert_eq!(proof, AbsenceProof { occupant: None });
+        assert!(verify_absence(&e2, &proof, 7, &root));
+        // E.sequence equal to the tree size also has the empty proof.
+        let at_n = event_bytes(&v157_event(7, 1_700_000_007, leaves[6]))?;
+        assert_eq!(prove_absence(&log, &at_n, 7)?.occupant, None);
+        assert!(verify_absence(&at_n, &proof, 7, &root));
+        // The same claim with an occupant attached fails.
+        let attached = AbsenceProof {
+            occupant: Some(prove_inclusion(&log, 6, 7)?),
+        };
+        assert!(!verify_absence(&e2, &attached, 7, &root));
+        Ok(())
+    }
+
+    #[test]
+    fn absence_in_empty_log_verifies() -> TestResult {
+        let log = EventLog::new("ctx-empty".to_owned());
+        let event = event_bytes(&v157_event(0, 1_700_000_000, tree::GENESIS_PREV_HASH))?;
+        let proof = prove_absence(&log, &event, 0)?;
+        assert_eq!(proof.occupant, None);
+        let empty_root: [u8; 32] = Sha256::digest(b"").into();
+        assert!(verify_absence(&event, &proof, 0, &empty_root));
+        Ok(())
+    }
+
+    #[test]
+    fn prove_absence_of_present_event_is_refused() -> TestResult {
+        let (log, events, _) = v157_log()?;
+        assert!(matches!(
+            prove_absence(&log, &events[3], 7),
+            Err(EventLogError::AbsenceProofForPresentEvent)
+        ));
+        assert!(matches!(
+            prove_absence(&log, &events[3], 8),
+            Err(EventLogError::TreeSizeBeyondLog {
+                tree_size: 8,
+                len: 7
+            })
+        ));
+        Ok(())
+    }
+
+    /// The sorted-neighbour construction this replaced accepted this proof:
+    /// both neighbours are present and their inclusion proofs verify.
+    #[test]
+    fn absence_built_from_bracketing_neighbours_of_a_present_event_is_rejected() -> TestResult {
+        let (log, events, leaves) = v157_log()?;
+        let root = tree::root(&log);
+        let target = leaves[3];
+        let mut sorted: Vec<(usize, [u8; 32])> = leaves.iter().copied().enumerate().collect();
+        sorted.sort_by_key(|(_, hash)| *hash);
+        let pos = sorted
+            .iter()
+            .position(|(_, hash)| *hash == target)
+            .ok_or("leaf 3 is in the sorted list")?;
+        assert!(
+            pos > 0 && pos + 1 < sorted.len(),
+            "leaf 3 has two neighbours"
+        );
+        let (lower, upper) = (sorted[pos - 1], sorted[pos + 1]);
+        assert!(lower.1 < target && target < upper.1);
+        for (index, _) in [lower, upper] {
+            let neighbour = prove_inclusion(&log, index as u64, 7)?;
+            assert!(verify_inclusion(&neighbour, &root));
+            let forged = AbsenceProof {
+                occupant: Some(neighbour),
+            };
+            assert!(!verify_absence(&events[3], &forged, 7, &root));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn forged_absence_with_relabelled_neighbour_path_is_rejected() -> TestResult {
+        let (log, events, _) = v157_log()?;
+        let root = tree::root(&log);
+        let mut relabelled = prove_inclusion(&log, 4, 7)?;
+        relabelled.leaf_index = 3;
+        let forged = AbsenceProof {
+            occupant: Some(relabelled),
+        };
+        assert!(!verify_absence(&events[3], &forged, 7, &root));
+        Ok(())
+    }
+
+    #[test]
+    fn absence_rejects_non_canonical_event_bytes() -> TestResult {
+        let (log, events, _) = v157_log()?;
+        let root = tree::root(&log);
+        // E3: leaf 3's timestamp in the 9-byte 0xcf form.
+        let canonical_ts = [0xce, 0x65, 0x53, 0xf1, 0x03];
+        let at = events[3]
+            .windows(canonical_ts.len())
+            .position(|w| w == canonical_ts)
+            .ok_or("leaf 3 carries its timestamp as a u32")?;
+        let mut e3 = events[3][..at].to_vec();
+        e3.extend_from_slice(&[0xcf, 0, 0, 0, 0, 0x65, 0x53, 0xf1, 0x03]);
+        e3.extend_from_slice(&events[3][at + canonical_ts.len()..]);
+        assert_eq!(
+            hex::encode(&e3),
+            "97ab4d65737361676553656e74d9387363703a67776579696378616e67657377346361666a667661666e7432637573787674376e786b6564347a363335367134667a6b6d716f61cf000000006553f1030391c4096d6573736167652033dc0020cc924ccc92cce3cc91cc8407ccbccceacce4ccb9cccb310c3b6fcca0cc95cc97ccb6cc850044cc80ccf7ccd7cc8bccb9ccd3cc91cce7cccdc400"
+        );
+        let decoded: Event = rmp_serde::from_slice(&e3)?;
+        assert_eq!(decoded.sequence, 3, "E3 decodes to event 3");
+        assert!(matches!(
+            prove_absence(&log, &e3, 7),
+            Err(EventLogError::ClaimEventNotCanonical)
+        ));
+        // Any occupant fails, the honest one of leaf 3 included.
+        let occupant = AbsenceProof {
+            occupant: Some(prove_inclusion(&log, 3, 7)?),
+        };
+        assert!(!verify_absence(&e3, &occupant, 7, &root));
+        assert!(!verify_absence(
+            &e3,
+            &AbsenceProof { occupant: None },
+            3,
+            &root
+        ));
+        assert!(!verify_absence(
+            b"\xc0",
+            &AbsenceProof { occupant: None },
+            0,
+            &root
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn absence_rejects_occupant_against_other_root() -> TestResult {
+        let (log, _, leaves) = v157_log()?;
+        let e1 = v157_e1(&leaves)?;
+        let proof = prove_absence(&log, &e1, 7)?;
+        assert!(verify_absence(&e1, &proof, 7, &tree::root(&log)));
+        assert!(!verify_absence(
+            &e1,
+            &proof,
+            7,
+            &reference_root(&leaves[..6])
+        ));
+        assert!(!verify_absence(&e1, &proof, 7, &[0x42; 32]));
+        // The same proof checked against a head of another count fails.
+        assert!(!verify_absence(
+            &e1,
+            &proof,
+            6,
+            &reference_root(&leaves[..6])
+        ));
+        Ok(())
+    }
+
+    /// `25-test-vectors.md` §25.8 Vector 156 over the leaves `"A"` to `"H"`.
+    #[test]
+    fn vector_156_inclusion_paths() -> TestResult {
+        let leaves: Vec<[u8; 32]> = (b'A'..=b'H')
+            .map(|c| tree::rfc6962_leaf_hash(&[c]))
+            .collect();
+        let mut log = EventLog::new("ctx-vector-156".to_owned());
+        for leaf in &leaves {
+            log.push_leaf_raw(*leaf);
+        }
+        let roots = [
+            (
+                3,
+                "961d2e2be20f538ffdf56962a86d1bd165498f222684ee4c5e02c1e9f852adc5",
+            ),
+            (
+                7,
+                "316cc65a242cdebb8795b5d051b4912380e76ed2e4e64dae44a5fd04e7251951",
+            ),
+            (
+                8,
+                "b13f019bd17bf7371b2ac2427a7c3780cab6c4281ff23af529f2ab2e6030cfae",
+            ),
+        ];
+        for (n, root) in roots {
+            assert_eq!(reference_root(&leaves[..n]), hash32(root)?, "root of {n}");
+        }
+        let n3 = [
+            (
+                0,
+                vec![
+                    "87afe6086fe4571e37657e76281301f189c75ebae1d2eaafb56d578067a1d95e",
+                    "b563a5e69628743929eddec0ccfeb0745c39577e12a72e84915edd6633cb97f2",
+                ],
+            ),
+            (
+                1,
+                vec![
+                    "c00b4d3c929cb5cc316691ed4636f634576f2c9b2954767234c5274e9dde185d",
+                    "b563a5e69628743929eddec0ccfeb0745c39577e12a72e84915edd6633cb97f2",
+                ],
+            ),
+            (
+                2,
+                vec!["ed692f01f7f6c46930d7ad8f9adad3f9f38b7379cf6a8d2f399a0ba1e914fe25"],
+            ),
+        ];
+        let n7 = [
+            (
+                3,
+                vec![
+                    "b563a5e69628743929eddec0ccfeb0745c39577e12a72e84915edd6633cb97f2",
+                    "ed692f01f7f6c46930d7ad8f9adad3f9f38b7379cf6a8d2f399a0ba1e914fe25",
+                    "f24f4fc768c14e1903bd09721502e97b5b058db6439d64662a64d9e0c4a20598",
+                ],
+            ),
+            (
+                4,
+                vec![
+                    "c02b4bb4ab96197a9a5a4537d8b87f27c1c8f3f9572d215c505c5f3339ee4399",
+                    "81904e68a8b9a2427e9e87e2c61b1098057608d18357d70d9281e8513941cf53",
+                    "5c8dc617d287a4297eb2bcb81b37644b5138e57ad461c657db152109e3fc9fca",
+                ],
+            ),
+            (
+                6,
+                vec![
+                    "0cf787b60da0e474cd87dcbb091f118e364a9a7ceb481845c6b414e98020afe9",
+                    "5c8dc617d287a4297eb2bcb81b37644b5138e57ad461c657db152109e3fc9fca",
+                ],
+            ),
+        ];
+        for (n, cases) in [(3u64, n3.to_vec()), (7, n7.to_vec())] {
+            let root = reference_root(&leaves[..usize::try_from(n)?]);
+            for (i, expected) in cases {
+                let proof = prove_inclusion(&log, i, n)?;
+                let expected = expected
+                    .iter()
+                    .map(|h| hash32(h))
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(proof.path, expected, "n={n} i={i}");
+                assert!(verify_inclusion(&proof, &root));
+            }
+        }
+        // Every path of every size verifies, and fails under any other index.
+        for n in 1..=8u64 {
+            let root = reference_root(&leaves[..usize::try_from(n)?]);
+            for i in 0..n {
+                let proof = prove_inclusion(&log, i, n)?;
+                assert!(verify_inclusion(&proof, &root));
+                for j in (0..n).filter(|j| *j != i) {
+                    let relabelled = InclusionProof {
+                        leaf_index: j,
+                        ..proof.clone()
+                    };
+                    assert!(!verify_inclusion(&relabelled, &root), "n={n} i={i} j={j}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `25-test-vectors.md` §25.8 Vector 157.
+    #[test]
+    fn vector_157_absence() -> TestResult {
+        let (log, events, leaves) = v157_log()?;
+        let expected_leaves = [
+            "679b53ea24f98bd20c819e46a71eb9dc400c336a9e2fffd992b11dd9402be9c4",
+            "eecac56a0324bba13833b28f86574271d574d696440fec3ea63c6774ed1f8d20",
+            "924c92e3918407bceae4b9cb310c3b6fa09597b685004480f7d78bb9d391e7cd",
+            "1b43d951999b9ec5b2a478be5ca1dfcfea15dd54d5cddf9a2d994773cda90563",
+            "1a04f00503d8d5bf4bed88909eac1c2398826ad26ca6bb79e9a08ae6420f555e",
+            "a22feb08b60297fe41d0c6d3aac7da01c58533a9807e65fd57b0ec483646a1cd",
+            "6b5edf64d5edc084180afd030b471cc1a5047b665e33a97aa3bf3bf25b94941e",
+        ];
+        for (leaf, expected) in leaves.iter().zip(expected_leaves) {
+            assert_eq!(*leaf, hash32(expected)?);
+        }
+        let root = hash32("b005c46af1801d26d32236b1200bd0d1ace15691656441e236fe1a733a4c228a")?;
+        assert_eq!(tree::root(&log), root);
+        assert_eq!(
+            hex::encode(&events[3]),
+            "97ab4d65737361676553656e74d9387363703a67776579696378616e67657377346361666a667661666e7432637573787674376e786b6564347a363335367134667a6b6d716f61ce6553f1030391c4096d6573736167652033dc0020cc924ccc92cce3cc91cc8407ccbccceacce4ccb9cccb310c3b6fcca0cc95cc97ccb6cc850044cc80ccf7ccd7cc8bccb9ccd3cc91cce7cccdc400"
+        );
+
+        let e1 = v157_e1(&leaves)?;
+        assert_eq!(
+            tree::rfc6962_leaf_hash(&e1),
+            hash32("1de41c1f6e2e663713b6617ef964bc788f4dc79f6a9831ae6cf2ee26cbb64223")?
+        );
+        let proof = prove_absence(&log, &e1, 7)?;
+        let occupant = proof.occupant.as_ref().ok_or("E1 has an occupant")?;
+        let path = [
+            "924c92e3918407bceae4b9cb310c3b6fa09597b685004480f7d78bb9d391e7cd",
+            "658ede70a0b41c980fd9f71902e68b94e9d4b66989f0644908d87ee54733e965",
+            "a2a344a9ef25a5fbaba1cc4c2703d923bedbacfbb1e6258cfcea7df634701dee",
+        ]
+        .iter()
+        .map(|h| hash32(h))
+        .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            *occupant,
+            InclusionProof {
+                leaf_index: 3,
+                tree_size: 7,
+                leaf_hash: leaves[3],
+                path,
+            }
+        );
+        assert!(verify_absence(&e1, &proof, 7, &root));
+
+        let e2 = event_bytes(&v157_event(9, 1_700_000_009, leaves[6]))?;
+        assert_eq!(
+            hex::encode(&e2),
+            "97ab4d65737361676553656e74d9387363703a67776579696378616e67657377346361666a667661666e7432637573787674376e786b6564347a363335367134667a6b6d716f61ce6553f1090991c4096d6573736167652039dc00206b5eccdf64ccd5ccedccc0cc84180accfd030b471cccc1cca5047b665e33cca97acca3ccbf3bccf25bcc94cc941ec400"
+        );
+        let proof = prove_absence(&log, &e2, 7)?;
+        assert_eq!(proof.occupant, None);
+        assert!(verify_absence(&e2, &proof, 7, &root));
+        Ok(())
     }
 }

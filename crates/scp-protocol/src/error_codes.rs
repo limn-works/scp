@@ -31,14 +31,16 @@ use crate::crypto::class_arm::ClassArmError;
 pub const IDENT_1055: &str = "SCP-IDENT-1055";
 /// Context operation failed.
 pub const CTX_2001: &str = "SCP-CTX-2001";
-/// Absence claim refused: the context's event log holds a leaf whose hash is
-/// the claimed event hash, so no absence proof exists.
+/// Absence claim refused: the context's event log holds the claimed event at
+/// its `sequence`, so no absence proof exists
+/// (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of absence").
 ///
 /// Maps from `EventLogError::AbsenceProofForPresentEvent`
 /// ([`classify_event_log_error`]).
 pub const CTX_2150: &str = "SCP-CTX-2150";
-/// Event-log proof or checkpoint refused: the context's event log holds no
-/// leaf, so no proof or checkpoint covers it.
+/// Inclusion proof or checkpoint refused: the context's event log holds no
+/// leaf, so no inclusion proof or checkpoint covers it. An absence claim on an
+/// empty log is provable.
 ///
 /// Maps from `EventLogError::EmptyLog`
 /// ([`classify_event_log_error`]).
@@ -281,8 +283,12 @@ pub const fn classify_event_log_error(e: &EventLogError) -> EventLogErrorClass<'
         | EventLogError::InvalidSignature { .. }
         | EventLogError::SequenceMismatch { .. }
         | EventLogError::ChunksBilledMismatch { .. } => K::Validation(VALID_7020),
-        // An inclusion claim names a leaf index past the end of the log.
-        EventLogError::LeafIndexOutOfBounds { .. } => K::Validation(VALID_7022),
+        // A verify claim names a leaf index at or past its tree size, a tree
+        // size past the end of the log, or event bytes that are not canonical
+        // `rmp_serde(Event)` (§7.3.1, "Proof of absence").
+        EventLogError::LeafIndexOutOfBounds { .. }
+        | EventLogError::TreeSizeBeyondLog { .. }
+        | EventLogError::ClaimEventNotCanonical => K::Validation(VALID_7022),
         EventLogError::AbsenceProofForPresentEvent => K::Context(CTX_2150),
         EventLogError::EmptyLog => K::Context(CTX_2151),
         // An event or payload that cannot be serialized: no code names the

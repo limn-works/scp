@@ -25,7 +25,7 @@
 //!   running context appends, and [`leaf::ReceivedLeaf`], which
 //!   [`leaf::ReceivedLeaf::decode`] reads from received bytes and a
 //!   verification turns into a [`leaf::Event`].
-//! - [`EventType`] -- The 80 event type variants.
+//! - [`EventType`] -- The 79 event type variants.
 //! - [`EventPayload`] -- Type-specific event data.
 //! - [`EventLogError`] -- Error type for event log operations.
 //! - [`EventLogSigner`] -- Trait abstracting signing for checkpoint generation.
@@ -49,8 +49,6 @@ pub mod tree;
 #[cfg(any(test, feature = "testing"))]
 #[allow(clippy::expect_used)] // Test helper module; panics on invalid setup are intentional.
 pub mod test_helpers;
-
-use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -94,7 +92,7 @@ pub trait EventLogSigner: Send + Sync {
 // EventType
 // ---------------------------------------------------------------------------
 
-/// The 80 event type variants for SCP context event logs.
+/// The 79 event type variants for SCP context event logs.
 ///
 /// Every protocol action that mutates context state is represented as one of
 /// these variants. See ADR-011 for the base enumeration and ADR-031 for
@@ -152,8 +150,6 @@ pub enum EventType {
     GovernanceAction,
     /// A consistency checkpoint was generated.
     ConsistencyCheckpoint,
-    /// An absence proof was requested.
-    AbsenceProofRequested,
     /// A member was blocked (ADR-007).
     MemberBlocked,
     /// Sender key epoch was advanced (ADR-007).
@@ -575,9 +571,26 @@ pub enum EventLogError {
     #[error("event log is empty")]
     EmptyLog,
 
-    /// An absence proof was requested for a hash that IS present in the log.
-    #[error("absence proof requested for event hash that is present in the log")]
+    /// An absence proof was requested for an event the log holds at its
+    /// `sequence` (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of
+    /// absence").
+    #[error("absence proof requested for an event the log holds at its sequence")]
     AbsenceProofForPresentEvent,
+
+    /// A proof was requested at a tree size larger than the log.
+    #[error("tree size {tree_size} exceeds the log's {len} leaves")]
+    TreeSizeBeyondLog {
+        /// The requested tree size.
+        tree_size: u64,
+        /// The number of leaves the log holds.
+        len: u64,
+    },
+
+    /// An absence claim's event bytes are not `rmp_serde` of the `Event` they
+    /// decode to (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of
+    /// absence").
+    #[error("absence claim event bytes are not canonical rmp_serde(Event)")]
+    ClaimEventNotCanonical,
 
     /// The key custody call that signs a checkpoint failed. The bridges report
     /// the code `scp_protocol::error_codes::custody_failure_code` assigns to the
@@ -615,9 +628,6 @@ pub enum EventLogError {
 ///   of its two children's concatenated hashes.
 /// - The Merkle root is always the single element at the top layer.
 ///
-/// A sorted index (`sorted_leaves`) is maintained alongside the append-order
-/// tree for future absence proof support.
-///
 /// Event payloads are stored alongside hashes for retrieval and provenance
 /// verification. See issue #303.
 ///
@@ -630,8 +640,6 @@ pub struct EventLog {
     tree: Vec<Vec<[u8; 32]>>,
     /// The context this event log belongs to.
     context_id: ContextId,
-    /// Sorted index of `(leaf_hash, leaf_index)` for absence proof support.
-    sorted_leaves: BTreeSet<([u8; 32], u64)>,
     /// Full event payloads stored alongside leaf hashes, indexed by sequence.
     /// Enables `get_event` and `query_events` retrieval (#303, #330).
     events: Vec<Event>,
@@ -645,7 +653,6 @@ impl EventLog {
             leaves: Vec::new(),
             tree: Vec::new(),
             context_id,
-            sorted_leaves: BTreeSet::new(),
             events: Vec::new(),
         }
     }
@@ -666,12 +673,6 @@ impl EventLog {
     #[must_use]
     pub fn tree_layers(&self) -> &[Vec<[u8; 32]>] {
         &self.tree
-    }
-
-    /// Returns a reference to the sorted leaf index.
-    #[must_use]
-    pub const fn sorted_leaves(&self) -> &BTreeSet<([u8; 32], u64)> {
-        &self.sorted_leaves
     }
 
     /// Returns the stored events.
@@ -730,9 +731,7 @@ impl EventLog {
     /// trusted sources (e.g., `ContextManager`'s `MerkleEventLogProvider`).
     #[doc(hidden)]
     pub fn push_leaf_raw(&mut self, leaf_hash: [u8; 32]) {
-        let leaf_index = self.leaves.len() as u64;
         self.leaves.push(leaf_hash);
-        self.sorted_leaves.insert((leaf_hash, leaf_index));
         self.rebuild_tree();
     }
 
@@ -758,8 +757,8 @@ mod tests {
     #[test]
     fn event_type_serialization_roundtrip_all_variants() {
         // Round-trips every variant of the closed taxonomy through serde JSON.
-        // The 80-variant count and wire-distinctness are pinned separately in
-        // `event_type_taxonomy_is_closed_at_80_distinct_variants`.
+        // The 79-variant count and wire-distinctness are pinned separately in
+        // `event_type_taxonomy_is_closed_at_79_distinct_variants`.
         for event_type in all_event_types() {
             let json = serde_json::to_string(&event_type).expect("serialize");
             let deserialized: EventType = serde_json::from_str(&json).expect("deserialize");
@@ -798,7 +797,6 @@ mod tests {
             OutletInterfaceEstablished,
             GovernanceAction,
             ConsistencyCheckpoint,
-            AbsenceProofRequested,
             MemberBlocked,
             KeyEpochAdvance,
             MediaSessionStarted,
@@ -959,15 +957,15 @@ mod tests {
     }
 
     #[test]
-    fn event_type_taxonomy_is_closed_at_80_distinct_variants() {
+    fn event_type_taxonomy_is_closed_at_79_distinct_variants() {
         // Pins the closed-set count and asserts wire-distinctness, independent
         // of the round-trip test (which would otherwise exceed the function
         // line limit).
         let event_types = all_event_types();
         assert_eq!(
             event_types.len(),
-            80,
-            "closed EventType taxonomy must enumerate exactly 80 variants"
+            79,
+            "closed EventType taxonomy must enumerate exactly 79 variants"
         );
 
         let mut serialized: Vec<String> = event_types
@@ -978,8 +976,8 @@ mod tests {
         serialized.dedup();
         assert_eq!(
             serialized.len(),
-            80,
-            "all 80 EventType variants must serialize to distinct values"
+            79,
+            "all 79 EventType variants must serialize to distinct values"
         );
     }
 

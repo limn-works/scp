@@ -16381,6 +16381,14 @@ impl Scp {
     ///
     /// Routes through `&*self.inner`. Rejects any `ContextHandle` whose
     /// `instance_id` does not match this `SCP`'s.
+    ///
+    /// The claim JSON carries the head the caller trusts, every field required:
+    /// `{"type":"inclusion","leaf_index":u64,"tree_size":u64,"root":hex}` or
+    /// `{"type":"absence","event":hex of rmp_serde(Event),"tree_size":u64,"root":hex}`.
+    /// The bridge proves from its synced log at `tree_size` and verifies against
+    /// `root` (`scp_ffi_common::event_log::verify_claim`; spec 07 §7.3.1;
+    /// ADR-011 criteria 3 to 5). A missing or malformed field, a `tree_size`
+    /// past the log, or non-canonical event bytes fail with `SCP-VALID-7022`.
     pub async fn event_log_verify(
         &self,
         handle: Arc<ContextHandle>,
@@ -16400,13 +16408,13 @@ impl Scp {
                         code: codes::VALID_7022.to_owned(),
                     })?;
 
-                let claim_type = claim.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
-                    ScpError::Validation {
-                        msg: "claim must include 'type' field ('inclusion' or 'absence')"
-                            .to_owned(),
-                        code: codes::VALID_7022.to_owned(),
-                    }
-                })?;
+                let claim =
+                    scp_ffi_common::event_log::parse_verify_claim(&claim).map_err(|msg| {
+                        ScpError::Validation {
+                            msg,
+                            code: codes::VALID_7022.to_owned(),
+                        }
+                    })?;
 
                 // Ensure UCAN state (which contains the event log) is registered
                 // on this instance while the supervisor reports the context
@@ -16453,152 +16461,21 @@ impl Scp {
                     }
                 }
 
-                match claim_type {
-                    "inclusion" => {
-                        let leaf_index = claim
-                            .get("leaf_index")
-                            .and_then(serde_json::Value::as_u64)
-                            .ok_or_else(|| ScpError::Validation {
-                                msg: "inclusion claim must include 'leaf_index' (integer)"
-                                    .to_owned(),
-                                code: codes::VALID_7022.to_owned(),
-                            })?;
-
-                        bi.with_ucan_state(&handle.context_id, |ucan_state| {
-                            let proof = scp_event_log::proof::prove_inclusion(
-                                &ucan_state.event_log,
-                                leaf_index,
-                            )
-                            .map_err(|e| {
-                                ScpError::event_log_failure(
-                                    format!("inclusion proof failed: {e}"),
-                                    &e,
-                                )
-                            })?;
-                            let verified = scp_event_log::proof::verify_inclusion(&proof);
-
-                            let path_steps: Vec<serde_json::Value> = proof
-                                .path
-                                .iter()
-                                .map(|step| {
-                                    let direction = match step.direction {
-                                        scp_event_log::proof::Direction::Left => "left",
-                                        scp_event_log::proof::Direction::Right => "right",
-                                    };
-                                    serde_json::json!({
-                                        "sibling_hash": hex::encode(step.sibling_hash),
-                                        "direction": direction,
-                                    })
-                                })
-                                .collect();
-
-                            let details = serde_json::json!({
-                                "leaf_index": proof.leaf_index,
-                                "leaf_hash": hex::encode(proof.leaf_hash),
-                                "root": hex::encode(proof.root),
-                                "path": path_steps,
-                                "path_length": proof.path.len(),
-                            });
-
-                            Ok(Proof {
-                                verified,
-                                proof_type: "inclusion".to_owned(),
-                                details_json: details.to_string(),
-                            })
+                bi.with_ucan_state(&handle.context_id, |ucan_state| {
+                    scp_ffi_common::event_log::verify_claim(&ucan_state.event_log, &claim)
+                        .map(|outcome| Proof {
+                            verified: outcome.verified,
+                            proof_type: outcome.proof_type.to_owned(),
+                            details_json: outcome.details.to_string(),
                         })
-                        .ok_or_else(|| ScpError::Context {
-                            msg: format!(
-                                "context '{}' not found in UCAN registry",
-                                handle.context_id
-                            ),
-                            code: codes::CTX_2002.to_owned(),
-                        })?
-                    }
-                    "absence" => {
-                        let event_hash_hex = claim
-                            .get("event_hash")
-                            .and_then(|v| v.as_str())
-                            .ok_or_else(|| ScpError::Validation {
-                                msg: "absence claim must include 'event_hash' (hex string)"
-                                    .to_owned(),
-                                code: codes::VALID_7022.to_owned(),
-                            })?;
-
-                        let event_hash_bytes =
-                            hex::decode(event_hash_hex).map_err(|e| ScpError::Validation {
-                                msg: format!("invalid event_hash hex: {e}"),
-                                code: codes::VALID_7022.to_owned(),
-                            })?;
-                        let event_hash: [u8; 32] =
-                            event_hash_bytes.try_into().map_err(|v: Vec<u8>| {
-                                ScpError::Validation {
-                                    msg: format!("event_hash must be 32 bytes, got {}", v.len()),
-                                    code: codes::VALID_7022.to_owned(),
-                                }
-                            })?;
-
-                        bi.with_ucan_state(&handle.context_id, |ucan_state| {
-                            let proof = scp_event_log::proof::prove_absence(
-                                &ucan_state.event_log,
-                                &event_hash,
-                            )
-                            .map_err(|e| {
-                                ScpError::event_log_failure(
-                                    format!("absence proof failed: {e}"),
-                                    &e,
-                                )
-                            })?;
-
-                            let lower = proof.lower.as_ref().map(|lwp| {
-                                serde_json::json!({
-                                    "leaf_hash": hex::encode(lwp.leaf_hash),
-                                    "leaf_index": lwp.leaf_index,
-                                })
-                            });
-                            let upper = proof.upper.as_ref().map(|uwp| {
-                                serde_json::json!({
-                                    "leaf_hash": hex::encode(uwp.leaf_hash),
-                                    "leaf_index": uwp.leaf_index,
-                                })
-                            });
-
-                            let lower_verified = proof.lower.as_ref().is_none_or(|lwp| {
-                                scp_event_log::proof::verify_inclusion(&lwp.inclusion_proof)
-                            });
-                            let upper_verified = proof.upper.as_ref().is_none_or(|uwp| {
-                                scp_event_log::proof::verify_inclusion(&uwp.inclusion_proof)
-                            });
-                            let verified = lower_verified && upper_verified;
-
-                            let details = serde_json::json!({
-                                "query_hash": hex::encode(proof.query_hash),
-                                "root": hex::encode(proof.root),
-                                "leaf_count": proof.leaf_count,
-                                "lower": lower,
-                                "upper": upper,
-                            });
-
-                            Ok(Proof {
-                                verified,
-                                proof_type: "absence".to_owned(),
-                                details_json: details.to_string(),
-                            })
+                        .map_err(|e| {
+                            ScpError::event_log_failure(format!("event log proof failed: {e}"), &e)
                         })
-                        .ok_or_else(|| ScpError::Context {
-                            msg: format!(
-                                "context '{}' not found in UCAN registry",
-                                handle.context_id
-                            ),
-                            code: codes::CTX_2002.to_owned(),
-                        })?
-                    }
-                    other => Err(ScpError::Validation {
-                        msg: format!(
-                            "unsupported claim type '{other}': expected 'inclusion' or 'absence'"
-                        ),
-                        code: codes::VALID_7022.to_owned(),
-                    }),
-                }
+                })
+                .ok_or_else(|| ScpError::Context {
+                    msg: format!("context '{}' not found in UCAN registry", handle.context_id),
+                    code: codes::CTX_2002.to_owned(),
+                })?
             })
             .await
             .map_err(|e| ScpError::Context {

@@ -4,20 +4,23 @@
 //! Merkle inclusion proof invariant fuzz target (Tier 3 — T15).
 //!
 //! Strategy: build a REAL Merkle tree from fuzz bytes, generate a real
-//! inclusion proof via `prove_inclusion`, then apply bit-flips and direction
-//! flips to assert the second-preimage invariant actually fires.
+//! inclusion proof via `prove_inclusion` at a fuzz-chosen tree size, then
+//! apply bit-flips and index relabels to assert the second-preimage and
+//! index-binding invariants actually fire (RFC 9162 §2.1.3.2; ADR-011
+//! criterion 5).
 //!
 //! Security invariants verified:
 //! - I1: `prove_inclusion` and `verify_inclusion` never panic on any input.
-//! - I2: A real inclusion proof always verifies (`verify_inclusion` returns
-//!   `true` for every proof produced by `prove_inclusion`).
+//! - I2: A real inclusion proof always verifies against the root of the tree
+//!   of its size (`verify_inclusion` returns `true` for every proof produced
+//!   by `prove_inclusion`).
 //! - I4: Flipping any bit in any sibling hash in the proof path must cause
 //!   `verify_inclusion` to return `false` (second-preimage resistance).
-//! - I5: Flipping the direction of any proof step must cause
-//!   `verify_inclusion` to return `false` (direction tampering resistance).
+//! - I5: Relabelling the proof to any other leaf index of the same tree must
+//!   cause `verify_inclusion` to return `false` (index binding).
 
 use libfuzzer_sys::fuzz_target;
-use scp_event_log::proof::{Direction, prove_inclusion, verify_inclusion};
+use scp_event_log::proof::{prove_inclusion, verify_inclusion};
 use scp_event_log::tree::{GENESIS_PREV_HASH, append_unsigned_event, event_count};
 use scp_did::DID;
 use scp_event_log::{Event, EventLog, EventPayload, EventType};
@@ -93,16 +96,23 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    // Pick a leaf to prove (wrap to valid range).
-    let leaf_index = u64::from(leaf_idx_raw) % total_leaves;
+    // Pick a tree size (1..=n, from the direction-step byte's high bits)
+    // and a leaf of that tree (wrap to valid range).
+    let tree_size = u64::from(dir_step_idx_raw >> 3) % total_leaves + 1;
+    let leaf_index = u64::from(leaf_idx_raw) % tree_size;
+    let mut prefix = EventLog::new("fuzz-prefix".to_owned());
+    for leaf in &log.leaves()[..usize::try_from(tree_size).unwrap_or(0)] {
+        prefix.push_leaf_raw(*leaf);
+    }
+    let root = scp_event_log::tree::root(&prefix);
 
     // I1 + I2: prove_inclusion must succeed and the resulting proof must verify.
-    let proof = match prove_inclusion(&log, leaf_index) {
+    let proof = match prove_inclusion(&log, leaf_index, tree_size) {
         Ok(p) => p,
         Err(_) => return,
     };
 
-    let verified = verify_inclusion(&proof);
+    let verified = verify_inclusion(&proof, &root);
     assert!(
         verified,
         "security invariant I2 violated: prove_inclusion produced a proof \
@@ -117,8 +127,8 @@ fuzz_target!(|data: &[u8]| {
         let bit_mask = 1u8 << bit_idx_raw;
 
         let mut mutated = proof.clone();
-        mutated.path[step_idx].sibling_hash[byte_idx] ^= bit_mask;
-        let mutated_result = verify_inclusion(&mutated);
+        mutated.path[step_idx][byte_idx] ^= bit_mask;
+        let mutated_result = verify_inclusion(&mutated, &root);
         assert!(
             !mutated_result,
             "security invariant I4 violated: single-bit flip in sibling hash \
@@ -126,18 +136,17 @@ fuzz_target!(|data: &[u8]| {
              (step={step_idx}, byte={byte_idx}, bit={bit_idx_raw})"
         );
 
-        // I5: flip the direction of a step — must break verification.
-        let dir_step_idx = usize::from(dir_step_idx_raw) % n_steps;
-        let mut dir_mutated = proof.clone();
-        dir_mutated.path[dir_step_idx].direction = match dir_mutated.path[dir_step_idx].direction {
-            Direction::Left => Direction::Right,
-            Direction::Right => Direction::Left,
-        };
-        let dir_result = verify_inclusion(&dir_mutated);
-        assert!(
-            !dir_result,
-            "security invariant I5 violated: flipping proof step direction \
-             did not change verify_inclusion result (step={dir_step_idx})"
-        );
+        // I5: relabel the proof to another leaf of the same tree — must
+        // break verification.
+        let other = (leaf_index + 1 + u64::from(dir_step_idx_raw & 0x07)) % tree_size;
+        if other != leaf_index {
+            let mut relabelled = proof.clone();
+            relabelled.leaf_index = other;
+            assert!(
+                !verify_inclusion(&relabelled, &root),
+                "security invariant I5 violated: the path of leaf {leaf_index} \
+                 verified as leaf {other} (tree_size={tree_size})"
+            );
+        }
     }
 });

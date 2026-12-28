@@ -68,6 +68,157 @@ pub fn sync_leaves_from_entries(
     Ok(())
 }
 
+/// A parsed `event_log_verify` claim: what the caller asserts, and the head
+/// (tree size and Merkle root) it asserts it against
+/// (`07-trust-validation-and-capabilities.md` §7.3.1; ADR-011 criteria 3 to 5).
+///
+/// Every field is required: the head comes from the caller, never from the
+/// prover's own tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyClaim {
+    /// The leaf at `leaf_index` is in the tree of `tree_size` leaves whose
+    /// root is `root`.
+    Inclusion {
+        /// The claimed leaf's index.
+        leaf_index: u64,
+        /// The head's leaf count.
+        tree_size: u64,
+        /// The head's Merkle root.
+        root: [u8; 32],
+    },
+    /// The event whose exact bytes `rmp_serde(Event)` are `event` is not a
+    /// leaf of the tree of `tree_size` leaves whose root is `root`.
+    Absence {
+        /// The claimed-absent event's bytes.
+        event: Vec<u8>,
+        /// The head's leaf count.
+        tree_size: u64,
+        /// The head's Merkle root.
+        root: [u8; 32],
+    },
+}
+
+/// The result of verifying a [`VerifyClaim`]: whether the proof the bridge
+/// built verifies against the caller's head, the claim type, and the proof's
+/// details.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyOutcome {
+    /// True when the proof verifies against the caller's tree size and root.
+    pub verified: bool,
+    /// `"inclusion"` or `"absence"`.
+    pub proof_type: &'static str,
+    /// Inclusion: `{leaf_index, tree_size, leaf_hash, path}`. Absence:
+    /// `{sequence, tree_size, occupant}`, where `occupant` is null or
+    /// `{leaf_index, leaf_hash, path}`. Hashes are lowercase hex.
+    pub details: serde_json::Value,
+}
+
+/// Parses an `event_log_verify` claim.
+///
+/// The claim is
+/// `{"type":"inclusion","leaf_index":u64,"tree_size":u64,"root":hex}` or
+/// `{"type":"absence","event":hex,"tree_size":u64,"root":hex}`, where
+/// `event` is the hex of `rmp_serde(Event)` and `root` is 32 bytes of hex.
+///
+/// # Errors
+///
+/// Returns a message naming the missing or malformed field. Every bridge
+/// raises it as `SCP-VALID-7022`.
+pub fn parse_verify_claim(claim: &serde_json::Value) -> Result<VerifyClaim, String> {
+    let claim_type = claim
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("claim must include 'type' ('inclusion' or 'absence')")?;
+    let u64_field = |name: &str| {
+        claim
+            .get(name)
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| format!("{claim_type} claim must include '{name}' (integer)"))
+    };
+    let hex_field = |name: &str| {
+        claim
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("{claim_type} claim must include '{name}' (hex string)"))
+            .and_then(|h| hex::decode(h).map_err(|e| format!("invalid '{name}' hex: {e}")))
+    };
+    let root = |bytes: Vec<u8>| {
+        <[u8; 32]>::try_from(bytes.as_slice())
+            .map_err(|_| format!("'root' must be 32 bytes, got {}", bytes.len()))
+    };
+    match claim_type {
+        "inclusion" => Ok(VerifyClaim::Inclusion {
+            leaf_index: u64_field("leaf_index")?,
+            tree_size: u64_field("tree_size")?,
+            root: root(hex_field("root")?)?,
+        }),
+        "absence" => Ok(VerifyClaim::Absence {
+            event: hex_field("event")?,
+            tree_size: u64_field("tree_size")?,
+            root: root(hex_field("root")?)?,
+        }),
+        other => Err(format!(
+            "unsupported claim type '{other}': expected 'inclusion' or 'absence'"
+        )),
+    }
+}
+
+/// Proves `claim` from `log` at the claim's tree size and verifies the proof
+/// against the claim's root, so `verified` checks the bridge's log against
+/// the caller's head.
+///
+/// # Errors
+///
+/// Returns the [`EventLogError`] the prover returns: `TreeSizeBeyondLog`,
+/// `LeafIndexOutOfBounds`, `EmptyLog` (inclusion only),
+/// `ClaimEventNotCanonical`, or `AbsenceProofForPresentEvent`.
+pub fn verify_claim(log: &EventLog, claim: &VerifyClaim) -> Result<VerifyOutcome, EventLogError> {
+    let path_hex = |path: &[[u8; 32]]| path.iter().map(hex::encode).collect::<Vec<String>>();
+    match claim {
+        VerifyClaim::Inclusion {
+            leaf_index,
+            tree_size,
+            root,
+        } => {
+            let proof = scp_event_log::proof::prove_inclusion(log, *leaf_index, *tree_size)?;
+            Ok(VerifyOutcome {
+                verified: scp_event_log::proof::verify_inclusion(&proof, root),
+                proof_type: "inclusion",
+                details: serde_json::json!({
+                    "leaf_index": proof.leaf_index,
+                    "tree_size": proof.tree_size,
+                    "leaf_hash": hex::encode(proof.leaf_hash),
+                    "path": path_hex(&proof.path),
+                }),
+            })
+        }
+        VerifyClaim::Absence {
+            event,
+            tree_size,
+            root,
+        } => {
+            let proof = scp_event_log::proof::prove_absence(log, event, *tree_size)?;
+            let sequence = scp_event_log::proof::decode_canonical_event(event)?.sequence;
+            let occupant = proof.occupant.as_ref().map(|o| {
+                serde_json::json!({
+                    "leaf_index": o.leaf_index,
+                    "leaf_hash": hex::encode(o.leaf_hash),
+                    "path": path_hex(&o.path),
+                })
+            });
+            Ok(VerifyOutcome {
+                verified: scp_event_log::proof::verify_absence(event, &proof, *tree_size, root),
+                proof_type: "absence",
+                details: serde_json::json!({
+                    "sequence": sequence,
+                    "tree_size": tree_size,
+                    "occupant": occupant,
+                }),
+            })
+        }
+    }
+}
+
 /// Returns an event type's canonical wire label, such as `"MessageSent"`.
 ///
 /// This is the single source of truth for the `event_type` string surfaced
@@ -99,7 +250,6 @@ pub const fn event_type_label(event_type: &scp_event_log::EventType) -> &'static
         EventType::OutletInterfaceEstablished => "OutletInterfaceEstablished",
         EventType::GovernanceAction => "GovernanceAction",
         EventType::ConsistencyCheckpoint => "ConsistencyCheckpoint",
-        EventType::AbsenceProofRequested => "AbsenceProofRequested",
         EventType::MemberBlocked => "MemberBlocked",
         EventType::KeyEpochAdvance => "KeyEpochAdvance",
         EventType::MediaSessionStarted => "MediaSessionStarted",
@@ -304,6 +454,176 @@ mod tests {
             .collect()
     }
 
+    /// The log of `corpus()` and its head (leaf count and root).
+    fn corpus_log() -> (EventLog, u64, String) {
+        let mut log = EventLog::new("ctx".to_owned());
+        sync_leaves_from_entries(&mut log, &corpus()).expect("sync");
+        let size = scp_event_log::tree::event_count(&log);
+        let root = hex::encode(scp_event_log::tree::root(&log));
+        (log, size, root)
+    }
+
+    /// The hex of `rmp_serde(event)`, the bytes an absence claim names.
+    fn event_hex(event: &Event) -> String {
+        hex::encode(rmp_serde::to_vec(event).expect("encode"))
+    }
+
+    /// Both claim shapes parse with every field; a claim missing `tree_size`
+    /// or `root`, or with a root that is not 32 bytes, is refused naming the
+    /// field (spec 07 §7.3.1: the head comes from the caller).
+    #[test]
+    fn parse_verify_claim_requires_the_head() {
+        let root = "ab".repeat(32);
+        assert_eq!(
+            parse_verify_claim(&serde_json::json!({
+                "type": "inclusion", "leaf_index": 2, "tree_size": 5, "root": root,
+            })),
+            Ok(VerifyClaim::Inclusion {
+                leaf_index: 2,
+                tree_size: 5,
+                root: [0xAB; 32],
+            })
+        );
+        assert_eq!(
+            parse_verify_claim(&serde_json::json!({
+                "type": "absence", "event": "c0ff", "tree_size": 5, "root": root,
+            })),
+            Ok(VerifyClaim::Absence {
+                event: vec![0xC0, 0xFF],
+                tree_size: 5,
+                root: [0xAB; 32],
+            })
+        );
+        for (claim, field) in [
+            (
+                serde_json::json!({"type": "inclusion", "leaf_index": 0, "root": root}),
+                "tree_size",
+            ),
+            (
+                serde_json::json!({"type": "inclusion", "leaf_index": 0, "tree_size": 1}),
+                "root",
+            ),
+            (
+                serde_json::json!({"type": "absence", "tree_size": 1, "root": root}),
+                "event",
+            ),
+            (
+                serde_json::json!({"type": "inclusion", "leaf_index": 0, "tree_size": 1, "root": "ab"}),
+                "root",
+            ),
+            (
+                serde_json::json!({"type": "absence", "event": "zz", "tree_size": 1, "root": root}),
+                "event",
+            ),
+            (serde_json::json!({"leaf_index": 0}), "type"),
+        ] {
+            let err = parse_verify_claim(&claim).expect_err("a malformed claim is refused");
+            assert!(err.contains(field), "{claim} names '{field}', got {err}");
+        }
+        assert!(
+            parse_verify_claim(&serde_json::json!({"type": "sorted"}))
+                .is_err_and(|e| e.contains("unsupported claim type"))
+        );
+    }
+
+    /// An honest inclusion claim verifies against the log's head, and the
+    /// same claim against another root or a smaller tree's size does not.
+    #[test]
+    fn verify_claim_inclusion_checks_the_callers_head() {
+        let (log, size, root) = corpus_log();
+        let claim = |tree_size: u64, root: &str| {
+            parse_verify_claim(&serde_json::json!({
+                "type": "inclusion", "leaf_index": 1, "tree_size": tree_size, "root": root,
+            }))
+            .expect("parse")
+        };
+        let honest = verify_claim(&log, &claim(size, &root)).expect("prove");
+        assert!(honest.verified);
+        assert_eq!(honest.proof_type, "inclusion");
+        assert_eq!(honest.details["leaf_index"], 1);
+        assert_eq!(honest.details["tree_size"], size);
+        assert_eq!(
+            honest.details["leaf_hash"],
+            hex::encode(log.leaves()[1]),
+            "details carry the leaf hash"
+        );
+        assert!(honest.details["path"].is_array());
+        assert!(
+            !verify_claim(&log, &claim(size, &"ab".repeat(32)))
+                .expect("prove")
+                .verified
+        );
+        assert!(
+            !verify_claim(&log, &claim(size - 1, &root))
+                .expect("prove")
+                .verified
+        );
+        assert!(matches!(
+            verify_claim(&log, &claim(size + 1, &root)),
+            Err(EventLogError::TreeSizeBeyondLog { .. })
+        ));
+    }
+
+    /// An absence claim for an event not in the log verifies at the log's
+    /// head; one for a present event is refused; one against another root
+    /// does not verify; one whose event bytes are not canonical is refused.
+    #[test]
+    fn verify_claim_absence_checks_the_callers_head() {
+        let (log, size, root) = corpus_log();
+        let claim = |event: &str, root: &str| {
+            parse_verify_claim(&serde_json::json!({
+                "type": "absence", "event": event, "tree_size": size, "root": root,
+            }))
+            .expect("parse")
+        };
+        let present = corpus().remove(0);
+        let mut absent = present.clone();
+        absent.timestamp = 1;
+
+        let honest = verify_claim(&log, &claim(&event_hex(&absent), &root)).expect("prove");
+        assert!(honest.verified);
+        assert_eq!(honest.proof_type, "absence");
+        assert_eq!(honest.details["sequence"], 0);
+        assert_eq!(honest.details["tree_size"], size);
+        assert_eq!(honest.details["occupant"]["leaf_index"], 0);
+        assert_eq!(
+            honest.details["occupant"]["leaf_hash"],
+            hex::encode(log.leaves()[0])
+        );
+
+        assert!(
+            !verify_claim(&log, &claim(&event_hex(&absent), &"ab".repeat(32)))
+                .expect("prove")
+                .verified
+        );
+        assert!(matches!(
+            verify_claim(&log, &claim(&event_hex(&present), &root)),
+            Err(EventLogError::AbsenceProofForPresentEvent)
+        ));
+
+        let mut past = absent.clone();
+        past.sequence = size;
+        let beyond = verify_claim(&log, &claim(&event_hex(&past), &root)).expect("prove");
+        assert!(beyond.verified);
+        assert!(beyond.details["occupant"].is_null());
+
+        // The timestamp 1 re-encoded as a uint64 (0xcf + 8 bytes) in place of
+        // its one-byte fixint: the same Event, not its canonical bytes.
+        let canonical = rmp_serde::to_vec(&absent).expect("encode");
+        let actor_end = 1 + 1 + "ContextCreated".len() + 1 + absent.actor_did.0.len();
+        assert_eq!(
+            canonical[actor_end], 0x01,
+            "the timestamp follows the actor"
+        );
+        let mut stretched = canonical[..actor_end].to_vec();
+        stretched.extend_from_slice(&[0xCF, 0, 0, 0, 0, 0, 0, 0, 1]);
+        stretched.extend_from_slice(&canonical[actor_end + 1..]);
+        assert!(matches!(
+            verify_claim(&log, &claim(&hex::encode(stretched), &root)),
+            Err(EventLogError::ClaimEventNotCanonical)
+        ));
+    }
+
     /// A tree whose leaves are a prefix of the entries gains the missing
     /// leaves; a tree that diverges is rebuilt from the entries.
     #[test]
@@ -335,7 +655,7 @@ mod tests {
 
     /// Every `EventType` with the label bridges surface as `event_type` and
     /// SDKs compare against variant names.
-    const EVENT_TYPE_LABELS: [(scp_event_log::EventType, &str); 80] = {
+    const EVENT_TYPE_LABELS: [(scp_event_log::EventType, &str); 79] = {
         use scp_event_log::EventType;
         [
             (EventType::ContextCreated, "ContextCreated"),
@@ -357,7 +677,6 @@ mod tests {
             ),
             (EventType::GovernanceAction, "GovernanceAction"),
             (EventType::ConsistencyCheckpoint, "ConsistencyCheckpoint"),
-            (EventType::AbsenceProofRequested, "AbsenceProofRequested"),
             (EventType::MemberBlocked, "MemberBlocked"),
             (EventType::KeyEpochAdvance, "KeyEpochAdvance"),
             (EventType::MediaSessionStarted, "MediaSessionStarted"),
@@ -475,7 +794,7 @@ mod tests {
         ]
     };
 
-    /// Pins all 80 labels and checks that no two event types share one.
+    /// Pins all 79 labels and checks that no two event types share one.
     #[test]
     fn every_event_type_has_its_pinned_label() {
         let mut seen = std::collections::HashSet::new();
@@ -644,6 +963,17 @@ mod tests {
             ),
             (
                 EventLogError::LeafIndexOutOfBounds { index: 9, count: 1 },
+                K::Validation(codes::VALID_7022),
+            ),
+            (
+                EventLogError::TreeSizeBeyondLog {
+                    tree_size: 9,
+                    len: 7,
+                },
+                K::Validation(codes::VALID_7022),
+            ),
+            (
+                EventLogError::ClaimEventNotCanonical,
                 K::Validation(codes::VALID_7022),
             ),
             (EventLogError::EmptyLog, K::Context(codes::CTX_2151)),
