@@ -16867,9 +16867,95 @@ def run_uniffi_bindgen_script(inputs: Inputs) -> None:
     check_uniffi_bindgen_script()
 
 
+# The workflows a pull request or the merge queue waits for.
+BOUNDED_GIT_WORKFLOWS = {
+    "ci.yml",
+    "docs.yml",
+    "crate-snapshot.yml",
+    "codeql.yml",
+    "toolchain-parity.yml",
+}
+BOUNDED_GIT_STEP = "Bound the checkout's git fetch"
+
+
+def check_bounded_git(documents: list[tuple[Path, dict]]) -> None:
+    """Every Linux checkout has its fetch bounded, and the bound retries a silent fetch."""
+    scripts = set()
+    for path, doc in documents:
+        if path.name not in BOUNDED_GIT_WORKFLOWS:
+            continue
+        unbounded = []
+        for job_id, job in sorted(doc["jobs"].items()):
+            if re.match(r"macos|windows", str(job.get("runs-on", ""))):
+                continue
+            steps = job.get("steps", [])
+            for index, step in enumerate(steps):
+                if not str(step.get("uses", "")).startswith("actions/checkout@"):
+                    continue
+                before = steps[index - 1] if index else {}
+                if before.get("name") == BOUNDED_GIT_STEP:
+                    scripts.add((before["run"], before["env"]["BOUNDED_GIT"]))
+                else:
+                    unbounded.append(job_id)
+        check(
+            f"{path.name} bounds the git fetch of every Linux checkout",
+            not unbounded,
+            f"no `*bounded-git` step directly before the checkout in {unbounded}",
+        )
+    check("the workflows share one bounded-git script", len(scripts) == 1, str(len(scripts)))
+    if len(scripts) != 1:
+        return
+    # A stub git that hangs for its first $HANGS fetches, and a limit of 1 s for 15.
+    install, wrapper_text = scripts.pop()
+    stub = (
+        "#!/bin/bash\n"
+        '[ "$1" = version ] && exit 0\n'
+        'echo "$*" >> "$CALLS"\n'
+        '[ "$(wc -l < "$CALLS")" -gt "$HANGS" ] || exec sleep 3\n'
+        'exit "$STATUS"\n'
+    )
+    shallow = ["fetch", "--no-recurse-submodules", "--depth=1", "origin"]
+    for label, hangs, status, arguments, calls, expected in (
+        ("runs a healthy fetch once", 0, 0, shallow, 1, 0),
+        ("starts a silent fetch again", 1, 0, shallow, 2, 0),
+        ("lets the third attempt run unbounded", 3, 0, shallow, 3, 0),
+        ("passes a failed fetch's status on", 0, 128, shallow, 1, 128),
+        ("leaves other git commands unbounded", 1, 0, ["fetch", "origin"], 1, 0),
+    ):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "bin").mkdir()
+            (root / "bin/git").write_text(stub, encoding="utf-8")
+            (root / "bin/git").chmod(0o755)
+            environment = {
+                "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
+                "BOUNDED_GIT": wrapper_text.replace("limit=15", "limit=1"),
+                "RUNNER_OS": "Linux",
+                "RUNNER_TEMP": directory,
+                "GITHUB_PATH": str(root / "path"),
+                "CALLS": str(root / "calls"),
+                "HANGS": str(hangs),
+                "STATUS": str(status),
+            }
+            subprocess.run(["bash", "-e", "-c", install], env=environment, check=True)
+            wrapper = Path((root / "path").read_text(encoding="utf-8").strip()) / "git"
+            subprocess.run([wrapper, "version"], env=environment, check=True)
+            result = subprocess.run(
+                [wrapper, *arguments], env=environment, capture_output=True, text=True
+            )
+            made = len((root / "calls").read_text(encoding="utf-8").splitlines())
+            check(
+                f"bounded-git {label}",
+                (result.returncode, made) == (expected, calls)
+                and wrapper.is_symlink() == (arguments == shallow),
+                f"exit {result.returncode}, {made} fetches, {result.stderr!r}",
+            )
+
+
 def run_timeout(inputs: Inputs) -> None:
     documents = inputs.documents
     print("timeout — every job in every workflow bounds its own runtime")
+    check_bounded_git(documents)
     for path, doc in documents:
         # .github/actions/rust-cache digests cache-warm.yml into every cargo cache key, so
         # adding the two lines there would make every cache compile again.

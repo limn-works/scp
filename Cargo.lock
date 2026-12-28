@@ -4913,6 +4913,7 @@ dependencies = [
  "openmls",
  "rmp-serde",
  "rmpv",
+ "scp-client",
  "scp-clock",
  "scp-crypto",
  "scp-did",

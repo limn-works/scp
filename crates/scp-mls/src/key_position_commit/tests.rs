@@ -138,7 +138,7 @@ fn ceiling() -> CapabilityCeiling {
 /// A committer and two receivers, all in one epoch.
 struct Group {
     committer: ScpMlsGroup,
-    receivers: [ScpMlsGroup; 2],
+    receivers: Vec<ScpMlsGroup>,
     /// The number of leaves in the tree.
     size: u32,
 }
@@ -168,6 +168,27 @@ fn group_of(size: u32) -> TestResult<Group> {
 
 /// [`group_of`] on `extension`.
 fn group_on(size: u32, extension: &ActorContextExtension) -> TestResult<Group> {
+    group_with_receivers(size, extension, 2)
+}
+
+/// [`group_of`] with the third added member on its own, for
+/// [`unbounded_blob_len`].
+fn group_and_measurer(size: u32) -> TestResult<(Group, Group)> {
+    let mut group = group_with_receivers(size, &founding_extension()?, 3)?;
+    let measurer = Group {
+        committer: group.receivers.pop().ok_or("a third receiver")?,
+        receivers: Vec::new(),
+        size,
+    };
+    Ok((group, measurer))
+}
+
+/// [`group_on`] where the first `receivers` added members join.
+fn group_with_receivers(
+    size: u32,
+    extension: &ActorContextExtension,
+    receivers: u32,
+) -> TestResult<Group> {
     let mut committer = founded_on(extension)?;
     let mut joiners = Vec::new();
     let mut key_packages: Vec<KeyPackage> = Vec::new();
@@ -179,7 +200,7 @@ fn group_on(size: u32, extension: &ActorContextExtension) -> TestResult<Group> {
             &SystemClock,
         )?;
         key_packages.push(bundle.key_package().clone());
-        if index <= 2 {
+        if index <= receivers {
             joiners.push((signer, provider));
         }
     }
@@ -198,11 +219,14 @@ fn group_on(size: u32, extension: &ActorContextExtension) -> TestResult<Group> {
     let (_commit, welcome, _info) = bundle.into_messages();
     let welcome: MlsMessageOut = welcome.ok_or("the add Commit has a Welcome")?;
     admit_and_merge_own_commit(&mut committer, &SystemClock, || Ok(()))?;
-    let mut receivers = Vec::new();
-    for (signer, provider) in joiners {
-        receivers.push(join_group(&welcome, provider, signer, &SystemClock)?);
+    let joined = joiners.len();
+    if joined != usize::try_from(receivers)? {
+        return Err(format!("{joined} of {receivers} receivers in a group of {size}").into());
     }
-    let receivers: [ScpMlsGroup; 2] = receivers.try_into().map_err(|_| "two receivers join")?;
+    let receivers = joiners
+        .into_iter()
+        .map(|(signer, provider)| Ok(join_group(&welcome, provider, signer, &SystemClock)?))
+        .collect::<TestResult<_>>()?;
     Ok(Group {
         committer,
         receivers,
@@ -783,7 +807,7 @@ fn unadvertised_node_blob_size_is_the_protocol_max_blob_size() {
 /// thirteen advances W carries, in a blob within its size.
 #[test]
 fn a_smaller_node_blob_size_carries_fewer_advances() -> TestResult {
-    let mut group = group_of(96)?;
+    let (mut group, measurer) = group_and_measurer(96)?;
     let frames = thirteen_frames_at_the_byte_cap()?;
     let frames = decoded(&frames)?;
     let positions = KeyPositions::default();
@@ -808,22 +832,22 @@ fn a_smaller_node_blob_size_carries_fewer_advances() -> TestResult {
         .get(..=committed.result.carried)
         .ok_or("one more advance")?;
     assert!(
-        unbounded_blob_len(96, one_more, BlockLeaves::Largest)? > 131_072,
+        unbounded_blob_len(measurer, one_more, BlockLeaves::Largest)? > 131_072,
         "one more advance than the packer carried would have fit"
     );
     Ok(())
 }
 
-/// The framed length of the Commit carrying all of `frames` on a fresh
-/// group of `size`, measured with no budget to stop the packer. Every fresh
-/// group of one size has the same all-blank layout, and padding fixes the
-/// Commit's length, so the length is the one the tested group would give.
+/// The framed length of the Commit carrying all of `frames` by the committer
+/// of a fresh group, measured with no budget to stop the packer. Every fresh
+/// group of one size has the same all-blank layout, whichever member commits,
+/// and padding fixes the Commit's length, so the length is the one the tested
+/// group would give.
 fn unbounded_blob_len(
-    size: u32,
+    mut group: Group,
     frames: &[KeyEventFrame<'_>],
     leaves: BlockLeaves,
 ) -> TestResult<usize> {
-    let mut group = group_of(size)?;
     let committed = commit(
         &mut group,
         &KeyPositions::default(),
@@ -849,7 +873,7 @@ const P2_TREE_SIZE: u32 = 840;
 /// rest.
 #[test]
 fn advances_that_do_not_fit_wait_for_the_next_commit() -> TestResult {
-    let mut group = group_of(P2_TREE_SIZE)?;
+    let (mut group, measurer) = group_and_measurer(P2_TREE_SIZE)?;
     assert_eq!(
         path_ciphertexts(&group.committer)?,
         usize::try_from(P2_TREE_SIZE)? - 1
@@ -865,7 +889,7 @@ fn advances_that_do_not_fit_wait_for_the_next_commit() -> TestResult {
         .get(..=first.result.carried)
         .ok_or("one more advance")?;
     assert!(
-        unbounded_blob_len(P2_TREE_SIZE, one_more, BlockLeaves::Derived)? > 262_144,
+        unbounded_blob_len(measurer, one_more, BlockLeaves::Derived)? > 262_144,
         "one more advance than the first Commit carried would have fit"
     );
 
@@ -1335,7 +1359,7 @@ fn receive_and_merge(
 fn a_blob_exactly_at_the_budget_is_carried() -> TestResult {
     let frames = small_frames(2, 90)?;
     let frames = decoded(&frames)?;
-    let measured = unbounded_blob_len(3, &frames, BlockLeaves::Derived)?;
+    let measured = unbounded_blob_len(group_of(3)?, &frames, BlockLeaves::Derived)?;
     let mut group = group_of(3)?;
     let positions = KeyPositions::default();
     let at_budget = commit(
@@ -1479,7 +1503,9 @@ fn a_key_position_commit_keeps_ttl_secs_and_promotion_policy() -> TestResult {
         moved, founded.key_positions_hash,
         "the proposal moved key_positions_hash"
     );
-    let [first, second] = &group.receivers;
+    let [first, second] = group.receivers.as_slice() else {
+        return Err("two receivers".into());
+    };
     for (who, member) in [
         ("committer", &group.committer),
         ("first receiver", first),

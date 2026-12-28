@@ -32,6 +32,9 @@ elif path == "repos/o/r/actions/runs/8":
     if n == 1:
         sys.exit("gh: Server Error (HTTP 502)")
     print(json.dumps({"status": "completed" if n > 2 else "in_progress", "conclusion": os.environ["STUB_SECOND"]}))
+elif path.endswith("&page=1") and os.path.exists(f"{work}/limited"):
+    os.remove(f"{work}/limited")
+    sys.exit("gh: API rate limit exceeded for installation (HTTP 403)")
 elif match := re.fullmatch(rf"{run}/jobs\?per_page=30&page=(\d+)", path):
     page = int(match[1])
     rows = [{"id": n, "name": j[0], "conclusion": j[1]} for n, j in enumerate(jobs)]
@@ -54,7 +57,7 @@ expect() {
     rm -f "$WORK/rerun"
     local out reruns=0
     out=$(PATH="$WORK/bin:$PATH" STUB_WORK="$WORK" STUB_HEAD="$3" STUB_JOBS="$4" GITHUB_REPOSITORY=o/r \
-        python3 "$ROOT/scripts/ci-retry-hung-jobs.py" 7 2>&1) || { echo "FAIL: $2: $out"; failed=1; return; }
+        CI_RETRY_POLL_SECONDS=0 python3 "$ROOT/scripts/ci-retry-hung-jobs.py" 7 2>&1) || { echo "FAIL: $2: $out"; failed=1; return; }
     [[ ! -f $WORK/rerun ]] || reruns=$(wc -c < "$WORK/rerun" | tr -d ' ')
     if [[ $reruns == "$1" ]]; then echo "PASS: $2"; else echo "FAIL: $2: $reruns re-runs; $out"; failed=1; fi
 }
@@ -68,6 +71,9 @@ CI='["ci","failure","Process completed with exit code 1."]'
 PASSING=$(python3 -c 'print(",".join(["[\"ok\",\"success\"]"] * 30))')
 
 expect 1 "a timed-out job runs again" s1 "[$TIMED_OUT,$CI]"
+touch "$WORK/limited"
+expect 1 "a read GitHub refuses once is made again" s1 "[$TIMED_OUT,$CI]"
+[[ ! -e $WORK/limited ]] || { echo "FAIL: the stub refused no read"; failed=1; }
 expect 1 "a job whose machine was lost runs again" s1 "[$LOST,$CI]"
 expect 1 "a job on the second page is read" s1 "[$PASSING,$TIMED_OUT]"
 expect 1 "a job that waited on the timed-out one does not stop the re-run" s1 "[$TIMED_OUT,$WAITER,$CI]"

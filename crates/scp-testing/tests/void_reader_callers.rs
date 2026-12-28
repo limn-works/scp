@@ -7,7 +7,8 @@
 //! `scp_protocol::context::void_cause` is their one reader, so no other code
 //! decides voidness from a partial reading of the rule.
 //!
-//! The gate parses every `.rs` file under `crates/` with `syn` and records
+//! The gate reads every `.rs` file under `crates/`, parses with `syn` each one
+//! that spells a reader's name and every one of scp-kel's, and records
 //! each method call, path and macro token that names either reader, with
 //! the inline module path and the enclosing item it sits in; an `impl` or
 //! trait method is its own item. It fails on any record outside the body of
@@ -231,7 +232,13 @@ fn mentions() -> Vec<Mention> {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        let (found, decls) = scan(&rel, &std::fs::read_to_string(path).unwrap());
+        let source = std::fs::read_to_string(path).unwrap();
+        // A mention is an identifier, so its file spells a reader's name. scp-kel's
+        // other files are parsed for the test-module declarations they hold.
+        if !rel.starts_with("crates/scp-kel/") && !READERS.iter().any(|r| source.contains(r)) {
+            continue;
+        }
+        let (found, decls) = scan(&rel, &source);
         all.extend(found);
         pending.push((path.clone(), decls));
     }
