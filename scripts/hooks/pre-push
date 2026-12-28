@@ -95,8 +95,22 @@ bash scripts/check-resolved-rustc.sh >&2
 if ! git diff --quiet HEAD --; then
   echo "  note: clippy reads the working tree, which holds uncommitted changes" >&2
 fi
+# Cargo picks dependency features from the selected packages alone, so each `-p` selection
+# compiled its own copy of the shared dependencies: 22 copies of scp-platform across the 44
+# members, and 71 s for the first scp-runtime-governance lint after an scp-runtime one,
+# against 6 s with the settings below.
+# - `feature-unification = "workspace"` picks the features every member together needs, as
+#   CI's `--workspace` clippy does. It is unstable in cargo 1.98. The channel variable lets
+#   the pinned stable cargo accept it, and changes neither rustc nor a build script. If a
+#   newer toolchain rejects it, remove both variables and the `-Z` flag: the lint gets
+#   slower and finds the same problems.
+# - Cargo drops a build dependency's debug info unless a normal dependency shares it, which
+#   again varies by selection. Naming the level stops that.
+export __CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS=nightly
+export CARGO_RESOLVER_FEATURE_UNIFICATION=workspace
+export CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG=line-tables-only
 echo "▸ Rust: clippy" >&2
-if ! cargo clippy "${CLIPPY_ARGS[@]}" --all-targets -- -D warnings >&2; then
+if ! cargo clippy -Z feature-unification "${CLIPPY_ARGS[@]}" --all-targets -- -D warnings >&2; then
   echo "" >&2
   echo "  ✗ clippy failed; push blocked. To bypass (NOT recommended): git push --no-verify" >&2
   exit 1
