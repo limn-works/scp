@@ -76,6 +76,7 @@ export { Context } from "./context";
 
 export type {
   Aggregate,
+  CatalogKey,
   ContextId,
   InvokeCrossContextSagaOptions,
   InvokeCrossContextStreamingSagaOptions,
@@ -88,6 +89,7 @@ export type {
 } from "./outlets";
 export {
   Credit,
+  catalogKey,
   contextId,
   defineOutletDefinition,
   InvocationHandle,
@@ -268,6 +270,17 @@ export {
 // Errors
 // ---------------------------------------------------------------------------
 
+export type {
+  ClassifiedOutletError,
+  ContextHop,
+  DescriptorU64,
+  OutletErrorDescriptor,
+  OutletErrorDetail,
+  OutletErrorInit,
+  OutletRetryDuration,
+  OutletRetryDurationDescriptor,
+  RetryPolicy,
+} from "./errors";
 export {
   AttestationError,
   ContextError,
@@ -280,8 +293,18 @@ export {
   McpError,
   mapBridgeError,
   mapSagaError,
+  OutletAuthorizationError,
+  OutletEconomicError,
   OutletError,
-  ProtocolError,
+  OutletErrorClass,
+  OutletExecutionError,
+  OutletGovernanceError,
+  OutletInputError,
+  OutletOutputError,
+  OutletProtocolError,
+  OutletTransportError,
+  RelayUrlKind,
+  redactPii,
   SagaAbortedError,
   SagaBusyError,
   SagaNeedsRepairError,

@@ -337,6 +337,16 @@ class SCP internal constructor(
     }
 
     /**
+     * [callNative] for an outlet operation: an [ScpException] the bridge raises
+     * reaches the caller as [translateBridgeError] maps it, the [OutletError]
+     * child of an outlet error or the redacted generic error and saga
+     * terminals (`.docs/standards/sdk-common.md`, outlet error contract).
+     */
+    internal suspend fun <T> callOutletNative(block: suspend (NativeScp) -> T): T {
+        return mapOutletBridgeErrors { callNative(block) }
+    }
+
+    /**
      * Runs a lifecycle transition (`suspend`, `resume`, `shutdown`) against the
      * native instance through [CoroutineBridge.ffiCallSuspend], on [bridge]'s
      * I/O dispatcher, so the transition reports its own outcome to a caller
@@ -1797,7 +1807,7 @@ class SCP internal constructor(
         contextId: String,
         invokerDid: String,
     ): McpInvokeResult =
-        callNative {
+        callOutletNative {
             it.mcpClientInvoke(
                 handle = handle,
                 outletName = outletName,
@@ -2114,7 +2124,7 @@ class SCP internal constructor(
         handle: ContextHandle,
         interfaceJson: String,
     ): String =
-        callNative {
+        callOutletNative {
             it.outletInterfaceAccept(
                 handle = handle,
                 interfaceJson = interfaceJson,
@@ -2128,7 +2138,7 @@ class SCP internal constructor(
         targetContextId: String,
         rateLimitJson: String?,
     ): String =
-        callNative {
+        callOutletNative {
             it.outletInterfaceExpose(
                 handle = handle,
                 outletId = outletId,
@@ -2142,7 +2152,7 @@ class SCP internal constructor(
         handle: ContextHandle,
         interfaceIdHex: String,
     ): String =
-        callNative {
+        callOutletNative {
             it.outletInterfaceRevoke(
                 handle = handle,
                 interfaceIdHex = interfaceIdHex,
@@ -2181,7 +2191,7 @@ class SCP internal constructor(
     suspend fun recoverStreamingSagaTruncatedClose(
         sagaId: String,
         callerDid: String,
-    ) = callNative { it.outletStreamingSagaRecoverTruncatedClose(sagaId = sagaId, callerDid = callerDid) }
+    ) = callOutletNative { it.outletStreamingSagaRecoverTruncatedClose(sagaId = sagaId, callerDid = callerDid) }
 
     /**
      * Forwards to [NativeScp.outletRegister], which throws
@@ -2191,7 +2201,7 @@ class SCP internal constructor(
         handle: ContextHandle,
         definition: OutletDefinition,
     ): String =
-        callNative {
+        callOutletNative {
             it.outletRegister(
                 handle = handle,
                 definition = definition,
@@ -2202,7 +2212,7 @@ class SCP internal constructor(
     internal suspend fun outletSessionClose(
         handle: ContextHandle,
         sessionId: String,
-    ) = callNative {
+    ) = callOutletNative {
         it.outletSessionClose(
             handle = handle,
             sessionId = sessionId,
@@ -2216,7 +2226,7 @@ class SCP internal constructor(
         sourceContextId: String,
         ttlSeconds: ULong?,
     ): String =
-        callNative {
+        callOutletNative {
             it.outletSessionCreate(
                 handle = handle,
                 outletId = outletId,
@@ -2235,7 +2245,7 @@ class SCP internal constructor(
         ucanToken: String,
         proofTokens: List<String>?,
     ): String =
-        callNative {
+        callOutletNative {
             it.outletSessionInvoke(
                 handle = handle,
                 sessionId = sessionId,
@@ -2251,7 +2261,7 @@ class SCP internal constructor(
         handle: ContextHandle,
         outletId: String,
     ): OutletVerificationResult =
-        callNative {
+        callOutletNative {
             it.outletVerify(
                 handle = handle,
                 outletId = outletId,
@@ -2266,7 +2276,7 @@ class SCP internal constructor(
         handle: ContextHandle,
         outletId: String,
     ): String =
-        callNative {
+        callOutletNative {
             it.outletGet(
                 handle = handle,
                 outletId = outletId,
@@ -2274,11 +2284,13 @@ class SCP internal constructor(
         }
 
     /** Forwards to [NativeScp.outletList]: one terms JSON object per registered outlet. */
-    internal suspend fun outletList(handle: ContextHandle): List<String> = callNative { it.outletList(handle = handle) }
+    internal suspend fun outletList(handle: ContextHandle): List<String> {
+        return callOutletNative { it.outletList(handle = handle) }
+    }
 
     /** Forwards to [NativeScp.outletInterfaceList]: one `OutletInterface` JSON object per interface. */
     internal suspend fun outletInterfaceList(handle: ContextHandle): List<String> {
-        return callNative { it.outletInterfaceList(handle = handle) }
+        return callOutletNative { it.outletInterfaceList(handle = handle) }
     }
 
     /**
@@ -2289,7 +2301,7 @@ class SCP internal constructor(
     internal suspend fun outletUpdate(
         handle: ContextHandle,
         definition: OutletDefinition,
-    ): String = callNative { it.outletUpdate(handle = handle, definition = definition) }
+    ): String = callOutletNative { it.outletUpdate(handle = handle, definition = definition) }
 
     /**
      * Forwards to [NativeScp.outletDeregister], which validates
@@ -2299,7 +2311,7 @@ class SCP internal constructor(
     internal suspend fun outletDeregister(
         handle: ContextHandle,
         outletId: String,
-    ) = callNative { it.outletDeregister(handle = handle, outletId = outletId) }
+    ) = callOutletNative { it.outletDeregister(handle = handle, outletId = outletId) }
 
     /** Forwards to [NativeScp.transportConnect]. */
     suspend fun transportConnect(relayUrl: String): TransportManager =

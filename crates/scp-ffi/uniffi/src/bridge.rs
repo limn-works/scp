@@ -7400,6 +7400,11 @@ pub(crate) fn map_saga_error(err: scp_core::context::supervisor::SagaError) -> S
             code: parts.code,
             contended_context,
         },
+        // The target's outlet failed: report it as every other outlet error
+        // is reported (spec 05 §5.4.4 "Cross-context wrapping").
+        SagaErrorKind::OutletFailed { error } => {
+            ScpError::from(scp_core::context::ContextError::Outlet(error))
+        }
     }
 }
 
@@ -14922,11 +14927,8 @@ impl Scp {
                                 }))
                             },
                             |h| {
-                                h(value).map_err(|e| {
-                                    format!(
-                                        "cross-context saga outlet handler for \
-                                         '{outlet_id_for_echo}' failed: {e}"
-                                    )
+                                h(value).map_err(|_| {
+                                    scp_ffi_common::saga_errors::outlet_handler_failure()
                                 })
                             },
                         )
@@ -37634,5 +37636,102 @@ mod tests {
             };
             assert_eq!(code, "SCP-CRYPTO-4075", "{shown}");
         }
+    }
+}
+
+/// Spec 05 §5.4.4 and `.docs/standards/sdk-common.md` (outlet error
+/// contract): every valid and supplementary outlet error fixture, built as
+/// the `ContextError::Outlet` surface the runtime produces with the fixture's
+/// `source_chain`, passes through this bridge's production
+/// `From<ContextError>` conversion and arrives as an outlet error with the
+/// fixture's code and the text `[<code>] <class>: <slug>`, carrying none of
+/// the fixture's message, detail or chain text. The bridge carries no retry,
+/// detail, source chain, pad nonce or registration event id.
+#[cfg(test)]
+mod outlet_fixture_bridge_tests {
+    use super::ScpError;
+    use scp_core::context::ContextError;
+    use scp_core::context::outlets::errors::OutletErrorSurface;
+
+    const FIXTURES_JSON: &str =
+        include_str!("../../../../tests/conformance/vectors/outlet_error_fixtures.json");
+
+    /// Every string value under `value`, the detail's `shape` tag excepted.
+    fn strings_in(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(s) => out.push(s.clone()),
+            serde_json::Value::Array(items) => items.iter().for_each(|v| strings_in(v, out)),
+            serde_json::Value::Object(map) => map
+                .iter()
+                .filter(|(key, _)| key.as_str() != "shape")
+                .for_each(|(_, v)| strings_in(v, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn every_outlet_fixture_crosses_this_bridge_as_its_code_and_surface_text() -> Result<(), String>
+    {
+        let file: serde_json::Value =
+            serde_json::from_str(FIXTURES_JSON).map_err(|e| e.to_string())?;
+        let mut seen = 0_usize;
+        let mut chained = 0_usize;
+        for section in ["fixtures", "supplementary"] {
+            let entries = file[section]
+                .as_array()
+                .ok_or_else(|| format!("fixture section {section} is not an array"))?;
+            for f in entries {
+                let name = f["name"].as_str().unwrap_or_default();
+                let chain = f
+                    .get("source_chain")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!([]));
+                let surface: OutletErrorSurface = serde_json::from_value(serde_json::json!({
+                    "class": f["class"],
+                    "code": f["code"],
+                    "slug": f["slug"],
+                    "retry": f["retry"],
+                    "detail": f.get("detail").cloned().unwrap_or(serde_json::Value::Null),
+                    "source_chain": chain,
+                }))
+                .map_err(|e| format!("fixture {name}: {e}"))?;
+                if !surface.source_chain.is_empty() {
+                    chained += 1;
+                }
+                let expected = format!(
+                    "[{}] {}: {}",
+                    surface.code,
+                    surface.class.as_wire(),
+                    surface.slug
+                );
+                let want_code = surface.code.clone();
+                let bridged = ScpError::from(ContextError::Outlet(Box::new(surface)));
+                let rendered = format!("{bridged:?}");
+                let ScpError::Outlet { msg, code } = bridged else {
+                    return Err(format!("fixture {name}: not an outlet error: {rendered}"));
+                };
+                assert_eq!(code, want_code, "fixture {name}");
+                assert_eq!(msg, expected, "fixture {name}");
+                let mut texts = Vec::new();
+                strings_in(&f["message"], &mut texts);
+                strings_in(&f["detail"], &mut texts);
+                strings_in(&f["source_chain"], &mut texts);
+                for text in texts {
+                    if !text.is_empty() && !expected.contains(&text) {
+                        assert!(
+                            !rendered.contains(&text),
+                            "fixture {name} carries {text:?}: {rendered}"
+                        );
+                    }
+                }
+                seen += 1;
+            }
+        }
+        assert!(
+            seen > 68,
+            "every valid and supplementary fixture crossed: {seen}"
+        );
+        assert!(chained >= 3, "the chained fixtures crossed: {chained}");
+        Ok(())
     }
 }

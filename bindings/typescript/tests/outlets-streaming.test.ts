@@ -25,7 +25,9 @@ import {
   ContextError,
   InvalidGrant,
   OutletError,
-  ProtocolError,
+  OutletExecutionError,
+  OutletInputError,
+  OutletProtocolError,
   StreamAlreadyClosed,
   StreamGap,
   UcanPermissionError,
@@ -228,14 +230,19 @@ describe("Credit", () => {
 });
 
 describe("error hierarchy", () => {
-  it("InvalidGrant and StreamAlreadyClosed are Protocol-class OutletErrors", () => {
+  it("each stream error sits under its spec 05 §5.4.4 class", () => {
     const g = new InvalidGrant("x");
     const s = new StreamAlreadyClosed("y");
-    expect(g).toBeInstanceOf(ProtocolError);
+    const gap = new StreamGap("z");
+    expect(g).toBeInstanceOf(OutletInputError);
     expect(g).toBeInstanceOf(OutletError);
-    expect(s).toBeInstanceOf(ProtocolError);
+    expect([g.code, g.slug]).toEqual(["SCP-OUTLET-6120", "input.invalid-grant"]);
+    expect(s).toBeInstanceOf(OutletProtocolError);
     expect(s).toBeInstanceOf(OutletError);
-    expect(new ProtocolError("z")).toBeInstanceOf(OutletError);
+    expect([s.code, s.slug]).toEqual(["SCP-OUTLET-6101", "protocol.stream-already-closed"]);
+    expect(gap).toBeInstanceOf(OutletExecutionError);
+    expect(gap).toBeInstanceOf(OutletError);
+    expect([gap.code, gap.slug]).toEqual(["SCP-OUTLET-6131", "execution.stream-gap"]);
   });
 });
 
@@ -380,9 +387,9 @@ describe("streaming iteration + aggregation", () => {
     }
   });
 
-  it("a stream that closes without an End rejects with ProtocolError", async () => {
+  it("a stream that closes without an End rejects with OutletProtocolError", async () => {
     const fake = new FakeNative([data(0, { n: 1 })]);
-    await expect(invoke(fake).aggregate()).rejects.toBeInstanceOf(ProtocolError);
+    await expect(invoke(fake).aggregate()).rejects.toBeInstanceOf(OutletProtocolError);
   });
 
   it("callerDid override is forwarded to open", async () => {
@@ -524,13 +531,13 @@ describe("bridge error translation (data plane)", () => {
 // ---------------------------------------------------------------------------
 
 describe("concurrent-consumer guard", () => {
-  it("a second concurrent driver rejects with ProtocolError", async () => {
+  it("a second concurrent driver rejects with OutletProtocolError", async () => {
     const fake = new FakeNative([...Array(5)].map((_, i) => data(i, { n: i })));
     const handle = invoke(fake);
     // Start a first drive; its synchronous prefix sets the drain guard before
     // it suspends at the open await.
     const first = handle.next();
-    await expect(handle.next()).rejects.toBeInstanceOf(ProtocolError);
+    await expect(handle.next()).rejects.toBeInstanceOf(OutletProtocolError);
     await first; // let the legitimate first driver finish
   });
 });

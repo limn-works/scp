@@ -554,7 +554,23 @@ async fn invoke(
         // clock (§9.14).
         asserted_timestamp_ms: sent_at_ms,
     };
-    let executor = |input: serde_json::Value| async move { translator::translate(&input) };
+    // A failed handler crosses back as the fixed `SCP-OUTLET-6130`
+    // `execution.handler-panic`: its own text stays on the target's side
+    // (spec 05 §5.4.4 "Cross-context wrapping"), as in every bridge.
+    let executor = |input: serde_json::Value| async move {
+        translator::translate(&input).map_err(|_| {
+            use scp_core::context::outlets::error_codes::{
+                CODE_EXECUTION_FAULT, SLUG_EXECUTION_HANDLER_PANIC,
+            };
+            Box::new(
+                scp_core::context::outlets::errors::OutletErrorSurface::from_code(
+                    CODE_EXECUTION_FAULT,
+                    SLUG_EXECUTION_HANDLER_PANIC,
+                    None,
+                ),
+            )
+        })
+    };
     Box::pin(supervisor.start_cross_context_outlet_invocation_saga(
         request,
         SagaSigners {

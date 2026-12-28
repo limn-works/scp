@@ -32,9 +32,6 @@ import uniffi.scp.OutletVerificationResult
 import uniffi.scp.SagaResult
 import uniffi.scp.ScpException
 
-/** The code the SDK raises when the bridge returns an outlet value it cannot decode (§5.4.4 Protocol anchor). */
-private const val MALFORMED_BRIDGE_VALUE_CODE = "SCP-OUTLET-6100"
-
 /** The code an identifier constructor raises for an empty string. */
 private const val EMPTY_IDENTIFIER_CODE = "SCP-VALID-7001"
 
@@ -76,8 +73,8 @@ public value class ContextId(
  * `contextId()` by hand. The Kotlin SDK has no `Context` type, so the id is an
  * extension of the context's [ContextHandle].
  *
- * @throws ScpException.Outlet with `SCP-OUTLET-6100` when the bridge returns an
- *   empty id.
+ * @throws OutletProtocolError with `SCP-OUTLET-6100` `protocol.violation` when
+ *   the bridge returns an empty id.
  */
 public val ContextHandle.id: ContextId
     get() = bridgeIdentifier("context id", contextId(), ::ContextId)
@@ -120,7 +117,7 @@ public value class SessionId(
 
 /**
  * Wraps an identifier the bridge returned. An empty one is a malformed bridge
- * value, so it raises [ScpException.Outlet] `SCP-OUTLET-6100`, not the
+ * value, so it raises [OutletProtocolError] `SCP-OUTLET-6100` `protocol.violation`, not the
  * caller-facing validation error.
  */
 private inline fun <T> bridgeIdentifier(
@@ -129,7 +126,7 @@ private inline fun <T> bridgeIdentifier(
     wrap: (String) -> T,
 ): T {
     if (raw.isEmpty()) {
-        throw ScpException.Outlet(msg = "the bridge returned an empty $field", code = MALFORMED_BRIDGE_VALUE_CODE)
+        throw sdkProtocolViolation("the bridge returned an empty $field")
     }
     return wrap(raw)
 }
@@ -233,7 +230,7 @@ public data class RegisteredOutlet(
          * that is missing or of the wrong type, an empty `outlet_id`, or a
          * `registered_at` that is not a decimal string of at most 2^64 - 1
          * (ASCII digits, no sign, no leading zero except `"0"`) raises
-         * [ScpException.Outlet] with code `SCP-OUTLET-6100`; no field is
+         * [OutletProtocolError] `SCP-OUTLET-6100` `protocol.violation`; no field is
          * defaulted. The returned [terms] carry `registered_at` as the parsed
          * [ULong], the unquoted JSON number `JsonPrimitive(ULong)` writes.
          */
@@ -274,11 +271,8 @@ public data class RegisteredOutlet(
             return value.content
         }
 
-        private fun malformed(reason: String): ScpException.Outlet =
-            ScpException.Outlet(
-                msg = "malformed outlet registration terms from bridge: $reason",
-                code = MALFORMED_BRIDGE_VALUE_CODE,
-            )
+        private fun malformed(reason: String): OutletProtocolError =
+            sdkProtocolViolation("malformed outlet registration terms from bridge: $reason")
     }
 }
 
@@ -355,7 +349,10 @@ public interface OffersNamespace {
 /**
  * The outlets of one context, bound to the identity that invokes through it.
  * Obtain it from [SCP.outlets]; the Kotlin analogue of `ctx.outlets`. Every
- * verb throws the [ScpException] variant and code the bridge raised.
+ * verb throws the [ScpException] variant and code the bridge raised, except an
+ * outlet error coded `SCP-OUTLET-6100..6179` whose message names its §5.4.4
+ * class and slug: that error surfaces as the [OutletError] child whose class
+ * owns the code, with the generated exception as its cause.
  */
 public interface OutletNamespace {
     /** The context's outlet sessions. */
@@ -600,7 +597,7 @@ internal class ScpOutletNamespace(
     }
 
     override suspend fun invokeCrossContextSaga(options: InvokeCrossContextSagaOptions): SagaResult =
-        scp.callNative {
+        scp.callOutletNative {
             it.outletInvokeCrossContextSaga(
                 sourceHandle = handle,
                 targetContextId = options.target.raw,

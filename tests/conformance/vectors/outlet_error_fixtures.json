@@ -1,5 +1,5 @@
 {
-  "$comment": "SCP-OUT-031 \u00a75.4.4 OutletError cross-SDK conformance fixtures. Generated from the current 15-code registry (crates/scp-protocol/src/context/outlets/error_codes.rs). The Rust conformance gate set-equates fixture coverage against the registry's ALL_SLUGS array (and pins each pair to the pub CODE_*/SLUG_* constants), so a slug added to the registry without a fixture here FAILS the gate by construction. `fixtures` holds one VALID descriptor per (code, slug) pair covering every \u00a75.4.4 slug and all 15 allocated codes; each carries a valid per-class DetailBody shape. These fixtures establish the STRUCTURAL / field-level contract (class, code, slug, retry, detail shape, field widths) \u2014 NOT golden serialized wire bytes: `message` is a TEST-ONLY plaintext stand-in for the SDK's reconstructed developer-facing catalog message; the real on-wire tag-4 field is HMAC-SHA-256(outlet_message_key, catalog_key)[..32], never prose. Golden serialized-envelope bytes + the expected HMAC value per fixture are a PR-2 deliverable (once the bridge wire format is settled); until then SDK round-trip means reconstructing the typed envelope from the descriptor, not deserializing a wire blob. One fixture embeds an email + DID to exercise the AC9/AC10 redactor. `pad_nonce` (16-byte hex) and `registration_event_id` (32-byte hex) are emitted unconditionally per \u00a75.4.4 round-5/6. `malformed` holds one detail-shape mismatch per class (detail.kind() != class.expected_detail()) for the per-SDK AC10 rejection tests. `supplementary` holds the top cross-SDK round-trip hazards (a 32-byte ExecutionPanic hash; a >2^53 u64). Neither `malformed` nor `supplementary` counts toward the per-(code,slug) coverage. The Rust gate is crates/scp-testing/tests/integration/outlet_error_conformance.rs.",
+  "$comment": "SCP-OUT-031 \u00a75.4.4 OutletError cross-SDK conformance fixtures. Generated from the current 15-code registry (crates/scp-protocol/src/context/outlets/error_codes.rs). The Rust conformance gate set-equates fixture coverage against the registry's ALL_SLUGS array (and pins each pair to the pub CODE_*/SLUG_* constants), so a slug added to the registry without a fixture here FAILS the gate by construction. `fixtures` holds one VALID descriptor per (code, slug) pair covering every \u00a75.4.4 slug and all 15 allocated codes; each carries a valid per-class DetailBody shape. These fixtures establish the STRUCTURAL / field-level contract (class, code, slug, retry, detail shape, field widths) \u2014 NOT golden serialized wire bytes: `message` is a TEST-ONLY plaintext stand-in for the SDK's reconstructed developer-facing catalog message; the real on-wire tag-4 field is HMAC-SHA-256(outlet_message_key, catalog_key)[..32], never prose. Golden serialized-envelope bytes + the expected HMAC value per fixture are a PR-2 deliverable (once the bridge wire format is settled); until then SDK round-trip means reconstructing the typed envelope from the descriptor, not deserializing a wire blob. One fixture embeds an email + DID to exercise the AC9/AC10 redactor. `pad_nonce` (16-byte hex) and `registration_event_id` (32-byte hex) are emitted unconditionally per \u00a75.4.4 round-5/6. `malformed` holds one detail-shape mismatch per class (detail.kind() != class.expected_detail()) for the per-SDK AC10 rejection tests. `supplementary` holds the top cross-SDK round-trip hazards (a 32-byte ExecutionPanic hash; a >2^53 u64). Neither `malformed` nor `supplementary` counts toward the per-(code,slug) coverage. The Rust gate is crates/scp-testing/tests/integration/outlet_error_conformance.rs. `supplementary` also holds source-chain round trips (one, three and sixteen hops) and the cap boundaries. `malformed_descriptor` holds descriptors every SDK refuses with SCP-VALID-7005; `rule` names the broken cap, and the `chain` entries are also refused by the Rust chain validator. `bridge_messages` holds bridge error texts with the class and slug each SDK reads from them; a null class means the SDK's generic outlet error, with the code and no class, slug, retry, detail or chain (.docs/standards/sdk-common.md, outlet error contract). `bridge_envelopes` holds the text each string-carrying bridge raises around a `bridge_messages` message: `{code}` is the entry's code and `{message}` its message. The napi bridge raises it as the JavaScript Error message and the PyO3 bridge as the exception's first argument; UniFFI carries the message alone in the generated error's `msg` field. Each bridge's Rust test asserts that text byte for byte, and the TypeScript and Python SDK tests build the text they parse from it. `redaction` holds texts and the result of replacing every match of the email pattern, then every match of the DID pattern, with `[redacted]`; each SDK's redactor must give the same result.",
   "fixtures": [
     {
       "name": "scp-outlet-6100--protocol.violation",
@@ -1383,6 +1383,675 @@
       "supplementary": true,
       "pad_nonce": "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
       "registration_event_id": "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"
+    },
+    {
+      "code": "SCP-OUTLET-6130",
+      "slug": "execution.timeout",
+      "class": "execution",
+      "message": "handler timed out",
+      "retry": {
+        "policy": "never"
+      },
+      "detail": {
+        "shape": "execution-timeout",
+        "elapsed_ms": 250
+      },
+      "name": "supp--chain-one-hop",
+      "source_chain": [
+        {
+          "context_id": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+          "hop_index": 0,
+          "wrapped_code": "SCP-OUTLET-6130"
+        }
+      ],
+      "supplementary": true,
+      "pad_nonce": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+      "registration_event_id": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0"
+    },
+    {
+      "code": "SCP-OUTLET-6130",
+      "slug": "execution.timeout",
+      "class": "execution",
+      "message": "handler timed out",
+      "retry": {
+        "policy": "never"
+      },
+      "detail": {
+        "shape": "execution-timeout",
+        "elapsed_ms": 250
+      },
+      "name": "supp--chain-three-hops",
+      "source_chain": [
+        {
+          "context_id": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+          "hop_index": 0,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+          "hop_index": 1,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+          "hop_index": 2,
+          "wrapped_code": "SCP-OUTLET-6130"
+        }
+      ],
+      "supplementary": true,
+      "pad_nonce": "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+      "registration_event_id": "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+    },
+    {
+      "code": "SCP-OUTLET-6130",
+      "slug": "execution.timeout",
+      "class": "execution",
+      "message": "handler timed out",
+      "retry": {
+        "policy": "never"
+      },
+      "detail": {
+        "shape": "execution-timeout",
+        "elapsed_ms": 250
+      },
+      "name": "supp--chain-sixteen-hops",
+      "source_chain": [
+        {
+          "context_id": "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0",
+          "hop_index": 0,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+          "hop_index": 1,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
+          "hop_index": 2,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3",
+          "hop_index": 3,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+          "hop_index": 4,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5",
+          "hop_index": 5,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6",
+          "hop_index": 6,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+          "hop_index": 7,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8",
+          "hop_index": 8,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9",
+          "hop_index": 9,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "dadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadada",
+          "hop_index": 10,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "dbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdb",
+          "hop_index": 11,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "dcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdc",
+          "hop_index": 12,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "hop_index": 13,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "dededededededededededededededededededededededededededededededede",
+          "hop_index": 14,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "dfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdf",
+          "hop_index": 15,
+          "wrapped_code": "SCP-OUTLET-6130"
+        }
+      ],
+      "supplementary": true,
+      "pad_nonce": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "registration_event_id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+    },
+    {
+      "code": "SCP-OUTLET-6130",
+      "slug": "execution.timeout",
+      "class": "execution",
+      "message": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
+      "retry": {
+        "policy": "never"
+      },
+      "detail": {
+        "shape": "execution-timeout",
+        "elapsed_ms": 250
+      },
+      "name": "supp--message-at-1024-bytes",
+      "supplementary": true,
+      "pad_nonce": "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4",
+      "registration_event_id": "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4"
+    },
+    {
+      "code": "SCP-OUTLET-6160",
+      "slug": "transport.relay-unavailable",
+      "class": "transport",
+      "message": "handler timed out",
+      "retry": {
+        "policy": "with-backoff",
+        "min": {
+          "secs": 1,
+          "nanos": 0
+        },
+        "max": {
+          "secs": 1,
+          "nanos": 0
+        }
+      },
+      "name": "supp--backoff-min-equals-max",
+      "supplementary": true,
+      "pad_nonce": "c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5",
+      "registration_event_id": "c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5"
+    }
+  ],
+  "malformed_descriptor": [
+    {
+      "code": "SCP-OUTLET-6130",
+      "slug": "execution.timeout",
+      "class": "execution",
+      "message": "handler timed out",
+      "retry": {
+        "policy": "never"
+      },
+      "detail": {
+        "shape": "execution-timeout",
+        "elapsed_ms": 250
+      },
+      "name": "malformed-descriptor--chain-seventeen-hops",
+      "source_chain": [
+        {
+          "context_id": "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0",
+          "hop_index": 0,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+          "hop_index": 1,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
+          "hop_index": 2,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3",
+          "hop_index": 3,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+          "hop_index": 4,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5",
+          "hop_index": 5,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6",
+          "hop_index": 6,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7",
+          "hop_index": 7,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8",
+          "hop_index": 8,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9",
+          "hop_index": 9,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "dadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadada",
+          "hop_index": 10,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "dbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdb",
+          "hop_index": 11,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "dcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdc",
+          "hop_index": 12,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "hop_index": 13,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "dededededededededededededededededededededededededededededededede",
+          "hop_index": 14,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "dfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdf",
+          "hop_index": 15,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+          "hop_index": 16,
+          "wrapped_code": "SCP-OUTLET-6130"
+        }
+      ],
+      "malformed": true,
+      "pad_nonce": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+      "registration_event_id": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+      "rule": "chain"
+    },
+    {
+      "code": "SCP-OUTLET-6130",
+      "slug": "execution.timeout",
+      "class": "execution",
+      "message": "handler timed out",
+      "retry": {
+        "policy": "never"
+      },
+      "detail": {
+        "shape": "execution-timeout",
+        "elapsed_ms": 250
+      },
+      "name": "malformed-descriptor--chain-index-not-slot",
+      "source_chain": [
+        {
+          "context_id": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+          "hop_index": 5,
+          "wrapped_code": "SCP-OUTLET-6130"
+        },
+        {
+          "context_id": "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+          "hop_index": 9,
+          "wrapped_code": "SCP-OUTLET-6130"
+        }
+      ],
+      "malformed": true,
+      "pad_nonce": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+      "registration_event_id": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+      "rule": "chain"
+    },
+    {
+      "code": "SCP-OUTLET-6130",
+      "slug": "execution.timeout",
+      "class": "execution",
+      "message": "handler timed out",
+      "retry": {
+        "policy": "never"
+      },
+      "detail": {
+        "shape": "execution-timeout",
+        "elapsed_ms": 250
+      },
+      "name": "malformed-descriptor--chain-wrapped-code-outside-sub-block",
+      "source_chain": [
+        {
+          "context_id": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+          "hop_index": 0,
+          "wrapped_code": "SCP-SAGA-13057"
+        }
+      ],
+      "malformed": true,
+      "pad_nonce": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+      "registration_event_id": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+      "rule": "chain"
+    },
+    {
+      "code": "SCP-OUTLET-6130",
+      "slug": "execution.timeout",
+      "class": "execution",
+      "message": "handler timed out",
+      "retry": {
+        "policy": "never"
+      },
+      "detail": {
+        "shape": "execution-timeout",
+        "elapsed_ms": 250
+      },
+      "name": "malformed-descriptor--chain-context-id-not-hex",
+      "source_chain": [
+        {
+          "context_id": "not-a-context-id",
+          "hop_index": 0,
+          "wrapped_code": "SCP-OUTLET-6130"
+        }
+      ],
+      "malformed": true,
+      "pad_nonce": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+      "registration_event_id": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+      "rule": "chain"
+    },
+    {
+      "code": "SCP-OUTLET-6130",
+      "slug": "execution.timeout",
+      "class": "execution",
+      "message": "handler timed out",
+      "retry": {
+        "policy": "never"
+      },
+      "detail": {
+        "shape": "execution-timeout",
+        "elapsed_ms": 250
+      },
+      "name": "malformed-descriptor--chain-context-id-empty",
+      "source_chain": [
+        {
+          "context_id": "",
+          "hop_index": 0,
+          "wrapped_code": "SCP-OUTLET-6130"
+        }
+      ],
+      "malformed": true,
+      "pad_nonce": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+      "registration_event_id": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+      "rule": "chain"
+    },
+    {
+      "code": "SCP-OUTLET-6130",
+      "slug": "execution.timeout",
+      "class": "execution",
+      "message": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
+      "retry": {
+        "policy": "never"
+      },
+      "detail": {
+        "shape": "execution-timeout",
+        "elapsed_ms": 250
+      },
+      "name": "malformed-descriptor--message-over-1024-bytes",
+      "malformed": true,
+      "pad_nonce": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+      "registration_event_id": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+      "rule": "message"
+    },
+    {
+      "code": "SCP-OUTLET-6170",
+      "slug": "governance.outlet-deregistered",
+      "class": "governance",
+      "message": "handler timed out",
+      "retry": {
+        "policy": "never"
+      },
+      "detail": {
+        "shape": "governance",
+        "action": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "name": "malformed-descriptor--detail-string-over-1024-bytes",
+      "malformed": true,
+      "pad_nonce": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+      "registration_event_id": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+      "rule": "detail"
+    },
+    {
+      "code": "SCP-OUTLET-6160",
+      "slug": "transport.relay-unavailable",
+      "class": "transport",
+      "message": "handler timed out",
+      "retry": {
+        "policy": "with-backoff",
+        "min": {
+          "secs": 30,
+          "nanos": 0
+        },
+        "max": {
+          "secs": 1,
+          "nanos": 0
+        }
+      },
+      "name": "malformed-descriptor--backoff-min-above-max",
+      "malformed": true,
+      "pad_nonce": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+      "registration_event_id": "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0",
+      "rule": "retry"
+    }
+  ],
+  "bridge_messages": [
+    {
+      "name": "bridge--exact",
+      "message": "[SCP-OUTLET-6110] authorization: authorization.denied",
+      "code": "SCP-OUTLET-6110",
+      "class": "authorization",
+      "slug": "authorization.denied"
+    },
+    {
+      "name": "bridge--execution",
+      "message": "[SCP-OUTLET-6130] execution: execution.handler-panic",
+      "code": "SCP-OUTLET-6130",
+      "class": "execution",
+      "slug": "execution.handler-panic"
+    },
+    {
+      "name": "bridge--trailing-text",
+      "message": "[SCP-OUTLET-6110] authorization: authorization.denied (see logs)",
+      "code": "SCP-OUTLET-6110",
+      "class": null,
+      "slug": null
+    },
+    {
+      "name": "bridge--leading-text",
+      "message": "saga aborted: [SCP-OUTLET-6110] authorization: authorization.denied",
+      "code": "SCP-OUTLET-6110",
+      "class": null,
+      "slug": null
+    },
+    {
+      "name": "bridge--class-does-not-own-code",
+      "message": "[SCP-OUTLET-6110] execution: execution.timeout",
+      "code": "SCP-OUTLET-6110",
+      "class": null,
+      "slug": null
+    },
+    {
+      "name": "bridge--unallocated-code",
+      "message": "[SCP-OUTLET-6111] authorization: authorization.denied",
+      "code": "SCP-OUTLET-6111",
+      "class": null,
+      "slug": null
+    },
+    {
+      "name": "bridge--malformed-slug",
+      "message": "[SCP-OUTLET-6110] authorization: Authorization.Denied",
+      "code": "SCP-OUTLET-6110",
+      "class": null,
+      "slug": null
+    },
+    {
+      "name": "bridge--free-text",
+      "message": "[SCP-OUTLET-6100] outlet stream closed",
+      "code": "SCP-OUTLET-6100",
+      "class": null,
+      "slug": null
+    }
+  ],
+  "bridge_envelopes": {
+    "napi": "[{code}] outlet error: {message}",
+    "pyo3": "[{code}] context error: {message}"
+  },
+  "redaction": [
+    {
+      "text": "mail bob.smith+x@mail.example.org and did:web:example.com:user%20a, done",
+      "redacted": "mail [redacted] and [redacted], done"
+    },
+    {
+      "text": "x@y@b.com",
+      "redacted": "x@[redacted]"
+    },
+    {
+      "text": "a@b.c",
+      "redacted": "a@b.c"
+    },
+    {
+      "text": "a@.co",
+      "redacted": "a@.co"
+    },
+    {
+      "text": "a@b.co",
+      "redacted": "[redacted]"
+    },
+    {
+      "text": "a@b.c.de9",
+      "redacted": "[redacted]9"
+    },
+    {
+      "text": "a@b.cd.e",
+      "redacted": "[redacted].e"
+    },
+    {
+      "text": "a@b-c.example.com.",
+      "redacted": "[redacted]."
+    },
+    {
+      "text": "a@b.c1d.ef",
+      "redacted": "[redacted]"
+    },
+    {
+      "text": "%%%@x.io",
+      "redacted": "[redacted]"
+    },
+    {
+      "text": "50% off @ shop.com",
+      "redacted": "50% off @ shop.com"
+    },
+    {
+      "text": "@example.com",
+      "redacted": "@example.com"
+    },
+    {
+      "text": "alice@example.com.",
+      "redacted": "[redacted]."
+    },
+    {
+      "text": "ALICE@EXAMPLE.COM!",
+      "redacted": "[redacted]!"
+    },
+    {
+      "text": "user@host.123",
+      "redacted": "user@host.123"
+    },
+    {
+      "text": "first.last@sub.domain.museum,next@x.yz",
+      "redacted": "[redacted],[redacted]"
+    },
+    {
+      "text": "mailto:a+b@c.de?x",
+      "redacted": "mailto:[redacted]?x"
+    },
+    {
+      "text": "did:key:z6Mk%20x and did:Key:abc",
+      "redacted": "[redacted] and did:Key:abc"
+    },
+    {
+      "text": "did::x did:a: did:a:b",
+      "redacted": "did::x did:a: [redacted]"
+    },
+    {
+      "text": "did:web:a.b%3A8080:p@x.io",
+      "redacted": "[redacted][redacted]"
+    },
+    {
+      "text": "caf\u00e9@example.com",
+      "redacted": "caf\u00e9@example.com"
+    },
+    {
+      "text": "e\u0301@x.com",
+      "redacted": "e\u0301@x.com"
+    },
+    {
+      "text": "no personal data here",
+      "redacted": "no personal data here"
+    },
+    {
+      "text": "",
+      "redacted": ""
+    },
+    {
+      "text": "a@b.cc.d",
+      "redacted": "[redacted].d"
+    },
+    {
+      "text": "a@b..cc",
+      "redacted": "[redacted]"
+    },
+    {
+      "text": "a@-.cc",
+      "redacted": "[redacted]"
+    },
+    {
+      "text": "..@..cc",
+      "redacted": "[redacted]"
+    },
+    {
+      "text": "a.b@c.d.ef.g",
+      "redacted": "[redacted].g"
+    },
+    {
+      "text": "a@@b.com",
+      "redacted": "a@@b.com"
+    },
+    {
+      "text": "a@b.coc@d.com",
+      "redacted": "[redacted]@d.com"
+    },
+    {
+      "text": "a@b.co-",
+      "redacted": "[redacted]-"
+    },
+    {
+      "text": "a@b.co\u0301",
+      "redacted": "[redacted]\u0301"
+    },
+    {
+      "text": "\ud83d\ude00a@b.co\ud83d\ude00",
+      "redacted": "\ud83d\ude00[redacted]\ud83d\ude00"
+    },
+    {
+      "text": "did:web:abc\u0301",
+      "redacted": "[redacted]\u0301"
     }
   ]
 }

@@ -1181,6 +1181,60 @@ fn a_pre_run_refusal_returns_the_reserved_counters() {
     }
 }
 
+/// Spec 05 §5.4.4 "Cross-context wrapping": an outlet failure at Commit-B
+/// reaches the caller wrapped by the caller's context with the stems
+/// Prepare-B established, and every bridge reports it as an outlet error.
+#[test]
+fn a_cross_context_outlet_failure_is_wrapped_for_the_caller() {
+    assert!(
+        fn_body_contains(
+            SUPERVISOR_SRC,
+            "commit_b_first_execute",
+            "wrap_cross_context_error"
+        ) && fn_body_contains(SUPERVISOR_SRC, "commit_b_first_execute", "stem_holding")
+            && fn_body_contains(
+                SUPERVISOR_SRC,
+                "lift_run_saga_error",
+                "SagaError::OutletFailed"
+            ),
+        "Commit-B must wrap the target's outlet error for the caller and lift it to OutletFailed"
+    );
+    assert!(
+        fn_body_contains(
+            SUPERVISOR_SRC,
+            "lift_run_saga_error",
+            "collapse_pre_admission_refusal"
+        ) && fn_body_contains(
+            SUPERVISOR_SRC,
+            "start_cross_context_streaming_outlet_invocation_saga",
+            "collapse_pre_admission_refusal"
+        ) && fn_body_contains(
+            SUPERVISOR_SRC,
+            "pre_admission_refusal",
+            "OutletStemHolding::Neither"
+        ),
+        "every Prepare-B refusal before admission must reach the caller as the stemless collapse"
+    );
+    assert!(
+        fn_body_contains(
+            SAGA_HANDLER_SRC,
+            "validate_ucan_rebind",
+            "OutletStemHolding::Both"
+        ),
+        "Prepare-B must establish the caller's stems on the target outlet"
+    );
+    for (bridge, src) in [
+        ("PyO3", PYO3_OUTLETS_SRC),
+        ("napi-rs", NAPI_OUTLETS_SRC),
+        ("UniFFI", UNIFFI_BRIDGE_SRC),
+    ] {
+        assert!(
+            fn_body_contains(src, "map_saga_error", "SagaErrorKind::OutletFailed"),
+            "{bridge} must report a saga's outlet failure as an outlet error"
+        );
+    }
+}
+
 // #2196 — the fail-closed ContextState::Active gate must be wired as the FIRST
 // predicate on every forward-debit outlet reserve path (same-context unary,
 // stream open, and mid-stream grant top-up), and the gate itself must read the

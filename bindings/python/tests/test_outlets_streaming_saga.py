@@ -72,7 +72,7 @@ from scp_sdk.context import Context
 from scp_sdk.errors import (
     ContextError,
     OutletError,
-    ProtocolError,
+    OutletProtocolError,
     SagaAbortedError,
     SagaNeedsRepairError,
 )
@@ -481,7 +481,7 @@ class TestStreamingSagaHandleContract:
         # poll_next -> None before any terminal chunk (abnormal sender drop).
         native = _FakeSagaNative([_data(0, {"n": 0})])
         handle = _open_saga(native)
-        with pytest.raises(ProtocolError):
+        with pytest.raises(OutletProtocolError):
             await handle
 
     async def test_aggregate_idempotent_after_full_iteration(self) -> None:
@@ -540,7 +540,7 @@ class TestStreamingSagaHandleContract:
         handle = _open_saga(native)
         first = asyncio.ensure_future(handle.__anext__())
         await asyncio.sleep(0)  # let `first` set _draining and suspend
-        with pytest.raises(ProtocolError):
+        with pytest.raises(OutletProtocolError):
             await handle.__anext__()
         await first
 

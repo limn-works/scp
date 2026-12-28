@@ -112,7 +112,7 @@ holds `13050-13099`, so the two layers never contend for the same number.
 | `SCP-SAGA-13054` | supervisor | Commit — `CrossContextOutletInvocation` reached `start_saga` without an executor context |
 | `SCP-SAGA-13055` | supervisor | Commit-B — target context is not a co-resident actor |
 | `SCP-SAGA-13056` | supervisor | Commit-B — executor already consumed but no output stashed (coordinator bug) |
-| `SCP-SAGA-13057` | supervisor | Commit-B — cross-context tool executor failed |
+| `SCP-SAGA-13057` | supervisor | Commit-B — the target's outlet failed; the saga aborts and the caller receives the outlet's `SCP-OUTLET-*` error, wrapped by the caller's context (spec 05 §5.4.4), not this code |
 | `SCP-SAGA-13058` | supervisor | Commit-B — tool output is not serializable |
 | `SCP-SAGA-13059` | supervisor | Commit-A — no held reservation and witness absent (Commit-A did not durably land) |
 | `SCP-SAGA-13060` | supervisor | Commit-B settle — target context is not a co-resident actor |
@@ -208,6 +208,15 @@ compile/test time.
 Adding a code is therefore a single edit: add its `pub const CODE_*` to the
 registry (which, by construction, expands the allowed set) and wire it into
 `error_code_to_class`. No gate edit is required.
+
+### Outlet error contract (all four SDKs, §5.4.4)
+
+Python, TypeScript, Swift and Kotlin read an outlet error the same way. `tests/conformance/vectors/outlet_error_fixtures.json` holds a case for each rule below, and each SDK's conformance test reads every section of it.
+
+- **Bridge text.** A bridge reports an outlet error as its code and the text `[<code>] <class>: <slug>`, which the napi-rs and PyO3 bridges carry inside their own `[<code>] outlet error: ` and `[<code>] context error: ` envelopes with the same code. The `bridge_envelopes` entry of `tests/conformance/vectors/outlet_error_fixtures.json` states each envelope, and each bridge's test asserts it byte for byte. An SDK builds one of the eight `Outlet*Error` types only when the whole text matches that form: the code is allocated, the class is the wire name of the class that owns the code's range, and the slug matches the §5.4.4 slug regex. Any other text with an `SCP-OUTLET-` code yields the SDK's generic outlet error: the base `OutletError` in Python and TypeScript, and the generated `ScpError.Outlet` in Swift and `ScpException.Outlet` in Kotlin, because those two model the eight classes as a closed sum. The generic error carries the code and the redacted message, and no class, slug, retry, detail or chain. Saga terminals and codes outside the eight class ranges keep their own types and never become one of the eight.
+- **Fields the bridge does not carry.** The bridge text carries no retry policy, detail, source chain, pad nonce or registration event id, so an error built from it reports each as absent (`None`, `undefined`, `nil`, `null`), never as a default the producer did not send.
+- **Redaction.** The base constructor of each SDK's outlet error passes the message through the email and DID redactor, for every outlet error and saga terminal. The redactor's running time is linear in the text's length, because it reads bridge- and outlet-supplied text: it finds emails in one forward scan, never with a backtracking regular expression, which tries every start in a long run of local-part characters. The `redaction` entries of the fixture file state the result for each SDK. No public API returns the unredacted text; descriptor export, which writes it back, is internal to the SDK and its tests. No object reachable from the error the SDK raises holds the unredacted text either: a translated error chains to the bridge error (Python `__cause__` and `__context__`, Kotlin `cause` and suppressed exceptions, TypeScript `cause`, a Swift `NSError`'s underlying error) only when the redactor changes none of that bridge error's text, so a logged traceback or stack trace prints only redacted text.
+- **Descriptor caps.** A descriptor is refused with `SCP-VALID-7005` when any of these fails: the source chain holds at most 16 hops; each hop's `hop_index` equals its slot; each `wrapped_code` matches `SCP-OUTLET-61NN`; each `context_id` is 64 lowercase hex characters; the message is at most 1024 UTF-8 bytes; each detail string is at most 1024 UTF-8 bytes; a backoff's `min` is at most its `max`.
 
 ### Registered SCP-CTX- / SCP-CRYPTO- / SCP-TRANS- / SCP-VALID- codes (native registry vs. browser participant)
 
