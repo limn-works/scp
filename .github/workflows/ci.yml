@@ -70,9 +70,10 @@ env:
   # The JVMs of Gradle and the Kotlin compiler live for a minute or two here, which is too
   # short to earn back what the JVM's second compiler (C2) spends on them. Without it, and
   # with the parallel collector, building the Android test APKs after a Kotlin edit took 45
-  # to 55 s in place of 60 to 68 s (run 52222783559, two warm builds on two machines). Test JVMs keep their
-  # defaults. This value replaces `org.gradle.jvmargs` of bindings/kotlin/gradle.properties,
-  # so it repeats the arguments there. The android-sdk action adds to it.
+  # to 55 s in place of 60 to 68 s (run 52222783559, two warm builds on each of two
+  # machines). Test JVMs keep their defaults. This value replaces `org.gradle.jvmargs` of
+  # bindings/kotlin/gradle.properties, so it repeats the arguments there. The android-sdk
+  # action adds to it.
   GRADLE_OPTS: '"-Dorg.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8 -XX:+UseParallelGC -XX:TieredStopAtLevel=1"'
   # rustup installs nothing on first use, so a cargo or rustc call that no
   # `./.github/actions/rust-toolchain` step covers fails with "toolchain '1.98.0' is not
@@ -3197,13 +3198,17 @@ jobs:
           LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export DYLD_LIBRARY_PATH="${LIBDIR}${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
           cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc -E 'not (binary(nostr_roundtrip) | binary(webrtc_roundtrip) | test(/^nostr::/) | test(/^webrtc::/))'
-          # Each selects little and spends 2 s starting, so they run at once. ci-parallel.py
-          # shows no output of a command before it ends, so the long run above stays out of it.
-          python3 scripts/ci-parallel.py \
-            "cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --test nostr_roundtrip" \
-            "cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --test webrtc_roundtrip" \
-            "cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --lib -E 'test(/^nostr::/)'" \
-            "cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --lib -E 'test(/^webrtc::/)'"
+          # Each selects little and spends 2 s starting, so they run at once.
+          pids=()
+          cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --test nostr_roundtrip &
+          pids+=("$!")
+          cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --test webrtc_roundtrip &
+          pids+=("$!")
+          cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --lib -E 'test(/^nostr::/)' &
+          pids+=("$!")
+          cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --lib -E 'test(/^webrtc::/)' &
+          pids+=("$!")
+          for pid in "${pids[@]}"; do wait "$pid"; done
       - name: Run scp-platform tests
         if: matrix.leg == 'platform'
         run: |
