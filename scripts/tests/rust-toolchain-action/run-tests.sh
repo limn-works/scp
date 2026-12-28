@@ -278,6 +278,13 @@ compile() { env -u RUSTC_BOOTSTRAP GITHUB_WORKSPACE=/w CI_RUSTC_THREADS=4 "$@" "
 OUT=$(compile CARGO_MANIFEST_DIR=/w/crates/a); RC=$?
 [[ $RC -eq 3 && $OUT == "1 --crate-name a b -Zallow-features= -Zthreads=4" ]]
 report "a crate of the checkout compiles with the threads and no unstable feature" $? "rc=$RC out: $OUT"
+stripped() { env CARGO_MANIFEST_DIR=/w/crates/a GITHUB_WORKSPACE=/w CI_RUSTC_THREADS=4 RUNNER_OS="$1" "$THREADS" "$COMPILER" -C strip=debuginfo -C opt-level=0 -C strip=debuginfo; }
+OUT=$(stripped macOS)
+[[ $OUT == "1 -C opt-level=0 -Zallow-features= -Zthreads=4" ]]
+report "a Mac links without running strip" $? "out: $OUT"
+OUT=$(stripped Linux)
+[[ $OUT == "1 -C strip=debuginfo -C opt-level=0 -C strip=debuginfo -Zallow-features= -Zthreads=4" ]]
+report "Linux keeps the strip flag" $? "out: $OUT"
 for directory in /home/r/.cargo/registry/src/x /wide/crates/a ""; do
     OUT=$(compile CARGO_MANIFEST_DIR="$directory"); RC=$?
     [[ $RC -eq 3 && $OUT == "unset --crate-name a b" ]]

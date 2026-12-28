@@ -11,7 +11,8 @@ name: Crate snapshot
 # ./.github/actions/crate-snapshot restores one, and scripts/ci-crate-snapshot.py states
 # what it holds and why cargo still rebuilds everything a change reaches.
 #
-# The legs listed are the slowest of ci.yml. A leg absent here compiles every crate. Each
+# The legs listed are the slowest of ci.yml. A leg absent here compiles every crate,
+# unless input `pairs` of its restore step names another leg's archive. Each
 # restore costs an API request per archive, and ci.yml's crate-snapshots job logs how many
 # this repository's workflows have left in the hour. The commands come from ci.yml itself,
 # so this file names only the legs.
@@ -105,17 +106,14 @@ jobs:
       matrix:
         include:
           - { name: rust-test-testing, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
-          - { name: rust-test-testing-2, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-runtime, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-runtime-parts, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-protocol, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
-          - { name: rust-test-protocol-2, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-bridge-pyo3, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-bridge-napi, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-bridge-uniffi, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-platform, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-identity, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
-          - { name: rust-test-identity-2, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-network, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-transport, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-prose-testing, group: workspace-debug, os: ubuntu-latest }
