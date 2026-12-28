@@ -146,7 +146,8 @@
         "delete",
         "get",
         "list_keys",
-        "put"
+        "put",
+        "put_if"
       ],
       "reason": "the participant driver's ephemeral key/value store; ADR-062 row \"Participant-driver client storage\"",
       "trait": "Storage",
