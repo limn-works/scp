@@ -38,7 +38,6 @@ use crate::context::actor::outcome::Outcome;
 use crate::context::actor::state::{DistributionReport, PerContextState};
 use crate::context::builder::ContextEventLogProvider;
 use crate::context::export_import::ContextExport;
-use crate::context::outlets::invoke::InvocationCaveatBinding;
 use crate::context::shared::economy::{
     EnforceEconomyRequest, OwnedAuthInputs, PaidActionAuthorization,
 };
@@ -50,6 +49,7 @@ use crate::context::shared::outlets::{
 use crate::context::shared::ttl_close::{ExtensionLeaf, TtlExpiryOutcome};
 use crate::context::state::{CommitOperation, ContextSnapshot};
 use crate::context::supervisor::saga_prepared_state::CallerReservationRecord;
+use scp_protocol::trust::caveats::InvocationCaveatBinding;
 use scp_runtime_types::economy::adapter::PaymentReceipt;
 
 /// The 13 domain handlers, one trait object per domain (ADR-070 §3).

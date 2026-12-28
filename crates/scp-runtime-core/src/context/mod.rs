@@ -67,7 +67,6 @@ use scp_protocol::context::{
 
 // §7.3.8: the caveat/CID coupling type the FFI bridges mint from the validated
 // invocation UCAN and thread into `Supervisor::invoke_outlet_with_economy`.
-pub use crate::context::outlets::invoke::InvocationCaveatBinding;
 // §10.7.1: the per-context reply `PushCommand::Routes` carries. The enclosing
 // `push_helpers` module is `pub(crate)`; the public command enum names this type.
 pub use crate::context::push_routes::ContextPushRoutes;

@@ -34,9 +34,9 @@ use scp_protocol::context::roles::{Capability, ContextRoleState, default_ceiling
 use scp_protocol::economy::types::{Amount, CostSchedule, CurrencyCode, EconomicPolicy};
 use scp_protocol::trust::caveats::InvocationCaveats;
 
+use scp_protocol::trust::caveats::InvocationCaveatBinding;
 use scp_runtime_core::context::actor::state::PerContextState;
 use scp_runtime_core::context::outlets::dispatch::{CancelIdentity, OpenStreamParams};
-use scp_runtime_core::context::outlets::invoke::InvocationCaveatBinding;
 use scp_runtime_core::context::outlets::invoke::{
     MutableInvocation, OutletExecutor, OutletExecutorError,
 };

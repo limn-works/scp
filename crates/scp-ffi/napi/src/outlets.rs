@@ -582,8 +582,8 @@ pub(crate) async fn outlet_invoke_on(
     // which is a SEPARATE economy token (§19.5). `narrow()` folds every parent's
     // value-caveats into the leaf, so the leaf's `nb` IS the effective,
     // validated-narrowed caveat set. Parsed from the same token string
-    // `validate_ucan_for_outlet` validated above; `ucan_cid` (present iff
-    // caveats are) keys the owned Class-S counters to this invocation
+    // `validate_ucan_for_outlet` validated above; `ucan_cid` (present with
+    // the caveats) keys the owned Class-S counters to this invocation
     // delegation's revocation CID.
     let invocation_ucan_token =
         scp_core::crypto::ucan::validate::parse_ucan(&ucan_token).map_err(|e| {
@@ -592,30 +592,17 @@ pub(crate) async fn outlet_invoke_on(
                 code: codes::PERM_3001.to_owned(),
             })
         })?;
-    // Mint the caveats and their counter key TOGETHER, from the ONE validated
-    // invocation token, into a single `InvocationCaveatBinding` — the `ucan_cid`
-    // is computed only inside `.map` over the resolved caveats, so the runtime
-    // receives "caveats present ⟹ cid present" by construction (§7.3.8
-    // fail-closed coupling), not as a bridge-side convention.
-    let caveat_binding = {
-        use scp_core::crypto::ucan::validate::CaveatResolver as _;
-        scp_core::crypto::ucan::validate::TokenNbCaveatResolver
-            .resolve_caveats(&invocation_ucan_token)
-            .map(|caveats| {
-                scp_ffi_common::invocation_caveat_binding(
-                    &invocation_ucan_token,
-                    caveats,
-                    proof_tokens.as_deref(),
-                )
-            })
-            .transpose()
+    // The caveats, their counter key and the capped ancestors come together from the one validated
+    // invocation token (§7.3.8): empty caveats when its `nb` carries none.
+    let caveat_binding = Some(
+        scp_ffi_common::invocation_caveat_binding(&invocation_ucan_token, proof_tokens.as_deref())
             .map_err(|e| {
                 napi::Error::from(ScpNapiError::Permission {
                     message: format!("invocation UCAN chain for outlet '{outlet_id}': {e}"),
                     code: codes::PERM_3001.to_owned(),
                 })
-            })?
-    };
+            })?,
+    );
 
     // Snapshot the bridge-owned outlet registry and (optionally) the
     // registered handler closure BEFORE entering the runtime call. The
@@ -681,6 +668,7 @@ pub(crate) async fn outlet_invoke_on(
             spending_ucan_token.as_ref(),
             caveat_binding,
             None,
+            || Ok(()),
             executor,
         )
         .await

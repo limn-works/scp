@@ -34,10 +34,10 @@ use scp_protocol::context::roles::{Capability, CapabilityCeiling};
 use scp_protocol::economy::types::{Amount, CostSchedule, CurrencyCode, EconomicPolicy};
 use scp_protocol::trust::caveats::InvocationCaveats;
 
+use scp_protocol::trust::caveats::InvocationCaveatBinding;
 use scp_runtime_core::context::actor::commands::SagaPhaseMessage;
 use scp_runtime_core::context::actor::state::PerContextState;
 use scp_runtime_core::context::outlets::dispatch::OpenStreamParams;
-use scp_runtime_core::context::outlets::invoke::InvocationCaveatBinding;
 use scp_runtime_core::context::outlets::invoke::{
     EconomicPolicySnapshot, MutableInvocation, OutletExecutor, OutletExecutorError,
 };

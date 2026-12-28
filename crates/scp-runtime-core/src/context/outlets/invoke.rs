@@ -3825,7 +3825,6 @@ use scp_protocol::context::outlets::error_codes::{
     SLUG_TRANSPORT_CROSS_CONTEXT_BRIDGE_FAILURE,
 };
 use scp_protocol::context::outlets::stream::verify_chunk_signature;
-use scp_protocol::trust::caveats::InvocationCaveats;
 
 scp_runtime_types::pub_under_testing! {
     /// The verification descriptor the cross-context bridge PINS at stream-open
@@ -4146,12 +4145,12 @@ pub(crate) async fn run_streaming_saga_seal_task(
         if !provenance.is_attached() {
             // The bytes forwarded so far were admitted, so only the provenance
             // layer can refuse here.
-            let payload = match evaluate_response_layers(&ResponseGuardInput {
-                output_jcs_len: delivered_jcs_len,
-                inbound: None,
-                require_provenance: layers.require_provenance,
+            let payload = match evaluate_response_layers(&ResponseGuardInput::with_provenance(
+                delivered_jcs_len,
+                None,
+                layers.require_provenance,
                 provenance,
-            }) {
+            )) {
                 Err(denial) => ChunkPayload::Error {
                     code: STREAM_CODE_PROVENANCE_MISSING.to_owned(),
                     message: format!(
@@ -4212,12 +4211,12 @@ pub(crate) async fn run_streaming_saga_seal_task(
             match scp_protocol::context::outlets::guard::forwarded_chunk_jcs_len(&chunk.payload) {
                 Ok(len) => {
                     let total = delivered_jcs_len.saturating_add(len);
-                    match evaluate_response_layers(&ResponseGuardInput {
-                        output_jcs_len: total,
-                        inbound: Some(inbound),
-                        require_provenance: layers.require_provenance,
+                    match evaluate_response_layers(&ResponseGuardInput::with_provenance(
+                        total,
+                        Some(inbound),
+                        layers.require_provenance,
                         provenance,
-                    }) {
+                    )) {
                         Ok(()) => {
                             delivered_jcs_len = total;
                             None
@@ -4655,77 +4654,6 @@ pub(crate) async fn record_streaming_saga_a_event(
             "streaming-saga A-side record: CrossContextOutletInvoked append failed — the sealed \
              witness remains the authoritative dual-record source"
         );
-    }
-}
-
-/// §7.3.8 fail-closed coupling of the validated-narrowed effective invocation
-/// caveats to the revocation CID of the delegation that carried them.
-///
-/// The counter-bearing consume (`scp_runtime_outlets::helpers::consume_caveat_counters`) needs BOTH the
-/// caveat set (to know which caps to enforce) AND the `ucan_cid` (the
-/// per-delegation counter key). Bundling them into one value makes "caveats
-/// present ⟹ cid present" a COMPILE-TIME invariant rather than a three-bridge
-/// convention: a caveat set for which
-/// [`InvocationCaveats::has_counter_bearing_caveat`] is `true` can never reach
-/// the counter gate without its counter key, so the fail-closed contract on
-/// that method cannot be silently skipped by a `(Some(caveats), None)` pair.
-///
-/// Minted at the FFI bridge from the ONE validated invocation UCAN: the
-/// `caveats` come from that token's `nb` (via `TokenNbCaveatResolver`), the
-/// `ucan_cid` from `compute_revocation_cid` over the same token — the two are
-/// derived together, from the same token, or the whole binding is `None`.
-///
-/// `ancestors` carries every ancestor in the token's validated chain whose
-/// signed `nb` holds a counter-bearing cap: spec 07 §7.3.8 "Caveat counters"
-/// counts each invocation against the counter of every such token, so a cap
-/// bounds its token's whole subtree.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InvocationCaveatBinding {
-    /// The validated-narrowed effective invocation caveats (the leaf `nb`).
-    pub caveats: InvocationCaveats,
-    /// Revocation CID of the invocation UCAN — the per-delegation key for the
-    /// owned Class-S caveat counters.
-    pub ucan_cid: String,
-    /// The chain's ancestors that carry a counter-bearing cap, from
-    /// [`scp_protocol::crypto::ucan::validate::ancestor_counter_caps`].
-    pub ancestors: Vec<scp_protocol::trust::caveat_counters::ChainCounterCap>,
-}
-
-impl InvocationCaveatBinding {
-    /// The binding of a validated invocation token: `caveats` (its own `nb`,
-    /// resolved by `TokenNbCaveatResolver`), its revocation CID, and the
-    /// ancestors
-    /// [`scp_protocol::crypto::ucan::validate::ancestor_counter_caps`] finds
-    /// through `proof_resolver`, the resolver its validation used. Every
-    /// binding site (each bridge's invoke and stream open, and Prepare-B)
-    /// builds the binding here, so none can omit the ancestors.
-    ///
-    /// # Errors
-    ///
-    /// The chain walk's [`scp_protocol::crypto::ucan::UcanError`].
-    pub fn new(
-        token: &scp_protocol::crypto::ucan::UcanToken,
-        caveats: InvocationCaveats,
-        proof_resolver: &impl scp_protocol::crypto::ucan::validate::ProofResolver,
-    ) -> Result<Self, scp_protocol::crypto::ucan::UcanError> {
-        Ok(Self {
-            caveats,
-            ucan_cid: scp_protocol::crypto::ucan::revoke::compute_revocation_cid(&token.encoded),
-            ancestors: scp_protocol::crypto::ucan::validate::ancestor_counter_caps(
-                token,
-                proof_resolver,
-            )?,
-        })
-    }
-
-    /// Every counter holder: the presenting token, then each ancestor, as
-    /// `(ucan_cid, caveats)`.
-    pub fn counter_holders(&self) -> impl Iterator<Item = (&str, &InvocationCaveats)> {
-        std::iter::once((self.ucan_cid.as_str(), &self.caveats)).chain(
-            self.ancestors
-                .iter()
-                .map(|cap| (cap.ucan_cid.as_str(), &cap.caveats)),
-        )
     }
 }
 
