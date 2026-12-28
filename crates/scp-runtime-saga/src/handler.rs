@@ -60,6 +60,9 @@
 use scp_did::DID;
 use scp_protocol::context::ContextError;
 use scp_protocol::crypto::ucan::UcanToken;
+use scp_protocol::crypto::ucan::replay::{
+    CrossContextEnvelopeError, CrossContextEnvelopeFresh, ReplayDefense,
+};
 use scp_protocol::crypto::ucan::validate::{
     DEFAULT_CLOCK_SKEW_TOLERANCE_SECS, TokenNbCaveatResolver, ValidationContext,
 };
@@ -140,39 +143,6 @@ pub const MAX_SAFE_INBOUND_CALLS_PER_MINUTE: u64 = 500;
 /// across both layers — a divergence here would split a saga's log lines.
 fn hex_context_id(id: &[u8; 32]) -> String {
     hex::encode(id)
-}
-
-/// No-op [`NonceTracker`](scp_protocol::crypto::ucan::validate::NonceTracker)
-/// for the cross-context UCAN re-bind path (`validate_ucan_rebind`).
-///
-/// The UCAN's OWN nonce is a long-lived delegation-proof concern and is
-/// deliberately NOT tracked here: re-validating the SAME stored proof on a
-/// later legitimate invocation must not falsely trip UCAN-nonce replay, and a
-/// long-lived proof's nonce timestamp is legitimately stale (well outside the
-/// §9.14 freshness window). The cross-context ENVELOPE replay is owned
-/// separately by B's `xctx_nonce_dedup` (the `validate_freshness` check). Both
-/// methods return `Ok(())` unconditionally — `validate_ucan` consults the
-/// tracker exactly once (Step 9, single token nonce; the delegation-chain walk
-/// never touches it), so this provides identical (zero) intra-call dedup to a
-/// fresh per-call tracker. Mirrors the accepted production `NoOpNonceTracker`
-/// pattern in `broadcast.rs`.
-struct NoOpNonceTracker;
-impl scp_protocol::crypto::ucan::validate::NonceTracker for NoOpNonceTracker {
-    fn check_replay(
-        &self,
-        _nonce: &str,
-        _token_expiry: u64,
-    ) -> Result<(), scp_protocol::crypto::ucan::UcanError> {
-        Ok(())
-    }
-
-    fn record(
-        &mut self,
-        _nonce: &str,
-        _token_expiry: u64,
-    ) -> Result<(), scp_protocol::crypto::ucan::UcanError> {
-        Ok(())
-    }
 }
 
 /// Dispatch a [`SagaPhaseMessage`] against actor state.
@@ -1568,11 +1538,17 @@ fn run_prepare_b_checks(
     req: &PrepareBRequest,
     charge: PrepareBCharge,
 ) -> Result<PrepareBAdmitted, SagaReject> {
+    // (0) Freshness / anti-replay: reject if the asserted send-time is outside
+    //     §9.14 skew OR the nonce is already in B's TTL dedup cache. It runs
+    //     first because its witness is what lets the re-validation below skip
+    //     step 9 on the stored proof (spec 07 §7.2.1).
+    let envelope = validate_freshness(state, deps, req)?;
+
     // (1) Confused-deputy: resolve the UCAN proof from B's OWN store and re-run
     //     full §7 validation RE-BOUND to caller_did + outlet_registration_id
     //     (per-edge caveat attenuation, Step 7b; the time-box, Step 11b). A
     //     gated outlet refuses a null proof id.
-    let token = validate_ucan_rebind(state, deps, req)?;
+    let token = validate_ucan_rebind(state, deps, req, envelope)?;
 
     // (2) The invocation guard on the token B resolved: its caveat layers
     //     (time-box, value caveats against the real input, B's own context id
@@ -1600,10 +1576,6 @@ fn run_prepare_b_checks(
             req.outlet_registration_id
         ));
     }
-
-    // (5) Freshness / anti-replay: reject if the asserted send-time is outside
-    //     §9.14 skew OR the nonce is already in B's TTL dedup cache.
-    validate_freshness(state, deps, req)?;
 
     // (6) Chain-depth: reject if asserted_chain_depth + 1 would exceed the
     //     context-configured max (spec §6.2.4 "Chain-depth enforcement").
@@ -1678,10 +1650,16 @@ fn target_registration<'s>(
 /// nullability"), and a null proof id for it is refused with
 /// `SCP-SAGA-13012`. Returns the validated token, `None` for an ungated
 /// outlet.
+///
+/// Step 9 does not run on the stored proof (spec 07 §7.2.1, "Cross-context
+/// outlet invocation"): `envelope` proves the §6.2.4 freshness and dedup check
+/// passed on this invocation's envelope, and only that witness builds the
+/// exempt [`ReplayDefense::CrossContextStoredProof`] arm.
 fn validate_ucan_rebind(
     state: &PerContextState,
     deps: &ActorDeps,
     req: &PrepareBRequest,
+    envelope: CrossContextEnvelopeFresh,
 ) -> Result<Option<UcanToken>, SagaReject> {
     use scp_protocol::crypto::ucan::capability::CapabilityUri;
     use scp_protocol::crypto::ucan::validate::{ProofResolver, validate_ucan};
@@ -1755,20 +1733,12 @@ fn validate_ucan_rebind(
     let revocation_checker = ContextRevocationChecker {
         revoked_cids: &revoked,
     };
-    // The cross-context ENVELOPE replay is owned by B's `xctx_nonce_dedup`
-    // (the freshness check above in `validate_freshness`); the UCAN's OWN
-    // nonce is a long-lived delegation-proof concern, so it is deliberately
-    // NOT tracked here — a no-op tracker is correct. Re-validating the SAME
-    // stored proof on a later legitimate invocation must not falsely trip
-    // UCAN-nonce replay, and a long-lived proof's nonce timestamp is
-    // legitimately stale (well outside the §9.14 freshness window), so a
-    // format/freshness-checking tracker would wrongly reject it. This mirrors
-    // the accepted production `NoOpNonceTracker` pattern in `broadcast.rs`.
-    let mut nonce_tracker = NoOpNonceTracker;
 
     let mut ctx = ValidationContext {
         did_resolver: &did_resolver,
-        replay: scp_protocol::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_tracker),
+        // The stored proof is re-validated on every invocation that references
+        // it; the envelope witness, not the proof's own `nnc`, bounds replay.
+        replay: ReplayDefense::CrossContextStoredProof(envelope),
         revocation_checker: &revocation_checker,
         // B's store doubles as the delegation-chain proof resolver.
         proof_resolver: &state.xctx_ucan_proofs,
@@ -2077,10 +2047,11 @@ fn validate_input_specificity(
     })
 }
 
-/// (5) Freshness / anti-replay (spec §6.2.4). Rejects if the caller-asserted
+/// (0) Freshness / anti-replay (spec §6.2.4). Rejects if the caller-asserted
 /// send-time is outside §9.14 clock-skew tolerance OR the nonce is already in
-/// B's TTL dedup cache. Performs the dedup READ only; the accept-path record
-/// happens in [`prepare_b`] after every check passes.
+/// B's TTL dedup cache, through [`CrossContextEnvelopeFresh::check`], and
+/// returns that check's witness. Performs the dedup READ only; the accept-path
+/// record happens in [`prepare_b`] after every check passes.
 ///
 /// **Window relationship (BLACK-XCTX-01).** The nonce-dedup TTL
 /// ([`scp_runtime_core::context::actor::state::SAGA_NONCE_DEDUP_TTL_SECS`]) STRICTLY exceeds this freshness check's
@@ -2108,43 +2079,38 @@ fn validate_freshness(
     state: &PerContextState,
     deps: &ActorDeps,
     req: &PrepareBRequest,
-) -> Result<(), SagaReject> {
-    let now_ms = deps.clock.now_millis();
-    let skew_ms = DEFAULT_CLOCK_SKEW_TOLERANCE_SECS.saturating_mul(1000);
-    let delta_ms = now_ms.abs_diff(req.asserted_timestamp_ms);
-    if delta_ms > skew_ms {
-        return Err(saga_reject!(
+) -> Result<CrossContextEnvelopeFresh, SagaReject> {
+    // PURE READ (ADR-049 §9): the check decides replay with `is_replayed_read`
+    // (`&self`), which applies the SAME TTL freshness filter as `is_replayed`
+    // inline but mutates nothing — so this whole gate runs through a shared
+    // `&PerContextState`. The mutating TTL eviction is hoisted into the staging
+    // combinator's KEEP closure in `prepare_b` (it already mutates
+    // `xctx_nonce_dedup` via `record`), so the eviction rides the SAME single
+    // fail-closed persist as the accepted-nonce record.
+    CrossContextEnvelopeFresh::check(
+        &state.class_s().xctx_nonce_dedup,
+        &req.asserted_nonce,
+        req.asserted_timestamp_ms,
+        deps.clock.now_millis(),
+        deps.clock.now_secs(),
+        DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
+    )
+    .map_err(|e| match e {
+        CrossContextEnvelopeError::Stale { delta_ms, skew_ms } => saga_reject!(
             13018,
             PermissionDenied,
             "invocation timestamp outside §9.14 skew tolerance (Δ={}ms > {}ms) for outlet '{}'",
             delta_ms,
             skew_ms,
             req.outlet_registration_id
-        ));
-    }
-
-    // PURE READ (ADR-049 §9): the replay decision uses `is_replayed_read`
-    // (`&self`), which applies the SAME TTL freshness filter as `is_replayed`
-    // inline but mutates nothing — so this whole gate runs through a shared
-    // `&PerContextState`. The mutating TTL eviction `is_replayed` used to fold
-    // in is hoisted into the staging combinator's KEEP closure in `prepare_b`
-    // (it already mutates `xctx_nonce_dedup` via `record`), so the eviction
-    // rides the SAME single fail-closed persist as the accepted-nonce record —
-    // no Class-S `&mut` mutation happens during the read-only check phase.
-    let now_secs = deps.clock.now_secs();
-    if state
-        .class_s()
-        .xctx_nonce_dedup
-        .is_replayed_read(&req.asserted_nonce, now_secs)
-    {
-        return Err(saga_reject!(
+        ),
+        CrossContextEnvelopeError::Replayed => saga_reject!(
             13019,
             PermissionDenied,
             "invocation nonce already seen in target dedup cache (replay) for outlet '{}'",
             req.outlet_registration_id
-        ));
-    }
-    Ok(())
+        ),
+    })
 }
 
 /// (6) Chain-depth enforcement (spec §6.2.4). Rejects if the re-derived inbound
@@ -6358,6 +6324,107 @@ mod tests {
             1,
             "the refused call stages nothing"
         );
+    }
+
+    /// A stored proof whose own nonce timestamp is an hour old, which a
+    /// tracked step 9 refuses as `NonceTooOld`, admits two invocations that
+    /// reference it, each under its own fresh envelope: Prepare-B checks no
+    /// nonce of the stored proof (spec 07 §7.2.1, "Cross-context outlet
+    /// invocation"), and the first envelope's nonce is recorded, so the second
+    /// carries another.
+    #[tokio::test]
+    async fn prepare_b_admits_one_stored_proof_on_two_invocations() {
+        let (custody, handle, creator_did, creator_key) = issuer_identity().await;
+        let deps = build_deps(creator_did.clone(), creator_key, Box::new(OkPersistence)).await;
+        let now_ms = deps.clock.now_millis();
+        let mut token = caveated_outlet_ucan(
+            0x67,
+            &creator_did,
+            &handle,
+            &custody,
+            CALLER,
+            "stored-proof-twice",
+            scp_protocol::trust::caveats::InvocationCaveats::empty(),
+            vec![],
+        )
+        .await;
+        token.payload.nnc = format!("{}-{}", now_ms - 3_600_000, "ab".repeat(16));
+        let (mut cell, first) = caveated_target(0x67, &creator_did, token, now_ms).await;
+        let mut second = prepare_b_request(0x67, Some("proof-caveated".to_owned()), 1, now_ms);
+        second.saga_id = SagaId("saga-xctx-2".to_owned());
+        second.asserted_nonce = [0x44; 16];
+        for (req, label) in [
+            (first, "the first invocation"),
+            (second, "the second invocation"),
+        ] {
+            let (tx, rx) = oneshot::channel();
+            let _ = prepare_b(&mut cell, &deps, req, tx).await;
+            let _ = expect_prepared_b(rx.await.unwrap(), label);
+        }
+        assert_eq!(cell.class_s().saga_pending.len(), 2);
+        assert!(
+            cell.class_s()
+                .xctx_nonce_dedup
+                .entries()
+                .contains_key(&[0x44; 16])
+        );
+    }
+
+    /// The envelope nonce, not the stored proof, bounds replay: a second
+    /// request that reuses the first one's recorded envelope nonce is refused
+    /// with `SCP-SAGA-13019` though its proof is valid.
+    #[tokio::test]
+    async fn prepare_b_rejects_a_replayed_envelope_with_a_valid_proof() {
+        let (custody, handle, creator_did, creator_key) = issuer_identity().await;
+        let deps = build_deps(creator_did.clone(), creator_key, Box::new(OkPersistence)).await;
+        let now_ms = deps.clock.now_millis();
+        let token = caveated_outlet_ucan(
+            0x68,
+            &creator_did,
+            &handle,
+            &custody,
+            CALLER,
+            "replayed-envelope",
+            scp_protocol::trust::caveats::InvocationCaveats::empty(),
+            vec![],
+        )
+        .await;
+        let (mut cell, first) = caveated_target(0x68, &creator_did, token, now_ms).await;
+        let (tx, rx) = oneshot::channel();
+        let _ = prepare_b(&mut cell, &deps, first, tx).await;
+        let _ = expect_prepared_b(rx.await.unwrap(), "the first envelope");
+
+        let mut replay = prepare_b_request(0x68, Some("proof-caveated".to_owned()), 1, now_ms);
+        replay.saga_id = SagaId("saga-xctx-replay".to_owned());
+        let (tx, rx) = oneshot::channel();
+        let _ = prepare_b(&mut cell, &deps, replay, tx).await;
+        let reject = expect_prepare_b_reject(rx.await.unwrap());
+        assert_eq!(reject.code, Some(13019), "{:?}", reject.error);
+        assert_eq!(cell.class_s().saga_pending.len(), 1);
+    }
+
+    /// The freshness check runs before the proof is resolved, because its
+    /// witness is what admits the stored proof without step 9: a stale request
+    /// whose proof id resolves to nothing is refused with `SCP-SAGA-13018`, not
+    /// the unresolvable-proof `SCP-SAGA-13012`.
+    #[tokio::test]
+    async fn prepare_b_checks_freshness_before_the_proof() {
+        let issuer = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let st = target_state(0x69, OTHER, CALLER).await;
+        let deps = build_deps(
+            OTHER.to_owned(),
+            issuer.verifying_key(),
+            Box::new(OkPersistence),
+        )
+        .await;
+        let stale_ms = deps.clock.now_millis().saturating_sub(60 * 60 * 1000);
+        let req = prepare_b_request(0x69, Some("no-such-proof".to_owned()), 1, stale_ms);
+        let mut cell = scp_runtime_core::context::actor::class_s::ClassSCell::new_for_test(st);
+        let (tx, rx) = oneshot::channel();
+        let _ = prepare_b(&mut cell, &deps, req, tx).await;
+        let reject = expect_prepare_b_reject(rx.await.unwrap());
+        assert_eq!(reject.code, Some(13018), "{:?}", reject.error);
+        assert!(cell.class_s().saga_pending.is_empty());
     }
 
     /// A token whose `input_schema` requires `{"q": string}` refuses the
