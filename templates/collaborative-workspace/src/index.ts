@@ -375,9 +375,14 @@ export async function runWorkspace(
     log("events", `Checkpoint root: ${stringField(checkpoint, "merkleRoot")}`);
 
     if (events.length > 0) {
-      // A proof is checked against a head the caller trusts: here the
-      // queried event count and the RFC 6962 root over the queried leaf
-      // hashes (spec 07 §7.3.1).
+      // A proof is checked against a head the caller trusts (spec 07
+      // §7.3.1). This template has no such head: the event count and the
+      // root below are computed from the events the same node returned, so
+      // the check proves the node's answers agree with each other and
+      // nothing about a dishonest node. SCP-334 carries the event-log head
+      // in the Welcome, which gives a member a head from outside the prover;
+      // until it lands, take the head from a checkpoint another member
+      // signed.
       const leaves = (events as { payloadJson: string }[]).map((e) =>
         Buffer.from(String((JSON.parse(e.payloadJson) as { hash: string }).hash), "hex"),
       );
