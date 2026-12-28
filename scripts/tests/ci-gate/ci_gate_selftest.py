@@ -481,12 +481,15 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import copy
 import functools
 import hashlib
 import importlib.util
+import io
 import itertools
 import json
+import multiprocessing
 import os
 import posixpath
 import re
@@ -497,8 +500,9 @@ import sys
 import tempfile
 import time
 import tomllib
+import traceback
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType
 from typing import NamedTuple
@@ -17508,9 +17512,16 @@ def run_prose_route(inputs: Inputs) -> None:
     workflow = inputs.workflow
     print("prose-route — every tracked path is prose or reaches the `code` output")
     check_every_path_routed(workflow)
-    paths = tracked_paths()
-    check_binding_test_reads(workflow, paths)
-    check_script_reads(workflow, paths)
+
+
+def run_binding_reads(inputs: Inputs) -> None:
+    print("binding-reads — the filters select every file a binding test reads")
+    check_binding_test_reads(inputs.workflow, tracked_paths())
+
+
+def run_script_reads(inputs: Inputs) -> None:
+    print("script-reads — the filters select every file a script suite reads")
+    check_script_reads(inputs.workflow, tracked_paths())
 
 
 # CRITERION for prose_skip_gaps: job `ci` may skip, which GitHub reports as a pass, only on
@@ -18590,6 +18601,8 @@ CHECKS: dict[str, Callable[[Inputs], None]] = {
     "main-only-writers": run_main_only_writers,
     "macos-bridges": run_macos_bridges,
     "prose-route": run_prose_route,
+    "binding-reads": run_binding_reads,
+    "script-reads": run_script_reads,
     "coverage": run_coverage,
     "path-closure": run_path_closure,
     "workspace-scope": run_workspace_scope,
@@ -18622,13 +18635,15 @@ CHECKS: dict[str, Callable[[Inputs], None]] = {
 # then let that pull request merge without the check ever reading the change.
 # Job docs-checks runs `docs` on every pull request. Every other
 # check opens only `.github/workflows/*`, `scripts/**`, `Cargo.toml` files and
-# `crates/**`, which the `code` output selects. The two docs checks:
+# `crates/**`, which the `code` output selects. The docs checks:
 #   doc-command  `git ls-files '*.md'` and the text of every Markdown file it
 #                lists, to compare each documented `cargo doc` with job rust-doc.
 #   prose-route  `git ls-files` over the whole tree, and whether `.docs/adrs/`,
 #                `.docs/prds/` and AGENTS.md are tracked, which rust-test reads.
+#   binding-reads, script-reads
+#                the same listing, against what those tests read.
 GROUPS: dict[str, tuple[str, ...]] = {
-    "docs": ("doc-command", "prose-route"),
+    "docs": ("doc-command", "prose-route", "binding-reads", "script-reads"),
     "rest": (
         "timeout",
         "action-ref",
@@ -18726,7 +18741,33 @@ def check_group_partition() -> None:
     )
 
 
+class Ran(NamedTuple):
+    """What one check of CHECKS did in its own process."""
+
+    name: str
+    seconds: float
+    output: str
+    checks: int
+    failures: list[str]
+
+
+def run_apart(inputs: Inputs, name: str) -> Ran:
+    """Run one check and return what it printed and counted. One that raises has failed."""
+    global checks
+    checks = 0
+    failures.clear()
+    started = time.perf_counter()
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        try:
+            CHECKS[name](inputs)
+        except Exception:  # noqa: BLE001
+            check(f"{name} ran to its end", False, traceback.format_exc())
+    return Ran(name, time.perf_counter() - started, output.getvalue(), checks, list(failures))
+
+
 def main(argv: list[str] | None = None) -> int:
+    global checks
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--group",
@@ -18742,10 +18783,13 @@ def main(argv: list[str] | None = None) -> int:
         name for name in CHECKS if group == "all" or name in GROUPS.get(group, ())
     ]
     timings: list[tuple[float, str]] = []
-    for name in selected:
-        started = time.perf_counter()
-        CHECKS[name](inputs)
-        timings.append((time.perf_counter() - started, name))
+    # `fork` hands each process the inputs as loaded, and CHECKS, which holds functions.
+    with ProcessPoolExecutor(mp_context=multiprocessing.get_context("fork")) as pool:
+        for ran in pool.map(functools.partial(run_apart, inputs), selected):
+            print(ran.output, end="")
+            checks += ran.checks
+            failures.extend(ran.failures)
+            timings.append((ran.seconds, ran.name))
 
     print(f"\ntiming — seconds per check, group {group}, slowest first")
     for seconds, name in sorted(timings, reverse=True):
