@@ -19,6 +19,12 @@ permissions:
   contents: read
   pull-requests: read
 
+concurrency:
+  # A newer push to a pull request cancels this run, whose result nobody can use. Every
+  # other run has a group of its own, so none cancels another.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 env:
   # git gives up on a transfer that moves under 1000 bytes a second for 15 s, and
   # actions/checkout then fetches again. Without a limit a stalled fetch waits for the
@@ -4804,7 +4810,7 @@ jobs:
       needs.changes.outputs.rust == 'true'
     name: Bridge artifact / Swift XCFramework (macOS)
     runs-on: macos-latest
-    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 60 || 18 }}
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 60 || 9 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
