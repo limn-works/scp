@@ -470,14 +470,7 @@ fn rust_extraction_reads_the_reserved_role_names() -> Result<(), String> {
     )?;
     assert_eq!(
         names,
-        [
-            "admin",
-            "moderator",
-            "member",
-            "observer",
-            "author",
-            "subscriber"
-        ]
+        ["admin", "moderator", "member", "observer", "author"]
     );
     let cases = [
         (r#"const R: &[&str] = &["a", B];"#, "R", "string literal"),

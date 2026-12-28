@@ -17025,10 +17025,12 @@ fn seed_broadcast_subscriber(state: &mut PerContextState, subscriber: &DID) {
         Some(scp_protocol::context::broadcast::BroadcastContext::from_snapshot(seed));
 }
 
-/// Build an Active broadcast state where `banned` is a subscriber AND a
-/// member, with a ceiling permitting `MemberBan` — everything
-/// `execute_revoke` requires of a governance-ban target (§5.14.8 test
-/// scaffold shared by the ban durability / atomicity / fail-closed probes).
+/// Build an Active broadcast state where `banned` is a registered subscriber
+/// that is not on the membership roster, with a ceiling permitting
+/// `MemberBan` — everything `execute_revoke` requires of a governance-ban
+/// target (§5.14.8 test scaffold shared by the ban durability / atomicity /
+/// fail-closed probes). A subscriber holds no roster entry (§5.14.3), so the
+/// ban admits it through the broadcast registry.
 fn ban_ready_broadcast_state(
     ctx_id_bytes: [u8; 32],
     author: &DID,
@@ -17038,9 +17040,7 @@ fn ban_ready_broadcast_state(
 
     let mut state = broadcast_state_with_author(ctx_id_bytes, author);
     seed_broadcast_subscriber(&mut state, banned);
-    state
-        .membership
-        .add_member(banned.clone(), "subscriber".to_owned(), Vec::new());
+    assert!(!state.membership.contains(banned.as_ref()));
     grant_through_genesis(
         &mut state,
         &[Capability::MemberBan],

@@ -1593,22 +1593,6 @@ pub fn builtin_author(ceiling: &CapabilityCeiling) -> RoleDefinition {
     RoleDefinition::new_unchecked("author", capabilities)
 }
 
-/// Returns the `subscriber` role definition of a broadcast context.
-///
-/// Subscribers can only read messages. The capability is intersected with the
-/// ceiling.
-// Stub — see SCP-227: a subscriber holds no role (spec 05 §5.6.1); this
-// built-in exists while the shipped subscribe path assigns it.
-#[must_use]
-pub fn builtin_subscriber(ceiling: &CapabilityCeiling) -> RoleDefinition {
-    let desired = HashSet::from([Capability::MessagesRead]);
-    let capabilities = desired
-        .into_iter()
-        .filter(|cap| ceiling.contains(cap))
-        .collect();
-    RoleDefinition::new_unchecked("subscriber", capabilities)
-}
-
 /// Returns all standard built-in role definitions for a given ceiling.
 ///
 /// Includes `admin`, `moderator`, `member`, and `observer`.
@@ -1620,16 +1604,6 @@ pub fn builtin_roles(ceiling: &CapabilityCeiling) -> Vec<RoleDefinition> {
         builtin_member(ceiling),
         builtin_observer(ceiling),
     ]
-}
-
-/// Returns the built-in roles of a broadcast context beyond [`builtin_roles`].
-///
-/// They are `author` (spec 05 §5.5.1) and `subscriber`, which
-/// [`builtin_subscriber`] keeps under its stub, each over `ceiling`. An
-/// encrypted context holds neither.
-#[must_use]
-pub fn builtin_broadcast_roles(ceiling: &CapabilityCeiling) -> Vec<RoleDefinition> {
-    vec![builtin_author(ceiling), builtin_subscriber(ceiling)]
 }
 
 // ---------------------------------------------------------------------------
@@ -2423,7 +2397,7 @@ pub(crate) fn check_threshold_counts(signers: usize, threshold: u32) -> Result<(
 /// The role definitions a context of `mode` with genesis ceiling `ceiling`
 /// and genesis custom roles `custom_roles` holds: the built-in roles of `mode`
 /// over `ceiling` (spec 05 §5.5.1: [`builtin_roles`], and in a broadcast
-/// context [`builtin_broadcast_roles`] too), then each custom role, which must
+/// context [`builtin_author`] too), then each custom role, which must
 /// have a valid name, lie within `ceiling`, and name no role defined before it.
 ///
 /// # Errors
@@ -2445,7 +2419,7 @@ pub(crate) fn genesis_role_definitions(
     }
     let mode_roles = match mode {
         ContextMode::Encrypted => Vec::new(),
-        ContextMode::Broadcast => builtin_broadcast_roles(ceiling),
+        ContextMode::Broadcast => vec![builtin_author(ceiling)],
     };
     let mut definitions = HashMap::new();
     for role in builtin_roles(ceiling)
@@ -3741,16 +3715,7 @@ pub const MAX_ROLE_NAME_LENGTH: usize = 64;
 /// `author`: the built-in roles of both modes (§5.5.1). Custom roles using
 /// these names would collide with built-in role constructors, causing
 /// ambiguous role resolution.
-const RESERVED_ROLE_NAMES: &[&str] = &[
-    "admin",
-    "moderator",
-    "member",
-    "observer",
-    "author",
-    // Stub — see SCP-227: a subscriber holds no role (spec 05 §5.6.1); this
-    // built-in exists while the shipped subscribe path assigns it.
-    "subscriber",
-];
+const RESERVED_ROLE_NAMES: &[&str] = &["admin", "moderator", "member", "observer", "author"];
 
 /// The built-in role names of a context's mode (spec 05 §5.5.1): `admin`,
 /// `moderator`, `member` and `observer` in an encrypted context, and those
@@ -4462,15 +4427,6 @@ mod tests {
     }
 
     #[test]
-    fn builtin_subscriber_has_messages_read_only() {
-        let ceiling = test_ceiling();
-        let subscriber = builtin_subscriber(&ceiling);
-        assert_eq!(subscriber.name, "subscriber");
-        assert!(subscriber.capabilities.contains(&Capability::MessagesRead));
-        assert_eq!(subscriber.capabilities.len(), 1);
-    }
-
-    #[test]
     fn builtin_member_respects_ceiling() {
         // If OutletCallAll / OutletQueryAll are not in the ceiling, member should not have them.
         let ceiling = CapabilityCeiling::new([Capability::MessagesRead, Capability::MessagesWrite]);
@@ -4489,16 +4445,6 @@ mod tests {
         assert!(names.contains(&"moderator"));
         assert!(names.contains(&"member"));
         assert!(names.contains(&"observer"));
-    }
-
-    #[test]
-    fn builtin_broadcast_roles_returns_two_roles() {
-        let ceiling = test_ceiling();
-        let roles = builtin_broadcast_roles(&ceiling);
-        assert_eq!(roles.len(), 2);
-        let names: Vec<&str> = roles.iter().map(|r| r.name.as_str()).collect();
-        assert!(names.contains(&"author"));
-        assert!(names.contains(&"subscriber"));
     }
 
     // -----------------------------------------------------------------------
@@ -4616,14 +4562,7 @@ mod tests {
     #[test]
     fn roles_rejects_builtin_name() {
         for mode in [ContextMode::Encrypted, ContextMode::Broadcast] {
-            for name in [
-                "admin",
-                "moderator",
-                "member",
-                "observer",
-                "author",
-                "subscriber",
-            ] {
+            for name in ["admin", "moderator", "member", "observer", "author"] {
                 let params = ContextParams {
                     mode,
                     ceiling: test_ceiling().iter().cloned().collect(),
@@ -5603,7 +5542,6 @@ mod tests {
         let member = builtin_member(&ceiling);
         let author = builtin_author(&ceiling);
         let observer = builtin_observer(&ceiling);
-        let subscriber = builtin_subscriber(&ceiling);
 
         // Standard roles.
         assert!(member.capabilities.contains(&Capability::MessagesRead));
@@ -5613,7 +5551,6 @@ mod tests {
         // Broadcast roles use the same capability variants.
         assert!(author.capabilities.contains(&Capability::MessagesRead));
         assert!(author.capabilities.contains(&Capability::MessagesWrite));
-        assert!(subscriber.capabilities.contains(&Capability::MessagesRead));
     }
 
     // -----------------------------------------------------------------------
@@ -6824,14 +6761,7 @@ mod tests {
 
     #[test]
     fn validate_role_name_rejects_reserved_names() {
-        for name in &[
-            "admin",
-            "moderator",
-            "member",
-            "observer",
-            "author",
-            "subscriber",
-        ] {
+        for name in &["admin", "moderator", "member", "observer", "author"] {
             let err = validate_role_name(name).unwrap_err();
             assert!(
                 matches!(&err, RoleError::ReservedRoleName { name: n } if n == name),
@@ -8936,7 +8866,7 @@ mod tests {
             // context also holds `author`, and an encrypted one does not.
             let mut builtins = builtin_roles(&CapabilityCeiling::new(universe()));
             if broadcast {
-                builtins.extend(builtin_broadcast_roles(&CapabilityCeiling::new(universe())));
+                builtins.push(builtin_author(&CapabilityCeiling::new(universe())));
             }
             for role in builtins {
                 roles.insert(role.name, role.capabilities);

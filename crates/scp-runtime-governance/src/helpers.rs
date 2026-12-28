@@ -625,9 +625,8 @@ pub async fn execute_suspend_member(
         }
 
         let state = view.rest_mut();
-        // The role state refuses a DID it does not hold as a member (a
-        // broadcast subscriber is in `membership` only), before any write, so
-        // no suspension reaches a record that restore refuses.
+        // The role state refuses a DID it does not hold as a member, before
+        // any write, so no suspension reaches a record that restore refuses.
         state
             .role_state
             .suspend_capabilities(did.as_ref(), capabilities.iter().cloned())
@@ -718,7 +717,14 @@ pub async fn execute_revoke(
                     "member:ban (MemberBan) capability not in ceiling".to_owned(),
                 ));
             }
-            if !state.membership.contains(did) {
+            // A broadcast subscriber holds no roster entry: its registration
+            // lives in the author's own subscriber registry (spec 05 §5.14.3),
+            // and a ban names it there (§5.14.8).
+            let registered_subscriber = state
+                .broadcast_context
+                .as_ref()
+                .is_some_and(|bc| bc.is_subscriber(did.as_ref()));
+            if !state.membership.contains(did) && !registered_subscriber {
                 return Err(ContextError::MemberNotFound(did.to_string()));
             }
 
@@ -726,7 +732,7 @@ pub async fn execute_revoke(
 
             // Write revocation.
             // A suspension is written only for a DID the role state holds as a
-            // member: a broadcast subscriber is in `membership` only, holds no
+            // member: a broadcast subscriber holds no role (§5.6.1) and no
             // role capability to suspend, and its revocation is the author
             // block, the ban and the read exclusion below. Writing one for it
             // would store an entry that restore refuses.
