@@ -44,6 +44,8 @@ AGGREGATE_JOB = "ci"
 # GitHub answers 502 to larger pages of a run with about 130 jobs.
 JOBS_PER_PAGE = 30
 POLL_SECONDS = float(os.environ.get("CI_RETRY_POLL_SECONDS", "10"))
+READ_ATTEMPTS = 4
+READ_PAUSE_SECONDS = 6 * POLL_SECONDS
 # A dispatched run appears within seconds; one that has not in this many polls will not.
 POLLS_FOR_START = 12
 # Job `ci` has 25 minutes in the merge queue.
@@ -54,11 +56,22 @@ def gh(*args: str) -> str:
     return subprocess.run(["gh", "api", *args], check=True, stdout=subprocess.PIPE, text=True).stdout
 
 
+def read(path: str):
+    """The JSON at `path`, read again after a pause when GitHub refuses it, as it does
+    while the repository's workflows are over their shared rate limit."""
+    for _ in range(READ_ATTEMPTS - 1):
+        try:
+            return json.loads(gh(path))
+        except subprocess.CalledProcessError:
+            time.sleep(READ_PAUSE_SECONDS)
+    return json.loads(gh(path))
+
+
 def jobs_of(run: str) -> list[dict]:
     jobs: list[dict] = []
     page = 1
     while True:
-        batch = json.loads(gh(f"{run}/jobs?per_page={JOBS_PER_PAGE}&page={page}"))["jobs"]
+        batch = read(f"{run}/jobs?per_page={JOBS_PER_PAGE}&page={page}")["jobs"]
         jobs += batch
         if len(batch) < JOBS_PER_PAGE:
             return jobs
@@ -71,7 +84,7 @@ def only_hung(repository: str, run_path: str) -> bool:
     for job in jobs_of(run_path):
         if job["conclusion"] in ("success", "skipped", "neutral") or job["name"] == AGGREGATE_JOB:
             continue
-        annotations = json.loads(gh(f"{repository}/check-runs/{job['id']}/annotations"))
+        annotations = read(f"{repository}/check-runs/{job['id']}/annotations")
         messages = [annotation["message"] for annotation in annotations]
         if any(HUNG.search(message) for message in messages):
             hung += 1
@@ -133,9 +146,9 @@ def main() -> int:
     if not only_hung(repository, run_path):
         return 0
 
-    run = json.loads(gh(run_path))
+    run = read(run_path)
     head = f"repos/{run['head_repository']['full_name']}/git/ref/heads/{run['head_branch']}"
-    if json.loads(gh(head))["object"]["sha"] != run["head_sha"]:
+    if read(head)["object"]["sha"] != run["head_sha"]:
         print(f"no second run: {run['head_branch']} has a newer commit")
         return 0
     gh("--method", "POST", f"{run_path}/rerun-failed-jobs")

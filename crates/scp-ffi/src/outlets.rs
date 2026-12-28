@@ -6,8 +6,6 @@
 //!   the registration, until SCP-342 builds the outlet Commit.
 //! - `PyScp::outlet_invoke` — Invoke an outlet (returns JSON-compatible output).
 //! - `PyScp::outlet_verify` — Verify an outlet against its test vectors.
-//! - `PyScp::outlet_invoke_cross_context` — Invoke an outlet across context
-//!   boundaries.
 //! - `PyScp::outlet_session_create` — Create a stateful outlet session.
 //! - `PyScp::outlet_session_invoke` — Invoke an outlet within a session.
 //! - `PyScp::outlet_session_close` — Close a stateful outlet session.
@@ -499,7 +497,8 @@ pub(crate) fn validate_outlet_ucan(
 ///
 /// # Returns
 ///
-/// A Python object (dict) containing the outlet's JSON-compatible output.
+/// The outlet's JSON output; `PyScp::outlet_invoke` returns it as a dict and
+/// the session invoke as JSON text.
 ///
 /// # Errors
 ///
@@ -525,7 +524,7 @@ fn outlet_invoke_impl(
     ucan_token: &str,
     proof_tokens: Option<Vec<String>>,
     spending_ucan: Option<&str>,
-) -> PyResult<PyObject> {
+) -> PyResult<serde_json::Value> {
     validate::validate_context_id(context_id)?;
     validate::validate_outlet_id(outlet_id)?;
     validate::validate_did(identity_did)?;
@@ -692,7 +691,7 @@ fn outlet_invoke_impl(
     // responsible for signing and appending to the Merkle log.)
     let _ = outcome.event;
 
-    json_to_py_dict(py, &outcome.output)
+    Ok(outcome.output)
 }
 
 /// Refuses to verify an outlet: no executor runs an outlet's test vectors yet.
@@ -1147,215 +1146,6 @@ fn extract_test_vectors(
 }
 
 // ---------------------------------------------------------------------------
-// Cross-context outlet invocation
-// ---------------------------------------------------------------------------
-
-/// Invokes an outlet across context boundaries.
-///
-/// The source context exposes the outlet and the target context accepts the
-/// interface. Both contexts must have approved the interface before calls
-/// are permitted. Rate limits and chain depth are enforced per spec section
-/// 6.2.
-///
-/// # Arguments
-///
-/// * `source_context_id` — The ID of the calling context.
-/// * `target_context_id` — The ID of the context containing the outlet.
-/// * `outlet_id` — The ID of the outlet to invoke.
-/// * `input` — A Python dict of input parameters.
-/// * `invoker_did` — The DID of the participant invoking the outlet.
-/// * `ucan_token` — JWT-encoded UCAN token authorizing the invocation.
-///   Must contain the TARGET outlet's kind-appropriate stem —
-///   `outlet_query:{outlet_id}`/`outlet_query:*` for Query outlets,
-///   `outlet_call:{outlet_id}`/`outlet_call:*` for Action outlets (SCP-OUT-014,
-///   §5.4.2). Validated against the TARGET context's ceiling using the full
-///   11-step ADR-016 pipeline.
-/// * `chain_depth` — Current cross-context chain depth (0 for first hop).
-///
-/// # Returns
-///
-/// A Python object (dict) containing the outlet's JSON-compatible output.
-///
-/// # Errors
-///
-/// Raises `UcanError` if the UCAN token is invalid, expired, revoked,
-/// or lacks the required outlet invocation capability.
-/// Raises `ContextError` if either context is not connected, the outlet is
-/// not found, chain depth is exceeded, or the interface is not approved.
-#[allow(clippy::needless_pass_by_value)] // PyO3 requires owned Option<Vec<String>>.
-#[allow(clippy::too_many_arguments)] // FFI boundary: PyO3 requires explicit params
-#[allow(clippy::too_many_lines)] // Sequential cross-context flow: validate + kind-aware gate + depth + dispatch.
-fn outlet_invoke_cross_context_impl(
-    bi: &PyBridgeInstance,
-    py: Python<'_>,
-    source_context_id: &str,
-    target_context_id: &str,
-    outlet_id: &str,
-    input: &Bound<'_, PyDict>,
-    invoker_did: &str,
-    ucan_token: &str,
-    chain_depth: u8,
-    proof_tokens: Option<Vec<String>>,
-) -> PyResult<PyObject> {
-    validate::validate_context_id(source_context_id)?;
-    validate::validate_context_id(target_context_id)?;
-    validate::validate_outlet_id(outlet_id)?;
-    validate::validate_did(invoker_did)?;
-    validate::validate_ucan_token(ucan_token)?;
-    if let Some(ref tokens) = proof_tokens {
-        for t in tokens {
-            validate::validate_ucan_token(t)?;
-        }
-    }
-    let input_json = py_dict_to_json(input)?;
-
-    // Lifecycle gate: both contexts MUST be Active, read from each context's
-    // supervisor actor. A context no actor serves refuses as non-active, so the
-    // gate fails closed. Both gates run before the caller is authorized, so
-    // both withhold the lifecycle state. The source role state answers the
-    // source-capability check below and the target role state answers the
-    // UCAN validation.
-    let source_role = active_outlet_role_state(
-        py,
-        bi,
-        source_context_id,
-        "invoke cross-context outlet from source context",
-        codes::OUTLET_6010,
-    )?;
-    let target_role = active_outlet_role_state(
-        py,
-        bi,
-        target_context_id,
-        "invoke cross-context outlet in target context",
-        codes::OUTLET_6011,
-    )?;
-
-    // Primary authorization: UCAN token validation via the full 11-step
-    // ADR-016 pipeline against the TARGET context's ceiling.
-    // See spec §6.2, §8, ADR-016, and issue #319.
-    validate_outlet_ucan(
-        bi,
-        &target_role,
-        target_context_id,
-        outlet_id,
-        ucan_token,
-        invoker_did,
-        proof_tokens.as_ref(),
-    )?;
-
-    // Resolve the TARGET outlet's registered kind so the source-context
-    // governance check below selects the matching split stem (SCP-OUT-014,
-    // §5.4.2). JUDGMENT: this source-context gate authorizes the invoker to
-    // initiate a cross-context call to the TARGET outlet — it is gating THAT
-    // outlet's invocation, not a distinct source-only authority — so the stems
-    // must stay independent on this surface too: a source member invoking a
-    // TARGET Query outlet needs OutletQuery, an Action outlet needs OutletCall.
-    // The target registry is the authority for the outlet's kind (it is
-    // registered there, not in the source); `validate_outlet_ucan` above already
-    // guaranteed the outlet exists in the target context.
-    let target_outlet_kind = crate::runtime::with_context(bi, target_context_id, |rt| {
-        rt.outlet_registry
-            .get(outlet_id)
-            .map(|r| r.kind)
-            .ok_or_else(|| {
-                ScpPyError::context(format!(
-                    "outlet '{outlet_id}' not found in target context '{target_context_id}'"
-                ))
-            })
-    })?;
-
-    // Defense-in-depth: check role-state capabilities in the source context
-    // using the kind-appropriate split stem for the target outlet. The role state
-    // is the one the source gate above read from the source context's
-    // supervisor actor.
-    let source_has_capability = scp_core::context::outlets::has_outlet_invocation_capability(
-        &source_role,
-        invoker_did,
-        outlet_id,
-        target_outlet_kind,
-    );
-
-    if !source_has_capability {
-        return Err(ScpPyError::ucan(format!(
-            "invoker '{invoker_did}' does not have invocation capability for '{outlet_id}' in source context"
-        ))
-        .into());
-    }
-
-    // Validate chain depth (context-configurable, default 8 per ADR-043).
-    let max_chain_depth = {
-        let supervisor = crate::runtime::supervisor(bi)?;
-        let source_max =
-            crate::actor_wait::block_on_released(py, supervisor.context_params(source_context_id))?
-                .and_then(|p| p.max_chain_depth);
-        scp_core::provenance::attach::effective_max_chain_depth(source_max)
-    };
-    if chain_depth > max_chain_depth {
-        return Err(ScpPyError::context(format!(
-            "cross-context chain depth {chain_depth} exceeds maximum {max_chain_depth}"
-        ))
-        .into());
-    }
-
-    // Invoke the outlet in the target context with echo mode.
-    let output_json = crate::runtime::with_context(bi, target_context_id, |rt| {
-        let registration = rt.outlet_registry.get(outlet_id).ok_or_else(|| {
-            ScpPyError::context(format!(
-                "outlet '{outlet_id}' not found in target context '{target_context_id}'"
-            ))
-        })?;
-
-        // Validate input against the outlet's input schema.
-        scp_core::context::outlets::validate_value_against_schema(
-            &input_json,
-            &registration.schema.input_schema,
-        )
-        .map_err(|e| ScpPyError::validation(format!("input validation failed: {e}")))?;
-
-        // Dispatch to handler or echo mode.
-        let output = if let Some(handler) = rt.outlet_handlers.get(outlet_id) {
-            let handler = handler.clone();
-            let out = handler(input_json.clone()).map_err(|e| {
-                ScpPyError::context(format!(
-                    "cross-context outlet handler for '{outlet_id}' failed: {e}"
-                ))
-            })?;
-
-            scp_core::context::outlets::validate_value_against_schema(
-                &out,
-                &registration.schema.output_schema,
-            )
-            .map_err(|msg| {
-                ScpPyError::validation(format!(
-                    "output validation failed for outlet '{outlet_id}': {msg}"
-                ))
-            })?;
-
-            out
-        } else {
-            serde_json::json!({
-                "outlet": outlet_id,
-                "source_context": source_context_id,
-                "target_context": target_context_id,
-                "status": "validated",
-                "chain_depth": chain_depth,
-                "input_valid": true,
-                "validated_input": input_json,
-            })
-        };
-
-        Ok(output)
-    })?;
-
-    // Provenance for cross-context outlet invocations is now handled at the
-    // protocol level (scp-protocol::outlets::invoke_cross_context). The bridge-
-    // level attach_cross_context_provenance was redundant and discarded its
-    // result, so it has been removed.
-
-    json_to_py_dict(py, &output_json)
-}
-
-// ---------------------------------------------------------------------------
 // Cross-context outlet-invocation saga (§6.2.4, ADR-049 §3a)
 // ---------------------------------------------------------------------------
 
@@ -1778,8 +1568,10 @@ fn outlet_session_create_impl(
 /// Each call is individually governed: the invoker must hold the outlet's
 /// kind-appropriate split capability (`OutletQuery`/`OutletQueryAll` for Query
 /// outlets, `OutletCall`/`OutletCallAll` for Action outlets — SCP-OUT-014,
-/// §5.4.2) and present a valid UCAN token. Session state is carried forward
-/// across invocations. The session's call count is incremented on each
+/// §5.4.2) and present a valid UCAN token. The call runs through
+/// [`outlet_invoke_impl`], so it reaches the outlet only through
+/// `Supervisor::invoke_outlet_with_economy`, whose reserve runs the spec 07
+/// §7.3.8 invocation guard. The session's call count is incremented on each
 /// successful invocation.
 ///
 /// # Arguments
@@ -1805,7 +1597,7 @@ fn outlet_session_create_impl(
 /// Raises `UcanError` if the UCAN token is invalid, expired, revoked,
 /// or lacks the required outlet invocation capability.
 /// Raises `ContextError` if the session is not found, has expired, or
-/// the invoker lacks capability.
+/// the invoker lacks capability, and every error `outlet_invoke_impl` raises.
 #[allow(clippy::needless_pass_by_value)] // PyO3 requires owned Option<Vec<String>>.
 #[allow(clippy::too_many_arguments)] // FFI surface: spec-defined signature
 fn outlet_session_invoke_impl(
@@ -1820,13 +1612,6 @@ fn outlet_session_invoke_impl(
 ) -> PyResult<String> {
     validate::validate_context_id(context_id)?;
     validate::validate_did(invoker_did)?;
-    validate::validate_ucan_token(ucan_token)?;
-    if let Some(ref tokens) = proof_tokens {
-        for t in tokens {
-            validate::validate_ucan_token(t)?;
-        }
-    }
-    let input_json = py_dict_to_json(input)?;
 
     let role_state = active_outlet_role_state(
         py,
@@ -1836,36 +1621,13 @@ fn outlet_session_invoke_impl(
         codes::OUTLET_6017,
     )?;
 
-    // Look up the outlet_id from the session before UCAN validation so we can
-    // validate against the correct outlet capability.
-    let outlet_id_for_ucan = crate::runtime::with_context(bi, context_id, |rt| {
+    // Resolve the session's outlet and refuse an expired session before the
+    // invocation consumes anything.
+    let outlet_id = crate::runtime::with_context(bi, context_id, |rt| {
         let session = rt
             .session_store
             .get(session_id)
             .ok_or_else(|| ScpPyError::context(format!("session '{session_id}' not found")))?;
-        Ok(session.outlet_id.clone())
-    })?;
-
-    // Primary authorization: UCAN token validation via the full 11-step
-    // ADR-016 pipeline. See spec §6.2, §8, ADR-016, and issue #319.
-    validate_outlet_ucan(
-        bi,
-        &role_state,
-        context_id,
-        &outlet_id_for_ucan,
-        ucan_token,
-        invoker_did,
-        proof_tokens.as_ref(),
-    )?;
-
-    let output_json = crate::runtime::with_context(bi, context_id, |rt| {
-        // Look up session.
-        let session = rt
-            .session_store
-            .get(session_id)
-            .ok_or_else(|| ScpPyError::context(format!("session '{session_id}' not found")))?;
-
-        // Check expiry.
         let now_ms = scp_clock::SystemClock.now_millis();
         if session.is_expired(now_ms) {
             rt.session_store.remove(session_id);
@@ -1873,18 +1635,11 @@ fn outlet_session_invoke_impl(
                 "session '{session_id}' has expired"
             )));
         }
-
         let outlet_id = session.outlet_id.clone();
-        let current_state = session.state.clone();
-
         // Defense-in-depth: check role-state capabilities in addition to the
-        // UCAN layer. See §7.2 and ADR-010 for the dual-check design. Select the
-        // kind-appropriate split stem from the outlet's registered kind
-        // (SCP-OUT-014, §5.4.2): OutletQuery for Query outlets, OutletCall for
-        // Action outlets. The two stems are independent, so a Query grant never
-        // authorizes an Action call and vice versa. An outlet absent from the
-        // registry defaults to the Action stem (the UCAN gate above already
-        // required registration).
+        // UCAN layer (§7.2, ADR-010). The kind-appropriate split stem comes from
+        // the outlet's registered kind (SCP-OUT-014, §5.4.2); an outlet absent
+        // from the registry defaults to the Action stem.
         let outlet_kind = rt
             .outlet_registry
             .get(&outlet_id)
@@ -1899,47 +1654,33 @@ fn outlet_session_invoke_impl(
                 "invoker '{invoker_did}' does not have invocation capability for '{outlet_id}'"
             )));
         }
+        Ok(outlet_id)
+    })?;
 
-        // Validate input against outlet's input schema.
-        if let Some(registration) = rt.outlet_registry.get(&outlet_id) {
-            scp_core::context::outlets::validate_value_against_schema(
-                &input_json,
-                &registration.schema.input_schema,
-            )
-            .map_err(|e| ScpPyError::validation(format!("input validation failed: {e}")))?;
-        }
+    // The one guarded same-context path: UCAN validation, the caveat binding,
+    // and `Supervisor::invoke_outlet_with_economy` (spec 07 §7.3.8).
+    let output = outlet_invoke_impl(
+        bi,
+        py,
+        context_id,
+        &outlet_id,
+        input,
+        invoker_did,
+        ucan_token,
+        proof_tokens,
+        None,
+    )?;
 
-        // Execute via handler or echo mode, passing session state.
-        let (new_state, output) = if let Some(handler) = rt.outlet_handlers.get(&outlet_id) {
-            let handler = handler.clone();
-            let out = handler(input_json.clone()).map_err(|e| {
-                ScpPyError::context(format!("outlet handler for '{outlet_id}' failed: {e}"))
-            })?;
-            (current_state, out)
-        } else {
-            let out = serde_json::json!({
-                "outlet": outlet_id,
-                "session_id": session_id,
-                "status": "validated",
-                "call_count": session.call_count + 1,
-                "session_state": current_state,
-                "validated_input": input_json,
-            });
-            (current_state, out)
-        };
-
-        // Update session state and increment call count.
+    crate::runtime::with_context(bi, context_id, |rt| {
         if let Some(session) = rt.session_store.get_mut(session_id) {
-            session.state = new_state;
             session.call_count = session.call_count.saturating_add(1);
         }
-
-        Ok(output)
+        Ok(())
     })?;
 
     // The same JSON text the napi and UniFFI bridges return, so every SDK
     // decodes one result form.
-    serde_json::to_string(&output_json).map_err(|e| {
+    serde_json::to_string(&output).map_err(|e| {
         ScpPyError::ContextError {
             message: format!("failed to serialize session invoke output: {e}"),
             code: codes::OUTLET_6020.to_owned(),
@@ -2339,7 +2080,7 @@ impl crate::scp::PyScp {
         spending_ucan: Option<&str>,
     ) -> PyResult<PyObject> {
         let bi = &*self.inner;
-        outlet_invoke_impl(
+        let output = outlet_invoke_impl(
             bi,
             py,
             context_id,
@@ -2349,7 +2090,8 @@ impl crate::scp::PyScp {
             ucan_token,
             proof_tokens,
             spending_ucan,
-        )
+        )?;
+        json_to_py_dict(py, &output)
     }
 
     /// The outlets the context holds, each as its registration terms JSON.
@@ -2422,56 +2164,12 @@ impl crate::scp::PyScp {
         outlet_verify_impl(py, bi, context_id, outlet_id)
     }
 
-    /// Invokes an outlet across context boundaries.
-    ///
-    /// The source context exposes the outlet and the target context accepts the
-    /// interface. Both contexts must have approved the interface before calls
-    /// are permitted. Rate limits and chain depth are enforced per spec §6.2.
-    ///
-    /// # Errors
-    ///
-    /// Raises `UcanError` if the UCAN token is invalid, expired, revoked,
-    /// or lacks the required outlet invocation capability.
-    /// Raises `ContextError` if either context is not connected, the outlet is
-    /// not found, chain depth is exceeded, or the interface is not approved.
-    /// Raises `ContextError` (`SCP-OUTLET-6010` source, `SCP-OUTLET-6011`
-    /// target) if either context is not `Active`.
-    #[pyo3(name = "outlet_invoke_cross_context")]
-    #[pyo3(signature = (source_context_id, target_context_id, outlet_id, input, invoker_did, ucan_token, chain_depth, proof_tokens=None))]
-    #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
-    pub fn outlet_invoke_cross_context(
-        &self,
-        py: Python<'_>,
-        source_context_id: &str,
-        target_context_id: &str,
-        outlet_id: &str,
-        input: &Bound<'_, PyDict>,
-        invoker_did: &str,
-        ucan_token: &str,
-        chain_depth: u8,
-        proof_tokens: Option<Vec<String>>,
-    ) -> PyResult<PyObject> {
-        let bi = &*self.inner;
-        outlet_invoke_cross_context_impl(
-            bi,
-            py,
-            source_context_id,
-            target_context_id,
-            outlet_id,
-            input,
-            invoker_did,
-            ucan_token,
-            chain_depth,
-            proof_tokens,
-        )
-    }
-
     /// Invokes an outlet across context boundaries as an atomic two-phase saga
     /// (spec §6.2.4, ADR-049 §3a).
     ///
-    /// Unlike [`Self::outlet_invoke_cross_context`] (the synchronous,
-    /// single-context-side path), this drives the full §6.2.4 cross-context
-    /// outlet-invocation saga over the two CO-RESIDENT participant contexts
+    /// This is the one cross-context unary invocation: it drives the full
+    /// §6.2.4 cross-context outlet-invocation saga, whose Prepare-A and
+    /// Prepare-B run the spec 07 §7.3.8 invocation guard, over the two CO-RESIDENT participant contexts
     /// (caller + target): Prepare-A / Prepare-B authorize and stage both
     /// sides, the outlet executes EXACTLY ONCE supervisor-side at Commit-B, and
     /// each side records its own event-log entry. Both contexts MUST be
@@ -3869,95 +3567,6 @@ mod tests {
             }
         });
         crate::runtime::remove_context(bi, &ctx_id);
-    }
-
-    /// Registers FFI state for a second context on `scp` and creates NO
-    /// supervisor actor for it.
-    fn register_context_without_supervisor(
-        scp: &crate::scp::PyScp,
-        prefix: &str,
-        creator: &str,
-    ) -> String {
-        let ctx_id = format!("{prefix}-{}", uuid::Uuid::new_v4());
-        crate::runtime::register_context(&scp.inner, &ctx_id, creator, &[]).unwrap();
-        ctx_id
-    }
-
-    /// The unary `outlet_invoke_cross_context` gates its SOURCE axis on the
-    /// source context's supervisor actor.
-    #[test]
-    fn cross_context_invoke_refuses_a_source_context_no_actor_serves() {
-        let creator = "did:dht:z6MkXctxUnarySourceNoActor";
-        let (scp, target_id) = live_scp("xctx-unary-target-live", creator, &["messages:write"]);
-        let source_id = register_context_without_supervisor(&scp, "xctx-unary-source", creator);
-
-        pyo3::prepare_freethreaded_python();
-        Python::with_gil(|py| {
-            let input = PyDict::new(py);
-            let err = scp
-                .outlet_invoke_cross_context(
-                    py,
-                    &source_id,
-                    &target_id,
-                    "probe-outlet",
-                    &input,
-                    creator,
-                    "not-a-real-token",
-                    1,
-                    None,
-                )
-                .expect_err("a source context no actor serves must refuse the invocation");
-            let message = format!("{err}");
-            assert!(
-                message.contains(codes::OUTLET_6010),
-                "the refusal must carry the caller-axis code: {message}"
-            );
-            assert!(
-                message.contains("source context"),
-                "the refusal must name the source axis: {message}"
-            );
-        });
-        crate::runtime::remove_context(&scp.inner, &source_id);
-        crate::runtime::remove_context(&scp.inner, &target_id);
-    }
-
-    /// The unary `outlet_invoke_cross_context` gates its TARGET axis on the
-    /// target context's supervisor actor. The source stays live here, so the
-    /// target-axis code identifies which of the two reads refused.
-    #[test]
-    fn cross_context_invoke_refuses_a_target_context_no_actor_serves() {
-        let creator = "did:dht:z6MkXctxUnaryTargetNoActor";
-        let (scp, source_id) = live_scp("xctx-unary-source-live", creator, &["messages:write"]);
-        let target_id = register_context_without_supervisor(&scp, "xctx-unary-target", creator);
-
-        pyo3::prepare_freethreaded_python();
-        Python::with_gil(|py| {
-            let input = PyDict::new(py);
-            let err = scp
-                .outlet_invoke_cross_context(
-                    py,
-                    &source_id,
-                    &target_id,
-                    "probe-outlet",
-                    &input,
-                    creator,
-                    "not-a-real-token",
-                    1,
-                    None,
-                )
-                .expect_err("a target context no actor serves must refuse the invocation");
-            let message = format!("{err}");
-            assert!(
-                message.contains(codes::OUTLET_6011),
-                "the refusal must carry the target-axis code: {message}"
-            );
-            assert!(
-                message.contains("target context"),
-                "the refusal must name the target axis: {message}"
-            );
-        });
-        crate::runtime::remove_context(&scp.inner, &source_id);
-        crate::runtime::remove_context(&scp.inner, &target_id);
     }
 
     /// Both saga exports read the target id on this instance's supervisor: an

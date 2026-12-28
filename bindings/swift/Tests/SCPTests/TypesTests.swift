@@ -115,17 +115,19 @@ final class GovernanceTypesTests: XCTestCase {
 
 /// `MemberRole.fromBridge` reads `RoleAssignment.role_name`.
 final class MemberRoleTypesTests: XCTestCase {
-    func testAuthorAndSubscriberAreBuiltInRoles() throws {
+    func testAuthorIsBuiltInAndSubscriberIsACustomRole() throws {
         XCTAssertEqual(try MemberRole.fromBridge("author"), .author)
-        XCTAssertEqual(try MemberRole.fromBridge("subscriber"), .subscriber)
+        // A subscriber holds no role (spec 05 §5.6.1), so "subscriber" is an
+        // ordinary custom role name.
+        XCTAssertEqual(try MemberRole.fromBridge("subscriber"), .custom(name: "subscriber"))
     }
 
     func testEveryReservedNameParsesToItsBuiltInRole() throws {
-        // The six names `RESERVED_ROLE_NAMES` in
+        // The five names `RESERVED_ROLE_NAMES` in
         // `crates/scp-protocol/src/context/roles.rs` reserves.
         let expected: [String: MemberRole] = [
             "admin": .admin, "moderator": .moderator, "member": .member,
-            "observer": .observer, "author": .author, "subscriber": .subscriber
+            "observer": .observer, "author": .author
         ]
         for (raw, role) in expected {
             XCTAssertEqual(try MemberRole.fromBridge(raw), role, raw)

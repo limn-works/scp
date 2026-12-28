@@ -49,6 +49,41 @@ jobs:
             build-mode: none
 
     steps:
+      - &bounded-git
+        name: Bound the checkout's git fetch
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          # Git's own low-speed limit starts only once a connection is up, so a checkout
+          # whose connection never comes up waits about a minute. This stands in for git
+          # until that fetch ends: it stops a silent one, tries again, and lets a third
+          # attempt run unbounded. A shallow fetch takes under 13 s here, a full one 28 s.
+          BOUNDED_GIT: |
+            #!/bin/bash
+            read -r real < "$0.real"
+            case " $* " in
+              *" fetch "*"--no-recurse-submodules "*) ;;
+              *) exec "$real" "$@" ;;
+            esac
+            limit=45
+            case " $* " in *" --depth="*) limit=15 ;; esac
+            # Every later git call in this job goes straight to the real one.
+            ln -sf "$real" "$0"
+            for _ in 1 2; do
+              timeout -k 5 "$limit" "$real" "$@"
+              status=$?
+              case $status in 124 | 137) ;; *) exit "$status" ;; esac
+              echo "::warning::git fetch did not finish in $limit s, so it was stopped and started again"
+            done
+            exec "$real" "$@"
+        run: |
+          [ "$RUNNER_OS" = Linux ] || exit 0
+          mkdir -p "$RUNNER_TEMP/bounded-git"
+          command -v git > "$RUNNER_TEMP/bounded-git/git.real"
+          # The copy is there for its executable mode; the script replaces its content.
+          cp "$(command -v git)" "$RUNNER_TEMP/bounded-git/git"
+          printf '%s' "$BOUNDED_GIT" > "$RUNNER_TEMP/bounded-git/git"
+          echo "$RUNNER_TEMP/bounded-git" >> "$GITHUB_PATH"
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 

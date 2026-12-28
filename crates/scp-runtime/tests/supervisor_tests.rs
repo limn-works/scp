@@ -17025,10 +17025,12 @@ fn seed_broadcast_subscriber(state: &mut PerContextState, subscriber: &DID) {
         Some(scp_protocol::context::broadcast::BroadcastContext::from_snapshot(seed));
 }
 
-/// Build an Active broadcast state where `banned` is a subscriber AND a
-/// member, with a ceiling permitting `MemberBan` — everything
-/// `execute_revoke` requires of a governance-ban target (§5.14.8 test
-/// scaffold shared by the ban durability / atomicity / fail-closed probes).
+/// Build an Active broadcast state where `banned` is a registered subscriber
+/// that is not on the membership roster, with a ceiling permitting
+/// `MemberBan` — everything `execute_revoke` requires of a governance-ban
+/// target (§5.14.8 test scaffold shared by the ban durability / atomicity /
+/// fail-closed probes). A subscriber holds no roster entry (§5.14.3), so the
+/// ban admits it through the broadcast registry.
 fn ban_ready_broadcast_state(
     ctx_id_bytes: [u8; 32],
     author: &DID,
@@ -17038,9 +17040,7 @@ fn ban_ready_broadcast_state(
 
     let mut state = broadcast_state_with_author(ctx_id_bytes, author);
     seed_broadcast_subscriber(&mut state, banned);
-    state
-        .membership
-        .add_member(banned.clone(), "subscriber".to_owned(), Vec::new());
+    assert!(!state.membership.contains(banned.as_ref()));
     grant_through_genesis(
         &mut state,
         &[Capability::MemberBan],
@@ -17144,6 +17144,82 @@ async fn broadcast_per_author_block_survives_crash_before_coalesce() {
         ),
         "the restored context must DENY the blocked DID's key request: got {decision:?}"
     );
+}
+
+/// A self-leave that names a DID only the broadcast subscriber registry holds
+/// is refused before any mutation (spec 05 §5.6.1, §5.14.3): `leave_context`
+/// returns `MemberNotFound`, the subscriber stays registered, and no author
+/// key rotates, neither in memory nor in the snapshot a respawn after a crash
+/// reloads.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_self_leave_of_a_registry_only_subscriber_rotates_no_author_key() {
+    let clock_dyn: Arc<dyn Clock> = Arc::new(TestClock::new(1_700_000_000));
+    let persistence = MapPersistence::default();
+    let sup = supervisor_with_clock_and_persistence(clock_dyn, Box::new(persistence.clone()));
+
+    let ctx_id_bytes = [0xB7u8; 32];
+    let ctx_key = hex::encode(ctx_id_bytes);
+    let author = DID("did:example:bcast-leave-author".to_owned());
+    let subscriber = DID("did:example:bcast-leave-subscriber".to_owned());
+
+    let mut state = broadcast_state_with_author(ctx_id_bytes, &author);
+    seed_broadcast_subscriber(&mut state, &subscriber);
+    assert!(!state.membership.contains(subscriber.as_ref()));
+    let epochs = |bc: &scp_protocol::context::broadcast::BroadcastContextSnapshot| {
+        bc.authors
+            .iter()
+            .map(|(did, a)| (did.clone(), a.epoch))
+            .collect::<Vec<_>>()
+    };
+    let epochs_before = epochs(&state.broadcast_context.as_ref().unwrap().to_snapshot());
+    assert!(!epochs_before.is_empty(), "the fixture holds an author");
+    let deps = test_actor_deps(&sup).await;
+    let pre = scp_runtime_core::context::manager_methods::snapshot_context(&state);
+    persistence.persist_context(&ctx_key, &pre).await.unwrap();
+
+    let handle = state.handle.clone();
+    let mut cell = ClassSCell::new_for_test(state);
+    let left = scp_runtime_lifecycle::testing_access::leave_context(
+        &mut cell,
+        &deps,
+        &handle,
+        &subscriber,
+        &subscriber,
+    )
+    .await;
+    assert!(
+        matches!(&left, Err(ContextError::MemberNotFound(_))),
+        "{left:?}"
+    );
+    let state = cell.into_inner_for_test();
+    let bc = state.broadcast_context.as_ref().unwrap();
+    assert!(bc.is_subscriber(subscriber.as_ref()));
+    assert_eq!(epochs(&bc.to_snapshot()), epochs_before, "in memory");
+
+    let actor = sup
+        .spawn_actor_with_state_for_test(state, deps, None)
+        .await
+        .expect("spawn registers");
+    induce_panic(&actor, "SECRET_SENTINEL_bcast_leave").await;
+    let respawned = wait_until_async(std::time::Duration::from_secs(5), || async {
+        sup.read_context_state(&ctx_key).await == Some(scp_protocol::context::ContextState::Active)
+            && !sup.is_context_poisoned_for_test(&ctx_key)
+    })
+    .await;
+    assert!(
+        respawned,
+        "the context must respawn to a responsive Active actor"
+    );
+    let after = persistence
+        .load_context(&ctx_key)
+        .await
+        .unwrap()
+        .expect("respawned context must have a snapshot")
+        .broadcast
+        .expect("broadcast state round-trips the snapshot");
+    assert_eq!(epochs(&after), epochs_before, "after a restart");
+    assert!(after.subscribers.contains_key(subscriber.as_ref()));
 }
 
 /// Test 2 — §5.14.8 governance-ban durability. A context-wide governance ban
@@ -19106,6 +19182,110 @@ async fn xctx_saga_happy_path_commits_and_executes_once() {
     assert_eq!(xctx_invoked.4, expected_leaf_secs);
 }
 
+/// A response over the target's `max_response_bytes` ends the unary saga
+/// `Aborted` with `SCP-SAGA-13071` (spec 06 §6.2.0.1 "Size and provenance
+/// checks"): the outlet ran once, neither log records the invocation, and the
+/// abort released the caller's reservation, so a follow-up is not `SagaBusy`.
+/// `{"result":3}` is 12 canonical bytes against an 11-byte limit.
+#[tokio::test]
+async fn xctx_saga_refused_response_aborts_without_recording() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let creator_did = "did:dht:z6MkXctxRefusedCreator".to_owned();
+    let creator_key = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]).verifying_key();
+    let event_log = RecordingEventLog::default();
+    let supervisor = xctx_supervisor_with_event_log(
+        creator_did.clone(),
+        creator_key,
+        Box::new(event_log.clone()),
+    );
+    let caller_did = "did:dht:z6MkXctxRefusedCaller";
+    let caller_state = xctx_caller_state(caller_did, &creator_did);
+    let mut target_state = xctx_target_state(caller_did, &creator_did);
+    target_state.governance_mut().outlet_interfaces.push(
+        scp_protocol::context::outlets::interface::OutletInterface {
+            source_context: hex::encode(XCTX_CALLER),
+            target_context: hex::encode(XCTX_TARGET),
+            outlet_id: XCTX_OUTLET.to_owned(),
+            rate_limit: None,
+            inbound_rate_limit: None,
+            per_caller_rate_limit: None,
+            approved_by_source: true,
+            approved_by_target: true,
+            outbound_policy: None,
+            inbound_policy: Some(scp_protocol::context::outlets::interface::InboundPolicy {
+                max_response_bytes: 11,
+                ..Default::default()
+            }),
+        },
+    );
+    Box::pin(spawn_xctx_pair(&supervisor, caller_state, target_state)).await;
+
+    let target_signing = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+    let caller_signing = ed25519_dalek::SigningKey::from_bytes(&[8u8; 32]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let start = |nonce: [u8; 16]| {
+        let calls = Arc::clone(&calls);
+        let now_ms = supervisor.clock_ref_for_test().expect("clock").now_millis();
+        supervisor.start_cross_context_outlet_invocation_saga(
+            CrossContextOutletInvocationRequest {
+                caller_context_id: XCTX_CALLER,
+                target_context_id: XCTX_TARGET,
+                caller_did: DID(caller_did.to_owned()),
+                outlet_registration_id: XCTX_OUTLET.to_owned(),
+                ucan_proof_id: None,
+                input: serde_json::json!({ "a": 1, "b": 2 }),
+                asserted_chain_depth: 1,
+                asserted_nonce: nonce,
+                asserted_timestamp_ms: now_ms,
+            },
+            SagaSigners {
+                target: CommandSigner::local_ed25519(target_signing.clone()),
+                caller: CommandSigner::local_ed25519(caller_signing.clone()),
+            },
+            move |_v: serde_json::Value| {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(serde_json::json!({ "result": 3 }))
+                }
+            },
+        )
+    };
+
+    let err = Box::pin(start([0x51u8; 16]))
+        .await
+        .expect_err("a 12-byte response exceeds an 11-byte limit");
+    assert!(
+        matches!(err, SagaError::Aborted { code: 13071, .. }),
+        "expected Aborted 13071, got {err:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the outlet ran once");
+    let events = event_log
+        .events
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(
+        !events.iter().any(|(_, event_type, _, _, _)| {
+            matches!(
+                event_type,
+                scp_event_log::EventType::OutletInvoked
+                    | scp_event_log::EventType::CrossContextOutletInvoked
+            )
+        }),
+        "a refused response records the invocation on neither log"
+    );
+
+    let err2 = Box::pin(start([0x52u8; 16]))
+        .await
+        .expect_err("the follow-up is refused the same way");
+    assert!(
+        matches!(err2, SagaError::Aborted { code: 13071, .. }),
+        "the abort released the reservation (no SagaBusy), got {err2:?}"
+    );
+}
+
 /// #2196 — a non-active (Closing) CALLER context rejects the UNARY
 /// cross-context outlet-invocation saga at Prepare-A's caller-side reserve
 /// (`reserve_outlet_economy`, gated by `ensure_context_active`), surfacing
@@ -19249,6 +19429,9 @@ async fn xctx_saga_prepare_b_confused_deputy_aborts_no_execution() {
     )
     .await
     .expect("mint");
+    // The target is the one authority for the token (spec 06 §6.2.4
+    // "Prepare"): Prepare-B resolves it from B's store and validates it in
+    // full; the caller reads no store.
     target_state
         .xctx_ucan_proofs
         .proofs
@@ -20281,6 +20464,8 @@ fn divergence_ctx<'a>(
                 recorded_timestamp_ms: 1_700_000_000,
                 recorded_nonce: nonce,
                 recorded_chain_depth: 3,
+                inbound_policy: None,
+                caveat_binding: None,
             },
         ),
         committed: None,
@@ -23504,7 +23689,10 @@ fn build_prepared_a_fields_with_escrow_for_test()
         generation: 1,
         ticket,
     };
-    scp_runtime_core::context::actor::commands::PreparedAFields { reservation }
+    scp_runtime_core::context::actor::commands::PreparedAFields {
+        reservation,
+        require_provenance: true,
+    }
 }
 
 /// `drain_terminal_reservation` with `reached_needs_repair == true` HOLDS the
@@ -23606,7 +23794,10 @@ fn build_prepared_a_fields_for_test() -> scp_runtime_core::context::actor::comma
         generation: 1,
         ticket,
     };
-    scp_runtime_core::context::actor::commands::PreparedAFields { reservation }
+    scp_runtime_core::context::actor::commands::PreparedAFields {
+        reservation,
+        require_provenance: true,
+    }
 }
 
 /// `extract_abort_reservation` must recover the `#[must_use]` ticket-bearing
