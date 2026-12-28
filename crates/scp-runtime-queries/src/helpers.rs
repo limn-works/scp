@@ -814,10 +814,17 @@ pub fn prove_event_consistency(
         .prove_event_consistency(&context_id_bytes, old_size)
 }
 
-/// Verifies a Merkle inclusion proof. Pure function — no state needed.
+/// Verifies a Merkle inclusion proof against the caller's head, `tree_size`
+/// leaves and Merkle root `root`, and refuses a proof that carries another
+/// size (ADR-011 criterion 5; `07-trust-validation-and-capabilities.md`
+/// §7.3.1). Pure function — no state needed.
 #[must_use]
-pub fn verify_event_inclusion(proof: &scp_event_log::proof::InclusionProof) -> bool {
-    scp_event_log::proof::verify_inclusion(proof)
+pub fn verify_event_inclusion(
+    proof: &scp_event_log::proof::InclusionProof,
+    tree_size: u64,
+    root: &[u8; 32],
+) -> bool {
+    scp_event_log::proof::verify_inclusion(proof, tree_size, root)
 }
 
 /// Verifies a Merkle consistency proof. Pure function — no state needed.
@@ -837,6 +844,39 @@ pub fn verify_event_consistency(proof: &scp_event_log::proof::ConsistencyProof) 
 
 #[cfg(test)]
 mod routing_id_tests;
+
+#[cfg(test)]
+mod inclusion_head_tests {
+    use super::verify_event_inclusion;
+    use scp_event_log::EventLog;
+    use scp_event_log::proof::prove_inclusion;
+    use scp_event_log::tree;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// Leaf 6's proof in a 7-leaf log, relabelled as index 3 of a 4-leaf
+    /// tree, recomputes root(7); `verify_event_inclusion` takes the size
+    /// from the caller and refuses it (`07-trust-validation-and-capabilities.md`
+    /// §7.3.1; ADR-011 criterion 5).
+    #[test]
+    fn verify_event_inclusion_refuses_a_proof_relabelled_to_a_smaller_tree() -> TestResult {
+        let mut log = EventLog::new("ctx-relabel".to_owned());
+        for i in 0..7u8 {
+            log.push_leaf_raw([i; 32]);
+        }
+        let root = tree::root(&log);
+        let mut proof = prove_inclusion(&log, 6, 7)?;
+        assert!(verify_event_inclusion(&proof, 7, &root));
+        proof.leaf_index = 3;
+        proof.tree_size = 4;
+        assert!(
+            verify_event_inclusion(&proof, 4, &root),
+            "the relabel recomputes root(7)"
+        );
+        assert!(!verify_event_inclusion(&proof, 7, &root));
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod equivocation_dedup_tests {
@@ -880,6 +920,14 @@ mod equivocation_dedup_tests {
         ) -> Result<Option<Vec<scp_event_log::Event>>, scp_protocol::context::ContextError>
         {
             Ok(None)
+        }
+
+        fn event_log_numbering(
+            &self,
+            _context_id: &[u8; 32],
+        ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+            // This log is never pruned, so no prune renumbered it.
+            Ok(scp_event_log::LogNumbering::Original)
         }
 
         async fn init_event_log(
@@ -1198,6 +1246,14 @@ mod checkpoint_signer_tests {
             Ok(Some(Vec::new()))
         }
 
+        fn event_log_numbering(
+            &self,
+            _context_id: &[u8; 32],
+        ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+            // This log is never pruned, so no prune renumbered it.
+            Ok(scp_event_log::LogNumbering::Original)
+        }
+
         fn event_log_merkle_root(
             &self,
             _id: &[u8; 32],
@@ -1251,6 +1307,14 @@ mod checkpoint_signer_tests {
             Err(scp_protocol::context::ContextError::EventLogFailed(
                 "read failed".to_owned(),
             ))
+        }
+
+        fn event_log_numbering(
+            &self,
+            _context_id: &[u8; 32],
+        ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+            // This log is never pruned, so no prune renumbered it.
+            Ok(scp_event_log::LogNumbering::Original)
         }
 
         fn event_log_merkle_root(

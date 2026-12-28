@@ -15122,6 +15122,32 @@ impl Supervisor {
         event_log.event_log_entries(context_id_bytes)
     }
 
+    /// Returns whether a prune renumbered the routing-id-hashed
+    /// `context_id_bytes`'s log, read from the same shared provider as
+    /// [`Self::event_log_entries`] (`07-trust-validation-and-capabilities.md`
+    /// §7.3.1, "A log a renumbering prune produced").
+    ///
+    /// A caller that syncs a proof tree reads this after the entries: a prune
+    /// between the two reads then yields `RenumberedByPrune` and a refusal,
+    /// never pre-prune numbering over post-prune entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::NotInitialized`] if no event-log provider is
+    /// wired, and the provider's [`ContextError`] otherwise.
+    // Stub — see SCP-337
+    pub fn event_log_numbering(
+        &self,
+        context_id_bytes: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, ContextError> {
+        let event_log = self.event_log_ref().ok_or_else(|| {
+            ContextError::NotInitialized(
+                "Supervisor::event_log_numbering — event_log provider not configured".to_owned(),
+            )
+        })?;
+        event_log.event_log_numbering(context_id_bytes)
+    }
+
     /// Returns the entry count and Merkle root of `context_id`'s event log,
     /// read from the same shared provider as [`Self::event_log_entries`].
     ///

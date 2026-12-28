@@ -17,6 +17,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Context } from "../src/context";
@@ -40,6 +41,19 @@ import {
 } from "../src/types";
 import { HARNESS_IN_MEMORY_CUSTODY } from "./harness-custody";
 import { napiSuite } from "./napi-guard";
+
+/** The RFC 6962 Merkle tree hash of `leaves` (leaf hashes). */
+function rfc6962Root(leaves: readonly Buffer[]): Buffer {
+  if (leaves.length === 0) return createHash("sha256").digest();
+  if (leaves.length === 1) return leaves[0] as Buffer;
+  let split = 1;
+  while (split * 2 < leaves.length) split *= 2;
+  return createHash("sha256")
+    .update(Buffer.from([0x01]))
+    .update(rfc6962Root(leaves.slice(0, split)))
+    .update(rfc6962Root(leaves.slice(split)))
+    .digest();
+}
 
 /** The repository root, three levels above this file. */
 const REPO = fileURLToPath(new URL("../../../", import.meta.url));
@@ -2073,9 +2087,33 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         }),
       );
 
-      const proof = await napi.eventLogVerify(ctx, { type: "inclusion", leafIndex: 0 });
+      // The head the caller trusts: the queried log's event count and the
+      // RFC 6962 root this test computes over its leaf hashes (ADR-011
+      // criterion 5, a caller-supplied head).
+      const events = await napi.eventLogQuery(ctx, undefined);
+      const leaves = events.map((e) => Buffer.from(String(e.payload.hash), "hex"));
+      const root = rfc6962Root(leaves).toString("hex");
+      const proof = await napi.eventLogVerify(ctx, {
+        type: "inclusion",
+        leafIndex: 0,
+        treeSize: leaves.length,
+        root,
+      });
       expect(proof.verified).toBe(true);
       expect(proof.proofType).toBe("inclusion");
+      expect(Object.keys(proof.details).sort()).toEqual([
+        "leaf_hash",
+        "leaf_index",
+        "path",
+        "tree_size",
+      ]);
+      const foreign = await napi.eventLogVerify(ctx, {
+        type: "inclusion",
+        leafIndex: 0,
+        treeSize: leaves.length,
+        root: "ab".repeat(32),
+      });
+      expect(foreign.verified).toBe(false);
     });
 
     test("creates a checkpoint (via DID registry lookup)", async () => {
