@@ -551,7 +551,7 @@ fn identity_link_checks_refuse_revoked_foreign_state_and_the_expiry_second() -> 
 
     let other = incept(0x51, 0x52, 0x53)?;
     assert_eq!(
-        verify_identity_link(&log.identifier, &kept, &other.resolved()?, now),
+        verify_identity_link(&log.identifier, &kept, &other.resolved_at(now)?, now),
         Err(IdentityLinkError::Signature(ClassArmError::Key(
             crate::crypto::anchored_key::AnchoredKeyError::IdentityMismatch
         )))

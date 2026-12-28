@@ -1100,7 +1100,7 @@ async fn service_record_carries_verifiable_identity_links() -> TestResult {
     let record = signed_record(
         &log,
         1,
-        identity_link_entries(&log.identifier, &log.resolved()?, &links, now)?,
+        identity_link_entries(&log.identifier, &log.resolved_at(now)?, &links, now)?,
     )?;
     let outcome = setup
         .net
@@ -1131,6 +1131,8 @@ async fn service_record_carries_verifiable_identity_links() -> TestResult {
     let state = resolved
         .key_state
         .ok_or("the reader resolved no key state")?;
+    // The reader verifies after it resolved, never before.
+    let read_at = SystemTime::now();
     let entries: Vec<&ServiceEntry> = read
         .entries()
         .iter()
@@ -1147,7 +1149,7 @@ async fn service_record_carries_verifiable_identity_links() -> TestResult {
         // waits on the consumer's fetch of its proof (§3.5.3).
         let class_one = attestation.claim.platform == "google.com";
         assert_eq!(
-            verify_identity_link_entry(&read, entry, attestation, &state, now),
+            verify_identity_link_entry(&read, entry, attestation, &state, read_at),
             Ok(if class_one {
                 IdentityLinkVerdict::Verified
             } else {
@@ -1162,7 +1164,7 @@ async fn service_record_carries_verifiable_identity_links() -> TestResult {
         };
         sign_link(&mut revoked)?;
         assert_eq!(
-            verify_identity_link_entry(&read, entry, &revoked, &state, now),
+            verify_identity_link_entry(&read, entry, &revoked, &state, read_at),
             Err(IdentityLinkError::Revoked)
         );
         let other = links
@@ -1170,7 +1172,7 @@ async fn service_record_carries_verifiable_identity_links() -> TestResult {
             .find(|other| other.id != attestation.id)
             .ok_or("one attestation")?;
         assert_eq!(
-            verify_identity_link_entry(&read, entry, other, &state, now),
+            verify_identity_link_entry(&read, entry, other, &state, read_at),
             Err(IdentityLinkError::EntryUnbound)
         );
     }
