@@ -12,7 +12,6 @@ pub mod export;
 pub mod genesis;
 pub mod governance;
 pub mod group_context_extension;
-pub mod invitation;
 pub mod invitation_bundle;
 pub mod key_positions;
 pub mod leaf_owner;

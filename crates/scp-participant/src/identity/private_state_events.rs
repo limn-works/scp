@@ -16,7 +16,7 @@
 //! 9. **Recovery contact** (2 events) — recovery contact management.
 //!
 //! Block/unblock events (4 variants) are also defined in
-//! [`super::block_list::BlockListEvent`] for the specialized block list state
+//! [`scp_protocol::identity::block_list::BlockListEvent`] for the specialized block list state
 //! machine. This module provides the unified type used in the private state
 //! event log itself — the block list module provides the derived state.
 //!
@@ -32,7 +32,7 @@ use std::borrow::Cow;
 use scp_did::DID;
 use serde::{Deserialize, Serialize};
 
-use super::attestation::IdentityLinkAttestation;
+use scp_protocol::identity::attestation::IdentityLinkAttestation;
 
 // ---------------------------------------------------------------------------
 // Supporting types
@@ -114,7 +114,7 @@ pub enum PetnameTarget {
 ///
 /// All 25 event types across 9 categories. This enum is the type stored in
 /// the encrypted private state event log. The block/mute variants mirror
-/// [`super::block_list::BlockListEvent`] — the block list module provides
+/// [`scp_protocol::identity::block_list::BlockListEvent`] — the block list module provides
 /// derived state from replaying these events.
 ///
 /// **Serialization:** `MessagePack` (§17) with serde tagging. All timestamps
@@ -382,7 +382,7 @@ pub enum IdentityPrivateStateEvent {
         device_id: String,
         /// Device's DHKEM(P-256) public key (65-byte uncompressed point) for
         /// HPKE key wrapping; decoding validates the point (§9.5).
-        device_hpke_pubkey: crate::crypto::hpke::p256::P256Point,
+        device_hpke_pubkey: scp_protocol::crypto::hpke::p256::P256Point,
         /// Human-readable device name (e.g., "iPhone 15", "`MacBook` Pro").
         device_name: String,
         /// Unix timestamp (milliseconds) when the device was enrolled.
@@ -538,8 +538,8 @@ mod tests {
     use super::*;
 
     /// A valid P-256 point for a device key field.
-    fn test_point(seed: u8) -> crate::crypto::hpke::p256::P256Point {
-        crate::crypto::hpke::p256::P256Point::try_from(
+    fn test_point(seed: u8) -> scp_protocol::crypto::hpke::p256::P256Point {
+        scp_protocol::crypto::hpke::p256::P256Point::try_from(
             scp_crypto::p256::testing::valid_uncompressed_point(seed),
         )
         .unwrap()
@@ -1107,25 +1107,25 @@ mod tests {
         vec![
             IdentityPrivateStateEvent::SaveDraftAttestation {
                 draft_id: "draft-1".to_owned(),
-                attestation: Box::new(super::super::attestation::IdentityLinkAttestation {
+                attestation: Box::new(scp_protocol::identity::attestation::IdentityLinkAttestation {
                     id: "test-id".to_owned(),
                     attestation_type: Cow::Borrowed("identity_link"),
                     issuer: did("did:dht:z6MkF"),
                     subject: did("did:dht:z6MkF"),
                     issued_at: 1_700_000_000_000,
                     expires_at: None,
-                    claim: super::super::attestation::AttestationClaim::new(
+                    claim: scp_protocol::identity::attestation::AttestationClaim::new(
                         "github.com".to_owned(),
                         "alice".to_owned(),
                         None,
                     ),
-                    evidence: super::super::attestation::AttestationEvidence {
-                        method: super::super::attestation::VerificationMethod::Oauth,
+                    evidence: scp_protocol::identity::attestation::AttestationEvidence {
+                        method: scp_protocol::identity::attestation::VerificationMethod::Oauth,
                         proof: r#"{"type":"oauth_verified","provider":"github.com","subject_id":"12345","verified_at":1700000000}"#.to_owned(),
                         verified_at: 1_700_000_000_000,
                         verifier_did: None,
                     },
-                    revocation_status: crate::trust::attestation::RevocationStatus::Active,
+                    revocation_status: scp_protocol::trust::attestation::RevocationStatus::Active,
                     signature: vec![0; 64],
                 }),
                 timestamp: 19000,

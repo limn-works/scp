@@ -1,6 +1,6 @@
 //! Schema-based outlet integrity verification and scheduling.
 //!
-//! Extends the exact-match [`verify_outlet`](super::verify_outlet) with
+//! Extends the exact-match [`verify_outlet`](scp_protocol::context::outlets::verify_outlet) with
 //! schema-based verification that checks structural compatibility (same keys,
 //! compatible types) rather than exact value equality.
 //!
@@ -12,8 +12,10 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{OutletError, OutletId, OutletRegistry, OutletVerificationResult, VectorResult};
 use scp_clock::Clock;
+use scp_protocol::context::outlets::{
+    OutletError, OutletId, OutletRegistry, OutletVerificationResult, VectorResult,
+};
 
 // ---------------------------------------------------------------------------
 // Schema compatibility checking
@@ -95,7 +97,7 @@ pub struct SchemaVerificationResult {
 
 /// Verifies a outlet's integrity using schema-based output comparison.
 ///
-/// Unlike [`verify_outlet`](super::verify_outlet) which requires exact value
+/// Unlike [`verify_outlet`](scp_protocol::context::outlets::verify_outlet) which requires exact value
 /// equality, this function checks that the actual output is *structurally
 /// compatible* with the expected output: same keys, compatible types,
 /// recursive matching. Extra keys in the actual output are allowed.
@@ -306,17 +308,17 @@ impl VerificationScheduler {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::context::outlets::{OutletRegistrationTerms, OutletSchema, OutletTestVector};
     use scp_clock::Clock;
     use scp_did::DID;
+    use scp_protocol::context::outlets::{OutletRegistrationTerms, OutletSchema, OutletTestVector};
     use serde_json::json;
 
     fn make_registry(outlet_id: &str, test_vectors: Vec<OutletTestVector>) -> OutletRegistry {
         let mut registry = OutletRegistry::new();
         let reg = OutletRegistrationTerms {
             outlet_id: outlet_id.to_owned(),
-            kind: crate::context::outlets::OutletKind::Action,
-            reads_context: crate::context::outlets::ContextReadAreas::ALL,
+            kind: scp_protocol::context::outlets::OutletKind::Action,
+            reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
             declared_capabilities: Vec::new(),
             name: format!("Test Outlet {outlet_id}"),
             description: "A test outlet".to_owned(),

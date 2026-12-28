@@ -1,13 +1,13 @@
 //! The strict `tbsCertificate` structure §9.3.1 check 3 requires, one row
 //! per refusal, and the extension readers check 3 and checks 7 and 8 use.
 
-use super::{
-    CertificateMalformed as M, OID_BASIC_CONSTRAINTS, OID_KEY_USAGE, SignatureAlgorithm,
-    SubjectKey, basic_constraints_ca, key_usage_cert_sign, parse_tbs, platform_system_name,
-};
 use crate::trust::device_attestation::test_ca::{
     Alg, BASIC_CONSTRAINTS_CA, BoxResult, Curve, KEY_USAGE_CA, MANY, MANY_BOUND, T0, TestExtension,
     TestResult, explicit, integer, name, octets, oid, platform_extension, seq, spki, tlv, utc_time,
+};
+use crate::trust::device_attestation::x509::{
+    CertificateMalformed as M, OID_BASIC_CONSTRAINTS, OID_KEY_USAGE, SignatureAlgorithm,
+    SubjectKey, basic_constraints_ca, key_usage_cert_sign, parse_tbs, platform_system_name,
 };
 
 /// An unrecognised OID, 1.3.6.1.4.1.99999.1.
@@ -176,7 +176,10 @@ const REFUSALS: [FieldsRow; 18] = [
             let mut bits = vec![0x01];
             bits.extend(p256_point());
             f.key = seq(&[
-                &seq(&[&oid(super::OID_EC_PUBLIC_KEY), &oid(super::OID_PRIME256V1)]),
+                &seq(&[
+                    &oid(crate::trust::device_attestation::x509::OID_EC_PUBLIC_KEY),
+                    &oid(crate::trust::device_attestation::x509::OID_PRIME256V1),
+                ]),
                 &tlv(&[0x03], &bits),
             ]);
             Ok(())
@@ -314,7 +317,10 @@ fn parse_tbs_classifies_other_keys_and_algorithms() -> TestResult {
     // A 65-byte point on prime256v1 under an algorithm other than
     // id-ecPublicKey is not a P-256 key.
     fields.key = seq(&[
-        &seq(&[&oid(OID_OTHER), &oid(super::OID_PRIME256V1)]),
+        &seq(&[
+            &oid(OID_OTHER),
+            &oid(crate::trust::device_attestation::x509::OID_PRIME256V1),
+        ]),
         &tlv(&[0x03], &[&[0x00][..], &p256_point()].concat()),
     ]);
     assert_eq!(parse_tbs(&fields.der())?.key, SubjectKey::Other);

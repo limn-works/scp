@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use scp_clock::Clock;
 use scp_did::DID;
 
-use super::ContextId;
-use super::addressing::{
+use scp_protocol::discovery::ContextId;
+use scp_protocol::discovery::addressing::{
     AddressResolution, PetnameStore, ResolutionLayer, ResolutionPath, TrustLevel,
 };
 

@@ -1,8 +1,9 @@
-# Every package scp-protocol's production graph may hold, one name per line.
+# Every package the production graph of scp-protocol or scp-participant may hold,
+# one name per line.
 # scripts/check-protocol-deps.sh (protocol_packages_are_allowlisted) fails on
-# any package in `cargo tree -p scp-protocol --edges no-dev --all-features
-# --target all` that this list does not name. scp-protocol verifies device
-# attestations offline and builds for wasm32 (spec 09 §9.3.1), so a package
+# any package in `cargo tree -p <crate> --edges no-dev --all-features
+# --target all` that this list does not name. scp-participant verifies device
+# attestations offline and both build for wasm32 (spec 09 §9.3.1), so a package
 # added here must hold no HTTP client, HTTP or TLS stack, socket or async
 # runtime. Lines starting with # and blank lines are ignored.
 aead

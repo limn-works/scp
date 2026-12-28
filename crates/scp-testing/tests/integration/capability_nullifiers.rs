@@ -656,7 +656,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
         capability: "invitation auto-accept trust (§5.12.2)",
         traits: &[RegisteredTrait {
             name: "TrustOracle",
-            crates: &["scp-protocol"],
+            crates: &["scp-participant"],
             methods: &[("satisfies_trust", Accepts::Answer("true"))],
         }],
     },

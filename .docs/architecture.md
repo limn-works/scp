@@ -252,14 +252,19 @@ scp/
 ├── crates/
 │   ├── scp-protocol/          # Pure sync protocol types (no tokio, compiles for wasm32)
 │   │   ├── context/           # Context types, params, roles, governance, membership
-│   │   ├── identity/          # Block list, attestation types, private state
+│   │   ├── identity/          # Block list, attestation types
 │   │   ├── trust/             # 4-layer trust evaluation, behavioral records
-│   │   ├── discovery/         # Discovery types, scope, handles, petnames
+│   │   ├── discovery/         # Discovery types, scope, handles
 │   │   ├── crypto/            # UCAN, sender keys, access keys, canonical hashing
 │   │   ├── envelope/          # SCP envelope creation, parsing, validation
 │   │   ├── provenance/        # Data provenance tagging
 │   │   ├── economy/           # Economic governance, pricing, spend auth (§19)
 │   │   └── sync/              # Offline/sync strategy (§23)
+│   │
+│   ├── scp-participant/       # One participant's own judgments and private records, pure sync
+│   │                          #   (ADR-074): invitation evaluation, Sybil resistance, device attestation,
+│   │                          #   attestation renewal, provenance quality, outlet integrity, cost
+│   │                          #   estimates, sync alerts, private state and petnames
 │   │
 │   ├── scp-runtime-types/     # Runtime leaf modules no actor or Supervisor code reaches (ADR-070):
 │   │   ├── context/           #   config, policy, governance, saga journal, sequence reservations
@@ -284,7 +289,7 @@ scp/
 │   ├── scp-runtime/           # Assembly: domain_handlers() builds DomainHandlers from the 13
 │   │                          #   domain crates; holds the tests that build a Supervisor; re-exports nothing
 │   │
-│   ├── scp-core/              # Facade re-exporting scp-protocol + the runtime crates
+│   ├── scp-core/              # Facade re-exporting scp-protocol, scp-participant + the runtime crates
 │   │
 │   ├── scp-identity/          # Native identity subsystem — key-event log, publication, lifecycle;
 │   │                          #   NodeNetwork, the one implementor of the sealed IdentityBackend;
@@ -712,13 +717,16 @@ Layer 0 ─ scp-alloc                 Wiping global allocator (09-security-model
            │                          Layer 0 crates depend on no SCP crate but the ones named.
            │
 Layer 1 ─ scp-protocol              Pure sync protocol types (no tokio, wasm32-compatible).
+           │  scp-participant         One participant's own judgments and private records: code whose
+           │                          answer members need not agree on (ADR-074). Pure and synchronous.
+           │                          Depends on scp-protocol and Layer 0.
            │  scp-runtime-types       Runtime leaf modules: config, policy, MLS backend, keys, UCAN (ADR-070).
            │  scp-runtime-core        Async orchestration core: Supervisor, ContextActor, the 13 domain
            │                          traits in DomainHandlers (ADR-049, ADR-070). Depends on scp-runtime-types.
            │  scp-runtime-<domain>    13 domain crates; each implements one core trait and depends only on
            │                          scp-runtime-types and scp-runtime-core, never on a sibling.
            │  scp-runtime             Assembly: builds DomainHandlers from the 13 domain crates.
-           │  scp-core                Facade re-exporting scp-protocol and the runtime crates.
+           │  scp-core                Facade re-exporting scp-protocol, scp-participant and the runtime crates.
            │  scp-identity            Native identity subsystem — key-event log composition,
            │                          resolution and publication over the SCP node network
            │                          (NodeNetwork); imports the identity model from scp-did.

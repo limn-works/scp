@@ -33,7 +33,6 @@
 //!
 //! See ADR-029 in `.docs/adrs/phase-6.md`.
 
-pub mod alerts;
 pub mod conflict_resolution;
 
 use std::time::Duration;

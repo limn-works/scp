@@ -22,14 +22,18 @@ use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use serde::{Deserialize, Serialize};
 
-use super::cbor::{AppAttestObjectError, canonicalize_app_attest_object};
-use super::digest::{device_attestation_binding_digest, device_attestation_tag};
-use super::play_integrity::{
+use crate::trust::device_attestation::cbor::{
+    AppAttestObjectError, canonicalize_app_attest_object,
+};
+use crate::trust::device_attestation::digest::{
+    device_attestation_binding_digest, device_attestation_tag,
+};
+use crate::trust::device_attestation::play_integrity::{
     PlayIntegrityFailure, PlayIntegrityRead, VERDICT_LEN, run_play_integrity_checks,
 };
-use super::{DeviceAttestationRejection, DeviceAttestationUnverifiable};
-use crate::crypto::canonical::CanonicalError;
+use crate::trust::device_attestation::{DeviceAttestationRejection, DeviceAttestationUnverifiable};
 use crate::trust::sybil::ValidatedSybilPolicy;
+use scp_protocol::crypto::canonical::CanonicalError;
 
 /// The longest integrity token, in UTF-8 bytes, a verdict request carries
 /// (§9.3.1, "The verdict request").
@@ -151,7 +155,7 @@ impl VerdictRequest {
                 len: input.token.len(),
             });
         }
-        let body = crate::jcs::to_vec(
+        let body = scp_protocol::jcs::to_vec(
             &RequestWire {
                 challenge: URL_SAFE_NO_PAD.encode(challenge),
                 context_id: input.context_id,
@@ -159,7 +163,7 @@ impl VerdictRequest {
                 subject: input.subject.to_string(),
                 token: input.token,
             },
-            crate::jcs::IntegerBound::Exact,
+            scp_protocol::jcs::IntegerBound::Exact,
         )
         .map_err(|reason| VerdictRequestError::Serialization { reason })?;
         if body.len() > MAX_VERDICT_REQUEST_LEN {
@@ -281,7 +285,7 @@ impl VerdictResponse {
         // "Canonical encodings"). This also refuses whitespace, member order,
         // escapes and number forms JCS does not write, and timestamps past
         // 2^53, which JCS refuses.
-        let canonical = crate::jcs::to_vec(&wire, crate::jcs::IntegerBound::Exact)
+        let canonical = scp_protocol::jcs::to_vec(&wire, scp_protocol::jcs::IntegerBound::Exact)
             .map_err(|_| VerdictResponseError::NotCanonical)?;
         if canonical != body {
             return Err(VerdictResponseError::NotCanonical);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3.12
-"""Verify scp-protocol contains zero async fn in production code.
+"""Verify scp-protocol and scp-participant contain zero async fn in production code.
 
 Uses tree-sitter to parse Rust files and detect async functions outside
 #[cfg(test)] modules. Fails CI if any are found.
@@ -13,7 +13,7 @@ from tree_sitter import Language, Parser
 RUST_LANG = Language(ts_rust.language())
 parser = Parser(RUST_LANG)
 
-PROTO_SRC = "crates/scp-protocol/src"
+PROTO_SRCS = ["crates/scp-protocol/src", "crates/scp-participant/src"]
 violations = []
 
 
@@ -75,20 +75,24 @@ def walk(node, source, in_test=False, filepath=""):
         walk(child, source, test_ctx, filepath)
 
 
-for root, dirs, files in os.walk(PROTO_SRC):
-    for fname in sorted(files):
-        if not fname.endswith(".rs"):
-            continue
-        path = os.path.join(root, fname)
-        source = open(path, "rb").read()
-        tree = parser.parse(source)
-        rel = os.path.relpath(path, ".")
-        walk(tree.root_node, source, filepath=rel)
+for proto_src in PROTO_SRCS:
+    if not os.path.isfile(os.path.join(proto_src, "lib.rs")):
+        print(f"ERROR: {proto_src}/lib.rs does not exist, so its crate was not checked")
+        sys.exit(1)
+    for root, dirs, files in os.walk(proto_src):
+        for fname in sorted(files):
+            if not fname.endswith(".rs"):
+                continue
+            path = os.path.join(root, fname)
+            source = open(path, "rb").read()
+            tree = parser.parse(source)
+            rel = os.path.relpath(path, ".")
+            walk(tree.root_node, source, filepath=rel)
 
 if violations:
-    print(f"ERROR: {len(violations)} async fn in scp-protocol production code:")
+    print(f"ERROR: {len(violations)} async fn in protocol production code:")
     for v in violations:
         print(f"  {v}")
     sys.exit(1)
 else:
-    print("scp-protocol sync check passed: zero async fn in production code.")
+    print("protocol sync check passed: zero async fn in production code.")

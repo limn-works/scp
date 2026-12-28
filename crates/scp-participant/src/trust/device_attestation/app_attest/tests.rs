@@ -11,7 +11,7 @@ use scp_crypto::p384::{self, P384SecretKey};
 use scp_did::Identifier;
 use sha2::{Digest, Sha256};
 
-use super::{
+use crate::trust::device_attestation::app_attest::{
     APP_ATTEST_CHECKS, APPLE_APP_ATTESTATION_ROOT, AppAttestCheck, AppAttestRead, AppAttestRoot,
     Certificate, ChainFault, CheckFn, ClientData, Run, Stop, choose_platform_path, lenient_object,
     parse_auth_data, read_app_attest, read_with_root, run, verify_chain,

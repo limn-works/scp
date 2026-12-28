@@ -6,6 +6,4 @@
 pub mod attestation;
 pub mod attestation_p256;
 pub mod block_list;
-pub mod private_state;
-pub mod private_state_events;
 pub mod scpid;

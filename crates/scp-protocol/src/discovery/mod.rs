@@ -7,7 +7,6 @@
 pub mod addressing;
 pub mod context;
 pub mod handles;
-pub mod petnames;
 pub mod push;
 pub mod scope;
 
@@ -23,7 +22,6 @@ pub use handles::{
     HandleDeregisterParams, HandleDeregisterResult, HandleLookupParams, HandleLookupResult,
     HandleMetadata, HandleRegisterParams, HandleRegisterStatus, HandleRegistry, HandleTypeFilter,
 };
-pub use petnames::{PetnameEvent, PetnameMap};
 
 // ---------------------------------------------------------------------------
 // Type aliases

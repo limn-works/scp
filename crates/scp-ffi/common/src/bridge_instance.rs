@@ -76,7 +76,7 @@ use scp_core::context::supervisor::{DrainWithDeadline, JoinFailure, Supervisor};
 use scp_core::discovery::handles::HandleRegistry;
 use scp_core::discovery::petnames::PetnameMap;
 use scp_core::discovery::scope::ScopeRegistry;
-use scp_protocol::context::invitation::RateLimitTracker;
+use scp_participant::context::invitation::RateLimitTracker;
 use scp_protocol::economy::antispam::SenderVelocityTracker;
 use scp_protocol::economy::budget::MemberBudgetTracker;
 use tokio::sync::Mutex as AsyncMutex;

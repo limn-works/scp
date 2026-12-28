@@ -9,7 +9,7 @@
 //! which computes the binding digest `D` and calls this function. The function
 //! is private to the device-attestation module and takes `D` only as a
 //! [`BindingDigest`], which only
-//! [`device_attestation_binding_digest`](super::device_attestation_binding_digest)
+//! [`device_attestation_binding_digest`](crate::trust::device_attestation::device_attestation_binding_digest)
 //! builds and which carries the identifier it covers, so no caller verifies a
 //! verdict against a `D` or a subject it chose.
 //!
@@ -32,13 +32,13 @@ use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
 
-use super::digest::BindingDigest;
-use super::{
+use crate::trust::device_attestation::digest::BindingDigest;
+use crate::trust::device_attestation::{
     DeviceAttestationPlatform, DeviceAttestationRejection, DeviceAttestationUnverifiable,
     VerifiedDeviceAttestation,
 };
-use crate::crypto::anchored_key::{FreshState, current_active};
 use crate::trust::sybil::ValidatedSybilPolicy;
+use scp_protocol::crypto::anchored_key::{FreshState, current_active};
 
 /// The clock skew §9.3.1 allows when it compares a platform time with the
 /// reader's current time.
@@ -119,7 +119,7 @@ pub(super) fn read_play_integrity(
 /// Runs Play Integrity checks 1 through 6, the whole of
 /// [`PLAY_INTEGRITY_CHECKS`], and returns the verdict's `token_issued_at`, the
 /// `minted_at` a reader reports. The reader and the owner's check before it
-/// publishes (`super::produce`) both call it, so the two run one check list.
+/// publishes (`crate::trust::device_attestation::produce`) both call it, so the two run one check list.
 ///
 /// # Errors
 ///

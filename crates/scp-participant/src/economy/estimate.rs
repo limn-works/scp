@@ -15,8 +15,9 @@
 //!
 //! See spec section 19.11 (SDK Surface) and ADR-033.
 
-use super::policy::{self, ObservableMetrics};
-use super::types::{Amount, EconomicPolicy, PaidActionType};
+use scp_protocol::economy::policy;
+use scp_protocol::economy::policy::ObservableMetrics;
+use scp_protocol::economy::types::{Amount, EconomicPolicy, PaidActionType};
 
 // ---------------------------------------------------------------------------
 // estimate_cost — SDK entry point
@@ -74,11 +75,11 @@ pub fn estimate_cost(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::economy::types::{
+    use scp_did::DID;
+    use scp_protocol::economy::types::{
         Coefficient, CostSchedule, CurrencyCode, EconomicPolicy, PricingFormula, PricingMetric,
         PricingVariable,
     };
-    use scp_did::DID;
 
     fn usd() -> CurrencyCode {
         CurrencyCode::from_code("USD").unwrap()

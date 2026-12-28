@@ -53,7 +53,6 @@ pub mod errors;
 pub mod guard;
 pub mod hash;
 pub mod header;
-pub mod integrity;
 pub mod interface;
 pub mod lifecycle;
 pub mod message_catalog;

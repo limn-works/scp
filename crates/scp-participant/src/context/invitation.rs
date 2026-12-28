@@ -21,11 +21,13 @@
 
 use std::time::Duration;
 
-use crate::context::params::ContextParams;
-use crate::context::policy::{AutoAcceptPolicy, RateLimit, TrustRequirement, auto_accept_allowed};
-use crate::context::templates::validate_against_template;
 use scp_clock::Clock;
 use scp_did::DID;
+use scp_protocol::context::params::ContextParams;
+use scp_protocol::context::policy::{
+    AutoAcceptPolicy, RateLimit, TrustRequirement, auto_accept_allowed,
+};
+use scp_protocol::context::templates::validate_against_template;
 
 // ---------------------------------------------------------------------------
 // InvitationError
@@ -40,7 +42,7 @@ pub enum InvitationError {
     /// Template validation failed: the invitation claims a template but its
     /// context params do not match the template definition.
     #[error("template spoofing detected: {0}")]
-    TemplateSpoofing(#[from] crate::context::templates::TemplateError),
+    TemplateSpoofing(#[from] scp_protocol::context::templates::TemplateError),
 
     /// The context requires payment but no spending UCAN is available.
     #[error("spending UCAN required: context has economic policy requiring payment")]
@@ -218,7 +220,7 @@ pub fn evaluate_invitation(
     // Step 2: Economic policy check.
     // Runs after template check but before auto-accept. Paid contexts cannot
     // auto-accept (hard rule, spec 19.3/19.14).
-    if crate::context::policy::requires_payment(params) {
+    if scp_protocol::context::policy::requires_payment(params) {
         let ctx = spending_ctx.ok_or(InvitationError::SpendingUcanRequired)?;
 
         if !ctx.has_spending_ucan {
@@ -304,11 +306,11 @@ pub fn evaluate_invitation(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::context::params::{Capability, ContextMode, ContextParams, TemplateId};
-    use crate::context::policy::{AutoAcceptPolicy, RateLimit, TrustRequirement};
-    use crate::economy::{Amount, CostSchedule, CurrencyCode, EconomicPolicy};
     use scp_clock::{SystemClock, TestClock};
     use scp_did::DID;
+    use scp_protocol::context::params::{Capability, ContextMode, ContextParams, TemplateId};
+    use scp_protocol::context::policy::{AutoAcceptPolicy, RateLimit, TrustRequirement};
+    use scp_protocol::economy::{Amount, CostSchedule, CurrencyCode, EconomicPolicy};
     use std::time::Duration;
 
     // --- Test TrustOracle implementation ---

@@ -11,8 +11,9 @@ use scp_crypto::p256::P256SecretKey;
 use scp_crypto::p384::{self, P384SecretKey};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
-use super::app_attest::{
-    self, AppAttestCheck, AppAttestRead, AppAttestRoot, CheckFn, ClientData, Run,
+use crate::trust::device_attestation::app_attest;
+use crate::trust::device_attestation::app_attest::{
+    AppAttestCheck, AppAttestRead, AppAttestRoot, CheckFn, ClientData, Run,
 };
 use crate::trust::sybil::{AcceptedAppId, ApplePlatform, ContextSybilPolicy};
 
@@ -118,7 +119,9 @@ pub(super) enum Alg {
 
 impl Alg {
     pub(super) fn identifier(self) -> Vec<u8> {
-        use super::x509::{OID_ECDSA_WITH_SHA256, OID_ECDSA_WITH_SHA384};
+        use crate::trust::device_attestation::x509::{
+            OID_ECDSA_WITH_SHA256, OID_ECDSA_WITH_SHA384,
+        };
         const NULL: &[u8] = &[0x05, 0x00];
         match self {
             Self::Sha256 => seq(&[&oid(OID_ECDSA_WITH_SHA256)]),
@@ -163,7 +166,9 @@ fn off_curve(point: &[u8]) -> Vec<u8> {
 }
 
 pub(super) fn spki(curve: Curve, point: &[u8]) -> Vec<u8> {
-    use super::x509::{OID_EC_PUBLIC_KEY, OID_PRIME256V1, OID_SECP384R1};
+    use crate::trust::device_attestation::x509::{
+        OID_EC_PUBLIC_KEY, OID_PRIME256V1, OID_SECP384R1,
+    };
     let curve_oid = match curve {
         Curve::P256 | Curve::P256Invalid => OID_PRIME256V1,
         Curve::P384 | Curve::P384Invalid => OID_SECP384R1,
@@ -278,7 +283,7 @@ pub(super) const KEY_USAGE_DIGITAL_SIGNATURE: [u8; 4] = [0x03, 0x02, 0x07, 0x80]
 
 /// The critical basicConstraints and keyUsage of a certificate authority.
 pub(super) fn ca_extensions() -> Vec<TestExtension> {
-    use super::x509::{OID_BASIC_CONSTRAINTS, OID_KEY_USAGE};
+    use crate::trust::device_attestation::x509::{OID_BASIC_CONSTRAINTS, OID_KEY_USAGE};
     vec![
         TestExtension::critical(OID_BASIC_CONSTRAINTS, BASIC_CONSTRAINTS_CA.to_vec()),
         TestExtension::critical(OID_KEY_USAGE, KEY_USAGE_CA.to_vec()),
@@ -287,7 +292,7 @@ pub(super) fn ca_extensions() -> Vec<TestExtension> {
 
 /// The critical basicConstraints and keyUsage of a credential certificate.
 pub(super) fn end_entity_extensions() -> Vec<TestExtension> {
-    use super::x509::{OID_BASIC_CONSTRAINTS, OID_KEY_USAGE};
+    use crate::trust::device_attestation::x509::{OID_BASIC_CONSTRAINTS, OID_KEY_USAGE};
     vec![
         TestExtension::critical(OID_BASIC_CONSTRAINTS, BASIC_CONSTRAINTS_END_ENTITY.to_vec()),
         TestExtension::critical(OID_KEY_USAGE, KEY_USAGE_DIGITAL_SIGNATURE.to_vec()),
@@ -441,7 +446,7 @@ pub(super) fn platform_extension(system: &[u8]) -> Vec<u8> {
     seq(&[&tlv(&[0xbf, 0x88, 0x02], &octets(system))])
 }
 
-pub(super) use super::app_attest::MACOS_ACL_BLOB;
+pub(super) use crate::trust::device_attestation::app_attest::MACOS_ACL_BLOB;
 
 // ── Timing bounds ───────────────────────────────────────────────────────────
 
@@ -813,7 +818,7 @@ impl Fixture {
     }
 }
 
-use super::x509::{
+use crate::trust::device_attestation::x509::{
     OID_APPLE_ACL_BLOB as OID_ACL_BLOB, OID_APPLE_NONCE as OID_NONCE,
     OID_APPLE_PLATFORM as OID_PLATFORM,
 };

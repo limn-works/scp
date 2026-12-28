@@ -51,11 +51,11 @@ use scp_did::{DID, Identifier};
 
 use scp_clock::Clock;
 
-use super::attestation::{
+use scp_protocol::trust::attestation::{
     ActiveKeyResolver, AttestationRevocationChecker, AttestorInfo, ThresholdCheckInput,
     ThresholdRequirement, check_threshold_attestation,
 };
-use super::{AttestationType, TrustError};
+use scp_protocol::trust::{AttestationType, TrustError};
 
 // ---------------------------------------------------------------------------
 // TrustSignalCategory — the 6 composable signal types from §9.3
@@ -638,13 +638,13 @@ pub struct AcceptedAndroidPackage {
     pub signing_cert_sha256: [u8; 32],
     /// The identifier of the one party whose verdict this context accepts for
     /// this package's tokens. Serialized as its `scp:` text form.
-    #[serde(with = "crate::serde_util::identifier_text")]
+    #[serde(with = "scp_protocol::serde_util::identifier_text")]
     pub verifier_identifier: Identifier,
 }
 
 /// Serializes a 32-byte value as 64 lowercase hexadecimal characters and
 /// parses only that form, so one value has one encoding, as
-/// [`crate::serde_util::identifier_text`] does for an identifier. Uppercase, mixed case, a
+/// [`scp_protocol::serde_util::identifier_text`] does for an identifier. Uppercase, mixed case, a
 /// prefix, whitespace or any other length fails to parse.
 mod canonical_hex_32_serde {
     use serde::{Deserialize, Deserializer, Serializer};
@@ -711,7 +711,7 @@ pub enum SybilPolicyError {
 /// that takes it never runs on a policy §9.3.1 calls invalid.
 ///
 /// ```compile_fail,E0451
-/// # use scp_protocol::trust::sybil::{ContextSybilPolicy, ValidatedSybilPolicy};
+/// # use scp_participant::trust::sybil::{ContextSybilPolicy, ValidatedSybilPolicy};
 /// let policy = ContextSybilPolicy::casual();
 /// let validated = ValidatedSybilPolicy { policy: &policy };
 /// ```
@@ -719,7 +719,7 @@ pub enum SybilPolicyError {
 /// The positive control: [`ContextSybilPolicy::validated`] returns one.
 ///
 /// ```
-/// # use scp_protocol::trust::sybil::{ContextSybilPolicy, SybilPolicyError, ValidatedSybilPolicy};
+/// # use scp_participant::trust::sybil::{ContextSybilPolicy, SybilPolicyError, ValidatedSybilPolicy};
 /// # fn main() -> Result<(), SybilPolicyError> {
 /// let policy = ContextSybilPolicy::casual();
 /// let validated: ValidatedSybilPolicy<'_> = policy.validated()?;
@@ -1281,8 +1281,8 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::*;
-    use crate::trust::attestation::{NoOpRevocationChecker, canonical_attestation_bytes};
-    use crate::trust::{Attestation, AttestationType, RevocationStatus, TrustError};
+    use scp_protocol::trust::attestation::{NoOpRevocationChecker, canonical_attestation_bytes};
+    use scp_protocol::trust::{Attestation, AttestationType, RevocationStatus, TrustError};
 
     fn did(s: &str) -> DID {
         DID::from(s)

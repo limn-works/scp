@@ -33,13 +33,13 @@ use super::{
     parse_play_integrity_verifier_entry, read_play_integrity, run, run_play_integrity_checks,
     verify_under_current_active,
 };
-use crate::crypto::anchored_key::FreshState;
 use crate::trust::device_attestation::test_ca::{BoxResult, DAY, T0, TestResult};
 use crate::trust::device_attestation::{
     DeviceAttestationPlatform, DeviceAttestationRejection as R, DeviceAttestationUnverifiable as U,
     VerifiedDeviceAttestation, device_attestation_binding_digest,
 };
 use crate::trust::sybil::{AcceptedAndroidPackage, ContextSybilPolicy};
+use scp_protocol::crypto::anchored_key::FreshState;
 
 // ── Spec 25 §25.35 Vector 87 ────────────────────────────────────────────────
 

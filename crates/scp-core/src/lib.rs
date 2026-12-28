@@ -1,10 +1,10 @@
 //! SCP protocol + runtime — unified API surface.
 //!
-//! Merges [`scp_protocol`] (pure sync types) and [`scp_runtime`] (async
-//! orchestration) into a single namespace. Downstream crates depend on
+//! Merges [`scp_protocol`] and [`scp_participant`] (pure sync types and logic) and
+//! [`scp_runtime`] (async orchestration) into a single namespace. Downstream crates depend on
 //! `scp-core` alone.
 //!
-//! MAINTENANCE: When adding a public module to scp-protocol or scp-runtime,
+//! MAINTENANCE: When adding a public module to scp-protocol, scp-participant or scp-runtime,
 //! add the corresponding re-export here. The CI check and structural test
 //! in `tests/facade_completeness.rs` will catch omissions.
 //!
@@ -257,6 +257,7 @@ pub mod crypto {
 
 pub mod context {
     // All pure types from scp-protocol::context (includes params, roles, etc.)
+    pub use scp_participant::context::invitation;
     pub use scp_protocol::context::*;
     // Async modules from scp-runtime
     pub use scp_runtime_core::context::app_sandbox;
@@ -320,6 +321,7 @@ pub mod context {
         pub use scp_runtime_types::context::governance::timeout;
     }
     pub mod outlets {
+        pub use scp_participant::context::outlets::*;
         pub use scp_protocol::context::outlets::*;
         pub use scp_runtime_core::context::outlets::invoke;
         pub use scp_runtime_core::context::outlets::invoke::{
@@ -356,6 +358,7 @@ pub mod context {
 }
 
 pub mod trust {
+    pub use scp_participant::trust::*;
     pub use scp_protocol::trust::*;
     pub use scp_runtime_core::trust::ProtocolRepositoryTrustBridge;
     // Re-export all submodule types at this level for backward compatibility.
@@ -388,6 +391,10 @@ pub mod trust {
     };
     // The verifier-side helpers that sign with a raw key in-process carry the
     // same `testing` gate as their definitions.
+    pub use scp_participant::trust::sybil::{
+        ContextSybilPolicy, EndorsementEvidence, RequiredSignal, SybilResistanceError,
+        evaluate_sybil_resistance,
+    };
     #[cfg(feature = "testing")]
     pub use scp_protocol::trust::challenge::{ChallengeSigner, issue_challenge};
     pub use scp_protocol::trust::consequence::{
@@ -400,13 +407,10 @@ pub mod trust {
         ParticipationProfile, ParticipationRecord, ParticipationThreshold, RequireParticipation,
         compute_participation_record, verify_participation_requirements,
     };
-    pub use scp_protocol::trust::sybil::{
-        ContextSybilPolicy, EndorsementEvidence, RequiredSignal, SybilResistanceError,
-        evaluate_sybil_resistance,
-    };
 }
 
 pub mod identity {
+    pub use scp_participant::identity::*;
     pub use scp_protocol::identity::*;
     pub use scp_runtime_core::identity::recovery;
     pub use scp_runtime_types::identity::blocking;
@@ -418,10 +422,11 @@ pub mod identity {
 }
 
 pub mod economy {
+    pub use scp_participant::economy::estimate;
     pub use scp_protocol::economy::*;
     // Re-export all items from each submodule at this level.
+    pub use scp_participant::economy::estimate::*;
     pub use scp_protocol::economy::budget::*;
-    pub use scp_protocol::economy::estimate::*;
     pub use scp_protocol::economy::policy::*;
     pub use scp_protocol::economy::types::*;
     // Async modules from scp-runtime.
@@ -435,10 +440,11 @@ pub mod economy {
 }
 
 pub mod discovery {
+    pub use scp_participant::discovery::*;
     pub use scp_protocol::discovery::*;
     // Re-export all items from each submodule at this level.
     // Note: handles::* and petnames::* items are already re-exported
-    // from scp_protocol::discovery via pub use statements in mod.rs.
+    // via pub use statements in each crate's discovery/mod.rs.
     pub use scp_protocol::discovery::context::*;
     pub use scp_protocol::discovery::push::*;
     pub use scp_protocol::discovery::scope::*;
@@ -469,6 +475,7 @@ pub mod envelope {
 }
 
 pub mod sync {
+    pub use scp_participant::sync::*;
     pub use scp_protocol::sync::*;
     pub use scp_runtime_core::sync::days_offline;
     pub use scp_runtime_core::sync::hours_offline;
@@ -476,5 +483,6 @@ pub mod sync {
 }
 
 pub mod provenance {
+    pub use scp_participant::provenance::*;
     pub use scp_protocol::provenance::*;
 }

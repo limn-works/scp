@@ -8,7 +8,7 @@
 //! full reader, which computes the binding digest `D` and calls this function.
 //! The function is private to the device-attestation module and takes `D`
 //! only as a [`BindingDigest`], which only
-//! [`device_attestation_binding_digest`](super::device_attestation_binding_digest)
+//! [`device_attestation_binding_digest`](crate::trust::device_attestation::device_attestation_binding_digest)
 //! builds, so no caller verifies an attestation against a `D` it chose.
 //!
 //! The checks run in [`APP_ATTEST_CHECKS`] order, one function per check, and
@@ -26,10 +26,16 @@ use scp_crypto::p256::P256PublicKey;
 use scp_crypto::p384::P384PublicKey;
 use sha2::{Digest, Sha256};
 
-use super::cbor::{self, Value};
-use super::digest::BindingDigest;
-use super::x509::{self, CertificateMalformed, SignatureFault, SubjectKey, Tbs};
-use super::{DeviceAttestationPlatform, DeviceAttestationRejection, VerifiedDeviceAttestation};
+use crate::trust::device_attestation::cbor;
+use crate::trust::device_attestation::cbor::Value;
+use crate::trust::device_attestation::digest::BindingDigest;
+use crate::trust::device_attestation::x509;
+use crate::trust::device_attestation::x509::{
+    CertificateMalformed, SignatureFault, SubjectKey, Tbs,
+};
+use crate::trust::device_attestation::{
+    DeviceAttestationPlatform, DeviceAttestationRejection, VerifiedDeviceAttestation,
+};
 use crate::trust::sybil::{ApplePlatform, ValidatedSybilPolicy};
 
 /// The clock skew §9.3.1 allows when it compares a platform time with the
@@ -122,14 +128,14 @@ const CREDENTIAL_ID_LEN: usize = 32;
 /// type, and a struct literal fails before field privacy applies:
 ///
 /// ```compile_fail,E0603
-/// use scp_protocol::trust::device_attestation::app_attest::AppAttestRoot;
+/// use scp_participant::trust::device_attestation::app_attest::AppAttestRoot;
 /// ```
 ///
 /// The positive control: the parent module is public, so the `use` above
 /// fails on the private `app_attest` module alone.
 ///
 /// ```
-/// use scp_protocol::trust::device_attestation::VerifiedDeviceAttestation;
+/// use scp_participant::trust::device_attestation::VerifiedDeviceAttestation;
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct AppAttestRoot<'a> {

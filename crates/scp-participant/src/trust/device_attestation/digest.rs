@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 
 use scp_did::Identifier;
 
-use crate::crypto::canonical::{CanonicalError, CanonicalField, MAX_VAR_BYTES_LEN};
 use crate::trust::sybil::{ApplePlatform, ValidatedSybilPolicy};
+use scp_protocol::crypto::canonical::{CanonicalError, CanonicalField, MAX_VAR_BYTES_LEN};
 
 /// Separator of the binding digest `D` (§9.18.2).
 const BINDING_SEPARATOR: &[u8] = b"SCP-DEVICE-ATTESTATION-V1:";
@@ -46,7 +46,7 @@ fn binding_preimage(
     challenge: &[u8; 32],
 ) -> Result<Vec<u8>, CanonicalError> {
     let identifier_text = identifier.to_string();
-    crate::crypto::canonical::canonical_hash_bytes(
+    scp_protocol::crypto::canonical::canonical_hash_bytes(
         separator,
         &[
             CanonicalField::VarBytes(identifier_text.as_bytes()),
@@ -64,7 +64,7 @@ fn binding_preimage(
     )
 )]
 fn assertion_preimage(request: &[u8]) -> Result<Vec<u8>, CanonicalError> {
-    crate::crypto::canonical::canonical_hash_bytes(
+    scp_protocol::crypto::canonical::canonical_hash_bytes(
         ASSERTION_SEPARATOR,
         &[CanonicalField::VarBytes(request)],
     )
@@ -164,7 +164,7 @@ fn policy_preimage(policy: ValidatedSybilPolicy<'_>) -> Result<Vec<u8>, Canonica
 /// cannot build one.
 ///
 /// ```compile_fail,E0451
-/// let forged = scp_protocol::trust::device_attestation::digest::BindingDigest {
+/// let forged = scp_participant::trust::device_attestation::digest::BindingDigest {
 ///     digest: [0; 32],
 ///     subject: scp_did::Identifier::ZERO,
 /// };
@@ -174,7 +174,7 @@ fn policy_preimage(policy: ValidatedSybilPolicy<'_>) -> Result<Vec<u8>, Canonica
 /// literal above fails on the private fields alone.
 ///
 /// ```
-/// use scp_protocol::trust::device_attestation::digest::BindingDigest;
+/// use scp_participant::trust::device_attestation::digest::BindingDigest;
 /// fn bytes(d: &BindingDigest) -> [u8; 32] {
 ///     *d.as_bytes()
 /// }

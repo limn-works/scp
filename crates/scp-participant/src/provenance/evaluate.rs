@@ -6,7 +6,7 @@
 //!
 //! See ADR-019 acceptance criteria 4-5, 8.
 
-use super::{DataProvenance, ProvenanceQuality, SourceType};
+use scp_protocol::provenance::{DataProvenance, ProvenanceQuality, SourceType};
 
 // ---------------------------------------------------------------------------
 // SourceContextState
@@ -139,9 +139,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::context::MemoryScope;
-    use crate::provenance::DiscoveryMethod;
     use scp_did::DID;
+    use scp_protocol::context::MemoryScope;
+    use scp_protocol::provenance::DiscoveryMethod;
 
     fn make_provenance(source_type: SourceType, counterparties: Vec<DID>) -> DataProvenance {
         DataProvenance {

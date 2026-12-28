@@ -304,6 +304,7 @@ scp-mls/default	real-backend	an empty `default` list; it compiles nothing
 scp-node/acme	real-backend	instant-acme ACME client for Reach::Domain TlsMode::Acme; default on
 scp-node/default	real-backend	`["node-bin", "acme"]`; expands only to rows this registry lists
 scp-node/node-bin	real-backend	Prometheus exporter, startup utilities, redb blob backend; [[bin]] requires it
+scp-participant/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
 scp-platform/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
 scp-platform/encrypting	real-backend	`EncryptingAdapter`, AES-256-GCM per-value encryption around any Storage backend, which satisfies the sealed `EncryptedStorage` bound
 scp-platform/file	real-backend	`FileKeyCustody`, encrypted file-backed key custody (Argon2id and AES-256-GCM); forwards `software_platform`
@@ -421,6 +422,7 @@ scp-mcp
 scp-media
 scp-mls
 scp-node
+scp-participant
 scp-platform
 scp-protocol
 scp-relay

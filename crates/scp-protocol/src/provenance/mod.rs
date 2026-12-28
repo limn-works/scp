@@ -20,10 +20,9 @@
 //! # Modules
 //!
 //! - [`attach`] -- Provenance attachment at cross-context boundaries (SCP-071).
-//! - [`evaluate`] -- Provenance quality evaluation logic (SCP-072).
+//! - `evaluate` (in `scp-participant`) -- Provenance quality evaluation logic (SCP-072).
 
 pub mod attach;
-pub mod evaluate;
 
 use std::time::Duration;
 

@@ -4942,6 +4942,7 @@ name = "scp-core"
 version = "0.1.0-beta.2"
 dependencies = [
  "scp-mls",
+ "scp-participant",
  "scp-protocol",
  "scp-runtime",
  "scp-runtime-core",
@@ -5098,6 +5099,7 @@ dependencies = [
  "scp-kel",
  "scp-mcp",
  "scp-node",
+ "scp-participant",
  "scp-platform",
  "scp-protocol",
  "scp-relay-client",
@@ -5398,6 +5400,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "scp-participant"
+version = "0.1.0-beta.2"
+dependencies = [
+ "base64",
+ "der 0.8.2",
+ "ed25519-dalek",
+ "hex",
+ "hkdf 0.12.4",
+ "rand 0.8.8",
+ "rmp-serde",
+ "scp-clock",
+ "scp-crypto",
+ "scp-did",
+ "scp-kel",
+ "scp-protocol",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "scp-platform"
 version = "0.1.0-beta.2"
 dependencies = [
@@ -5437,7 +5462,6 @@ dependencies = [
  "base64",
  "bs58",
  "data-encoding",
- "der 0.8.2",
  "ed25519-dalek",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
@@ -5535,6 +5559,7 @@ dependencies = [
  "scp-event-log",
  "scp-identity",
  "scp-mls",
+ "scp-participant",
  "scp-platform",
  "scp-protocol",
  "scp-relay-client",

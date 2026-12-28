@@ -26,11 +26,11 @@
 
 use std::time::Duration;
 
-use super::TrustError;
-use super::attestation::{
+use scp_clock::Clock;
+use scp_protocol::trust::TrustError;
+use scp_protocol::trust::attestation::{
     ActiveKeyResolver, Attestation, AttestationRevocationChecker, verify_attestation,
 };
-use scp_clock::Clock;
 
 // ---------------------------------------------------------------------------
 // RenewalError
@@ -157,7 +157,7 @@ pub trait RenewalChecker {
 /// Compares elapsed time since the last renewal (or issuance, if never renewed)
 /// against the attestation's `renewal_interval`. Uses
 /// `renewed_at.unwrap_or(issued_at)` as the base time, matching the freshness
-/// pattern in [`check_attestation_freshness`](super::attestation::check_attestation_freshness).
+/// pattern in [`check_attestation_freshness`](scp_protocol::trust::attestation::check_attestation_freshness).
 pub struct DefaultRenewalChecker<C: Clock> {
     clock: C,
 }
@@ -196,11 +196,11 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
 
     use super::*;
-    use crate::trust::AttestationType;
-    use crate::trust::attestation::{
+    use scp_clock::TestClock;
+    use scp_protocol::trust::AttestationType;
+    use scp_protocol::trust::attestation::{
         NoOpRevocationChecker, RevocationStatus, canonical_attestation_bytes,
     };
-    use scp_clock::TestClock;
 
     struct TestResolver {
         keys: HashMap<String, Vec<u8>>,
