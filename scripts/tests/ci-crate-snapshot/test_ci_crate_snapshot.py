@@ -227,7 +227,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             runs = [
                 {"id": 5, "head_sha": "def", "conclusion": "cancelled"},
                 {"id": 4, "head_sha": "abc", "conclusion": None},
-                {"id": 3, "head_sha": "abc", "conclusion": "success", "event": "merge_group"},
+                {"id": 6, "head_sha": "abc", "conclusion": "success"},
+                {"id": 3, "head_sha": "abc", "conclusion": "success"},
                 *({"id": older, "head_sha": "abc", "conclusion": "success"} for older in (2, *range(100, 110))),
             ]
             self.answer(200, json.dumps({"workflow_runs": runs}).encode())
@@ -238,6 +239,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path.startswith("/repos/o/r/actions/runs/4/artifacts?"):
             uploaded = {"name": self.server.newest, "id": 5, "expired": False, "digest": "sha256:0"}
             self.answer(200, json.dumps({"artifacts": [uploaded]}).encode())
+        elif self.path.startswith("/repos/o/r/actions/runs/6/artifacts?"):
+            uploaded = {"name": "crate-snapshot-image", "id": 10, "expired": False, "digest": "sha256:0"}
+            self.answer(200, json.dumps({"artifacts": [uploaded]}).encode())
         elif self.path.startswith("/repos/o/r/actions/runs/2/artifacts?"):
             uploaded = {"name": "crate-snapshot-retired", "id": 2, "expired": False, "digest": "sha256:0"}
             self.answer(200, json.dumps({"artifacts": [uploaded]}).encode())
@@ -247,6 +251,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 {"name": "crate-snapshot-slow", "id": 9, "expired": False, "digest": "sha256:0"},
                 {"name": "crate-snapshot-old", "id": 6, "expired": True, "digest": "sha256:0"},
                 {"name": "other", "id": 7, "expired": False, "digest": "sha256:0"},
+                {"name": "crate-snapshot-toolchain-old", "id": 11, "expired": False, "digest": "sha256:0"},
             ]
             self.answer(200, json.dumps({"artifacts": artifacts}).encode())
         else:
@@ -337,8 +342,8 @@ class Locate(unittest.TestCase):
     def test_it_maps_each_leg_to_its_newest_live_archive(self):
         server = GitHub(None)
         answer = run_script(server, self.root, "locate")
-        self.assertEqual(ids(answer), {"test-app": 5, "slow": 9})
-        # Run 3 uploaded every leg, so run 2 beside it gives nothing and no later batch is read.
+        self.assertEqual(ids(answer), {"test-app": 5, "image": 10, "slow": 9})
+        # Run 6, of a change to prose, ends no search. Run 3 uploaded every leg, so run 2 beside it gives nothing and no later batch is read.
         self.assertIn("/repos/o/r/actions/runs/2/artifacts?per_page=100", server.requests)
         self.assertFalse([path for path in server.requests if "/runs/109/" in path])
         self.assertTrue([path for path in server.requests if "event=merge_group" in path])
@@ -362,13 +367,13 @@ class Locate(unittest.TestCase):
         server = GitHub(None)
         server.unreadable = "/repos/o/r/actions/runs/3/artifacts?"
         answer = run_script(server, self.root, "locate")
-        self.assertEqual(ids(answer), {"test-app": 5, "retired": 2})
+        self.assertEqual(ids(answer), {"test-app": 5, "image": 10, "retired": 2})
 
     def test_a_request_that_fails_once_costs_nothing(self):
         server = GitHub(None)
         server.unreadable, server.failures = "/repos/o/r/commits?", 1
         answer = run_script(server, self.root, "locate")
-        self.assertEqual(ids(answer), {"test-app": 5, "slow": 9})
+        self.assertEqual(ids(answer), {"test-app": 5, "image": 10, "slow": 9})
 
     def test_a_pull_request_and_its_queue_run_find_its_own_runs_archives(self):
         for ref in ("refs/pull/12/merge", "refs/heads/gh-readonly-queue/main/pr-12-0123abcd"):
@@ -383,7 +388,7 @@ class Locate(unittest.TestCase):
         server.newest = "crate-snapshot-toolchain-1.2.3-Linux-X64"
         answer = json.loads(run_script(server, self.root, "locate", ref="refs/pull/12/merge").stdout)
         located = {"id": 5, "digest": "sha256:0", "link": f"{server.url}/storage/5"}
-        self.assertEqual(answer["toolchains"], {"toolchain-1.2.3-Linux-X64": located})
+        self.assertEqual(answer["toolchains"]["toolchain-1.2.3-Linux-X64"], located)
         self.assertEqual(answer["legs"]["test-app"]["main"]["link"], f"{server.url}/storage/8")
         self.assertEqual(answer["legs"]["test-app"]["pull request"], {"id": 221, "digest": "sha256:0"})
 
@@ -407,7 +412,7 @@ class Locate(unittest.TestCase):
                     for artifact, wanted in asked.items():
                         self.assertEqual(f"/repos/o/r/actions/artifacts/{artifact}/zip" in server.requests, wanted)
                     self.assertNotIn("/repos/o/r/actions/artifacts/51/zip", server.requests)
-                    self.assertEqual(json.loads(left.read_text()).keys(), {"5", "9"})
+                    self.assertEqual(json.loads(left.read_text()).keys(), {"5", "9", "10", "11"})
 
     def test_storage_urls_that_cannot_be_read_cost_only_themselves(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -421,7 +426,7 @@ class Locate(unittest.TestCase):
                         {"id": 50, "expired": False, "workflow_run": {"repository_id": 1, "head_repository_id": 1}}
                     ]
                     answer = run_script(server, self.root, "locate")
-                    self.assertEqual(ids(answer), {"test-app": 5, "slow": 9})
+                    self.assertEqual(ids(answer), {"test-app": 5, "image": 10, "slow": 9})
                     self.assertIn("/repos/o/r/actions/artifacts/5/zip", server.requests)
 
     def test_a_run_that_asks_for_no_storage_url_leaves_none(self):
@@ -436,7 +441,7 @@ class Locate(unittest.TestCase):
             server = GitHub(None)
             server.head = {"ref": "topic/x", "repo": repository}
             answer = run_script(server, self.root, "locate", ref="refs/pull/12/merge")
-            self.assertEqual(ids(answer), {"test-app": 5, "slow": 9})
+            self.assertEqual(ids(answer), {"test-app": 5, "image": 10, "slow": 9})
 
 
 class SaveAndRestore(unittest.TestCase):

@@ -613,8 +613,9 @@ class Archive(NamedTuple):
 def newest_archives(runs: list[dict]) -> dict[str, Archive]:
     """Each leg's newest archive among some workflow runs, which are listed newest first.
 
-    The search ends at a run whose every leg uploaded, which a crate-snapshot.yml run did
-    when it succeeded; a ci.yml run uploads for the legs its change reached.
+    The search ends at a run whose every leg uploaded: a crate-snapshot.yml run that succeeded
+    and archived the toolchain. Such a run also succeeds on a change to prose, for which it
+    compiles the container images alone, and a ci.yml run uploads for the legs its change reached.
     """
 
     def archives(run: dict) -> dict[str, Archive]:
@@ -635,7 +636,7 @@ def newest_archives(runs: list[dict]) -> dict[str, Archive]:
             batch = runs[first : first + RUNS_AT_ONCE]
             for run, artifacts in zip(batch, pool.map(archives, batch), strict=True):
                 found = artifacts | found
-                if artifacts and run["conclusion"] == "success" and run.get("event") == "merge_group":
+                if run["conclusion"] == "success" and any(name.startswith(TOOLCHAIN_PREFIX) for name in artifacts):
                     return found
     return found
 
