@@ -198,6 +198,8 @@ async fn scripted(node: &Node) -> Scripted {
     let url = format!("ws://{}/scp/v1", listener.local_addr().unwrap());
     let accept = async {
         let (tcp, _) = listener.accept().await.unwrap();
+        // As the bridge does, so no frame waits for a delayed acknowledgement.
+        tcp.set_nodelay(true).unwrap();
         let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
         let Some(Ok(Message::Binary(data))) = ws.next().await else {
             panic!("the node's first frame")
