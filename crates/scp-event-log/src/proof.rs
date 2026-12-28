@@ -897,11 +897,22 @@ mod absence_tests {
     fn inclusion_rejects_wrong_tree_size() -> TestResult {
         let (log, _) = build_test_log(8);
         let root_7 = prove_root(&log, 7);
+        let root_8 = tree::root(&log);
+        // The size-7 proof presented as size 8 fails at the size-8 head.
+        // For leaf 3 the two paths have one shape, so the relabelled path
+        // still recomputes root(7): only the caller's (size, root) pair
+        // separates the two heads.
         let mut proof = prove_inclusion(&log, 3, 7)?;
         assert!(verify_inclusion(&proof, &root_7));
         proof.tree_size = 8;
+        assert!(!verify_inclusion(&proof, &root_8));
+        // For leaf 6 the shapes differ (two hashes at size 7, three at
+        // size 8), so the relabelled proof fails against either root.
+        let mut proof = prove_inclusion(&log, 6, 7)?;
+        assert!(verify_inclusion(&proof, &root_7));
+        proof.tree_size = 8;
+        assert!(!verify_inclusion(&proof, &root_8));
         assert!(!verify_inclusion(&proof, &root_7));
-        assert!(!verify_inclusion(&proof, &tree::root(&log)));
         Ok(())
     }
 

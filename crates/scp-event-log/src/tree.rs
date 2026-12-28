@@ -989,7 +989,7 @@ mod tests {
             prev_hash = leaf_hash;
         }
 
-        assert_eq!(event_count(&log), 26);
+        assert_eq!(event_count(&log), event_types.len() as u64);
     }
 
     // -----------------------------------------------------------------------
