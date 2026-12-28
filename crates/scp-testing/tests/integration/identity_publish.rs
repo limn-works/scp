@@ -1092,9 +1092,9 @@ async fn service_record_carries_verifiable_identity_links() -> TestResult {
     // Stub — see PQ-014: the attestation and the record sign under P-256,
     // the form main's `#active` key takes.
     let links = vec![
-        link(&log, "github", "octocat")?,
+        link(&log, "github.com", "octocat")?,
         link(&log, "mastodon", "a")?,
-        link(&log, "google", "1234")?,
+        link(&log, "google.com", "1234")?,
     ];
     let now = SystemTime::now();
     let record = signed_record(
@@ -1145,7 +1145,7 @@ async fn service_record_carries_verifiable_identity_links() -> TestResult {
         // Stub — see PQ-014: verified under the P-256 `#active` key. Only
         // the Class 1 platform's link is verified; a signed post's link
         // waits on the consumer's fetch of its proof (§3.5.3).
-        let class_one = attestation.claim.platform == "google";
+        let class_one = attestation.claim.platform == "google.com";
         assert_eq!(
             verify_identity_link_entry(&read, entry, attestation, &state, now),
             Ok(if class_one {
@@ -1198,11 +1198,16 @@ async fn an_older_service_record_is_refused() -> TestResult {
     let log = subject()?;
     let serving = node(NodePolicy::Honest).await?;
     let setup = setup(&[serving.url()], &[]).await?;
+    // A node admits a service record only for an identity whose log it
+    // holds.
+    setup.net.publish(&log.identifier, log.units()).await?;
     let newer = signed_record(&log, 2, Vec::new())?;
     setup
         .net
         .publish_service_record(&log.identifier, &newer)
         .await?;
+    let svc = routing_id(RoutingKind::ServiceRecord, &log.identifier);
+    assert_eq!(serving.held(&svc).await?.len(), 1);
     let sent = serving.publishes_received();
     let older = signed_record(&log, 1, Vec::new())?;
     assert_eq!(
@@ -1243,7 +1248,6 @@ async fn an_older_service_record_is_refused() -> TestResult {
         Some(EntryResult::Accepted)
     );
     assert_eq!(serving.publishes_received(), sent);
-    let svc = routing_id(RoutingKind::ServiceRecord, &log.identifier);
     let held = serving.held(&svc).await?;
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].blob, newer.frame());

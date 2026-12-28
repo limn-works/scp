@@ -390,7 +390,7 @@ fn identity_link_entries_index_per_platform() -> TestResult {
     let state = log.resolved()?;
     let now = SystemTime::now();
     let text = log.identifier.to_string();
-    let mut revoked = attestation(&log, ACTIVE_SEED, "github", "gone")?;
+    let mut revoked = attestation(&log, ACTIVE_SEED, "github.com", "gone")?;
     revoked.revocation_status = RevocationStatus::Revoked {
         revoked_at: 2_000,
         reason: String::new(),
@@ -398,7 +398,7 @@ fn identity_link_entries_index_per_platform() -> TestResult {
     };
     sign(&mut revoked, ACTIVE_SEED)?;
     let list = [
-        attestation(&log, ACTIVE_SEED, "github", "octocat")?,
+        attestation(&log, ACTIVE_SEED, "github.com", "octocat")?,
         attestation(&log, ACTIVE_SEED, "mastodon", "a")?,
         revoked,
         attestation(&log, ACTIVE_SEED, "mastodon", "b")?,
@@ -408,7 +408,7 @@ fn identity_link_entries_index_per_platform() -> TestResult {
     assert_eq!(
         ids,
         vec![
-            format!("{text}#attestation-github--0"),
+            format!("{text}#attestation-github.com--0"),
             format!("{text}#attestation-mastodon--0"),
             format!("{text}#attestation-mastodon--1"),
         ]
@@ -421,7 +421,7 @@ fn identity_link_entries_index_per_platform() -> TestResult {
     assert_eq!(entries[1].service_endpoint, list[1].id);
 
     let many: Vec<IdentityLinkAttestation> = (0..=MAX_IDENTITY_LINK_ENTRIES)
-        .map(|n| attestation(&log, ACTIVE_SEED, "github", &format!("h{n}")))
+        .map(|n| attestation(&log, ACTIVE_SEED, "github.com", &format!("h{n}")))
         .collect::<TestResult<_>>()?;
     assert_eq!(
         identity_link_entries(&log.identifier, &state, &many, now),
@@ -456,16 +456,16 @@ fn identity_link_entries_refuse_an_unverified_attestation() -> TestResult {
 
     let other = incept(0x51, 0x52, 0x53)?;
     assert_eq!(
-        check(&attestation(&other, 0x52, "github", "x")?),
+        check(&attestation(&other, 0x52, "github.com", "x")?),
         refused(IdentityLinkError::ForeignIssuer)
     );
 
-    let mut copied = attestation(&log, ACTIVE_SEED, "github", "octocat")?;
-    copied.id = attestation(&log, ACTIVE_SEED, "github", "someone")?.id;
+    let mut copied = attestation(&log, ACTIVE_SEED, "github.com", "octocat")?;
+    copied.id = attestation(&log, ACTIVE_SEED, "github.com", "someone")?.id;
     sign(&mut copied, ACTIVE_SEED)?;
     assert_eq!(check(&copied), refused(IdentityLinkError::IdMismatch));
 
-    let foreign_signer = attestation(&log, 0x31, "github", "octocat")?;
+    let foreign_signer = attestation(&log, 0x31, "github.com", "octocat")?;
     assert!(matches!(
         check(&foreign_signer),
         Err(IdentityLinkEntryError::Refused {
@@ -483,7 +483,7 @@ fn identity_link_entries_refuse_an_unverified_attestation() -> TestResult {
         refused(IdentityLinkError::PlatformUnregistered)
     );
 
-    let mut wrong_method = attestation(&log, ACTIVE_SEED, "github", "octocat")?;
+    let mut wrong_method = attestation(&log, ACTIVE_SEED, "github.com", "octocat")?;
     wrong_method.evidence.method = VerificationMethod::Oauth;
     sign(&mut wrong_method, ACTIVE_SEED)?;
     assert_eq!(
@@ -491,7 +491,7 @@ fn identity_link_entries_refuse_an_unverified_attestation() -> TestResult {
         refused(IdentityLinkError::MethodMismatch)
     );
 
-    let mut other_subject = attestation(&log, ACTIVE_SEED, "github", "octocat")?;
+    let mut other_subject = attestation(&log, ACTIVE_SEED, "github.com", "octocat")?;
     other_subject.subject = DID::from(other.identifier.to_string());
     sign(&mut other_subject, ACTIVE_SEED)?;
     assert_eq!(
@@ -499,7 +499,7 @@ fn identity_link_entries_refuse_an_unverified_attestation() -> TestResult {
         refused(IdentityLinkError::SubjectNotIssuer)
     );
 
-    let mut expired = attestation(&log, ACTIVE_SEED, "github", "octocat")?;
+    let mut expired = attestation(&log, ACTIVE_SEED, "github.com", "octocat")?;
     expired.expires_at = Some(1_500);
     sign(&mut expired, ACTIVE_SEED)?;
     assert_eq!(check(&expired), refused(IdentityLinkError::Expired));
@@ -507,7 +507,7 @@ fn identity_link_entries_refuse_an_unverified_attestation() -> TestResult {
     assert_eq!(
         verify_identity_link(
             &log.identifier,
-            &attestation(&log, ACTIVE_SEED, "github", "octocat")?,
+            &attestation(&log, ACTIVE_SEED, "github.com", "octocat")?,
             &state,
             now
         ),
@@ -528,7 +528,7 @@ fn identity_link_checks_refuse_revoked_foreign_state_and_the_expiry_second() -> 
     let log = log_of(1)?;
     let state = log.resolved()?;
     let now = SystemTime::now();
-    let mut revoked = attestation(&log, ACTIVE_SEED, "github", "octocat")?;
+    let mut revoked = attestation(&log, ACTIVE_SEED, "github.com", "octocat")?;
     revoked.revocation_status = RevocationStatus::Revoked {
         revoked_at: 1_200,
         reason: String::new(),
@@ -557,7 +557,7 @@ fn identity_link_checks_refuse_revoked_foreign_state_and_the_expiry_second() -> 
         )))
     );
 
-    let mut expiring = attestation(&log, ACTIVE_SEED, "github", "octocat")?;
+    let mut expiring = attestation(&log, ACTIVE_SEED, "github.com", "octocat")?;
     let now_secs = now.duration_since(std::time::UNIX_EPOCH)?.as_secs();
     expiring.expires_at = Some(now_secs);
     sign(&mut expiring, ACTIVE_SEED)?;
