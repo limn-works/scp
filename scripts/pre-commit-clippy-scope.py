@@ -1,9 +1,10 @@
 #!/usr/bin/env python3.12
-"""Print the `cargo clippy` package and feature arguments for the paths a commit changes.
+"""Print the `cargo clippy` package and feature arguments for the paths a push changes.
 
-`scripts/hooks/pre-commit` pipes the paths its changed-path list holds, NUL-separated as
+`scripts/hooks/pre-push` pipes the paths its changed-path list holds, NUL-separated as
 `git diff -z` prints them, into this script and passes the testing features it lints with
-in `--features`. The script prints one cargo argument per line, and prints nothing when no
+in `--features`. `scripts/hooks/pre-commit` runs it with `--member-rust-files` to choose the
+files it formats. The script prints one cargo argument per line, and prints nothing when no
 path needs a lint.
 
 The script prints `--workspace` and every feature `--features` names when a changed path,
@@ -27,7 +28,7 @@ and `deny.toml` is read by cargo-deny, not by clippy.
 
 Otherwise the script selects each workspace member that holds a changed path, of any file
 type, because a crate can read a non-Rust file in its directory with `include_str!`. A
-commit that deletes or moves a file does not select a member that reads that file with
+push that deletes or moves a file does not select a member that reads that file with
 `include_str!` or `include_bytes!` unless that member holds the file; a file in no
 member's directory selects no member. The script prints `-p <name>` for each selected
 member and keeps only the `--features` entries whose package is selected.
@@ -182,7 +183,7 @@ def workspace_args(features: list[str]) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Print the cargo clippy arguments for the paths a commit changes."
+        description="Print the cargo clippy arguments for the paths a push changes."
     )
     parser.add_argument(
         "--features", default="", help="comma-separated <package>/<feature> list"
