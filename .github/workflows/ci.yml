@@ -5069,8 +5069,9 @@ jobs:
   # reason.
   python-test:
     # Job pyo3-module builds the extension module this job imports. This job runs no
-    # cargo command, so it installs no Rust toolchain and reads no cargo cache.
-    needs: [changes, pyo3-module]
+    # cargo command, so it installs no Rust toolchain and reads no cargo cache. It names
+    # only `changes` in `needs`, so it is set up by the time that build ends.
+    needs: changes
     # The typescript, typescript-wasm, kotlin and swift outputs select this job
     # because tests/test_outlets_streaming.py scans every SDK's public sources
     # under bindings/ for a banned symbol, so a change to any of them can break it.
@@ -5085,6 +5086,10 @@ jobs:
     name: Python / test
     runs-on: ubuntu-latest
     timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 5 }}
+    permissions:
+      contents: read
+      # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
+      actions: read
     steps:
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -5092,16 +5097,21 @@ jobs:
         with:
           tool: python
           version: "3.12"
-      - name: Download PyO3 native module
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: pyo3-module-linux
-          path: bindings/python/scp_sdk
       - name: Create virtualenv and install dependencies
         run: |
           python -m venv .venv
           source .venv/bin/activate
           pip install --require-hashes -r .github/requirements/python-test.txt
+      - id: artifact-service
+        uses: ./.github/actions/artifact-service
+      - name: Wait for this run's PyO3 native module
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
+        run: >-
+          python3 scripts/ci-await-artifact.py --name pyo3-module-linux
+          --producer "Bridge artifact / PyO3 module (linux)" --into bindings/python/scp_sdk
       # THE DEFECT THIS CLOSES: every real-FFI test module under bindings/python/tests
       # skips itself when the extension is absent, and so does the `scp` fixture in
       # bindings/python/tests/conftest.py, which skips a test only when `SCP(...)`
