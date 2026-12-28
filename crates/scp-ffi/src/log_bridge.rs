@@ -18,6 +18,13 @@
 //! deadlock against a worker that logs. The forwarder logs the drop count as
 //! one `WARNING` record with its next batch.
 //!
+//! Every value a record carries, the message included, has each control
+//! character (CR, LF, ESC and the rest of Unicode `Cc`) written as `\u{..}`,
+//! so a peer-supplied string in a `tracing` field can neither start a second
+//! log line nor send a terminal escape sequence. A record longer than
+//! [`MAX_RECORD_BYTES`] is cut at a character boundary and says how many
+//! bytes it lost, so the bounded queue also bounds the memory it holds.
+//!
 //! When the host process installed a global `tracing` subscriber before this
 //! module loaded, that subscriber keeps receiving every event and this module
 //! forwards nothing, because `tracing` admits one global subscriber per
@@ -38,6 +45,10 @@ const SDK_LOGGER: &str = "scp_sdk";
 
 /// Records the queue holds before an emitting thread drops one.
 const QUEUE_CAPACITY: usize = 4096;
+
+/// The longest message a record carries, in UTF-8 bytes, before the
+/// truncation notice.
+const MAX_RECORD_BYTES: usize = 8 * 1024;
 
 /// Records the forwarder logs under one GIL acquisition.
 const BATCH_LIMIT: usize = 256;
@@ -78,28 +89,61 @@ fn logger_name(target: &str) -> String {
     format!("{SDK_LOGGER}.{}", target.replace("::", "."))
 }
 
-/// Collects an event's fields into one message line.
+/// Appends `text` to `out` with every control character written as
+/// `\u{..}`.
+fn push_escaped(out: &mut String, text: &str) {
+    for c in text.chars() {
+        if c.is_control() {
+            let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+/// Cuts `message` to [`MAX_RECORD_BYTES`] at a character boundary and
+/// appends how many bytes the cut removed.
+fn truncate_record(message: &mut String) {
+    if message.len() <= MAX_RECORD_BYTES {
+        return;
+    }
+    let mut keep = MAX_RECORD_BYTES;
+    while !message.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    let lost = message.len() - keep;
+    message.truncate(keep);
+    let _ = write!(message, "…(truncated {lost} bytes)");
+}
+
+/// Collects an event's fields into one message line, escaping each value
+/// once.
 #[derive(Default)]
 struct MessageVisitor {
     message: String,
     fields: String,
 }
 
+impl MessageVisitor {
+    fn push(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            push_escaped(&mut self.message, value);
+        } else {
+            let _ = write!(self.fields, " {}=", field.name());
+            push_escaped(&mut self.fields, value);
+        }
+    }
+}
+
 impl Visit for MessageVisitor {
     fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "message" {
-            self.message.push_str(value);
-        } else {
-            let _ = write!(self.fields, " {}={value}", field.name());
-        }
+        self.push(field, value);
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            let _ = write!(self.message, "{value:?}");
-        } else {
-            let _ = write!(self.fields, " {}={value:?}", field.name());
-        }
+        // A `%display` field and the message arrive here unescaped, as their
+        // `Display` text, so the text is escaped like a `str` value.
+        self.push(field, &format!("{value:?}"));
     }
 }
 
@@ -109,6 +153,7 @@ fn record_of(event: &Event<'_>) -> ForwardedRecord {
     let mut visitor = MessageVisitor::default();
     event.record(&mut visitor);
     visitor.message.push_str(&visitor.fields);
+    truncate_record(&mut visitor.message);
     ForwardedRecord {
         logger: logger_name(metadata.target()),
         level: python_level(*metadata.level()),
@@ -330,6 +375,56 @@ mod tests {
                     message: "above the gate".to_owned(),
                 },
             ]
+        );
+    }
+
+    /// A CR, LF or ESC in the message or in any field, `str`, `%display` or
+    /// `?debug`, reaches the record as `\u{..}`, so the record is one line
+    /// with no escape byte.
+    #[test]
+    fn a_control_character_in_the_message_or_a_field_is_escaped() {
+        let (subscriber, mut forwarder) = channel(0);
+        let claimed = "did:x\n2026-12-27 WARNING scp_sdk forged\x1b[31m";
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(
+                target: "scp_test",
+                peer = "a\r\nb",
+                claimed_did = %claimed,
+                raw = ?"c\x1b[0m",
+                "line\none\x1b[2J"
+            );
+        });
+        let mut batch = Vec::new();
+        forwarder.take_batch(&mut batch);
+        let message = &batch[0].message;
+        assert!(
+            !message.chars().any(char::is_control),
+            "a control character reached the record: {message:?}"
+        );
+        assert!(message.starts_with("line\\u{a}one\\u{1b}[2J"), "{message}");
+        assert!(message.contains(" peer=a\\u{d}\\u{a}b"), "{message}");
+        assert!(message.contains("forged\\u{1b}[31m"), "{message}");
+    }
+
+    /// A record past the byte cap is cut at a character boundary and states
+    /// how many bytes it lost.
+    #[test]
+    fn a_long_record_is_truncated_at_a_character_boundary_with_the_count() {
+        let (subscriber, mut forwarder) = channel(0);
+        // Two-byte characters, so the cap falls inside one when it is odd.
+        let long = "é".repeat(MAX_RECORD_BYTES);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(target: "scp_test", "x{long}");
+        });
+        let mut batch = Vec::new();
+        forwarder.take_batch(&mut batch);
+        let message = &batch[0].message;
+        let total = 1 + long.len();
+        let kept = message.find('…').expect("a truncation notice");
+        assert!(kept <= MAX_RECORD_BYTES, "kept {kept} bytes");
+        assert_eq!(
+            &message[kept..],
+            format!("…(truncated {} bytes)", total - kept)
         );
     }
 
