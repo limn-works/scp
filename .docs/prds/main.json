@@ -14441,7 +14441,10 @@
         "A Commit naming an epoch below the current one is skipped.",
         "A staged Commit whose epoch another entry passed is discarded and rebuilt from intent.",
         "A Commit the chain never holds is never merged.",
-        "Two devices of one identity end at the same state."
+        "Two devices of one identity end at the same state.",
+        "The member client's production path, reached from an SDK call, stages its own Commit with `stage_commit`, merges it with `merge_staged_commit` passing the Commit bytes of the chain entry at its receipt's position, and answers a refusal with `rebuild_refused_commit` (`crates/scp-mls/src/group/staged_commit.rs`); `pipeline_wiring.rs` asserts each of the three steps.",
+        "Before it stages an Add, the member client runs the adder's obligations of `09-security-model.md` §9.7.1: check 2, taking the added identity's position from a key-event log resolution fresh under `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS` (§9.18.7), and the key-position check that the leaf is current at its identity's position; a test shows a stale resolution and a non-current leaf each stage nothing.",
+        "The member client persists the group snapshot holding the staged Commit and its record before it submits the Commit's bytes; a test restarts the client between stage and submit and shows it re-submits the same bytes and never stages a second Commit at one handshake generation (RFC 9420 §6.3)."
       ],
       "actionItems": [
         "Merge in the member client only at verified chain positions.",
