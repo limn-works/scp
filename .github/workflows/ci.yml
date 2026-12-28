@@ -5944,7 +5944,7 @@ jobs:
       - name: Build UniFFI native library
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         run: |
-          cargo build -p scp-ffi-uniffi --features testing
+          cargo rustc -p scp-ffi-uniffi --lib --crate-type cdylib --features testing
       - name: Generate Kotlin bindings
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         run: ./scripts/generate-uniffi-kotlin.sh --skip-build --features=testing
@@ -6385,7 +6385,7 @@ jobs:
           # does not expose to apps, so this test library compiles OpenSSL in through
           # scp-platform's `vendored-openssl`. The library ships nowhere; the feature's
           # scope gate covers shipped configurations only.
-          cargo build -p scp-ffi-uniffi --features testing,scp-platform/vendored-openssl --target x86_64-linux-android
+          cargo rustc -p scp-ffi-uniffi --lib --crate-type cdylib --features testing,scp-platform/vendored-openssl --target x86_64-linux-android
           jni=bindings/kotlin/scp-kt-android/src/androidTest/jniLibs/x86_64
           mkdir -p "$jni"
           cp target/x86_64-linux-android/debug/libscp_ffi_uniffi.so "$jni/"
