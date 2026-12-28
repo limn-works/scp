@@ -128,6 +128,8 @@ metrics-exporter-prometheus = { workspace = true, optional = true }
 
 [dev-dependencies]
 ed25519-dalek = { workspace = true }
+# `test_kel`: composite key-event logs for the public-record tests.
+scp-protocol = { path = "../scp-protocol", features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tokio-tungstenite = { version = "0.24", features = ["connect"] }
 scp-core = { path = "../scp-core", features = ["allow_unencrypted_storage"] }

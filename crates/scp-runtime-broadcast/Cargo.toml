@@ -40,6 +40,8 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"
 scp-protocol = { workspace = true, features = ["testing"] }
 scp-platform = { workspace = true, features = ["testing", "encrypting"] }
 scp-event-log = { workspace = true, features = ["testing"] }
+# `KemCountingCustody` for the broadcast-key seal test.
+scp-runtime-types = { workspace = true, features = ["testing"] }
 # The 12 sibling domains: `test_support::test_domain_handlers` installs every domain in
 # this crate's test Supervisor, and the tests call the `testing_access` items of
 # `scp-runtime-governance` and `scp-runtime-lifecycle`. No `version`: `cargo publish` strips them, and no

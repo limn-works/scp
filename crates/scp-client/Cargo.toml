@@ -79,7 +79,7 @@ uuid = { version = "1", features = ["v4", "js"] }
 scp-client = { path = ".", features = ["testing"] }
 scp-clock = { workspace = true, features = ["testing"] }
 scp-did = { path = "../scp-did", features = ["testing"] }
-# Deterministic valid P-256 wrapping keys for test groups and KeyPackages.
+# The `testing` items of scp-crypto the test fixtures build keys with.
 scp-crypto = { path = "../scp-crypto", features = ["testing"] }
 scp-protocol = { path = "../scp-protocol", features = ["testing"] }
 scp-mls = { path = "../scp-mls", features = ["testing"] }

@@ -136,8 +136,11 @@ sha2-zeroize = { package = "sha2", version = "0.11", default-features = false, f
 
 [dev-dependencies]
 scp-clock = { workspace = true, features = ["testing"] }
-# The shared valid-P-256-point test fixture (`scp_crypto::p256::testing`).
+# The seeded composite test keys (`scp_crypto::seed`).
 scp-crypto = { workspace = true, features = ["testing"] }
+# The forged-signature fixtures and the counting and key-loss custodies
+# (`scp_runtime_types::crypto::{forgeries, kem_counting_custody, key_loss_custody}`).
+scp-runtime-types = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 scp-mls = { workspace = true, features = ["testing"] }
 scp-protocol = { workspace = true, features = ["testing"] }

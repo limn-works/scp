@@ -12,7 +12,7 @@ categories = ["cryptography", "network-programming"]
 # Test-harness feature (ADR-070 §5; runtime split plan §4). It turns on the
 # `testing` features of the scp dependencies that this crate's
 # `#[cfg(any(test, feature = "testing"))]` modules and the test fixtures in its
-# unit tests name, and compiles `crypto::{dh_counting_custody,key_loss_custody}`
+# unit tests name, and compiles `crypto::{kem_counting_custody,key_loss_custody}`
 # and `crypto::mls::test_support` for the test targets of the crates above it.
 # `scp-dht/testing` appears in no default or non-testing list, and no shipped
 # artifact resolves this feature: `scripts/check-shipped-feature-graph.sh`
