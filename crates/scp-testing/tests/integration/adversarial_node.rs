@@ -165,7 +165,7 @@ impl Client {
             recipient_hint: None,
             lifetime,
             blob: blob.to_vec(),
-            delete_token_hash: None,
+            delete_token_hash: lifetime.ttl().map(|_| [0xDC; 32]),
             write_key: None,
         };
         (ref_id, message)

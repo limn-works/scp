@@ -398,6 +398,20 @@ jobs:
       # below lists.
       sqlite-exit: ${{ (steps.filter.outputs.sqlite-exit == 'true' || steps.filter.outputs.toolchain == 'true') && steps.untested.outputs.changes != '[]' }}
     steps:
+      # The checkout then fetches what changed since the copy, in about a third of the time.
+      # .github/workflows/docs-checks-setup.yml saves it on `main`, and the checkout fetches
+      # everything when there is none. For the jobs a docs-only change waits for.
+      - &job-start
+        name: Restore a recent copy of the repository
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            .git
+            ${{ runner.temp }}/docs-checks
+          key: job-start-${{ github.run_id }}
+          restore-keys: job-start-
       - &bounded-git
         name: Bound the checkout's git fetch
         shell: bash
@@ -406,9 +420,9 @@ jobs:
           # Git's own low-speed limit starts only once a connection is up, so a checkout
           # whose connection never comes up waits about a minute. This stands in for git
           # until that fetch ends. It stops one that has written nothing after 5 s, or has
-          # not ended in time, and tries again; a fifth attempt runs unbounded. A shallow
-          # fetch writes its first bytes within 0.5 s and ends within 5 s here, a full one
-          # within 2 s and 28 s.
+          # not ended in 7 s (10 s from the second attempt on), and tries again; a fifth
+          # attempt runs unbounded. The slowest healthy fetch took 5.4 s here. A fetch of
+          # the whole history takes 8 to 14 s, so no job these workflows run asks for one.
           BOUNDED_GIT: |
             #!/bin/bash
             read -r real < "$0.real"
@@ -416,12 +430,11 @@ jobs:
               *" fetch "*"--no-recurse-submodules "*) ;;
               *) exec "$real" "$@" ;;
             esac
-            silent=50 limit=45
-            case " $* " in *" --depth="*) limit=10 ;; esac
+            silent=50
             packs() { compgen -G ".git/objects/pack/tmp_pack_*" | wc -l; }
             # Every later git call in this job goes straight to the real one.
             ln -sf "$real" "$0"
-            for _ in 1 2 3 4; do
+            for limit in 7 10 10 10; do
               # A stopped attempt can leave its unfinished pack behind.
               before=$(packs)
               timeout -k 2 "$limit" "$real" "$@" &
@@ -899,9 +912,15 @@ jobs:
               - 'LICENSE-AGPL'
               - 'LICENSE-APACHE'
       # The commit the pull request's own green run tested, or nothing. The run names it in
-      # the step above `filter`, which GitHub's API shows without a download.
+      # the step above `filter`, which GitHub's API shows without a download. The lookup takes
+      # 3 s, so a change to prose that no Rust test reads, which selects no job, goes without.
       - id: tested
-        if: github.event_name == 'merge_group'
+        if: >-
+          github.event_name == 'merge_group' && (
+            steps.filter.outputs.code == 'true' ||
+            steps.filter.outputs.rust-prose-testing == 'true' ||
+            steps.filter.outputs.rust-prose-protocol == 'true'
+          )
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci-tested-commit.py >> "$GITHUB_OUTPUT"
@@ -933,6 +952,7 @@ jobs:
     # Both steps may fail without failing the job, because GitHub would then skip every job
     # that needs it, and those compile every crate when they are given no snapshot.
     steps:
+      - *job-start
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         continue-on-error: true
@@ -1218,9 +1238,11 @@ jobs:
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          fetch-depth: 0
-      - name: Fetch base branch
-        run: git fetch origin ${{ github.base_ref }} --depth=1
+          fetch-depth: 2
+      # The first parent of a pull request's merge commit is the base branch's head, so
+      # the gate's three-dot diff needs that commit alone and not the history.
+      - name: Name the base branch the gate diffs against
+        run: git update-ref "refs/remotes/origin/$GITHUB_BASE_REF" HEAD^1
       # Self-test MUST run first, following a convention pyi-generated,
       # block-in-place, no-panic-abort and saga-gating-granularity jobs set: it
       # plants an FFI export at a first line and at a last line of a 155 KB
@@ -1552,11 +1574,11 @@ jobs:
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          fetch-depth: 0
-      # check-cross-layer.sh diffs against origin/$GITHUB_BASE_REF, and against
-      # origin/main when no base ref arrives, which is the merge-queue case.
-      - name: Fetch the base branch the cross-layer gate diffs against
-        run: git fetch origin ${{ github.base_ref || 'main' }} --depth=1
+          fetch-depth: 2
+      # check-cross-layer.sh diffs against origin/$GITHUB_BASE_REF. As in job cross-layer,
+      # that is the merge commit's first parent.
+      - name: Name the base branch the cross-layer gate diffs against
+        run: git update-ref "refs/remotes/origin/$GITHUB_BASE_REF" HEAD^1
       - uses: ./.github/actions/toolcache-setup
         with:
           tool: python
@@ -2411,6 +2433,7 @@ jobs:
       # `true` when the Rust tests that read prose passed here, so no job has to compile them.
       passed: ${{ steps.checks.outputs.passed }}
     steps:
+      - *job-start
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -2426,6 +2449,8 @@ jobs:
         run: |
           grep -qF 'Integration checklist (MANDATORY' AGENTS.md || { echo "AGENTS.md lost 'Integration checklist (MANDATORY'"; exit 1; }
           grep -qF 'NEVER modify enforcement files' AGENTS.md || { echo "AGENTS.md lost 'NEVER modify enforcement files'"; exit 1; }
+      # `[FILE …]` names every prose file a check reads. A change that edits prose and none of
+      # them cannot turn that check red, and leaves it out: scripts/ci-parallel.py.
       # A self-test runs before the scan it guards: it plants what the scan has to report, so
       # a green scan means it read the tree and not that it can no longer fail. In order:
       #   check-doc-citations       every `§N.M` citation in the artifacts that tell an agent
@@ -2461,9 +2486,9 @@ jobs:
           python3.12 scripts/ci-parallel.py \
             'python3.12 scripts/check-doc-citations.py --self-test; python3.12 scripts/check-doc-citations.py' \
             'python3.12 scripts/check-doc-includes.py --self-test; python3.12 scripts/check-doc-includes.py' \
-            'python3.12 scripts/check-test-vectors-p256.py --self-test --scan' \
-            'python3.12 scripts/check-sdk-coverage.py' \
-            'python3.12 scripts/check-call-invariants.py' \
+            '[.docs/specs/25-test-vectors.md] python3.12 scripts/check-test-vectors-p256.py --self-test --scan' \
+            '[.docs/standards/sdk-capability-matrix.json] python3.12 scripts/check-sdk-coverage.py' \
+            '[.docs/standards/sdk-capability-matrix.json .docs/standards/call-invariants-baseline.json] python3.12 scripts/check-call-invariants.py' \
             'bash scripts/check-agent-verdict-criterion.sh; bash scripts/tests/agent-verdict-criterion/run-tests.sh' \
             'bash scripts/check-noop-spelling.sh --self-test; bash scripts/check-noop-spelling.sh' \
             'bash scripts/check-toolchain-wiring.sh' \
@@ -2786,11 +2811,11 @@ jobs:
         uses: ./.github/actions/pull-image
         with:
           image: postgres:16.4@sha256:e62fbf9d3e2b49816a32c400ed2dba83e3b361e6833e624024309c35d334b412
-      - name: Pull the S3 mock image
+      - name: Pull the S3 server image
         if: matrix.group == 'transport-blob'
         uses: ./.github/actions/pull-image
         with:
-          image: adobe/s3mock:4.7.0@sha256:468ba0b0e87f20ad54fbb6085e98c143f5bd1e384a844fa12a58535b4e39d4aa
+          image: versity/versitygw:v1.12.0@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158
       - name: Run the blob-backend tests
         if: matrix.group == 'transport-blob'
         run: |
@@ -2823,11 +2848,17 @@ jobs:
           # creates its own PostgreSQL database and its own S3 key prefix, so
           # nextest's parallel processes share no rows.
           docker run -d --name scp-ci-postgres -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=postgres postgres:16.4@sha256:e62fbf9d3e2b49816a32c400ed2dba83e3b361e6833e624024309c35d334b412
-          docker run -d --name scp-ci-s3 -p 127.0.0.1:9090:9090 -e COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS=scp-test adobe/s3mock:4.7.0@sha256:468ba0b0e87f20ad54fbb6085e98c143f5bd1e384a844fa12a58535b4e39d4aa
+          # The S3 server is versitygw over a POSIX directory, because the S3
+          # backend's claim writes need `If-None-Match: *` and `If-Match`
+          # enforced atomically under concurrent PUTs (persistence spec
+          # §17.7 "Delete claims"), which adobe/s3mock does not do.
+          docker run -d --name scp-ci-s3 -p 127.0.0.1:9090:9090 -e ROOT_ACCESS_KEY=scp-ci -e ROOT_SECRET_KEY=scp-ci versity/versitygw:v1.12.0@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158 --port :9090 --health /health posix /tmp
           for _ in $(seq 60); do docker exec scp-ci-postgres pg_isready -U postgres && break; sleep 1; done
           docker exec scp-ci-postgres pg_isready -U postgres
-          for _ in $(seq 60); do curl -sf -o /dev/null http://127.0.0.1:9090/scp-test && break; sleep 1; done
-          curl -sf -o /dev/null http://127.0.0.1:9090/scp-test
+          for _ in $(seq 60); do curl -sf -o /dev/null http://127.0.0.1:9090/health && break; sleep 1; done
+          curl -sf -o /dev/null http://127.0.0.1:9090/health
+          # A top-level directory of the POSIX root is a versitygw bucket.
+          docker exec scp-ci-s3 mkdir -p /tmp/scp-test
           export DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres
           export S3_TEST_ENDPOINT=http://127.0.0.1:9090 S3_TEST_BUCKET=scp-test
           export AWS_ACCESS_KEY_ID=scp-ci AWS_SECRET_ACCESS_KEY=scp-ci AWS_REGION=us-east-1
@@ -7587,7 +7618,7 @@ jobs:
           version: "3.12"
       # Pinned to a compatible range so a breaking upstream release cannot red
       # one required status check, matching a pytest pin in sdk-coverage-selftest.
-      - run: pip install --require-hashes -r .github/requirements/pyyaml.txt
+      - run: pip install --require-hashes -r .github/requirements/docs-checks.txt # ci-parallel runs checks that import these
       - run: bash scripts/tests/ci-gate/run-tests.sh --group rest
       # A ci-gate assertion pins every release.yml job that uploads a
       # `-signed` artifact — sign-apple, sign-windows and sign-maven — to

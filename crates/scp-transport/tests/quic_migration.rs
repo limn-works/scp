@@ -85,7 +85,12 @@ async fn await_envelope(
 async fn subscription_survives_client_socket_rebind() {
     let (handle, addr, certs, _storage, _subs) = start_test_listener();
 
-    let (adapter, endpoint) = connect_adapter_with_endpoint(addr, &certs).await;
+    let (adapter, endpoint) = connect_adapter_with_endpoint(
+        addr,
+        &certs,
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
+    )
+    .await;
 
     let routing_id = RoutingId::new([0x5A; 32]);
 

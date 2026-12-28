@@ -416,8 +416,9 @@ pub struct UcanPayload {
     pub nnc: String,
     /// Capabilities granted by this token.
     pub att: Vec<Attenuation>,
-    /// Proof chain — CIDs of parent UCAN tokens forming the delegation chain.
-    /// Empty for root tokens issued by the context creator.
+    /// The CID of this token's direct parent; each ancestor is named only by
+    /// its own child (spec 07 §7.3.8 "Nested `prf`"). Empty for root tokens
+    /// issued by the context creator.
     pub prf: Vec<String>,
     /// Optional facts — arbitrary JSON data attached to the token.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -144,6 +144,7 @@ async fn connect_transport(relay_addr: SocketAddr) -> Arc<TransportManager> {
         &sourced,
         None,
         scp_transport::native::adapter::CoverTraffic::Off,
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
     )
     .await
     .expect("relay adapter connect");

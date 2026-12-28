@@ -22804,6 +22804,137 @@ mod tests {
         );
     }
 
+    /// Spec 07 §7.3.8 "Caveat counters": a counter-bearing cap bounds every
+    /// token delegated beneath the token that carries it, end to end through
+    /// this bridge.
+    ///
+    /// The creator mints `outlet_call:*` with `max_calls: 2` to `mid`; `mid`
+    /// delegates to `agent`, and `agent` delegates one leaf per call back to
+    /// the creator, the member whose role holds `outlet_call:*` (the invoke's
+    /// role check), each leaf a fresh token with its own counter (the nonce
+    /// makes a token single-use). Every token is produced by `ucan_mint` and
+    /// `ucan_delegate`, and every call is `outlet_invoke` with a leaf and its
+    /// two proofs, so the ancestors come from the bridge's own chain walk.
+    ///
+    /// Two leaves exhaust the root's two calls. A third and a fourth leaf have
+    /// never been presented, so a reserve that counted only the presented
+    /// token would admit them; both refuse with the authorization code. A
+    /// leaf of a second root admits afterwards, so the refusals are the
+    /// first root's counter and not a per-caller limit.
+    #[test]
+    #[cfg(feature = "testing")]
+    fn outlet_invoke_counts_every_leaf_against_its_capped_root() {
+        use scp_core::context::outlets::error_codes::CODE_AUTHORIZATION_DENIED;
+        let rt = runtime();
+        let scp = scp_test();
+        let identity = || {
+            rt.block_on(scp.identity_create("in_memory".to_owned(), None))
+                .expect("identity_create failed")
+        };
+        let creator = identity();
+        let mid = identity();
+        let agent = identity();
+        let mut params = closable_test_params();
+        params
+            .ceiling
+            .extend(["outlet_call:*".to_owned(), "outlet:register".to_owned()]);
+        let handle = rt
+            .block_on(scp.context_create(Arc::clone(&creator), params))
+            .expect("context_create should succeed");
+        let outlet_id = rt
+            .block_on(crate::bridge::outlet_register_for_test(
+                &scp,
+                Arc::clone(&handle),
+                OutletDefinition {
+                    reads_context: Vec::new(),
+                    declared_capabilities: Vec::new(),
+                    aggregate_schema_json: None,
+                    message_catalog: Vec::new(),
+                    name: "uniffi-chain-counter-probe".to_owned(),
+                    description: "a chain-counter fixture outlet".to_owned(),
+                    kind: OutletKind::Action,
+                    input_schema_json:
+                        r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"number"}}}"#
+                            .to_owned(),
+                    output_schema_json: r#"{"type":"object"}"#.to_owned(),
+                    test_vectors_json: None,
+                    implementation_hash: vec![0xAB; 32],
+                    operator_did: creator.did(),
+                    cost: None,
+                },
+            ))
+            .expect("the fixture outlet registers");
+        // Root (creator -> mid, capped) and its one delegation (mid -> agent).
+        let chain = || {
+            let root = rt
+                .block_on(scp.ucan_mint(
+                    Arc::clone(&handle),
+                    mid.did(),
+                    vec!["outlet_call:*".to_owned()],
+                    None,
+                    Some(InvocationCaveats {
+                        max_calls: Some(2),
+                        ..no_caveats()
+                    }),
+                ))
+                .expect("capped root mint");
+            let interior = rt
+                .block_on(scp.ucan_delegate(
+                    Arc::clone(&handle),
+                    mid.did(),
+                    agent.did(),
+                    root.encoded.clone(),
+                    root.data.capabilities.clone(),
+                    None,
+                ))
+                .expect("interior delegation");
+            (root, interior)
+        };
+        let invoke_with_a_fresh_leaf = |root: &UcanToken, interior: &UcanToken| {
+            let leaf = rt
+                .block_on(scp.ucan_delegate(
+                    Arc::clone(&handle),
+                    agent.did(),
+                    creator.did(),
+                    interior.encoded.clone(),
+                    interior.data.capabilities.clone(),
+                    None,
+                ))
+                .expect("leaf delegation");
+            assert_eq!(
+                signed_nb(&leaf.encoded).and_then(|nb| nb.max_calls),
+                Some(2),
+                "the leaf inherits the root's cap, so its own counter allows two calls"
+            );
+            rt.block_on(scp.outlet_invoke(
+                Arc::clone(&handle),
+                outlet_id.clone(),
+                "{}".to_owned(),
+                Arc::clone(&creator),
+                Some(leaf.encoded.clone()),
+                Some(vec![root.encoded.clone(), interior.encoded.clone()]),
+                None,
+            ))
+        };
+
+        let (root, interior) = chain();
+        for call in 1..=2 {
+            invoke_with_a_fresh_leaf(&root, &interior)
+                .unwrap_or_else(|e| panic!("call {call} fits the root's two calls: {e:?}"));
+        }
+        for leaf in ["third", "fourth"] {
+            let err = invoke_with_a_fresh_leaf(&root, &interior)
+                .expect_err("the root's two calls are spent, whichever leaf presents");
+            assert!(
+                matches!(&err, ScpError::Outlet { code, .. } if code == CODE_AUTHORIZATION_DENIED),
+                "the {leaf} leaf must refuse with the authorization code: {err:?}"
+            );
+        }
+        let (other_root, other_interior) = chain();
+        invoke_with_a_fresh_leaf(&other_root, &other_interior)
+            .expect("a leaf of a second root has its own root's two calls");
+    }
+
     /// §7.3.8 rules 3 and 4: a mask bit outside its width and too many
     /// populated fields refuse with `SCP-OUTLET-6114`, and caveats on a
     /// non-outlet token with `SCP-PERM-3001`.

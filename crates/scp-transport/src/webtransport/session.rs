@@ -327,18 +327,20 @@ impl<S: BlobStorage + 'static> WebTransportSessionHandler<S> {
                 routing_id,
                 recipient_hint,
                 lifetime,
-                delete_token_hash: _,
+                delete_token_hash,
                 write_key,
                 blob,
             } => {
-                // Stub — see SCP-343: the node stores no delete claim, so the blob stays until its TTL ends.
                 let response = self
                     .handle_publish_inner(
                         ref_id.clone(),
                         *routing_id,
                         *recipient_hint,
                         *lifetime,
-                        *write_key,
+                        public_records::DeletionKeys {
+                            write_key: *write_key,
+                            delete_token_hash: *delete_token_hash,
+                        },
                         blob,
                     )
                     .await?;
@@ -380,9 +382,14 @@ impl<S: BlobStorage + 'static> WebTransportSessionHandler<S> {
             }
             ClientMessage::Ack { .. }
             | ClientMessage::BridgeRegister { .. }
-            | ClientMessage::BridgeData { .. } => Err(WebTransportSessionError::ProtocolError(
-                "ACK, BRIDGE_REGISTER, and BRIDGE_DATA not supported over WebTransport".to_owned(),
-            )),
+            | ClientMessage::BridgeSessionOpen { .. }
+            | ClientMessage::BridgeData { .. }
+            | ClientMessage::BridgeSessionCredit { .. }
+            | ClientMessage::BridgeSessionClose { .. } => {
+                Err(WebTransportSessionError::ProtocolError(
+                    "ACK and the bridge frames are not supported over WebTransport".to_owned(),
+                ))
+            }
         }
     }
 
@@ -400,7 +407,7 @@ impl<S: BlobStorage + 'static> WebTransportSessionHandler<S> {
         routing_id: [u8; 32],
         recipient_hint: Option<[u8; 32]>,
         lifetime: BlobLifetime,
-        write_key: Option<[u8; 32]>,
+        keys: public_records::DeletionKeys,
         blob: &[u8],
     ) -> Result<RelayMessage, WebTransportSessionError> {
         // Check publish rate limit (shared per-IP across transports).
@@ -453,7 +460,7 @@ impl<S: BlobStorage + 'static> WebTransportSessionHandler<S> {
             routing_id,
             recipient_hint,
             lifetime,
-            write_key.as_ref(),
+            keys,
             blob,
         )
         .await
@@ -1118,7 +1125,7 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
                 blob: vec![],
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
             })
             .await;
@@ -1136,7 +1143,7 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
                 blob: vec![0u8; MAX_BLOB_SIZE + 1],
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
             })
             .await;
@@ -1169,7 +1176,7 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
                 blob: blob_data,
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
             })
             .await;
@@ -1351,6 +1358,28 @@ mod tests {
         }
     }
 
+    /// The WebTransport session handler under test, fed decoded frames.
+    struct SessionWire(WebTransportSessionHandler<InMemoryBlobStorage>);
+
+    #[async_trait::async_trait]
+    impl public_records::delete_cases::Wire for SessionWire {
+        async fn send(&mut self, msg: ClientMessage) -> RelayMessage {
+            unwrap_single(self.0.dispatch_message_multi(&msg).await.unwrap())
+        }
+    }
+
+    /// Story SCP-343 criteria 3 to 5 through the WebTransport handler.
+    /// Fails if its PUBLISH dropped `delete_token_hash` or its DELETE did
+    /// not go through the shared claim check.
+    #[tokio::test]
+    async fn webtransport_delete_meets_every_claim_case() {
+        let storage = Arc::new(InMemoryBlobStorage::new());
+        let mut handler = make_handler_with_storage(Arc::clone(&storage));
+        handler.mark_active();
+        let mut wire = SessionWire(handler);
+        public_records::delete_cases::run(storage.as_ref(), &mut wire).await;
+    }
+
     #[tokio::test]
     /// ADR-004 operation 5: a token DELETE that matches no stored claim is
     /// `4043` with its `ref`.
@@ -1417,7 +1446,7 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
                 blob: b"published-blob".to_vec(),
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
             })
             .await;
@@ -1492,7 +1521,7 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
                 blob: vec![0x42; 64],
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
             })
             .await
@@ -1549,7 +1578,7 @@ mod tests {
                     recipient_hint: None,
                     lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                     blob,
-                    delete_token_hash: None,
+                    delete_token_hash: Some([0xDC; 32]),
                     write_key: None,
                 })
                 .await

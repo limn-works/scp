@@ -6,11 +6,16 @@
 //!
 //! # S3 Key Layout (per spec §17.7)
 //!
+//! A row is keyed by its `routing_id` and `blob_id` together
+//! (`17-persistence-and-storage.md` **Delete claims**), so every object of a
+//! row names both:
+//!
 //! ```text
-//! {prefix}/blobs/{blob_id_hex}                            — blob content + metadata headers
-//! {prefix}/routing/{routing_id_hex}/r/{blob_id_hex}       — routing index of a retained record
-//! {prefix}/routing/{routing_id_hex}/t/{blob_id_hex}       — routing index of a TTL blob
-//! {prefix}/expiry/{expires_at:020}/{blob_id_hex}          — empty expiry index objects
+//! {prefix}/claims/{blob_id_hex}/{routing_id_hex}                — the row's claims object
+//! {prefix}/blobs/{blob_id_hex}/{routing_id_hex}/{generation}    — the row's body, one per generation
+//! {prefix}/routing/{routing_id_hex}/r/{blob_id_hex}             — routing index of a retained record
+//! {prefix}/routing/{routing_id_hex}/t/{blob_id_hex}             — routing index of a TTL row
+//! {prefix}/expiry/{expires_at:020}/{blob_id_hex}/{routing_id_hex} — empty expiry index objects
 //! ```
 //!
 //! Metadata is stored as S3 object metadata (user-defined `x-amz-meta-*`
@@ -19,6 +24,40 @@
 //! `expires_at` (TTL), so a query filters, orders and limits from routing
 //! metadata and reads the body only of a blob it returns (spec §17.7
 //! "Retained records and the lifetime filter").
+//!
+//! # The claims object and the generation tie
+//!
+//! Every store draws a fresh random `generation` and writes the row's body to
+//! a blob object whose key ends in that generation, so no two stores of a
+//! pair share a blob object. The row itself is its claims object: its
+//! metadata carries the row's `generation`, routing id, `blob_id`,
+//! `stored_at`, lifetime and recipient hint, and its body is 16 random bytes
+//! followed by the row's delete claims (ADR-004 operation 1), 32 bytes each,
+//! in the order they were added. A reader reads the claims object first and
+//! then the blob object of the generation it names, so a blob object no
+//! claims object names is never served.
+//!
+//! A row [`BlobStorage::store_claimed`] wrote carries `claimed=true`. Its
+//! last claim's redemption leaves the claims object in place with no claim,
+//! and such a claims object reads as no row. A plain store writes its row
+//! with no claim and no `claimed` mark, so it reads as a row that accepts
+//! no claim.
+//!
+//! Every write of a claims object is a conditional `PutObject`: `If-Match`
+//! the `ETag` the writer read, or `If-None-Match: *` when it read none. A
+//! write that loses the race (412 or 409) reads again, so the claims object
+//! changes in one atomic step per write. The random lead bytes give every
+//! write a new `ETag`, so a claims object that returned to an earlier
+//! content still fails a stale `If-Match`.
+//!
+//! A new row's blob object is written before its claims object, so a reader
+//! that sees the row reads it with the claim the write carried, and never
+//! with no claim or with the claims of another generation. A redemption
+//! deletes a row's blob object only after its own conditional write left
+//! that generation's claims object with no claim: from that write on, no
+//! reader sees the row and no PUBLISH adds a claim to it, and a PUBLISH at
+//! the pair stores a new generation, whose blob object has a key of its own
+//! and so survives the delete.
 //!
 //! # Request signing and TLS
 //!
@@ -72,13 +111,16 @@ use aws_sdk_s3::Client;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_smithy_http_client::tls;
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
+use rand::RngCore;
 
 use super::storage::{
-    BlobBodyStream, BlobMetadata, BlobStorage, ClockFn, LifetimeFilter, QueryCursor, StorageError,
-    StoredBlob, StoredLifetime, system_clock,
+    BlobBodyStream, BlobMetadata, BlobStorage, ClaimRedemption, ClaimedStore, ClockFn,
+    LifetimeFilter, MAX_DELETE_CLAIMS, QueryCursor, StorageError, StoredBlob, StoredLifetime,
+    chosen_row, system_clock,
 };
 
-/// The metadata value that marks a retained record, under [`RETAIN_KEY`].
+/// The metadata value that marks a retained record, under [`RETAIN_KEY`],
+/// and a claimed row, under [`CLAIMED_KEY`].
 const RETAIN_VALUE: &str = "true";
 /// The metadata key a retained record carries in place of `blob_ttl`.
 const RETAIN_KEY: &str = "retain";
@@ -87,6 +129,66 @@ const ADMISSION_KEY: &str = "admission";
 /// The metadata key a retained record's branch mark rides under; a TTL blob
 /// carries none.
 const BRANCHES_KEY: &str = "branches";
+
+/// The metadata key of the random generation each store draws, which names
+/// the blob object holding the row's body.
+const GENERATION_KEY: &str = "generation";
+/// The metadata key that marks a claims object [`BlobStorage::store_claimed`]
+/// wrote; such a claims object with no claim left reads as no row.
+const CLAIMED_KEY: &str = "claimed";
+/// The random bytes a claims object's body leads with, drawn fresh on every
+/// write so no two writes share an `ETag`.
+const CLAIMS_NONCE_LEN: usize = 16;
+/// How many conditional writes a change to one claims object sends before
+/// it reports the contention as an error.
+const CLAIM_ATTEMPTS: usize = 8;
+
+/// A fresh random generation for a row a store writes, hex-encoded.
+fn fresh_generation() -> String {
+    let mut generation = [0_u8; 16];
+    rand::thread_rng().fill_bytes(&mut generation);
+    hex::encode(generation)
+}
+
+/// A row's claims object as read: the row's metadata, the generation of the
+/// blob object holding its body, whether `store_claimed` wrote it, its
+/// claims in the order added, and its `ETag`.
+struct ClaimsObject {
+    meta: BlobMetadata,
+    generation: String,
+    claimed: bool,
+    claims: Vec<[u8; 32]>,
+    e_tag: String,
+}
+
+impl ClaimsObject {
+    /// A claimed row whose last claim was redeemed: it reads as no row.
+    const fn is_spent(&self) -> bool {
+        self.claimed && self.claims.is_empty()
+    }
+
+    /// Whether the claims object reads as a row that has not expired.
+    const fn is_live(&self, now: u64) -> bool {
+        !self.is_spent() && !self.meta.lifetime.expired(self.meta.stored_at, now)
+    }
+
+    /// Whether the row accepts a claim: a live TTL row `store_claimed` wrote.
+    const fn accepts_claims(&self) -> bool {
+        self.claimed && !self.meta.lifetime.is_retained()
+    }
+
+    /// The row, with `blob` as its body.
+    const fn row(&self, blob: Vec<u8>) -> StoredBlob {
+        StoredBlob {
+            routing_id: self.meta.routing_id,
+            blob_id: self.meta.blob_id,
+            recipient_hint: self.meta.recipient_hint,
+            lifetime: self.meta.lifetime,
+            stored_at: self.meta.stored_at,
+            blob,
+        }
+    }
+}
 
 /// The routing-index class segment of a lifetime: `r` retained, `t` TTL.
 const fn class_segment(lifetime: StoredLifetime) -> &'static str {
@@ -123,22 +225,25 @@ async fn fill_part(body: &mut BlobBodyStream, part: &mut Vec<u8>) -> Result<bool
     Ok(false)
 }
 
-/// A blob object's user metadata: its routing ID, `blob_id`, `stored_at`,
-/// lifetime and recipient hint.
-fn object_metadata(
-    routing_id: [u8; 32],
-    blob_id: [u8; 32],
-    recipient_hint: Option<[u8; 32]>,
-    lifetime: StoredLifetime,
-    stored_at: u64,
+/// A claims object's user metadata: the row's routing ID, `blob_id`,
+/// `stored_at`, lifetime and recipient hint, its `generation`, and the
+/// `claimed` mark when `store_claimed` wrote it.
+fn claims_metadata(
+    meta: &BlobMetadata,
+    generation: &str,
+    claimed: bool,
 ) -> HashMap<String, String> {
     let mut metadata = HashMap::new();
-    metadata.insert("routing_id".to_owned(), hex::encode(routing_id));
-    metadata.insert("blob_id".to_owned(), hex::encode(blob_id));
-    metadata.insert("stored_at".to_owned(), stored_at.to_string());
-    insert_lifetime_metadata(&mut metadata, lifetime, stored_at);
-    if let Some(hint) = &recipient_hint {
+    metadata.insert(GENERATION_KEY.to_owned(), generation.to_owned());
+    metadata.insert("routing_id".to_owned(), hex::encode(meta.routing_id));
+    metadata.insert("blob_id".to_owned(), hex::encode(meta.blob_id));
+    metadata.insert("stored_at".to_owned(), meta.stored_at.to_string());
+    insert_lifetime_metadata(&mut metadata, meta.lifetime, meta.stored_at);
+    if let Some(hint) = &meta.recipient_hint {
         metadata.insert("recipient_hint".to_owned(), hex::encode(hint));
+    }
+    if claimed {
+        metadata.insert(CLAIMED_KEY.to_owned(), RETAIN_VALUE.to_owned());
     }
     metadata
 }
@@ -211,6 +316,15 @@ fn lifetime_from_metadata(
     }
 }
 
+/// Whether an S3 error is a lost condition: 412 Precondition Failed, or 409
+/// Conflict for a conditional write that raced another.
+fn lost_condition<E>(e: &aws_sdk_s3::error::SdkError<E>) -> bool {
+    matches!(
+        e.raw_response().map(|response| response.status().as_u16()),
+        Some(409 | 412)
+    )
+}
+
 /// Resolves the AWS SDK configuration over an HTTPS client that uses the ring rustls backend.
 ///
 /// The AWS SDK's `default-https-client` feature hardwires `aws-smithy-http-client`'s
@@ -232,8 +346,10 @@ async fn load_ring_backed_aws_config() -> aws_config::SdkConfig {
 
 /// S3-compatible blob storage backend for the SCP native relay.
 ///
-/// Stores blobs as S3 objects with a three-index key layout:
-/// - `blobs/` — primary storage (blob content + metadata)
+/// Stores each row as S3 objects under four prefixes (the module docs give
+/// the key layout):
+/// - `claims/` — the row's metadata and delete claims, one object per row
+/// - `blobs/` — the row's body, one object per generation
 /// - `routing/` — secondary index by routing ID
 /// - `expiry/` — TTL index for background purge
 ///
@@ -393,9 +509,19 @@ impl S3BlobStore {
 
     // ── Key helpers ─────────────────────────────────────────────────────
 
-    /// Returns the S3 key for a blob's primary content object.
-    fn blob_key(&self, blob_id: &[u8; 32]) -> String {
-        format!("{}/blobs/{}", self.prefix, hex::encode(blob_id))
+    /// Returns the S3 key prefix of every blob object of `blob_id`'s rows.
+    fn blob_dir(&self, blob_id: &[u8; 32]) -> String {
+        format!("{}/blobs/{}/", self.prefix, hex::encode(blob_id))
+    }
+
+    /// Returns the S3 key of the blob object holding the body of the row at
+    /// (`routing_id`, `blob_id`) of one generation.
+    fn blob_key(&self, routing_id: &[u8; 32], blob_id: &[u8; 32], generation: &str) -> String {
+        format!(
+            "{}{}/{generation}",
+            self.blob_dir(blob_id),
+            hex::encode(routing_id)
+        )
     }
 
     /// Returns the S3 key prefix of a routing id's index entries of one
@@ -408,7 +534,7 @@ impl S3BlobStore {
         )
     }
 
-    /// Returns the S3 key for a blob's routing index entry, under its
+    /// Returns the S3 key for a row's routing index entry, under its
     /// lifetime's class.
     fn routing_key(
         &self,
@@ -423,14 +549,26 @@ impl S3BlobStore {
         )
     }
 
-    /// Returns the S3 key for a blob's expiry index entry.
-    fn expiry_key(&self, expires_at: u64, blob_id: &[u8; 32]) -> String {
+    /// Returns the S3 key for a row's expiry index entry.
+    fn expiry_key(&self, expires_at: u64, blob_id: &[u8; 32], routing_id: &[u8; 32]) -> String {
         format!(
-            "{}/expiry/{:020}/{}",
+            "{}/expiry/{:020}/{}/{}",
             self.prefix,
             expires_at,
-            hex::encode(blob_id)
+            hex::encode(blob_id),
+            hex::encode(routing_id)
         )
+    }
+
+    /// Returns the S3 key prefix of every claims object of `blob_id`'s rows.
+    fn claims_dir(&self, blob_id: &[u8; 32]) -> String {
+        format!("{}/claims/{}/", self.prefix, hex::encode(blob_id))
+    }
+
+    /// Returns the S3 key of the claims object of the row at
+    /// (`routing_id`, `blob_id`).
+    fn claims_key(&self, routing_id: &[u8; 32], blob_id: &[u8; 32]) -> String {
+        format!("{}{}", self.claims_dir(blob_id), hex::encode(routing_id))
     }
 
     /// Returns the current timestamp from the injected clock.
@@ -473,23 +611,6 @@ impl S3BlobStore {
             .ok_or_else(|| StorageError::Internal(format!("missing metadata key: {key}")))
     }
 
-    /// Reconstructs a [`StoredBlob`] from S3 object body and metadata.
-    fn stored_blob_from_response(
-        metadata: &HashMap<String, String>,
-        body: Vec<u8>,
-    ) -> Result<StoredBlob, StorageError> {
-        let content_length = Some(body.len() as u64);
-        let meta = Self::metadata_from_response(metadata, content_length)?;
-        Ok(StoredBlob {
-            routing_id: meta.routing_id,
-            blob_id: meta.blob_id,
-            recipient_hint: meta.recipient_hint,
-            lifetime: meta.lifetime,
-            stored_at: meta.stored_at,
-            blob: body,
-        })
-    }
-
     /// Reconstructs [`BlobMetadata`] from S3 object metadata headers.
     fn metadata_from_response(
         metadata: &HashMap<String, String>,
@@ -525,39 +646,6 @@ impl S3BlobStore {
             .await
             .map_err(|e| StorageError::Internal(format!("S3 delete failed for {key}: {e}")))?;
         Ok(())
-    }
-
-    /// Fetches metadata (without body) for a blob from the primary key.
-    ///
-    /// Returns `None` if the object does not exist.
-    async fn head_blob(
-        &self,
-        blob_id: &[u8; 32],
-    ) -> Result<Option<HashMap<String, String>>, StorageError> {
-        let key = self.blob_key(blob_id);
-        match self
-            .client
-            .head_object()
-            .bucket(&self.bucket)
-            .key(&key)
-            .send()
-            .await
-        {
-            Ok(output) => {
-                let metadata = output.metadata().cloned().unwrap_or_default();
-                Ok(Some(metadata))
-            }
-            Err(e) => {
-                let service_err = e.into_service_error();
-                if service_err.is_not_found() {
-                    Ok(None)
-                } else {
-                    Err(StorageError::Internal(format!(
-                        "S3 head failed for {key}: {service_err}"
-                    )))
-                }
-            }
-        }
     }
 
     /// Fetches the metadata of an index object by key; `None` when it does
@@ -603,25 +691,111 @@ impl S3BlobStore {
         Ok(())
     }
 
-    /// The routing and expiry index keys of a blob stored with `meta`.
-    fn index_keys(&self, meta: &BlobMetadata) -> (String, Option<String>) {
+    /// The routing index key of a row described by `meta` when `row` holds
+    /// (a spent claims object has none), and its expiry index key when its
+    /// lifetime expires.
+    fn index_keys(&self, meta: &BlobMetadata, row: bool) -> (Option<String>, Option<String>) {
         (
-            self.routing_key(&meta.routing_id, meta.lifetime, &meta.blob_id),
+            row.then(|| self.routing_key(&meta.routing_id, meta.lifetime, &meta.blob_id)),
             meta.lifetime
                 .expires_at(meta.stored_at)
-                .map(|expires_at| self.expiry_key(expires_at, &meta.blob_id)),
+                .map(|expires_at| self.expiry_key(expires_at, &meta.blob_id, &meta.routing_id)),
         )
     }
 
-    /// Reads the metadata of the blob `blob_id` holds before an overwrite,
-    /// so the overwrite can delete its index objects.
+    /// Puts the routing index entry of the row `meta` describes when `row`
+    /// holds, and, for a TTL row, its expiry index entry. A spent claims
+    /// object keeps its expiry entry, so a purge deletes it once it expires.
+    async fn put_indexes(&self, meta: &BlobMetadata, row: bool) -> Result<(), StorageError> {
+        let (routing_key, expiry_key) = self.index_keys(meta, row);
+        if let Some(routing_key) = routing_key {
+            let mut routing_metadata = HashMap::new();
+            routing_metadata.insert("stored_at".to_owned(), meta.stored_at.to_string());
+            match meta.lifetime {
+                StoredLifetime::Retained {
+                    admission,
+                    branches,
+                } => {
+                    routing_metadata.insert(ADMISSION_KEY.to_owned(), admission.to_string());
+                    routing_metadata.insert(BRANCHES_KEY.to_owned(), branches.to_string());
+                }
+                StoredLifetime::Ttl(_) => {
+                    if let Some(expires_at) = meta.lifetime.expires_at(meta.stored_at) {
+                        routing_metadata.insert("expires_at".to_owned(), expires_at.to_string());
+                    }
+                }
+            }
+            self.put_index(&routing_key, routing_metadata).await?;
+        }
+        if let Some(expiry_key) = &expiry_key {
+            self.put_index(expiry_key, HashMap::new()).await?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the index entries of the claims object `removed`, then reads
+    /// the pair's claims object as it is now and puts its entries. An entry
+    /// key the current row shares with `removed` is put again after the
+    /// delete, so a concurrent store of the pair keeps its entries whichever
+    /// order the two writers run in (spec §17.7: an overwrite leaves no index
+    /// entry of the row it replaces).
+    async fn reindex_after_removal(&self, removed: &ClaimsObject) -> Result<(), StorageError> {
+        let keys = self.index_keys(&removed.meta, !removed.is_spent());
+        for key in <[Option<String>; 2]>::from(keys).into_iter().flatten() {
+            self.delete_object(&key).await?;
+        }
+        if let Some(current) = self
+            .read_claims_object(&removed.meta.routing_id, &removed.meta.blob_id)
+            .await?
+        {
+            self.put_indexes(&current.meta, !current.is_spent()).await?;
+        }
+        Ok(())
+    }
+
+    /// Puts the index entries of the row `written` describes, after the
+    /// claims object write that replaced `replaced`, and deletes the blob
+    /// object and every index entry of `replaced` the new row does not
+    /// reuse.
+    async fn settle_write(
+        &self,
+        written: &BlobMetadata,
+        replaced: Option<&ClaimsObject>,
+    ) -> Result<(), StorageError> {
+        match replaced {
+            Some(old) => {
+                self.delete_object(&self.blob_key(
+                    &old.meta.routing_id,
+                    &old.meta.blob_id,
+                    &old.generation,
+                ))
+                .await?;
+                self.reindex_after_removal(old).await
+            }
+            None => self.put_indexes(written, true).await,
+        }
+    }
+
+    /// Puts `body` as the blob object at `key`, with no condition: the key
+    /// names a fresh generation no other write uses.
+    async fn put_body(&self, key: &str, body: Vec<u8>) -> Result<(), StorageError> {
+        self.client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .body(ByteStream::from(body))
+            .send()
+            .await
+            .map_err(|e| StorageError::Internal(format!("S3 put blob failed for {key}: {e}")))?;
+        Ok(())
+    }
+
     /// Uploads `first` and the rest of `body` as one multipart upload under
     /// `key`, returning the byte count; on any failure the upload is aborted,
-    /// so the object under `key` is unchanged.
+    /// so no object is left under `key`.
     async fn put_multipart(
         &self,
         key: &str,
-        metadata: HashMap<String, String>,
         first: Vec<u8>,
         body: &mut BlobBodyStream,
     ) -> Result<u64, StorageError> {
@@ -630,7 +804,6 @@ impl S3BlobStore {
             .create_multipart_upload()
             .bucket(&self.bucket)
             .key(key)
-            .set_metadata(Some(metadata))
             .send()
             .await
             .map_err(|e| {
@@ -728,55 +901,6 @@ impl S3BlobStore {
         Ok(total)
     }
 
-    async fn replaced(&self, blob_id: &[u8; 32]) -> Result<Option<BlobMetadata>, StorageError> {
-        self.head_blob(blob_id)
-            .await?
-            .map(|metadata| Self::metadata_from_response(&metadata, None))
-            .transpose()
-    }
-
-    /// Puts the routing index entry of the blob `meta` describes and, for a
-    /// TTL blob, its expiry index entry; then deletes every index object of
-    /// the blob it `replaced` that the new blob does not reuse (spec §17.7:
-    /// an overwrite leaves no index entry of the blob it replaces).
-    async fn write_indexes(
-        &self,
-        meta: &BlobMetadata,
-        replaced: Option<BlobMetadata>,
-    ) -> Result<(), StorageError> {
-        let (routing_key, expiry_key) = self.index_keys(meta);
-        let mut routing_metadata = HashMap::new();
-        routing_metadata.insert("stored_at".to_owned(), meta.stored_at.to_string());
-        match meta.lifetime {
-            StoredLifetime::Retained {
-                admission,
-                branches,
-            } => {
-                routing_metadata.insert(ADMISSION_KEY.to_owned(), admission.to_string());
-                routing_metadata.insert(BRANCHES_KEY.to_owned(), branches.to_string());
-            }
-            StoredLifetime::Ttl(_) => {
-                if let Some(expires_at) = meta.lifetime.expires_at(meta.stored_at) {
-                    routing_metadata.insert("expires_at".to_owned(), expires_at.to_string());
-                }
-            }
-        }
-        self.put_index(&routing_key, routing_metadata).await?;
-        if let Some(expiry_key) = &expiry_key {
-            self.put_index(expiry_key, HashMap::new()).await?;
-        }
-        if let Some(previous) = replaced {
-            let (old_routing, old_expiry) = self.index_keys(&previous);
-            if old_routing != routing_key {
-                self.delete_object(&old_routing).await?;
-            }
-            if let Some(old_expiry) = old_expiry.filter(|old| Some(old) != expiry_key.as_ref()) {
-                self.delete_object(&old_expiry).await?;
-            }
-        }
-        Ok(())
-    }
-
     /// Lists every key under `prefix`, following continuation tokens.
     async fn list_keys(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
         let mut keys = Vec::new();
@@ -808,8 +932,408 @@ impl S3BlobStore {
         Ok(keys)
     }
 
-    /// The `blob_id` an index key under `prefix` names.
-    fn blob_id_under(prefix: &str, key: &str) -> Result<[u8; 32], StorageError> {
+    /// The routing ids of every claims object of `blob_id`.
+    async fn routing_ids_of(&self, blob_id: &[u8; 32]) -> Result<Vec<[u8; 32]>, StorageError> {
+        let prefix = self.claims_dir(blob_id);
+        self.list_keys(&prefix)
+            .await?
+            .iter()
+            .map(|key| Self::id_under(&prefix, key))
+            .collect()
+    }
+
+    /// Reads the claims object of the row at (`routing_id`, `blob_id`);
+    /// `None` when there is none.
+    async fn read_claims_object(
+        &self,
+        routing_id: &[u8; 32],
+        blob_id: &[u8; 32],
+    ) -> Result<Option<ClaimsObject>, StorageError> {
+        let key = self.claims_key(routing_id, blob_id);
+        let Some(output) = self.get_object(&key).await? else {
+            return Ok(None);
+        };
+        let e_tag = output
+            .e_tag()
+            .ok_or_else(|| StorageError::Internal(format!("S3 object {key} carries no ETag")))?
+            .to_owned();
+        let metadata = output.metadata().cloned().unwrap_or_default();
+        let generation = Self::require_metadata(&metadata, GENERATION_KEY)?.to_owned();
+        let claimed = metadata.get(CLAIMED_KEY).map(String::as_str) == Some(RETAIN_VALUE);
+        let meta = Self::metadata_from_response(&metadata, None)?;
+        if meta.routing_id != *routing_id || meta.blob_id != *blob_id {
+            return Err(StorageError::Internal(format!(
+                "S3 claims object {key} names another row"
+            )));
+        }
+        let body = output
+            .body
+            .collect()
+            .await
+            .map_err(|e| StorageError::Internal(format!("S3 body read failed for {key}: {e}")))?
+            .into_bytes();
+        let claims = body
+            .get(CLAIMS_NONCE_LEN..)
+            .map(<[u8]>::as_chunks::<32>)
+            .filter(|(_, rest)| rest.is_empty())
+            .ok_or_else(|| {
+                StorageError::Internal(format!(
+                    "S3 claims object {key} holds {} bytes, not {CLAIMS_NONCE_LEN} and whole claims",
+                    body.len()
+                ))
+            })?
+            .0
+            .to_vec();
+        Ok(Some(ClaimsObject {
+            meta,
+            generation,
+            claimed,
+            claims,
+            e_tag,
+        }))
+    }
+
+    /// Writes the claims object of the row `meta` describes, naming
+    /// `generation` and holding `claims`, on the condition that the object's
+    /// `ETag` is still `expected` (or that no object exists, for `None`).
+    /// `false` when the condition failed and nothing was written.
+    async fn put_claims(
+        &self,
+        meta: &BlobMetadata,
+        generation: &str,
+        claimed: bool,
+        claims: &[[u8; 32]],
+        expected: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let mut body = vec![0_u8; CLAIMS_NONCE_LEN];
+        rand::thread_rng().fill_bytes(&mut body);
+        body.extend_from_slice(&claims.concat());
+        self.put_claims_body(meta, generation, claimed, body, expected)
+            .await
+    }
+
+    /// Sends the conditional write of [`Self::put_claims`] with `body`, the
+    /// fresh nonce and the claims. A lost condition whose re-read finds
+    /// exactly `body` is this call's own write: the SDK retried a request
+    /// whose first attempt landed but whose answer was lost, and the retry
+    /// met the object that attempt wrote. The nonce makes `body` unique to
+    /// this call, so no other writer's object reads as it.
+    async fn put_claims_body(
+        &self,
+        meta: &BlobMetadata,
+        generation: &str,
+        claimed: bool,
+        body: Vec<u8>,
+        expected: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let key = self.claims_key(&meta.routing_id, &meta.blob_id);
+        let request = self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .body(ByteStream::from(body.clone()))
+            .set_metadata(Some(claims_metadata(meta, generation, claimed)));
+        let request = match expected {
+            Some(e_tag) => request.if_match(e_tag),
+            None => request.if_none_match("*"),
+        };
+        match request.send().await {
+            Ok(_) => Ok(true),
+            Err(e) if lost_condition(&e) => self.holds_exactly(&key, &body).await,
+            Err(e) => Err(StorageError::Internal(format!(
+                "S3 conditional put failed for {key}: {}",
+                aws_sdk_s3::error::DisplayErrorContext(&e)
+            ))),
+        }
+    }
+
+    /// Whether the object at `key` holds exactly `body`.
+    async fn holds_exactly(&self, key: &str, body: &[u8]) -> Result<bool, StorageError> {
+        let Some(output) = self.get_object(key).await? else {
+            return Ok(false);
+        };
+        let held = output
+            .body
+            .collect()
+            .await
+            .map_err(|e| StorageError::Internal(format!("S3 body read failed for {key}: {e}")))?
+            .into_bytes();
+        Ok(held.as_ref() == body)
+    }
+
+    /// Deletes the claims object `held` on the condition that it is still the
+    /// object read; `false` when it changed or is gone.
+    async fn delete_claims_object(&self, held: &ClaimsObject) -> Result<bool, StorageError> {
+        let key = self.claims_key(&held.meta.routing_id, &held.meta.blob_id);
+        match self
+            .client
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .if_match(&held.e_tag)
+            .send()
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(e)
+                if lost_condition(&e)
+                    || e.raw_response().map(|r| r.status().as_u16()) == Some(404) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(StorageError::Internal(format!(
+                "S3 conditional delete failed for {key}: {}",
+                aws_sdk_s3::error::DisplayErrorContext(&e)
+            ))),
+        }
+    }
+
+    /// Gets the object at `key`; `None` when it does not exist.
+    async fn get_object(
+        &self,
+        key: &str,
+    ) -> Result<Option<aws_sdk_s3::operation::get_object::GetObjectOutput>, StorageError> {
+        match self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+        {
+            Ok(output) => Ok(Some(output)),
+            Err(e) => {
+                let service_err = e.into_service_error();
+                if service_err.is_no_such_key() {
+                    Ok(None)
+                } else {
+                    Err(StorageError::Internal(format!(
+                        "S3 get failed for {key}: {service_err}"
+                    )))
+                }
+            }
+        }
+    }
+
+    /// Reads the body of the row `held` names; `None` when its blob object
+    /// is gone, which happens only after a concurrent write replaced or
+    /// removed the row.
+    async fn read_body(&self, held: &ClaimsObject) -> Result<Option<Vec<u8>>, StorageError> {
+        let key = self.blob_key(&held.meta.routing_id, &held.meta.blob_id, &held.generation);
+        let Some(output) = self.get_object(&key).await? else {
+            return Ok(None);
+        };
+        let body = output
+            .body
+            .collect()
+            .await
+            .map_err(|e| StorageError::Internal(format!("S3 body read failed for {key}: {e}")))?
+            .into_bytes()
+            .to_vec();
+        Ok(Some(body))
+    }
+
+    /// The live rows of `blob_id`, as their claims objects.
+    async fn live_rows(&self, blob_id: &[u8; 32]) -> Result<Vec<ClaimsObject>, StorageError> {
+        let now = self.now();
+        let mut rows = Vec::new();
+        for routing_id in self.routing_ids_of(blob_id).await? {
+            if let Some(held) = self
+                .read_claims_object(&routing_id, blob_id)
+                .await?
+                .filter(|held| held.is_live(now))
+            {
+                rows.push(held);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Removes the live row [`chosen_row`] picks from `rows` and returns it.
+    fn take_chosen(rows: &mut Vec<ClaimsObject>) -> Option<ClaimsObject> {
+        let picks: Vec<StoredBlob> = rows.iter().map(|held| held.row(Vec::new())).collect();
+        let chosen = chosen_row(&picks)?.routing_id;
+        let at = rows
+            .iter()
+            .position(|held| held.meta.routing_id == chosen)?;
+        Some(rows.swap_remove(at))
+    }
+
+    /// Writes the claims object of a new row with no claim, naming the
+    /// blob object of `generation` the caller has written, over whatever
+    /// claims object the pair holds; then removes the row it replaced. On
+    /// contention the blob object is deleted and the error returned.
+    async fn commit_unclaimed(
+        &self,
+        meta: &BlobMetadata,
+        generation: &str,
+    ) -> Result<(), StorageError> {
+        for _ in 0..CLAIM_ATTEMPTS {
+            let replaced = self
+                .read_claims_object(&meta.routing_id, &meta.blob_id)
+                .await?;
+            if self
+                .put_claims(
+                    meta,
+                    generation,
+                    false,
+                    &[],
+                    replaced.as_ref().map(|old| old.e_tag.as_str()),
+                )
+                .await?
+            {
+                return self.settle_write(meta, replaced.as_ref()).await;
+            }
+        }
+        self.delete_object(&self.blob_key(&meta.routing_id, &meta.blob_id, generation))
+            .await?;
+        Err(self.claim_contention(&meta.routing_id, &meta.blob_id))
+    }
+
+    /// One attempt of [`BlobStorage::store_claimed`] of the row `meta`
+    /// describes, whose `stored_at` is the attempt's clock: `None` when a
+    /// conditional write lost, or the held row's blob object vanished, and
+    /// the attempt must read again. `uploaded` is the generation of the blob
+    /// object this call has written for a new row, written on the first
+    /// attempt that needs it and taken when a claims object names it.
+    async fn claim_attempt(
+        &self,
+        meta: &BlobMetadata,
+        blob: &[u8],
+        claim: [u8; 32],
+        uploaded: &mut Option<String>,
+    ) -> Result<Option<ClaimedStore>, StorageError> {
+        let held = self
+            .read_claims_object(&meta.routing_id, &meta.blob_id)
+            .await?;
+        if let Some(current) = held.as_ref().filter(|held| held.is_live(meta.stored_at)) {
+            // The body is read before the claims object is written, so an
+            // `If-Match` that lands proves the body belongs to the row.
+            let Some(body) = self.read_body(current).await? else {
+                return Ok(None);
+            };
+            let row = current.row(body);
+            if !current.accepts_claims() || current.claims.is_empty() {
+                return Ok(Some(ClaimedStore::Unclaimable(row)));
+            }
+            if current.claims.len() >= MAX_DELETE_CLAIMS || current.claims.contains(&claim) {
+                return Ok(Some(ClaimedStore::Unchanged(row)));
+            }
+            let mut claims = current.claims.clone();
+            claims.push(claim);
+            let added = self
+                .put_claims(
+                    &current.meta,
+                    &current.generation,
+                    true,
+                    &claims,
+                    Some(&current.e_tag),
+                )
+                .await?;
+            return Ok(added.then_some(ClaimedStore::Added(row)));
+        }
+        // No live row: store one with the claim. The blob object goes up
+        // first under its own generation, so the claims object that makes
+        // the row visible names a body that exists and carries the claim.
+        let generation = if let Some(generation) = uploaded {
+            generation.clone()
+        } else {
+            let generation = fresh_generation();
+            self.put_body(
+                &self.blob_key(&meta.routing_id, &meta.blob_id, &generation),
+                blob.to_vec(),
+            )
+            .await?;
+            *uploaded = Some(generation.clone());
+            generation
+        };
+        if !self
+            .put_claims(
+                meta,
+                &generation,
+                true,
+                &[claim],
+                held.as_ref().map(|old| old.e_tag.as_str()),
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        *uploaded = None;
+        self.settle_write(meta, held.as_ref()).await?;
+        Ok(Some(ClaimedStore::Stored(StoredBlob {
+            routing_id: meta.routing_id,
+            blob_id: meta.blob_id,
+            recipient_hint: meta.recipient_hint,
+            lifetime: meta.lifetime,
+            stored_at: meta.stored_at,
+            blob: blob.to_vec(),
+        })))
+    }
+
+    /// Redeems `claim` against the row at (`routing_id`, `blob_id`).
+    async fn redeem_at(
+        &self,
+        routing_id: &[u8; 32],
+        blob_id: &[u8; 32],
+        claim: &[u8; 32],
+    ) -> Result<ClaimRedemption, StorageError> {
+        for _ in 0..CLAIM_ATTEMPTS {
+            let now = self.now();
+            let Some(current) = self
+                .read_claims_object(routing_id, blob_id)
+                .await?
+                .filter(|held| held.is_live(now) && held.accepts_claims())
+            else {
+                return Ok(ClaimRedemption::NoMatch);
+            };
+            let mut claims = current.claims.clone();
+            let Some(at) = claims.iter().position(|held| held == claim) else {
+                return Ok(ClaimRedemption::NoMatch);
+            };
+            claims.remove(at);
+            // The conditional write is the redemption: of two that read the
+            // same claims, one write lands and the other reads again.
+            if !self
+                .put_claims(
+                    &current.meta,
+                    &current.generation,
+                    true,
+                    &claims,
+                    Some(&current.e_tag),
+                )
+                .await?
+            {
+                continue;
+            }
+            if !claims.is_empty() {
+                return Ok(ClaimRedemption::Removed);
+            }
+            // The write left this generation's claims object with no claim,
+            // so from it on no reader sees the row and no PUBLISH adds a
+            // claim to it; a PUBLISH at the pair stores a new generation
+            // whose blob object has another key. Deleting this generation's
+            // blob object therefore deletes no row a claim still holds.
+            self.delete_object(&self.blob_key(routing_id, blob_id, &current.generation))
+                .await?;
+            self.reindex_after_removal(&current).await?;
+            return Ok(ClaimRedemption::Deleted);
+        }
+        Err(self.claim_contention(routing_id, blob_id))
+    }
+
+    /// The error a claims object change reports after [`CLAIM_ATTEMPTS`]
+    /// lost conditional writes.
+    fn claim_contention(&self, routing_id: &[u8; 32], blob_id: &[u8; 32]) -> StorageError {
+        StorageError::Internal(format!(
+            "S3 claims object {} lost {CLAIM_ATTEMPTS} conditional writes in a row",
+            self.claims_key(routing_id, blob_id)
+        ))
+    }
+
+    /// The 32-byte id an index key under `prefix` names.
+    fn id_under(prefix: &str, key: &str) -> Result<[u8; 32], StorageError> {
         let hex_id = key.strip_prefix(prefix).ok_or_else(|| {
             StorageError::Internal(format!("index key {key} is not under {prefix}"))
         })?;
@@ -827,90 +1351,85 @@ impl BlobStorage for S3BlobStore {
         lifetime: StoredLifetime,
         blob: Vec<u8>,
     ) -> Result<StoredBlob, StorageError> {
-        let stored_at = self.now();
-        let metadata = object_metadata(routing_id, blob_id, recipient_hint, lifetime, stored_at);
-
-        let replaced = self.replaced(&blob_id).await?;
-
-        // 1. Put primary blob object with content and metadata.
-        let blob_key = self.blob_key(&blob_id);
-        self.client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(&blob_key)
-            .body(ByteStream::from(blob.clone()))
-            .set_metadata(Some(metadata))
-            .send()
-            .await
-            .map_err(|e| {
-                StorageError::Internal(format!("S3 put blob failed for {blob_key}: {e}"))
-            })?;
-
-        // 2. Put the index entries and delete the replaced blob's.
         let meta = BlobMetadata {
             routing_id,
             blob_id,
             recipient_hint,
             lifetime,
-            stored_at,
+            stored_at: self.now(),
             content_length: None,
         };
-        self.write_indexes(&meta, replaced).await?;
-
+        let generation = fresh_generation();
+        self.put_body(
+            &self.blob_key(&routing_id, &blob_id, &generation),
+            blob.clone(),
+        )
+        .await?;
+        self.commit_unclaimed(&meta, &generation).await?;
         Ok(StoredBlob {
             routing_id,
             blob_id,
             recipient_hint,
             lifetime,
-            stored_at,
+            stored_at: meta.stored_at,
             blob,
         })
     }
 
-    async fn get(&self, blob_id: &[u8; 32]) -> Result<Option<StoredBlob>, StorageError> {
-        let key = self.blob_key(blob_id);
-
-        let output = match self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(&key)
-            .send()
-            .await
-        {
-            Ok(output) => output,
-            Err(e) => {
-                let service_err = e.into_service_error();
-                if service_err.is_no_such_key() {
-                    return Ok(None);
+    async fn store_claimed(
+        &self,
+        routing_id: [u8; 32],
+        blob_id: [u8; 32],
+        recipient_hint: Option<[u8; 32]>,
+        ttl: u32,
+        blob: Vec<u8>,
+        claim: [u8; 32],
+    ) -> Result<ClaimedStore, StorageError> {
+        let mut uploaded = None;
+        let mut outcome = Err(self.claim_contention(&routing_id, &blob_id));
+        for _ in 0..CLAIM_ATTEMPTS {
+            // The row a new store writes, stamped at this attempt's clock.
+            let meta = BlobMetadata {
+                routing_id,
+                blob_id,
+                recipient_hint,
+                lifetime: StoredLifetime::Ttl(ttl),
+                stored_at: self.now(),
+                content_length: None,
+            };
+            match self.claim_attempt(&meta, &blob, claim, &mut uploaded).await {
+                Ok(None) => {}
+                Ok(Some(claimed)) => {
+                    outcome = Ok(claimed);
+                    break;
                 }
-                return Err(StorageError::Internal(format!(
-                    "S3 get failed for {key}: {service_err}"
-                )));
+                Err(e) => {
+                    outcome = Err(e);
+                    break;
+                }
             }
-        };
-
-        let metadata = output.metadata().cloned().unwrap_or_default();
-
-        let body = output
-            .body
-            .collect()
-            .await
-            .map_err(|e| StorageError::Internal(format!("S3 body read failed for {key}: {e}")))?
-            .into_bytes()
-            .to_vec();
-
-        let stored_blob = Self::stored_blob_from_response(&metadata, body)?;
-
-        // Check expiry: if the blob has expired, return None.
-        if stored_blob
-            .lifetime
-            .expired(stored_blob.stored_at, self.now())
-        {
-            return Ok(None);
         }
+        // A blob object this call wrote and no claims object names is
+        // removed; the outcome stands whether or not the removal succeeds.
+        if let Some(generation) = uploaded {
+            let key = self.blob_key(&routing_id, &blob_id, &generation);
+            if let Err(e) = self.delete_object(&key).await {
+                tracing::warn!(key, error = %e, "S3 unused blob object was not removed");
+            }
+        }
+        outcome
+    }
 
-        Ok(Some(stored_blob))
+    async fn get(&self, blob_id: &[u8; 32]) -> Result<Option<StoredBlob>, StorageError> {
+        let mut rows = self.live_rows(blob_id).await?;
+        // A row whose blob object a concurrent write removed is passed over
+        // for the next row the order picks.
+        while let Some(held) = Self::take_chosen(&mut rows) {
+            if let Some(body) = self.read_body(&held).await? {
+                return Ok(Some(held.row(body)));
+            }
+        }
+        Ok(None)
     }
 
     async fn query(
@@ -928,7 +1447,7 @@ impl BlobStorage for S3BlobStore {
         for segment in filter_segments(filter) {
             let prefix = self.routing_class_prefix(routing_id, segment);
             for key in self.list_keys(&prefix).await? {
-                let blob_id = Self::blob_id_under(&prefix, &key)?;
+                let blob_id = Self::id_under(&prefix, &key)?;
                 // An entry deleted between the list and the head is skipped.
                 let Some(metadata) = self.head_index(&key).await? else {
                     continue;
@@ -946,88 +1465,129 @@ impl BlobStorage for S3BlobStore {
         }
         candidates.sort_unstable();
 
-        // Pass two reads bodies in query order until the limit fills. A blob
-        // whose own metadata no longer matches the entry (an overwrite that
-        // stopped before deleting its old index entries) is skipped, so a
-        // stale entry costs one read and never a wrong answer.
+        // Pass two reads the row's claims object, then its body, in query
+        // order until the limit fills. A row whose claims object no longer
+        // matches the entry (a write that stopped before settling its index
+        // entries, or a row since removed) is skipped, so a stale entry
+        // costs one read and never a wrong answer.
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut results = Vec::with_capacity(candidates.len().min(limit));
         for (stored_at, blob_id) in candidates {
             if results.len() >= limit {
                 break;
             }
-            let Some(stored) = self.get(&blob_id).await? else {
+            let Some(held) = self
+                .read_claims_object(routing_id, &blob_id)
+                .await?
+                .filter(|held| {
+                    held.is_live(now)
+                        && held.meta.stored_at == stored_at
+                        && filter.admits(held.meta.lifetime)
+                })
+            else {
                 continue;
             };
-            if stored.routing_id == *routing_id
-                && stored.stored_at == stored_at
-                && filter.admits(stored.lifetime)
-            {
-                results.push(stored);
+            if let Some(body) = self.read_body(&held).await? {
+                results.push(held.row(body));
             }
         }
         Ok(results)
     }
 
     async fn delete(&self, blob_id: &[u8; 32]) -> Result<bool, StorageError> {
-        // First, read the blob metadata to get routing_id and expires_at
-        // for cleaning up secondary indices.
-        let Some(metadata) = self.head_blob(blob_id).await? else {
-            return Ok(false);
-        };
-
-        let routing_id = Self::parse_hex_32(Self::require_metadata(&metadata, "routing_id")?)?;
-        let lifetime = lifetime_from_metadata(&metadata)?;
-        let stored_at = Self::parse_u64(Self::require_metadata(&metadata, "stored_at")?)?;
-
-        // Delete the blob, its routing index entry, and a TTL blob's expiry
-        // index entry (a retained blob has none).
-        let blob_key = self.blob_key(blob_id);
-        let routing_key = self.routing_key(&routing_id, lifetime, blob_id);
-
-        self.delete_object(&blob_key).await?;
-        self.delete_object(&routing_key).await?;
-        if let Some(expires_at) = lifetime.expires_at(stored_at) {
-            self.delete_object(&self.expiry_key(expires_at, blob_id))
+        let mut found = false;
+        for routing_id in self.routing_ids_of(blob_id).await? {
+            let Some(held) = self.read_claims_object(&routing_id, blob_id).await? else {
+                continue;
+            };
+            // The claims object goes first, so no reader sees the row once
+            // its blob object starts to go.
+            self.delete_object(&self.claims_key(&routing_id, blob_id))
                 .await?;
+            self.delete_object(&self.blob_key(&routing_id, blob_id, &held.generation))
+                .await?;
+            self.reindex_after_removal(&held).await?;
+            found |= !held.is_spent();
         }
+        Ok(found)
+    }
 
-        Ok(true)
+    async fn redeem_delete_claim(
+        &self,
+        blob_id: &[u8; 32],
+        claim: &[u8; 32],
+    ) -> Result<ClaimRedemption, StorageError> {
+        let mut outcome = ClaimRedemption::NoMatch;
+        for routing_id in self.routing_ids_of(blob_id).await? {
+            match self.redeem_at(&routing_id, blob_id, claim).await? {
+                ClaimRedemption::NoMatch => {}
+                ClaimRedemption::Removed => {
+                    if outcome == ClaimRedemption::NoMatch {
+                        outcome = ClaimRedemption::Removed;
+                    }
+                }
+                ClaimRedemption::Deleted => outcome = ClaimRedemption::Deleted,
+            }
+        }
+        Ok(outcome)
+    }
+
+    async fn delete_claims(
+        &self,
+        routing_id: &[u8; 32],
+        blob_id: &[u8; 32],
+    ) -> Result<Vec<[u8; 32]>, StorageError> {
+        let now = self.now();
+        Ok(self
+            .read_claims_object(routing_id, blob_id)
+            .await?
+            .filter(|held| held.is_live(now) && held.accepts_claims())
+            .map(|held| held.claims)
+            .unwrap_or_default())
     }
 
     async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
-        let Some(mut metadata) = self.head_blob(blob_id).await? else {
-            return Ok(false);
-        };
-        let lifetime = lifetime_from_metadata(&metadata)?;
-        let StoredLifetime::Retained { admission, .. } = lifetime else {
-            return Ok(false);
-        };
-        let rewritten = StoredLifetime::Retained {
-            admission,
-            branches,
-        };
-        let stored_at = Self::parse_u64(Self::require_metadata(&metadata, "stored_at")?)?;
-        insert_lifetime_metadata(&mut metadata, rewritten, stored_at);
-        // The object copies onto itself with its metadata replaced, so the
-        // body never leaves the store; then the routing index entry, an empty
-        // object, is put again with the new mark.
-        let blob_key = self.blob_key(blob_id);
-        self.client
-            .copy_object()
-            .bucket(&self.bucket)
-            .key(&blob_key)
-            .copy_source(format!("{}/{blob_key}", self.bucket))
-            .metadata_directive(aws_sdk_s3::types::MetadataDirective::Replace)
-            .set_metadata(Some(metadata.clone()))
-            .send()
-            .await
-            .map_err(|e| {
-                StorageError::Internal(format!("S3 metadata rewrite failed for {blob_key}: {e}"))
-            })?;
-        let meta = Self::metadata_from_response(&metadata, None)?;
-        self.write_indexes(&meta, None).await?;
-        Ok(true)
+        let mut set = false;
+        for routing_id in self.routing_ids_of(blob_id).await? {
+            let mut attempts = 0;
+            loop {
+                let Some(held) = self.read_claims_object(&routing_id, blob_id).await? else {
+                    break;
+                };
+                let StoredLifetime::Retained { admission, .. } = held.meta.lifetime else {
+                    break;
+                };
+                let meta = BlobMetadata {
+                    lifetime: StoredLifetime::Retained {
+                        admission,
+                        branches,
+                    },
+                    ..held.meta.clone()
+                };
+                // The claims object is rewritten with its generation, so the
+                // body never moves; then the routing index entry, an empty
+                // object, is put again with the new mark.
+                if self
+                    .put_claims(
+                        &meta,
+                        &held.generation,
+                        held.claimed,
+                        &held.claims,
+                        Some(&held.e_tag),
+                    )
+                    .await?
+                {
+                    self.put_indexes(&meta, true).await?;
+                    set = true;
+                    break;
+                }
+                attempts += 1;
+                if attempts >= CLAIM_ATTEMPTS {
+                    return Err(self.claim_contention(&routing_id, blob_id));
+                }
+            }
+        }
+        Ok(set)
     }
 
     async fn purge_expired(&self) -> Result<usize, StorageError> {
@@ -1041,65 +1601,59 @@ impl BlobStorage for S3BlobStore {
             let suffix = key.strip_prefix(&prefix).ok_or_else(|| {
                 StorageError::Internal(format!("expiry key {key} is not under {prefix}"))
             })?;
-            let (expires_at, blob_hex) = suffix
-                .split_once('/')
-                .ok_or_else(|| StorageError::Internal(format!("expiry key {key} names no blob")))?;
+            let mut parts = suffix.split('/');
+            let (Some(expires_at), Some(blob_hex), Some(routing_hex), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return Err(StorageError::Internal(format!(
+                    "expiry key {key} names no row"
+                )));
+            };
             let expires_at = Self::parse_u64(expires_at)?;
             if expires_at > now {
                 break;
             }
             let blob_id = Self::parse_hex_32(blob_hex)?;
+            let routing_id = Self::parse_hex_32(routing_hex)?;
 
-            // The entry is stale unless the blob it names still expires at
-            // this second: a deleted blob, a retained overwrite, or a TTL
+            // The entry is stale unless the row it names still expires at
+            // this second: a deleted row, a retained overwrite, or a TTL
             // overwrite with another expiry. A stale entry is deleted and the
-            // blob is left alone.
-            let current = self.replaced(&blob_id).await?;
-            let due = current
-                .as_ref()
-                .filter(|meta| meta.lifetime.expires_at(meta.stored_at) == Some(expires_at));
-            if let Some(meta) = due {
-                self.delete_object(&self.blob_key(&blob_id)).await?;
-                self.delete_object(&self.routing_key(&meta.routing_id, meta.lifetime, &blob_id))
-                    .await?;
+            // row is left alone. The delete of a due claims object is
+            // conditional on the object read, so a store of the pair since
+            // then keeps its row.
+            let due = self
+                .read_claims_object(&routing_id, &blob_id)
+                .await?
+                .filter(|held| {
+                    held.meta.lifetime.expires_at(held.meta.stored_at) == Some(expires_at)
+                });
+            let Some(held) = due else {
+                self.delete_object(&key).await?;
+                continue;
+            };
+            if !self.delete_claims_object(&held).await? {
+                self.delete_object(&key).await?;
+                continue;
+            }
+            self.delete_object(&self.blob_key(&routing_id, &blob_id, &held.generation))
+                .await?;
+            // Deletes this expiry entry with the row's routing entry.
+            self.reindex_after_removal(&held).await?;
+            if !held.is_spent() {
                 purged = purged.saturating_add(1);
             }
-            self.delete_object(&key).await?;
         }
         Ok(purged)
     }
 
     async fn count(&self) -> Result<usize, StorageError> {
-        let prefix = format!("{}/blobs/", self.prefix);
-        let mut total: usize = 0;
-        let mut continuation_token: Option<String> = None;
-
-        loop {
-            let mut request = self
-                .client
-                .list_objects_v2()
-                .bucket(&self.bucket)
-                .prefix(&prefix);
-
-            if let Some(token) = &continuation_token {
-                request = request.continuation_token(token);
-            }
-
-            let output = request
-                .send()
-                .await
-                .map_err(|e| StorageError::Internal(format!("S3 list failed for count: {e}")))?;
-
-            total += output.contents().len();
-
-            if output.is_truncated() == Some(true) {
-                continuation_token = output.next_continuation_token().map(String::from);
-            } else {
-                break;
-            }
-        }
-
-        Ok(total)
+        // Every row holds one blob object, and every write removes the blob
+        // object of the row it replaced.
+        Ok(self
+            .list_keys(&format!("{}/blobs/", self.prefix))
+            .await?
+            .len())
     }
 
     /// Streams the body to S3 holding at most one part in memory: a body
@@ -1117,29 +1671,18 @@ impl BlobStorage for S3BlobStore {
         mut body: BlobBodyStream,
     ) -> Result<BlobMetadata, StorageError> {
         let stored_at = self.now();
-        let metadata = object_metadata(routing_id, blob_id, recipient_hint, lifetime, stored_at);
-        let replaced = self.replaced(&blob_id).await?;
-        let key = self.blob_key(&blob_id);
+        let generation = fresh_generation();
+        let key = self.blob_key(&routing_id, &blob_id, &generation);
         let first_capacity = content_length
             .and_then(|len| usize::try_from(len).ok())
             .map_or(0, |len| len.min(PART_SIZE));
         let mut first = Vec::with_capacity(first_capacity);
         let total = if fill_part(&mut body, &mut first).await? {
             let total = first.len() as u64;
-            self.client
-                .put_object()
-                .bucket(&self.bucket)
-                .key(&key)
-                .body(ByteStream::from(first))
-                .set_metadata(Some(metadata))
-                .send()
-                .await
-                .map_err(|e| {
-                    StorageError::Internal(format!("S3 streaming put failed for {key}: {e}"))
-                })?;
+            self.put_body(&key, first).await?;
             total
         } else {
-            self.put_multipart(&key, metadata, first, &mut body).await?
+            self.put_multipart(&key, first, &mut body).await?
         };
         let meta = BlobMetadata {
             routing_id,
@@ -1149,7 +1692,7 @@ impl BlobStorage for S3BlobStore {
             stored_at,
             content_length: Some(total),
         };
-        self.write_indexes(&meta, replaced).await?;
+        self.commit_unclaimed(&meta, &generation).await?;
         Ok(meta)
     }
 
@@ -1159,54 +1702,36 @@ impl BlobStorage for S3BlobStore {
     ) -> Result<Option<(BlobMetadata, BlobBodyStream)>, StorageError> {
         use futures::stream::unfold;
 
-        let key = self.blob_key(blob_id);
+        let mut rows = self.live_rows(blob_id).await?;
+        // A row whose blob object a concurrent write removed is passed over
+        // for the next row the order picks.
+        while let Some(held) = Self::take_chosen(&mut rows) {
+            let key = self.blob_key(&held.meta.routing_id, blob_id, &held.generation);
+            let Some(output) = self.get_object(&key).await? else {
+                continue;
+            };
+            let meta = BlobMetadata {
+                content_length: output.content_length().and_then(|l| u64::try_from(l).ok()),
+                ..held.meta
+            };
 
-        let output = match self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(&key)
-            .send()
-            .await
-        {
-            Ok(output) => output,
-            Err(e) => {
-                let service_err = e.into_service_error();
-                if service_err.is_no_such_key() {
-                    return Ok(None);
+            // Stream the S3 body directly without collecting to Vec<u8>.
+            // Wrap ByteStream in Option so the stream terminates on error
+            // (returning None from the unfold closure).
+            let body: BlobBodyStream = Box::pin(unfold(Some(output.body), |state| async move {
+                let mut byte_stream = state?;
+                match byte_stream.next().await {
+                    Some(Ok(bytes)) => Some((Ok(bytes), Some(byte_stream))),
+                    Some(Err(e)) => Some((
+                        Err(StorageError::Internal(format!("S3 body read error: {e}"))),
+                        None, // terminate stream after error
+                    )),
+                    None => None,
                 }
-                return Err(StorageError::Internal(format!(
-                    "S3 get failed for {key}: {service_err}"
-                )));
-            }
-        };
-
-        let metadata = output.metadata().cloned().unwrap_or_default();
-        let s3_content_length = output.content_length().and_then(|l| u64::try_from(l).ok());
-
-        let meta = Self::metadata_from_response(&metadata, s3_content_length)?;
-
-        // Check expiry.
-        if meta.lifetime.expired(meta.stored_at, self.now()) {
-            return Ok(None);
+            }));
+            return Ok(Some((meta, body)));
         }
-
-        // Stream the S3 body directly without collecting to Vec<u8>.
-        // Wrap ByteStream in Option so the stream terminates on error (returning
-        // None from the unfold closure).
-        let body: BlobBodyStream = Box::pin(unfold(Some(output.body), |state| async move {
-            let mut byte_stream = state?;
-            match byte_stream.next().await {
-                Some(Ok(bytes)) => Some((Ok(bytes), Some(byte_stream))),
-                Some(Err(e)) => Some((
-                    Err(StorageError::Internal(format!("S3 body read error: {e}"))),
-                    None, // terminate stream after error
-                )),
-                None => None,
-            }
-        }));
-
-        Ok(Some((meta, body)))
+        Ok(None)
     }
 }
 
@@ -1321,6 +1846,58 @@ mod tests {
         S3BlobStore::open_with_endpoint(&test_bucket(), &test_prefix(), &test_endpoint(), clock)
             .await
             .expect("failed to create S3BlobStore")
+    }
+
+    /// A conditional claims write that the SDK retries after its first
+    /// attempt landed meets the object that attempt wrote and loses its
+    /// condition; it still counts as this call's write, while the same lost
+    /// condition over another writer's bytes does not.
+    #[tokio::test]
+    async fn a_retried_claims_write_that_landed_counts_as_written() {
+        let (clock, _time) = test_clock(1_000_000);
+        let store = test_store(clock).await;
+        let meta = BlobMetadata {
+            routing_id: [0xA1; 32],
+            blob_id: [0xB1; 32],
+            recipient_hint: None,
+            lifetime: StoredLifetime::Ttl(60),
+            stored_at: 1_000_000,
+            content_length: Some(0),
+        };
+        let generation = fresh_generation();
+        let mut body = vec![0x5A; CLAIMS_NONCE_LEN];
+        body.extend_from_slice(&[0xC1; 32]);
+        assert!(
+            store
+                .put_claims_body(&meta, &generation, true, body.clone(), None)
+                .await
+                .unwrap(),
+            "the first attempt lands"
+        );
+        // The retry sends the same bytes on the same condition, which the
+        // object the first attempt wrote now fails.
+        assert!(
+            store
+                .put_claims_body(&meta, &generation, true, body.clone(), None)
+                .await
+                .unwrap(),
+            "a retry that meets its own write counts as written"
+        );
+        let mut other = vec![0xA5; CLAIMS_NONCE_LEN];
+        other.extend_from_slice(&[0xC1; 32]);
+        assert!(
+            !store
+                .put_claims_body(&meta, &generation, true, other, None)
+                .await
+                .unwrap(),
+            "a lost condition over another write's bytes is lost"
+        );
+        let held = store
+            .read_claims_object(&meta.routing_id, &meta.blob_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.claims, vec![[0xC1; 32]]);
     }
 
     #[tokio::test]
@@ -1680,63 +2257,65 @@ mod tests {
         store.list_keys(prefix).await.unwrap()
     }
 
-    /// §17.7: a TTL blob overwritten at another routing id as a retained
-    /// record leaves neither its routing object nor its expiry object, and
-    /// a TTL overwrite under another TTL leaves only the new expiry object.
+    /// §17.7: a TTL overwrite of a pair under another TTL leaves only the
+    /// new expiry object and one blob object, and a retained overwrite of
+    /// the pair leaves neither its TTL routing object nor an expiry object.
     #[tokio::test]
-    async fn overwrite_deletes_the_replaced_blobs_index_objects() {
+    async fn overwrite_deletes_the_replaced_rows_objects() {
         let (clock, time) = test_clock(1_000_000);
         let store = test_store(clock).await;
-        let (first, second) = ([0xA1; 32], [0xA2; 32]);
+        let routing_id = [0xA1; 32];
         let data = vec![0xA1; 4];
         let blob_id = make_blob_id(&data);
         let expiry = expiry_list_prefix(&store.prefix);
+        let retained = StoredLifetime::Retained {
+            admission: 0,
+            branches: 0,
+        };
 
         store
-            .store(first, blob_id, None, StoredLifetime::Ttl(10), data.clone())
+            .store(
+                routing_id,
+                blob_id,
+                None,
+                StoredLifetime::Ttl(10),
+                data.clone(),
+            )
             .await
             .unwrap();
         time.store(1_000_005, Ordering::SeqCst);
         store
-            .store(first, blob_id, None, StoredLifetime::Ttl(60), data.clone())
+            .store(
+                routing_id,
+                blob_id,
+                None,
+                StoredLifetime::Ttl(60),
+                data.clone(),
+            )
             .await
             .unwrap();
         assert_eq!(
             keys_under(&store, &expiry).await,
-            vec![store.expiry_key(1_000_065, &blob_id)],
+            vec![store.expiry_key(1_000_065, &blob_id, &routing_id)],
             "the TTL overwrite leaves only its own expiry object",
         );
+        assert_eq!(keys_under(&store, &store.blob_dir(&blob_id)).await.len(), 1);
 
         store
-            .store(
-                second,
-                blob_id,
-                None,
-                StoredLifetime::Retained {
-                    admission: 0,
-                    branches: 0,
-                },
-                data,
-            )
+            .store(routing_id, blob_id, None, retained, data)
             .await
             .unwrap();
         assert!(
-            keys_under(&store, &store.routing_class_prefix(&first, "t"))
+            keys_under(&store, &store.routing_class_prefix(&routing_id, "t"))
                 .await
                 .is_empty()
         );
         assert!(keys_under(&store, &expiry).await.is_empty());
         assert_eq!(
-            keys_under(&store, &store.routing_class_prefix(&second, "r")).await,
-            vec![store.routing_key(
-                &second,
-                StoredLifetime::Retained {
-                    admission: 0,
-                    branches: 0
-                },
-                &blob_id
-            )],
+            keys_under(&store, &store.routing_class_prefix(&routing_id, "r")).await,
+            vec![store.routing_key(&routing_id, retained, &blob_id)],
         );
+        assert_eq!(keys_under(&store, &store.blob_dir(&blob_id)).await.len(), 1);
     }
 
     /// Purge re-reads the blob an expiry object names: a stale expiry object
@@ -1777,7 +2356,10 @@ mod tests {
         // Index objects an older write would have left behind.
         for blob_id in [&retained_id, &restored_id] {
             store
-                .put_index(&store.expiry_key(1_000_010, blob_id), HashMap::new())
+                .put_index(
+                    &store.expiry_key(1_000_010, blob_id, &routing_id),
+                    HashMap::new(),
+                )
                 .await
                 .unwrap();
         }
@@ -1788,7 +2370,7 @@ mod tests {
         assert!(store.get(&restored_id).await.unwrap().is_some());
         assert_eq!(
             keys_under(&store, &expiry_list_prefix(&store.prefix)).await,
-            vec![store.expiry_key(1_003_600, &restored_id)],
+            vec![store.expiry_key(1_003_600, &restored_id, &routing_id)],
             "purge deletes the stale objects and keeps the live one",
         );
     }
@@ -2109,19 +2691,20 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        let key = store.blob_key(&blob_id);
+        let dir = store.blob_dir(&blob_id);
+        assert!(keys_under(&store, &dir).await.is_empty());
         let open = store
             .client
             .list_multipart_uploads()
             .bucket(&store.bucket)
-            .prefix(&key)
+            .prefix(&dir)
             .send()
             .await
             .unwrap();
         assert!(
             open.uploads()
                 .iter()
-                .all(|upload| upload.key() != Some(key.as_str())),
+                .all(|upload| !upload.key().is_some_and(|key| key.starts_with(&dir))),
             "the failed upload is aborted, not left open: {:?}",
             open.uploads()
         );

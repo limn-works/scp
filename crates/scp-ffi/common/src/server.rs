@@ -1808,7 +1808,7 @@ mod tests {
                 scp_relay_client::PublishTtl::of::<3600>(),
             ),
             blob: vec![1],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         ws.send(Message::Binary(publish.to_bytes().unwrap()))
@@ -2089,7 +2089,7 @@ mod tests {
     impl StorageOwningInstance {
         fn new(storage: Arc<SqliteStorage>) -> Self {
             Self {
-                core: CoreFields::new(),
+                core: CoreFields::new(crate::bridge_instance::tests::test_delete_tokens()),
                 storage,
                 node: Arc::new(std::sync::Mutex::new(None)),
                 node_stopped_before_close: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -3020,7 +3020,10 @@ mod tests {
 
     #[tokio::test]
     async fn wire_binds_a_supervisor_attached_before_the_node_start() {
-        let core = CoreFields::with_supervisor(crate::bridge_instance::tests::test_supervisor());
+        let core = CoreFields::with_supervisor(
+            crate::bridge_instance::tests::test_supervisor(),
+            crate::bridge_instance::tests::test_delete_tokens(),
+        );
         let node = registered_node(&core).await;
 
         wire_supervisor_to_node(&core, &node, &node.internal_relay_url(), |_| {})
@@ -3041,7 +3044,7 @@ mod tests {
     /// before it returns `Ok`.
     #[tokio::test]
     async fn wire_binds_a_supervisor_attached_by_a_racing_local_transport() {
-        let core = CoreFields::new();
+        let core = CoreFields::new(crate::bridge_instance::tests::test_delete_tokens());
         let node = registered_node(&core).await;
 
         wire_supervisor_to_node(&core, &node, &node.internal_relay_url(), |_| {
@@ -3060,7 +3063,10 @@ mod tests {
 
     #[tokio::test]
     async fn stop_node_restores_displaced_provider_and_manager_and_restart_binds_again() {
-        let core = CoreFields::with_supervisor(crate::bridge_instance::tests::test_supervisor());
+        let core = CoreFields::with_supervisor(
+            crate::bridge_instance::tests::test_supervisor(),
+            crate::bridge_instance::tests::test_delete_tokens(),
+        );
         let first = registered_node(&core).await;
         wire_supervisor_to_node(&core, &first, &first.internal_relay_url(), |_| {})
             .await
@@ -3093,7 +3099,10 @@ mod tests {
 
     #[tokio::test]
     async fn wire_fails_closed_while_a_running_node_holds_the_binding() {
-        let core = CoreFields::with_supervisor(crate::bridge_instance::tests::test_supervisor());
+        let core = CoreFields::with_supervisor(
+            crate::bridge_instance::tests::test_supervisor(),
+            crate::bridge_instance::tests::test_delete_tokens(),
+        );
         let first = registered_node(&core).await;
         wire_supervisor_to_node(&core, &first, &first.internal_relay_url(), |_| {})
             .await
@@ -3125,7 +3134,10 @@ mod tests {
 
     #[tokio::test]
     async fn stale_binding_of_a_shut_down_node_is_reclaimed() {
-        let core = CoreFields::with_supervisor(crate::bridge_instance::tests::test_supervisor());
+        let core = CoreFields::with_supervisor(
+            crate::bridge_instance::tests::test_supervisor(),
+            crate::bridge_instance::tests::test_delete_tokens(),
+        );
         let first = registered_node(&core).await;
         wire_supervisor_to_node(&core, &first, &first.internal_relay_url(), |_| {})
             .await
@@ -3158,7 +3170,10 @@ mod tests {
     /// not the rebuilt manager of the stopped node.
     #[tokio::test]
     async fn stale_binding_reclaim_recognises_a_manager_a_resume_rebuilt() {
-        let core = CoreFields::with_supervisor(crate::bridge_instance::tests::test_supervisor());
+        let core = CoreFields::with_supervisor(
+            crate::bridge_instance::tests::test_supervisor(),
+            crate::bridge_instance::tests::test_delete_tokens(),
+        );
         let first = registered_node(&core).await;
         wire_supervisor_to_node(&core, &first, &first.internal_relay_url(), |_| {})
             .await
@@ -3226,7 +3241,7 @@ mod tests {
 
     #[tokio::test]
     async fn wire_fails_closed_when_no_supervisor_attaches() {
-        let core = CoreFields::new();
+        let core = CoreFields::new(crate::bridge_instance::tests::test_delete_tokens());
         let node = registered_node(&core).await;
 
         let err = wire_supervisor_to_node(&core, &node, &node.internal_relay_url(), |_| {})
@@ -3247,7 +3262,10 @@ mod tests {
 
     #[tokio::test]
     async fn stop_node_of_an_unbound_node_leaves_the_binding() {
-        let core = CoreFields::with_supervisor(crate::bridge_instance::tests::test_supervisor());
+        let core = CoreFields::with_supervisor(
+            crate::bridge_instance::tests::test_supervisor(),
+            crate::bridge_instance::tests::test_delete_tokens(),
+        );
         let bound = registered_node(&core).await;
         wire_supervisor_to_node(&core, &bound, &bound.internal_relay_url(), |_| {})
             .await

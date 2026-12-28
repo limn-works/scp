@@ -57,9 +57,29 @@ pub enum QuicClientFrame {
         /// How long (seconds) the relay should store this blob.
         blob_ttl: u32,
 
+        /// `SHA-256("scp-relay-delete-v1:" || blob_id || delete_token)`, the
+        /// delete claim the publisher holds the token of (ADR-004 operation
+        /// 1).
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "byte_array_32_opt"
+        )]
+        delete_token_hash: Option<[u8; 32]>,
+
         /// The opaque blob content.
         #[serde(with = "serde_bytes")]
         blob: Vec<u8>,
+    },
+
+    /// Delete a blob under a proof (ADR-004 operation 5).
+    #[serde(rename = "DELETE")]
+    Delete {
+        /// The token pair or the write-key pair, on the wire as the four
+        /// optional ADR-004 fields, exactly as
+        /// [`ClientMessage::Delete`](scp_relay_client::ClientMessage::Delete).
+        #[serde(flatten)]
+        proof: scp_relay_client::DeleteProof,
     },
 
     /// Subscribe to blobs for a routing ID.
@@ -335,12 +355,65 @@ pub fn decode_client_frame(payload: &[u8]) -> Result<QuicClientFrame, TransportE
 mod tests {
     use super::*;
 
+    /// The QUIC binding's DELETE frame round-trips each proof, and its
+    /// bytes decode as the ADR-004 `ClientMessage::Delete` with the same
+    /// proof. Fails if the frame renamed or nested a proof field.
+    #[test]
+    fn delete_frame_carries_the_adr_004_proof() {
+        for proof in [
+            scp_relay_client::DeleteProof::Token {
+                blob_id: [1; 32],
+                delete_token: [2; 32],
+            },
+            scp_relay_client::DeleteProof::WriteKey {
+                routing_id: [3; 32],
+                write_key: [4; 32],
+            },
+        ] {
+            let frame = QuicClientFrame::Delete { proof };
+            let encoded = encode_client_frame(&frame).unwrap();
+            let (_, payload) = decode_frame_from_buf(&encoded).unwrap().unwrap();
+            assert_eq!(decode_client_frame(&payload).unwrap(), frame);
+            assert_eq!(
+                scp_relay_client::ClientMessage::from_bytes(&payload).unwrap(),
+                scp_relay_client::ClientMessage::Delete {
+                    ref_id: None,
+                    proof
+                }
+            );
+        }
+    }
+
+    /// A PUBLISH frame's `delete_token_hash` round-trips and decodes as the
+    /// ADR-004 field. Fails if the field were dropped or renamed.
+    #[test]
+    fn publish_frame_carries_the_delete_token_hash() {
+        let frame = QuicClientFrame::Publish {
+            routing_id: [0xAA; 32],
+            recipient_hint: None,
+            blob_ttl: 3600,
+            delete_token_hash: Some([0xDD; 32]),
+            blob: vec![0x01],
+        };
+        let encoded = encode_client_frame(&frame).unwrap();
+        let (_, payload) = decode_frame_from_buf(&encoded).unwrap().unwrap();
+        assert_eq!(decode_client_frame(&payload).unwrap(), frame);
+        let scp_relay_client::ClientMessage::Publish {
+            delete_token_hash, ..
+        } = scp_relay_client::ClientMessage::from_bytes(&payload).unwrap()
+        else {
+            panic!("a PUBLISH");
+        };
+        assert_eq!(delete_token_hash, Some([0xDD; 32]));
+    }
+
     #[test]
     fn encode_decode_publish_frame_roundtrip() {
         let frame = QuicClientFrame::Publish {
             routing_id: [0xAA; 32],
             recipient_hint: None,
             blob_ttl: 3600,
+            delete_token_hash: None,
             blob: vec![0x01, 0x02, 0x03],
         };
         let encoded = encode_client_frame(&frame).unwrap();
@@ -461,6 +534,7 @@ mod tests {
             routing_id: [0x11; 32],
             recipient_hint: Some([0x22; 32]),
             blob_ttl: 7200,
+            delete_token_hash: None,
             blob: vec![0xAA; 100],
         };
         let encoded = encode_client_frame(&frame).unwrap();

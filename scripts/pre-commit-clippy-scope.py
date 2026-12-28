@@ -44,6 +44,10 @@ edit that breaks a dependent's build or lints still fails before merge. Measurem
 nightly compiler, so the hook does not lint it; the script names each such `.rs` path on
 stderr.
 
+With `--member-rust-files` the script prints, NUL-separated, the changed `.rs` paths a
+workspace member holds and no cargo argument; the hook's format step reads that list. It
+prints `--workspace` alone when a changed path needs a whole-workspace lint.
+
 The script reads the member directories from `cargo metadata --format-version 1 --no-deps`,
 or from the file `--metadata` names. It exits nonzero when cargo metadata fails, so the hook
 fails instead of linting nothing.
@@ -161,6 +165,14 @@ def select(paths: list[str], metadata: dict, features: list[str]) -> list[str]:
     return args
 
 
+def member_rust_files(paths: list[str], metadata: dict) -> list[str]:
+    """Return the changed `.rs` paths a member holds, or `--workspace` for a full-run path."""
+    if "--workspace" in select(paths, metadata, []):
+        return ["--workspace"]
+    dirs = member_dirs(metadata)
+    return sorted({p for p in paths if p.endswith(".rs") and owning_member(p, dirs)})
+
+
 def workspace_args(features: list[str]) -> list[str]:
     args = ["--workspace"]
     if features:
@@ -177,6 +189,11 @@ def main() -> int:
     )
     parser.add_argument(
         "--metadata", help="read this cargo metadata JSON file instead of running cargo"
+    )
+    parser.add_argument(
+        "--member-rust-files",
+        action="store_true",
+        help="print the changed .rs files workspace members hold, NUL-separated",
     )
     args = parser.parse_args()
     paths = [os.fsdecode(p) for p in sys.stdin.buffer.read().split(b"\0") if p]
@@ -195,6 +212,10 @@ def main() -> int:
             if any(lints_everything(p) for p in paths)
             else load_metadata(args.metadata)
         )
+        if args.member_rust_files:
+            files = member_rust_files(paths, metadata)
+            sys.stdout.buffer.write(b"".join(os.fsencode(f) + b"\0" for f in files))
+            return 0
         cargo_args = select(paths, metadata, features)
     except (ScopeError, OSError, KeyError, ValueError) as err:
         print(f"clippy scope: {err}", file=sys.stderr)
