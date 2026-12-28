@@ -396,6 +396,20 @@ jobs:
       # below lists.
       sqlite-exit: ${{ (steps.filter.outputs.sqlite-exit == 'true' || steps.filter.outputs.toolchain == 'true') && steps.untested.outputs.changes != '[]' }}
     steps:
+      # The checkout then fetches what changed since the copy, in about a third of the time.
+      # .github/workflows/docs-checks-setup.yml saves it on `main`, and the checkout fetches
+      # everything when there is none. For the jobs a docs-only change waits for.
+      - &job-start
+        name: Restore a recent copy of the repository
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            .git
+            ${{ runner.temp }}/docs-checks
+          key: job-start-${{ github.run_id }}
+          restore-keys: job-start-
       - &bounded-git
         name: Bound the checkout's git fetch
         shell: bash
@@ -925,6 +939,7 @@ jobs:
     # Both steps may fail without failing the job, because GitHub would then skip every job
     # that needs it, and those compile every crate when they are given no snapshot.
     steps:
+      - *job-start
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         continue-on-error: true
@@ -2403,6 +2418,7 @@ jobs:
       # `true` when the Rust tests that read prose passed here, so no job has to compile them.
       passed: ${{ steps.checks.outputs.passed }}
     steps:
+      - *job-start
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -2418,6 +2434,8 @@ jobs:
         run: |
           grep -qF 'Integration checklist (MANDATORY' AGENTS.md || { echo "AGENTS.md lost 'Integration checklist (MANDATORY'"; exit 1; }
           grep -qF 'NEVER modify enforcement files' AGENTS.md || { echo "AGENTS.md lost 'NEVER modify enforcement files'"; exit 1; }
+      # `[FILE …]` names every prose file a check reads. A change that edits prose and none of
+      # them cannot turn that check red, and leaves it out: scripts/ci-parallel.py.
       # A self-test runs before the scan it guards: it plants what the scan has to report, so
       # a green scan means it read the tree and not that it can no longer fail. In order:
       #   check-doc-citations       every `§N.M` citation in the artifacts that tell an agent
@@ -2453,9 +2471,9 @@ jobs:
           python3.12 scripts/ci-parallel.py \
             'python3.12 scripts/check-doc-citations.py --self-test; python3.12 scripts/check-doc-citations.py' \
             'python3.12 scripts/check-doc-includes.py --self-test; python3.12 scripts/check-doc-includes.py' \
-            'python3.12 scripts/check-test-vectors-p256.py --self-test --scan' \
-            'python3.12 scripts/check-sdk-coverage.py' \
-            'python3.12 scripts/check-call-invariants.py' \
+            '[.docs/specs/25-test-vectors.md] python3.12 scripts/check-test-vectors-p256.py --self-test --scan' \
+            '[.docs/standards/sdk-capability-matrix.json] python3.12 scripts/check-sdk-coverage.py' \
+            '[.docs/standards/sdk-capability-matrix.json .docs/standards/call-invariants-baseline.json] python3.12 scripts/check-call-invariants.py' \
             'bash scripts/check-agent-verdict-criterion.sh; bash scripts/tests/agent-verdict-criterion/run-tests.sh' \
             'bash scripts/check-noop-spelling.sh --self-test; bash scripts/check-noop-spelling.sh' \
             'bash scripts/check-toolchain-wiring.sh' \
@@ -7578,7 +7596,7 @@ jobs:
           version: "3.12"
       # Pinned to a compatible range so a breaking upstream release cannot red
       # one required status check, matching a pytest pin in sdk-coverage-selftest.
-      - run: pip install --require-hashes -r .github/requirements/pyyaml.txt
+      - run: pip install --require-hashes -r .github/requirements/docs-checks.txt # ci-parallel runs checks that import these
       - run: bash scripts/tests/ci-gate/run-tests.sh --group rest
       # A ci-gate assertion pins every release.yml job that uploads a
       # `-signed` artifact — sign-apple, sign-windows and sign-maven — to
