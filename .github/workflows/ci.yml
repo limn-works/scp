@@ -908,7 +908,7 @@ jobs:
       actions: read
       pull-requests: read
     outputs:
-      # The artifact id of each snapshot, as JSON by where it was built and snapshot name.
+      # Where each snapshot is, as JSON by snapshot name and where it was built.
       found: ${{ steps.locate.outputs.found }}
     # Both steps may fail without failing the job, because GitHub would then skip every job
     # that needs it, and those compile every crate when they are given no snapshot.
@@ -922,7 +922,17 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: echo "found=$(scripts/ci-crate-snapshot.py locate)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "found=$(scripts/ci-crate-snapshot.py locate)" >> "$GITHUB_OUTPUT"
+          if [ -f "$RUNNER_TEMP/crate-archive-links.json" ]; then echo "asked=true" >> "$GITHUB_OUTPUT"; fi
+      # About one run in ten asks for the storage URLs, and the others take them from here.
+      - if: steps.locate.outputs.asked == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: crate-archive-links
+          path: ${{runner.temp}}/crate-archive-links.json
+          retention-days: 1
 
   # ── Error codes ───────────────────────────────────────────────────
   error-codes:
