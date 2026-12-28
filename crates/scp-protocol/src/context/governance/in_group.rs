@@ -13,11 +13,12 @@
 
 use scp_crypto::SignatureContext;
 use scp_crypto::composite::{CompositePublicKey, verify};
-use scp_did::DID;
+use scp_did::{DID, Identifier};
 
 use crate::context::governance::ProposalId;
 use crate::context::governance::wire::{
-    LeafPreimage, LeafSignature, ProposalRecord, VoteChoice, VoteRecord, leaf_key_hash,
+    ApprovalRecord, LeafPreimage, LeafSignature, ProposalRecord, VoteChoice, VoteRecord,
+    leaf_key_hash,
 };
 use crate::context::tree_key::{HeldRef, LeafMaps, TreeKeyError, current_leaf_in_group};
 
@@ -39,6 +40,7 @@ use crate::context::tree_key::{HeldRef, LeafMaps, TreeKeyError, current_leaf_in_
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedVote {
     proposal_id: ProposalId,
+    voter_identifier: Identifier,
     voter: DID,
     vote: VoteChoice,
     signature: LeafSignature,
@@ -54,6 +56,26 @@ impl VerifiedVote {
     #[must_use]
     pub const fn voter(&self) -> &DID {
         &self.voter
+    }
+
+    /// The voter's identifier, as the vote record names it.
+    #[must_use]
+    pub const fn voter_identifier(&self) -> &Identifier {
+        &self.voter_identifier
+    }
+
+    /// The approval record a Commit carries for this vote, built from the
+    /// fields this verdict holds and never from a decoded copy
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1, "Votes beside
+    /// the block"); `None` for a `Reject` or `Withdraw`.
+    #[must_use]
+    pub fn approval(&self) -> Option<ApprovalRecord> {
+        (self.vote == VoteChoice::Approve).then(|| ApprovalRecord {
+            voter_did: self.voter_identifier,
+            leaf_key_hash: self.leaf_key_hash,
+            expires_epoch: self.expires_epoch,
+            signature: self.signature.clone(),
+        })
     }
 
     /// The proposal the vote was verified for.
@@ -173,6 +195,7 @@ pub fn verify_vote_in_group(
     )?;
     Ok(VerifiedVote {
         proposal_id: *proposal_id,
+        voter_identifier: record.voter_did,
         voter: DID::from(record.voter_did.to_string()),
         vote: record.vote,
         signature: record.signature.clone(),
