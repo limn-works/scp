@@ -650,12 +650,21 @@ final class OutletErrorRedactionAndKeyTests: XCTestCase, OutletErrorFixtureReadi
             }
             let error = try XCTUnwrap(thrown as? ScpError, "\(String(describing: thrown))")
             assertSameCase(error, as: refusal, withMessage: redacted)
+            // Swift errors chain only through the bridged NSError's user info:
+            // the thrown error carries no underlying error holding the bridge text.
+            let bridged = error as NSError
+            XCTAssertNil(bridged.userInfo[NSUnderlyingErrorKey])
+            var dumped = ""
+            dump(error, to: &dumped)
             let surfaces = [
                 String(describing: error),
                 String(reflecting: error),
                 error.localizedDescription,
-                "\(error)"
-            ]
+                "\(error)",
+                dumped,
+                String(describing: bridged.userInfo),
+                bridged.debugDescription
+            ] + Mirror(reflecting: error).children.map { String(describing: $0.value) }
             for surface in surfaces {
                 XCTAssertFalse(surface.contains("did:key:"), surface)
                 XCTAssertFalse(surface.contains("z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH"), surface)

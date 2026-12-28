@@ -122,9 +122,10 @@ def _bridge_exception(code: str, wire_class: str, slug: str) -> _NativeContextEr
 
 def _native_outlet_exception(code: str, bridge_text: str) -> _NativeContextError:
     """The exception the PyO3 bridge raises for an outlet error whose bridge
-    text is ``bridge_text``: ``ScpPyError::ContextError`` displayed as
-    ``[<code>] context error: <bridge text>``."""
-    return _NativeContextError(f"[{code}] context error: {bridge_text}")
+    text is ``bridge_text``: the fixture's ``bridge_envelopes.pyo3`` text,
+    which the PyO3 bridge's Rust test asserts byte for byte."""
+    envelope: str = _FIXTURE_FILE["bridge_envelopes"]["pyo3"]
+    return _NativeContextError(envelope.replace("{code}", code).replace("{message}", bridge_text))
 
 
 def _native_saga_terminal(name: str, formatted: str, code: str, datum: object) -> Exception:

@@ -82,6 +82,7 @@ private fun contextIdOf(byte: String): String = byte.repeat(32)
 
 /** A DID the redactor removes, as a 13013 saga refusal message carries the caller's DID. */
 private const val CALLER_DID = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH"
+private const val OWNER_EMAIL = "alice@example.com"
 
 private fun JsonObject.withJson(
     key: String,
@@ -488,24 +489,41 @@ class OutletErrorRedactionTest {
             else -> emptyList()
         }
 
-    /** Every text a caller can read from [error] or its cause chain. */
-    private fun publicSurfaces(error: Throwable): List<String> =
-        generateSequence(error) { it.cause }
-            .flatMap { link ->
-                generatedFields(link) + listOfNotNull(link.message, link.localizedMessage, link.toString())
+    /**
+     * Every text a caller or a logger can read from [error]: each field,
+     * message and `toString` of [error] and of every exception reachable
+     * through its causes and suppressed exceptions, and the printed stack
+     * trace, which prints all of them.
+     */
+    private fun publicSurfaces(error: Throwable): List<String> {
+        val reachable = mutableListOf<Throwable>()
+        val pending = ArrayDeque(listOf(error))
+        while (pending.isNotEmpty()) {
+            val link = pending.removeFirst()
+            if (reachable.none { it === link }) {
+                reachable += link
+                link.cause?.let(pending::add)
+                pending.addAll(link.suppressed)
             }
-            .toList()
+        }
+        return reachable.flatMap { link ->
+            generatedFields(link) + listOfNotNull(link.message, link.localizedMessage, link.toString())
+        } + error.stackTraceToString()
+    }
 
     @Test
     fun `a saga terminal whose message carries a DID holds no DID on any public surface`() {
         runTest {
-            val message = "[SCP-SAGA-13013] proof re-bound to caller_did '$CALLER_DID' failed: bad audience"
+            val message = "[SCP-SAGA-13013] proof re-bound to caller_did '$CALLER_DID' failed: owner $OWNER_EMAIL"
             val terminals: List<ScpException> =
                 listOf(
                     ScpException.SagaAborted(msg = message, code = "SCP-SAGA-13013", retryAfterMs = 1500uL),
                     ScpException.SagaNeedsRepair(msg = message, code = "SCP-SAGA-13065", sagaId = "saga-7"),
                     ScpException.SagaBusy(msg = message, code = "SCP-SAGA-13066", contendedContext = "ctx-shared"),
-                    ScpException.Outlet(msg = "outlet stream closed for $CALLER_DID", code = "SCP-OUTLET-6100"),
+                    ScpException.Outlet(
+                        msg = "outlet stream closed for $CALLER_DID ($OWNER_EMAIL)",
+                        code = "SCP-OUTLET-6100",
+                    ),
                 )
             for (terminal in terminals) {
                 val bound = BoundNamespace(OutletRecordingNativeScp(failure = terminal))
@@ -517,15 +535,20 @@ class OutletErrorRedactionTest {
                 // The code and every field other than the message reach the caller unchanged.
                 assertEquals(generatedFields(terminal).drop(2), generatedFields(raised).drop(2))
                 assertEquals(generatedFields(terminal).first(), generatedFields(raised).first())
+                // The bridge error, which holds the unredacted text, is neither
+                // the cause nor a suppressed exception of the raised error.
+                assertNull(raised.cause, terminal.javaClass.simpleName)
+                assertTrue(raised.suppressed.isEmpty(), terminal.javaClass.simpleName)
                 for (surface in publicSurfaces(raised)) {
                     assertFalse(surface.contains("did:"), "${terminal.javaClass.simpleName} printed $surface")
+                    assertFalse(surface.contains(OWNER_EMAIL), "${terminal.javaClass.simpleName} printed $surface")
                 }
                 assertTrue(raised.message.orEmpty().contains(PII_REDACTED), raised.message)
             }
             val aborted = assertIs<ScpException.SagaAborted>(redactedBridgeError(terminals.first()))
             assertEquals(1500uL, aborted.retryAfterMs)
             assertEquals(
-                "[SCP-SAGA-13013] proof re-bound to caller_did '[redacted]' failed: bad audience",
+                "[SCP-SAGA-13013] proof re-bound to caller_did '[redacted]' failed: owner [redacted]",
                 aborted.msg,
             )
         }

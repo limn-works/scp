@@ -1618,18 +1618,23 @@ def _coded_bridge_error(exc: Exception) -> ScpError:
     return sdk_cls(message, code=code)
 
 
-def _bridge_cause(exc: BaseException) -> BaseException:
-    """Return the exception a translated bridge error chains to.
+def _bridge_cause(exc: BaseException) -> BaseException | None:
+    """Return the exception a translated bridge error chains to, or ``None``.
 
     ``exc`` is what a wrapper's ``except`` caught. An SDK :class:`ScpError`
-    that :mod:`scp_sdk._extension` translated already chains to the native
-    exception, so its ``__cause__`` is returned and a wrapper's
-    ``raise ... from _bridge_cause(exc)`` keeps that chain instead of making
-    the error its own cause; any other exception is returned as it is.
+    that :mod:`scp_sdk._extension` translated already carries the chain it
+    may keep, so its ``__cause__`` is returned (``None`` when it has none) and
+    a wrapper's ``raise ... from _bridge_cause(exc)`` keeps that chain instead
+    of making the error its own cause. Any other exception is returned only
+    when its text and every argument hold no email and no DID; otherwise
+    ``None``, because the SDK error redacts that text and a cause holding it
+    would print it in every traceback (``.docs/standards/sdk-common.md``,
+    outlet error contract).
     """
-    if isinstance(exc, ScpError) and exc.__cause__ is not None:
+    if isinstance(exc, ScpError):
         return exc.__cause__
-    return exc
+    texts = (str(exc), *map(str, exc.args))
+    return exc if all(redact_pii(text) == text for text in texts) else None
 
 
 def _native_error_to_sdk(exc: Exception) -> ScpError:

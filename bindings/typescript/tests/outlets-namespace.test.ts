@@ -420,6 +420,47 @@ describe("ctx.outlets", () => {
     ]);
   });
 
+  it("a saga refusal whose bridge text holds a DID and an email reaches the caller with neither anywhere on the error", async () => {
+    const did = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+    const email = "alice@example.com";
+    const texts = [
+      `[SCP-SAGA-13013] saga aborted: caller_did '${did}' by ${email} (retry_after_ms=null)`,
+      `[SCP-OUTLET-6110] outlet error: refused ${did} owned by ${email}`,
+    ];
+    for (const text of texts) {
+      native.__stub("outletInvokeCrossContextSaga", async () => {
+        throw new Error(text);
+      });
+      let refused: unknown;
+      try {
+        await ctx.outlets.invokeCrossContextSaga(sagaOptions());
+      } catch (e) {
+        refused = e;
+      }
+      expect(refused).toBeInstanceOf(OutletError);
+      const err = refused as Error;
+      // The bridge error, which holds the unredacted text, is not the cause.
+      expect([text, err.cause]).toEqual([text, undefined]);
+      const printed = [
+        err.message,
+        String(err),
+        err.stack ?? "",
+        Bun.inspect(err),
+        JSON.stringify(err),
+        ...Object.getOwnPropertyNames(err).map((key) =>
+          String((err as unknown as Record<string, unknown>)[key]),
+        ),
+      ];
+      for (const surface of printed) {
+        expect([text, surface.includes("did:key:"), surface.includes(email)]).toEqual([
+          text,
+          false,
+          false,
+        ]);
+      }
+    }
+  });
+
   it("invokeCrossContextStreamingSaga opens with one bridge call on first drain, with the source handle, target id and bound DID", async () => {
     native.__stub("outletStreamingSagaOpen", async () => "saga-2");
     native.__stub("outletStreamingSagaPollNext", async () => null);

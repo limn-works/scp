@@ -664,6 +664,7 @@ interface FixtureFile {
   supplementary: FixtureEntry[];
   malformed_descriptor: (FixtureEntry & { rule: string })[];
   bridge_messages: BridgeMessageEntry[];
+  bridge_envelopes: { napi: string; pyo3: string };
 }
 
 /**
@@ -683,6 +684,17 @@ function parseLossless(text: string): unknown {
 }
 
 const FIXTURE_FILE = parseLossless(readFileSync(OUTLET_FIXTURES, "utf8")) as FixtureFile;
+
+/**
+ * The text the napi bridge raises for an outlet error with `code` and
+ * `message`: the fixture's `bridge_envelopes.napi`, which the napi bridge's
+ * Rust test asserts byte for byte.
+ */
+function napiRaised(code: string, message: string): Error {
+  return new Error(
+    FIXTURE_FILE.bridge_envelopes.napi.replace("{code}", code).replace("{message}", message),
+  );
+}
 
 /** The fixture keys that mark an entry and are not descriptor fields. */
 const MARKER_KEYS = new Set(["name", "malformed", "supplementary", "rule"]);
@@ -886,10 +898,10 @@ function expectFieldsAbsent(label: string, err: OutletError): void {
 describe("outlet bridge errors map to their spec 05 §5.4.4 class", () => {
   it("builds the class type for every fixture's code and slug", () => {
     for (const entry of FIXTURE_FILE.fixtures) {
-      // The napi-rs render: `[{code}] outlet error: {message}` around the
-      // Rust `ContextError::Outlet` display `[{code}] {class}: {slug}`.
+      // The napi envelope around the Rust `ContextError::Outlet` display
+      // `[{code}] {class}: {slug}`.
       const err = mapBridgeError(
-        new Error(`[${entry.code}] outlet error: [${entry.code}] ${entry.class}: ${entry.slug}`),
+        napiRaised(entry.code, `[${entry.code}] ${entry.class}: ${entry.slug}`),
       );
       expectClass(err, entry.class);
       const classified = err as ClassifiedOutletError;
@@ -904,8 +916,7 @@ describe("outlet bridge errors map to their spec 05 §5.4.4 class", () => {
 
   it("maps every bridge_messages entry as the napi bridge raises it", () => {
     for (const entry of FIXTURE_FILE.bridge_messages) {
-      // `ScpNapiError::Outlet` renders `[{code}] outlet error: {message}`.
-      const err = mapBridgeError(new Error(`[${entry.code}] outlet error: ${entry.message}`));
+      const err = mapBridgeError(napiRaised(entry.code, entry.message));
       expect([entry.name, (err as ScpError).code]).toEqual([entry.name, entry.code]);
       if (entry.class === null) {
         expect([entry.name, err.constructor]).toEqual([entry.name, OutletError]);
