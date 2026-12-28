@@ -19,7 +19,6 @@ use scp_protocol::context::roles::ContextRoleState;
 use scp_protocol::economy::antispam::VelocityRollbackToken;
 use scp_protocol::economy::policy::ObservableMetrics;
 use scp_protocol::economy::types::Amount;
-use scp_protocol::trust::caveats::InvocationCaveats;
 use scp_runtime_types::economy::adapter::PaymentReceipt;
 use scp_runtime_types::economy::integration::PreparedAction;
 use std::future::Future;
@@ -901,11 +900,13 @@ pub fn reserve_error_to_open_rejection(
 ///
 /// `negotiated_adapter` is the adapter the hosting context negotiates (its
 /// configured payment adapter), checked against `allowed_adapters`.
-/// `target_did` is the cross-context target the stream runs in, checked
-/// against `allowed_target_dids`: the streaming saga passes the target
-/// context's own identifier (spec 06 §6.2.4 "Prepare"); a same-context open
-/// names no cross-context target, so a token that sets
-/// `allowed_target_dids` fails closed there.
+/// `target_did` is the context the stream runs in, checked against
+/// `allowed_target_dids` (spec 07 §7.3.8 "The invocation guard"): the
+/// streaming saga passes the target context's own identifier (spec 06 §6.2.4
+/// "Prepare"), and a same-context open passes the hosting context's.
+///
+/// The counter reservation covers the invocation token and every capped
+/// ancestor in `binding.ancestors` (spec 07 §7.3.8 "Caveat counters").
 ///
 /// The counters are reserved at the stream open, and the stream escrow
 /// charges the economy (`CounterVerdict::reserved_at_stream_open`,
@@ -923,7 +924,7 @@ pub fn reserve_error_to_open_rejection(
 ///
 /// The `CaveatPostInputViolation` rejection above.
 pub fn build_stream_post_input_hook(
-    caveats: &InvocationCaveats,
+    binding: &crate::context::outlets::invoke::InvocationCaveatBinding,
     cost_per_chunk: Amount,
     counter_store: Option<&Arc<dyn crate::trust::CaveatCounterApi>>,
     negotiated_adapter: Option<scp_protocol::economy::types::PaymentAdapterRef>,
@@ -933,12 +934,14 @@ pub fn build_stream_post_input_hook(
 ) -> Result<StreamPostInputBuild, crate::context::outlets::dispatch::OpenStreamRejection> {
     use scp_protocol::context::outlets::error_codes;
 
-    let reservation = if caveats.has_counter_bearing_caveat() {
+    let caveats = &binding.caveats;
+    let reservation = if caveats.has_counter_bearing_caveat() || !binding.ancestors.is_empty() {
         match counter_store {
             Some(store) => Some(
                 crate::context::outlets::dispatch::StreamCounterReservation {
                     counter_store: Arc::clone(store),
                     caveats: caveats.clone(),
+                    ancestors: binding.ancestors.clone(),
                 },
             ),
             None => {

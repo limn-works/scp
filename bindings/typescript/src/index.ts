@@ -462,3 +462,9 @@ export {
 
 export type { BridgeTarget } from "./internal/bridge";
 export { BRIDGE_TARGET } from "./internal/bridge";
+
+// ---------------------------------------------------------------------------
+// UCAN invocation caveats (spec 07 §7.3.8)
+// ---------------------------------------------------------------------------
+
+export type { InvocationCaveats, RateWindow } from "./ucan";

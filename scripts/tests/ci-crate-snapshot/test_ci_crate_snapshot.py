@@ -513,6 +513,90 @@ class SaveAndRestore(unittest.TestCase):
                 snapshot.leg_commands(self.checkout / "ci.yml", name)
 
 
+class CompiledArchive(unittest.TestCase):
+    """What a container build left under `target/`, cargo's home included, restored into a fresh clone."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.scratch = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.scratch.cleanup)
+        base = pathlib.Path(cls.scratch.name)
+        cls.origin, cls.checkout = base / "origin", base / "checkout"
+        for name, content in (SOURCES | {"Dockerfile": "FROM one\n"}).items():
+            path = cls.origin / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        # The toolchain this machine runs, because this repository's own pin may not be installed.
+        active = subprocess.run(["rustup", "show", "active-toolchain"], cwd=base, check=True, capture_output=True, text=True)
+        (cls.origin / "rust-toolchain.toml").write_text(f'[toolchain]\nchannel = "{active.stdout.split()[0]}"\n')
+        (cls.origin / "link.txt").symlink_to("notes.txt")
+        subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=cls.origin, check=True, capture_output=True)
+        git(cls.origin, "init", "-q")
+        git(cls.origin, "add", "-A")
+        git(cls.origin, "commit", "-qm", "one")
+        git(base, "clone", "-q", "origin", "checkout")
+        cls.build()
+        crate = cls.checkout / "target/cargo-home/registry/cache/index/outside-1.0.0.crate"
+        crate.parent.mkdir(parents=True)
+        crate.write_text("downloaded")
+        cls.whole, cls.ours = base / "whole.tar.zst", base / "ours.tar.zst"
+        for archive, options in ((cls.whole, []), (cls.ours, ["--ours-only"])):
+            command = ["save", "--compiled", *options, "--name", "image", "--archive", archive]
+            saved = subprocess.run(
+                [sys.executable, SCRIPT, *command], cwd=cls.checkout, env=cls.home(), capture_output=True, text=True, check=False
+            )
+            assert saved.returncode == 0, saved.stdout + saved.stderr
+
+    @classmethod
+    def home(cls):
+        return os.environ | {"CARGO_HOME": str(cls.checkout / "target/cargo-home")}
+
+    @classmethod
+    def build(cls) -> set[str]:
+        """The targets cargo compiles for `app`."""
+        built = subprocess.run(
+            ["cargo", "build", "--release", "--offline", "-p", "app", "--message-format=json"],
+            cwd=cls.checkout,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        messages = [json.loads(line) for line in built.stdout.splitlines() if '"compiler-artifact"' in line]
+        return {message["target"]["name"] for message in messages if not message["fresh"]}
+
+    def setUp(self):
+        shutil.rmtree(self.checkout)
+        git(self.checkout.parent, "clone", "-q", "origin", "checkout")
+
+    def restore(self, archive) -> str:
+        with unittest.mock.patch.dict(os.environ, self.home()):
+            answer = run_script(
+                GitHub(archive), self.checkout, "restore", "--name", "image", "--artifacts", '{"main": {"image": 5}}'
+            )
+        self.assertEqual(answer.returncode, 0, answer.stderr)
+        return answer.stdout
+
+    def test_an_unchanged_checkout_compiles_only_the_scripted_crate_and_what_uses_it(self):
+        self.assertIn("restored-complete=True", self.restore(self.whole))
+        self.assertTrue((self.checkout / "target/cargo-home/registry/cache/index/outside-1.0.0.crate").is_file())
+        self.assertEqual(self.build(), ALWAYS_BUILT)
+
+    def test_an_edited_crate_and_the_crates_above_it_compile(self):
+        (self.checkout / "middle/src/lib.rs").write_text("pub fn value() -> u32 { base::value() + 0 }\n")
+        self.restore(self.whole)
+        self.assertEqual(self.build() - ALWAYS_BUILT, {"middle"})
+
+    def test_a_pull_requests_archive_holds_our_crates_alone(self):
+        self.assertIn("restored-complete=False", self.restore(self.ours))
+        self.assertFalse((self.checkout / "target/cargo-home/registry").exists())
+        self.assertEqual(self.build(), ALWAYS_BUILT)
+
+    def test_it_stays_packed_under_another_dockerfile(self):
+        (self.checkout / "Dockerfile").write_text("FROM two\n")
+        self.assertIn("because its build had another Dockerfile", self.restore(self.whole))
+        self.assertEqual(self.build() - ALWAYS_BUILT, {"base", "middle"})
+
+
 EDITED = 'pub const EDITED: &str = "edited text";\n#[test]\nfn two() { assert_ne!(outside::text(), "2"); }\n'
 # With it set, crate-snapshot-save uploads nothing.
 MAIN_HAS_ALL = "CRATE_SNAPSHOT_CURRENT=true\n"
@@ -825,6 +909,10 @@ class Toolchain(unittest.TestCase):
         self.assertEqual(self.installed(), [])
 
 
+# Its commands run inside `docker build`, so no plain cargo line names them.
+IMAGE_JOB = "docker-image"
+
+
 class Workflows(unittest.TestCase):
     """crate-snapshot.yml names legs that ci.yml has, on the runner and cache group each uses."""
 
@@ -835,7 +923,7 @@ class Workflows(unittest.TestCase):
         cls.rows = [
             {"os": job["runs-on"], "group": None, "name": job_id} | row
             for job_id, job in cls.writer["jobs"].items()
-            if job_id not in {"changes", "toolchain"}
+            if job_id not in {"changes", "toolchain", IMAGE_JOB}
             for row in job.get("strategy", {"matrix": {"include": [{}]}})["matrix"]["include"]
         ]
 
@@ -880,7 +968,8 @@ class Workflows(unittest.TestCase):
 
         found = {}
         for job_id, job in self.ci["jobs"].items():
-            if any(step.get("uses") == snapshot.ACTION for step in job.get("steps", ())):
+            # The image installs its own toolchain, and `Dockerfile` asserts which.
+            if job_id != IMAGE_JOB and any(step.get("uses") == snapshot.ACTION for step in job.get("steps", ())):
                 found[job_id] = pinned_by(job["steps"])
                 with self.subTest(job=job_id):
                     self.assertEqual(found[job_id], pinned_by(job["steps"], snapshot.ACTION))
@@ -894,7 +983,7 @@ class Workflows(unittest.TestCase):
     def test_a_background_restore_comes_before_the_fetch_and_any_other_after(self):
         for job_id, job in self.ci["jobs"].items():
             uses = [step.get("uses") for step in job.get("steps", ())]
-            if snapshot.ACTION not in uses:
+            if snapshot.ACTION not in uses or job_id == IMAGE_JOB:
                 continue
             with self.subTest(job=job_id):
                 restorer = job["steps"][uses.index(snapshot.ACTION)]
@@ -904,6 +993,25 @@ class Workflows(unittest.TestCase):
                 self.assertEqual(before, f"{snapshot.ACTION}-finish" in order)
                 # Last, because a unit it archives must come from commands that all passed.
                 self.assertEqual(before, uses[-1] == f"{snapshot.ACTION}-save")
+
+    def test_the_image_leg_builds_each_archive_the_way_it_uses_it(self):
+        def step(workflow, prefix):
+            return next(s["with"] for s in workflow["jobs"][IMAGE_JOB]["steps"] if str(s.get("uses")).startswith(prefix))
+
+        reader, writer = (step(workflow, "docker/build-push-action@") for workflow in (self.ci, self.writer))
+        ci_legs, writer_legs = (w["jobs"][IMAGE_JOB]["strategy"]["matrix"]["include"] for w in (self.ci, self.writer))
+        self.assertEqual({leg["binary"] for leg in ci_legs}, {leg["binary"] for leg in writer_legs})
+        self.assertEqual(step(self.ci, snapshot.ACTION)["leg"], "${{ matrix.binary }}")
+        # scp-relay's build never reaches the stage NODE_BUILDER_BASE names.
+        base = next(leg["node-builder-base"] for leg in ci_legs if leg["binary"] == "scp-node")
+        self.assertEqual(
+            writer["build-args"], reader["build-args"].replace("${{ matrix.node-builder-base }}", base)
+        )
+        # Each leg compiles the one stage that ci.yml's leg does not replace.
+        replaced = {leg["binary"]: leg["replaced"] for leg in ci_legs}
+        for leg in writer_legs:
+            other = next(stage for binary, stage in replaced.items() if binary != leg["binary"])
+            self.assertEqual(leg["stage"], other)
 
     def test_every_restoring_job_may_download_and_gets_the_map(self):
         for job_id, job in self.ci["jobs"].items():

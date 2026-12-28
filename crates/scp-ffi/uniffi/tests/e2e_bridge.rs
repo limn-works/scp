@@ -918,6 +918,7 @@ async fn ucan_mint_then_revoke_refuses() {
             bob.did(),
             vec!["messages:read".to_owned(), "messages:write".to_owned()],
             None,
+            None,
         )
         .await
         .unwrap();

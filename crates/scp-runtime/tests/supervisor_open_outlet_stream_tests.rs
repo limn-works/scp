@@ -306,6 +306,7 @@ async fn open_outlet_stream_reserve_pump_settle_end_to_end() {
     let invocation_binding = Some(InvocationCaveatBinding {
         caveats,
         ucan_cid: UCAN_CID.to_owned(),
+        ancestors: Vec::new(),
     });
 
     let executor: Arc<dyn OutletExecutor> = Arc::new(BlockingStreamExecutor);
@@ -570,6 +571,7 @@ async fn open_outlet_stream_persists_one_invoked_event_035() {
     let invocation_binding = Some(InvocationCaveatBinding {
         caveats,
         ucan_cid: UCAN_CID.to_owned(),
+        ancestors: Vec::new(),
     });
 
     let executor: Arc<dyn OutletExecutor> = Arc::new(BlockingStreamExecutor);
@@ -849,6 +851,7 @@ async fn open_outlet_stream_post_reserve_failure_refunds_escrow() {
     let invocation_binding = Some(InvocationCaveatBinding {
         caveats,
         ucan_cid: UCAN_CID.to_owned(),
+        ancestors: Vec::new(),
     });
 
     let executor: Arc<dyn OutletExecutor> = Arc::new(BlockingStreamExecutor);
@@ -1030,6 +1033,7 @@ async fn open_outlet_stream_per_invoker_cap_sourced_from_context_params() {
         let binding = InvocationCaveatBinding {
             caveats,
             ucan_cid: UCAN_CID.to_owned(),
+            ancestors: Vec::new(),
         };
         (params, binding)
     };

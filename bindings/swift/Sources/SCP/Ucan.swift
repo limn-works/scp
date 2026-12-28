@@ -5,7 +5,7 @@ import Foundation
 // tokenData(), encoded().
 //
 // The UCAN operations are `SCP` methods that forward to the UniFFI `Scp`
-// object (``SCP/ucanMint(handle:memberDid:capabilities:proofs:)``,
+// object (``SCP/ucanMint(handle:memberDid:capabilities:proofs:caveats:)``,
 // ``SCP/ucanValidate(handle:token:capability:presentingAgentDid:proofTokens:)``,
 // ``SCP/ucanRevoke(handle:token:revokerDid:)`` in Scp.swift; ADR-048 section 7).
 // A capability is passed as its canonical name, such as

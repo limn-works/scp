@@ -3205,6 +3205,114 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         napi.ucanDelegate(ctx, other.did, admin.did, token.encoded, ["messages:read"]),
       ).rejects.toThrow();
     });
+
+    // Spec 07 §7.3.8 "Caller-supplied caveats at mint": the caveats a caller
+    // passes reach the signed `nb` unchanged, and a delegation overlay narrows
+    // the parent's set.
+    test("mint signs the caveats into nb and a delegation overlay narrows them", async () => {
+      const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+      const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+      const delegate = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:write", "outlet_call:*"],
+        }),
+      );
+      const signedNb = (encoded: string): Record<string, unknown> => {
+        const payload = encoded.split(".")[1] ?? "";
+        return JSON.parse(Buffer.from(payload, "base64url").toString("utf8")).nb;
+      };
+
+      const root = await napi.ucanMint(ctx, member.did, ["outlet_call:*"], undefined, {
+        amountMaxPerCall: 100n,
+        amountMaxCumulative: 18446744073709551615n,
+        hoursOfDay: 0x00ffffff,
+        daysOfWeek: 0x7f,
+        maxCalls: 50n,
+        rateWindow: { max: 10, windowSecs: 60 },
+        allowedTargetDids: [member.did],
+        originKind: "Action",
+      });
+      expect(signedNb(root.encoded)).toEqual({
+        amountMaxPerCall: "100",
+        amountMaxCumulative: "18446744073709551615",
+        hoursOfDay: 0x00ffffff,
+        daysOfWeek: 0x7f,
+        maxCalls: 50,
+        rateWindow: { max: 10, windowSecs: 60 },
+        allowedTargetDids: [member.did],
+        originKind: "Action",
+      });
+
+      const parent = await napi.ucanMint(ctx, member.did, ["outlet_call:*"], undefined, {
+        maxCalls: 10n,
+      });
+      const child = await napi.ucanDelegate(
+        ctx,
+        member.did,
+        delegate.did,
+        parent.encoded,
+        parent.capabilities,
+        { maxCalls: 4n },
+      );
+      expect(signedNb(child.encoded)).toEqual({ maxCalls: 4, originKind: "Action" });
+      await expect(
+        napi.ucanDelegate(ctx, member.did, delegate.did, parent.encoded, parent.capabilities, {
+          maxCalls: 11n,
+        }),
+      ).rejects.toThrow("caveat narrow violation");
+      await expect(
+        napi.ucanMint(ctx, member.did, ["outlet_call:*"], undefined, { daysOfWeek: 0x80 }),
+      ).rejects.toThrow("SCP-OUTLET-6114");
+      await expect(
+        napi.ucanMint(ctx, member.did, ["messages:write"], undefined, { maxCalls: 1n }),
+      ).rejects.toThrow("SCP-PERM-3001");
+    });
+
+    // Spec 07 §7.3.8 "Caller-supplied caveats at mint", rule 5: the bridge
+    // itself refuses a caveat field outside the twelve, with no SDK helper in
+    // front of it, at the top level and inside `rateWindow`.
+    test("the bridge refuses a misspelled caveat key with SCP-VALID-7005", async () => {
+      const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+      const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["outlet_call:*"],
+        }),
+      );
+      // The raw addon method, with no SDK `caveatsToNative` in front of it.
+      const raw = __getNativeScp(scpInstance) as unknown as {
+        ucanMint: (...args: unknown[]) => Promise<unknown>;
+        ucanDelegate: (...args: unknown[]) => Promise<unknown>;
+      };
+      const refusal = async (call: () => Promise<unknown>): Promise<unknown> => {
+        try {
+          await call();
+        } catch (err) {
+          return err;
+        }
+        return undefined;
+      };
+      const mintErr = await refusal(() =>
+        raw.ucanMint(ctx, member.did, ["outlet_call:*"], null, { maxCall: 1n }),
+      );
+      expect(String(mintErr)).toContain("SCP-VALID-7005");
+      const parent = await napi.ucanMint(ctx, member.did, ["outlet_call:*"]);
+      const delegateErr = await refusal(() =>
+        raw.ucanDelegate(ctx, member.did, admin.did, parent.encoded, parent.capabilities, {
+          rateWindow: { max: 1, windowSec: 60 },
+        }),
+      );
+      expect(String(delegateErr)).toContain("SCP-VALID-7005");
+    });
   });
 
   // ---------------------------------------------------------------------------

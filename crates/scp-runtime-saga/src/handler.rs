@@ -1360,12 +1360,6 @@ async fn prepare_b(
             return Outcome::err(sketch);
         }
     };
-    // The token's counter record after this invocation's consume, keyed by
-    // its CID; written in the staging combinator below.
-    let staged_counters = caveat_binding
-        .as_ref()
-        .map(|binding| binding.ucan_cid.clone())
-        .zip(staged_counters);
 
     // (7) Inbound RATE (the ONLY Class-C mutation in the Prepare-B gate): consume
     //     B's INBOUND §6.2.0.2 sliding window (spec §6.2.4 "Prepare-B validates
@@ -1469,7 +1463,9 @@ async fn prepare_b(
                 // (a') Consume the invocation token's caveat counters (spec 06
                 //      §6.2.4 "Prepare"), after every other check admitted —
                 //      KEEP direction: a consumed cap never un-consumes.
-                if let Some((ucan_cid, record)) = staged_counters {
+                //      The staged set is the token's record and every capped
+                //      ancestor's (spec 07 §7.3.8 "Caveat counters").
+                for (ucan_cid, record) in staged_counters {
                     class_s.caveat_counters.insert(ucan_cid, record);
                 }
                 // (b) Stage the prepared projection — RESTORE direction.
@@ -1497,13 +1493,13 @@ async fn prepare_b(
     }
 
     let inbound_policy = target_inbound_policy(cell, &req.outlet_registration_id);
-    let _ = reply.send(Ok(PrepareBOutcome::Prepared(PreparedBFields {
+    let _ = reply.send(Ok(PrepareBOutcome::Prepared(Box::new(PreparedBFields {
         recorded_timestamp_ms,
         recorded_nonce,
         recorded_chain_depth,
         inbound_policy,
         caveat_binding,
-    })));
+    }))));
     Outcome::ok_mutated(())
 }
 
@@ -1640,9 +1636,10 @@ struct PrepareBAdmitted {
     /// The token B resolved and validated: its caveats and CID. `None` for an
     /// ungated outlet.
     caveat_binding: Option<scp_runtime_core::context::outlets::invoke::InvocationCaveatBinding>,
-    /// The token's counter record after this invocation's consume, computed
-    /// on a copy; `None` when nothing is consumed at staging.
-    staged_counters: Option<scp_protocol::trust::caveat_counters::CaveatCounters>,
+    /// The counter records of the token and of every capped ancestor after
+    /// this invocation's consume, computed on copies, keyed by each token's
+    /// CID; empty when nothing is consumed at staging.
+    staged_counters: Vec<(String, scp_protocol::trust::caveat_counters::CaveatCounters)>,
 }
 
 /// The target outlet's registration in B's registry (`SCP-SAGA-13016` when
@@ -1887,7 +1884,9 @@ fn validate_inbound_policy(
     };
 
     let registration = target_registration(state, req)?;
-    let caveat_binding = token.map(resolved_caveat_binding);
+    let caveat_binding = token
+        .map(|token| resolved_caveat_binding(state, token))
+        .transpose()?;
     let (cost, economy) = prepare_b_charge(registration, req, charge)?;
     let now_secs = deps.clock.now_secs();
     let target = DID(hex_context_id(&state.context_id));
@@ -1896,7 +1895,7 @@ fn validate_inbound_policy(
         .as_ref()
         .map(|adapter| adapter.adapter_id().to_owned());
 
-    let mut staged_counters = None;
+    let mut staged_counters = Vec::new();
     let caveats = caveat_binding
         .as_ref()
         .map_or_else(CaveatLayer::none_presented, |binding| {
@@ -1910,17 +1909,15 @@ fn validate_inbound_policy(
             let counters = match charge {
                 PrepareBCharge::Streaming { .. } => CounterVerdict::reserved_at_stream_open(),
                 PrepareBCharge::Unary => {
-                    let mut record = state
-                        .class_s()
-                        .caveat_counters
-                        .get(&binding.ucan_cid)
-                        .cloned()
-                        .unwrap_or_default();
-                    let verdict =
-                        CounterVerdict::consume_on(&mut record, &binding.caveats, cost, now_secs);
-                    if binding.caveats.has_counter_bearing_caveat() {
-                        staged_counters = Some(record);
-                    }
+                    let (verdict, staged) = CounterVerdict::consume_on(
+                        &state.class_s().caveat_counters,
+                        &binding.ucan_cid,
+                        &binding.caveats,
+                        &binding.ancestors,
+                        cost,
+                        now_secs,
+                    );
+                    staged_counters = staged;
                     verdict
                 }
             };
@@ -1955,18 +1952,31 @@ fn validate_inbound_policy(
 /// The token Prepare-B resolved, as the binding its guard and the stream
 /// open read: its §7.3.8 caveats from its `nb` (`TokenNbCaveatResolver`, the
 /// resolver every outlet-invocation site uses; a token whose `nb` carries no
-/// caveat-level constraint resolves to `None`, read as no caveats) and its
-/// CID.
+/// caveat-level constraint resolves to `None`, read as no caveats), its CID,
+/// and the ancestors in its chain that carry a counter-bearing cap, walked
+/// through B's own proof store, the resolver `validate_ucan_rebind` used
+/// (spec 07 §7.3.8 "Caveat counters"). A chain the walk cannot follow is
+/// refused with `SCP-SAGA-13012`, like an unresolvable proof.
 fn resolved_caveat_binding(
+    state: &PerContextState,
     token: &UcanToken,
-) -> scp_runtime_core::context::outlets::invoke::InvocationCaveatBinding {
+) -> Result<scp_runtime_core::context::outlets::invoke::InvocationCaveatBinding, SagaReject> {
     use scp_protocol::crypto::ucan::validate::CaveatResolver as _;
-    scp_runtime_core::context::outlets::invoke::InvocationCaveatBinding {
-        caveats: TokenNbCaveatResolver
+    scp_runtime_core::context::outlets::invoke::InvocationCaveatBinding::new(
+        token,
+        TokenNbCaveatResolver
             .resolve_caveats(token)
             .unwrap_or_else(scp_protocol::trust::caveats::InvocationCaveats::empty),
-        ucan_cid: scp_protocol::crypto::ucan::revoke::compute_revocation_cid(&token.encoded),
-    }
+        &state.xctx_ucan_proofs,
+    )
+    .map_err(|e| {
+        saga_reject!(
+            13012,
+            PermissionDenied,
+            "invocation token's delegation chain cannot be walked for its counters: {}",
+            e
+        )
+    })
 }
 
 /// Maps a Prepare-B guard denial to its typed saga reject: a required
@@ -2835,13 +2845,13 @@ async fn prepare_b_streaming(
     }
 
     let inbound_policy = target_inbound_policy(cell, &req.outlet_registration_id);
-    let _ = reply.send(Ok(PrepareBOutcome::Prepared(PreparedBFields {
+    let _ = reply.send(Ok(PrepareBOutcome::Prepared(Box::new(PreparedBFields {
         recorded_timestamp_ms,
         recorded_nonce,
         recorded_chain_depth,
         inbound_policy,
         caveat_binding,
-    })));
+    }))));
     Outcome::ok_mutated(())
 }
 
@@ -4446,7 +4456,7 @@ mod tests {
         match reply
             .unwrap_or_else(|e| panic!("Prepare-B ({context}) must reply Ok, got Err: {e:?}"))
         {
-            PrepareBOutcome::Prepared(prepared) => prepared,
+            PrepareBOutcome::Prepared(prepared) => *prepared,
             PrepareBOutcome::Rejected(reject) => {
                 panic!("Prepare-B ({context}) must succeed, got reject {reject:?}")
             }
@@ -5055,6 +5065,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
         mint_ucan(&params, custody, &scp_clock::SystemClock)
             .await

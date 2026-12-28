@@ -645,7 +645,8 @@ EOF
 # number of times other than its entries count, or another shipping file runs
 # it with no entry naming that file.
 # `rustc --version` and `rustc --print sysroot` print the compiler's version
-# and its sysroot path.
+# and its sysroot path. The two `rustup` commands install the compiler
+# rust-toolchain.toml names and select it for the image's source directory.
 # `cargo-fetch.sh` (the Dockerfile's fetch script) runs `cargo fetch`, which
 # downloads crates and compiles nothing; `assert-nonempty-signing-set.sh` fails
 # when a signing step would find no file to sign.
@@ -688,6 +689,8 @@ EOF
 # signtool on the DLLs.
 DECLARED_UNREAD_COMMANDS="$(cat <<'EOF'
 Dockerfile	rustc --version
+Dockerfile	rustup toolchain install --no-self-update --profile minimal "$pin"
+Dockerfile	rustup override set "$pin"
 .github/workflows/build-matrix.yml	rustc --print sysroot
 Dockerfile	GITHUB_ENV="$(mktemp)" GITHUB_OUTPUT="$(mktemp)" bash /usr/local/bin/cargo-fetch.sh /app
 .github/workflows/release.yml	bash repo/scripts/assert-nonempty-signing-set.sh --name '*.a' xcframework
@@ -703,7 +706,7 @@ Dockerfile	GITHUB_ENV="$(mktemp)" GITHUB_OUTPUT="$(mktemp)" bash /usr/local/bin/
 .github/workflows/build-matrix.yml	sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
 .github/workflows/release.yml	sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 Dockerfile	apt-get update
-Dockerfile	apt-get install -y --no-install-recommends cmake git perl pkg-config libssl-dev xz-utils
+Dockerfile	apt-get install -y --no-install-recommends cmake git perl pkg-config libssl-dev
 Dockerfile	apt-get update
 Dockerfile	apt-get install -y --no-install-recommends ca-certificates libssl3
 .github/workflows/build-matrix.yml	cd bindings/python
@@ -743,7 +746,7 @@ Dockerfile	apt-get install -y --no-install-recommends ca-certificates libssl3
 .github/workflows/release.yml	git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)" --no-merges >> release-notes.md
 .github/workflows/release.yml	git log --pretty=format:"- %s (%h)" --no-merges -50 >> release-notes.md
 .github/workflows/release.yml	gh release create "scp-core@${{ env.VERSION }}" --title "SCP ${{ env.VERSION }}" --notes-file release-notes.md --verify-tag release-artifacts/SHA256SUMS release-artifacts/ScpFFI-${{ env.VERSION }}.xcframework.zip release-artifacts/python-wheel-*/*.whl release-artifacts/python-sdist/*.tar.gz
-Dockerfile	tar -xJf /tmp/cargo-chef.tar.xz -C /usr/local/bin --strip-components=1 --wildcards '*/cargo-chef'
+Dockerfile	sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml
 Dockerfile	sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml
 .github/workflows/build-matrix.yml	tar -czf swift-docs.tar.gz -C bindings/swift/docs .
 .github/workflows/build-matrix.yml	tar -czf swift-sources.tar.gz -C bindings/swift/Sources SCP

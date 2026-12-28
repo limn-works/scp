@@ -3126,6 +3126,10 @@ impl Scp {
     }
 
     /// The JS entry point of [`Self::run_ucan_mint`].
+    ///
+    /// `caveats` is the invocation caveat set the root token signs into its
+    /// `nb` (`07-trust-validation-and-capabilities.md` §7.3.8,
+    /// "Caller-supplied caveats at mint").
     #[napi(js_name = "ucanMint")]
     pub fn ucan_mint<'env>(
         &self,
@@ -3134,19 +3138,32 @@ impl Scp {
         member_did: String,
         capabilities: Vec<String>,
         proofs: Option<Vec<String>>,
+        #[napi(ts_arg_type = "InvocationCaveats | null | undefined")] caveats: Option<
+            napi::bindgen_prelude::Object<'_>,
+        >,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiUcanToken>> {
+        let caveats = caveats
+            .as_ref()
+            .map(crate::ucan::napi_caveats_from_object)
+            .transpose()?;
         let this = self.clone();
         let handle = handle.clone();
         env.spawn_future(async move {
             crate::napi_check_handle!(&this.inner.core, &handle);
 
-            this.run_ucan_mint(&handle, member_did, capabilities, proofs)
+            this.run_ucan_mint(&handle, member_did, capabilities, proofs, caveats)
                 .await
         })
     }
 
     /// The JS entry point of [`Self::run_ucan_delegate`].
+    ///
+    /// `caveats` is the child's invocation caveats overlay
+    /// (`07-trust-validation-and-capabilities.md` §7.3.8, "Caller-supplied
+    /// caveats at mint" rule 2): each field it carries replaces the parent's
+    /// value and must narrow it, each field it omits inherits the parent's.
     #[napi(js_name = "ucanDelegate")]
+    #[allow(clippy::too_many_arguments)]
     pub fn ucan_delegate<'env>(
         &self,
         env: &'env napi::Env,
@@ -3155,7 +3172,14 @@ impl Scp {
         delegatee_did: String,
         parent_token: String,
         capabilities: Vec<String>,
+        #[napi(ts_arg_type = "InvocationCaveats | null | undefined")] caveats: Option<
+            napi::bindgen_prelude::Object<'_>,
+        >,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, NapiUcanToken>> {
+        let caveats = caveats
+            .as_ref()
+            .map(crate::ucan::napi_caveats_from_object)
+            .transpose()?;
         let this = self.clone();
         let handle = handle.clone();
         env.spawn_future(async move {
@@ -3167,6 +3191,7 @@ impl Scp {
                 delegatee_did,
                 parent_token,
                 capabilities,
+                caveats,
             )
             .await
         })
@@ -6047,8 +6072,17 @@ impl Scp {
         member_did: String,
         capabilities: Vec<String>,
         proofs: Option<Vec<String>>,
+        caveats: Option<crate::ucan::NapiInvocationCaveats>,
     ) -> napi::Result<NapiUcanToken> {
-        crate::ucan::ucan_mint_on(&self.inner, handle, member_did, capabilities, proofs).await
+        crate::ucan::ucan_mint_on(
+            &self.inner,
+            handle,
+            member_did,
+            capabilities,
+            proofs,
+            caveats,
+        )
+        .await
     }
 
     /// Per-instance equivalent of the free-function `ucan_delegate`.
@@ -6059,6 +6093,7 @@ impl Scp {
         delegatee_did: String,
         parent_token: String,
         capabilities: Vec<String>,
+        caveats: Option<crate::ucan::NapiInvocationCaveats>,
     ) -> napi::Result<NapiUcanToken> {
         crate::ucan::ucan_delegate_on(
             &self.inner,
@@ -6067,6 +6102,7 @@ impl Scp {
             delegatee_did,
             parent_token,
             capabilities,
+            caveats,
         )
         .await
     }

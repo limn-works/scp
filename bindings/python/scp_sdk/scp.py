@@ -114,6 +114,7 @@ if TYPE_CHECKING:
         ThresholdRequirement,
         TrustEvaluation,
     )
+    from scp_sdk.ucan import InvocationCaveats
 
 logger = logging.getLogger("scp_sdk")
 
@@ -2128,14 +2129,22 @@ class SCP:
         delegatee_did: str,
         parent_token: str,
         capabilities: list[str],
+        caveats: InvocationCaveats | None = None,
     ) -> Any:
         """Delegate to ``_scp_core.SCP.ucan_delegate`` (returns :class:`UcanToken`).
 
-        Raises :class:`~scp_sdk.errors.ContextError` carrying ``SCP-CTX-2023`` when
-        the context is not active.
-        """
-        from scp_sdk.ucan import UcanToken
+        ``caveats`` is the child's invocation-caveats overlay (spec 07 §7.3.8,
+        "Caller-supplied caveats at mint"): each field it sets replaces the
+        parent's value and must narrow it, each field it leaves ``None``
+        inherits the parent's value; the delegation is the narrow step.
 
+        Raises :class:`~scp_sdk.errors.ContextError` carrying ``SCP-CTX-2023`` when
+        the context is not active, and an error carrying ``SCP-OUTLET-6114`` when
+        the caveats break a mint limit.
+        """
+        from scp_sdk.ucan import UcanToken, _caveats_to_bridge
+
+        bridge_caveats = _caveats_to_bridge(caveats)
         try:
             raw = await asyncio.to_thread(
                 self._native.ucan_delegate,
@@ -2144,6 +2153,7 @@ class SCP:
                 delegatee_did,
                 parent_token,
                 capabilities,
+                bridge_caveats,
             )
         except Exception as exc:
             raise _coded_bridge_error(exc) from _bridge_cause(exc)
@@ -2155,17 +2165,28 @@ class SCP:
         member_did: str,
         capabilities: list[str],
         proofs: list[str] | None = None,
+        caveats: InvocationCaveats | None = None,
     ) -> Any:
         """Delegate to ``_scp_core.SCP.ucan_mint`` (returns :class:`UcanToken`).
 
-        Raises :class:`~scp_sdk.errors.ContextError` carrying ``SCP-CTX-2023`` when
-        the context is not active.
-        """
-        from scp_sdk.ucan import UcanToken
+        ``caveats`` is the invocation-caveat set the root token signs into its
+        ``nb`` (spec 07 §7.3.8, "Caller-supplied caveats at mint").
 
+        Raises :class:`~scp_sdk.errors.ContextError` carrying ``SCP-CTX-2023`` when
+        the context is not active, and an error carrying ``SCP-OUTLET-6114`` when
+        the caveats break a mint limit.
+        """
+        from scp_sdk.ucan import UcanToken, _caveats_to_bridge
+
+        bridge_caveats = _caveats_to_bridge(caveats)
         try:
             raw = await asyncio.to_thread(
-                self._native.ucan_mint, context_id, member_did, capabilities, proofs
+                self._native.ucan_mint,
+                context_id,
+                member_did,
+                capabilities,
+                proofs,
+                bridge_caveats,
             )
         except Exception as exc:
             raise _coded_bridge_error(exc) from _bridge_cause(exc)

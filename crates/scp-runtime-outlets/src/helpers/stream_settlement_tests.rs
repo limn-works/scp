@@ -723,6 +723,52 @@ async fn reconcile_sweep_refunds_releases_and_clears() {
     );
 }
 
+/// Spec 07 §7.3.8 "Caveat counters": a crash between the open's reserve and
+/// its settle leaves the reserve on the token's counter and on every capped
+/// ancestor's. The restore-time sweep releases the full reserve from both,
+/// from the ancestors the token's record names.
+#[tokio::test]
+async fn reconcile_sweep_releases_the_reserve_from_every_ancestor_counter() {
+    let supervisor = build_supervisor(None);
+    let deps = deps_for(&supervisor).await;
+
+    let mut state = member_state(0, 350);
+    let counters = &mut state.class_s_mut().caveat_counters;
+    if let Some(leaf) = counters.get_mut(UCAN_CID) {
+        leaf.chain_ancestors = vec!["cid-root".to_owned()];
+    }
+    counters.insert(
+        "cid-root".to_owned(),
+        CaveatCounters {
+            amount_cumulative_used: 400,
+            ..Default::default()
+        },
+    );
+    state.class_s_mut().stream_reservations.insert(
+        hex::encode([8u8; 16]),
+        StreamReservationRecord {
+            invoker_did: invoker(),
+            ucan_cid: UCAN_CID.to_owned(),
+            cost_per_chunk: Amount::new(7),
+            amount_cumulative_reserved: 350,
+            reserved_escrow: Amount::new(0),
+            generation: 99,
+        },
+    );
+    let mut cell = ClassSCell::new_for_test(state);
+
+    let reconciled = reconcile_stream_reservations(&mut cell, &deps, &ctx_key())
+        .await
+        .expect("reconcile persists");
+    assert_eq!(reconciled, 1);
+    let counters = &cell.class_s().caveat_counters;
+    assert_eq!(counters[UCAN_CID].amount_cumulative_used, 0);
+    assert_eq!(
+        counters["cid-root"].amount_cumulative_used, 50,
+        "the root keeps only what a sibling spent"
+    );
+}
+
 /// Unspent-release reconciliation is AMOUNT-based and SATURATES: when the
 /// billed cumulative spend meets or exceeds the reserve, nothing is released
 /// (the counter is left conservatively over-charged, never under-charged). A
