@@ -26,8 +26,8 @@ use scp_did::{DID, Identifier};
 
 use super::every_member::SINGLE_ADMIN_VOTING_WINDOW_SECS;
 use super::executability::{
-    Electorate, LimitError, SingleAdminRefusal, act_capabilities, check_action_limits,
-    check_single_admin, current_leaf_key_hashes, required_approvals,
+    Electorate, LeafStanding, LimitError, SingleAdminRefusal, act_capabilities,
+    check_action_limits, check_single_admin, current_leaf_key_hashes, required_approvals,
 };
 use super::in_group::{VerifiedVote, verify_proposal_in_group, verify_vote_in_group};
 use super::state::{
@@ -622,6 +622,10 @@ impl GovernanceIntake {
                 status: pending.status,
             });
         }
+        let standing = LeafStanding {
+            maps: view.maps,
+            epoch: view.epoch,
+        };
         let proposer = pending.record.proposer_did.to_string();
         check_execution(
             view.state,
@@ -633,8 +637,9 @@ impl GovernanceIntake {
                 action: &pending.action,
             },
             view.governance_epoch,
+            standing,
         )?;
-        let requirement = required_approvals(view.state, &pending.action);
+        let requirement = required_approvals(view.state, &pending.action, standing);
         let approvals: Vec<ApprovalRecord> = pending
             .votes
             .iter()
@@ -686,7 +691,11 @@ fn check_proposal(
     if let GovernanceAction::SetEconomicPolicy { policy } = &action {
         check_economic_policy_form(policy)?;
     }
-    let after = check_action_limits(msg.state, &action)?;
+    let standing = LeafStanding {
+        maps: msg.maps,
+        epoch: msg.at.epoch,
+    };
+    let after = check_action_limits(msg.state, &action, standing)?;
     check_single_admin(msg.state, &after, &proposer)?;
     Ok(action)
 }
@@ -701,6 +710,7 @@ pub(crate) fn check_execution(
     state: &GovernanceState,
     execution: &Execution<'_>,
     governance_epoch: u64,
+    standing: LeafStanding<'_>,
 ) -> Result<(), NotExecutable> {
     let Execution {
         proposal_id,
@@ -734,7 +744,7 @@ pub(crate) fn check_execution(
     if let Some(conflict) = state.conflicts(action, anchor_seq) {
         return Err(NotExecutable::Conflict(conflict));
     }
-    let after = check_action_limits(state, action)?;
+    let after = check_action_limits(state, action, standing)?;
     check_single_admin(state, &after, proposer)?;
     if matches!(state.model(), GovernanceModelConfig::SingleAdmin { .. })
         && let Some(capability) = act_capabilities(action)

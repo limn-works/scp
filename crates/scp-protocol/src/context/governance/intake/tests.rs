@@ -19,10 +19,9 @@ use crate::context::governance::child_params::ChildParams;
 use crate::context::governance::executability::SingleAdminRefusal;
 use crate::context::governance::state::{EconomicPolicyFormError, governance_state_hash};
 use crate::context::governance::wire::GovernanceWireError;
-use crate::context::governance::{
-    DeadlockJustification, GovernanceError, GovernanceLimit, GovernanceReconfigAction,
-};
+use crate::context::governance::{DeadlockJustification, GovernanceReconfigAction};
 use crate::context::params::ContextParams;
+use crate::context::tree_key::LeafStatus;
 use crate::economy::types::{Amount, CostSchedule, CurrencyCode, EconomicPolicy};
 
 // ---------------------------------------------------------------------------
@@ -888,100 +887,107 @@ fn reconfigure(unavailable: &[u16]) -> GovernanceAction {
     }
 }
 
-/// The deadlock fallback, floor(active / 2) + 1 and at least 2, over five
-/// signers that all vote: active 5 needs 3, active 2 needs 2, active 1
-/// needs 2.
-#[test]
-fn executability_table_deadlock_fallback() -> TestResult {
-    let world = World::new(
+/// Five signers of a 5-of-5 context, `10` to `14`, with `departed` gone from
+/// the context.
+fn five_of_five(departed: &[u16]) -> TestResult<World> {
+    let mut world = World::new(
         threshold(&[10, 11, 12, 13, 14], 5),
         false,
         &World::many(10, 5, "admin"),
     )?;
+    for &signer in departed {
+        world.depart(signer)?;
+    }
+    Ok(world)
+}
+
+/// The fallback applies only in a deadlock the receiver's state shows: with
+/// every signer holding a current leaf, a `ReconfigureGovernance` needs the
+/// model's 5 approvals; with three signers gone, active 2 needs 2.
+#[test]
+fn executability_table_deadlock_fallback() -> TestResult {
     assert_executable_at(
-        &world,
+        &five_of_five(&[])?,
         10,
         &reconfigure(&[]),
-        &[10, 11, 12],
+        &[10, 11, 12, 13, 14],
         &[],
-        3,
-        "active 5",
+        5,
+        "no deadlock",
     )?;
     assert_executable_at(
-        &world,
+        &five_of_five(&[12, 13, 14])?,
         10,
-        &reconfigure(&[12, 13, 14]),
+        &reconfigure(&[]),
         &[10, 11],
         &[],
         2,
         "active 2",
-    )?;
-    assert_executable_at(
-        &world,
-        10,
-        &reconfigure(&[11, 12, 13, 14]),
-        &[10, 11],
-        &[],
-        2,
-        "active 1",
     )
 }
 
-/// Ruling D6: `active` counts every voter, signer or not, and approvals
-/// come only from signers, so signers 1 and 2 among 5 active voters (need
-/// 3) cannot execute.
+/// The fallback's minimum of 2: one active signer of five approves, and the
+/// action needs 2.
 #[test]
-fn the_deadlock_fallback_counts_active_voters_outside_the_signers() -> TestResult {
-    let world = World::new(
-        threshold(&[1, 2], 2),
-        false,
-        &[
-            (1, "admin"),
-            (2, "voter"),
-            (5, "proposer"),
-            (6, "voter"),
-            (7, "voter"),
-        ],
-    )?;
+fn the_deadlock_fallback_needs_at_least_two_approvals() -> TestResult {
+    let world = five_of_five(&[11, 12, 13, 14])?;
     let (mut intake, _) = intake();
-    let pid = accepted(&mut intake, &world, 1, &proposal(1, &reconfigure(&[]), 0)?)?;
-    for voter in [1, 2, 5, 6, 7] {
-        cast(&mut intake, &world, voter, &pid, VoteChoice::Approve)??;
-    }
+    let pid = accepted(
+        &mut intake,
+        &world,
+        10,
+        &proposal(10, &reconfigure(&[]), 0)?,
+    )?;
+    cast(&mut intake, &world, 10, &pid, VoteChoice::Approve)??;
     assert!(matches!(
         intake.executable(&pid, &world.view()),
-        Err(NotExecutable::InsufficientApprovals { have: 2, need: 3 })
+        Err(NotExecutable::InsufficientApprovals { have: 1, need: 2 })
     ));
     Ok(())
 }
 
-/// 192 active voters need 97 approvals: intake refuses the proposal with
-/// `LimitExceeded` naming `MAX_GOVERNANCE_APPROVALS`, and accepts it at 191.
+/// Two signers of a 5-of-5 context whose other three hold current leaves
+/// list those three as unavailable: the list narrows no count, so the two
+/// approvals fall three short.
 #[test]
-fn a_deadlock_fallback_over_191_active_voters_exceeds_the_approval_cap() -> TestResult {
-    for (voters, refused) in [(192, true), (191, false)] {
-        let mut members = vec![(1, "proposer")];
-        members.extend(World::many(2, voters - 1, "voter"));
-        let world = World::new(threshold(&[1], 1), false, &members)?;
-        let (mut intake, _) = intake();
-        let result = submit(&mut intake, &world, 1, &proposal(1, &reconfigure(&[]), 0)?)?;
-        if refused {
-            assert!(
-                matches!(
-                    result,
-                    Err(IntakeError::Limit(LimitError::Governance(
-                        GovernanceError::LimitExceeded {
-                            limit: GovernanceLimit::MaxGovernanceApprovals
-                        }
-                    )))
-                ),
-                "{voters}: {result:?}"
-            );
-        } else {
-            assert!(result.is_ok(), "{voters}: {result:?}");
-        }
+fn unavailable_dids_do_not_lower_the_quorum() -> TestResult {
+    let world = five_of_five(&[])?;
+    let (mut intake, _) = intake();
+    let pid = accepted(
+        &mut intake,
+        &world,
+        10,
+        &proposal(10, &reconfigure(&[12, 13, 14]), 0)?,
+    )?;
+    for voter in [10, 11] {
+        cast(&mut intake, &world, voter, &pid, VoteChoice::Approve)??;
     }
+    assert!(matches!(
+        intake.executable(&pid, &world.view()),
+        Err(NotExecutable::InsufficientApprovals { have: 2, need: 5 })
+    ));
     Ok(())
+}
+
+/// A signer that is a member but whose leaf is not current is not active:
+/// in a 3-of-3 context with one signer's leaf stale, two signers execute.
+#[test]
+fn a_signer_without_a_current_leaf_is_not_active() -> TestResult {
+    let mut world = World::new(
+        threshold(&[10, 11, 12], 3),
+        false,
+        &World::many(10, 3, "admin"),
+    )?;
+    world.set_status(12, LeafStatus::Stale)?;
+    assert_executable_at(
+        &world,
+        10,
+        &reconfigure(&[]),
+        &[10, 11],
+        &[],
+        2,
+        "active 2 of 3",
+    )
 }
 
 #[test]

@@ -1158,20 +1158,48 @@ fn a_reconfigure_governance_outside_threshold_is_rejected_by_the_model_table() -
     Ok(())
 }
 
+/// Five signers of a 5-of-5 context, `10` to `14`, with `departed` gone from
+/// the context.
+fn five_of_five(departed: &[u16]) -> TestResult<World> {
+    let mut world = World::new(
+        threshold(&[10, 11, 12, 13, 14], 5),
+        false,
+        &World::many(10, 5, "admin"),
+    )?;
+    for &signer in departed {
+        world.depart(signer)?;
+    }
+    Ok(world)
+}
+
+/// Two signers of a 5-of-5 context whose other three hold current leaves
+/// list those three as unavailable: the Commit needs the model's 5
+/// approvals.
 #[test]
-fn a_deadlock_fallback_over_192_active_voters_exceeds_the_approval_cap() -> TestResult {
-    let mut members = vec![(1, "admin"), (2, "admin")];
-    members.extend(World::many(3, 190, "voter"));
-    let world = World::new(threshold(&[1, 2], 2), false, &members)?;
-    let commit = executing(&world, 1, &reconfigure(&[]), &[], Vec::new())?;
+fn a_reconfigure_governance_listing_current_signers_as_unavailable_needs_the_threshold()
+-> TestResult {
+    let world = five_of_five(&[])?;
+    let commit = executing(
+        &world,
+        10,
+        &reconfigure(&[12, 13, 14]),
+        &[10, 11],
+        Vec::new(),
+    )?;
     assert_rejects!(
         commit.check(&world),
-        CommitCheckError::Execution(NotExecutable::Limit(LimitError::Governance(
-            GovernanceError::LimitExceeded {
-                limit: GovernanceLimit::MaxGovernanceApprovals
-            }
-        )))
+        CommitCheckError::InsufficientApprovals { have: 2, need: 5 }
     );
+    Ok(())
+}
+
+/// With three signers removed from a 5-of-5 context, the remaining two are
+/// fewer than `threshold`, and their two approvals execute the fallback.
+#[test]
+fn a_reconfigure_governance_in_a_detected_deadlock_takes_the_fallback_quorum() -> TestResult {
+    let mut world = five_of_five(&[12, 13, 14])?;
+    let commit = executing(&world, 10, &reconfigure(&[]), &[10, 11], Vec::new())?;
+    authorize(&mut world, &commit)?;
     Ok(())
 }
 

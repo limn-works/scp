@@ -45,21 +45,57 @@ pub struct Requirement {
     pub electorate: Electorate,
 }
 
+/// The receiver's leaf map at the epoch a decision reads: the epoch a
+/// received proposal was sent in, or the epoch `E` of the executing Commit.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LeafStanding<'a> {
+    /// The receiver's leaf maps.
+    pub(crate) maps: &'a LeafMaps,
+    /// The epoch whose map is read.
+    pub(crate) epoch: u64,
+}
+
+impl LeafStanding<'_> {
+    /// Whether `identifier` holds an open leaf whose standing is `Current`
+    /// in the epoch's map.
+    fn holds_current_leaf(&self, identifier: &str) -> bool {
+        !current_leaf_key_hashes(self.maps, self.epoch, identifier).is_empty()
+    }
+}
+
+/// The `Threshold` signers active in `state` at `standing`'s epoch: the
+/// members of `signers` that are members holding a current leaf
+/// (`07-trust-validation-and-capabilities.md` §7.3.1.1, the approval table;
+/// ADR-031 §10 "Detection"). It reads no `DeadlockJustification`.
+fn active_signers(state: &GovernanceState, standing: LeafStanding<'_>) -> usize {
+    state
+        .signers()
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<BTreeSet<&str>>()
+        .into_iter()
+        .filter(|signer| state.members().contains_key(*signer))
+        .filter(|signer| standing.holds_current_leaf(signer))
+        .count()
+}
+
 /// The approvals `action` needs in `state`, by the table of spec 07
 /// §7.3.1.1 "When an action is executable".
 ///
 /// `ExtendTtl` and `PromoteContext` need one approval from every member under
 /// every model. Otherwise `SingleAdmin` needs none; `Threshold` needs
-/// `threshold` approvals from signers, except that a `ReconfigureGovernance`,
-/// the ADR-031 §10 deadlock fallback, needs `floor(active / 2) + 1` and at
-/// least 2, where `active` counts the members holding `GovernanceVote` that
-/// its `DeadlockJustification` does not list as unavailable; `Majority`
-/// needs `floor(eligible / 2) + 1` and `Unanimity` `eligible`, where
-/// `eligible` counts the members holding `GovernanceVote`.
+/// `threshold` approvals from signers, except that a `ReconfigureGovernance`
+/// in a deadlock, when fewer than `threshold` signers are active
+/// ([`active_signers`] at `standing`), needs `floor(active / 2) + 1` and at
+/// least 2; `Majority` needs `floor(eligible / 2) + 1` and `Unanimity`
+/// `eligible`, where `eligible` counts the members holding `GovernanceVote`.
+/// No count reads the action's `DeadlockJustification`, which the proposer
+/// writes.
 #[must_use]
 pub(crate) fn required_approvals(
     state: &GovernanceState,
     action: &GovernanceAction,
+    standing: LeafStanding<'_>,
 ) -> Requirement {
     if action.requires_every_member() {
         return Requirement {
@@ -74,20 +110,17 @@ pub(crate) fn required_approvals(
             electorate: Electorate::Voters,
         },
         GovernanceModelConfig::Threshold { threshold, .. } => {
+            let threshold = usize::try_from(*threshold).unwrap_or(usize::MAX);
             let count = match action {
-                GovernanceAction::ReconfigureGovernance { justification, .. } => {
-                    let unavailable: BTreeSet<&str> = justification
-                        .unavailable_dids
-                        .iter()
-                        .map(AsRef::as_ref)
-                        .collect();
-                    let active = eligible
-                        .iter()
-                        .filter(|voter| !unavailable.contains(**voter))
-                        .count();
-                    (active / 2 + 1).max(2)
+                GovernanceAction::ReconfigureGovernance { .. } => {
+                    let active = active_signers(state, standing);
+                    if active < threshold {
+                        (active / 2 + 1).max(2)
+                    } else {
+                        threshold
+                    }
                 }
-                _ => usize::try_from(*threshold).unwrap_or(usize::MAX),
+                _ => threshold,
             };
             Requirement {
                 count,
@@ -146,8 +179,9 @@ const fn voter_limit(model: &GovernanceModelConfig) -> Option<GovernanceLimit> {
 pub(crate) fn check_action_limits(
     state: &GovernanceState,
     action: &GovernanceAction,
+    standing: LeafStanding<'_>,
 ) -> Result<GovernanceState, LimitError> {
-    let required = required_approvals(state, action).count;
+    let required = required_approvals(state, action, standing).count;
     if required > MAX_GOVERNANCE_APPROVALS {
         return Err(GovernanceError::LimitExceeded {
             limit: GovernanceLimit::MaxGovernanceApprovals,

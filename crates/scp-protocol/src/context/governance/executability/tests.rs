@@ -208,11 +208,12 @@ fn an_action_that_does_not_raise_the_count_passes_above_a_limit() -> TestResult 
             did: did(2),
             new_role: "voter".to_owned(),
         },
+        world.standing(),
     )
     .map_err(|e| e.to_string())?;
     assert_eq!(after.members().len(), 100);
     assert!(matches!(
-        check_action_limits(&world.state, &add(1000, "member")),
+        check_action_limits(&world.state, &add(1000, "member"), world.standing()),
         Err(LimitError::Governance(GovernanceError::LimitExceeded {
             limit: GovernanceLimit::TtlMembers
         }))

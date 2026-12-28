@@ -1065,8 +1065,11 @@ pub enum GovernanceAction {
     /// Deadlock recovery: modify governance parameters without changing model
     /// type (ADR-031 §10).
     ///
-    /// Uses fallback quorum (majority-of-active) regardless of original
-    /// governance model. 48-hour voting window.
+    /// Under `Threshold`, takes the fallback quorum (majority of the active
+    /// signers, at least 2) only when fewer than `threshold` signers are
+    /// members holding a current leaf in the receiver's state; the
+    /// `justification` narrows no count (spec 07 §7.3.1.1, the approval
+    /// table). 48-hour voting window.
     ReconfigureGovernance {
         /// The reconfiguration actions to apply.
         changes: Vec<GovernanceReconfigAction>,

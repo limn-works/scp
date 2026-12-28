@@ -31,6 +31,7 @@ use scp_event_log::{EventLogError, EventPayload, EventType};
 use sha2::{Digest, Sha256};
 
 use super::event_leaf::verify_member_leaf_in_group;
+use super::executability::LeafStanding;
 use super::in_group::{verify_proposal_in_group, verify_vote_in_group};
 use super::intake::{Execution, NotExecutable, check_execution};
 use super::state::{GovernanceState, GovernanceStateError};
@@ -706,6 +707,14 @@ impl View<'_> {
         })
     }
 
+    /// The epoch-`E` leaf map, which every standing read of the check uses.
+    const fn standing(&self) -> LeafStanding<'_> {
+        LeafStanding {
+            maps: self.input.maps,
+            epoch: self.input.epoch,
+        }
+    }
+
     /// The execution rules of steps 1.3, 1.5 and 2 other than the count.
     fn check_execution(
         &self,
@@ -724,6 +733,7 @@ impl View<'_> {
                 action,
             },
             self.input.governance_epoch,
+            self.standing(),
         )?;
         Ok(())
     }
@@ -767,7 +777,7 @@ impl View<'_> {
                 source,
             })?;
         }
-        let need = super::executability::required_approvals(state, action).count;
+        let need = super::executability::required_approvals(state, action, self.standing()).count;
         if approvals.len() < need {
             return Err(CommitCheckError::InsufficientApprovals {
                 have: approvals.len(),

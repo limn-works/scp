@@ -406,6 +406,16 @@ impl World {
     }
 
     /// The executability view at [`GOV_EPOCH`] and [`EPOCH`].
+    /// The leaf map at [`EPOCH`].
+    pub(in crate::context::governance) const fn standing(
+        &self,
+    ) -> crate::context::governance::executability::LeafStanding<'_> {
+        crate::context::governance::executability::LeafStanding {
+            maps: &self.maps,
+            epoch: EPOCH,
+        }
+    }
+
     pub(in crate::context::governance) fn view(&self) -> super::ExecutabilityView<'_> {
         super::ExecutabilityView {
             state: &self.state,
