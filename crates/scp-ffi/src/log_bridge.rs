@@ -19,9 +19,11 @@
 //! one `WARNING` record with its next batch.
 //!
 //! Every value a record carries, the message included, has each control
-//! character (CR, LF, ESC and the rest of Unicode `Cc`) written as `\u{..}`,
-//! so a peer-supplied string in a `tracing` field can neither start a second
-//! log line nor send a terminal escape sequence. A record longer than
+//! character (CR, LF, ESC and the rest of Unicode `Cc`), each line or
+//! paragraph separator (U+2028, U+2029) and each bidirectional control
+//! written as `\u{..}`, so a peer-supplied string in a `tracing` field can
+//! neither start a second log line, send a terminal escape sequence, nor
+//! reorder how a viewer draws the line. A record longer than
 //! [`MAX_RECORD_BYTES`] is cut at a character boundary and says how many
 //! bytes it lost, so the bounded queue also bounds the memory it holds.
 //!
@@ -89,11 +91,27 @@ fn logger_name(target: &str) -> String {
     format!("{SDK_LOGGER}.{}", target.replace("::", "."))
 }
 
-/// Appends `text` to `out` with every control character written as
-/// `\u{..}`.
+/// Whether `c` must not reach a log line raw: a Unicode `Cc` control, a line
+/// or paragraph separator, which some viewers draw as a line break, or a
+/// bidirectional control, which can reorder how a viewer draws the line.
+const fn must_escape(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Appends `text` to `out` with every character [`must_escape`] names
+/// written as `\u{..}`.
 fn push_escaped(out: &mut String, text: &str) {
     for c in text.chars() {
-        if c.is_control() {
+        if must_escape(c) {
             let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
         } else {
             out.push(c);
@@ -379,8 +397,9 @@ mod tests {
     }
 
     /// A CR, LF or ESC in the message or in any field, `str`, `%display` or
-    /// `?debug`, reaches the record as `\u{..}`, so the record is one line
-    /// with no escape byte.
+    /// `?debug`, and a line or paragraph separator or bidirectional control
+    /// anywhere, reaches the record as `\u{..}`, so the record is one line
+    /// with no escape byte and no reordering.
     #[test]
     fn a_control_character_in_the_message_or_a_field_is_escaped() {
         let (subscriber, mut forwarder) = channel(0);
@@ -404,6 +423,29 @@ mod tests {
         assert!(message.starts_with("line\\u{a}one\\u{1b}[2J"), "{message}");
         assert!(message.contains(" peer=a\\u{d}\\u{a}b"), "{message}");
         assert!(message.contains("forged\\u{1b}[31m"), "{message}");
+
+        let specials: Vec<char> = ['\u{2028}', '\u{2029}', '\u{200E}', '\u{200F}']
+            .into_iter()
+            .chain('\u{202A}'..='\u{202E}')
+            .chain('\u{2066}'..='\u{2069}')
+            .collect();
+        let text: String = specials.iter().flat_map(|c| ['x', *c]).collect();
+        let (subscriber, mut forwarder) = channel(0);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(target: "scp_test", peer = text.as_str(), "{text}");
+        });
+        let mut batch = Vec::new();
+        forwarder.take_batch(&mut batch);
+        let message = &batch[0].message;
+        for c in &specials {
+            assert!(
+                !message.contains(*c),
+                "{:x} reached the record raw",
+                u32::from(*c)
+            );
+            let escaped = format!("\\u{{{:x}}}", u32::from(*c));
+            assert_eq!(message.matches(&escaped).count(), 2, "{message}");
+        }
     }
 
     /// A record past the byte cap is cut at a character boundary and states

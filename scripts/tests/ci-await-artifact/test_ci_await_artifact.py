@@ -1,5 +1,6 @@
 """Cases for scripts/ci-await-artifact.py, run against a local stand-in for GitHub's API."""
 
+import base64
 import hashlib
 import http.server
 import io
@@ -18,6 +19,9 @@ import zipfile
 SCRIPT = pathlib.Path(__file__).resolve().parents[2] / "ci-await-artifact.py"
 RUN = "/repos/o/r/actions/runs/7"
 PRODUCER = "Build (macOS)"
+SERVICE = "/twirp/github.actions.results.api.v1.ArtifactService/"
+CLAIMS = base64.urlsafe_b64encode(json.dumps({"scp": "Actions.Other:x Actions.Results:run-a:job-b"}).encode()).decode()
+SERVICE_TOKEN = f"h.{CLAIMS.rstrip('=')}.s"
 
 
 def archive(files: dict[str, bytes]) -> bytes:
@@ -47,7 +51,7 @@ def packed(files: dict[str, bytes], *, link: str = "") -> bytes:
 class GitHub(http.server.ThreadingHTTPServer):
     """Serves one run whose artifact appears on list request number `ready_after`."""
 
-    def __init__(self, *, data=b"", ready_after=1, status="in_progress", conclusion=None, digest=None, list_failures=0, other_jobs=0, limited=0, truncated=0, earlier=None):
+    def __init__(self, *, data=b"", ready_after=1, status="in_progress", conclusion=None, digest=None, list_failures=0, other_jobs=0, limited=0, truncated=0, earlier=None, service_failures=0, service_ready_after=1):
         super().__init__(("127.0.0.1", 0), Handler)
         self.data = data
         self.ready_after = ready_after
@@ -59,6 +63,10 @@ class GitHub(http.server.ThreadingHTTPServer):
         self.limited = limited
         self.truncated = truncated
         self.earlier = earlier
+        self.service_failures = service_failures
+        self.service_ready_after = service_ready_after
+        self.service_requests = []
+        self.api_requests = 0
         self.list_requests = 0
         self.not_modified = 0
         self.blob_authorization = "unset"
@@ -89,9 +97,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         self.answer(body, headers=[("ETag", etag)])
 
+    def do_POST(self):
+        gh = self.server
+        fields = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        method = self.path.removeprefix(SERVICE)
+        gh.service_requests.append((method, fields))
+        if gh.service_failures:
+            gh.service_failures -= 1
+            self.answer(b"", 500)
+        elif self.headers["Authorization"] != f"Bearer {SERVICE_TOKEN}":
+            self.answer(b"", 401)
+        elif method == "ListArtifacts":
+            held = {"workflowRunBackendId": "run-a", "workflowJobRunBackendId": "job-of-lib", "name": "lib", "createdAt": "2026-01-02T00:05:00.5Z", "digest": gh.digest}
+            listed = [held] if gh.service_ready_after and len(gh.service_requests) >= gh.service_ready_after else []
+            self.answer(json.dumps({"artifacts": listed}).encode())
+        else:
+            self.answer(json.dumps({"signedUrl": f"http://localhost:{gh.server_port}/blob"}).encode())
+
     def do_GET(self):
         gh = self.server
         url = urllib.parse.urlsplit(self.path)
+        gh.api_requests += url.path.startswith("/repos/")
         query = urllib.parse.parse_qs(url.query)
         if url.path == RUN + "/artifacts":
             gh.list_requests += 1
@@ -110,7 +136,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 link = f"http://{gh.host}/archive"
                 found.append({"id": 9, "name": query["name"][0], "expired": False, "created_at": "2026-01-02T00:05:00Z", "archive_download_url": link, "digest": gh.digest})
             self.answer_json({"artifacts": found})
-        elif url.path == RUN + "/attempts/1/jobs":
+        elif url.path in (RUN + "/attempts/1/jobs", RUN + "/attempts/2/jobs"):
             jobs = [{"id": 100 + n, "name": f"other {n}", "status": "queued", "conclusion": None} for n in range(gh.other_jobs)]
             jobs.append(gh.job())
             size = int(query["per_page"][0])
@@ -146,7 +172,7 @@ class AwaitArtifact(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.into = pathlib.Path(scratch.name) / "into"
 
-    def run_script(self, gh: GitHub, *extra: str) -> subprocess.CompletedProcess:
+    def run_script(self, gh: GitHub, *extra: str, attempt: str = "1", service: str = "") -> subprocess.CompletedProcess:
         thread = threading.Thread(target=gh.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(gh.server_close)
@@ -156,7 +182,9 @@ class AwaitArtifact(unittest.TestCase):
             "GITHUB_API_URL": f"http://{gh.host}",
             "GITHUB_REPOSITORY": "o/r",
             "GITHUB_RUN_ID": "7",
-            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_RUN_ATTEMPT": attempt,
+            "ARTIFACT_SERVICE_URL": f"http://{gh.host}/",
+            "ARTIFACT_SERVICE_TOKEN": service,
             "GH_TOKEN": "secret",
             "CI_AWAIT_POLL_SECONDS": "0.02",
             "CI_AWAIT_RETRY_SECONDS": "0.02",
@@ -232,7 +260,7 @@ class AwaitArtifact(unittest.TestCase):
 
     def test_ignores_an_artifact_older_than_the_producers_start(self):
         gh = GitHub(data=archive({"f": b"new"}), ready_after=3, earlier=archive({"f": b"old"}))
-        result = self.run_script(gh)
+        result = self.run_script(gh, attempt="2", service=SERVICE_TOKEN)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.into / "f").read_bytes(), b"new")
 
@@ -275,6 +303,37 @@ class AwaitArtifact(unittest.TestCase):
     def test_rejects_an_empty_archive(self):
         result = self.run_script(GitHub(data=archive({})))
         self.assertEqual(result.returncode, 1)
+
+    def test_the_artifact_service_answers_without_the_api(self):
+        gh = GitHub(data=archive({"f": b"1"}), service_ready_after=3)
+        result = self.run_script(gh, service=SERVICE_TOKEN)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.into / "f").read_bytes(), b"1")
+        self.assertEqual(gh.api_requests, 0)
+        self.assertIsNone(gh.blob_authorization)
+        mine = {"workflow_run_backend_id": "run-a", "workflow_job_run_backend_id": "job-b", "name_filter": "lib"}
+        self.assertEqual(gh.service_requests[0], ("ListArtifacts", mine))
+        signed = {"workflow_run_backend_id": "run-a", "workflow_job_run_backend_id": "job-of-lib", "name": "lib"}
+        self.assertEqual(gh.service_requests[-1], ("GetSignedArtifactURL", signed))
+
+    def test_one_failure_of_the_service_is_retried_and_three_leave_it(self):
+        for failures, asks_api in ((2, False), (100, True)):
+            with self.subTest(failures):
+                gh = GitHub(data=archive({"f": b"1"}), service_failures=failures)
+                result = self.run_script(gh, service=SERVICE_TOKEN)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(gh.api_requests > 0, asks_api)
+
+    def test_a_service_token_it_cannot_read_leaves_the_api(self):
+        result = self.run_script(GitHub(data=archive({"f": b"1"})), service="opaque")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("::warning::", result.stdout)
+
+    def test_fails_when_the_producer_fails_while_it_asks_the_service(self):
+        gh = GitHub(ready_after=0, status="completed", conclusion="failure", service_ready_after=0)
+        result = self.run_script(gh, service=SERVICE_TOKEN)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ended in failure", result.stdout)
 
     def test_sends_the_token_to_github_alone(self):
         gh = GitHub(data=archive({"f": b"1"}))

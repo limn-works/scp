@@ -707,6 +707,7 @@ jobs:
             typescript-wasm:
               # Job typescript-wasm-check waits for the release build with this script.
               - 'scripts/ci-await-artifact.py'
+              - '.github/actions/artifact-service/**'
               # The full path-dep closure of scp-client-wasm (verified via
               # `cargo tree -p scp-client-wasm -e no-dev`) — a change to any of
               # these can break the wasm32 compile / real-wasm e2e / guards, so
@@ -761,6 +762,7 @@ jobs:
               # Every Kotlin job that needs a bridge artifact waits for it with this
               # script.
               - 'scripts/ci-await-artifact.py'
+              - '.github/actions/artifact-service/**'
               # Both Kotlin binding generators build and run this tool, and
               # scripts/uniffi-bindgen.sh checks the tool's lock against the root
               # Cargo.lock before it builds.
@@ -773,6 +775,7 @@ jobs:
               # Jobs swift-build-test and bridge-parity-swift wait for their bridge
               # artifact with the first script, and date their sources with the second.
               - 'scripts/ci-await-artifact.py'
+              - '.github/actions/artifact-service/**'
               - 'scripts/ci-date-by-content.py'
               - 'crates/scp-ffi/uniffi/**'
               # scp-alloc is linked into every shipped artifact (its crate root
@@ -5553,9 +5556,13 @@ jobs:
       - name: Build the test wasm (--features testing)
         working-directory: bindings/typescript-wasm
         run: bun run build:wasm:test
+      - id: artifact-service
+        uses: ./.github/actions/artifact-service
       - name: Wait for the release build's wasm glue
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
         run: >-
           python3 scripts/ci-await-artifact.py --name scp-ts-wasm-release
           --producer "TypeScript-web scaffold / build wasm dep + guards + check + lint + build"
@@ -6213,12 +6220,16 @@ jobs:
           ./gradlew --parallel --build-cache :scp-kt:testClasses :scp-kt-android:compileDebugUnitTestSources
           -Pscp.uniffi.prebuiltBindings=true
           || echo "::notice::this change does not compile against the bindings main last built"
+      - id: artifact-service
+        uses: ./.github/actions/artifact-service
       # The artifact root is the workspace (see the upload in uniffi-cdylib-linux), so `.`
       # writes `target/debug/libscp_ffi_uniffi.so` and the generated `scp.kt` to the
       # paths the producer wrote them at. A missing artifact fails this step.
       - name: Wait for this run's UniFFI cdylib and Kotlin bindings
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
         run: |
           # Without this a cdylib the producer left out would load as main's.
           rm -f target/debug/libscp_ffi_uniffi.so
@@ -6365,12 +6376,16 @@ jobs:
           :scp-kt-android:javaDocReleaseJar :scp-kt-android:releaseSourcesJar
           -Pscp.uniffi.prebuiltBindings=true
           || echo "::notice::this change does not compile against the bindings main last built"
+      - id: artifact-service
+        uses: ./.github/actions/artifact-service
       # The artifact root is the workspace (see the upload in uniffi-cdylib-linux), so `.`
       # writes `target/debug/libscp_ffi_uniffi.so` and the generated `scp.kt` to the
       # paths the producer wrote them at. A missing artifact fails this step.
       - name: Wait for this run's UniFFI cdylib and Kotlin bindings
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
         run: |
           # Without this a cdylib the producer left out would load as main's.
           rm -f target/debug/libscp_ffi_uniffi.so
@@ -6680,11 +6695,15 @@ jobs:
         run: >-
           ./gradlew --parallel --build-cache :scp-kt-android:assembleDebugAndroidTest -Pscp.uniffi.prebuiltBindings=true
           || echo "::notice::this change does not compile against the bindings main last built"
+      - id: artifact-service
+        uses: ./.github/actions/artifact-service
       # The producer's two paths share the directory `bindings/kotlin`, so upload-artifact
       # takes that one as the artifact root. A missing artifact fails this step.
       - name: Wait for this run's emulator cdylib and Kotlin bindings
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
         run: >-
           python3 scripts/ci-await-artifact.py --name uniffi-kotlin-android
           --producer "Bridge artifact / UniFFI cdylib + Kotlin bindings (android x86_64)"
@@ -6895,9 +6914,13 @@ jobs:
         if: steps.previous.outputs.cache-matched-key != ''
         working-directory: bindings/swift
         run: swift build --build-tests || echo "::notice::this change does not compile against the bindings main last built"
+      - id: artifact-service
+        uses: ./.github/actions/artifact-service
       - name: Wait for this run's XCFramework and generated bindings
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
         run: |
           touch "$RUNNER_TEMP/before-artifact"
           python3 scripts/ci-await-artifact.py --name swift-xcframework-dev \
@@ -7465,12 +7488,16 @@ jobs:
           installDist --parallel --build-cache
           -Pscp.uniffi.prebuiltBindings=true
           || echo "::notice::this change does not compile against the bindings main last built"
+      - id: artifact-service
+        uses: ./.github/actions/artifact-service
       # The artifact root is the workspace (see the upload in uniffi-cdylib-linux), so
       # `.` writes `target/debug/libscp_ffi_uniffi.so` and the generated `scp.kt` to
       # the paths the producer wrote them at. A missing artifact fails this step.
       - name: Wait for this run's UniFFI cdylib and Kotlin bindings
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
         run: |
           # Without this a cdylib the producer left out would load as main's.
           rm -f target/debug/libscp_ffi_uniffi.so
@@ -7514,6 +7541,8 @@ jobs:
       - name: Wait for this run's PyO3 native module
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
         run: >-
           python3 scripts/ci-await-artifact.py --name pyo3-module-linux
           --producer "Bridge artifact / PyO3 module (linux)" --into bindings/python/scp_sdk
@@ -7628,9 +7657,13 @@ jobs:
         if: steps.previous.outputs.cache-matched-key != ''
         working-directory: bindings/python/tests/bridge_parity/helpers/swift_bridge_runner
         run: swift build || echo "::notice::this change does not compile against the bindings main last built"
+      - id: artifact-service
+        uses: ./.github/actions/artifact-service
       - name: Wait for this run's XCFramework and generated bindings
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
         run: |
           touch "$RUNNER_TEMP/before-artifact"
           python3 scripts/ci-await-artifact.py --name swift-xcframework-dev \
@@ -7653,6 +7686,8 @@ jobs:
       - name: Wait for this run's PyO3 native module
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
         run: >-
           python3 scripts/ci-await-artifact.py --name pyo3-module-macos
           --producer "Bridge artifact / PyO3 module (macOS)" --into bindings/python/scp_sdk
