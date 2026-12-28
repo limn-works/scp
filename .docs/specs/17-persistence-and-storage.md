@@ -813,7 +813,7 @@ Pure Rust (no C/C++ dependency), stable on-disk format (v3), active maintenance,
 
 ### Why S3-Compatible
 
-One adapter covers the entire S3-compatible ecosystem: AWS S3, MinIO, Ceph, SeaweedFS, Garage, Cloudflare R2, Backblaze B2. Uses `aws-sdk-s3` (Apache-2.0 license). Documented as "S3-compatible object storage," not "AWS S3."
+One adapter covers the entire S3-compatible ecosystem: AWS S3, MinIO, Ceph, SeaweedFS, Garage, Cloudflare R2, Backblaze B2. Uses `aws-sdk-s3` (Apache-2.0 license). Documented as "S3-compatible object storage," not "AWS S3." The object store MUST implement conditional writes (`If-None-Match: *` and `If-Match` on `PutObject`, `If-Match` on `DeleteObject`) atomically, so that of two concurrent conditional writes to one key exactly one succeeds; the delete claims below rely on it, and a store that does not cannot back this node.
 
 **S3 key layout:**
 
