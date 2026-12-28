@@ -54,9 +54,13 @@ use super::relay_persistence::RelayPersistence;
 use super::storage::{BlobStorage, BlobStorageBackend, QueryCursor};
 use crate::error::TransportError;
 use crate::relay::bridge::{BRIDGE_AUTH_FAILED_MSG, BridgeRegistration, BridgeRegistry};
+use crate::relay::bridge_sessions::{
+    BridgeHub, CREDIT_TICK, OpenRequest, PAYLOAD_OVERHEAD, SessionCaps, WriterFrame,
+};
 use crate::relay::push_dispatch;
 use crate::relay::push_gate::{self, LiveRelayUrl, PushRole};
 use crate::relay::rate_limit::{self, ConnectionTracker, PublishRateLimiter, SubscribeRateLimiter};
+use crate::relay::source_prefix::Ipv6SourcePrefix;
 use crate::relay::subscription::{self, SubscriptionRegistry};
 use scp_relay_client::code;
 use scp_relay_client::{
@@ -164,6 +168,28 @@ pub struct RelayConfig {
     /// behind NAT and proxies traffic for registered routing IDs. Defaults
     /// to [`BridgeRole::Disabled`] (the fail-safe — brokers nothing).
     pub bridge: BridgeRole,
+    /// Sessions a bridge node holds per source prefix, across all of that
+    /// prefix's connections (§10.12.4 **Caps**, default 8).
+    pub bridge_sessions_per_source_prefix: usize,
+    /// Sessions a bridge node holds per registered connection (§10.12.4
+    /// **Caps**, default 256).
+    pub bridge_sessions_per_registered_connection: usize,
+    /// Payload bytes per second a bridge node carries per session, in each
+    /// direction (§10.12.4 **Caps**, default 1 MiB).
+    pub bridge_session_bytes_per_second: u32,
+    /// Payload bytes per second a bridge node carries per source prefix,
+    /// across that prefix's sessions, in each direction (§10.12.4 **Caps**,
+    /// default 2 MiB).
+    pub bridge_source_prefix_bytes_per_second: u32,
+    /// Payload bytes a bridge node buffers per session and direction
+    /// (§10.12.4 **Backpressure**, default `max_blob_size` plus 1,024). A
+    /// value below `max_blob_size` plus 1,024 leaves no credit for the
+    /// largest frame.
+    pub bridge_session_buffer_bytes: usize,
+    /// The leading bits of an IPv6 source address that key the bridge's
+    /// per-source-prefix caps and `source_tag` (ADR-004
+    /// `ipv6_source_prefix`, default 64).
+    pub ipv6_source_prefix: Ipv6SourcePrefix,
     /// Whether the server stores public records, and through which store
     /// (§9.10.12). Defaults to [`PublicRecords::Refused`], which answers
     /// every `retain` PUBLISH with `4040`; a node sets
@@ -203,6 +229,12 @@ impl RelayConfig {
             // Fail-safe broker default: a relay brokers nothing until
             // explicitly enabled.
             bridge: BridgeRole::Disabled,
+            bridge_sessions_per_source_prefix: 8,
+            bridge_sessions_per_registered_connection: 256,
+            bridge_session_bytes_per_second: 1_048_576,
+            bridge_source_prefix_bytes_per_second: 2_097_152,
+            bridge_session_buffer_bytes: MAX_BLOB_SIZE + PAYLOAD_OVERHEAD,
+            ipv6_source_prefix: Ipv6SourcePrefix::DEFAULT,
             // Fail-closed like `bridge` and `push`: a server stores no
             // retained record until a node hands it its store.
             public_records: PublicRecords::Refused,
@@ -210,6 +242,20 @@ impl RelayConfig {
             // Fail-safe push default, like `bridge`: a relay stores no push
             // token until push is explicitly enabled (construction.md M2).
             push: PushRole::Disabled,
+        }
+    }
+
+    /// The bridge caps these fields name (§10.12.4 **Caps**).
+    #[must_use]
+    pub const fn session_caps(&self) -> SessionCaps {
+        SessionCaps {
+            sessions_per_source_prefix: self.bridge_sessions_per_source_prefix,
+            sessions_per_registered_connection: self.bridge_sessions_per_registered_connection,
+            session_bytes_per_second: self.bridge_session_bytes_per_second,
+            source_prefix_bytes_per_second: self.bridge_source_prefix_bytes_per_second,
+            session_buffer_bytes: self.bridge_session_buffer_bytes,
+            ipv6_source_prefix: self.ipv6_source_prefix,
+            max_payload: self.max_blob_size.saturating_add(PAYLOAD_OVERHEAD),
         }
     }
 }
@@ -277,6 +323,29 @@ pub struct RelayServer {
     /// (empty registry is zero-cost) so the handler can check it without
     /// `Option` wrapping.
     bridge_registry: Arc<BridgeRegistry>,
+    /// The bridge node's session table and the session-frame writer of each
+    /// connection (§10.12.4 **Sessions**).
+    bridge_hub: Arc<BridgeHub>,
+}
+
+/// Grants the credit the bridge's token buckets refill, every
+/// [`CREDIT_TICK`], until `token` is cancelled or the hub is dropped
+/// (§10.12.4 **Caps**).
+fn spawn_credit_ticker(hub: &Arc<BridgeHub>, token: CancellationToken) {
+    let hub = Arc::downgrade(hub);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(CREDIT_TICK);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = token.cancelled() => break,
+                _ = interval.tick() => {
+                    let Some(hub) = hub.upgrade() else { break };
+                    hub.tick();
+                }
+            }
+        }
+    });
 }
 
 impl RelayServer {
@@ -295,6 +364,7 @@ impl RelayServer {
     pub fn new(config: RelayConfig, storage: impl Into<Arc<BlobStorageBackend>>) -> Self {
         let publish_rate_limiter = PublishRateLimiter::new(config.rate_limit_publishes_per_second);
         let bridge_registry = Arc::new(BridgeRegistry::new(config.relay_url.clone()));
+        let bridge_hub = Arc::new(BridgeHub::new(config.session_caps()));
         Self {
             config,
             storage: storage.into(),
@@ -303,6 +373,7 @@ impl RelayServer {
             publish_rate_limiter,
             persistence: None,
             bridge_registry,
+            bridge_hub,
         }
     }
 
@@ -321,6 +392,7 @@ impl RelayServer {
     ) -> Self {
         let publish_rate_limiter = PublishRateLimiter::new(config.rate_limit_publishes_per_second);
         let bridge_registry = Arc::new(BridgeRegistry::new(config.relay_url.clone()));
+        let bridge_hub = Arc::new(BridgeHub::new(config.session_caps()));
         Self {
             config,
             storage: storage.into(),
@@ -329,6 +401,7 @@ impl RelayServer {
             publish_rate_limiter,
             persistence: Some(persistence),
             bridge_registry,
+            bridge_hub,
         }
     }
 
@@ -375,6 +448,7 @@ impl RelayServer {
         connection_tracker: ConnectionTracker,
     ) -> Self {
         let bridge_registry = Arc::new(BridgeRegistry::new(config.relay_url.clone()));
+        let bridge_hub = Arc::new(BridgeHub::new(config.session_caps()));
         Self {
             config,
             storage: storage.into(),
@@ -383,6 +457,7 @@ impl RelayServer {
             publish_rate_limiter,
             persistence: None,
             bridge_registry,
+            bridge_hub,
         }
     }
 
@@ -433,6 +508,11 @@ impl RelayServer {
         tokio::spawn(async move {
             ttl_expiry_task(storage_for_ttl, ttl_interval).await;
         });
+        if matches!(self.config.bridge, BridgeRole::Enabled) {
+            // `run` never returns while it serves, so nothing cancels the
+            // ticker; it stops when the hub is dropped.
+            spawn_credit_ticker(&self.bridge_hub, CancellationToken::new());
+        }
 
         loop {
             let (stream, addr) = listener
@@ -469,6 +549,7 @@ impl RelayServer {
             let rate_limiter = self.publish_rate_limiter.clone();
             let persistence = self.persistence.clone();
             let bridge_registry = Arc::clone(&self.bridge_registry);
+            let bridge_hub = Arc::clone(&self.bridge_hub);
 
             tokio::spawn(async move {
                 if let Err(_e) = handle_connection(
@@ -481,6 +562,7 @@ impl RelayServer {
                     rate_limiter,
                     persistence,
                     bridge_registry,
+                    bridge_hub,
                 )
                 .await
                 {
@@ -500,6 +582,10 @@ impl RelayServer {
     ///
     /// Spawns background maintenance tasks (TTL expiry, rate limiter cleanup).
     fn spawn_background_tasks(&self, token: &CancellationToken) {
+        if matches!(self.config.bridge, BridgeRole::Enabled) {
+            spawn_credit_ticker(&self.bridge_hub, token.clone());
+        }
+
         let storage_for_ttl = Arc::clone(&self.storage);
         let ttl_interval = self.config.ttl_check_interval;
         let ttl_token = token.clone();
@@ -587,6 +673,7 @@ impl RelayServer {
         let rate_limiter = self.publish_rate_limiter.clone();
         let persistence = self.persistence.clone();
         let bridge_registry = Arc::clone(&self.bridge_registry);
+        let bridge_hub = Arc::clone(&self.bridge_hub);
         let accept_token = token.clone();
 
         tokio::spawn(async move {
@@ -630,6 +717,7 @@ impl RelayServer {
                 let rate_limiter = rate_limiter.clone();
                 let persistence = persistence.clone();
                 let bridge_registry = Arc::clone(&bridge_registry);
+                let bridge_hub = Arc::clone(&bridge_hub);
 
                 tokio::spawn(async move {
                     let _ = handle_connection(
@@ -642,6 +730,7 @@ impl RelayServer {
                         rate_limiter,
                         persistence,
                         bridge_registry,
+                        bridge_hub,
                     )
                     .await;
                     // Decrement connection count on disconnect.
@@ -879,6 +968,7 @@ async fn handle_connection(
     rate_limiter: PublishRateLimiter,
     persistence: Option<Arc<dyn RelayPersistence>>,
     bridge_registry: Arc<BridgeRegistry>,
+    bridge_hub: Arc<BridgeHub>,
 ) -> Result<(), ConnectionError> {
     let ws_stream = accept_websocket(stream, config.bridge_secret).await?;
     let (mut ws_sink, mut ws_source) = ws_stream.split();
@@ -886,17 +976,16 @@ async fn handle_connection(
     // Channel for sending relay messages back to this client.
     let (tx, mut rx) = mpsc::channel::<RelayMessage>(256);
 
-    // Channel for forwarding serialized bridge data to this client (§10.12.4).
-    // When this connection is a self-hosted relay that registered via
-    // BRIDGE_REGISTER, peers send BRIDGE_DATA which is wrapped in
-    // RelayMessage::BridgeData, serialized, and forwarded through this
-    // channel. The forward task multiplexes both protocol messages and
-    // bridge data onto the WebSocket.
-    //
-    // Allocated unconditionally for simplicity — the cost (~2 KB per
-    // connection for buffer pointers) is negligible vs. WebSocket
-    // overhead. The channel is only used when BRIDGE_REGISTER succeeds.
-    let (bridge_forward_tx, mut bridge_forward_rx) = mpsc::channel::<Vec<u8>>(256);
+    // The session frames the bridge sends this connection (§10.12.4
+    // **Sessions**). The channel is unbounded because the session table
+    // bounds what reaches it: this writer reports every frame written; a
+    // forwarded `BRIDGE_DATA` counts against its session's buffer until
+    // then, and every other frame against the connection's backlog, which
+    // holds at most one credit per session and direction and refuses a
+    // session open at `CONTROL_BACKLOG` frames, so a registered connection
+    // queues at most `CONTROL_BACKLOG` plus three control frames per session.
+    let (session_tx, mut session_rx) = mpsc::unbounded_channel::<WriterFrame>();
+    bridge_hub.attach(connection_id, session_tx);
 
     // Track this connection's subscriptions for cleanup.
     let my_subscriptions: Arc<RwLock<HashSet<[u8; 32]>>> = Arc::new(RwLock::new(HashSet::new()));
@@ -905,16 +994,13 @@ async fn handle_connection(
     let mut subscribe_rate_limiter =
         SubscribeRateLimiter::new(config.rate_limit_subscribes_per_minute);
 
-    // Spawn a task to forward relay messages and bridge data to the WebSocket.
-    // Multiplexes two channels: protocol messages (RelayMessage) are
-    // serialized to MessagePack; bridge-forwarded data (pre-serialized
-    // RelayMessage::BridgeData) is sent as pre-serialized binary frames
-    // (transparent proxy, §10.12.4).
+    // The writer: protocol messages (`OK`, `ERR`, `BLOB`) first, then the
+    // session frames, each written as one binary message. Each session
+    // frame is reported written, which frees a `BRIDGE_DATA`'s bytes in the
+    // session's buffer and a control frame's place in the backlog.
+    let writer_hub = Arc::clone(&bridge_hub);
     let forward_handle = tokio::spawn(async move {
         loop {
-            // biased: prioritize protocol messages (OK/ERR/BLOB) over
-            // bridge-forwarded data to ensure control messages are not
-            // starved under high bridge throughput.
             tokio::select! {
                 biased;
                 msg = rx.recv() => {
@@ -924,11 +1010,13 @@ async fn handle_connection(
                         break;
                     }
                 }
-                data = bridge_forward_rx.recv() => {
-                    let Some(data) = data else { break; };
-                    if ws_sink.send(Message::Binary(data)).await.is_err() {
+                frame = session_rx.recv() => {
+                    let Some(frame) = frame else { break; };
+                    let WriterFrame { bytes, conn, ticket } = frame;
+                    if ws_sink.send(Message::Binary(bytes)).await.is_err() {
                         break;
                     }
+                    writer_hub.written(conn, ticket);
                 }
             }
         }
@@ -952,7 +1040,7 @@ async fn handle_connection(
                 };
 
                 handle_client_message(
-                    &client_msg,
+                    client_msg,
                     connection_id,
                     ip,
                     &tx,
@@ -964,7 +1052,7 @@ async fn handle_connection(
                     &mut subscribe_rate_limiter,
                     persistence.as_ref(),
                     &bridge_registry,
-                    &bridge_forward_tx,
+                    &bridge_hub,
                 )
                 .await;
             }
@@ -994,12 +1082,14 @@ async fn handle_connection(
     )
     .await;
 
-    // Cleanup: remove any bridge registrations for this connection (§10.12.4).
+    // Cleanup (§10.12.4 **Connection loss**): deregister the connection's
+    // routing IDs first, so no new session opens to it, then free every
+    // session it held and tell each session's other end.
     bridge_registry.deregister_connection(connection_id).await;
+    bridge_hub.detach(connection_id);
 
     // Drop the sender to signal the forward task to stop.
     drop(tx);
-    drop(bridge_forward_tx);
     let _ = forward_handle.await;
 
     Ok(())
@@ -1054,7 +1144,7 @@ async fn cleanup_connection_subscriptions(
 /// Dispatches a client message to the appropriate handler.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn handle_client_message(
-    msg: &ClientMessage,
+    msg: ClientMessage,
     connection_id: u64,
     ip: IpAddr,
     tx: &mpsc::Sender<RelayMessage>,
@@ -1066,25 +1156,41 @@ async fn handle_client_message(
     subscribe_rate_limiter: &mut SubscribeRateLimiter,
     persistence: Option<&Arc<dyn RelayPersistence>>,
     bridge_registry: &Arc<BridgeRegistry>,
-    bridge_forward_tx: &mpsc::Sender<Vec<u8>>,
+    bridge_hub: &Arc<BridgeHub>,
 ) {
-    match msg {
+    // A `BRIDGE_DATA` moves its payload into the session table unread
+    // (§10.12.4 **Data**); every other frame is read in place.
+    let msg = match msg {
+        ClientMessage::BridgeData {
+            ref_id,
+            session_id,
+            payload,
+        } => {
+            let result = bridge_hub.run(|table| table.data(connection_id, session_id, payload));
+            answer_session_frame(tx, ref_id, result).await;
+            return;
+        }
+        other => other,
+    };
+    match &msg {
         ClientMessage::Publish {
             ref_id,
             routing_id,
             recipient_hint,
             lifetime,
-            delete_token_hash: _,
+            delete_token_hash,
             write_key,
             blob,
         } => {
-            // Stub — see SCP-343: the node stores no delete claim, so the blob stays until its TTL ends.
             handle_publish(
                 ref_id.clone(),
                 *routing_id,
                 *recipient_hint,
                 *lifetime,
-                *write_key,
+                public_records::DeletionKeys {
+                    write_key: *write_key,
+                    delete_token_hash: *delete_token_hash,
+                },
                 blob,
                 ip,
                 tx,
@@ -1149,9 +1255,9 @@ async fn handle_client_message(
         ClientMessage::Delete { ref_id, proof } => {
             handle_delete(ref_id.clone(), *proof, ip, tx, storage, rate_limiter).await;
         }
-        ClientMessage::Ack { .. } => {
-            // ACK is fire-and-forget. No response.
-        }
+        // ACK is fire-and-forget, with no response; a BRIDGE_DATA went to the
+        // session table above.
+        ClientMessage::Ack { .. } | ClientMessage::BridgeData { .. } => {}
         ClientMessage::Ping { ts } => {
             let pong = RelayMessage::Pong { ts: *ts };
             let _ = tx.send(pong).await;
@@ -1166,35 +1272,88 @@ async fn handle_client_message(
         } => {
             handle_bridge_register(
                 ref_id.clone(),
-                *routing_id,
-                *public_key,
-                *signature,
-                *timestamp,
+                BridgeRegistration {
+                    routing_id: *routing_id,
+                    public_key: *public_key,
+                    signature: *signature,
+                    timestamp: *timestamp,
+                },
                 connection_id,
                 tx,
                 config,
                 bridge_registry,
-                bridge_forward_tx,
+                bridge_hub,
             )
             .await;
         }
-        ClientMessage::BridgeData {
+        ClientMessage::BridgeSessionOpen {
             ref_id,
+            session_id,
             target_routing_id,
-            payload,
         } => {
-            handle_bridge_data(
-                ref_id.clone(),
-                *target_routing_id,
-                payload,
-                ip,
-                tx,
-                config,
-                rate_limiter,
-                bridge_registry,
-            )
-            .await;
+            if matches!(config.bridge, BridgeRole::Disabled) {
+                let _ = tx.send(bridging_disabled(ref_id.clone())).await;
+                return;
+            }
+            let target_conn = bridge_registry.lookup(target_routing_id).await;
+            let request = OpenRequest {
+                peer_conn: connection_id,
+                peer_ip: ip,
+                session_id: *session_id,
+                target_routing_id: *target_routing_id,
+                target_conn,
+                ref_id: ref_id.clone(),
+            };
+            let now = tokio::time::Instant::now();
+            let result = bridge_hub.run(|table| table.open(request, now));
+            answer_session_frame(tx, ref_id.clone(), result).await;
         }
+        ClientMessage::BridgeSessionCredit {
+            ref_id,
+            session_id,
+            bytes,
+        } => {
+            let result = bridge_hub.run(|table| table.credit(connection_id, *session_id, *bytes));
+            answer_session_frame(tx, ref_id.clone(), result).await;
+        }
+        ClientMessage::BridgeSessionClose {
+            ref_id,
+            session_id,
+            code: close,
+        } => {
+            let result = bridge_hub.run(|table| table.close(connection_id, *session_id, *close));
+            answer_session_frame(tx, ref_id.clone(), result).await;
+        }
+    }
+}
+
+/// The `ERR` `4030` a node whose broker role is
+/// [`BridgeRole::Disabled`] answers `BRIDGE_REGISTER` and
+/// `BRIDGE_SESSION_OPEN` with (§10.12.4).
+fn bridging_disabled(ref_id: Option<String>) -> RelayMessage {
+    RelayMessage::Err {
+        ref_id,
+        code: code::BRIDGE_NOT_SUPPORTED,
+        msg: "this node does not broker bridging".to_string(),
+    }
+}
+
+/// Sends the `ERR` of a refused session frame with the frame's `ref`
+/// (§10.12.4 **Opening**, **Closing**); an accepted frame's frames went to
+/// their writers already.
+async fn answer_session_frame(
+    tx: &mpsc::Sender<RelayMessage>,
+    ref_id: Option<String>,
+    result: Result<(), u16>,
+) {
+    if let Err(refusal) = result {
+        let _ = tx
+            .send(RelayMessage::Err {
+                ref_id,
+                code: refusal,
+                msg: "bridge session frame refused".to_string(),
+            })
+            .await;
     }
 }
 
@@ -1207,7 +1366,7 @@ async fn handle_publish(
     routing_id: [u8; 32],
     recipient_hint: Option<[u8; 32]>,
     lifetime: BlobLifetime,
-    write_key: Option<[u8; 32]>,
+    keys: public_records::DeletionKeys,
     blob: &[u8],
     ip: IpAddr,
     tx: &mpsc::Sender<RelayMessage>,
@@ -1269,7 +1428,7 @@ async fn handle_publish(
         routing_id,
         recipient_hint,
         lifetime,
-        write_key.as_ref(),
+        keys,
         blob,
     )
     .await
@@ -1592,206 +1751,56 @@ async fn handle_delete(
 
 /// Handles a `BRIDGE_REGISTER` operation (spec §10.12.4, SCP-236 AC8).
 ///
-/// Verifies that bridging is enabled, authenticates the registration via
-/// Ed25519 ownership proof (SCP-247), and registers the routing ID in the
-/// [`BridgeRegistry`]. On success, spawns a pipe task that forwards data
-/// from the registry's forward channel to the connection's bridge forward
-/// channel, which is multiplexed onto the WebSocket by the forward task.
-#[allow(clippy::too_many_arguments)]
+/// Refuses with `4030` when the node brokers no bridging and with `4000`
+/// on a connection that has opened a session as a peer (§10.12.4
+/// **Opening**); otherwise authenticates the registration (SCP-247) and
+/// records the routing ID against this connection in the
+/// [`BridgeRegistry`], and the session table marks the connection
+/// registered, drawing its `tag_key`.
 async fn handle_bridge_register(
     ref_id: Option<String>,
-    routing_id: [u8; 32],
-    public_key: [u8; 32],
-    signature: [u8; 64],
-    timestamp: u64,
+    registration: BridgeRegistration,
     connection_id: u64,
     tx: &mpsc::Sender<RelayMessage>,
     config: &RelayConfig,
     bridge_registry: &Arc<BridgeRegistry>,
-    bridge_forward_tx: &mpsc::Sender<Vec<u8>>,
+    bridge_hub: &BridgeHub,
 ) {
-    // Gate: bridging must be enabled on this relay.
     if matches!(config.bridge, BridgeRole::Disabled) {
-        let err = RelayMessage::Err {
-            ref_id,
-            code: code::BRIDGE_NOT_SUPPORTED,
-            msg: "this relay does not support BRIDGE operations".to_string(),
-        };
-        let _ = tx.send(err).await;
+        let _ = tx.send(bridging_disabled(ref_id)).await;
         return;
     }
-
-    // Build the registration struct for the BridgeRegistry.
-    let registration = BridgeRegistration {
-        routing_id,
-        public_key,
-        signature,
-        timestamp,
-    };
+    if bridge_hub.with_table(|table| table.is_peer_leg(connection_id)) {
+        let _ = tx
+            .send(RelayMessage::Err {
+                ref_id,
+                code: code::INVALID_MESSAGE,
+                msg: "a connection that opened a session registers nothing".to_string(),
+            })
+            .await;
+        return;
+    }
 
     // Register (authentication is performed inside BridgeRegistry::register).
-    let forward_rx = match bridge_registry.register(&registration, connection_id).await {
-        Ok(rx) => rx,
-        Err(e) => {
-            // Distinguish auth failures from limit violations using the
-            // exported constant — avoids fragile string matching.
-            let (err_code, err_msg) = match &e {
-                TransportError::ProtocolError(msg) if msg == BRIDGE_AUTH_FAILED_MSG => {
-                    (code::BRIDGE_AUTH_FAILED, e.to_string())
-                }
-                _ => (code::BRIDGE_LIMIT_EXCEEDED, e.to_string()),
-            };
-            let err = RelayMessage::Err {
-                ref_id,
-                code: err_code,
-                msg: err_msg,
-            };
-            let _ = tx.send(err).await;
-            return;
-        }
-    };
-
-    // Spawn a pipe task: reads from the BridgeForwardReceiver and sends
-    // to the connection's bridge_forward_tx. The forward task multiplexes
-    // this onto the WebSocket as pre-serialized binary frames.
-    // When the connection closes (send fails), deregister the routing ID
-    // so subsequent BRIDGE_DATA operations fail immediately instead of
-    // silently succeeding.
-    let pipe_tx = bridge_forward_tx.clone();
-    let pipe_registry = Arc::clone(bridge_registry);
-    let pipe_routing_id = routing_id;
-    let pipe_conn_id = connection_id;
-    tokio::spawn(async move {
-        let mut forward_rx = forward_rx;
-        while let Some(data) = forward_rx.recv().await {
-            if pipe_tx.send(data).await.is_err() {
-                // Connection closed — deregister so lookups fail fast.
-                pipe_registry
-                    .deregister(&pipe_routing_id, pipe_conn_id)
-                    .await;
-                break;
+    if let Err(e) = bridge_registry.register(&registration, connection_id).await {
+        // Distinguish auth failures from limit violations using the
+        // exported constant — avoids fragile string matching.
+        let (err_code, err_msg) = match &e {
+            TransportError::ProtocolError(msg) if msg == BRIDGE_AUTH_FAILED_MSG => {
+                (code::BRIDGE_AUTH_FAILED, e.to_string())
             }
-        }
-    });
-
-    // Respond with OK.
-    let ok = RelayMessage::Ok {
-        ref_id,
-        blob_id: None,
-    };
-    let _ = tx.send(ok).await;
-}
-
-/// Handles a `BRIDGE_DATA` operation (spec §10.12.4, SCP-236 AC8).
-///
-/// Looks up the target routing ID in the [`BridgeRegistry`] and forwards
-/// the opaque payload to the registered self-hosted relay. The bridge
-/// does not inspect, modify, or cache the payload — it is a transparent
-/// pipe.
-///
-/// Rate-limited via the same [`PublishRateLimiter`] as `PUBLISH` to
-/// prevent amplification attacks.
-#[allow(clippy::too_many_arguments)]
-async fn handle_bridge_data(
-    ref_id: Option<String>,
-    target_routing_id: [u8; 32],
-    payload: &[u8],
-    ip: IpAddr,
-    tx: &mpsc::Sender<RelayMessage>,
-    config: &RelayConfig,
-    rate_limiter: &PublishRateLimiter,
-    bridge_registry: &Arc<BridgeRegistry>,
-) {
-    // Gate: bridging must be enabled on this relay.
-    if matches!(config.bridge, BridgeRole::Disabled) {
+            _ => (code::BRIDGE_LIMIT_EXCEEDED, e.to_string()),
+        };
         let err = RelayMessage::Err {
             ref_id,
-            code: code::BRIDGE_NOT_SUPPORTED,
-            msg: "this relay does not support BRIDGE operations".to_string(),
+            code: err_code,
+            msg: err_msg,
         };
         let _ = tx.send(err).await;
         return;
     }
+    bridge_hub.with_table(|table| table.mark_registered(connection_id));
 
-    // Rate limit bridge data forwarding (same per-IP limit as PUBLISH).
-    if !rate_limiter.check(ip).await {
-        tracing::warn!(ip = %ip, "bridge data rate limit exceeded");
-        let err = RelayMessage::Err {
-            ref_id,
-            code: code::RATE_LIMITED,
-            msg: "bridge data rate limit exceeded".to_string(),
-        };
-        let _ = tx.send(err).await;
-        return;
-    }
-
-    // Validate payload size (same constraint as PUBLISH blobs).
-    if payload.is_empty() || payload.len() > config.max_blob_size {
-        let err = RelayMessage::Err {
-            ref_id,
-            code: code::BLOB_TOO_LARGE,
-            msg: format!(
-                "bridge payload must be 1-{} bytes, got {}",
-                config.max_blob_size,
-                payload.len()
-            ),
-        };
-        let _ = tx.send(err).await;
-        return;
-    }
-
-    // Look up the forwarding channel for the target routing ID.
-    // Error message is intentionally generic to prevent routing ID
-    // enumeration attacks.
-    let Some(forward_tx) = bridge_registry.lookup(&target_routing_id).await else {
-        let err = RelayMessage::Err {
-            ref_id,
-            code: code::BRIDGE_TARGET_NOT_FOUND,
-            msg: "bridge target not found".to_string(),
-        };
-        let _ = tx.send(err).await;
-        return;
-    };
-
-    // Wrap in RelayMessage::BridgeData so the self-hosted relay receives
-    // a proper protocol frame. The source_routing_id is zeroed because
-    // the bridge does not track peer identities in the transparent pipe
-    // model — the payload itself contains all necessary routing info.
-    let bridge_msg = RelayMessage::BridgeData {
-        source_routing_id: [0u8; 32],
-        payload: payload.to_vec(),
-    };
-    let serialized = match bridge_msg.to_bytes() {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            tracing::error!(error = %e, "failed to serialize BridgeData relay message");
-            let err = RelayMessage::Err {
-                ref_id,
-                code: code::INTERNAL_ERROR,
-                msg: "internal bridge serialization error".to_string(),
-            };
-            let _ = tx.send(err).await;
-            return;
-        }
-    };
-
-    // Forward the serialized RelayMessage::BridgeData to the self-hosted relay.
-    if let Err(e) = forward_tx.send(serialized).await {
-        tracing::warn!(
-            target_routing_id = hex::encode(target_routing_id),
-            error = %e,
-            "bridge data forwarding failed (target channel closed)"
-        );
-        let err = RelayMessage::Err {
-            ref_id,
-            code: code::BRIDGE_TARGET_NOT_FOUND,
-            msg: "bridge target not found".to_string(),
-        };
-        let _ = tx.send(err).await;
-        return;
-    }
-
-    // Respond with OK.
     let ok = RelayMessage::Ok {
         ref_id,
         blob_id: None,
@@ -1940,7 +1949,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: blob_data,
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         send_msg(&mut sink, &publish).await;
@@ -1969,7 +1978,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: blob_data.clone(),
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         send_msg(&mut sink1, &publish).await;
@@ -2036,7 +2045,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: blob_data.clone(),
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         send_msg(&mut sink2, &publish).await;
@@ -2088,7 +2097,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: vec![99],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         send_msg(&mut sink2, &publish).await;
@@ -2113,7 +2122,7 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                 blob: vec![i; 10],
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
             };
             send_msg(&mut sink, &publish).await;
@@ -2147,10 +2156,36 @@ mod tests {
         }
     }
 
+    /// A WebSocket client of the node under test.
+    struct WsWire {
+        sink: Sink,
+        stream: Stream,
+    }
+
+    #[async_trait::async_trait]
+    impl public_records::delete_cases::Wire for WsWire {
+        async fn send(&mut self, msg: ClientMessage) -> RelayMessage {
+            send_msg(&mut self.sink, &msg).await;
+            recv_msg(&mut self.stream).await
+        }
+    }
+
+    /// Story SCP-343 criteria 3 to 5 through the WebSocket handler. Fails if
+    /// the WebSocket PUBLISH dropped `delete_token_hash` or its DELETE did
+    /// not go through the shared claim check.
     #[tokio::test]
-    /// ADR-004 operation 5 on a node that stores no delete claim: a token
-    /// DELETE of a stored blob is `4043`, a write-key DELETE is `4043`, the
-    /// blob stays, and the page that serves it carries `count` 1.
+    async fn websocket_delete_meets_every_claim_case() {
+        let storage = Arc::new(BlobStorageBackend::in_memory());
+        let addr = start_test_server_with_storage(Arc::clone(&storage)).await;
+        let (sink, stream) = connect_client(addr).await;
+        let mut wire = WsWire { sink, stream };
+        public_records::delete_cases::run(storage.as_ref(), &mut wire).await;
+    }
+
+    #[tokio::test]
+    /// ADR-004 operation 5 for a blob published without `delete_token_hash`:
+    /// a token DELETE is `4043`, a write-key DELETE is `4043` (no write-key
+    /// guard), the blob stays, and the page that serves it carries `count` 1.
     async fn delete_without_a_matching_claim_is_4043_and_keeps_the_blob() {
         let addr = start_test_server().await;
         let routing_id = [0xEE; 32];
@@ -2164,7 +2199,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: blob_data.clone(),
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         send_msg(&mut sink, &publish).await;
@@ -2255,7 +2290,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
             blob: vec![0x00; MAX_BLOB_SIZE + 1],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         send_msg(&mut sink, &publish).await;
@@ -2280,7 +2315,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
             blob: vec![],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         send_msg(&mut sink, &publish).await;
@@ -2332,7 +2367,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::MAX),
             blob: vec![1],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         send_msg(&mut sink, &publish).await;
@@ -2375,7 +2410,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: vec![1],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         send_msg(&mut sink2, &pub_a).await;
@@ -2388,7 +2423,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: vec![2],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         send_msg(&mut sink2, &pub_b).await;
@@ -2436,7 +2471,7 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                 blob: data,
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
             };
             send_msg(&mut sink, &publish).await;
@@ -2503,7 +2538,7 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                 blob: vec![i; 10],
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
             };
             send_msg(&mut sink, &publish).await;
@@ -2600,7 +2635,7 @@ mod tests {
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<1>()), // 1 second TTL
 
             blob: vec![1, 2, 3],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         send_msg(&mut sink, &publish).await;
@@ -2727,7 +2762,7 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                 blob: vec![i; 10],
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
             };
             send_msg(&mut sink, &publish).await;
@@ -2745,7 +2780,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: vec![99; 10],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         send_msg(&mut sink, &publish).await;
@@ -2946,7 +2981,7 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                 blob: vec![i; 10],
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
             };
             send_msg(&mut sink, &publish).await;
@@ -2964,7 +2999,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: vec![99; 10],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         send_msg(&mut sink, &publish).await;
@@ -3138,7 +3173,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: blob_data.clone(),
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         send_msg(&mut sink3, &publish).await;
@@ -3331,13 +3366,19 @@ mod tests {
 
     /// Helper: create a bridge-enabled test server on a random port.
     async fn start_bridge_test_server() -> SocketAddr {
-        let config = RelayConfig {
+        start_bridge_test_server_with(|_| {}).await
+    }
+
+    /// A bridge-enabled test server whose configuration `adjust` changes.
+    async fn start_bridge_test_server_with(adjust: impl FnOnce(&mut RelayConfig)) -> SocketAddr {
+        let mut config = RelayConfig {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             ttl_check_interval: Duration::from_millis(100),
             delivery_jitter_ms: 0,
             bridge: BridgeRole::Enabled,
             ..RelayConfig::defaults(crate::relay::push_gate::test_relay_url())
         };
+        adjust(&mut config);
         let storage = Arc::new(BlobStorageBackend::in_memory());
         let server = RelayServer::new(config, storage);
         let (_handle, addr) = server.start().await.unwrap();
@@ -3369,7 +3410,7 @@ mod tests {
             public_key,
             signature: signature.to_bytes(),
             timestamp,
-            target_relay_hint: Some("ws://self-hosted.local:9000/scp/v1".to_string()),
+            target_node_hint: Some("ws://self-hosted.local:9000/scp/v1".to_string()),
         };
 
         (msg, routing_id)
@@ -3482,111 +3523,511 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn bridge_data_forwarded_to_registered_relay() {
-        let addr = start_bridge_test_server().await;
+    type Sink = futures::stream::SplitSink<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        Message,
+    >;
+    type Stream = futures::stream::SplitStream<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    >;
 
-        // Connection 1: self-hosted relay registers a bridge.
-        let (mut sink1, mut stream1) = connect_client(addr).await;
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]);
-        let (register_msg, routing_id) = make_bridge_registration(&signing_key);
+    /// A self-hosted node's connection, registered for `key`'s routing ID.
+    async fn registered_node(addr: SocketAddr, key: u8) -> (Sink, Stream, [u8; 32]) {
+        let (mut sink, mut stream) = connect_client(addr).await;
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[key; 32]);
+        let (register, routing_id) = make_bridge_registration(&signing_key);
+        send_msg(&mut sink, &register).await;
+        let reply = recv_msg(&mut stream).await;
+        assert!(matches!(reply, RelayMessage::Ok { .. }), "{reply:?}");
+        (sink, stream, routing_id)
+    }
 
-        send_msg(&mut sink1, &register_msg).await;
-        let reply = recv_msg(&mut stream1).await;
-        assert!(matches!(reply, RelayMessage::Ok { .. }));
+    /// The next frame that is not a `BRIDGE_SESSION_CREDIT`.
+    async fn recv_skipping_credit(stream: &mut Stream) -> RelayMessage {
+        loop {
+            let m = recv_msg(stream).await;
+            if !matches!(m, RelayMessage::BridgeSessionCredit { .. }) {
+                return m;
+            }
+        }
+    }
 
-        // Connection 2: peer sends BRIDGE_DATA targeting the registered relay.
-        let (mut sink2, mut stream2) = connect_client(addr).await;
-        let payload = vec![0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE];
-        let bridge_data = ClientMessage::BridgeData {
-            ref_id: Some("bd-1".to_string()),
-            target_routing_id: routing_id,
-            payload: payload.clone(),
+    /// Reads frames until the credit granted on `sid` sums to at least
+    /// `min`, skipping credit for other sessions; returns the sum.
+    async fn await_credit(stream: &mut Stream, sid: u64, min: u64) -> u64 {
+        let mut sum = 0u64;
+        while sum < min {
+            match recv_msg(stream).await {
+                RelayMessage::BridgeSessionCredit {
+                    session_id, bytes, ..
+                } if session_id == sid => sum += u64::from(bytes),
+                RelayMessage::BridgeSessionCredit { .. } => {}
+                other => panic!("waiting for credit on {sid}, got {other:?}"),
+            }
+        }
+        sum
+    }
+
+    /// A peer opens session `sid` to `target`. Checks the `OK` echoes the
+    /// `ref` and the registered leg's `BRIDGE_SESSION_OPEN` names `target`,
+    /// then waits until each leg holds at least 64 bytes of credit; returns
+    /// the peer's credit, the registered leg's session ID and its credit.
+    async fn open_session(
+        peer: (&mut Sink, &mut Stream),
+        node: &mut Stream,
+        sid: u64,
+        target: [u8; 32],
+    ) -> (u64, u64, u64) {
+        let (sink, stream) = peer;
+        send_msg(
+            sink,
+            &ClientMessage::BridgeSessionOpen {
+                ref_id: Some(format!("open-{sid}")),
+                session_id: sid,
+                target_routing_id: target,
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_skipping_credit(stream).await,
+            RelayMessage::Ok {
+                ref_id: Some(format!("open-{sid}")),
+                blob_id: None
+            }
+        );
+        let peer_credit = await_credit(stream, sid, 64).await;
+        let RelayMessage::BridgeSessionOpen {
+            session_id: node_sid,
+            target_routing_id,
+            ..
+        } = recv_skipping_credit(node).await
+        else {
+            panic!("the registered leg's BRIDGE_SESSION_OPEN")
         };
-        send_msg(&mut sink2, &bridge_data).await;
+        assert_eq!(target_routing_id, target);
+        let node_credit = await_credit(node, node_sid, 64).await;
+        (peer_credit, node_sid, node_credit)
+    }
 
-        // Peer should get OK response.
-        let peer_reply = recv_msg(&mut stream2).await;
-        assert!(
-            matches!(peer_reply, RelayMessage::Ok { ref ref_id, .. } if *ref_id == Some("bd-1".to_string())),
-            "expected OK for BRIDGE_DATA, got {peer_reply:?}"
+    async fn grant(sink: &mut Sink, sid: u64, bytes: u32) {
+        send_msg(
+            sink,
+            &ClientMessage::BridgeSessionCredit {
+                ref_id: None,
+                session_id: sid,
+                bytes,
+            },
+        )
+        .await;
+    }
+
+    async fn send_data(sink: &mut Sink, sid: u64, payload: &[u8]) {
+        send_msg(
+            sink,
+            &ClientMessage::BridgeData {
+                ref_id: None,
+                session_id: sid,
+                payload: payload.to_vec(),
+            },
+        )
+        .await;
+    }
+
+    /// `true` when no frame other than a credit refill arrives in 200 ms.
+    async fn silent(stream: &mut Stream) -> bool {
+        while let Some(m) = recv_msg_timeout(stream, Duration::from_millis(200)).await {
+            if !matches!(m, RelayMessage::BridgeSessionCredit { .. }) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// §10.12.4 **Opening** and **Data** over the wire: two peers hold two
+    /// sessions each to one registered connection; frames sent interleaved
+    /// in both directions reach only their own session's other end, in
+    /// order, byte for byte, under the other leg's session ID. A payload
+    /// that is not `MessagePack` crosses unchanged, and the bridge answers no
+    /// `BRIDGE_DATA` or `BRIDGE_SESSION_CREDIT` it accepts.
+    #[tokio::test]
+    async fn session_frames_cross_the_bridge_in_order_on_their_own_session() {
+        let addr = start_bridge_test_server().await;
+        let (mut node_sink, mut node, target) = registered_node(addr, 42).await;
+        let (mut a_sink, mut a) = connect_client(addr).await;
+        let (mut b_sink, mut b) = connect_client(addr).await;
+
+        let mut node_sid: HashMap<(u8, u64), u64> = HashMap::new();
+        for (peer, sid) in [(0u8, 1u64), (0, 2), (1, 5), (1, 9)] {
+            let (sink, stream) = if peer == 0 {
+                (&mut a_sink, &mut a)
+            } else {
+                (&mut b_sink, &mut b)
+            };
+            let (_, nsid, _) = open_session((sink, stream), &mut node, sid, target).await;
+            node_sid.insert((peer, sid), nsid);
+            // Each end grants the bridge its opening credit.
+            grant(
+                if peer == 0 { &mut a_sink } else { &mut b_sink },
+                sid,
+                300_000,
+            )
+            .await;
+            grant(&mut node_sink, nsid, 300_000).await;
+        }
+        // Registered-leg IDs are distinct and increase in open order.
+        let order: [(u8, u64); 4] = [(0, 1), (0, 2), (1, 5), (1, 9)];
+        let mut ids: Vec<u64> = order.iter().map(|k| node_sid[k]).collect();
+        let sorted = {
+            let mut v = ids.clone();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(ids, sorted);
+        ids.dedup();
+        assert_eq!(ids.len(), 4);
+
+        // Interleaved upstream frames, one not MessagePack.
+        let raw = vec![0xC1, 0xFF, 0x00, 0x13];
+        send_data(&mut a_sink, 1, b"a1-first").await;
+        send_data(&mut b_sink, 9, &raw).await;
+        send_data(&mut a_sink, 2, b"a2-first").await;
+        send_data(&mut a_sink, 1, b"a1-second").await;
+        let mut seen: Vec<(u64, Vec<u8>)> = Vec::new();
+        for _ in 0..4 {
+            let RelayMessage::BridgeData {
+                session_id,
+                payload,
+                ..
+            } = recv_skipping_credit(&mut node).await
+            else {
+                panic!("a forwarded BRIDGE_DATA")
+            };
+            seen.push((session_id, payload));
+        }
+        let of = |nsid: u64| -> Vec<Vec<u8>> {
+            seen.iter()
+                .filter(|(s, _)| *s == nsid)
+                .map(|(_, p)| p.clone())
+                .collect()
+        };
+        assert_eq!(
+            of(node_sid[&(0, 1)]),
+            vec![b"a1-first".to_vec(), b"a1-second".to_vec()]
+        );
+        assert_eq!(of(node_sid[&(0, 2)]), vec![b"a2-first".to_vec()]);
+        assert_eq!(of(node_sid[&(1, 9)]), vec![raw.clone()]);
+        assert!(of(node_sid[&(1, 5)]).is_empty());
+
+        // Downstream: each frame reaches its own peer under the peer's ID.
+        send_data(&mut node_sink, node_sid[&(1, 5)], b"to-b5").await;
+        send_data(&mut node_sink, node_sid[&(0, 2)], b"to-a2").await;
+        send_data(&mut node_sink, node_sid[&(1, 5)], b"to-b5-again").await;
+        let next_data = |m: RelayMessage| match m {
+            RelayMessage::BridgeData {
+                session_id,
+                payload,
+                ..
+            } => (session_id, payload),
+            other => panic!("expected BRIDGE_DATA, got {other:?}"),
+        };
+        assert_eq!(
+            next_data(recv_skipping_credit(&mut a).await),
+            (2, b"to-a2".to_vec())
+        );
+        assert_eq!(
+            next_data(recv_skipping_credit(&mut b).await),
+            (5, b"to-b5".to_vec())
+        );
+        assert_eq!(
+            next_data(recv_skipping_credit(&mut b).await),
+            (5, b"to-b5-again".to_vec())
         );
 
-        // Self-hosted relay (connection 1) should receive a serialized
-        // RelayMessage::BridgeData wrapping the forwarded payload.
-        let forwarded = recv_msg(&mut stream1).await;
-        match forwarded {
-            RelayMessage::BridgeData {
-                source_routing_id,
-                payload: fwd_payload,
-            } => {
-                // Bridge doesn't track peer identities — source is zeroed.
-                assert_eq!(source_routing_id, [0u8; 32]);
-                assert_eq!(
-                    fwd_payload, payload,
-                    "forwarded payload must match original"
+        // The bridge answered no accepted BRIDGE_DATA or CREDIT with an OK
+        // or ERR; only credit refills reach the senders.
+        for stream in [&mut a, &mut b, &mut node] {
+            while let Some(m) = recv_msg_timeout(stream, Duration::from_millis(200)).await {
+                assert!(
+                    matches!(m, RelayMessage::BridgeSessionCredit { .. }),
+                    "the bridge answered an accepted frame with {m:?}"
                 );
             }
-            other => panic!("expected BridgeData, got {other:?}"),
         }
     }
 
+    /// §10.12.4 **Opening** refusals over the wire: `4032` for an
+    /// unregistered target, `4003` for an ID equal to and one lower than an
+    /// ID the peer used, `4000` for a `BRIDGE_SESSION_OPEN` on a registered
+    /// connection and for a `BRIDGE_REGISTER` on a connection that opened a
+    /// session, and `4030` on a node that brokers nothing; each refusal
+    /// opens nothing on the registered connection.
     #[tokio::test]
-    async fn bridge_data_to_unregistered_target_returns_error() {
+    async fn session_open_refusals_open_nothing() {
         let addr = start_bridge_test_server().await;
-        let (mut sink, mut stream) = connect_client(addr).await;
+        let (mut node_sink, mut node, target) = registered_node(addr, 42).await;
+        let (mut peer_sink, mut peer) = connect_client(addr).await;
 
-        let bridge_data = ClientMessage::BridgeData {
-            ref_id: Some("bd-miss".to_string()),
-            target_routing_id: [0xFF; 32],
-            payload: vec![1, 2, 3],
-        };
-        send_msg(&mut sink, &bridge_data).await;
-
-        let reply = recv_msg(&mut stream).await;
-        match reply {
-            RelayMessage::Err { code: c, .. } => {
-                assert_eq!(c, code::BRIDGE_TARGET_NOT_FOUND);
+        let refused = |m: RelayMessage, want: u16, r: &str| match m {
+            RelayMessage::Err {
+                code: c, ref_id, ..
+            } => {
+                assert_eq!(c, want, "{r}");
+                assert_eq!(ref_id.as_deref(), Some(r));
             }
-            other => panic!("expected ERR(BRIDGE_TARGET_NOT_FOUND), got {other:?}"),
+            other => panic!("{r}: expected ERR {want}, got {other:?}"),
+        };
+        let open = |sid: u64, t: [u8; 32], r: &str| ClientMessage::BridgeSessionOpen {
+            ref_id: Some(r.to_string()),
+            session_id: sid,
+            target_routing_id: t,
+        };
+
+        send_msg(&mut peer_sink, &open(1, [0xEE; 32], "unregistered")).await;
+        refused(
+            recv_skipping_credit(&mut peer).await,
+            code::BRIDGE_TARGET_NOT_FOUND,
+            "unregistered",
+        );
+
+        let _ = open_session((&mut peer_sink, &mut peer), &mut node, 10, target).await;
+        for (sid, r) in [(10, "equal"), (9, "lower")] {
+            send_msg(&mut peer_sink, &open(sid, target, r)).await;
+            refused(
+                recv_skipping_credit(&mut peer).await,
+                code::INVALID_FIELD,
+                r,
+            );
         }
+
+        send_msg(&mut node_sink, &open(100, target, "on-registered")).await;
+        refused(
+            recv_skipping_credit(&mut node).await,
+            code::INVALID_MESSAGE,
+            "on-registered",
+        );
+
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[43u8; 32]);
+        let (register, _) = make_bridge_registration(&signing_key);
+        send_msg(&mut peer_sink, &register).await;
+        refused(
+            recv_skipping_credit(&mut peer).await,
+            code::INVALID_MESSAGE,
+            "br-1",
+        );
+
+        // No refusal reached the registered connection as an OPEN.
+        while let Some(m) = recv_msg_timeout(&mut node, Duration::from_millis(200)).await {
+            assert!(
+                !matches!(m, RelayMessage::BridgeSessionOpen { .. }),
+                "a refused open reached the registered leg: {m:?}"
+            );
+        }
+
+        let plain = start_test_server().await;
+        let (mut sink, mut stream) = connect_client(plain).await;
+        send_msg(&mut sink, &open(1, target, "disabled")).await;
+        refused(
+            recv_msg(&mut stream).await,
+            code::BRIDGE_NOT_SUPPORTED,
+            "disabled",
+        );
     }
 
+    /// §10.12.4 **Closing** over the wire: a close from either end reaches
+    /// the other end once with the same code and that leg's ID; a frame for
+    /// a closed session gets nothing; a frame naming an ID above every ID
+    /// opened on its connection gets `4033` and reaches no connection.
     #[tokio::test]
-    async fn bridge_deregisters_on_disconnect() {
+    async fn closes_reach_the_other_end_once_and_unknown_ids_get_4033() {
         let addr = start_bridge_test_server().await;
+        let (mut node_sink, mut node, target) = registered_node(addr, 42).await;
+        let (mut peer_sink, mut peer) = connect_client(addr).await;
+        let (_, n1, _) = open_session((&mut peer_sink, &mut peer), &mut node, 1, target).await;
+        let (_, n2, _) = open_session((&mut peer_sink, &mut peer), &mut node, 2, target).await;
 
-        // Register a bridge.
-        let (mut sink1, mut stream1) = connect_client(addr).await;
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]);
-        let (register_msg, routing_id) = make_bridge_registration(&signing_key);
-
-        send_msg(&mut sink1, &register_msg).await;
-        let reply = recv_msg(&mut stream1).await;
-        assert!(matches!(reply, RelayMessage::Ok { .. }));
-
-        // Close the connection (drop both sink and stream).
-        drop(sink1);
-        drop(stream1);
-
-        // Brief pause to let the server process the disconnect.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        // A new client sending BRIDGE_DATA should get TARGET_NOT_FOUND.
-        let (mut sink2, mut stream2) = connect_client(addr).await;
-        let bridge_data = ClientMessage::BridgeData {
-            ref_id: Some("bd-after".to_string()),
-            target_routing_id: routing_id,
-            payload: vec![1],
-        };
-        send_msg(&mut sink2, &bridge_data).await;
-
-        let reply = recv_msg(&mut stream2).await;
-        match reply {
-            RelayMessage::Err { code: c, .. } => {
-                assert_eq!(c, code::BRIDGE_TARGET_NOT_FOUND);
+        send_msg(
+            &mut peer_sink,
+            &ClientMessage::BridgeSessionClose {
+                ref_id: None,
+                session_id: 1,
+                code: 0,
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_skipping_credit(&mut node).await,
+            RelayMessage::BridgeSessionClose {
+                ref_id: None,
+                session_id: n1,
+                code: 0
             }
-            other => panic!("expected TARGET_NOT_FOUND after disconnect, got {other:?}"),
+        );
+        send_msg(
+            &mut node_sink,
+            &ClientMessage::BridgeSessionClose {
+                ref_id: None,
+                session_id: n2,
+                code: code::LIMIT_EXCEEDED,
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_skipping_credit(&mut peer).await,
+            RelayMessage::BridgeSessionClose {
+                ref_id: None,
+                session_id: 2,
+                code: code::LIMIT_EXCEEDED
+            }
+        );
+        // A frame that crossed the close is dropped silently.
+        send_data(&mut peer_sink, 1, b"late").await;
+        send_data(&mut node_sink, n2, b"late").await;
+        assert!(silent(&mut peer).await);
+        assert!(silent(&mut node).await);
+
+        // An ID above every opened ID gets 4033, on either leg.
+        for (sink, stream, sid) in [
+            (&mut peer_sink, &mut peer, 3u64),
+            (&mut node_sink, &mut node, n2 + 1),
+        ] {
+            send_data(sink, sid, b"x").await;
+            match recv_skipping_credit(stream).await {
+                RelayMessage::Err { code: c, .. } => assert_eq!(c, code::BRIDGE_SESSION_UNKNOWN),
+                other => panic!("expected 4033, got {other:?}"),
+            }
+        }
+        assert!(silent(&mut peer).await);
+        assert!(silent(&mut node).await);
+    }
+
+    /// §10.12.4 **Data** and **Backpressure** over the wire: a payload above
+    /// `max_blob_size` plus 1,024 bytes closes the session with `4010` on
+    /// both legs, and a payload beyond the sender's credit closes it with
+    /// `4035` on both legs; neither payload reaches the other end.
+    #[tokio::test]
+    async fn oversized_and_over_credit_payloads_close_the_session_on_both_legs() {
+        // A slow source-prefix bucket: once the first session's opening
+        // grant drains it, a session of the same prefix holds little credit.
+        let addr = start_bridge_test_server_with(|config| {
+            config.bridge_source_prefix_bytes_per_second = 1_000;
+        })
+        .await;
+        let (_node_sink, mut node, target) = registered_node(addr, 42).await;
+        let (mut peer_sink, mut peer) = connect_client(addr).await;
+        let (credit, n1, _) = open_session((&mut peer_sink, &mut peer), &mut node, 1, target).await;
+        let max = MAX_BLOB_SIZE + PAYLOAD_OVERHEAD;
+        // A full bucket and an empty buffer: the opening grant is one buffer.
+        assert_eq!(usize::try_from(credit).unwrap(), max);
+
+        send_data(&mut peer_sink, 1, &vec![0; max + 1]).await;
+        assert_eq!(
+            recv_skipping_credit(&mut peer).await,
+            RelayMessage::BridgeSessionClose {
+                ref_id: None,
+                session_id: 1,
+                code: code::BLOB_TOO_LARGE
+            }
+        );
+        assert_eq!(
+            recv_skipping_credit(&mut node).await,
+            RelayMessage::BridgeSessionClose {
+                ref_id: None,
+                session_id: n1,
+                code: code::BLOB_TOO_LARGE
+            }
+        );
+
+        let (credit, n2, _) = open_session((&mut peer_sink, &mut peer), &mut node, 2, target).await;
+        // The prefix bucket refills 1,000 bytes a second, so 100,000 bytes
+        // exceed the credit the peer holds.
+        assert!(credit < 100_000);
+        send_data(&mut peer_sink, 2, &vec![0; 100_000]).await;
+        let mut closes = 0;
+        while let Some(m) = recv_msg_timeout(&mut peer, Duration::from_millis(300)).await {
+            if let RelayMessage::BridgeSessionClose {
+                session_id,
+                code: c,
+                ..
+            } = m
+            {
+                assert_eq!((session_id, c), (2, code::BRIDGE_FLOW_VIOLATION));
+                closes += 1;
+            }
+        }
+        assert_eq!(closes, 1);
+        // The registered leg granted no credit, so nothing reached it; it
+        // gets the close.
+        let m = recv_skipping_credit(&mut node).await;
+        assert_eq!(
+            m,
+            RelayMessage::BridgeSessionClose {
+                ref_id: None,
+                session_id: n2,
+                code: code::BRIDGE_FLOW_VIOLATION
+            }
+        );
+        assert!(silent(&mut node).await);
+    }
+
+    /// §10.12.4 **Connection loss** over the wire: a peer's disconnect
+    /// closes its sessions on the registered leg with `0`; a registered
+    /// connection's disconnect closes each session at its peer with `4032`,
+    /// and a later open to its routing ID gets `4032`.
+    #[tokio::test]
+    async fn connection_loss_closes_every_session_of_the_lost_connection() {
+        let addr = start_bridge_test_server().await;
+        let (node_sink, mut node, target) = registered_node(addr, 42).await;
+
+        let (mut gone_sink, mut gone) = connect_client(addr).await;
+        let (_, n1, _) = open_session((&mut gone_sink, &mut gone), &mut node, 1, target).await;
+        let (_, n2, _) = open_session((&mut gone_sink, &mut gone), &mut node, 2, target).await;
+        drop(gone_sink);
+        drop(gone);
+        let mut closed = Vec::new();
+        for _ in 0..2 {
+            match recv_skipping_credit(&mut node).await {
+                RelayMessage::BridgeSessionClose {
+                    session_id,
+                    code: c,
+                    ..
+                } => {
+                    assert_eq!(c, 0);
+                    closed.push(session_id);
+                }
+                other => panic!("expected BRIDGE_SESSION_CLOSE 0, got {other:?}"),
+            }
+        }
+        closed.sort_unstable();
+        assert_eq!(closed, vec![n1, n2]);
+
+        let (mut peer_sink, mut peer) = connect_client(addr).await;
+        let _ = open_session((&mut peer_sink, &mut peer), &mut node, 7, target).await;
+        drop(node_sink);
+        drop(node);
+        assert_eq!(
+            recv_skipping_credit(&mut peer).await,
+            RelayMessage::BridgeSessionClose {
+                ref_id: None,
+                session_id: 7,
+                code: code::BRIDGE_TARGET_NOT_FOUND
+            }
+        );
+        send_msg(
+            &mut peer_sink,
+            &ClientMessage::BridgeSessionOpen {
+                ref_id: Some("after".into()),
+                session_id: 8,
+                target_routing_id: target,
+            },
+        )
+        .await;
+        match recv_skipping_credit(&mut peer).await {
+            RelayMessage::Err { code: c, .. } => assert_eq!(c, code::BRIDGE_TARGET_NOT_FOUND),
+            other => panic!("expected 4032, got {other:?}"),
         }
     }
 
@@ -3662,7 +4103,7 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                 blob,
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
             },
         )
@@ -3737,7 +4178,7 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                 blob: vec![1],
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
             },
         )
@@ -3910,7 +4351,7 @@ mod tests {
                     recipient_hint: None,
                     lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                     blob: vec![2],
-                    delete_token_hash: None,
+                    delete_token_hash: Some([0xDC; 32]),
                     write_key: None,
                 },
             )

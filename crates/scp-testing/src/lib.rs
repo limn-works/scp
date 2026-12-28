@@ -72,6 +72,8 @@ mod blob_store_tests;
 pub mod builder;
 pub mod clock;
 pub mod conformance;
+#[cfg(feature = "relay-conformance")]
+pub mod delete_tokens;
 #[cfg(feature = "harness")]
 pub mod fullstack;
 // `helpers` is the only module in this crate that names `scp_identity`, `scp_dht` or

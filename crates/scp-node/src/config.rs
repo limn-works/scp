@@ -2143,7 +2143,7 @@ mod tests {
                 scp_relay_client::PublishTtl::of::<3600>(),
             ),
             blob: vec![0xC1],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         sink.send(Message::Binary(publish.to_bytes().unwrap()))

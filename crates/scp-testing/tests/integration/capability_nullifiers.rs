@@ -260,6 +260,9 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
                     ("count", OK),
                     ("store_streaming", OK),
                     ("get_streaming", OK),
+                    ("store_claimed", OK),
+                    ("redeem_delete_claim", OK),
+                    ("delete_claims", OK),
                 ],
             },
             RegisteredTrait {
@@ -1090,12 +1093,13 @@ fn expr_is_inert(expr: &syn::Expr) -> bool {
             let syn::Expr::Path(path_expr) = call.func.as_ref() else {
                 return false;
             };
-            path_expr
-                .path
-                .segments
-                .last()
-                .is_some_and(|last| INERT_CALLEES.contains(&last.ident.to_string().as_str()))
-                && call.args.iter().all(expr_is_inert)
+            path_expr.path.segments.last().is_some_and(|last| {
+                // A capitalised callee is a tuple struct or enum variant
+                // constructor, which consults nothing but its arguments.
+                let name = last.ident.to_string();
+                INERT_CALLEES.contains(&name.as_str())
+                    || name.starts_with(|c: char| c.is_ascii_uppercase())
+            }) && call.args.iter().all(expr_is_inert)
         }
         // `vec![]` expands to an empty container and a logging macro to `()`;
         // any other macro with tokens can expand to anything.
@@ -3084,6 +3088,29 @@ const SECURE_VAULT: &str = "
 #[test]
 fn detector_flags_constant_success_under_an_innocent_name() -> Result<(), String> {
     assert_eq!(fixture_findings(SECURE_VAULT)?, 1);
+    Ok(())
+}
+
+/// A blob store whose delete-claim methods answer success without reading
+/// their inputs: each of the three is one finding. Fails if the registry
+/// left any of them unchecked.
+#[test]
+fn detector_flags_constant_delete_claim_answers() -> Result<(), String> {
+    let src = "impl BlobStorage for Lenient {
+        async fn store_claimed(&self, _r: [u8; 32], _b: [u8; 32], _h: Option<[u8; 32]>,
+            _ttl: u32, _blob: Vec<u8>, _claim: [u8; 32]) -> Result<ClaimedStore, StorageError> {
+            Ok(ClaimedStore::Stored(StoredBlob::default()))
+        }
+        async fn redeem_delete_claim(&self, _b: &[u8; 32], _claim: &[u8; 32])
+            -> Result<ClaimRedemption, StorageError> {
+            Ok(ClaimRedemption::Deleted)
+        }
+        async fn delete_claims(&self, _r: &[u8; 32], _b: &[u8; 32])
+            -> Result<Vec<[u8; 32]>, StorageError> {
+            Ok(Vec::new())
+        }
+    }";
+    assert_eq!(fixture_findings(src)?, 3);
     Ok(())
 }
 

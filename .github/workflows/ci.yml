@@ -2803,11 +2803,11 @@ jobs:
         uses: ./.github/actions/pull-image
         with:
           image: postgres:16.4@sha256:e62fbf9d3e2b49816a32c400ed2dba83e3b361e6833e624024309c35d334b412
-      - name: Pull the S3 mock image
+      - name: Pull the S3 server image
         if: matrix.group == 'transport-blob'
         uses: ./.github/actions/pull-image
         with:
-          image: adobe/s3mock:4.7.0@sha256:468ba0b0e87f20ad54fbb6085e98c143f5bd1e384a844fa12a58535b4e39d4aa
+          image: versity/versitygw:v1.12.0@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158
       - name: Run the blob-backend tests
         if: matrix.group == 'transport-blob'
         run: |
@@ -2840,11 +2840,17 @@ jobs:
           # creates its own PostgreSQL database and its own S3 key prefix, so
           # nextest's parallel processes share no rows.
           docker run -d --name scp-ci-postgres -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=postgres postgres:16.4@sha256:e62fbf9d3e2b49816a32c400ed2dba83e3b361e6833e624024309c35d334b412
-          docker run -d --name scp-ci-s3 -p 127.0.0.1:9090:9090 -e COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS=scp-test adobe/s3mock:4.7.0@sha256:468ba0b0e87f20ad54fbb6085e98c143f5bd1e384a844fa12a58535b4e39d4aa
+          # The S3 server is versitygw over a POSIX directory, because the S3
+          # backend's claim writes need `If-None-Match: *` and `If-Match`
+          # enforced atomically under concurrent PUTs (persistence spec
+          # §17.7 "Delete claims"), which adobe/s3mock does not do.
+          docker run -d --name scp-ci-s3 -p 127.0.0.1:9090:9090 -e ROOT_ACCESS_KEY=scp-ci -e ROOT_SECRET_KEY=scp-ci versity/versitygw:v1.12.0@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158 --port :9090 --health /health posix /tmp
           for _ in $(seq 60); do docker exec scp-ci-postgres pg_isready -U postgres && break; sleep 1; done
           docker exec scp-ci-postgres pg_isready -U postgres
-          for _ in $(seq 60); do curl -sf -o /dev/null http://127.0.0.1:9090/scp-test && break; sleep 1; done
-          curl -sf -o /dev/null http://127.0.0.1:9090/scp-test
+          for _ in $(seq 60); do curl -sf -o /dev/null http://127.0.0.1:9090/health && break; sleep 1; done
+          curl -sf -o /dev/null http://127.0.0.1:9090/health
+          # A top-level directory of the POSIX root is a versitygw bucket.
+          docker exec scp-ci-s3 mkdir -p /tmp/scp-test
           export DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres
           export S3_TEST_ENDPOINT=http://127.0.0.1:9090 S3_TEST_BUCKET=scp-test
           export AWS_ACCESS_KEY_ID=scp-ci AWS_SECRET_ACCESS_KEY=scp-ci AWS_REGION=us-east-1

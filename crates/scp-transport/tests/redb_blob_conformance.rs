@@ -23,3 +23,22 @@ fn make_redb_blob_store() -> (RedbBlobStore, Arc<AtomicU64>) {
 
 // The blob store conformance suite (spec section 17.11).
 scp_testing::blob_store_conformance!(make_redb_blob_store());
+
+/// ADR-004 operation 1: delete claims survive closing and reopening the
+/// store over the same database file.
+#[tokio::test]
+async fn delete_claims_survive_a_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir should succeed");
+    let path = dir.path().join("blobs.redb");
+    let (clock_fn, _clock) = scp_testing::conformance::blob_store::test_helpers::make_test_clock();
+    let store = RedbBlobStore::open_with_clock(&path, clock_fn.clone()).expect("redb should open");
+    scp_testing::conformance::blob_store::assert_claims_survive_reopen(store, |store| {
+        // redb locks its file, so the old store closes before the new opens.
+        drop(store);
+        let reopened =
+            RedbBlobStore::open_with_clock(&path, clock_fn.clone()).expect("redb should reopen");
+        async move { reopened }
+    })
+    .await
+    .expect("delete claims survive a reopen");
+}

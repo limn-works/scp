@@ -259,6 +259,18 @@ fn event_log_over(
     )
 }
 
+/// The loopback relay connection's delete tokens over `mls_inner`, the same
+/// handle as [`persistence_over`], mirroring the production
+/// `build_host_site_deployer`.
+fn delete_tokens_over(
+    mls_inner: &Arc<SqliteStorage>,
+) -> Arc<dyn scp_transport::delete_token::DeleteTokenStore> {
+    Arc::new(scp_transport::delete_token::StorageDeleteTokenStore::new(
+        Arc::clone(mls_inner),
+        Arc::new(scp_clock::SystemClock),
+    ))
+}
+
 /// Full in-process self-host deploy + HTTP serve, end to end.
 ///
 /// Mirrors the production `--self-host` path: build a no-domain node on real
@@ -308,7 +320,6 @@ async fn self_host_deploys_embedded_site_and_serves_index_over_http() {
         .clone();
 
     let context_id = self_host_context_id(&node_did);
-    let signing_key_handle = node.identity().identity().active_signing_key;
 
     // -- Deploy through the shared production core: this builds the in-process
     //    supervisor on the node's own loopback relay over the ws:// DhtResolved +
@@ -319,12 +330,13 @@ async fn self_host_deploys_embedded_site_and_serves_index_over_http() {
         context_id: context_id.clone(),
         deploy_id: "selfhost-deploy-1".to_owned(),
         hostname: "selfhost.scp.local".to_owned(),
-        signing_key_handle,
+        signing_key_handle: node.identity().identity().active_signing_key,
         key_resolver,
         custody: &custody,
         durable,
         persistence: persistence_over(&mls_inner),
         event_log: event_log_over(&mls_inner),
+        delete_tokens: delete_tokens_over(&mls_inner),
         wrapping_custody: single_custody_source(Arc::clone(&custody)),
         assets: &assets,
     };
@@ -424,8 +436,11 @@ async fn build_deployer(built: &BuiltNode, context_id: &str) -> scp_node::SelfHo
         signing_key_handle,
         built.key_resolver(),
         durable,
-        persistence_over(&mls_inner),
-        event_log_over(&mls_inner),
+        scp_node::LoopbackStores {
+            persistence: persistence_over(&mls_inner),
+            event_log: event_log_over(&mls_inner),
+            delete_tokens: delete_tokens_over(&mls_inner),
+        },
         single_custody_source(Arc::clone(&built.custody)),
     )
     .await
@@ -1045,6 +1060,7 @@ async fn deploy_embedded_and_assert_serves<S>(
             durable,
             persistence,
             event_log: event_log_over(&mls_inner),
+            delete_tokens: delete_tokens_over(&mls_inner),
             wrapping_custody: single_custody_source(Arc::clone(custody)),
             assets: &assets,
         },
@@ -1655,8 +1671,11 @@ async fn self_host_deployer_shutdown_drains_before_store_close() {
         built.node.identity().identity().active_signing_key,
         built.key_resolver(),
         durable,
-        persistence_over(&mls_inner),
-        event_log_over(&mls_inner),
+        scp_node::LoopbackStores {
+            persistence: persistence_over(&mls_inner),
+            event_log: event_log_over(&mls_inner),
+            delete_tokens: delete_tokens_over(&mls_inner),
+        },
         single_custody_source(Arc::clone(&built.custody)),
     )
     .await

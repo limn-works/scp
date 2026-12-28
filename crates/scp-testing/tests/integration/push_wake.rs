@@ -134,6 +134,7 @@ async fn connect(url: &str) -> NativeRelayAdapter {
         },
         None,
         scp_transport::native::adapter::CoverTraffic::Off,
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
     )
     .await
     .expect("relay adapter connect")
@@ -269,7 +270,10 @@ impl Members {
 /// the one store the bridge reads and writes.
 fn bob_core(supervisor: &Arc<Supervisor>) -> (CoreFields, Arc<dyn RelayContactStore>) {
     (
-        CoreFields::with_supervisor(Arc::clone(supervisor)),
+        CoreFields::with_supervisor(
+            Arc::clone(supervisor),
+            scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
+        ),
         supervisor.relay_contact_store(),
     )
 }

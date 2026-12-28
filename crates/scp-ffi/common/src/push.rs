@@ -829,19 +829,25 @@ mod tests {
     #[tokio::test]
     async fn registration_needs_a_live_instance_with_a_local_identity() {
         assert_eq!(
-            check_push_registration_ready(&CoreFields::new()),
+            check_push_registration_ready(&CoreFields::new(
+                crate::bridge_instance::tests::test_delete_tokens()
+            )),
             Err(PushRegistrationError::NoLocalIdentity)
         );
-        let shim = CoreFields::with_supervisor(std::sync::Arc::new(
-            scp_core::context::supervisor::Supervisor::for_query_shim(
+        let shim = CoreFields::with_supervisor(
+            std::sync::Arc::new(scp_core::context::supervisor::Supervisor::for_query_shim(
                 scp_core::context::domain_handlers(),
-            ),
-        ));
+            )),
+            crate::bridge_instance::tests::test_delete_tokens(),
+        );
         assert_eq!(
             check_push_registration_ready(&shim),
             Err(PushRegistrationError::NoLocalIdentity)
         );
-        let core = CoreFields::with_supervisor(crate::bridge_instance::tests::test_supervisor());
+        let core = CoreFields::with_supervisor(
+            crate::bridge_instance::tests::test_supervisor(),
+            crate::bridge_instance::tests::test_delete_tokens(),
+        );
         assert_eq!(check_push_registration_ready(&core), Ok(()));
         core.shutdown_core_async(Duration::from_secs(1), None)
             .await
@@ -858,10 +864,16 @@ mod tests {
     #[tokio::test]
     async fn the_registration_future_refuses_every_state() {
         assert_eq!(
-            push_registration(&CoreFields::new()).await,
+            push_registration(&CoreFields::new(
+                crate::bridge_instance::tests::test_delete_tokens()
+            ))
+            .await,
             Err(PushRegistrationError::NoLocalIdentity)
         );
-        let core = CoreFields::with_supervisor(crate::bridge_instance::tests::test_supervisor());
+        let core = CoreFields::with_supervisor(
+            crate::bridge_instance::tests::test_supervisor(),
+            crate::bridge_instance::tests::test_delete_tokens(),
+        );
         assert_eq!(
             push_registration(&core).await,
             Err(PushRegistrationError::SigningKeyUnavailable)
@@ -970,7 +982,7 @@ mod tests {
     /// instance still answers an invalid payload with 5080.
     #[tokio::test]
     async fn the_payload_check_precedes_every_other_step() {
-        let core = CoreFields::new();
+        let core = CoreFields::new(crate::bridge_instance::tests::test_delete_tokens());
         crate::bridge_instance::tests::shut_down(&core).await;
         let err = handle_wake(&core, PushPlatform::WebPush, b"{}")
             .await
@@ -1143,11 +1155,12 @@ mod tests {
     /// wake fails before it opens anything.
     #[tokio::test]
     async fn an_instance_without_a_local_identity_fails_the_wake() {
-        let core = CoreFields::with_supervisor(std::sync::Arc::new(
-            scp_core::context::supervisor::Supervisor::for_query_shim(
+        let core = CoreFields::with_supervisor(
+            std::sync::Arc::new(scp_core::context::supervisor::Supervisor::for_query_shim(
                 scp_core::context::domain_handlers(),
-            ),
-        ));
+            )),
+            crate::bridge_instance::tests::test_delete_tokens(),
+        );
         let outcome = handle_wake(&core, PushPlatform::Fcm, br#"{"scp":"1"}"#)
             .await
             .unwrap();
@@ -1227,7 +1240,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_instance_without_a_supervisor_fails_the_wake() {
-        let core = CoreFields::new();
+        let core = CoreFields::new(crate::bridge_instance::tests::test_delete_tokens());
         let outcome = handle_wake(&core, PushPlatform::Fcm, br#"{"scp":"1"}"#)
             .await
             .unwrap();
@@ -1248,7 +1261,7 @@ mod tests {
     /// instance with a filled slot proceeds with a clone of it.
     #[tokio::test]
     async fn begin_wake_answers_shutdown_before_the_slot() {
-        let core = CoreFields::new();
+        let core = CoreFields::new(crate::bridge_instance::tests::test_delete_tokens());
         let slot = PushSlot::<PushPlatform>::default();
         assert_eq!(begin_wake(&core, &slot).unwrap_err(), WakeError::NotEnabled);
         slot.set(PushPlatform::Fcm);

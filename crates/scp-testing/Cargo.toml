@@ -16,7 +16,7 @@ autotests = false
 # 55 s on a 4-core runner for crates they never call.
 default = ["harness"]
 # The blob-store and transport suites, which scp-transport's tests run.
-relay-conformance = ["dep:scp-transport", "dep:bytes", "dep:futures"]
+relay-conformance = ["dep:scp-transport", "dep:scp-protocol", "dep:bytes", "dep:futures", "dep:async-trait"]
 # Every other module: the simulator, the full-stack harness, the assertions.
 harness = [
     "relay-conformance",

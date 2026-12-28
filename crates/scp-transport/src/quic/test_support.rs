@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
+use crate::delete_token::{DeleteTokenStore, DeleteTokens};
 use crate::native::storage::InMemoryBlobStorage;
 use crate::profile::TransportProfile;
 use crate::quic::adapter::{NodeQuicClientConfig, QuicAdapter};
@@ -113,12 +114,17 @@ pub fn test_lifecycle() -> QuicLifecycleManager {
 }
 
 /// Connects a [`QuicAdapter`] to the given address, trusting `certs`, using a
-/// fresh desktop lifecycle. Panics if the connection cannot be established.
+/// fresh desktop lifecycle and keeping delete tokens in `delete_tokens`.
+/// Panics if the connection cannot be established.
 #[must_use]
-pub async fn connect_adapter(addr: SocketAddr, certs: &[CertificateDer<'static>]) -> QuicAdapter {
+pub async fn connect_adapter(
+    addr: SocketAddr,
+    certs: &[CertificateDer<'static>],
+    delete_tokens: Arc<dyn DeleteTokenStore>,
+) -> QuicAdapter {
     let client_config = test_client_config(certs);
     let lifecycle = test_lifecycle();
-    QuicAdapter::connect(addr, "localhost", client_config, lifecycle)
+    QuicAdapter::connect(addr, "localhost", client_config, lifecycle, delete_tokens)
         .await
         .expect("failed to connect QuicAdapter")
 }
@@ -143,6 +149,7 @@ pub async fn connect_adapter(addr: SocketAddr, certs: &[CertificateDer<'static>]
 pub async fn connect_adapter_with_endpoint(
     addr: SocketAddr,
     certs: &[CertificateDer<'static>],
+    delete_tokens: Arc<dyn DeleteTokenStore>,
 ) -> (QuicAdapter, quinn::Endpoint) {
     // Bind the client to the loopback IPv4 wildcard, matching the IPv4
     // listener address family that `start_test_listener` binds.
@@ -157,7 +164,11 @@ pub async fn connect_adapter_with_endpoint(
         .await
         .expect("handshake should complete");
 
-    let adapter = QuicAdapter::from_connection(connection, test_lifecycle());
+    let adapter = QuicAdapter::from_connection(
+        connection,
+        test_lifecycle(),
+        DeleteTokens::new(delete_tokens, format!("quic://localhost@{addr}")),
+    );
     (adapter, endpoint)
 }
 
@@ -200,8 +211,10 @@ pub async fn connect_adapter_with_endpoint(
 ///
 /// Panics if the background runtime cannot be built, the listener fails to
 /// bind, or the client handshake fails — all of which should abort the test.
+///
+/// `delete_tokens` keeps the delete token of each PUBLISH the adapter sends.
 #[must_use]
-pub fn conformance_quic_adapter() -> QuicAdapter {
+pub fn conformance_quic_adapter(delete_tokens: Arc<dyn DeleteTokenStore>) -> QuicAdapter {
     // Channel to hand the connected adapter back to the caller's (test) thread.
     let (tx, rx) = std::sync::mpsc::channel::<QuicAdapter>();
 
@@ -221,7 +234,7 @@ pub fn conformance_quic_adapter() -> QuicAdapter {
 
         runtime.block_on(async move {
             let (handle, addr, certs, storage, _subs) = start_test_listener();
-            let adapter = connect_adapter(addr, &certs).await;
+            let adapter = connect_adapter(addr, &certs, delete_tokens).await;
 
             // Hand the connected adapter to the test thread.
             tx.send(adapter)

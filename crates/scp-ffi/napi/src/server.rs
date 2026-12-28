@@ -1340,8 +1340,10 @@ mod tests {
         };
         let adapter = rt()
             .block_on(
-                scp_transport::TransportSelector::new()
-                    .select_and_connect_with_bearer(&sourced, None, None),
+                scp_transport::TransportSelector::new(
+                    scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
+                )
+                .select_and_connect_with_bearer(&sourced, None, None),
             )
             .unwrap();
         scp.inner
