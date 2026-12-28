@@ -55,7 +55,8 @@ if [ "\${1:-}" = scripts/pre-commit-clippy-scope.py ]; then
 fi
 exit 0
 EOF
-chmod +x "$STUBS/cargo" "$STUBS/python3.12"
+printf '#!/usr/bin/env bash\ncat\n' > "$STUBS/rustfmt"
+chmod +x "$STUBS/cargo" "$STUBS/python3.12" "$STUBS/rustfmt"
 export PATH="$STUBS:$PATH"
 
 g() { git -c commit.gpgsign=false -c core.hooksPath=scripts/hooks "$@"; }

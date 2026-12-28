@@ -52,9 +52,22 @@ echo "python3.12 \$*" >> "$LOG"
 if [ "\${1:-}" = scripts/pre-commit-clippy-scope.py ]; then
   exec "$REAL_PYTHON" "\$@"
 fi
+if [ "\${1:-}" = scripts/check-protocol-sync.py ] && [ -n "\${SCOPE_TEST_SYNC_FAILS:-}" ]; then
+  exit 1
+fi
 exit 0
 EOF
-chmod +x "$STUBS/cargo" "$STUBS/python3.12"
+# The hook formats each file through rustfmt's stdin. The stub drops trailing spaces, so a
+# case can read from the committed file whether the hook formatted it, and it fails on a
+# file holding PARSE_ERROR, as rustfmt does on a file it cannot parse.
+cat > "$STUBS/rustfmt" <<EOF
+#!/usr/bin/env bash
+echo "rustfmt \$*" >> "$LOG"
+input="\$(cat)"
+case "\$input" in *PARSE_ERROR*) exit 1 ;; esac
+printf '%s\n' "\$input" | sed 's/ *\$//'
+EOF
+chmod +x "$STUBS/cargo" "$STUBS/python3.12" "$STUBS/rustfmt"
 export PATH="$STUBS:$PATH"
 
 g() { git -c commit.gpgsign=false -c core.hooksPath=scripts/hooks "$@"; }
@@ -98,24 +111,23 @@ edit() {
 ALL_FEATURES="scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime-types/testing,scp-runtime-core/testing,scp-runtime-core/saga-witness-test-mint,scp-runtime-broadcast/testing,scp-runtime-economy/testing,scp-runtime-governance/testing,scp-runtime-lifecycle/testing,scp-runtime-lifecycle-control/testing,scp-runtime-messaging/testing,scp-runtime-outlets/testing,scp-runtime-push/testing,scp-runtime-queries/testing,scp-runtime-saga/testing,scp-runtime-standing/testing,scp-runtime-trust-recovery/testing,scp-runtime-ttl-close/testing"
 TAIL="--all-targets -- -D warnings"
 
-# assert_clippy <name> <want: the exact `cargo clippy` line, or "none"> [protocol: yes|no]
-# Also requires that the toolchain check ran. With `protocol` yes (the default), both
-# protocol checks must have run, because the hook runs those whenever a `.rs` file changed
-# or the scope script selected a member; with `no`, neither may have run.
+# assert_clippy <name> <want: the exact `cargo clippy` line, or "none"> [protocol: none|sync|deps]
+# Also requires that the toolchain check ran, and that exactly the protocol check `protocol`
+# names ran: `sync` for check-protocol-sync.py, which reads scp-protocol's sources, `deps`
+# for check-protocol-deps.sh, which reads manifests and cargo configuration, and `none`
+# (the default) for neither.
 assert_clippy() {
-    local name="$1" want="$2" protocol="${3:-yes}" got checks=yes step
+    local name="$1" want="$2" protocol="${3:-none}" got checks=yes ran=none
     got="$(command grep '^cargo clippy' "$LOG" 2>/dev/null || true)"
     [ -z "$got" ] && got=none
     if ! command grep -q "^check-resolved-rustc.sh" "$LOG" 2>/dev/null; then
         checks="no (check-resolved-rustc.sh missing)"
     fi
-    for step in check-protocol-deps.sh "python3.12 scripts/check-protocol-sync.py"; do
-        if command grep -q "^$step" "$LOG" 2>/dev/null; then
-            [ "$protocol" = no ] && checks="no ($step ran)"
-        else
-            [ "$protocol" = yes ] && checks="no ($step missing)"
-        fi
-    done
+    if command grep -q '^python3.12 scripts/check-protocol-sync.py' "$LOG" 2>/dev/null; then ran=sync; fi
+    if command grep -q '^check-protocol-deps.sh' "$LOG" 2>/dev/null; then
+        if [ "$ran" = sync ]; then ran=both; else ran=deps; fi
+    fi
+    [ "$ran" = "$protocol" ] || checks="no (protocol checks: want $protocol, ran $ran)"
     if [[ "$got" == "$want" && "$checks" == yes ]]; then
         echo "  ok    ${name}"
         PASSED=$((PASSED + 1))
@@ -145,7 +157,7 @@ edit crates/scp-protocol/src/lib.rs
 : > "$LOG"
 g commit -q -m "protocol change" >/dev/null
 assert_clippy "a change in scp-protocol lints scp-protocol and none of its dependents" \
-    "cargo clippy -p scp-protocol $TAIL"
+    "cargo clippy -p scp-protocol $TAIL" sync
 
 # Case 2b: scp-runtime, whose testing feature the hook passes. scp-core, scp-transport,
 # scp-node and the bridges depend on it and are not linted.
@@ -163,7 +175,7 @@ edit crates/scp-protocol/src/lib.rs
 : > "$LOG"
 g commit -q -m "protocol and runtime change" >/dev/null
 assert_clippy "a commit changing scp-protocol and scp-runtime lints exactly those two" \
-    "cargo clippy -p scp-protocol -p scp-runtime --features scp-runtime/testing $TAIL"
+    "cargo clippy -p scp-protocol -p scp-runtime --features scp-runtime/testing $TAIL" sync
 
 # Case 2d: an ADR-070 runtime domain crate, whose testing feature the hook passes. The
 # crate's test targets refuse to compile without it, and scp-runtime, which depends on it,
@@ -182,7 +194,7 @@ edit crates/scp-relay/src/main.rs
 : > "$LOG"
 g commit -q -m "manifest change" >/dev/null
 assert_clippy "a root Cargo.toml change lints the whole workspace" \
-    "cargo clippy --workspace --features $ALL_FEATURES $TAIL"
+    "cargo clippy --workspace --features $ALL_FEATURES $TAIL" deps
 
 # Case 4: a member manifest beside a change in that member.
 new_repo "$WORK/member-manifest"
@@ -191,7 +203,7 @@ edit crates/scp-relay/src/main.rs
 : > "$LOG"
 g commit -q -m "member manifest change" >/dev/null
 assert_clippy "a member Cargo.toml change lints the whole workspace" \
-    "cargo clippy --workspace --features $ALL_FEATURES $TAIL"
+    "cargo clippy --workspace --features $ALL_FEATURES $TAIL" deps
 
 # Cases 3b on: each full-run path, alone, with no `.rs` file. The three lists are written
 # out here rather than read from the script, so deleting an entry from the script's
@@ -210,8 +222,10 @@ for f in $FULL_RUN_PATHS; do
     edit "$f"
     : > "$LOG"
     g commit -q -m "only $f" >/dev/null
+    # build.rs and the clippy configs decide no dependency tree.
+    case "$f" in *build.rs | *clippy.toml) protocol=none ;; *) protocol=deps ;; esac
     assert_clippy "a commit changing only $f lints the whole workspace" \
-        "cargo clippy --workspace --features $ALL_FEATURES $TAIL"
+        "cargo clippy --workspace --features $ALL_FEATURES $TAIL" "$protocol"
 done
 SCRIPT_LISTS="$("$REAL_PYTHON" - "$SCOPE" <<'EOF'
 import importlib.util, sys
@@ -249,7 +263,7 @@ new_repo "$WORK/docs"
 edit docs/notes.md
 : > "$LOG"
 g commit -q -m "docs change" >/dev/null
-assert_clippy "a commit changing only docs/notes.md runs no clippy and no protocol check" none no
+assert_clippy "a commit changing only docs/notes.md runs no clippy and no protocol check" none
 
 # Case 3h: a non-ASCII file name in a member. Read without `-z`, git prints the path quoted
 # with octal escapes, which matches no member.
@@ -261,12 +275,12 @@ assert_clippy "a commit adding only crates/scp-relay/src/é.rs lints scp-relay" 
     "cargo clippy -p scp-relay $TAIL"
 
 # Case 3i: a non-ASCII `.rs` file name in no member. The hook's `*.rs` match must still see
-# it, so the protocol checks run and the notice names the path as written.
+# it, so the notice names the path as written.
 new_repo "$WORK/non-ascii-fuzz"
 edit "fuzz/src/é.rs"
 : > "$LOG"
 OUT="$(g commit -q -m "non-ASCII fuzz module" 2>&1)"
-assert_clippy "a commit adding only fuzz/src/é.rs runs the protocol checks and no clippy" none
+assert_clippy "a commit adding only fuzz/src/é.rs runs no clippy and no protocol check" none
 if [[ "$OUT" == *"clippy scope: fuzz/src/é.rs is in no workspace member; not linted"* ]]; then
     echo "  ok    a passing commit names the unlinted non-ASCII path as written"
     PASSED=$((PASSED + 1))
@@ -353,21 +367,47 @@ assert_fmt() {
     fi
 }
 
-# Cases 10-13: the format step formats the members holding a staged path, plus the members
-# holding a tracked `.rs` file the working tree modified, since `git add -u` stages those.
-new_repo "$WORK/fmt-runtime"
-edit crates/scp-runtime/src/lib.rs
+# assert_formatted <name> <path> <yes|no> — whether the commit holds <path> formatted.
+assert_formatted() {
+    local name="$1" want="$3" got=yes
+    if git show "HEAD:$2" | command grep -q ' $'; then got=no; fi
+    if [[ "$got" == "$want" ]]; then
+        echo "  ok    ${name}"
+        PASSED=$((PASSED + 1))
+    else
+        echo "  FAIL  ${name} (formatted: ${got}, want ${want})"
+        FAILED=$((FAILED + 1))
+    fi
+}
+
+# Cases 10-13: the format step formats the staged `.rs` files members hold, plus the tracked
+# `.rs` files the working tree modified, since `git add -u` stages those, and no other file.
+new_repo "$WORK/fmt-staged"
+echo "// untouched   " > crates/scp-runtime/src/other.rs
+echo "// fuzz   " > fuzz/src/lib.rs
+git add -A
+git -c commit.gpgsign=false commit -q --no-verify -m "unformatted files"
+echo "// staged   " >> crates/scp-runtime/src/lib.rs
+echo "// spaced   " > "crates/scp-runtime/src/a b.rs"
+echo "// fuzz edit   " >> fuzz/src/lib.rs
+echo "PARSE_ERROR   " > crates/scp-runtime/src/broken.rs
+git add -A
 : > "$LOG"
 g commit -q -m "runtime change" >/dev/null
-assert_fmt "a change in scp-runtime formats scp-runtime only" "cargo fmt -p scp-runtime"
+assert_formatted "a staged .rs file is formatted" crates/scp-runtime/src/lib.rs yes
+assert_formatted "a staged .rs file with a space in its name is formatted" "crates/scp-runtime/src/a b.rs" yes
+assert_formatted "a .rs file the commit does not change is left alone" crates/scp-runtime/src/other.rs no
+assert_formatted "a .rs file in no member is left alone" fuzz/src/lib.rs no
+assert_formatted "a .rs file rustfmt rejects keeps its content" crates/scp-runtime/src/broken.rs no
+assert_fmt "a change in one member starts no cargo fmt" none
 
 new_repo "$WORK/fmt-unstaged"
 edit crates/scp-runtime/src/lib.rs
-echo "// unstaged edit" >> crates/scp-protocol/src/lib.rs
+echo "// unstaged edit   " >> crates/scp-protocol/src/lib.rs
 : > "$LOG"
 g commit -q -m "runtime change, protocol edit left unstaged" >/dev/null
-assert_fmt "an unstaged edit to a tracked .rs file adds its member to the format step" \
-    "cargo fmt -p scp-protocol -p scp-runtime"
+assert_formatted "an unstaged edit to a tracked .rs file is formatted before it is staged" \
+    crates/scp-protocol/src/lib.rs yes
 
 new_repo "$WORK/fmt-root"
 edit Cargo.toml
@@ -387,13 +427,23 @@ new_repo "$WORK/protocol-deps-fails"
 printf '#!/usr/bin/env bash\necho "check-protocol-deps.sh" >> "%s"\nexit 1\n' "$LOG" \
     > scripts/check-protocol-deps.sh
 git -c commit.gpgsign=false commit -q --no-verify -am "failing protocol-deps stub"
-edit crates/scp-relay/src/main.rs
-: > "$LOG"
-if g commit -q -m "relay change" >/dev/null 2>&1; then
+edit crates/scp-relay/Cargo.toml
+if g commit -q -m "relay manifest change" >/dev/null 2>&1; then
     echo "  FAIL  a failing check-protocol-deps.sh rejects the commit (the commit succeeded)"
     FAILED=$((FAILED + 1))
 else
     echo "  ok    a failing check-protocol-deps.sh rejects the commit"
+    PASSED=$((PASSED + 1))
+fi
+
+# Case 14b: the same for check-protocol-sync.py, which the python3.12 stub answers for.
+new_repo "$WORK/protocol-sync-fails"
+edit crates/scp-protocol/src/lib.rs
+if SCOPE_TEST_SYNC_FAILS=1 g commit -q -m "protocol change" >/dev/null 2>&1; then
+    echo "  FAIL  a failing check-protocol-sync.py rejects the commit (the commit succeeded)"
+    FAILED=$((FAILED + 1))
+else
+    echo "  ok    a failing check-protocol-sync.py rejects the commit"
     PASSED=$((PASSED + 1))
 fi
 
