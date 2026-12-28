@@ -916,6 +916,83 @@ async fn the_first_session_may_have_id_0() {
     assert_eq!(bridge.link.served_sessions(), 1);
 }
 
+/// Peers that grant no credit fill only their own sessions: 40 sessions
+/// over 5 source tags, each holding about 1 MiB of deliveries it has no
+/// credit for, 40 MiB in all and more than the 32 MiB connection bound,
+/// close nothing, and one honest session exchanges frames through the whole
+/// test and stays open. The connection bound counts only credited bytes the
+/// connection has not taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peers_that_grant_no_credit_stall_only_their_own_sessions() {
+    const STALLED: u64 = 40;
+    const HONEST: u64 = STALLED + 1;
+    let node = node_with(|c| c.rate_limit_publishes_per_second = 10_000).await;
+    let bound = node.server.config.bridged_connection_held_bytes;
+    assert_eq!(bound, 33_554_432);
+    let rid = [0xE1; 32];
+    let ok_len = u32::try_from(ok("s").to_bytes().unwrap().len()).unwrap();
+    let mut bridge = scripted(&node).await;
+    for sid in 1..=STALLED {
+        let tag = [u8::try_from(sid % 5).unwrap(); 16];
+        // Credit for the subscribe's OK only; nothing after it.
+        bridge.open(&node, sid, tag, ok_len).await;
+        subscribed(&mut bridge, sid, rid).await;
+    }
+    bridge.open(&node, HONEST, TAG_A, u32::MAX).await;
+    subscribed(&mut bridge, HONEST, rid).await;
+    bridge.data(HONEST, &ClientMessage::Ping { ts: 0 }).await;
+    assert_eq!(bridge.reply(HONEST).await, RelayMessage::Pong { ts: 0 });
+
+    // Five blobs of 200 KiB: each stalled session holds about 1,024,750
+    // bytes, under its 1 MiB bound.
+    let mut listener = Listener::connect(node.addr).await;
+    for i in 0..5u8 {
+        let mut blob = vec![5; 200 * 1024];
+        blob[0] = i;
+        listener
+            .send(&publish(&format!("p{i}"), rid, &blob, Some([i; 32])))
+            .await;
+        assert!(matches!(listener.recv().await, RelayMessage::Ok { .. }));
+        assert!(matches!(
+            bridge.reply(HONEST).await,
+            RelayMessage::Blob { blob: got, .. } if got == blob
+        ));
+        bridge
+            .data(
+                HONEST,
+                &ClientMessage::Ping {
+                    ts: u64::from(i) + 1,
+                },
+            )
+            .await;
+        assert_eq!(
+            bridge.reply(HONEST).await,
+            RelayMessage::Pong {
+                ts: u64::from(i) + 1
+            }
+        );
+    }
+    let waiting: usize = bridge
+        .link
+        .shared
+        .table()
+        .sessions
+        .values()
+        .map(|session| session.held_bytes)
+        .sum();
+    assert!(
+        waiting > bound,
+        "the stalled sessions hold {waiting} bytes, not more than the {bound}-byte bound"
+    );
+    assert!(bridge.link.held_bytes() <= bound);
+    assert_eq!(
+        bridge.link.served_sessions(),
+        usize::try_from(HONEST).unwrap()
+    );
+    bridge.data(HONEST, &ClientMessage::Ping { ts: 99 }).await;
+    assert_eq!(bridge.reply(HONEST).await, RelayMessage::Pong { ts: 99 });
+}
+
 /// When the bridge connection closes, the node frees every session on it
 /// and ends their subscriptions.
 #[tokio::test]

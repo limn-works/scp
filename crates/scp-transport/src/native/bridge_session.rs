@@ -90,47 +90,86 @@ pub enum BridgeSessionError {
     MalformedFrame,
 }
 
-/// The frames one session holds unhandled, kept compactly: one byte buffer
-/// and each frame's length, so a held frame costs its payload and four
-/// bytes (§10.12.4 **Backpressure**).
+/// The frames one session holds unhandled, kept compactly in one byte
+/// buffer: each frame is its length as a base-128 varint, one to three
+/// bytes for any frame a session carries, then its payload (§10.12.4
+/// **Backpressure**).
 ///
 /// The holder admits a frame only within the credit it granted and refuses
-/// an empty one, so a queue holds at most as many bytes as that credit and
-/// at most as many frames as it has bytes.
+/// an empty one, so a queue holds at most as many payload bytes as that
+/// credit, at most as many frames as payload bytes, and at most twice the
+/// credit in all for one-byte frames.
 #[derive(Debug, Default)]
 pub(crate) struct FrameQueue {
     bytes: VecDeque<u8>,
-    lens: VecDeque<u32>,
+    frames: usize,
+    payload: usize,
 }
 
 impl FrameQueue {
     /// Appends one frame.
     pub(crate) fn push(&mut self, payload: &[u8]) {
+        let mut len = payload.len();
+        loop {
+            let low = u8::try_from(len & 0x7F).unwrap_or(0);
+            len >>= 7;
+            if len == 0 {
+                self.bytes.push_back(low);
+                break;
+            }
+            self.bytes.push_back(low | 0x80);
+        }
         self.bytes.extend(payload);
-        self.lens
-            .push_back(u32::try_from(payload.len()).unwrap_or(u32::MAX));
+        self.frames += 1;
+        self.payload += payload.len();
     }
 
     /// Takes the oldest frame.
     pub(crate) fn pop(&mut self) -> Option<Vec<u8>> {
-        let len = usize::try_from(self.lens.pop_front()?).unwrap_or(usize::MAX);
-        Some(self.bytes.drain(..len.min(self.bytes.len())).collect())
+        if self.frames == 0 {
+            return None;
+        }
+        let mut len = 0usize;
+        let mut shift = 0u32;
+        while let Some(byte) = self.bytes.pop_front() {
+            len |= usize::from(byte & 0x7F) << shift;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        let len = len.min(self.bytes.len());
+        self.frames -= 1;
+        self.payload -= len;
+        Some(self.bytes.drain(..len).collect())
     }
 
     /// The frames held.
     #[cfg(test)]
-    pub(crate) fn frames(&self) -> usize {
-        self.lens.len()
+    pub(crate) const fn frames(&self) -> usize {
+        self.frames
     }
 
     /// The payload bytes held.
     #[cfg(test)]
-    pub(crate) fn bytes(&self) -> usize {
+    pub(crate) const fn bytes(&self) -> usize {
+        self.payload
+    }
+
+    /// The bytes the queue holds, length prefixes included.
+    #[cfg(test)]
+    pub(crate) fn footprint(&self) -> usize {
         self.bytes.len()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.lens.is_empty()
+    /// The bytes the queue has allocated.
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.frames == 0
     }
 }
 

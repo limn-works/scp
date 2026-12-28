@@ -538,3 +538,38 @@ async fn a_drop_outside_a_runtime_still_sends_close_0() {
     );
     assert_eq!(open_sessions(&client), 0);
 }
+
+/// A queue of one-byte frames holds two bytes per frame, length prefix
+/// included, and allocates at most twice that: one session's queue costs at
+/// most 4 × 263,168 bytes whatever the bridge sends within the credit. A
+/// frame of the largest size takes a three-byte prefix, and every frame
+/// comes back whole and in order.
+#[test]
+fn a_queue_of_one_byte_frames_holds_two_bytes_per_frame() {
+    let mut queue = FrameQueue::default();
+    for n in 0..SESSION_WINDOW {
+        queue.push(&[u8::try_from(n % 251).unwrap()]);
+    }
+    assert_eq!(queue.frames(), SESSION_WINDOW);
+    assert_eq!(queue.bytes(), SESSION_WINDOW);
+    assert_eq!(queue.footprint(), 2 * SESSION_WINDOW);
+    assert!(
+        queue.capacity() <= 4 * SESSION_WINDOW,
+        "{}",
+        queue.capacity()
+    );
+    for n in 0..SESSION_WINDOW {
+        assert_eq!(queue.pop(), Some(vec![u8::try_from(n % 251).unwrap()]));
+    }
+    assert!(queue.is_empty());
+
+    let large: Vec<u8> = (0..SESSION_WINDOW)
+        .map(|n| u8::try_from(n % 253).unwrap())
+        .collect();
+    queue.push(&large);
+    queue.push(&[9; 200]);
+    assert_eq!(queue.footprint(), SESSION_WINDOW + 3 + 200 + 2);
+    assert_eq!(queue.pop(), Some(large));
+    assert_eq!(queue.pop(), Some(vec![9; 200]));
+    assert_eq!(queue.pop(), None);
+}

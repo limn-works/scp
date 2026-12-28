@@ -206,10 +206,11 @@ pub struct RelayConfig {
     /// 1 MiB). The node closes a session whose held frames would exceed it
     /// with `BRIDGE_SESSION_CLOSE` `4012`.
     pub bridged_session_held_bytes: usize,
-    /// Bytes of frames this node has written for every session of one bridge
-    /// connection and not yet sent (§10.12.4 **Backpressure**, default
-    /// 32 MiB). A delivery that would exceed it closes the connection and
-    /// frees every session on it; an answer waits for room.
+    /// Bytes of frames the bridge granted credit for on one bridge
+    /// connection and the connection has not taken (§10.12.4
+    /// **Backpressure**, default 32 MiB). A frame that would pass it closes
+    /// the connection and frees every session on it; a frame waiting for
+    /// credit counts against `bridged_session_held_bytes` instead.
     pub bridged_connection_held_bytes: usize,
     /// How long one write to a bridge connection may take before the node
     /// closes the connection and frees every session on it (§10.12.4
@@ -1656,7 +1657,8 @@ async fn handle_subscribe(
         )
         .await;
         match sent {
-            Ok(_) => {}
+            Ok(Sent::All(_)) => {}
+            Ok(Sent::Gone { .. }) => return,
             Err(e) => {
                 let err = RelayMessage::Err {
                     ref_id,
@@ -1766,10 +1768,25 @@ impl Fetch {
     }
 }
 
+/// What [`send_blobs`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// Every blob it read went to the sink: this many.
+    All(usize),
+    /// The sink refused a blob because its connection or session is gone;
+    /// `read` blobs were read from storage, and no more are.
+    Gone {
+        /// Blobs read from storage, the refused one included.
+        read: usize,
+    },
+}
+
 /// Sends the blobs [`public_records::query_blobs`] serves at `routing_id`
 /// after `cursor`, at most `limit`, in (`stored_at`, `blob_id`) order,
-/// reading at most `fetch` of them from storage at a time; returns how
-/// many it sent.
+/// reading at most `fetch` of them from storage at a time. A bridged
+/// session reads one blob per call, so a `QUERY` costs at most `limit`
+/// (at most `MAX_QUERY_LIMIT`, 1,000) storage reads and one more that
+/// finds none. It stops reading once the sink refuses a blob.
 async fn send_blobs(
     config: &RelayConfig,
     storage: &Arc<BlobStorageBackend>,
@@ -1778,7 +1795,7 @@ async fn send_blobs(
     limit: u32,
     fetch: Fetch,
     tx: &FrameSink,
-) -> Result<usize, crate::native::storage::StorageError> {
+) -> Result<Sent, crate::native::storage::StorageError> {
     let mut sent = 0u32;
     while sent < limit {
         let want = fetch.0.clamp(1, limit - sent);
@@ -1796,14 +1813,18 @@ async fn send_blobs(
                 since: stored.stored_at,
                 blob_id: stored.blob_id,
             };
-            let _ = tx.send(public_records::blob_message(stored)).await;
+            sent = sent.saturating_add(1);
+            if tx.send(public_records::blob_message(stored)).await.is_err() {
+                return Ok(Sent::Gone {
+                    read: usize::try_from(sent).unwrap_or(usize::MAX),
+                });
+            }
         }
-        sent = sent.saturating_add(got);
         if got < want {
             break;
         }
     }
-    Ok(usize::try_from(sent).unwrap_or(usize::MAX))
+    Ok(Sent::All(usize::try_from(sent).unwrap_or(usize::MAX)))
 }
 
 /// Handles a QUERY operation.
@@ -1860,7 +1881,8 @@ async fn handle_query(
     )
     .await
     {
-        Ok(served) => served,
+        Ok(Sent::All(served)) => served,
+        Ok(Sent::Gone { .. }) => return,
         Err(e) => {
             let err = RelayMessage::Err {
                 ref_id,
@@ -3007,6 +3029,54 @@ mod tests {
             panic!("expected a binary frame, got {frame:?}")
         };
         RelayMessage::from_bytes(&data).unwrap()
+    }
+
+    /// A bridged query whose session is gone stops reading storage at the
+    /// blob the sink refused, instead of reading every blob it may send.
+    #[tokio::test]
+    async fn send_blobs_stops_reading_once_its_sink_is_gone() {
+        let config = RelayConfig::defaults(crate::relay::push_gate::test_relay_url());
+        let storage = Arc::new(BlobStorageBackend::in_memory());
+        let rid = [0xB7; 32];
+        for n in 0u8..3 {
+            storage
+                .store(
+                    rid,
+                    [n; 32],
+                    None,
+                    crate::native::storage::StoredLifetime::Ttl(3600),
+                    vec![n; 16],
+                )
+                .await
+                .unwrap();
+        }
+        let (tx, rx) = mpsc::channel::<RelayMessage>(8);
+        let sink = FrameSink::from(tx);
+        let open = send_blobs(
+            &config,
+            &storage,
+            rid,
+            QueryCursor::Since(0),
+            MAX_QUERY_LIMIT,
+            Fetch(1),
+            &sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(open, Sent::All(3));
+        drop(rx);
+        let gone = send_blobs(
+            &config,
+            &storage,
+            rid,
+            QueryCursor::Since(0),
+            MAX_QUERY_LIMIT,
+            Fetch(1),
+            &sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(gone, Sent::Gone { read: 1 });
     }
 
     /// Two listener connections from two IPv6 addresses in one /64 share

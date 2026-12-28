@@ -18,18 +18,22 @@
 //!   back what it handled. It admits a `BRIDGE_DATA` only within that grant
 //!   and refuses an empty one, closing the session with `4035` otherwise, so
 //!   a session holds at most the grant in payload bytes and at most as many
-//!   frames as bytes, in a [`FrameQueue`] that costs four bytes per frame
-//!   beyond its payload.
+//!   frames as bytes, in a [`FrameQueue`] that costs one to three bytes per
+//!   frame beyond its payload.
 //! - **Outbound, per session.** A frame the session's handling writes is
-//!   encoded and counted when it is written. A delivery that would take the
-//!   session past [`RelayConfig::bridged_session_held_bytes`] closes the
-//!   session with `4012`, and one that would take the connection past
-//!   [`RelayConfig::bridged_connection_held_bytes`] closes the connection;
-//!   an answer waits instead while the session holds one grant's worth or
-//!   the connection holds its bound.
-//! - **Outbound, per connection.** One writer takes frames from the sessions
-//!   within the credit the bridge granted and writes them one at a time; a
-//!   frame stays counted until its write completes, and a write that does
+//!   encoded and counted when it is written. A frame that waits for the
+//!   bridge's credit counts against
+//!   [`RelayConfig::bridged_session_held_bytes`] alone: a delivery past it
+//!   closes that session with `4012`, and an answer waits while the session
+//!   holds one grant's worth, so a peer that grants no credit fills and
+//!   stalls only its own session.
+//! - **Outbound, per connection.** A frame the bridge's credit covers moves
+//!   to the writer's queue and counts against
+//!   [`RelayConfig::bridged_connection_held_bytes`] until it is written; a
+//!   frame that would pass that bound means the bridge leaves frames it
+//!   asked for untaken, and the connection closes. One writer writes the
+//!   queue one frame at a time; a frame stays counted until its write
+//!   completes, and a write that does
 //!   not complete within [`RelayConfig::bridged_write_timeout`] closes the
 //!   connection, which frees every session (**Connection loss**). The close
 //!   frames the node queues for sessions it holds no state for are bounded
@@ -132,21 +136,22 @@ impl BridgeLink {
         self.shared.table().sessions.len()
     }
 
-    /// The bytes the node has written to this connection's sessions and not
-    /// yet sent, which [`RelayConfig::bridged_connection_held_bytes`] bounds.
+    /// The bytes the bridge granted credit for that the connection has not
+    /// taken, which [`RelayConfig::bridged_connection_held_bytes`] bounds.
     #[must_use]
     pub fn held_bytes(&self) -> usize {
         self.shared.table().unsent
     }
 
-    /// The most bytes the node has held unsent on this connection at once.
+    /// The most credited bytes the connection has left untaken at once.
     #[must_use]
     pub fn peak_held_bytes(&self) -> usize {
         self.shared.table().peak_unsent
     }
 
     /// The frames the node wrote and could not encode; each closed its
-    /// session with `5000`, or the connection when it was a control frame.
+    /// session with `5000` when the node still served it, and a close frame
+    /// for a session it no longer serves is only counted.
     #[must_use]
     pub fn encode_failures(&self) -> u64 {
         self.shared.encode_failures.load(Ordering::Relaxed)
@@ -306,10 +311,11 @@ struct Served {
     /// Credit to grant the bridge at the writer's next turn.
     grant: u64,
     /// Encoded node frames, in the order the handling wrote them, that wait
-    /// for the bridge's credit or the writer.
+    /// for the bridge's credit; they count against this session's bound
+    /// only.
     held: VecDeque<Vec<u8>>,
     held_bytes: usize,
-    /// The credit the bridge granted this node.
+    /// The credit the bridge granted this node and no frame has taken.
     credit: u64,
     /// Wakes the session's handling when a frame arrives.
     arrived: Arc<Notify>,
@@ -327,12 +333,50 @@ struct Table {
     /// Close frames for sessions the node holds no state for, at most
     /// [`control_bound`].
     closes: VecDeque<(u64, u16)>,
-    /// Bytes of every session's held frames plus the frame being written.
+    /// Frames the bridge granted credit for, in the order their credit
+    /// arrived, with their session IDs, that the writer has not taken.
+    ready: VecDeque<(u64, Vec<u8>)>,
+    /// Bytes of the frames in `ready` plus the frame being written: the
+    /// bytes [`RelayConfig::bridged_connection_held_bytes`] bounds.
     unsent: usize,
     peak_unsent: usize,
-    /// The session after which the writer looks for the next frame, so
-    /// every session gets its turn.
-    cursor: u64,
+}
+
+impl Table {
+    /// Moves `sid`'s held frames that its credit covers to `ready`, in
+    /// order; `false` when one would take `unsent` past `bound`, which
+    /// closes the connection.
+    fn promote(&mut self, sid: u64, bound: usize) -> bool {
+        let Self {
+            sessions,
+            ready,
+            unsent,
+            peak_unsent,
+            ..
+        } = self;
+        let Some(session) = sessions.get_mut(&sid) else {
+            return true;
+        };
+        while let Some(front) = session.held.front() {
+            let len = front.len();
+            let cost = u64::try_from(len).unwrap_or(u64::MAX);
+            if cost > session.credit {
+                break;
+            }
+            if unsent.saturating_add(len) > bound {
+                return false;
+            }
+            let Some(frame) = session.held.pop_front() else {
+                break;
+            };
+            session.credit -= cost;
+            session.held_bytes -= len;
+            ready.push_back((sid, frame));
+            *unsent += len;
+            *peak_unsent = (*peak_unsent).max(*unsent);
+        }
+        true
+    }
 }
 
 /// One bridge connection's shared state.
@@ -408,15 +452,23 @@ impl LinkState {
         u64::try_from(self.window).unwrap_or(u64::MAX)
     }
 
-    /// Frees `sid`, when the node still serves it, and drops its held
-    /// frames from the connection's count; queues a `BRIDGE_SESSION_CLOSE`
-    /// with `close` when it is `Some`.
+    /// Frees `sid`, when the node still serves it, with its held frames and
+    /// its frames in `ready`; queues a `BRIDGE_SESSION_CLOSE` with `close`
+    /// when it is `Some`.
     fn free(&self, sid: u64, close: Option<u16>) {
         let mut table = self.table();
         let Some(session) = table.sessions.remove(&sid) else {
             return;
         };
-        table.unsent = table.unsent.saturating_sub(session.held_bytes);
+        let mut dropped = 0;
+        table.ready.retain(|(owner, frame)| {
+            let keep = *owner != sid;
+            if !keep {
+                dropped += frame.len();
+            }
+            keep
+        });
+        table.unsent = table.unsent.saturating_sub(dropped);
         let overflow = close.is_some_and(|close| self.queue_close(&mut table, sid, close));
         drop(table);
         session.stop.cancel();
@@ -445,58 +497,88 @@ impl LinkState {
         self.free(sid, Some(code::INTERNAL_ERROR));
     }
 
-    /// Holds a frame of `sid`'s handling, or says why not. `wait` is set for
-    /// an answer, which waits for room; a delivery, which cannot wait, is
-    /// refused at a bound and closes the session with `4012`.
+    /// Takes a frame of `sid`'s handling, or says why not (§10.12.4
+    /// **Backpressure**).
+    ///
+    /// A frame the bridge's credit covers, behind no held frame, goes to
+    /// `ready` and counts against the connection's bound; past that bound
+    /// the bridge is not taking frames it asked for, and the connection
+    /// closes. Every other frame waits for credit in the session's `held`
+    /// and counts against the session's bound alone: a delivery past it
+    /// closes the session with `4012`, and an answer (`wait`) waits while
+    /// the session holds a grant's worth, so it waits only on its own
+    /// session's credit.
     fn admit(&self, sid: u64, bytes: Vec<u8>, wait: bool) -> Admitted {
         let len = bytes.len();
+        let cost = u64::try_from(len).unwrap_or(u64::MAX);
         let session_bound = self.node.config.bridged_session_held_bytes;
         let connection_bound = self.node.config.bridged_connection_held_bytes;
         let mut table = self.table();
-        let unsent = table.unsent;
-        let Some(session) = table.sessions.get_mut(&sid) else {
+        let Table {
+            sessions,
+            ready,
+            unsent,
+            peak_unsent,
+            ..
+        } = &mut *table;
+        let Some(session) = sessions.get_mut(&sid) else {
             return Admitted::Refused(FrameSinkError::Closed);
         };
-        let over_session = session.held_bytes.saturating_add(len) > session_bound;
-        let over_connection = unsent.saturating_add(len) > connection_bound;
-        // An answer waits while the session holds a grant's worth, so it
-        // never takes the session near its bound; the first frame of an
-        // empty session always fits a grant.
-        let roomy =
-            session.held_bytes == 0 || session.held_bytes.saturating_add(len) <= self.window;
-        if wait && (!roomy || over_connection) {
-            if over_session && session.held_bytes == 0 {
+        if session.held.is_empty() && cost <= session.credit {
+            if unsent.saturating_add(len) > connection_bound {
                 drop(table);
-                self.free(sid, Some(code::LIMIT_EXCEEDED));
+                self.overflow(sid, connection_bound);
                 return Admitted::Refused(FrameSinkError::Full);
             }
+            session.credit -= cost;
+            ready.push_back((sid, bytes));
+            *unsent += len;
+            *peak_unsent = (*peak_unsent).max(*unsent);
+            drop(table);
+            self.work.notify_one();
+            return Admitted::Held;
+        }
+        if wait && session.held_bytes > 0 && session.held_bytes.saturating_add(len) > self.window {
             return Admitted::Wait;
         }
-        if over_connection {
-            // A delivery past the connection's bound: the bridge is not
-            // taking what the node sends, so the node closes the connection
-            // and frees every session (§10.12.4 **Backpressure**).
-            drop(table);
-            tracing::warn!(
-                session_id = sid,
-                bound = connection_bound,
-                "a bridge connection holds its bound of unsent bytes; closing it"
-            );
-            self.stop.cancel();
-            return Admitted::Refused(FrameSinkError::Full);
-        }
-        if over_session {
+        if session.held_bytes.saturating_add(len) > session_bound {
             drop(table);
             self.free(sid, Some(code::LIMIT_EXCEEDED));
             return Admitted::Refused(FrameSinkError::Full);
         }
         session.held_bytes += len;
         session.held.push_back(bytes);
-        table.unsent += len;
-        table.peak_unsent = table.peak_unsent.max(table.unsent);
-        drop(table);
-        self.work.notify_one();
         Admitted::Held
+    }
+
+    /// Closes the connection because frames the bridge granted credit for
+    /// and has not taken would pass the connection's bound.
+    fn overflow(&self, sid: u64, bound: usize) {
+        tracing::warn!(
+            session_id = sid,
+            bound,
+            "a bridge connection left its bound of credited bytes untaken; closing it"
+        );
+        self.stop.cancel();
+    }
+
+    /// Adds the bridge's `bytes` of credit to `sid` and moves the held
+    /// frames it covers to the writer.
+    fn credit(&self, sid: u64, bytes: u32) {
+        let bound = self.node.config.bridged_connection_held_bytes;
+        let mut table = self.table();
+        let Some(session) = table.sessions.get_mut(&sid) else {
+            return;
+        };
+        session.credit = session.credit.saturating_add(u64::from(bytes));
+        let fits = table.promote(sid, bound);
+        drop(table);
+        if !fits {
+            self.overflow(sid, bound);
+            return;
+        }
+        self.room.notify_waiters();
+        self.work.notify_one();
     }
 
     /// The next frame the writer sends: a queued close first, then a credit
@@ -542,26 +624,10 @@ impl LinkState {
                     .map_err(|e| (session_id, e.to_string())),
             );
         }
-        let cursor = table.cursor;
-        let pick = table
-            .sessions
-            .range(cursor.saturating_add(1)..)
-            .chain(table.sessions.range(..=cursor))
-            .find(|(_, session)| {
-                session.held.front().is_some_and(|front| {
-                    u64::try_from(front.len()).is_ok_and(|len| len <= session.credit)
-                })
-            })
-            .map(|(sid, _)| *sid)?;
-        table.cursor = pick;
-        let session = table.sessions.get_mut(&pick)?;
-        let payload = session.held.pop_front()?;
+        let (pick, payload) = table.ready.pop_front()?;
         let len = payload.len();
-        session.held_bytes -= len;
-        session.credit -= u64::try_from(len).unwrap_or(u64::MAX);
         drop(table);
         // The frame stays in `unsent` until its write completes.
-        self.room.notify_waiters();
         let frame = ClientMessage::BridgeData {
             ref_id: None,
             session_id: pick,
@@ -583,8 +649,6 @@ impl LinkState {
         if frees > 0 {
             let mut table = self.table();
             table.unsent = table.unsent.saturating_sub(frees);
-            drop(table);
-            self.room.notify_waiters();
         }
     }
 
@@ -633,6 +697,15 @@ impl LinkState {
         drop(table);
         self.work.notify_one();
         true
+    }
+
+    /// Takes every session and every frame waiting for the writer, once the
+    /// connection is gone.
+    fn take_all(&self) -> BTreeMap<u64, Served> {
+        let mut table = self.table();
+        table.ready.clear();
+        table.unsent = 0;
+        std::mem::take(&mut table.sessions)
     }
 
     /// The frames and payload bytes `sid` holds unread.
@@ -761,8 +834,7 @@ async fn read_frames(
         }
     }
     link.stop.cancel();
-    let sessions = std::mem::take(&mut link.table().sessions);
-    link.table().unsent = 0;
+    let sessions = link.take_all();
     for session in sessions.into_values() {
         session.stop.cancel();
         session.arrived.notify_one();
@@ -789,14 +861,7 @@ fn on_frame(link: &Arc<LinkState>, msg: RelayMessage) {
         } => link.arrive(session_id, &payload),
         RelayMessage::BridgeSessionCredit {
             session_id, bytes, ..
-        } => {
-            let mut table = link.table();
-            if let Some(session) = table.sessions.get_mut(&session_id) {
-                session.credit = session.credit.saturating_add(u64::from(bytes));
-                drop(table);
-                link.work.notify_one();
-            }
-        }
+        } => link.credit(session_id, bytes),
         RelayMessage::BridgeSessionClose { session_id, .. } => link.free(session_id, None),
         _ => {}
     }
