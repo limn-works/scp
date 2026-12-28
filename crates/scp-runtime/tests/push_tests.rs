@@ -2414,7 +2414,8 @@ fn every_registrar_test_passes_on_two_threads() -> TestResult {
             std::thread::Builder::new()
                 .name((*name).to_owned())
                 .spawn_scoped(scope, || {
-                    test().unwrap_or_else(|error| panic!("{error}"));
+                    let result = test();
+                    assert!(result.is_ok(), "{result:?}");
                 })?;
         }
         Ok(())
