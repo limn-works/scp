@@ -127,8 +127,8 @@ class UcanToken:
         capabilities: List of capability URIs granted by this token.
         expires_at: Expiry timestamp (seconds since Unix epoch), or
             ``None`` if the token does not expire.
-        proofs: Proof chain — CIDs/IDs of parent UCAN tokens forming the
-            delegation chain. Empty for root tokens.
+        proofs: The CID of this token's direct parent; each ancestor is
+            named only by its own child. Empty for root tokens.
         encoded: The encoded JWT string (``header.payload.signature``).
             Pass this back into :meth:`scp_sdk.SCP.ucan_validate`,
             :meth:`scp_sdk.SCP.ucan_evaluate`, or
@@ -150,8 +150,8 @@ class UcanToken:
     #: Expiry timestamp (seconds since Unix epoch), or ``None``.
     expires_at: float | None = None
 
-    #: Proof chain — CIDs/IDs of parent UCAN tokens forming the delegation
-    #: chain. Empty for root tokens.
+    #: The CID of this token's direct parent; each ancestor is named only by
+    #: its own child. Empty for root tokens.
     proofs: list[str] = field(default_factory=list)
 
     #: Encoded JWT string (``header.payload.signature``) — the wire form of
