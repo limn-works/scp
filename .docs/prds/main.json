@@ -10060,29 +10060,33 @@
       "id": "SCP-221",
       "title": "Wire Swift SDK wrapper functions to UniFFI bridge",
       "gate": "gate-audit",
-      "status": "pending",
+      "status": "done",
       "blockedBy": [
         "SCP-103",
         "SCP-220"
       ],
       "files": [
+        "bindings/swift/Sources/SCP/Scp.swift",
         "bindings/swift/Sources/SCP/Mcp.swift",
         "bindings/swift/Sources/SCP/Outlets.swift",
         "bindings/swift/Sources/SCP/Ucan.swift",
         "bindings/swift/Sources/SCP/Transport.swift",
         "bindings/swift/Sources/SCP/EventLog.swift",
-        "bindings/swift/Sources/SCP/Trust.swift"
+        "bindings/swift/Sources/SCP/Trust.swift",
+        "bindings/swift/Tests/SCPTests/UcanTests.swift",
+        "bindings/swift/Tests/SCPTests/EventLogTests.swift",
+        "bindings/swift/Tests/SCPTests/TransportTests.swift"
       ],
-      "description": "The Swift SDK wrappers (SCP-103) contain placeholder functions that return 'not yet available' errors across Mcp.swift, Outlets.swift, Ucan.swift, Transport.swift, EventLog.swift, and Trust.swift. Wire these to the UniFFI bridge layer.",
+      "description": "The Swift SDK wrappers (SCP-103) contained placeholder functions that returned 'not yet available' errors across Mcp.swift, Outlets.swift, Ucan.swift, Transport.swift, EventLog.swift, and Trust.swift. Wire these to the UniFFI bridge layer.\n\nCorrections to the original criteria, each made because a later artifact changed what the criterion names: (1) ADR-048 section 7 makes every stateful operation a method on `SCP` and collapses the namespace classes `Transport` and `EventLog` to handle types with no methods, so the UCAN, transport and event-log operations are `SCP` methods in Scp.swift that each forward to one method of the UniFFI `Scp` object, and the criteria for Ucan.swift, Transport.swift and EventLog.swift name those methods. (2) The UniFFI bridge exports no transport send or receive; it exports `transport_connect`, `transport_status`, `transport_manager_status` and `transport_disconnect`, and a message travels through its context. Criterion 4 names those four. (3) `ucan_revoke` refuses with SCP-PERM-3031 under the SCP-055 stub until SCP-055 builds the revocation Commit (SCP-220 correction 2), so criterion 3 names that refusal. (4) Swift-only helpers that put a false value in front of a caller are deleted: the `EventLog` struct, which no public initializer reached and whose internal handle had a test-only initializer with no context handle; `UcanCapability` and the `mintUcan` overload, which joined a resource URI and an action into a string the section 5.4.2.1 capability parser rejects; `UcanValidationResult.token`, which was nil on every result because `ucan_validate` returns no token; and Transport.swift's `TransportConfig` with `connectTransport(config:)`, which dropped the bootstrap domain, the deduplication settings and every URL after the first without telling the caller.",
       "acceptanceCriteria": [
-        "Mcp.swift functions delegate to ScpBindings (UniFFI bridge) for MCP tool operations",
-        "Outlets.swift functions delegate to ScpBindings for outlet registration, invocation, and verification",
-        "Ucan.swift functions delegate to ScpBindings for UCAN validation, minting, and revocation",
-        "Transport.swift functions delegate to ScpBindings for transport send/receive",
-        "EventLog.swift functions delegate to ScpBindings for event log query and verification",
-        "Trust.swift functions delegate to ScpBindings for attestation verification and trust evaluation",
+        "McpClient in Mcp.swift delegates to the UniFFI `Scp` object for MCP tool operations (connect, list tools, invoke, disconnect)",
+        "Outlets.swift functions delegate to the UniFFI `Scp` object for outlet registration, invocation, and verification",
+        "`SCP.ucanValidate`, `SCP.ucanMint` and `SCP.ucanRevoke` forward to the UniFFI `Scp` object; `ucanRevoke` surfaces the bridge's SCP-PERM-3031 refusal, and Ucan.swift's `validateUcanWithResult` reports the bridge's verdict without inventing a token",
+        "`SCP.transportConnect`, `SCP.transportStatus`, `SCP.transportManagerStatus` and `SCP.transportDisconnect` forward to the UniFFI `Scp` object, and no Swift type accepts a transport setting that no bridge applies",
+        "`SCP.eventLogQuery` and `SCP.eventLogVerify` forward to the UniFFI `Scp` object, and EventLog.swift's `generateEventLogCheckpoint` and `generateEventLogCheckpointByDid` forward to `eventLogCheckpoint` and `eventLogCheckpointByDid`",
+        "Trust.swift functions delegate to the UniFFI `Scp` object for attestation verification and trust evaluation",
         "No 'not yet available' placeholder errors remain in any Swift wrapper file",
-        "At least one async roundtrip test per module (Outlets, Ucan, EventLog, Transport, Trust) verifies async/await bridging compiles and executes"
+        "At least one async roundtrip test per module (Outlets, Ucan, EventLog, Transport, Trust) calls the real UniFFI bridge and asserts the values or the error code it returns"
       ],
       "priority": "P1",
       "severity": "major",
@@ -10090,19 +10094,32 @@
         {
           "file": ".docs/adrs/phase-5.md",
           "section": "## ADR-026: Swift SDK"
+        },
+        {
+          "file": ".docs/adrs/ADR-048-scp-multi-instance.md",
+          "section": "# ADR-048: SCP as First-Class Multi-Instance SDK Object"
         }
       ],
       "actionItems": [
-        "Wire Mcp.swift functions to ScpBindings UniFFI bridge for MCP tool operations",
-        "Wire Outlets.swift functions to ScpBindings for outlet registration, invocation, and verification",
-        "Wire Ucan.swift functions to ScpBindings for UCAN validation, minting, and revocation",
-        "Wire Transport.swift functions to ScpBindings for transport send/receive",
-        "Wire EventLog.swift functions to ScpBindings for event log query and verification",
-        "Wire Trust.swift functions to ScpBindings for attestation verification and trust evaluation",
-        "Remove all 'not yet available' placeholder error returns from Swift wrapper files",
-        "Add async roundtrip test per module (Outlets, Ucan, EventLog, Transport, Trust) verifying async/await bridging"
+        "Confirm McpClient, the Outlets.swift Context methods and the Trust.swift SCP methods each call the UniFFI bridge",
+        "Add the SCP.transportManagerStatus forward",
+        "Delete the unreachable EventLog struct and its handle",
+        "Delete UcanCapability, the mintUcan overload and UcanValidationResult.token",
+        "Delete TransportConfig and connectTransport(config:)",
+        "Add UcanTests, EventLogTests and TransportTests against the real bridge"
       ],
-      "details": {}
+      "details": {
+        "criteriaEvidence": {
+          "1": "Mcp.swift McpClient.connect, listTools, invoke and disconnect call mcpClientConnectStdio, mcpClientConnectSse, mcpClientListTools, mcpClientInvoke and mcpClientDisconnect; McpClientConnectSseTests",
+          "2": "Outlets.swift Context.registerOutlet, invokeOutlet, verifyOutlet and the saga and session methods; OutletSagaTests testRegisterOutletCarriesReadAreasACapabilityAndATwoEntryCatalog and testSagaForwardsArgumentsToBridge",
+          "3": "UcanTests testUcanMintCarriesTheAudienceAndEachCapability, testValidateUcanWithResultReportsTheBridgeVerdict, testUcanRevokeRefusesWithPerm3031AndTheTokenStillValidates",
+          "4": "TransportTests testTransportManagerStatusReportsTheDisconnectedState, testTransportConnectRefusesAUrlWithNoTransportScheme",
+          "5": "EventLogTests testEventLogQueryAppliesTheFilterItIsGiven, testEventLogVerifyProvesTheLeafItNames, testCheckpointHelpersCarryTheEpochAndTheSender",
+          "6": "TrustAggregateTests testTrustVerifyAttestationResolvableIssuerBadSignatureIsInvalid and test_challenge_round_trip",
+          "7": "`git grep -n 'not yet available' -- bindings/swift/Sources` prints nothing",
+          "8": "the tests named for criteria 2 to 6"
+        }
+      }
     },
     {
       "id": "SCP-222",
