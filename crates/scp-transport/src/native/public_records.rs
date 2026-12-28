@@ -39,7 +39,7 @@ use super::storage::{
     StoredBlob,
 };
 use crate::relay::push_gate::LiveRelayUrl;
-use crate::relay::rate_limit::{PublishRateLimiter, RateSource};
+use crate::relay::rate_limit::{PublishRateLimiter, RateRefusal, RateSource};
 use scp_protocol::node::delete_claim::delete_token_hash;
 
 /// Why a node refused a PUBLISH, QUERY or DELETE: the ADR-004 code the
@@ -502,11 +502,20 @@ pub async fn delete_blob<S: BlobStorage>(
     rate_limiter: &PublishRateLimiter,
     source: impl Into<RateSource>,
 ) -> Result<(), PublicRecordRefusal> {
-    if !rate_limiter.check(source).await {
-        return Err(PublicRecordRefusal::new(
-            code::RATE_LIMITED,
-            "delete rate limit exceeded",
-        ));
+    match rate_limiter.admit(source).await {
+        Ok(()) => {}
+        Err(RateRefusal::Exceeded) => {
+            return Err(PublicRecordRefusal::new(
+                code::RATE_LIMITED,
+                "delete rate limit exceeded",
+            ));
+        }
+        Err(RateRefusal::SourceTagsExhausted) => {
+            return Err(PublicRecordRefusal::new(
+                code::LIMIT_EXCEEDED,
+                "the bridge connection holds the most source tags a node keeps",
+            ));
+        }
     }
     match proof {
         DeleteProof::WriteKey { .. } => {

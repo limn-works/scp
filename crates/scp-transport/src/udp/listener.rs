@@ -2642,7 +2642,10 @@ mod tests {
                 config,
                 test_relay_config(),
                 Arc::new(InMemoryBlobStorage::new()),
-                PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT),
+                PublishRateLimiter::new(
+                    100,
+                    crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT,
+                ),
                 rate_limit::new_connection_tracker(),
             );
             assert!(created.is_err(), "{max_pending_handshakes} was accepted");

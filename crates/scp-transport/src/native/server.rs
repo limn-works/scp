@@ -63,7 +63,7 @@ use crate::relay::rate_limit::{
     self, ConnectionTracker, PublishRateLimiter, RateSource, SubscribeRateLimiter,
 };
 use crate::relay::source_prefix::Ipv6SourcePrefix;
-use crate::relay::subscription::{self, SubscriptionRegistry};
+use crate::relay::subscription::{self, FrameSink, SubscriptionRegistry};
 use scp_relay_client::code;
 use scp_relay_client::{
     BlobLifetime, ClientMessage, DEFAULT_QUERY_LIMIT, MAX_BLOB_SIZE, MAX_QUERY_LIMIT, RelayMessage,
@@ -72,7 +72,7 @@ use scp_relay_client::{DeleteProof, NodeEvent};
 
 mod bridge_link;
 
-pub use bridge_link::{BridgeLink, BridgeLinkConfig, BridgeLinkError};
+pub use bridge_link::{BridgeLink, BridgeLinkConfig, BridgeLinkError, control_bound};
 
 /// Whether a relay brokers BRIDGE traffic for symmetric-NAT fallback
 /// (spec §10.12.4).
@@ -206,6 +206,15 @@ pub struct RelayConfig {
     /// 1 MiB). The node closes a session whose held frames would exceed it
     /// with `BRIDGE_SESSION_CLOSE` `4012`.
     pub bridged_session_held_bytes: usize,
+    /// Bytes of frames this node has written for every session of one bridge
+    /// connection and not yet sent (§10.12.4 **Backpressure**, default
+    /// 32 MiB). A delivery that would exceed it closes its session with
+    /// `BRIDGE_SESSION_CLOSE` `4012`; an answer waits for room.
+    pub bridged_connection_held_bytes: usize,
+    /// How long one write to a bridge connection may take before the node
+    /// closes the connection and frees every session on it (§10.12.4
+    /// **Backpressure**, default 30 seconds).
+    pub bridged_write_timeout: Duration,
     /// Whether the server stores public records, and through which store
     /// (§9.10.12). Defaults to [`PublicRecords::Refused`], which answers
     /// every `retain` PUBLISH with `4040`; a node sets
@@ -253,6 +262,8 @@ impl RelayConfig {
             ipv6_source_prefix: Ipv6SourcePrefix::DEFAULT,
             bridged_sessions: 256,
             bridged_session_held_bytes: 1_048_576,
+            bridged_connection_held_bytes: 33_554_432,
+            bridged_write_timeout: Duration::from_secs(30),
             // Fail-closed like `bridge` and `push`: a server stores no
             // retained record until a node hands it its store.
             public_records: PublicRecords::Refused,
@@ -576,19 +587,21 @@ impl RelayServer {
             let bridge_hub = Arc::clone(&self.bridge_hub);
 
             tokio::spawn(async move {
-                if let Err(_e) = handle_connection(
-                    stream,
-                    conn_id,
-                    ip,
-                    storage,
-                    subscriptions,
-                    config,
-                    rate_limiter,
-                    persistence,
-                    bridge_registry,
-                    bridge_hub,
-                )
-                .await
+                let accepted = accept_websocket(stream, config.bridge_secret).await;
+                if let Ok(ws_stream) = accepted
+                    && let Err(_e) = handle_connection(
+                        ws_stream,
+                        conn_id,
+                        ip,
+                        storage,
+                        subscriptions,
+                        config,
+                        rate_limiter,
+                        persistence,
+                        bridge_registry,
+                        bridge_hub,
+                    )
+                    .await
                 {
                     // Connection handler errors are expected (client disconnect, etc.).
                 }
@@ -744,19 +757,21 @@ impl RelayServer {
                 let bridge_hub = Arc::clone(&bridge_hub);
 
                 tokio::spawn(async move {
-                    let _ = handle_connection(
-                        stream,
-                        conn_id,
-                        ip,
-                        storage,
-                        subscriptions,
-                        config,
-                        rate_limiter,
-                        persistence,
-                        bridge_registry,
-                        bridge_hub,
-                    )
-                    .await;
+                    if let Ok(ws_stream) = accept_websocket(stream, config.bridge_secret).await {
+                        let _ = handle_connection(
+                            ws_stream,
+                            conn_id,
+                            ip,
+                            storage,
+                            subscriptions,
+                            config,
+                            rate_limiter,
+                            persistence,
+                            bridge_registry,
+                            bridge_hub,
+                        )
+                        .await;
+                    }
                     // Decrement connection count on disconnect.
                     rate_limit::unregister_connection(&conn_tracker, ip).await;
                 });
@@ -972,7 +987,8 @@ async fn accept_websocket(
     }
 }
 
-/// Handles a single WebSocket connection.
+/// Handles a single WebSocket connection, accepted by [`accept_websocket`]
+/// from a socket whose peer address is `ip`.
 ///
 /// When `config.bridge_secret` is set, the WebSocket upgrade request must
 /// include an `Authorization: Bearer <hex>` header whose hex-decoded value
@@ -982,8 +998,8 @@ async fn accept_websocket(
 // Relay handler passes through connection state; bundling into a struct
 // would add allocation overhead per-message with no readability gain.
 #[allow(clippy::too_many_arguments)]
-async fn handle_connection(
-    stream: TcpStream,
+async fn handle_connection<S>(
+    ws_stream: tokio_tungstenite::WebSocketStream<S>,
     connection_id: u64,
     ip: IpAddr,
     storage: Arc<BlobStorageBackend>,
@@ -993,12 +1009,15 @@ async fn handle_connection(
     persistence: Option<Arc<dyn RelayPersistence>>,
     bridge_registry: Arc<BridgeRegistry>,
     bridge_hub: Arc<BridgeHub>,
-) -> Result<(), ConnectionError> {
-    let ws_stream = accept_websocket(stream, config.bridge_secret).await?;
+) -> Result<(), ConnectionError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let (mut ws_sink, mut ws_source) = ws_stream.split();
 
     // Channel for sending relay messages back to this client.
     let (tx, mut rx) = mpsc::channel::<RelayMessage>(256);
+    let sink = FrameSink::from(tx.clone());
 
     // The session frames the bridge sends this connection (§10.12.4
     // **Sessions**). The channel is unbounded because the session table
@@ -1029,7 +1048,16 @@ async fn handle_connection(
                 biased;
                 msg = rx.recv() => {
                     let Some(msg) = msg else { break; };
-                    let Ok(bytes) = msg.to_bytes() else { continue; };
+                    // A frame that does not encode ends the connection: the
+                    // client would otherwise miss an answer or a delivery
+                    // with no sign of it.
+                    let bytes = match msg.to_bytes() {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            tracing::warn!(connection_id, %error, "a frame for a listener connection did not encode; closing it");
+                            break;
+                        }
+                    };
                     if ws_sink.send(Message::Binary(bytes)).await.is_err() {
                         break;
                     }
@@ -1058,7 +1086,7 @@ async fn handle_connection(
                 let client_msg = match ClientMessage::from_bytes(&data) {
                     Ok(client_msg) => client_msg,
                     Err(e) => {
-                        let _ = tx.send(public_records::decode_refusal(&e)).await;
+                        let _ = sink.send(public_records::decode_refusal(&e)).await;
                         continue;
                     }
                 };
@@ -1067,7 +1095,7 @@ async fn handle_connection(
                     client_msg,
                     connection_id,
                     RateSource::Address(ip),
-                    &tx,
+                    &sink,
                     &storage,
                     &subscriptions,
                     &my_subscriptions,
@@ -1092,7 +1120,7 @@ async fn handle_connection(
                     code: code::INVALID_MESSAGE,
                     msg: "expected binary frame".to_string(),
                 };
-                let _ = tx.send(err_msg).await;
+                let _ = sink.send(err_msg).await;
             }
         }
     }
@@ -1112,7 +1140,8 @@ async fn handle_connection(
     bridge_registry.deregister_connection(connection_id).await;
     bridge_hub.detach(connection_id);
 
-    // Drop the sender to signal the forward task to stop.
+    // Drop the senders to signal the forward task to stop.
+    drop(sink);
     drop(tx);
     let _ = forward_handle.await;
 
@@ -1195,7 +1224,7 @@ async fn handle_client_message(
     msg: ClientMessage,
     connection_id: u64,
     source: RateSource,
-    tx: &mpsc::Sender<RelayMessage>,
+    tx: &FrameSink,
     storage: &Arc<BlobStorageBackend>,
     subscriptions: &SubscriptionRegistry,
     my_subscriptions: &Arc<RwLock<HashSet<[u8; 32]>>>,
@@ -1265,6 +1294,7 @@ async fn handle_client_message(
                 *routing_id,
                 *since,
                 connection_id,
+                Fetch::of(source),
                 tx,
                 storage,
                 subscriptions,
@@ -1300,6 +1330,7 @@ async fn handle_client_message(
                 *since,
                 *after_blob,
                 *limit,
+                Fetch::of(source),
                 tx,
                 storage,
                 config,
@@ -1399,11 +1430,7 @@ fn bridging_disabled(ref_id: Option<String>) -> RelayMessage {
 /// Sends the `ERR` of a refused session frame with the frame's `ref`
 /// (§10.12.4 **Opening**, **Closing**); an accepted frame's frames went to
 /// their writers already.
-async fn answer_session_frame(
-    tx: &mpsc::Sender<RelayMessage>,
-    ref_id: Option<String>,
-    result: Result<(), u16>,
-) {
+async fn answer_session_frame(tx: &FrameSink, ref_id: Option<String>, result: Result<(), u16>) {
     if let Err(refusal) = result {
         let _ = tx
             .send(RelayMessage::Err {
@@ -1427,21 +1454,16 @@ async fn handle_publish(
     keys: public_records::DeletionKeys,
     blob: &[u8],
     source: RateSource,
-    tx: &mpsc::Sender<RelayMessage>,
+    tx: &FrameSink,
     storage: &Arc<BlobStorageBackend>,
     subscriptions: &SubscriptionRegistry,
     config: &RelayConfig,
     rate_limiter: &PublishRateLimiter,
 ) {
     // Check the rate of the source's prefix, or of its session's tag.
-    if !rate_limiter.check(source).await {
-        tracing::warn!(?source, "publish rate limit exceeded");
-        let err = RelayMessage::Err {
-            ref_id,
-            code: code::RATE_LIMITED,
-            msg: "publish rate limit exceeded".to_string(),
-        };
-        let _ = tx.send(err).await;
+    if let Err(refusal) = rate_limiter.admit(source).await {
+        tracing::warn!(?source, %refusal, "publish refused by the rate limiter");
+        let _ = tx.send(rate_refusal(ref_id, refusal)).await;
         return;
     }
 
@@ -1537,7 +1559,8 @@ async fn handle_subscribe(
     routing_id: [u8; 32],
     since: Option<u64>,
     connection_id: u64,
-    tx: &mpsc::Sender<RelayMessage>,
+    fetch: Fetch,
+    tx: &FrameSink,
     storage: &Arc<BlobStorageBackend>,
     subscriptions: &SubscriptionRegistry,
     my_subscriptions: &Arc<RwLock<HashSet<[u8; 32]>>>,
@@ -1622,20 +1645,18 @@ async fn handle_subscribe(
 
     // Backfill if `since` is provided.
     if let Some(since_ts) = since {
-        match public_records::query_blobs(
-            &config.relay_url,
-            storage.as_ref(),
+        let sent = send_blobs(
+            config,
+            storage,
             routing_id,
             QueryCursor::Since(since_ts),
             MAX_QUERY_LIMIT,
+            fetch,
+            tx,
         )
-        .await
-        {
-            Ok(blobs) => {
-                for stored in blobs {
-                    let _ = tx.send(public_records::blob_message(stored)).await;
-                }
-            }
+        .await;
+        match sent {
+            Ok(_) => {}
             Err(e) => {
                 let err = RelayMessage::Err {
                     ref_id,
@@ -1662,7 +1683,7 @@ async fn handle_unsubscribe(
     ref_id: Option<String>,
     routing_id: [u8; 32],
     connection_id: u64,
-    tx: &mpsc::Sender<RelayMessage>,
+    tx: &FrameSink,
     subscriptions: &SubscriptionRegistry,
     my_subscriptions: &Arc<RwLock<HashSet<[u8; 32]>>>,
     persistence: Option<&Arc<dyn RelayPersistence>>,
@@ -1710,6 +1731,81 @@ async fn handle_unsubscribe(
     let _ = tx.send(ok).await;
 }
 
+/// The `ERR` for a request the publish rate limiter refused: `4029` for an
+/// empty bucket, `4012` for a source tag beyond the bridge connection's
+/// bound (§10.12.4 **Caps**).
+fn rate_refusal(ref_id: Option<String>, refusal: rate_limit::RateRefusal) -> RelayMessage {
+    let code = match refusal {
+        rate_limit::RateRefusal::Exceeded => code::RATE_LIMITED,
+        rate_limit::RateRefusal::SourceTagsExhausted => code::LIMIT_EXCEEDED,
+    };
+    RelayMessage::Err {
+        ref_id,
+        code,
+        msg: refusal.to_string(),
+    }
+}
+
+/// How many blobs a `QUERY` or a backfill reads from storage at a time.
+///
+/// A listener connection reads a page at once, as it always has. A bridged
+/// session reads one blob at a time, so the result a session's handler
+/// holds is one blob however large the page, and the 256 sessions one
+/// bridge connection may hold hold at most 256 blobs between them
+/// (`10-infrastructure-and-self-hosting.md` §10.12.4 **Backpressure**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fetch(u32);
+
+impl Fetch {
+    /// The fetch size for frames from `source`.
+    const fn of(source: RateSource) -> Self {
+        match source {
+            RateSource::Address(_) => Self(MAX_QUERY_LIMIT),
+            RateSource::BridgeSession { .. } => Self(1),
+        }
+    }
+}
+
+/// Sends the blobs [`public_records::query_blobs`] serves at `routing_id`
+/// after `cursor`, at most `limit`, in (`stored_at`, `blob_id`) order,
+/// reading at most `fetch` of them from storage at a time; returns how
+/// many it sent.
+async fn send_blobs(
+    config: &RelayConfig,
+    storage: &Arc<BlobStorageBackend>,
+    routing_id: [u8; 32],
+    mut cursor: QueryCursor,
+    limit: u32,
+    fetch: Fetch,
+    tx: &FrameSink,
+) -> Result<usize, crate::native::storage::StorageError> {
+    let mut sent = 0u32;
+    while sent < limit {
+        let want = fetch.0.clamp(1, limit - sent);
+        let page = public_records::query_blobs(
+            &config.relay_url,
+            storage.as_ref(),
+            routing_id,
+            cursor,
+            want,
+        )
+        .await?;
+        let got = u32::try_from(page.len()).unwrap_or(u32::MAX);
+        for stored in page {
+            cursor = QueryCursor::After {
+                since: stored.stored_at,
+                blob_id: stored.blob_id,
+            };
+            let _ = tx.send(public_records::blob_message(stored)).await;
+        }
+        sent = sent.saturating_add(got);
+        if got < want {
+            break;
+        }
+    }
+    Ok(usize::try_from(sent).unwrap_or(usize::MAX))
+}
+
 /// Handles a QUERY operation.
 // QUERY handler carries protocol fields plus the storage and config;
 // grouping them would obscure the protocol-level parameters.
@@ -1720,7 +1816,8 @@ async fn handle_query(
     since: Option<u64>,
     after_blob: Option<[u8; 32]>,
     limit: Option<u32>,
-    tx: &mpsc::Sender<RelayMessage>,
+    fetch: Fetch,
+    tx: &FrameSink,
     storage: &Arc<BlobStorageBackend>,
     config: &RelayConfig,
 ) {
@@ -1752,16 +1849,18 @@ async fn handle_query(
         return;
     };
 
-    let blobs = match public_records::query_blobs(
-        &config.relay_url,
-        storage.as_ref(),
+    let served = match send_blobs(
+        config,
+        storage,
         routing_id,
         cursor,
         effective_limit,
+        fetch,
+        tx,
     )
     .await
     {
-        Ok(b) => b,
+        Ok(served) => served,
         Err(e) => {
             let err = RelayMessage::Err {
                 ref_id,
@@ -1772,11 +1871,6 @@ async fn handle_query(
             return;
         }
     };
-
-    let served = blobs.len();
-    for stored in blobs {
-        let _ = tx.send(public_records::blob_message(stored)).await;
-    }
 
     // Emit query_complete event.
     let event = public_records::query_complete(ref_id, served);
@@ -1789,7 +1883,7 @@ async fn handle_delete(
     ref_id: Option<String>,
     proof: DeleteProof,
     source: RateSource,
-    tx: &mpsc::Sender<RelayMessage>,
+    tx: &FrameSink,
     storage: &Arc<BlobStorageBackend>,
     rate_limiter: &PublishRateLimiter,
 ) {
@@ -1819,7 +1913,7 @@ async fn handle_bridge_register(
     ref_id: Option<String>,
     registration: BridgeRegistration,
     connection_id: u64,
-    tx: &mpsc::Sender<RelayMessage>,
+    tx: &FrameSink,
     config: &RelayConfig,
     bridge_registry: &Arc<BridgeRegistry>,
     bridge_hub: &BridgeHub,
@@ -2849,6 +2943,101 @@ mod tests {
             }
             other => panic!("expected RATE_LIMITED error, got {other:?}"),
         }
+    }
+
+    /// One connection to `server`'s frame handling from `ip`, over an
+    /// in-process stream, so the test chooses the source address.
+    async fn connect_from(
+        server: &RelayServer,
+        connection_id: u64,
+        ip: IpAddr,
+    ) -> tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream> {
+        let (client_io, server_io) = tokio::io::duplex(1 << 20);
+        let storage = Arc::clone(&server.storage);
+        let subscriptions = Arc::clone(&server.subscriptions);
+        let config = server.config.clone();
+        let rate_limiter = server.publish_rate_limiter.clone();
+        let bridge_registry = Arc::clone(&server.bridge_registry);
+        let bridge_hub = Arc::clone(&server.bridge_hub);
+        tokio::spawn(async move {
+            let ws = tokio_tungstenite::accept_async(server_io).await.unwrap();
+            let _ = handle_connection(
+                ws,
+                connection_id,
+                ip,
+                storage,
+                subscriptions,
+                config,
+                rate_limiter,
+                None,
+                bridge_registry,
+                bridge_hub,
+            )
+            .await;
+        });
+        let (ws, _) = tokio_tungstenite::client_async("ws://node.test/scp/v1", client_io)
+            .await
+            .unwrap();
+        ws
+    }
+
+    /// The answer to one publish over `ws`.
+    async fn publish_over(
+        ws: &mut tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+        n: u8,
+    ) -> RelayMessage {
+        let publish = ClientMessage::Publish {
+            ref_id: Some(format!("p-{n}")),
+            routing_id: [0xAB; 32],
+            recipient_hint: None,
+            lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
+            blob: vec![n; 10],
+            delete_token_hash: Some([0xDC; 32]),
+            write_key: None,
+        };
+        ws.send(Message::Binary(publish.to_bytes().unwrap()))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Binary(data) = frame else {
+            panic!("expected a binary frame, got {frame:?}")
+        };
+        RelayMessage::from_bytes(&data).unwrap()
+    }
+
+    /// Two listener connections from two IPv6 addresses in one /64 share
+    /// one publish allowance (ADR-004 `ipv6_source_prefix`), while a third
+    /// connection from another /64 has its own.
+    #[tokio::test]
+    async fn two_connections_from_one_ipv6_prefix_share_one_publish_allowance() {
+        let config = RelayConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            rate_limit_publishes_per_second: 1,
+            ..RelayConfig::defaults(crate::relay::push_gate::test_relay_url())
+        };
+        assert_eq!(config.ipv6_source_prefix, Ipv6SourcePrefix::DEFAULT);
+        let server = RelayServer::new(config, Arc::new(BlobStorageBackend::in_memory()));
+        let first: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let second: IpAddr = "2001:db8:1:2:ffff:ffff:ffff:fffe".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        let mut a = connect_from(&server, 1, first).await;
+        let mut b = connect_from(&server, 2, second).await;
+        let mut c = connect_from(&server, 3, other).await;
+
+        let reply = publish_over(&mut a, 1).await;
+        assert!(matches!(reply, RelayMessage::Ok { .. }), "{reply:?}");
+        match publish_over(&mut b, 2).await {
+            RelayMessage::Err { code: c, .. } => assert_eq!(c, code::RATE_LIMITED),
+            other => {
+                panic!("the second address of the /64 publishes on its own allowance: {other:?}")
+            }
+        }
+        let reply = publish_over(&mut c, 3).await;
+        assert!(matches!(reply, RelayMessage::Ok { .. }), "{reply:?}");
     }
 
     #[tokio::test]

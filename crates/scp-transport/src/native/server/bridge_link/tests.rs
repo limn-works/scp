@@ -701,6 +701,147 @@ async fn data_beyond_the_node_grant_closes_the_session_with_4035() {
     assert!(bridge.quiet().await);
 }
 
+/// An empty `BRIDGE_DATA` costs no credit, so the node refuses it as a flow
+/// violation: it closes the session with `4035` and frees it.
+#[tokio::test]
+async fn an_empty_frame_closes_the_session_with_4035() {
+    let node = node().await;
+    let mut bridge = scripted(&node).await;
+    bridge.open(&node, 1, TAG_A, CREDIT).await;
+    bridge.raw(1, Vec::new()).await;
+    assert_eq!(
+        bridge.next_skipping_credit().await,
+        ClientMessage::BridgeSessionClose {
+            ref_id: None,
+            session_id: 1,
+            code: code::BRIDGE_FLOW_VIOLATION,
+        }
+    );
+    eventually("the session table empties", || async {
+        bridge.link.served_sessions() == 0
+    })
+    .await;
+}
+
+/// A session entry as [`open_session`] makes it, with the opening grant
+/// already given and no handling running, so nothing reads its frames.
+fn stalled(link: &LinkState) -> Served {
+    Served {
+        inbound: FrameQueue::default(),
+        window: link.window_u64(),
+        grant: 0,
+        held: VecDeque::new(),
+        held_bytes: 0,
+        credit: 0,
+        arrived: Arc::new(Notify::new()),
+        stop: CancellationToken::new(),
+    }
+}
+
+/// With the session's handling stalled, its inbound queue holds at most the
+/// credit the node granted, in bytes and in frames: one-byte frames fill it
+/// to exactly the grant, and the next frame closes the session with `4035`
+/// instead of growing the queue.
+#[tokio::test]
+async fn a_stalled_session_holds_at_most_its_grant_in_frames_and_bytes() {
+    let node = node_with(|c| c.max_blob_size = 64).await;
+    let link = LinkState::new(node.server.shared_state());
+    let grant = link.window;
+    let entry = stalled(&link);
+    link.table().sessions.insert(1, entry);
+    for _ in 0..grant {
+        link.arrive(1, &[7]);
+    }
+    assert_eq!(link.inbound(1), Some((grant, grant)));
+    link.arrive(1, &[7]);
+    assert_eq!(link.inbound(1), None, "the session is gone, not grown");
+    assert_eq!(
+        link.table().closes.back().copied(),
+        Some((1, code::BRIDGE_FLOW_VIOLATION))
+    );
+}
+
+/// A frame the node cannot encode is never dropped unseen: the session
+/// closes with `5000` and the link counts the failure.
+#[tokio::test]
+async fn a_frame_that_does_not_encode_closes_its_session_and_is_counted() {
+    let node = node().await;
+    let mut bridge = scripted(&node).await;
+    bridge.open(&node, 1, TAG_A, CREDIT).await;
+    bridge.open(&node, 2, TAG_B, CREDIT).await;
+    assert_eq!(bridge.link.encode_failures(), 0);
+    bridge
+        .link
+        .shared
+        .unencodable(1, &"a frame that does not encode");
+    assert_eq!(
+        bridge.next_skipping_credit().await,
+        ClientMessage::BridgeSessionClose {
+            ref_id: None,
+            session_id: 1,
+            code: code::INTERNAL_ERROR,
+        }
+    );
+    assert_eq!(bridge.link.encode_failures(), 1);
+    assert_eq!(bridge.link.served_sessions(), 1);
+    bridge.data(2, &ClientMessage::Ping { ts: 1 }).await;
+    assert_eq!(bridge.reply(2).await, RelayMessage::Pong { ts: 1 });
+}
+
+/// A bridge that grants every session unlimited credit and then stops
+/// reading cannot make the node hold more than the connection's unsent
+/// bound across all 256 sessions: deliveries past the bound close their
+/// sessions with `4012`, the writer's next write outlasts the write timeout
+/// the test sets short, and the node closes the connection and frees every
+/// session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridge_that_stops_reading_is_closed_with_its_unsent_bytes_bounded() {
+    const BOUND: usize = 4 * 1024 * 1024;
+    let defaults = base_config();
+    assert_eq!(defaults.bridged_connection_held_bytes, 33_554_432);
+    assert_eq!(defaults.bridged_write_timeout, Duration::from_secs(30));
+
+    let node = node_with(|c| {
+        c.bridged_connection_held_bytes = BOUND;
+        c.bridged_write_timeout = Duration::from_millis(500);
+        c.rate_limit_publishes_per_second = 10_000;
+    })
+    .await;
+    let sessions = node.server.config.bridged_sessions;
+    assert_eq!(sessions, 256);
+    let rid = [0x91; 32];
+    let mut bridge = scripted(&node).await;
+    for sid in 1..=u64::try_from(sessions).unwrap() {
+        bridge.open(&node, sid, TAG_A, u32::MAX).await;
+        subscribed(&mut bridge, sid, rid).await;
+    }
+    assert_eq!(bridge.link.served_sessions(), sessions);
+
+    // From here the bridge reads nothing. Each publish delivers 32 KiB to
+    // each of the 256 sessions, 8 MiB in all.
+    let mut listener = Listener::connect(node.addr).await;
+    for i in 0..16u8 {
+        let mut blob = vec![9; 32 * 1024];
+        blob[0] = i;
+        listener
+            .send(&publish(&format!("p{i}"), rid, &blob, Some([i; 32])))
+            .await;
+    }
+    let Scripted { mut link, ws, .. } = bridge;
+    tokio::time::timeout(WAIT, link.closed())
+        .await
+        .expect("the node closes the connection once a write outlasts its timeout");
+    assert!(
+        link.peak_held_bytes() <= BOUND,
+        "the node held {} unsent bytes, over the bound of {BOUND}",
+        link.peak_held_bytes()
+    );
+    assert!(link.peak_held_bytes() > 0);
+    assert_eq!(link.served_sessions(), 0);
+    assert_eq!(link.held_bytes(), 0);
+    drop(ws);
+}
+
 /// When the bridge connection closes, the node frees every session on it
 /// and ends their subscriptions.
 #[tokio::test]

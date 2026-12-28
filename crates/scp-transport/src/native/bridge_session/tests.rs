@@ -450,3 +450,91 @@ async fn an_oversized_frame_is_refused_before_it_is_sent() {
             .is_none()
     );
 }
+
+/// An empty `BRIDGE_DATA` costs no credit, so the peer refuses it as a flow
+/// violation: it closes the session with `4035` and surfaces no frame.
+#[tokio::test]
+async fn an_empty_frame_closes_the_session_with_4035() {
+    let (client, mut bridge) = connected().await;
+    let mut session = opened(&client, &mut bridge).await;
+    let sid = session.session_id();
+    to_peer(
+        &mut bridge,
+        RelayMessage::BridgeData {
+            ref_id: None,
+            session_id: sid,
+            payload: Vec::new(),
+        },
+    )
+    .await;
+    assert_eq!(
+        peer_frame(&mut bridge).await,
+        ClientMessage::BridgeSessionClose {
+            ref_id: None,
+            session_id: sid,
+            code: code::BRIDGE_FLOW_VIOLATION,
+        }
+    );
+    assert_eq!(
+        session.recv().await.unwrap_err(),
+        BridgeSessionError::Closed {
+            code: code::BRIDGE_FLOW_VIOLATION
+        }
+    );
+    assert_eq!(open_sessions(&client), 0);
+}
+
+/// With the reader stalled, the inbox of one session holds at most the
+/// credit the peer granted, in bytes and in frames: a bridge that sends one
+/// byte per frame fills it to exactly the window, and the next frame closes
+/// the session with `4035` instead of growing the inbox.
+#[test]
+fn a_stalled_session_holds_at_most_its_window_in_frames_and_bytes() {
+    let sessions = PeerSessions::default();
+    let (sid, _inbox, _credit) = sessions.reserve();
+    let window = u32::try_from(SESSION_WINDOW).unwrap();
+    assert!(sessions.widen(sid, window));
+    let byte = |session_id| RelayMessage::BridgeData {
+        ref_id: None,
+        session_id,
+        payload: vec![7],
+    };
+    for _ in 0..SESSION_WINDOW {
+        assert_eq!(sessions.route(byte(sid)), None);
+    }
+    assert_eq!(sessions.held(sid), Some((SESSION_WINDOW, SESSION_WINDOW)));
+    assert_eq!(
+        sessions.route(byte(sid)),
+        Some(ClientMessage::BridgeSessionClose {
+            ref_id: None,
+            session_id: sid,
+            code: code::BRIDGE_FLOW_VIOLATION,
+        })
+    );
+    assert_eq!(sessions.held(sid), None, "the session is gone, not grown");
+}
+
+/// A handle dropped on a thread with no Tokio runtime still makes the
+/// connection send `BRIDGE_SESSION_CLOSE` `0`: the drop hands the close to
+/// the connection's reader instead of spawning on the dropping thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drop_outside_a_runtime_still_sends_close_0() {
+    let (client, mut bridge) = connected().await;
+    let session = opened(&client, &mut bridge).await;
+    let sid = session.session_id();
+    std::thread::spawn(move || {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        drop(session);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        peer_frame(&mut bridge).await,
+        ClientMessage::BridgeSessionClose {
+            ref_id: None,
+            session_id: sid,
+            code: 0,
+        }
+    );
+    assert_eq!(open_sessions(&client), 0);
+}

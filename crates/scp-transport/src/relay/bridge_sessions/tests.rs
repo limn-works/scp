@@ -508,6 +508,69 @@ fn a_frame_beyond_credit_closes_the_session_with_4035() {
     assert!(table.is_empty());
 }
 
+/// An empty `BRIDGE_DATA` from either leg closes the session with `4035` on
+/// both legs and reaches neither end, even with credit to spare: an empty
+/// frame costs no credit, so admitting it would let a sender queue frames
+/// no buffer counts.
+#[test]
+fn an_empty_frame_closes_the_session_with_4035_from_either_leg() {
+    let now = Instant::now();
+    for from_peer in [true, false] {
+        let mut table = SessionTable::new(caps());
+        table.mark_registered(1);
+        let out = open_at(&mut table, 10, "192.0.2.1", 1, 1, now).unwrap();
+        let n = opened(&out, 1).0;
+        let _ = table.credit(1, n, u32::MAX).unwrap();
+        let _ = table.credit(10, 1, u32::MAX).unwrap();
+        let out = if from_peer {
+            table.data(10, 1, Vec::new()).unwrap()
+        } else {
+            table.data(1, n, Vec::new()).unwrap()
+        };
+        assert_eq!(
+            out,
+            vec![
+                close_frame(10, 1, code::BRIDGE_FLOW_VIOLATION),
+                close_frame(1, n, code::BRIDGE_FLOW_VIOLATION)
+            ]
+        );
+        assert!(table.is_empty());
+    }
+}
+
+/// A session frame the bridge cannot encode is never dropped unseen: the
+/// hub counts it and closes its session with `5000` on both legs, so
+/// neither end waits on a frame that was never sent.
+#[test]
+fn a_frame_that_does_not_encode_closes_its_session_and_is_counted() {
+    let hub = BridgeHub::new(caps());
+    let now = Instant::now();
+    let closes = hub.with_table(|table| {
+        table.mark_registered(1);
+        let out = open_at(table, 10, "192.0.2.1", 1, 1, now).unwrap();
+        let n = opened(&out, 1).0;
+        let _ = table.credit(1, n, u32::MAX).unwrap();
+        let _ = table.credit(10, 1, u32::MAX).unwrap();
+        let out = table.data(10, 1, b"frame".to_vec()).unwrap();
+        let forwarded = out
+            .iter()
+            .find(|frame| frame.ticket.is_some() && frame.conn == 1)
+            .expect("the forwarded BRIDGE_DATA");
+        let closes = hub.encode_failed(table, forwarded, &"a frame that does not encode");
+        assert!(table.is_empty());
+        (closes, n)
+    });
+    let (closes, n) = closes;
+    assert_eq!(
+        closes,
+        vec![
+            close_frame(10, 1, code::INTERNAL_ERROR),
+            close_frame(1, n, code::INTERNAL_ERROR)
+        ]
+    );
+    assert_eq!(hub.encode_failures(), 1);
+}
+
 /// Criterion 6: a receiver that grants no credit gets nothing; the bridge
 /// holds no more of that direction than the credit it granted the sender,
 /// grants no more while it holds it, and keeps carrying another session on

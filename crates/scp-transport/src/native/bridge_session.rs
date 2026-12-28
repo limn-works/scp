@@ -13,10 +13,10 @@
 //!
 //! [`NativeRelayAdapter::open_bridge_session`]: super::adapter::NativeRelayAdapter::open_bridge_session
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 
 use scp_relay_client::{ClientMessage, MAX_BLOB_SIZE, RelayMessage, code};
 
@@ -90,13 +90,92 @@ pub enum BridgeSessionError {
     MalformedFrame,
 }
 
-/// One event the reader delivers to a session's handle.
-#[derive(Debug)]
-enum PeerEvent {
-    /// A `BRIDGE_DATA` payload.
-    Data(Vec<u8>),
-    /// The session closed with this code.
-    Closed(u16),
+/// The frames one session holds unhandled, kept compactly: one byte buffer
+/// and each frame's length, so a held frame costs its payload and four
+/// bytes (§10.12.4 **Backpressure**).
+///
+/// The holder admits a frame only within the credit it granted and refuses
+/// an empty one, so a queue holds at most as many bytes as that credit and
+/// at most as many frames as it has bytes.
+#[derive(Debug, Default)]
+pub(crate) struct FrameQueue {
+    bytes: VecDeque<u8>,
+    lens: VecDeque<u32>,
+}
+
+impl FrameQueue {
+    /// Appends one frame.
+    pub(crate) fn push(&mut self, payload: &[u8]) {
+        self.bytes.extend(payload);
+        self.lens
+            .push_back(u32::try_from(payload.len()).unwrap_or(u32::MAX));
+    }
+
+    /// Takes the oldest frame.
+    pub(crate) fn pop(&mut self) -> Option<Vec<u8>> {
+        let len = usize::try_from(self.lens.pop_front()?).unwrap_or(usize::MAX);
+        Some(self.bytes.drain(..len.min(self.bytes.len())).collect())
+    }
+
+    /// The frames held.
+    #[cfg(test)]
+    pub(crate) fn frames(&self) -> usize {
+        self.lens.len()
+    }
+
+    /// The payload bytes held.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lens.is_empty()
+    }
+}
+
+/// What a session's handle reads: its unhandled frames, then why it ended.
+#[derive(Debug, Default)]
+struct Inbox {
+    state: StdMutex<InboxState>,
+    ready: Notify,
+}
+
+#[derive(Debug, Default)]
+struct InboxState {
+    frames: FrameQueue,
+    ended: Option<BridgeSessionError>,
+}
+
+impl Inbox {
+    fn lock(&self) -> MutexGuard<'_, InboxState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn push(&self, payload: &[u8]) {
+        self.lock().frames.push(payload);
+        self.ready.notify_one();
+    }
+
+    fn end(&self, why: BridgeSessionError) {
+        let mut state = self.lock();
+        if state.ended.is_none() {
+            state.ended = Some(why);
+        }
+        drop(state);
+        self.ready.notify_one();
+    }
+
+    /// The oldest frame and whether more wait, or why the session ended
+    /// once every frame before the end is read, or `None` while neither.
+    fn take(&self) -> Option<Result<(Vec<u8>, bool), BridgeSessionError>> {
+        let mut state = self.lock();
+        let popped = state.frames.pop();
+        let more = !state.frames.is_empty();
+        let ended = state.ended.clone();
+        drop(state);
+        popped.map_or_else(|| ended.map(Err), |payload| Some(Ok((payload, more))))
+    }
 }
 
 /// The credit the bridge granted this peer on one session, and why the
@@ -167,7 +246,7 @@ impl SendCredit {
 
 /// What the reader holds for one open session.
 struct PeerEntry {
-    events: mpsc::UnboundedSender<PeerEvent>,
+    inbox: Arc<Inbox>,
     credit: Arc<SendCredit>,
     /// Payload bytes the bridge may still send before it exceeds the credit
     /// this peer granted.
@@ -179,6 +258,10 @@ struct PeerState {
     /// The highest session ID this client used.
     last_id: u64,
     open: HashMap<u64, PeerEntry>,
+    /// Sessions whose handle was dropped, whose `BRIDGE_SESSION_CLOSE` the
+    /// reader has yet to write. Each session enters once, so this holds at
+    /// most one ID per session the connection opened.
+    dropped: Vec<u64>,
 }
 
 /// The sessions one client connection holds as a peer, which its reader
@@ -186,6 +269,8 @@ struct PeerState {
 #[derive(Default)]
 pub(crate) struct PeerSessions {
     state: StdMutex<PeerState>,
+    /// Wakes the reader to write the closes of dropped handles.
+    dropped: Notify,
 }
 
 impl PeerSessions {
@@ -195,8 +280,8 @@ impl PeerSessions {
 
     /// Records a new session before its open is sent, so a credit the bridge
     /// sends just after its `OK` finds it.
-    fn reserve(&self) -> (u64, mpsc::UnboundedReceiver<PeerEvent>, Arc<SendCredit>) {
-        let (events, rx) = mpsc::unbounded_channel();
+    fn reserve(&self) -> (u64, Arc<Inbox>, Arc<SendCredit>) {
+        let inbox = Arc::new(Inbox::default());
         let credit = Arc::new(SendCredit::default());
         let mut state = self.lock();
         state.last_id = state.last_id.saturating_add(1);
@@ -204,22 +289,51 @@ impl PeerSessions {
         state.open.insert(
             sid,
             PeerEntry {
-                events,
+                inbox: Arc::clone(&inbox),
                 credit: Arc::clone(&credit),
                 window: 0,
             },
         );
         drop(state);
-        (sid, rx, credit)
+        (sid, inbox, credit)
     }
 
-    /// Forgets `sid` and ends its sends; `true` when it was open.
-    fn forget(&self, sid: u64, why: BridgeSessionError) -> bool {
+    /// Forgets `sid` and ends its sends and reads; `true` when it was open.
+    fn forget(&self, sid: u64, why: &BridgeSessionError) -> bool {
         let entry = self.lock().open.remove(&sid);
         entry.is_some_and(|entry| {
-            entry.credit.end(why);
+            entry.credit.end(why.clone());
+            entry.inbox.end(why.clone());
             true
         })
+    }
+
+    /// Forgets `sid` because its handle was dropped, and queues its
+    /// `BRIDGE_SESSION_CLOSE` `0` for the reader, which needs no runtime on
+    /// the dropping thread.
+    fn drop_session(&self, sid: u64) {
+        let mut state = self.lock();
+        let Some(entry) = state.open.remove(&sid) else {
+            return;
+        };
+        state.dropped.push(sid);
+        drop(state);
+        let closed = BridgeSessionError::Closed { code: 0 };
+        entry.credit.end(closed.clone());
+        entry.inbox.end(closed);
+        self.dropped.notify_one();
+    }
+
+    /// Resolves once a handle was dropped since the reader last took the
+    /// dropped sessions.
+    pub(crate) async fn dropped(&self) {
+        self.dropped.notified().await;
+    }
+
+    /// The sessions whose handles were dropped, whose closes the reader
+    /// writes now.
+    pub(crate) fn take_dropped(&self) -> Vec<u64> {
+        std::mem::take(&mut self.lock().dropped)
     }
 
     /// Adds `bytes` to the credit this peer granted on `sid`, before the
@@ -246,15 +360,17 @@ impl PeerSessions {
                 let mut state = self.lock();
                 let entry = state.open.get_mut(&session_id)?;
                 let len = u64::try_from(payload.len()).unwrap_or(u64::MAX);
-                if len > entry.window {
+                // An empty payload costs no credit, so it is a flow violation
+                // like one beyond the window: either would let the bridge
+                // grow the inbox past the credit granted.
+                if payload.is_empty() || len > entry.window {
                     let entry = state.open.remove(&session_id)?;
                     drop(state);
-                    entry.credit.end(BridgeSessionError::Closed {
+                    let violation = BridgeSessionError::Closed {
                         code: code::BRIDGE_FLOW_VIOLATION,
-                    });
-                    let _ = entry
-                        .events
-                        .send(PeerEvent::Closed(code::BRIDGE_FLOW_VIOLATION));
+                    };
+                    entry.credit.end(violation.clone());
+                    entry.inbox.end(violation);
                     return Some(ClientMessage::BridgeSessionClose {
                         ref_id: None,
                         session_id,
@@ -262,7 +378,9 @@ impl PeerSessions {
                     });
                 }
                 entry.window -= len;
-                let _ = entry.events.send(PeerEvent::Data(payload));
+                let inbox = Arc::clone(&entry.inbox);
+                drop(state);
+                inbox.push(&payload);
                 None
             }
             RelayMessage::BridgeSessionCredit {
@@ -279,8 +397,9 @@ impl PeerSessions {
                 ..
             } => {
                 let entry = self.lock().open.remove(&session_id)?;
-                entry.credit.end(BridgeSessionError::Closed { code: close });
-                let _ = entry.events.send(PeerEvent::Closed(close));
+                let closed = BridgeSessionError::Closed { code: close };
+                entry.credit.end(closed.clone());
+                entry.inbox.end(closed);
                 None
             }
             // The bridge opens sessions only towards a registered node, never
@@ -296,7 +415,18 @@ impl PeerSessions {
         let open = std::mem::take(&mut self.lock().open);
         for (_, entry) in open {
             entry.credit.end(BridgeSessionError::ConnectionLost);
+            entry.inbox.end(BridgeSessionError::ConnectionLost);
         }
+    }
+
+    /// The frames and payload bytes session `sid` holds unread.
+    #[cfg(test)]
+    fn held(&self, sid: u64) -> Option<(usize, usize)> {
+        let inbox = Arc::clone(&self.lock().open.get(&sid)?.inbox);
+        let state = inbox.lock();
+        let held = (state.frames.frames(), state.frames.bytes());
+        drop(state);
+        Some(held)
     }
 }
 
@@ -308,7 +438,7 @@ impl PeerSessions {
 pub struct BridgeSession {
     session_id: u64,
     client: NativeRelayClient,
-    events: mpsc::UnboundedReceiver<PeerEvent>,
+    inbox: Arc<Inbox>,
     credit: Arc<SendCredit>,
     /// Bytes [`recv`](Self::recv) consumed and has not yet granted back.
     consumed: u64,
@@ -334,7 +464,7 @@ impl BridgeSession {
         target_routing_id: [u8; 32],
     ) -> Result<Self, BridgeSessionError> {
         let sessions = client.peer_sessions();
-        let (session_id, events, credit) = sessions.reserve();
+        let (session_id, inbox, credit) = sessions.reserve();
         let answer = client
             .send_request(ClientMessage::BridgeSessionOpen {
                 ref_id: None,
@@ -358,13 +488,13 @@ impl BridgeSession {
             Err(_) => Some(BridgeSessionError::ConnectionLost),
         };
         if let Some(why) = refusal {
-            sessions.forget(session_id, why.clone());
+            sessions.forget(session_id, &why);
             return Err(why);
         }
         let mut session = Self {
             session_id,
             client,
-            events,
+            inbox,
             credit,
             consumed: 0,
             ended: None,
@@ -425,12 +555,19 @@ impl BridgeSession {
         if let Some(why) = &self.ended {
             return Err(why.clone());
         }
-        let payload = match self.events.recv().await {
-            Some(PeerEvent::Data(payload)) => payload,
-            Some(PeerEvent::Closed(close)) => {
-                return Err(self.end(BridgeSessionError::Closed { code: close }));
+        let inbox = Arc::clone(&self.inbox);
+        let taken = loop {
+            // Created before the check, so a push between the check and the
+            // wait wakes it.
+            let ready = inbox.ready.notified();
+            if let Some(taken) = inbox.take() {
+                break taken;
             }
-            None => return Err(self.end(BridgeSessionError::ConnectionLost)),
+            ready.await;
+        };
+        let (payload, more) = match taken {
+            Ok(taken) => taken,
+            Err(why) => return Err(self.end(why)),
         };
         self.consumed = self
             .consumed
@@ -440,7 +577,7 @@ impl BridgeSession {
         // credit frame per burst and the bridge never waits on a frame the
         // caller already took.
         let half = u64::try_from(SESSION_WINDOW / 2).unwrap_or(u64::MAX);
-        if self.events.is_empty() || self.consumed >= half {
+        if !more || self.consumed >= half {
             let grant = usize::try_from(self.consumed).unwrap_or(SESSION_WINDOW);
             self.consumed = 0;
             self.grant(grant).await?;
@@ -479,7 +616,7 @@ impl BridgeSession {
     fn forget(&self) -> bool {
         self.client
             .peer_sessions()
-            .forget(self.session_id, BridgeSessionError::Closed { code: 0 })
+            .forget(self.session_id, &BridgeSessionError::Closed { code: 0 })
     }
 
     /// Grants the bridge `bytes` more payload bytes on the session. A
@@ -507,26 +644,13 @@ impl BridgeSession {
 }
 
 impl Drop for BridgeSession {
-    /// A handle dropped while its session is open sends
-    /// `BRIDGE_SESSION_CLOSE` `0` from a task on the current runtime.
+    /// A handle dropped while its session is open hands its
+    /// `BRIDGE_SESSION_CLOSE` `0` to the connection's reader, which writes
+    /// it; the drop needs no runtime on the dropping thread.
     fn drop(&mut self) {
-        if self.ended.is_some() || !self.forget() {
-            return;
+        if self.ended.is_none() {
+            self.client.peer_sessions().drop_session(self.session_id);
         }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let client = self.client.clone();
-        let session_id = self.session_id;
-        runtime.spawn(async move {
-            let _ = client
-                .send_frame(&ClientMessage::BridgeSessionClose {
-                    ref_id: None,
-                    session_id,
-                    code: 0,
-                })
-                .await;
-        });
     }
 }
 

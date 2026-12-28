@@ -1014,7 +1014,7 @@ mod tests {
             let mut reg = subscriptions.write().await;
             reg.entry(routing_id).or_default().push(SubscriberEntry {
                 owner_id: 99,
-                tx: tx.clone(),
+                tx: tx.clone().into(),
             });
         }
 
@@ -1061,11 +1061,11 @@ mod tests {
             let entries = reg.entry(routing_id).or_default();
             entries.push(SubscriberEntry {
                 owner_id: 10,
-                tx: tx_this.clone(),
+                tx: tx_this.clone().into(),
             });
             entries.push(SubscriberEntry {
                 owner_id: 20,
-                tx: tx_other,
+                tx: tx_other.into(),
             });
         }
 
@@ -1425,9 +1425,10 @@ mod tests {
         // Register a subscriber for the routing ID.
         {
             let mut reg = subscriptions.write().await;
-            reg.entry(routing_id)
-                .or_default()
-                .push(SubscriberEntry { owner_id: 999, tx });
+            reg.entry(routing_id).or_default().push(SubscriberEntry {
+                owner_id: 999,
+                tx: tx.into(),
+            });
         }
 
         let mut handler = WebTransportSessionHandler::new(

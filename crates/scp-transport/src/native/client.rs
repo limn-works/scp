@@ -265,10 +265,27 @@ struct SessionRoute {
 impl SessionRoute {
     /// Routes one session frame and writes the close it calls for, if any.
     async fn deliver(&self, frame: RelayMessage) {
-        let Some(reply) = self.sessions.route(frame) else {
-            return;
-        };
-        let Ok(bytes) = reply.to_bytes() else {
+        if let Some(reply) = self.sessions.route(frame) {
+            self.write(&reply).await;
+        }
+    }
+
+    /// Writes `BRIDGE_SESSION_CLOSE` `0` for every session whose handle was
+    /// dropped since the last call (§10.12.4 **Closing**).
+    async fn close_dropped(&self) {
+        for session_id in self.sessions.take_dropped() {
+            self.write(&ClientMessage::BridgeSessionClose {
+                ref_id: None,
+                session_id,
+                code: 0,
+            })
+            .await;
+        }
+    }
+
+    async fn write(&self, frame: &ClientMessage) {
+        let Ok(bytes) = frame.to_bytes() else {
+            tracing::warn!("a bridge session frame did not serialize");
             return;
         };
         if let Some(sink) = self.ws_sink.lock().await.as_mut() {
@@ -577,6 +594,7 @@ impl NativeRelayClient {
                         _ => {}
                     }
                 }
+                () = route.sessions.dropped() => route.close_dropped().await,
                 () = async { let _ = shutdown_rx.recv().await; } => {
                     break;
                 }
