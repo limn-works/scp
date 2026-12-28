@@ -535,15 +535,13 @@ def parse_toml(text: str) -> dict:
 MAX_TIMEOUT_MINUTES = 90
 
 # A ci.yml job stops this soon unless the change makes it compile its dependencies
-# again. The jobs named compile for macOS or Windows from a cache that is often cold, or
-# wait for a job that does.
+# again. The jobs named compile a Python wheel for macOS or Windows, 8 and 13 minutes
+# with a warm cache.
 MAX_WARM_TIMEOUT_MINUTES = 15
 SLOW_WARM_JOBS = frozenset(
     (
-        "bridge-parity-swift",
         "native-c-universal2",
         "native-c-windows",
-        "swift-build-test",
     )
 )
 COLD_BUDGET = re.compile(
@@ -16902,50 +16900,61 @@ def check_bounded_git(documents: list[tuple[Path, dict]]) -> None:
     check("the workflows share one bounded-git script", len(scripts) == 1, str(len(scripts)))
     if len(scripts) != 1:
         return
-    # A stub git that hangs for its first $HANGS fetches, and a limit of 1 s for 15.
+    # A stub git that hangs for its first $HANGS fetches, writing nothing or, under
+    # $WRITES, the start of a pack; and limits of 0.5 s for 5 and 1 s for 10.
     install, wrapper_text = scripts.pop()
     stub = (
         "#!/bin/bash\n"
         '[ "$1" = version ] && exit 0\n'
         'echo "$*" >> "$CALLS"\n'
-        '[ "$(wc -l < "$CALLS")" -gt "$HANGS" ] || exec sleep 3\n'
+        '[ "$(wc -l < "$CALLS")" -gt "$HANGS" ] || { [ -z "$WRITES" ] || touch .git/objects/pack/tmp_pack_$$; exec sleep 3; }\n'
         'exit "$STATUS"\n'
     )
     shallow = ["fetch", "--no-recurse-submodules", "--depth=1", "origin"]
-    for label, hangs, status, arguments, calls, expected in (
-        ("runs a healthy fetch once", 0, 0, shallow, 1, 0),
-        ("starts a silent fetch again", 1, 0, shallow, 2, 0),
-        ("lets the third attempt run unbounded", 3, 0, shallow, 3, 0),
-        ("passes a failed fetch's status on", 0, 128, shallow, 1, 128),
-        ("leaves other git commands unbounded", 1, 0, ["fetch", "origin"], 1, 0),
+    for label, hangs, writes, status, arguments, calls, expected, warning in (
+        ("runs a healthy fetch once", 0, "", 0, shallow, 1, 0, ""),
+        ("starts a silent fetch again", 1, "", 0, shallow, 2, 0, "wrote nothing"),
+        ("starts a fetch that stalls midway again", 1, "x", 0, shallow, 2, 0, "did not finish"),
+        ("lets the fifth attempt run unbounded", 5, "", 0, shallow, 5, 0, "wrote nothing"),
+        ("passes a failed fetch's status on", 0, "", 128, shallow, 1, 128, ""),
+        ("leaves other git commands unbounded", 1, "", 0, ["fetch", "origin"], 1, 0, ""),
     ):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "bin").mkdir()
+            (root / ".git/objects/pack").mkdir(parents=True)
             (root / "bin/git").write_text(stub, encoding="utf-8")
             (root / "bin/git").chmod(0o755)
             environment = {
                 "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
-                "BOUNDED_GIT": wrapper_text.replace("limit=15", "limit=1"),
+                "BOUNDED_GIT": wrapper_text.replace("limit=10", "limit=1").replace(
+                    "silent=50", "silent=5"
+                ),
                 "RUNNER_OS": "Linux",
                 "RUNNER_TEMP": directory,
                 "GITHUB_PATH": str(root / "path"),
                 "CALLS": str(root / "calls"),
                 "HANGS": str(hangs),
+                "WRITES": writes,
                 "STATUS": str(status),
             }
             subprocess.run(["bash", "-e", "-c", install], env=environment, check=True)
             wrapper = Path((root / "path").read_text(encoding="utf-8").strip()) / "git"
             subprocess.run([wrapper, "version"], env=environment, check=True)
             result = subprocess.run(
-                [wrapper, *arguments], env=environment, capture_output=True, text=True
+                [wrapper, *arguments],
+                env=environment,
+                cwd=root,
+                capture_output=True,
+                text=True,
             )
             made = len((root / "calls").read_text(encoding="utf-8").splitlines())
             check(
                 f"bounded-git {label}",
                 (result.returncode, made) == (expected, calls)
+                and (warning in result.stdout if warning else not result.stdout)
                 and wrapper.is_symlink() == (arguments == shallow),
-                f"exit {result.returncode}, {made} fetches, {result.stderr!r}",
+                f"exit {result.returncode}, {made} fetches, {result.stdout!r}, {result.stderr!r}",
             )
 
 

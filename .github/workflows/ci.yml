@@ -403,8 +403,10 @@ jobs:
         env:
           # Git's own low-speed limit starts only once a connection is up, so a checkout
           # whose connection never comes up waits about a minute. This stands in for git
-          # until that fetch ends: it stops a silent one, tries again, and lets a third
-          # attempt run unbounded. A shallow fetch takes under 13 s here, a full one 28 s.
+          # until that fetch ends. It stops one that has written nothing after 5 s, or has
+          # not ended in time, and tries again; a fifth attempt runs unbounded. A shallow
+          # fetch writes its first bytes within 0.5 s and ends within 5 s here, a full one
+          # within 2 s and 28 s.
           BOUNDED_GIT: |
             #!/bin/bash
             read -r real < "$0.real"
@@ -412,15 +414,30 @@ jobs:
               *" fetch "*"--no-recurse-submodules "*) ;;
               *) exec "$real" "$@" ;;
             esac
-            limit=45
-            case " $* " in *" --depth="*) limit=15 ;; esac
+            silent=50 limit=45
+            case " $* " in *" --depth="*) limit=10 ;; esac
+            packs() { compgen -G ".git/objects/pack/tmp_pack_*" | wc -l; }
             # Every later git call in this job goes straight to the real one.
             ln -sf "$real" "$0"
-            for _ in 1 2; do
-              timeout -k 5 "$limit" "$real" "$@"
+            for _ in 1 2 3 4; do
+              # A stopped attempt can leave its unfinished pack behind.
+              before=$(packs)
+              timeout -k 2 "$limit" "$real" "$@" &
+              fetch=$! waited=0 stopped=
+              while kill -0 "$fetch" 2>/dev/null && [ "$(packs)" -le "$before" ]; do
+                if [ "$waited" -ge "$silent" ]; then
+                  stopped="wrote nothing in $((silent / 10)) s"
+                  kill "$fetch"
+                  break
+                fi
+                sleep 0.1
+                waited=$((waited + 1))
+              done
+              wait "$fetch"
               status=$?
-              case $status in 124 | 137) ;; *) exit "$status" ;; esac
-              echo "::warning::git fetch did not finish in $limit s, so it was stopped and started again"
+              case $status in 124 | 137) stopped=${stopped:-"did not finish in $limit s"} ;; esac
+              [ -n "$stopped" ] || exit "$status"
+              echo "::warning::git fetch $stopped, so it was stopped and started again"
             done
             exec "$real" "$@"
         run: |
@@ -6776,7 +6793,7 @@ jobs:
       needs.changes.outputs.rust == 'true')
     name: Swift / build + test
     runs-on: macos-latest
-    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 60 || 20 }}
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 60 || 12 }}
     permissions:
       contents: read
       # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
@@ -6896,7 +6913,7 @@ jobs:
     if: github.event_name == 'pull_request' && needs.changes.outputs.native-c == 'true'
     name: Native C / Python wheel (x86_64-pc-windows-msvc)
     runs-on: windows-latest
-    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 90 || 37 }}
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 90 || 27 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -6941,7 +6958,7 @@ jobs:
     if: github.event_name == 'pull_request' && needs.changes.outputs.native-c == 'true'
     name: Native C / Python wheel (universal2-apple-darwin)
     runs-on: macos-latest
-    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 90 || 43 }}
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 90 || 20 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -7517,7 +7534,7 @@ jobs:
       needs.changes.outputs.rust == 'true')
     name: Cross-bridge runtime parity (UniFFI Swift)
     runs-on: macos-latest
-    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 60 || 18 }}
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 60 || 12 }}
     permissions:
       contents: read
       # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
